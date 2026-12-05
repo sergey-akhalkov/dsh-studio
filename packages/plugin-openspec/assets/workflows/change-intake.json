@@ -49,7 +49,7 @@
       "id": "interface",
       "title": "Interface contract",
       "executor": "main",
-      "prompt": "Write the interface contract: the exact commands, paths, inputs, outputs, and failure shapes in .dsh/workflows/drafts/{name}/interface.md.",
+      "prompt": "Write the interface contract: the exact commands, paths, inputs, outputs, and failure shapes in .dsh/workflows/drafts/{name}/interface.md. Record the owner-approved design mockup as `mockup: <path>` or `mockup: none`.",
       "evidence": {
         "kind": "file",
         "path": ".dsh/workflows/drafts/{name}/interface.md"
@@ -76,7 +76,7 @@
       "id": "spec",
       "title": "Write the spec set",
       "executor": "main",
-      "prompt": "Write proposal.md, design.md, and tasks.md for the change. Either write at least one specs/<capability>/spec.md delta, or, when the change changes no specified behavior, set skip_specs: true in .openspec.yaml and write no spec files. Then run openspec validate {name} --strict.",
+      "prompt": "Write proposal.md, design.md, and tasks.md for the change. Either write at least one specs/<capability>/spec.md delta, or, when the change changes no specified behavior, set skip_specs: true in .openspec.yaml and write no spec files. When the interface draft records `mockup: <path>`, copy it into openspec/changes/{name}/mockups/, add a mockups/README.md 1:1 comparison checklist, cite it in proposal.md, design.md, the delta spec Visual contract, and tasks.md, add a visual verification task, and run `pnpm design:mockups:check {name}`. Then run openspec validate {name} --strict.",
       "evidence": {
         "kind": "all",
         "items": [
@@ -84,7 +84,8 @@
           { "kind": "file", "path": "openspec/changes/{name}/design.md" },
           { "kind": "file", "path": "openspec/changes/{name}/tasks.md" },
           { "kind": "spec" },
-          { "kind": "check", "command": "openspec validate {name} --strict" }
+          { "kind": "check", "command": "openspec validate {name} --strict" },
+          { "kind": "check", "command": "pnpm design:mockups:check {name}" }
         ]
       },
       "next": "spec-review",

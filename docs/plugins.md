@@ -1040,6 +1040,14 @@ picker, panel and six skills keep working. The assets are read-only: editing the
 workspace-local copy through the engine's editor and approval flow, the plugin asset stays unchanged,
 and the plugin never writes `.dsh/workflows/`.
 
+The intake also captures an owner-approved design mockup. The interface draft records `mockup: <path>`
+or `mockup: none`; a recorded mockup is copied into `openspec/changes/<name>/mockups/`, gets a
+`mockups/README.md` 1:1 comparison checklist, is cited in the proposal, design, delta spec Visual
+contract, and tasks, and is checked by `pnpm design:mockups:check <name>`. The check passes a change
+that records no mockup without requiring a copy, and refuses a recorded mockup whose copy, checklist,
+citations, or visual verification task is missing. The definition keeps its seven steps and its
+review-executor-owned `spec-review` step.
+
 ## Worktrees panel
 
 [`packages/plugin-worktrees`](../packages/plugin-worktrees) contributes one right-sidebar tab type
@@ -1123,82 +1131,93 @@ permanently protected rows, and reports each row's outcome for a partial bulk re
 
 ## Dependencies dashboard
 
-[`packages/plugin-dependencies`](../packages/plugin-dependencies) adds a root-scoped **Dependencies**
-section to Settings (order 17, after Plugins). It needs no session and no workspace, so it renders
-before a chat exists; the section is absent from a profile whose row is disabled or whose bundle is
-uninstalled.
+[`packages/plugin-dependencies`](../packages/plugin-dependencies) contributes one right-sidebar tab type
+(`sidebar://dependencies`) with a guide card and the `dependencies.panel` command. The tab body needs
+a live session; the once-per-run check still starts at client registration, so a host without the
+right-sidebar services keeps the check without the tab. The tab is absent from Settings, and a profile
+whose row is disabled or whose bundle is uninstalled has neither the tab nor its guide card.
 
 **The inventory.** `packages/plugin-dependencies/dependencies.yml` is the one committed list of every
 third-party upstream the setup relies on: each row names the upstream source, the document that owns
-its value, the shape's comparison, an update class (`script`, `edit`, or `machine`), the exact
-command or edit that refreshes it, the follow-ups, and a one-line risk. A release row compares
-against the newest admissible release (the declared range, or the pinned major series when no range
-is declared); a commit row against the newest published release tag's commit by ancestry; a fork row against
-its upstream package version; a range row against the running runtime; and a presence row against
-its declared installation locations. The installer-owned Hindsight row moves `$ToolVersion` and
-`$ApiVersion` together, because the profile records the latter as `HINDSIGHT_EMBED_API_VERSION`.
-Each row's registry matches its install identity: npm for a production dependency or `@` pin, PyPI
-for a `==` pin or the installer's `uv tool install`. A prerequisite command must appear as complete
-tokens, and Windows PowerShell 5.1+ must stay named as the host exclusion.
-`pnpm validate:repo` derives the required set from the
+its value, the plugin or feature that uses it (`usedBy`), the shape's comparison, an update class
+(`script`, `edit`, or `machine`), the exact command or edit that refreshes it, the follow-ups, and a
+one-line risk. A release row compares against the newest admissible release (the declared range, or the
+pinned major series when no range is declared); a commit row against the newest published release
+tag's commit by ancestry; a fork row against its upstream package version; a range row against the
+running runtime; and a presence row against its declared installation locations. `usedBy` is display
+metadata for the table, the Environment, the prompt, and the detail; the owning document stays the pin
+authority. The installer-owned Hindsight row moves `$ToolVersion` and `$ApiVersion` together, because
+the profile records the latter as `HINDSIGHT_EMBED_API_VERSION`. Each row's registry matches its
+install identity: npm for a production dependency or `@` pin, PyPI for a `==` pin or the installer's
+`uv tool install`. A prerequisite command must appear as complete tokens, and Windows PowerShell 5.1+
+must stay named as the host exclusion. `pnpm validate:repo` derives the required set from the
 lockfiles, `dsh.json`, `defaults.yml`, package manifests, the vendored copies, `install.ps1`, the
 NOTICE files, and the inventory's prerequisite coverage, and fails when a derived upstream has no row
 or a row disagrees with its owner.
 
-**What the page shows.** One purpose line names the job, and the page installs nothing. Rows are
-grouped by the decision each one needs — **Updates ready**, **Up to date**, **Needs attention**, and
-**Could not check** — in that order, and a group with no rows is absent. Each row shows a checkbox
-only when it is selectable, its name and monospace id on one line with truncation, a right-aligned
-fixed-width status chip (current, update available, needs a decision, not pinned, installed, not
-installed, needs attention, or could not check), the installed pin or running runtime and the newest
-checked upstream value in monospace, and a versioned row's machine presence as a separate fact. When
-the plan target differs from the newest checked value, both are named; when the source did not answer,
-the row says `Latest unavailable` instead of repeating the installed value. A presence row has no
-version values, and a decision row shows no plan target: its assessment action names the checked
-newest release instead. A disabled reason is a quiet secondary line, not
-a second status. Expanding a row shows its check result, owning document, refresh command, follow-ups,
-release link, and risk. The sticky footer states the selected count, a secondary **Select all
-eligible** action, and the one filled primary action; when the primary action is disabled because no
-live session resolves or nothing is selected, the footer states that reason beside it. The navigation
-label carries the count from the last completed check, or says that no check has run; the page shows
-the check's timestamp and a last-check banner while a recheck runs, and a partial check names how many
-rows could not be checked.
+**The versioned table.** The tab's header is one purpose line, the check meta (`Checked … · N updates ·
+M couldn't be checked`, or that no check has run), and **Check now**. Only release, commit, and fork
+rows — the rows with a current/target pair — enter the table, under the fixed group headings **Updates
+available**, **Up to date**, **Needs attention**, and **Could not check** in that order; an empty group
+is absent, and each heading carries its row count. A row shows a checkbox only when it is selectable,
+its name and monospace package or repository, a used-by chip, the installed pin or running runtime
+(commits in their short form, with the full value on hover), the checked latest value in monospace, and
+a status word with a dot. The latest value reads `Unavailable` when the source did not answer and
+carries a `Pre` marker when it is the prerelease fallback. The status words are `Update`, `Current`,
+`Needs decision`, `Installed`, `Not installed`, `Couldn't check`, and the shape states; a row that
+cannot be selected states the reason in words under the status. The header checkbox selects every
+available update and shows a mixed state for a partial selection. The table header is sticky.
+
+**The Environment.** DeepSeek Harness, Node.js, uv, nuphus-mcp, rtk, Python, Playwright, and ffmpeg
+are reported in the separate **Environment** section (`reported, not updated ·
+N missing`), two columns wide and one column narrow. Each item shows its name, used-by chip, state, and
+a subline: `running X · window Y` for a range row, and `presence · found at <path>`, `presence · not
+found at the declared locations`, or `presence · could not check the declared locations` for a presence
+row. The copy never claims a command is on `PATH` unless the resolved path proves it. Environment items
+carry no checkbox, enter neither the selection nor the announced count, and offer no update action.
+
+**Row detail.** Expanding a table row or an Environment item shows the check result, used by, pin owner,
+package or repository, machine presence, the exact refresh command, the follow-up steps including the
+matching `dependencies.yml` pin edit before any regeneration, the release link, and the risk. A
+release-shaped decision row adds one secondary action that writes an assessment draft naming the row
+and the newer release; nothing is updated.
+
+**Selection, prompt, and handoff.** Release, commit, and fork rows reporting an update are selected by
+default; current, decision, unknown, unpinned, not-installed, and needs-attention rows, and every range
+or presence row, are never selected by hand, by select-all, or by the announced count. The sticky
+footer states `N of M selected`, **Nothing is installed from here.** (or the reason the primary is
+disabled), the **Preview prompt** disclosure, and the filled **Explore N updates** action. The preview
+shows the exact text: one `/openspec-explore` first line, one line per selected update with `current ->
+target`, `(latest X)` when different, and `used by X`, then the fixed request to discuss first and not
+edit files or create a change. The primary action appends that prompt to the live session's composer
+without submitting it, preserving the existing text and reference chips; Copy works without a live
+session, and when the clipboard is unavailable the page selects the prompt and states the next action.
+After a successful append the footer states that the prompt was added and that the release still has
+to be installed before a row turns current. The page never installs a package, writes a pin, restarts
+the app, or marks a row current: the update happens in the agent turn the user sends, under the
+existing change, review, and release flow.
 
 **The check.** The first client registration starts one check, and a plain read shares it; **Check
 now** starts exactly one new check. Each check sends at most one request per release, fork, or range
 row and at most four per commit row, at most four in flight, ten seconds per request, and twenty
-seconds in total. Every request refuses redirects. A versioned row starts its source evaluation and
-its presence lookup independently, so a stalled filesystem lookup does not discard an answered version
-result; the lookup alone becomes `Could not check` at the deadline, and no further probe starts while
-one is pending. A failed source makes the row that depends on it `Could not check`, never current; a
-range row keeps its locally decided state and marks its release information unavailable; an
-indeterminate presence makes the check incomplete while the fresh rows stay visible; and a check that
-is incomplete keeps the previous successful rows with their timestamp. A commit row keeps the observed
-release tag as its checked latest value even when the tag or ancestry read fails. An all-source failure
-on the first check renders the degraded state with a retry; after a successful check it keeps that
-snapshot and marks the latest attempt failed.
+seconds in total. Every request refuses redirects. The checked latest value is the highest stable
+release upstream publishes, or the highest prerelease marked `Pre` when no stable release exists; a
+newer prerelease creates neither an update nor a decision while a stable release exists, and the
+admissible target and the `includePrerelease` engine row keep their rules. A versioned row starts its
+source evaluation and its presence lookup independently, so a stalled filesystem lookup does not
+discard an answered version result; the lookup alone becomes `Couldn't check` at the deadline, and no
+further probe starts while one is pending. A failed source makes the row that depends on it `Couldn't
+check`, never current; a range row keeps its locally decided state and marks its release information
+unavailable; an indeterminate presence makes the check incomplete while the fresh rows stay visible;
+and a check that is incomplete keeps the previous successful rows with their timestamp. A commit row
+keeps the observed release tag as its checked latest value even when the tag or ancestry read fails,
+and its publication order — not the highest semantic version — decides which tag is newest. An
+all-source failure on the first check renders the degraded state with a retry; after a successful
+check it keeps that snapshot and marks the latest attempt failed.
 
-**Selection and handoff.** Release, commit, and fork rows reporting an update are selectable; current,
-decision, unknown, unpinned, not-installed, and needs-attention rows, and every range or presence row,
-are never selected by hand, by select-all, or by the announced count. The one primary action builds an
-ordered plan — repository work first, then machine work — which stays visible and copyable on the
-page with or without a live session and shows the effects it will not cause. Every line carries the
-row's documented follow-up steps, including the matching `dependencies.yml` pin edit before any
-regeneration, so the plan can be executed without failing the agreement check. Selecting the vendored
-OpenSpec assets names the `openspec-cli` inventory row, its `prerequisiteCoverage` command, and the
-documented install command; selecting only the CLI row also moves the assets and lock. A Codex CLI
-update names the `codex-fork` row's bundled `@openai/codex` version and NOTICE. Confirming writes one
-composer draft to the live session, appending after whatever the composer already holds, including
-its reference chips; with no live session both draft actions are disabled with the reason while the
-plan stays readable. The page never installs a package, writes a pin, restarts the app, or marks a
-row current: the update happens in the agent turn the user sends, under the existing change, review,
-and release flow. A release-shaped decision row offers one secondary action that routes through the
-same confirmation and writes an assessment request, and nothing else.
-
-The page is read-only against the repository and needs no network beyond its own check. The inventory
+The tab is read-only against the repository and needs no network beyond its own check. The inventory
 is validated offline; see the refresh recipe and the range, coverage, and exclusion rules in
 [contributing.md](contributing.md#dependency-inventory).
-
 ## Setup settings page
 
 [`packages/plugin-settings`](../packages/plugin-settings) contributes one Settings section (id

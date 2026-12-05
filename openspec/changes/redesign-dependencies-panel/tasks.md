@@ -34,14 +34,14 @@
 
 ## 5. Documentation
 
-- [ ] 5.1 Update `docs/plugins.md`: the right-sidebar tab, the guide/command, the versioned table, the Environment, the default selection, the prompt handoff, the stable latest, and `usedBy`; verify the section names the tab and has no Settings-page claim.
-- [ ] 5.2 Update `docs/install.md` (the Settings-page references and the prerequisite notes), `docs/contributing.md` if the inventory row fields moved, and `README.md` if it repeats the Settings placement; verify `rg` finds no stale "Dependencies page in Settings" sentence.
+- [x] 5.1 Update `docs/plugins.md`: the right-sidebar tab, the guide/command, the versioned table, the Environment, the default selection, the prompt handoff, the stable latest, and `usedBy`; verify the section names the tab and has no Settings-page claim.
+- [x] 5.2 Update `docs/install.md` (the Settings-page references and the prerequisite notes), `docs/contributing.md` if the inventory row fields moved, and `README.md` if it repeats the Settings placement; verify `rg` finds no stale "Dependencies page in Settings" sentence.
 
 ## 6. Change-intake mockup capture
 
-- [ ] 6.1 Add `scripts/check-design-mockups.ts` and the `design:mockups:check` package script; verify the new script tests pass for a recorded mockup, no mockup, a missing copy, and a missing citation or visual verification task.
-- [ ] 6.2 Update the `change-intake` interface prompt to record `mockup: <path>` or `mockup: none`, the spec prompt to copy the mockup, write the checklist, cite it, and run the check, and the spec evidence to include `pnpm design:mockups:check {name}`; verify the OpenSpec workflow contribution test still sees the seven steps and the owned spec-review step.
-- [ ] 6.3 Update `docs/workflows.md` (Intake flow) and `docs/plugins.md` (change-intake contribution); verify the docs name the mockup record, copy, checklist, citation, and check.
+- [x] 6.1 Add `scripts/check-design-mockups.ts` and the `design:mockups:check` package script; verify the new script tests pass for a recorded mockup, no mockup, a missing copy, and a missing citation or visual verification task.
+- [x] 6.2 Update the `change-intake` interface prompt to record `mockup: <path>` or `mockup: none`, the spec prompt to copy the mockup, write the checklist, cite it, and run the check, and the spec evidence to include `pnpm design:mockups:check {name}`; verify the OpenSpec workflow contribution test still sees the seven steps and the owned spec-review step.
+- [x] 6.3 Update `docs/workflows.md` (Intake flow) and `docs/plugins.md` (change-intake contribution); verify the docs name the mockup record, copy, checklist, citation, and check.
 
 ## 7. Generated tree and integration
 

@@ -30,6 +30,7 @@
     "answer-page:update": "node scripts/update-answer-page.ts",
     "openspec:update": "node scripts/update-openspec.ts",
     "validate:repo": "node scripts/validate-repo.ts",
+    "design:mockups:check": "node scripts/check-design-mockups.ts",
     "validate:composition": "node scripts/validate-composition.ts",
     "validate:installer": "node scripts/validate-installer.ts",
     "reviews:check": "node scripts/reviews-check.ts",

@@ -351,6 +351,13 @@ function intakeSpecEvidence(
           exitCode,
           foreground: true,
         },
+        {
+          callId: 'acceptance-mockups',
+          command: `pnpm design:mockups:check ${change}`,
+          at,
+          exitCode: 0,
+          foreground: true,
+        },
       ],
     },
   }
@@ -575,6 +582,13 @@ The system SHALL greet a user with a single-line greeting and SHALL never render
       callId: 'intake-validate',
       command: `openspec validate ${A} --strict`,
       at: 2_600,
+      exitCode: 0,
+      foreground: true,
+    })
+    shellResults.push({
+      callId: 'intake-mockups',
+      command: `pnpm design:mockups:check ${A}`,
+      at: 2_601,
       exitCode: 0,
       foreground: true,
     })
