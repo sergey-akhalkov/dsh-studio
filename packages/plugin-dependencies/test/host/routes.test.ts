@@ -35,6 +35,7 @@ function degradedOutcome(checkedAt: string): CheckOutcome {
         current: '1.15.0',
         target: null,
         latest: null,
+        latestPrerelease: false,
         detail: 'Could not check.',
         releaseAvailable: false,
         releaseUrl: null,
@@ -56,6 +57,7 @@ function outcome(checkedAt: string): CheckOutcome {
         current: '1.15.0',
         target: '1.16.0',
         latest: '1.16.0',
+        latestPrerelease: false,
         detail: 'Update.',
         releaseAvailable: true,
         releaseUrl: 'https://github.com/o/r/releases/tag/v1.16.0',
@@ -249,12 +251,73 @@ describe('dependencies list route', () => {
     expect(second.previous?.rows.find((entry) => entry.id === 'uv')?.state).toBe('installed')
   })
 
+  it('marks a prerelease fallback on the wire and the decoded row', async () => {
+    const preview = row({
+      id: 'preview',
+      shape: 'release',
+      pinned: '1.0.0-rc.1',
+      source: { kind: 'npm', package: 'preview' },
+    })
+    const host = createDependenciesRoute({
+      inventory: inventory([preview]),
+      fetcher: fakeFetch({
+        'https://registry.npmjs.org/preview': {
+          versions: { '1.0.0-rc.1': {}, '1.0.0-rc.2': {} },
+        },
+      }).fetcher,
+      now: () => NOW.getTime(),
+    })
+    const payload = await host.read()
+    const wire = payload.rows[0]
+    expect(wire?.latest).toBe('1.0.0-rc.2')
+    expect(wire?.latestPrerelease).toBe(true)
+    const decoded = decodeSnapshot({
+      checkedAt: payload.checkedAt,
+      lastAttemptAt: payload.lastAttemptAt,
+      lastAttemptFailed: payload.lastAttemptFailed,
+      degraded: payload.degraded,
+      rows: payload.rows,
+      previous: payload.previous,
+    })
+    expect(decoded?.rows[0]?.latestPrerelease).toBe(true)
+  })
+
+  it('carries the upstream package or repository in the wire row', async () => {
+    const sdk = row({
+      id: 'mcp-client',
+      name: 'MCP client SDK',
+      shape: 'release',
+      pinned: '2.2.0',
+      source: { kind: 'npm', package: '@modelcontextprotocol/client' },
+    })
+    const host = createDependenciesRoute({
+      inventory: inventory([sdk]),
+      fetcher: fakeFetch({
+        'https://registry.npmjs.org/@modelcontextprotocol%2Fclient': {
+          versions: { '2.2.0': {} },
+        },
+      }).fetcher,
+      now: () => NOW.getTime(),
+    })
+    const payload = await host.read()
+    expect(payload.rows[0]?.sourceLabel).toBe('@modelcontextprotocol/client')
+    const decoded = decodeSnapshot({
+      checkedAt: payload.checkedAt,
+      lastAttemptAt: payload.lastAttemptAt,
+      lastAttemptFailed: payload.lastAttemptFailed,
+      degraded: payload.degraded,
+      rows: payload.rows,
+      previous: payload.previous,
+    })
+    expect(decoded?.rows[0]?.sourceLabel).toBe('@modelcontextprotocol/client')
+  })
+
   it('sanitizes an over-long upstream latest value at the row instead of rejecting the snapshot', async () => {
     const long = `2.0.0-${'a'.repeat(120)}`
     const longRow = row({
       id: 'long',
       shape: 'release',
-      pinned: '1.0.0',
+      pinned: '1.0.0-rc.1',
       source: { kind: 'npm', package: 'long' },
     })
     const healthy = row({
@@ -266,7 +329,7 @@ describe('dependencies list route', () => {
     const host = createDependenciesRoute({
       inventory: inventory([longRow, healthy]),
       fetcher: fakeFetch({
-        'https://registry.npmjs.org/long': { versions: { '1.0.0': {}, [long]: {} } },
+        'https://registry.npmjs.org/long': { versions: { '1.0.0-rc.1': {}, [long]: {} } },
         'https://registry.npmjs.org/healthy': { versions: { '1.0.0': {}, '1.1.0': {} } },
       }).fetcher,
       now: () => NOW.getTime(),
@@ -276,6 +339,7 @@ describe('dependencies list route', () => {
     expect(longWire?.state).toBe('decision')
     expect(longWire?.target).toBeNull()
     expect(longWire?.latest).toBeNull()
+    expect(longWire?.latestPrerelease).toBe(false)
     expect(payload.rows.find((entry) => entry.id === 'healthy')?.latest).toBe('1.1.0')
     const decoded = decodeSnapshot({
       checkedAt: payload.checkedAt,
@@ -394,6 +458,7 @@ describe('dependencies list route', () => {
           current: '1.15.0',
           target: null,
           latest: '1.15.0',
+          latestPrerelease: false,
           detail: 'Current.',
           releaseAvailable: true,
           releaseUrl: null,
@@ -405,6 +470,7 @@ describe('dependencies list route', () => {
           current: '1.0.0',
           target: null,
           latest: null,
+          latestPrerelease: false,
           detail: 'Could not check.',
           releaseAvailable: false,
           releaseUrl: null,

@@ -106,6 +106,7 @@ export const INVENTORY: Inventory = {
     {
       "id": "openspec-assets",
       "name": "OpenSpec assets",
+      "usedBy": "OpenSpec",
       "group": "bundled",
       "shape": "release",
       "pinned": "1.15.0",
@@ -133,6 +134,7 @@ export const INVENTORY: Inventory = {
     {
       "id": "openspec-cli",
       "name": "OpenSpec CLI",
+      "usedBy": "OpenSpec",
       "group": "runtime",
       "shape": "release",
       "pinned": "1.15.0",
@@ -165,6 +167,7 @@ export const INVENTORY: Inventory = {
     {
       "id": "ponytail-assets",
       "name": "Ponytail prompt",
+      "usedBy": "Ponytail",
       "group": "bundled",
       "shape": "release",
       "pinned": "5.3.2",
@@ -191,6 +194,7 @@ export const INVENTORY: Inventory = {
     {
       "id": "answer-page-assets",
       "name": "Answer page renderer",
+      "usedBy": "Answer page",
       "group": "bundled",
       "shape": "release",
       "pinned": "0.5.10",
@@ -217,6 +221,7 @@ export const INVENTORY: Inventory = {
     {
       "id": "huashu-design",
       "name": "huashu-design bundle",
+      "usedBy": "huashu-design",
       "group": "bundled",
       "shape": "commit",
       "pinned": "937113133ae446a69ea19d4ceed6cbd2ed3c7735",
@@ -242,6 +247,7 @@ export const INVENTORY: Inventory = {
     {
       "id": "hindsight-package",
       "name": "Hindsight coding agents",
+      "usedBy": "Hindsight",
       "group": "bundled",
       "shape": "release",
       "pinned": "0.8.2",
@@ -267,6 +273,7 @@ export const INVENTORY: Inventory = {
     {
       "id": "hindsight-embed",
       "name": "hindsight-embed tool",
+      "usedBy": "Hindsight",
       "group": "runtime",
       "shape": "release",
       "pinned": "1.1.0",
@@ -302,6 +309,7 @@ export const INVENTORY: Inventory = {
     {
       "id": "fflate",
       "name": "fflate",
+      "usedBy": "Hindsight",
       "group": "bundled",
       "shape": "release",
       "pinned": "0.8.3",
@@ -326,6 +334,7 @@ export const INVENTORY: Inventory = {
     {
       "id": "mcp-client",
       "name": "MCP client SDK",
+      "usedBy": "MCP lazy",
       "group": "bundled",
       "shape": "release",
       "pinned": "2.2.0",
@@ -351,6 +360,7 @@ export const INVENTORY: Inventory = {
     {
       "id": "yaml",
       "name": "yaml",
+      "usedBy": "Workflows",
       "group": "bundled",
       "shape": "release",
       "pinned": "2.9.1",
@@ -376,6 +386,7 @@ export const INVENTORY: Inventory = {
     {
       "id": "schemastery",
       "name": "Schemastery",
+      "usedBy": "Codex subagent",
       "group": "bundled",
       "shape": "release",
       "pinned": "3.18.5",
@@ -401,6 +412,7 @@ export const INVENTORY: Inventory = {
     {
       "id": "openai-codex",
       "name": "Codex CLI",
+      "usedBy": "Codex subagent",
       "group": "bundled",
       "shape": "release",
       "pinned": "0.170.0",
@@ -427,6 +439,7 @@ export const INVENTORY: Inventory = {
     {
       "id": "codex-fork",
       "name": "subagent-codex fork",
+      "usedBy": "Codex subagent",
       "group": "bundled",
       "shape": "fork",
       "pinned": "0.2.1-rc.3",
@@ -462,6 +475,7 @@ export const INVENTORY: Inventory = {
     {
       "id": "serena-agent",
       "name": "serena-agent",
+      "usedBy": "Serena MCP",
       "group": "runtime",
       "shape": "release",
       "pinned": "1.7.0",
@@ -487,6 +501,7 @@ export const INVENTORY: Inventory = {
     {
       "id": "dsh-engine",
       "name": "DeepSeek Harness",
+      "usedBy": "App",
       "group": "engine",
       "shape": "range",
       "pinned": null,
@@ -518,6 +533,7 @@ export const INVENTORY: Inventory = {
     {
       "id": "node",
       "name": "Node.js",
+      "usedBy": "App",
       "group": "engine",
       "shape": "range",
       "pinned": null,
@@ -542,6 +558,7 @@ export const INVENTORY: Inventory = {
     {
       "id": "pnpm",
       "name": "pnpm",
+      "usedBy": "Workspace",
       "group": "engine",
       "shape": "release",
       "pinned": "11.28.5",
@@ -568,6 +585,7 @@ export const INVENTORY: Inventory = {
     {
       "id": "uv",
       "name": "uv",
+      "usedBy": "Hindsight",
       "group": "runtime",
       "shape": "presence",
       "pinned": null,
@@ -598,6 +616,7 @@ export const INVENTORY: Inventory = {
     {
       "id": "nuphus-mcp",
       "name": "Nuphus MCP",
+      "usedBy": "Browser tools",
       "group": "runtime",
       "shape": "presence",
       "pinned": null,
@@ -627,6 +646,7 @@ export const INVENTORY: Inventory = {
     {
       "id": "rtk",
       "name": "rtk",
+      "usedBy": "Guidance",
       "group": "runtime",
       "shape": "presence",
       "pinned": null,
@@ -656,6 +676,7 @@ export const INVENTORY: Inventory = {
     {
       "id": "python",
       "name": "Python",
+      "usedBy": "huashu-design",
       "group": "runtime",
       "shape": "presence",
       "pinned": null,
@@ -685,6 +706,7 @@ export const INVENTORY: Inventory = {
     {
       "id": "playwright",
       "name": "Playwright",
+      "usedBy": "huashu-design",
       "group": "runtime",
       "shape": "presence",
       "pinned": null,
@@ -714,6 +736,7 @@ export const INVENTORY: Inventory = {
     {
       "id": "ffmpeg",
       "name": "ffmpeg",
+      "usedBy": "huashu-design",
       "group": "runtime",
       "shape": "presence",
       "pinned": null,

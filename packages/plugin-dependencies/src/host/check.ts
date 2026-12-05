@@ -24,6 +24,7 @@ import {
 } from './sources.js'
 import {
   compareVersions,
+  isPrerelease,
   type NormalizedRange,
   normalizeRange,
   parseVersion,
@@ -58,9 +59,12 @@ export interface CheckRow {
   /**
    * The newest upstream value the source reported for this check, even when it
    * is outside the admissible range or older than the pin. Separate from
-   * `target`, which is only what the plan may install.
+   * `target`, which is only what the plan may install. Stable-first: a stable
+   * release wins over any newer prerelease.
    */
   readonly latest: string | null
+  /** True when `latest` is a prerelease chosen because no stable release exists. */
+  readonly latestPrerelease: boolean
   readonly detail: string
   /** False when the row's upstream source failed, even if its local state stands. */
   readonly releaseAvailable: boolean
@@ -100,17 +104,34 @@ function sameMajorWindow(pinned: Version): NormalizedRange {
   }
 }
 
-function newestFrom(
-  releases: readonly Release[],
-): { release: Release; version: Version } | undefined {
-  let found: { release: Release; version: Version } | undefined
+/** The chosen checked value with the marked prerelease fallback. */
+interface NewestRelease {
+  readonly release: Release
+  readonly version: Version
+  readonly prerelease: boolean
+}
+
+/**
+ * The checked newest value: the highest stable release, otherwise the highest
+ * prerelease (marked). Used by every version source except commit rows, whose
+ * publication order is their own rule.
+ */
+function newestFrom(releases: readonly Release[]): NewestRelease | undefined {
+  let stable: NewestRelease | undefined
+  let prerelease: NewestRelease | undefined
   for (const release of releases) {
     const version = parseVersion(release.version)
     if (version === undefined) continue
-    if (found === undefined || compareVersions(version, found.version) > 0)
-      found = { release, version }
+    const entry = { release, version, prerelease: isPrerelease(version) }
+    if (entry.prerelease) {
+      if (prerelease === undefined || compareVersions(version, prerelease.version) > 0) {
+        prerelease = entry
+      }
+    } else if (stable === undefined || compareVersions(version, stable.version) > 0) {
+      stable = entry
+    }
   }
-  return found
+  return stable ?? prerelease
 }
 
 function newestAdmissible(
@@ -127,6 +148,11 @@ function newestAdmissible(
       found = { release, version }
   }
   return found
+}
+
+function tagPrerelease(tag: string): boolean {
+  const version = parseVersion(tag.startsWith('v') ? tag.slice(1) : tag)
+  return version !== undefined && isPrerelease(version)
 }
 
 async function releasesFor(row: InventoryRow, budget: RowBudget): Promise<Release[]> {
@@ -148,6 +174,7 @@ function failureRow(
     current: row.pinned,
     target: null,
     latest: null,
+    latestPrerelease: false,
     detail: `Could not check ${row.name}: ${message}. Retry when the source is reachable.`,
     releaseAvailable: false,
     releaseUrl: sourceLink(row) ?? null,
@@ -185,6 +212,7 @@ async function evaluateRelease(
       current: null,
       target: null,
       latest: null,
+      latestPrerelease: false,
       detail: 'Nothing is pinned, so there is no target to compare; record a version first.',
       releaseAvailable: true,
       releaseUrl: sourceLink(row) ?? null,
@@ -209,6 +237,7 @@ async function evaluateRelease(
     id: row.id,
     current: row.pinned,
     latest: newest.release.version,
+    latestPrerelease: newest.prerelease,
     releaseAvailable: true,
     releaseUrl: releaseLink(row, newest.release),
     presence,
@@ -256,6 +285,7 @@ async function evaluateRange(
       current: running ?? null,
       target: null,
       latest: null,
+      latestPrerelease: false,
       detail: `The running ${row.runtime ?? 'runtime'} version could not be read.`,
       releaseAvailable: false,
       releaseUrl: null,
@@ -270,6 +300,7 @@ async function evaluateRange(
       current: running,
       target: null,
       latest: null,
+      latestPrerelease: false,
       detail: 'The declared range or the running version is not a version this evaluator accepts.',
       releaseAvailable: false,
       releaseUrl: null,
@@ -280,6 +311,7 @@ async function evaluateRange(
   let releaseUrl: string | null = sourceLink(row) ?? null
   let information = ''
   let latest: string | null = null
+  let latestPrerelease = false
   try {
     const releases = await releasesFor(row, new RowBudget(budget, 1))
     const normalized = normalizeRange(range)
@@ -288,6 +320,7 @@ async function evaluateRange(
     if (newest === undefined) throw new SourceError('the source answered with no usable version')
     releaseAvailable = true
     latest = newest.release.version
+    latestPrerelease = newest.prerelease
     if (inside !== undefined) {
       information =
         position === 'inside'
@@ -311,6 +344,7 @@ async function evaluateRange(
       current: running,
       target: null,
       latest,
+      latestPrerelease,
       detail: `Running ${running} is inside ${range}.${information}`,
       releaseAvailable,
       releaseUrl,
@@ -323,6 +357,7 @@ async function evaluateRange(
     current: running,
     target: null,
     latest,
+    latestPrerelease,
     detail: `Running ${running} is outside ${range}; install a supported runtime.${information}`,
     releaseAvailable,
     releaseUrl,
@@ -349,6 +384,7 @@ async function evaluateFork(
     id: row.id,
     current: row.pinned,
     latest: newest.release.version,
+    latestPrerelease: newest.prerelease,
     releaseAvailable: true,
     releaseUrl: releaseLink(row, newest.release),
     presence,
@@ -396,6 +432,7 @@ async function evaluateCommit(
       id: row.id,
       current: row.pinned,
       latest: resolved.tag,
+      latestPrerelease: tagPrerelease(resolved.tag),
       releaseAvailable: true,
       releaseUrl: newest.link,
       tag: resolved.tag,
@@ -430,6 +467,7 @@ async function evaluateCommit(
     return {
       ...failureRow(row, error, presence),
       latest: newest.tag,
+      latestPrerelease: tagPrerelease(newest.tag),
       tag: newest.tag,
     }
   }
@@ -450,10 +488,11 @@ async function evaluatePresence(
       current: null,
       target: null,
       latest: null,
+      latestPrerelease: false,
       detail: `Installed at ${result.path ?? spec.command}.`,
       releaseAvailable: true,
       releaseUrl: sourceLink(row) ?? null,
-      presence: null,
+      presence: result,
     }
   }
   if (result.state === 'could-not-check') {
@@ -463,10 +502,11 @@ async function evaluatePresence(
       current: null,
       target: null,
       latest: null,
+      latestPrerelease: false,
       detail: 'A declared location could not be read, so absence is not proven. Retry the check.',
       releaseAvailable: false,
       releaseUrl: sourceLink(row) ?? null,
-      presence: null,
+      presence: result,
     }
   }
   return {
@@ -475,10 +515,11 @@ async function evaluatePresence(
     current: null,
     target: null,
     latest: null,
+    latestPrerelease: false,
     detail: `Not found at any declared location; install ${spec.command} and retry.`,
     releaseAvailable: true,
     releaseUrl: sourceLink(row) ?? null,
-    presence: null,
+    presence: result,
   }
 }
 
@@ -518,6 +559,7 @@ function rangeDeadlineRow(
     current: running,
     target: null,
     latest: null,
+    latestPrerelease: false,
     detail: `Running ${running} is ${position === 'inside' ? 'inside' : 'outside'} ${range}. The release source is unavailable.`,
     releaseAvailable: false,
     releaseUrl: sourceLink(row) ?? null,

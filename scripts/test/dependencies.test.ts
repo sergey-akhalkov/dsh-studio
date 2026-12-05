@@ -17,6 +17,7 @@ import type {
   Inventory,
   InventoryRow,
 } from '../../packages/plugin-dependencies/src/host/inventory.ts'
+import { readInventory } from '../../packages/plugin-dependencies/src/host/inventory.ts'
 import {
   checkDependencies,
   createFileRepo,
@@ -34,6 +35,7 @@ const CODEX = '0.170.0'
 function row(overrides: Partial<InventoryRow> & Pick<InventoryRow, 'id' | 'shape'>): InventoryRow {
   return {
     name: overrides.id,
+    usedBy: overrides.id,
     group: 'bundled',
     pinned: null,
     source: { kind: 'npm', package: overrides.id },
@@ -773,6 +775,16 @@ describe('dependency inventory agreement', { timeout: 180_000 }, () => {
   it('passes on the real repository inventory', () => {
     const inventory = loadInventory(readFileSync(join(rootDir, INVENTORY_PATH), 'utf8'))
     expect(checkDependencies(inventory, createFileRepo(rootDir))).toEqual([])
+  })
+
+  it('rejects a row with a blank usedBy', () => {
+    const document = parseYaml(readFileSync(join(rootDir, INVENTORY_PATH), 'utf8')) as {
+      rows: Array<Record<string, unknown>>
+    }
+    const first = document.rows[0]
+    if (first === undefined) throw new Error('the inventory has no rows')
+    first.usedBy = ' '
+    expect(() => readInventory(document)).toThrow(/rows\[0\]\.usedBy/u)
   })
 
   it('fails through the validate:repo entry point when a required row is removed', () => {

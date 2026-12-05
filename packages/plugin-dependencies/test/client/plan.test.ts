@@ -22,10 +22,13 @@ const COMMIT_B = 'b'.repeat(40)
 function wire(overrides: Partial<WireRow> & Pick<WireRow, 'id' | 'shape' | 'state'>): WireRow {
   return {
     name: overrides.id,
+    usedBy: overrides.id,
+    sourceLabel: `scope/${overrides.id}`,
     group: 'bundled',
     current: '1.0.0',
     target: '1.1.0',
     latest: '1.1.0',
+    latestPrerelease: false,
     detail: 'detail',
     releaseAvailable: true,
     releaseUrl: null,

@@ -2,19 +2,19 @@
 
 ## 1. Shared contracts and inventory
 
-- [ ] 1.1 Add the required `usedBy` string to `InventoryRow`, `readRow`, and all 23 `dependencies.yml` rows; regenerate `inventory.generated.ts` and verify `pnpm gen` succeeds and `pnpm exec vitest run scripts/test/dependencies.test.ts` rejects a row with a blank `usedBy`.
-- [ ] 1.2 Add `usedBy` to `WireRow` and `decodeRow`, rejecting a missing or empty value; verify the client wire test decodes a row with the label and rejects one without it.
-- [ ] 1.3 Add `latestPrerelease` to `CheckRow`, the route payload, and the wire decoder; verify the wire and route tests decode the flag and reject a missing one.
+- [x] 1.1 Add the required `usedBy` string to `InventoryRow`, `readRow`, and all 23 `dependencies.yml` rows; regenerate `inventory.generated.ts` and verify `pnpm gen` succeeds and `pnpm exec vitest run scripts/test/dependencies.test.ts` rejects a row with a blank `usedBy`.
+- [x] 1.2 Add `usedBy` to `WireRow` and `decodeRow`, rejecting a missing or empty value; verify the client wire test decodes a row with the label and rejects one without it.
+- [x] 1.3 Add `latestPrerelease` to `CheckRow`, the route payload, and the wire decoder; verify the wire and route tests decode the flag and reject a missing one.
 - [ ] 1.4 Replace `updatePlan` with `explorePrompt(rows, selection)` in `plan.ts`; verify the plan test covers the selected order, `current -> target`, the short commit form, the latest suffix, the used-by label, and the fixed discuss-first sentence.
-- [ ] 1.5 Update the acceptance fixture and every hand-built `WireRow` with `usedBy` and `latestPrerelease`; verify `pnpm exec vitest run packages/plugin-dependencies` compiles and the existing client/host tests pass.
-- [ ] 1.6 Document the new inventory field in `docs/contributing.md` and verify the row-field paragraph names `usedBy` as display metadata, not part of the pin agreement.
+- [x] 1.5 Update the acceptance fixture and every hand-built `WireRow` with `usedBy` and `latestPrerelease`; verify `pnpm exec vitest run packages/plugin-dependencies` compiles and the existing client/host tests pass.
+- [x] 1.6 Document the new inventory field in `docs/contributing.md` and verify the row-field paragraph names `usedBy` as display metadata, not part of the pin agreement.
 
 ## 2. Stable-latest check
 
-- [ ] 2.1 Make `newestFrom` stable-first (highest release without a prerelease identifier, otherwise the highest prerelease with the flag) and use it in the release, range, fork, and commit evaluators; verify new check tests for stable, only-prerelease, and both-value cases.
-- [ ] 2.2 Use the chosen newest value for the update/decision comparison while keeping `newestAdmissible` and the `includePrerelease` target rules unchanged; verify the update-state tests, the outside-range decision, and the DSH include-prerelease row.
-- [ ] 2.3 Pass `latestPrerelease` through the route and mark it in the page contract; verify the route test and the over-long-latest path.
-- [ ] 2.4 Run `pnpm exec vitest run packages/plugin-dependencies/test/host` and verify every existing check, presence, and route scenario still passes.
+- [x] 2.1 Make `newestFrom` stable-first (highest release without a prerelease identifier, otherwise the highest prerelease with the flag) and use it in the release, range, fork, and commit evaluators; verify new check tests for stable, only-prerelease, and both-value cases.
+- [x] 2.2 Use the chosen newest value for the update/decision comparison while keeping `newestAdmissible` and the `includePrerelease` target rules unchanged; verify the update-state tests, the outside-range decision, and the DSH include-prerelease row.
+- [x] 2.3 Pass `latestPrerelease` through the route and mark it in the page contract; verify the route test and the over-long-latest path.
+- [x] 2.4 Run `pnpm exec vitest run packages/plugin-dependencies/test/host` and verify every existing check, presence, and route scenario still passes.
 
 ## 3. Right-sidebar registration
 

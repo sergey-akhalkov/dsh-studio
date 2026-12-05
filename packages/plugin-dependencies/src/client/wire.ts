@@ -13,6 +13,10 @@ import { validHttpsUrl, validTagText } from '../host/version.ts'
 export interface WireRow {
   readonly id: string
   readonly name: string
+  /** The plugin or feature that uses the upstream; display metadata only. */
+  readonly usedBy: string
+  /** The upstream package or repository the row tracks. */
+  readonly sourceLabel: string
   readonly group: InventoryRow['group']
   readonly shape: InventoryRow['shape']
   readonly state: RowState
@@ -20,6 +24,8 @@ export interface WireRow {
   readonly target: string | null
   /** The newest upstream value the check observed, independent of the target. */
   readonly latest: string | null
+  /** True when `latest` is a prerelease chosen because no stable release exists. */
+  readonly latestPrerelease: boolean
   readonly detail: string
   readonly releaseAvailable: boolean
   readonly releaseUrl: string | null
@@ -142,6 +148,17 @@ function decodeRow(value: unknown): WireRow | undefined {
   ) {
     return undefined
   }
+  const usedBy = stringValue(value.usedBy)
+  const sourceLabel = stringValue(value.sourceLabel)
+  if (
+    usedBy === undefined ||
+    usedBy.trim() === '' ||
+    sourceLabel === undefined ||
+    sourceLabel.trim() === '' ||
+    typeof value.latestPrerelease !== 'boolean'
+  ) {
+    return undefined
+  }
   if (releaseUrl !== null && !validHttpsUrl(releaseUrl)) return undefined
   const detail = stringValue(value.detail)
   const risk = stringValue(value.risk)
@@ -165,12 +182,15 @@ function decodeRow(value: unknown): WireRow | undefined {
   return {
     id,
     name,
+    usedBy,
+    sourceLabel,
     group: group as InventoryRow['group'],
     shape: rowShape,
     state: state as RowState,
     current,
     target,
     latest,
+    latestPrerelease: value.latestPrerelease,
     detail,
     releaseAvailable: value.releaseAvailable,
     releaseUrl,
