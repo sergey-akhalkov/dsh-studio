@@ -8,6 +8,7 @@ export function row(
 ): InventoryRow {
   return {
     name: overrides.id,
+    usedBy: overrides.id,
     group:
       overrides.shape === 'range'
         ? 'engine'

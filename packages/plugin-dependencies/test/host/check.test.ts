@@ -158,6 +158,98 @@ describe('release rows', () => {
   })
 })
 
+describe('stable-first latest', () => {
+  it('prefers the highest stable release over a newer prerelease', async () => {
+    const { outcome } = await check([library], {
+      [GITHUB_RELEASES]: [
+        { tag_name: 'v2.0.0-rc.1', html_url: 'https://github.com/o/r/releases/tag/v2.0.0-rc.1' },
+        { tag_name: 'v1.16.0', html_url: 'https://github.com/o/r/releases/tag/v1.16.0' },
+      ],
+    })
+    const result = resultFor(outcome, 'library')
+    expect(result.state).toBe('update')
+    expect(result.target).toBe('1.16.0')
+    expect(result.latest).toBe('1.16.0')
+    expect(result.latestPrerelease).toBe(false)
+  })
+
+  it('uses and marks the newest prerelease when no stable release exists', async () => {
+    const preview = row({
+      id: 'preview',
+      shape: 'release',
+      pinned: '1.0.0-rc.1',
+      source: { kind: 'npm', package: 'preview' },
+    })
+    const { outcome } = await check([preview], {
+      'https://registry.npmjs.org/preview': {
+        versions: { '1.0.0-rc.1': {}, '1.0.0-rc.2': {} },
+      },
+    })
+    const result = resultFor(outcome, 'preview')
+    expect(result.state).toBe('update')
+    expect(result.target).toBe('1.0.0-rc.2')
+    expect(result.latest).toBe('1.0.0-rc.2')
+    expect(result.latestPrerelease).toBe(true)
+  })
+
+  it('creates no update or decision from a prerelease while a stable exists', async () => {
+    const { outcome } = await check([library], {
+      [GITHUB_RELEASES]: [
+        { tag_name: 'v2.0.0-rc.1', html_url: 'https://github.com/o/r/releases/tag/v2.0.0-rc.1' },
+        { tag_name: 'v1.15.0', html_url: 'https://github.com/o/r/releases/tag/v1.15.0' },
+      ],
+    })
+    const result = resultFor(outcome, 'library')
+    expect(result.state).toBe('current')
+    expect(result.latest).toBe('1.15.0')
+    expect(result.latestPrerelease).toBe(false)
+  })
+
+  it('keeps the fork working when upstream publishes only prereleases', async () => {
+    const fork = row({
+      id: 'fork',
+      shape: 'fork',
+      pinned: '0.2.1-rc.3',
+      source: { kind: 'npm', package: '@deepseek-ai/dsh-subagent-codex' },
+      fork: {
+        upstream: '@deepseek-ai/dsh-subagent-codex',
+        notice: 'packages/plugin-codex-subagent/NOTICE',
+        bundled: [{ package: '@openai/codex', version: '0.170.0' }],
+      },
+    })
+    const { outcome } = await check([fork], {
+      'https://registry.npmjs.org/@deepseek-ai%2Fdsh-subagent-codex': {
+        versions: { '0.2.1-rc.3': {}, '0.3.0-rc.1': {} },
+      },
+    })
+    const result = resultFor(outcome, 'fork')
+    expect(result.state).toBe('update')
+    expect(result.target).toBe('0.3.0-rc.1')
+    expect(result.latestPrerelease).toBe(true)
+  })
+
+  it('marks a prerelease release tag on a commit row without changing publication order', async () => {
+    const design = row({
+      id: 'design',
+      shape: 'commit',
+      pinned: PIN,
+      source: { kind: 'github', repository: 'o/r' },
+    })
+    const tag = 'v2.0.0-rc.1'
+    const { outcome } = await check([design], {
+      [GITHUB_RELEASES]: [{ tag_name: tag, html_url: 'https://github.com/o/r/releases/tag/x' }],
+      [`https://api.github.com/repos/o/r/git/ref/tags/${tag}`]: {
+        object: { type: 'commit', sha: COMMIT },
+      },
+      [`https://api.github.com/repos/o/r/compare/${PIN}...${COMMIT}`]: { status: 'ahead' },
+    })
+    const result = resultFor(outcome, 'design')
+    expect(result.state).toBe('update')
+    expect(result.latest).toBe(tag)
+    expect(result.latestPrerelease).toBe(true)
+  })
+})
+
 describe('commit rows', () => {
   const design = row({
     id: 'design',

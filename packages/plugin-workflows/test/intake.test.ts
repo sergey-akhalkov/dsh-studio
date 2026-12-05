@@ -338,6 +338,13 @@ describe('change-intake engine', () => {
       exitCode: 0,
       foreground: true,
     })
+    shellResults.push({
+      callId: 'check-2',
+      command: 'pnpm design:mockups:check auth',
+      at: 3_001,
+      exitCode: 0,
+      foreground: true,
+    })
     const finished = await advance()
     run = finished.run
     expect(finished.completed).toBe(true)

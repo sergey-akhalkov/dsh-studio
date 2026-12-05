@@ -7,12 +7,15 @@ function validRow(overrides: Record<string, unknown> = {}) {
   return {
     id: 'library',
     name: 'Library',
+    usedBy: 'Hindsight',
+    sourceLabel: '@scope/library',
     group: 'bundled',
     shape: 'release',
     state: 'update',
     current: '1.0.0',
     target: '1.1.0',
     latest: '1.1.0',
+    latestPrerelease: false,
     detail: 'Update.',
     releaseAvailable: true,
     releaseUrl: 'https://example.test/release',
@@ -122,6 +125,30 @@ describe('list payload decoder', () => {
     expect(decoded?.rows[0]?.latest).toBe('v1.17.0')
     expect(
       decodeSnapshot(payload([validRow({ shape: 'presence', current: null, latest: '1.0.0' })])),
+    ).toBeUndefined()
+  })
+
+  it('decodes usedBy, the source label, and the latest prerelease flag', () => {
+    const decoded = decodeSnapshot(
+      payload([
+        validRow({
+          usedBy: 'OpenSpec',
+          sourceLabel: 'Fission-AI/OpenSpec',
+          latestPrerelease: true,
+        }),
+      ]),
+    )
+    expect(decoded?.rows[0]?.usedBy).toBe('OpenSpec')
+    expect(decoded?.rows[0]?.sourceLabel).toBe('Fission-AI/OpenSpec')
+    expect(decoded?.rows[0]?.latestPrerelease).toBe(true)
+  })
+
+  it('rejects a row without a usedBy, source label, or latest prerelease flag', () => {
+    expect(decodeSnapshot(payload([{ ...validRow(), usedBy: undefined }]))).toBeUndefined()
+    expect(decodeSnapshot(payload([validRow({ usedBy: '  ' })]))).toBeUndefined()
+    expect(decodeSnapshot(payload([{ ...validRow(), sourceLabel: undefined }]))).toBeUndefined()
+    expect(
+      decodeSnapshot(payload([{ ...validRow(), latestPrerelease: undefined }])),
     ).toBeUndefined()
   })
 

@@ -26,6 +26,10 @@ export interface FetchRoute {
 /** One row as the page receives it: the check result plus the bundled row detail. */
 export interface WireRow extends CheckRow {
   readonly name: string
+  /** The plugin or feature that uses the upstream; display metadata only. */
+  readonly usedBy: string
+  /** The upstream package or repository the row tracks, for the name cell and the detail. */
+  readonly sourceLabel: string
   readonly group: InventoryRow['group']
   readonly shape: InventoryRow['shape']
   readonly range: string | null
@@ -88,11 +92,18 @@ function fallbackRow(row: InventoryRow): CheckRow {
     current: row.pinned,
     target: null,
     latest: null,
+    latestPrerelease: false,
     detail: 'The check did not complete; retry when its source is reachable.',
     releaseAvailable: false,
     releaseUrl: sourceLink(row) ?? null,
     presence: null,
   }
+}
+
+function sourceLabel(row: InventoryRow): string {
+  if (row.source.kind === 'npm' || row.source.kind === 'pypi') return row.source.package
+  if (row.source.kind === 'github') return row.source.repository
+  return 'nodejs.org'
 }
 
 function safeLink(candidate: string | null | undefined, row: InventoryRow): string | null {
@@ -116,11 +127,15 @@ function wireRows(inventory: Inventory, outcome: CheckOutcome | undefined): Wire
   const results = new Map((outcome?.rows ?? []).map((row) => [row.id, row]))
   return inventory.rows.map((row) => {
     const result = results.get(row.id) ?? fallbackRow(row)
+    const latest = safeLatest(result.latest, row.shape)
     return {
       ...result,
-      latest: safeLatest(result.latest, row.shape),
+      latest,
+      latestPrerelease: latest !== null && result.latestPrerelease,
       releaseUrl: safeLink(result.releaseUrl, row),
       name: row.name,
+      usedBy: row.usedBy,
+      sourceLabel: sourceLabel(row),
       group: row.group,
       shape: row.shape,
       range: row.range ?? null,

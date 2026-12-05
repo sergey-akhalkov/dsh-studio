@@ -55,6 +55,8 @@ export interface Update {
 export interface InventoryRow {
   readonly id: string
   readonly name: string
+  /** The plugin or feature that uses the upstream; display metadata, never the pin authority. */
+  readonly usedBy: string
   readonly group: RowGroup
   readonly shape: RowShape
   /** The installed/pinned value, or null when nothing is pinned. */
@@ -213,6 +215,7 @@ function readRow(value: unknown, index: number): InventoryRow {
     [
       'id',
       'name',
+      'usedBy',
       'group',
       'shape',
       'pinned',
@@ -299,6 +302,7 @@ function readRow(value: unknown, index: number): InventoryRow {
   return {
     id,
     name: text(value.name, `${at}.name`),
+    usedBy: text(value.usedBy, `${at}.usedBy`),
     group: group as RowGroup,
     shape,
     pinned,

@@ -123,21 +123,29 @@ describe('OpenSpec workflow contribution', () => {
       path: '.dsh/workflows/records/spec-review/{name}/spec.json',
       digest: 'current',
     })
-    // The spec step accepts a delta spec or the skip_specs marker, and still
-    // requires the CLI's strict validation.
+    // The spec step accepts a delta spec or the skip_specs marker, requires the
+    // CLI's strict validation, and captures an owner-approved mockup when one is
+    // recorded (the check itself passes when none is).
     const specStep = definition.steps.find((entry) => entry.id === 'spec')
     expect(specStep?.prompt).toContain('skip_specs: true')
+    expect(specStep?.prompt).toContain('mockups/README.md')
+    expect(specStep?.prompt).toContain('pnpm design:mockups:check {name}')
     expect(specStep?.evidence?.items?.map((item) => item.kind)).toEqual([
       'file',
       'file',
       'file',
       'spec',
       'check',
+      'check',
     ])
     expect(specStep?.evidence?.items?.[3]).toEqual({ kind: 'spec' })
     expect(specStep?.evidence?.items?.[4]).toEqual({
       kind: 'check',
       command: 'openspec validate {name} --strict',
+    })
+    expect(specStep?.evidence?.items?.[5]).toEqual({
+      kind: 'check',
+      command: 'pnpm design:mockups:check {name}',
     })
     expect(definition.trigger.match).toEqual({
       tool: 'shell',

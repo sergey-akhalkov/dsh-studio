@@ -25,8 +25,8 @@ to "fix" an install: it destroys every session;
 - PowerShell 5.1 or newer (PowerShell 7 recommended).
 - Network access to GitHub and the plugin registry.
 - A DSH version inside the supported `enginesDsh` window in [`dsh.json`](../dsh.json); the
-  installer refuses anything outside it before changing anything. The **Dependencies** page reports
-  the installed version against that window.
+  installer refuses anything outside it before changing anything. The **Dependencies** right-sidebar
+  tab reports the installed version against that window.
 - `uv` on `PATH` for the local Hindsight runtime. When it is missing, the installer warns and skips
   only that phase; the setup does not install system tools.
 - A DeepSeek API key for Hindsight: `DEEPSEEK_API_KEY`, `%USERPROFILE%\.hindsight\deepseek.key`, an
@@ -34,7 +34,7 @@ to "fix" an install: it destroys every session;
 
 The one authoritative list of dependency pins and documented prerequisites is
 [`packages/plugin-dependencies/dependencies.yml`](../packages/plugin-dependencies/dependencies.yml).
-The **Dependencies** page in Settings reports each row against upstream; this page keeps the
+The **Dependencies** right-sidebar tab reports each row against upstream; this page keeps the
 per-tool prerequisite instructions below and does not restate the pins.
 
 ## One command

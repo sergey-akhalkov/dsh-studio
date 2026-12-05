@@ -6,7 +6,7 @@
  */
 import { resolvePresence } from './presence.js';
 import { compareCommits, githubReleases, githubReleaseTags, nodeReleases, npmReleases, pypiReleases, RowBudget, releaseLink, SourceError, sourceLink, tagCommit, } from './sources.js';
-import { compareVersions, normalizeRange, parseVersion, rangePosition, satisfiesRange, validTagText, } from './version.js';
+import { compareVersions, isPrerelease, normalizeRange, parseVersion, rangePosition, satisfiesRange, validTagText, } from './version.js';
 function sameMajorWindow(pinned) {
     return {
         floor: { operator: '>=', version: pinned },
@@ -17,16 +17,29 @@ function sameMajorWindow(pinned) {
         },
     };
 }
+/**
+ * The checked newest value: the highest stable release, otherwise the highest
+ * prerelease (marked). Used by every version source except commit rows, whose
+ * publication order is their own rule.
+ */
 function newestFrom(releases) {
-    let found;
+    let stable;
+    let prerelease;
     for (const release of releases) {
         const version = parseVersion(release.version);
         if (version === undefined)
             continue;
-        if (found === undefined || compareVersions(version, found.version) > 0)
-            found = { release, version };
+        const entry = { release, version, prerelease: isPrerelease(version) };
+        if (entry.prerelease) {
+            if (prerelease === undefined || compareVersions(version, prerelease.version) > 0) {
+                prerelease = entry;
+            }
+        }
+        else if (stable === undefined || compareVersions(version, stable.version) > 0) {
+            stable = entry;
+        }
     }
-    return found;
+    return stable ?? prerelease;
 }
 function newestAdmissible(releases, range, includePrerelease) {
     if (range === undefined)
@@ -40,6 +53,10 @@ function newestAdmissible(releases, range, includePrerelease) {
             found = { release, version };
     }
     return found;
+}
+function tagPrerelease(tag) {
+    const version = parseVersion(tag.startsWith('v') ? tag.slice(1) : tag);
+    return version !== undefined && isPrerelease(version);
 }
 async function releasesFor(row, budget) {
     if (row.source.kind === 'npm')
@@ -58,6 +75,7 @@ function failureRow(row, error, presence = null) {
         current: row.pinned,
         target: null,
         latest: null,
+        latestPrerelease: false,
         detail: `Could not check ${row.name}: ${message}. Retry when the source is reachable.`,
         releaseAvailable: false,
         releaseUrl: sourceLink(row) ?? null,
@@ -82,6 +100,7 @@ async function evaluateRelease(row, budget, presence) {
             current: null,
             target: null,
             latest: null,
+            latestPrerelease: false,
             detail: 'Nothing is pinned, so there is no target to compare; record a version first.',
             releaseAvailable: true,
             releaseUrl: sourceLink(row) ?? null,
@@ -107,6 +126,7 @@ async function evaluateRelease(row, budget, presence) {
         id: row.id,
         current: row.pinned,
         latest: newest.release.version,
+        latestPrerelease: newest.prerelease,
         releaseAvailable: true,
         releaseUrl: releaseLink(row, newest.release),
         presence,
@@ -147,6 +167,7 @@ async function evaluateRange(row, budget, runtimes, presence) {
             current: running ?? null,
             target: null,
             latest: null,
+            latestPrerelease: false,
             detail: `The running ${row.runtime ?? 'runtime'} version could not be read.`,
             releaseAvailable: false,
             releaseUrl: null,
@@ -161,6 +182,7 @@ async function evaluateRange(row, budget, runtimes, presence) {
             current: running,
             target: null,
             latest: null,
+            latestPrerelease: false,
             detail: 'The declared range or the running version is not a version this evaluator accepts.',
             releaseAvailable: false,
             releaseUrl: null,
@@ -171,6 +193,7 @@ async function evaluateRange(row, budget, runtimes, presence) {
     let releaseUrl = sourceLink(row) ?? null;
     let information = '';
     let latest = null;
+    let latestPrerelease = false;
     try {
         const releases = await releasesFor(row, new RowBudget(budget, 1));
         const normalized = normalizeRange(range);
@@ -180,6 +203,7 @@ async function evaluateRange(row, budget, runtimes, presence) {
             throw new SourceError('the source answered with no usable version');
         releaseAvailable = true;
         latest = newest.release.version;
+        latestPrerelease = newest.prerelease;
         if (inside !== undefined) {
             information =
                 position === 'inside'
@@ -205,6 +229,7 @@ async function evaluateRange(row, budget, runtimes, presence) {
             current: running,
             target: null,
             latest,
+            latestPrerelease,
             detail: `Running ${running} is inside ${range}.${information}`,
             releaseAvailable,
             releaseUrl,
@@ -217,6 +242,7 @@ async function evaluateRange(row, budget, runtimes, presence) {
         current: running,
         target: null,
         latest,
+        latestPrerelease,
         detail: `Running ${running} is outside ${range}; install a supported runtime.${information}`,
         releaseAvailable,
         releaseUrl,
@@ -241,6 +267,7 @@ async function evaluateFork(row, budget, presence) {
         id: row.id,
         current: row.pinned,
         latest: newest.release.version,
+        latestPrerelease: newest.prerelease,
         releaseAvailable: true,
         releaseUrl: releaseLink(row, newest.release),
         presence,
@@ -285,6 +312,7 @@ async function evaluateCommit(row, budget, presence) {
             id: row.id,
             current: row.pinned,
             latest: resolved.tag,
+            latestPrerelease: tagPrerelease(resolved.tag),
             releaseAvailable: true,
             releaseUrl: newest.link,
             tag: resolved.tag,
@@ -319,6 +347,7 @@ async function evaluateCommit(row, budget, presence) {
         return {
             ...failureRow(row, error, presence),
             latest: newest.tag,
+            latestPrerelease: tagPrerelease(newest.tag),
             tag: newest.tag,
         };
     }
@@ -335,10 +364,11 @@ async function evaluatePresence(row, environment, deadline) {
             current: null,
             target: null,
             latest: null,
+            latestPrerelease: false,
             detail: `Installed at ${result.path ?? spec.command}.`,
             releaseAvailable: true,
             releaseUrl: sourceLink(row) ?? null,
-            presence: null,
+            presence: result,
         };
     }
     if (result.state === 'could-not-check') {
@@ -348,10 +378,11 @@ async function evaluatePresence(row, environment, deadline) {
             current: null,
             target: null,
             latest: null,
+            latestPrerelease: false,
             detail: 'A declared location could not be read, so absence is not proven. Retry the check.',
             releaseAvailable: false,
             releaseUrl: sourceLink(row) ?? null,
-            presence: null,
+            presence: result,
         };
     }
     return {
@@ -360,10 +391,11 @@ async function evaluatePresence(row, environment, deadline) {
         current: null,
         target: null,
         latest: null,
+        latestPrerelease: false,
         detail: `Not found at any declared location; install ${spec.command} and retry.`,
         releaseAvailable: true,
         releaseUrl: sourceLink(row) ?? null,
-        presence: null,
+        presence: result,
     };
 }
 async function evaluateRow(row, options, presence) {
@@ -398,6 +430,7 @@ function rangeDeadlineRow(row, runtimes, presence) {
         current: running,
         target: null,
         latest: null,
+        latestPrerelease: false,
         detail: `Running ${running} is ${position === 'inside' ? 'inside' : 'outside'} ${range}. The release source is unavailable.`,
         releaseAvailable: false,
         releaseUrl: sourceLink(row) ?? null,

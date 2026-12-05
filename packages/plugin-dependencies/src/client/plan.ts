@@ -1,13 +1,13 @@
 /**
- * Navigation, selection, and plan helpers. Everything here is pure so the page
- * and the acceptance test see one deterministic decision about what is
+ * Table, Environment, selection, and prompt helpers. Everything here is pure so
+ * the page and the acceptance test see one deterministic decision about what is
  * selectable and what text the handoff carries.
  */
 
-import { validHttpsUrl, validVersionText } from '../host/version.ts'
-import type { WireRow, WireSnapshot } from './wire.ts'
+import { validVersionText } from '../host/version.ts'
+import type { WireRow } from './wire.ts'
 
-/** The page's four decision groups, in render order. */
+/** The table's four decision groups, in render order. */
 export const GROUPS = ['updates', 'current', 'attention', 'unchecked'] as const
 
 /** Locale keys for each group heading. */
@@ -48,17 +48,19 @@ export const STATE_LABEL = {
   'could-not-check': 'state.couldNotCheck',
 } as const
 
-/** Count of selectable rows in a decoded snapshot. */
-export function updateCount(snapshot: WireSnapshot | null): number {
-  if (snapshot === null) return 0
-  return snapshot.rows.filter(isSelectable).length
+/** True for the rows that carry a versioned current/target pair in the table. */
+export function isTableRow(row: WireRow): boolean {
+  return row.shape !== 'range' && row.shape !== 'presence'
 }
 
-/** The navigation label's text: the last completed check's count or its absence. */
-export function navLabel(snapshot: WireSnapshot | null): string {
-  if (snapshot === null || snapshot.checkedAt === null) return 'Dependencies · no check has run'
-  const count = updateCount(snapshot)
-  return `Dependencies · ${String(count)} ${count === 1 ? 'update' : 'updates'}`
+/** The table rows in snapshot order; range and presence rows belong to the Environment. */
+export function tableRows(rows: readonly WireRow[]): readonly WireRow[] {
+  return rows.filter(isTableRow)
+}
+
+/** The Environment rows in snapshot order, reported and never selected. */
+export function environmentRows(rows: readonly WireRow[]): readonly WireRow[] {
+  return rows.filter((row) => row.shape === 'range' || row.shape === 'presence')
 }
 
 /** Rows grouped by decision for rendering, in the fixed group order, without empty groups. */
@@ -85,11 +87,9 @@ export function valuesValid(row: WireRow): boolean {
   return validVersionText(row.current) && validVersionText(row.target)
 }
 
-/** True when the row can be selected for the update plan. */
+/** True when the row can be selected for the update prompt. */
 export function isSelectable(row: WireRow): boolean {
-  return (
-    row.shape !== 'range' && row.shape !== 'presence' && row.state === 'update' && valuesValid(row)
-  )
+  return isTableRow(row) && row.state === 'update' && valuesValid(row)
 }
 
 /** The default selection: every selectable row. */
@@ -122,23 +122,15 @@ export function announcedCount(selection: ReadonlySet<string>): number {
   return selection.size
 }
 
-/** The primary action's label. */
-export function primaryLabel(count: number): string {
-  return `Review and hand off ${String(count)} ${count === 1 ? 'update' : 'updates'}`
+/** The new table's primary action label. */
+export function exploreLabel(count: number): string {
+  if (count === 0) return 'Explore updates'
+  return `Explore ${String(count)} ${count === 1 ? 'update' : 'updates'}`
 }
 
-/** One selected row's deterministic plan entry. */
-export interface PlanLine {
-  readonly id: string
-  readonly group: 'repository' | 'machine'
-  readonly text: string
-}
-
-/** The rendered handoff. */
-export interface UpdatePlan {
-  readonly text: string
-  readonly lines: readonly PlanLine[]
-  readonly count: number
+/** The short commit form: the first seven hex characters. */
+export function shortCommit(value: string): string {
+  return value.slice(0, 7)
 }
 
 /**
@@ -160,8 +152,8 @@ export function refreshStep(row: WireRow, step: string): string {
 
 /**
  * The follow-ups that can be printed: a step needing a target or range the check
- * did not produce is withheld, so no incomplete command reaches the plan or the
- * row disclosure.
+ * did not produce is withheld, so no incomplete command reaches the row
+ * disclosure.
  */
 export function followUpsFor(row: WireRow): readonly string[] {
   return row.update.followUp.filter(
@@ -173,58 +165,39 @@ export function followUpsFor(row: WireRow): readonly string[] {
   )
 }
 
-function lineFor(row: WireRow): PlanLine {
-  const action = row.update.class === 'edit' ? 'Edit' : 'Run'
-  const link =
-    row.releaseUrl !== null && validHttpsUrl(row.releaseUrl) ? `\n  Release: ${row.releaseUrl}` : ''
-  const command = refreshCommand(row) ?? 'No concrete command: the check produced no target.'
-  // The inventory pin is part of every refresh: the owning document and the row
-  // must agree before the regenerated output can pass `validate:repo`.
-  const followUps = followUpsFor(row)
-  const steps =
-    followUps.length === 0
-      ? ''
-      : `\n  Follow-up:\n${followUps.map((step) => `  - ${refreshStep(row, step)}`).join('\n')}`
-  return {
-    id: row.id,
-    group: row.update.class === 'machine' ? 'machine' : 'repository',
-    text: `- ${row.name}: ${row.current ?? ''} -> ${row.target ?? ''}\n  ${action}: ${command}\n  Owner: ${row.owner.document}${steps}${link}`,
-  }
+/** The prompt and its selected-row count. */
+export interface ExplorePrompt {
+  readonly text: string
+  readonly count: number
+}
+
+function promptValue(row: WireRow, value: string): string {
+  return row.shape === 'commit' ? `commit ${shortCommit(value)}` : value
 }
 
 /**
- * Build the one ordered plan. Selected rows are sorted by id, repository work
- * before machine work, and every value is validated before it can enter the
- * text; an invalid row is dropped rather than printed.
+ * Build the one `/openspec-explore` prompt for the selected update rows in
+ * snapshot order. Values were validated by the selection predicates before they
+ * can enter the text.
  */
-export function updatePlan(rows: readonly WireRow[], selection: ReadonlySet<string>): UpdatePlan {
-  const selected = rows
-    .filter((row) => selection.has(row.id) && isSelectable(row))
-    .sort((left, right) => left.id.localeCompare(right.id))
-  const lines = selected.map(lineFor)
-  const repository = lines.filter((line) => line.group === 'repository')
-  const machine = lines.filter((line) => line.group === 'machine')
-  const sections = [
-    'Repository work',
-    repository.length === 0
-      ? '- No repository work selected.'
-      : repository.map((line) => line.text).join('\n'),
-    'Machine work',
-    machine.length === 0
-      ? '- No machine work selected.'
-      : machine.map((line) => line.text).join('\n'),
-  ]
+export function explorePrompt(
+  rows: readonly WireRow[],
+  selection: ReadonlySet<string>,
+): ExplorePrompt {
+  const selected = rows.filter((row) => selection.has(row.id) && isSelectable(row))
+  const lines = selected.map((row) => {
+    const latest = row.latest !== null && row.latest !== row.target ? ` (latest ${row.latest})` : ''
+    const current = promptValue(row, row.current ?? '')
+    const target = promptValue(row, row.target ?? '')
+    return `- ${row.name} ${current} -> ${target}${latest} — used by ${row.usedBy}`
+  })
   const text = [
-    `Update plan: ${String(selected.length)} selected ${selected.length === 1 ? 'update' : 'updates'}.`,
+    '/openspec-explore Review these dependency updates for dsh-studio before any change:',
+    ...lines,
     '',
-    ...sections,
-    '',
-    'This handoff installs nothing and writes no pin.',
-    'A global install needs an application restart after the update is installed.',
-    'Every bundled pin becomes current only after the release carrying it is installed.',
-    '',
+    'For each: what changed, compatibility and risk, the files to touch, and the checks to run. Discuss the plan with me first; do not edit files or create a change yet.',
   ].join('\n')
-  return { text, lines, count: selected.length }
+  return { text, count: selected.length }
 }
 
 /** The decision-row assessment draft; undefined when the checked latest value is not display-safe. */

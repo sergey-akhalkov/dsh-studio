@@ -117,6 +117,7 @@ function readRow(value, index) {
     onlyKeys(value, [
         'id',
         'name',
+        'usedBy',
         'group',
         'shape',
         'pinned',
@@ -203,6 +204,7 @@ function readRow(value, index) {
     return {
         id,
         name: text(value.name, `${at}.name`),
+        usedBy: text(value.usedBy, `${at}.usedBy`),
         group: group,
         shape,
         pinned,

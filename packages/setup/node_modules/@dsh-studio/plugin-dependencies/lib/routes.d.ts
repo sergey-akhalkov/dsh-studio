@@ -20,6 +20,10 @@ export interface FetchRoute {
 /** One row as the page receives it: the check result plus the bundled row detail. */
 export interface WireRow extends CheckRow {
     readonly name: string;
+    /** The plugin or feature that uses the upstream; display metadata only. */
+    readonly usedBy: string;
+    /** The upstream package or repository the row tracks, for the name cell and the detail. */
+    readonly sourceLabel: string;
     readonly group: InventoryRow['group'];
     readonly shape: InventoryRow['shape'];
     readonly range: string | null;

@@ -7881,6 +7881,32 @@ describe('intake runtime', () => {
       (await runs.readAuthenticatedRun(workspace, 'run-spec-check', auth))?.steps.find(
         (step) => step.id === 'spec',
       )?.state
+    // The intake spec step also requires the mockup-capture check; a change
+    // without a mockup still runs and passes it.
+    await host.emit(
+      'tools/result',
+      {
+        agent: host.agent,
+        name: 'pwsh',
+        callId: 'check-mockups',
+        arguments: { command: 'pnpm design:mockups:check auth' },
+      },
+      {
+        isError: false,
+        content: [],
+        value: {
+          kind: 'foreground',
+          cwd: workspace,
+          exitCode: 0,
+          signal: null,
+          timedOut: false,
+          aborted: false,
+          timeoutMs: 120_000,
+          stdout: { text: '', truncated: false },
+          stderr: { text: '', truncated: false },
+        },
+      },
+    )
     await canonical('check-fail', { exitCode: 1 })
     await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
     expect(await specState()).toBe('open')
@@ -8246,6 +8272,30 @@ describe('intake end-to-end in a fake host', () => {
         name: 'pwsh',
         callId: 'validate-e2e',
         arguments: { command: 'openspec validate auth --strict' },
+      },
+      {
+        isError: false,
+        content: [],
+        value: {
+          kind: 'foreground',
+          cwd: workspace,
+          exitCode: 0,
+          signal: null,
+          timedOut: false,
+          aborted: false,
+          timeoutMs: 120_000,
+          stdout: { text: '', truncated: false },
+          stderr: { text: '', truncated: false },
+        },
+      },
+    )
+    await fresh.emit(
+      'tools/result',
+      {
+        agent: fresh.agent,
+        name: 'pwsh',
+        callId: 'mockups-e2e',
+        arguments: { command: 'pnpm design:mockups:check auth' },
       },
       {
         isError: false,
@@ -9778,6 +9828,7 @@ describe('workflows tool live wiring', () => {
       )
     await shell('call-create', 'openspec new change auth')
     await shell('call-validate', 'openspec validate auth --strict')
+    await shell('call-mockups', 'pnpm design:mockups:check auth')
     const evidence = (stepId: string, kind: string, ref: string): Promise<{ text: string }> =>
       tool.execute(
         { action: 'evidence', runId: 'run-tool-evidence', stepId, evidence: { kind, ref } },

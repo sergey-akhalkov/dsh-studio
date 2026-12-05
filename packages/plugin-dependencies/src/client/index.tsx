@@ -1,54 +1,72 @@
 /**
- * Dependencies Client half: the root-scoped `settings.section` page and the
- * navigation icon. The registration starts the once-per-run check; the page
- * shares it. No session or workspace is required to render.
+ * Dependencies Client half: one session-scoped right-sidebar tab. The client
+ * registration starts the once-per-run check; the tab body shares it and hands
+ * one `/openspec-explore` prompt to the live session. No pin is written and
+ * nothing is installed from here.
  */
 
 import type { ReactNode } from 'react'
+import { useSyncExternalStore } from 'react'
 import { validVersionText } from '../host/version.ts'
-import { type ComposerHandoff, createHandoff, createHandoffSource } from './handoff.ts'
-import type { Translate } from './page.tsx'
-import { DependenciesIcon, DependenciesPage } from './page.tsx'
-import { navLabel } from './plan.ts'
-import { createDependenciesStore, type SnapshotRequest } from './store.ts'
+import {
+  type ComposerHandoff,
+  createHandoff,
+  createHandoffSource,
+  type HandoffSource,
+} from './handoff.ts'
+import { DependenciesView, type Translate } from './page.tsx'
+import { createDependenciesStore, type DependenciesStore, type SnapshotRequest } from './store.ts'
 
-/** Client services the registration needs. */
-export const inject = ['slots', 'locale']
+/** Client services the tab needs; a host without the right-sidebar stays inert. */
+export const inject = ['sidebarRightTabs', 'slots', 'locale']
 
-/** The section key, matching the generated row id's suffix. */
-export const SECTION_ID = 'dsh-studio-dependencies'
+/** The panel id shared by the tab type and its body slot. */
+export const DEPENDENCIES_ID = '@dsh-studio/plugin-dependencies/panel'
+
+/** The tab kind and root address the guide, the command, and `canOpen` use. */
+export const DEPENDENCIES_KIND = 'dependencies'
+export const ROOT_ADDRESS = 'sidebar://dependencies'
 
 /** Document-relative list route; relative so the Web and desktop shells agree. */
 const LIST_PATH = 'api/plugins/dsh-studio-dependencies/list'
 
 const NS = 'dsh-studio-dependencies'
 
-const EN: Record<string, string> = {
+/** The English dictionary; exported so the locale test can assert the keys. */
+export const EN: Record<string, string> = {
   title: 'Dependencies',
-  purpose:
-    "Review the setup's upstream pins and hand one ordered update plan to the current session. Nothing is installed here.",
+  purpose: 'Every third-party upstream this setup pins, and the newest release upstream publishes.',
+  'guide.title': 'Dependencies',
+  'guide.description':
+    'Upstream pins, the newest release, and the Environment that runs this setup.',
   'meta.noCheck': 'No check has run in this application run.',
-  'meta.checkedAt': 'Last check: {time}',
+  'meta.checked': 'Checked {time}',
+  'meta.updateOne': '1 update',
+  'meta.updates': '{count} updates',
+  'meta.uncheckedOne': "1 couldn't be checked",
+  'meta.unchecked': "{count} couldn't be checked",
   'meta.previous': 'Previous successful check: {time}',
   'action.check': 'Check now',
   'action.checking': 'Checking…',
   'action.retry': 'Retry check',
-  'action.selectAll': 'Select all eligible',
-  'group.updatesReady': 'Updates ready',
+  'table.selectAll': 'Select all updates',
+  'table.name': 'Dependency',
+  'table.usedBy': 'Used by',
+  'table.current': 'Current',
+  'table.latest': 'Latest',
+  'table.status': 'Status',
+  'group.updatesReady': 'Updates available',
   'group.upToDate': 'Up to date',
   'group.needsAttention': 'Needs attention',
   'group.couldNotCheck': 'Could not check',
-  'group.bundled': 'Bundled assets and pins',
-  'group.runtime': 'Runtime prerequisites',
-  'group.engine': 'Engine and toolchain',
   'state.current': 'Current',
-  'state.update': 'Update available',
-  'state.decision': 'Needs a decision',
+  'state.update': 'Update',
+  'state.decision': 'Needs decision',
   'state.unpinned': 'Not pinned',
   'state.installed': 'Installed',
   'state.notInstalled': 'Not installed',
   'state.needsAttention': 'Needs attention',
-  'state.couldNotCheck': 'Could not check',
+  'state.couldNotCheck': "Couldn't check",
   'state.loading': 'Checking the declared source for each row.',
   'state.loadingNext': 'The first check runs automatically; no action is needed.',
   'state.rechecking':
@@ -63,34 +81,32 @@ const EN: Record<string, string> = {
     'Every source could not be reached. The affected rows are unknown; retry the check.',
   'state.attemptFailed':
     'The latest attempt did not complete; affected rows report could not check.',
-  'row.select': 'Select {name} for the update plan',
-  'row.unpinned': 'Not pinned',
-  'row.pinned': 'Pinned',
-  'row.running': 'Running',
-  'row.latest': 'Latest',
-  'row.latestUnavailable': 'Latest unavailable',
-  'row.targetLabel': 'Plan target',
-  'row.presence': 'Machine',
-  'row.notSelectable': 'Not selectable',
-  'row.assess': 'Ask the agent to assess this release',
+  'row.select': 'Select {name} for the update prompt',
+  'row.latestUnavailable': 'Unavailable',
+  'row.pre': 'Pre',
+  'row.preTitle': 'The newest release is a prerelease because no stable release exists.',
+  'row.assess': 'Ask about the newer release',
   'presence.installed': 'installed',
   'presence.installedAt': 'installed at {path}',
   'presence.notInstalled': 'not installed',
   'presence.unknown': 'could not check',
-  'reason.range': 'a runtime window is reported, not updated',
-  'reason.presence': 'a command is reported, not selected',
+  'reason.range': 'reported in the Environment, not updated here',
+  'reason.presence': 'reported in the Environment, not selected',
   'reason.current': 'it has no target',
   'reason.decision': 'a decision is required before it can be selected',
   'reason.unknown': 'the row could not be checked',
   'reason.unpinned': 'no version is pinned',
   'reason.notInstalled': 'the command is not installed',
   'reason.needsAttention': 'the running runtime is outside the supported window',
-  'reason.notSelectable': 'its shape or state does not enter the plan',
+  'reason.notSelectable': 'its shape or state does not enter the prompt',
   'reason.noCheck': 'Run the check first.',
   'reason.checking': 'Wait for the check to finish.',
   'reason.noSelection': 'Select at least one update.',
   'detail.result': 'Check result',
-  'detail.owner': 'Owner',
+  'detail.usedBy': 'Used by',
+  'detail.owner': 'Pin owner',
+  'detail.package': 'Package or repository',
+  'detail.presence': 'Machine',
   'detail.refresh': 'Refresh',
   'detail.refreshUnavailable': 'No concrete command: the check produced no target.',
   'detail.followUp': 'Then',
@@ -99,26 +115,28 @@ const EN: Record<string, string> = {
   'class.script': 'script',
   'class.edit': 'edit',
   'class.machine': 'machine',
-  'plan.preview': 'Current handoff plan',
-  'plan.copy': 'Copy plan',
-  'confirm.title': 'Confirm the update plan',
-  'confirm.assessTitle': 'Confirm the assessment request',
-  'confirm.assessWrite': 'Add assessment request to composer',
-  'confirm.occupied': 'The composer already holds text; the handoff will be added after it.',
-  'confirm.empty': 'The plan will be placed in the empty composer.',
-  'confirm.effects':
-    'Nothing is installed by this handoff. A global install needs an application restart after the update is installed.',
-  'confirm.cancel': 'Cancel',
-  'confirm.write': 'Add plan to composer',
-  'footer.selected': '{count} selected',
-  'handoff.done':
-    'The plan was added to the current session as one draft ({count} updates). Nothing was installed.',
-  'notice.noSelection': 'Select at least one update before handing off a plan.',
+  'env.title': 'Environment',
+  'env.note': 'reported, not updated · {count} missing',
+  'env.running': 'running {version}',
+  'env.window': 'window {range}',
+  'env.presencePath': 'presence · found at {path}',
+  'env.presenceFound': 'presence · found on this machine',
+  'env.presenceAbsent': 'presence · not found at the declared locations',
+  'env.presenceUnknown': 'presence · could not check the declared locations',
+  'prompt.title': 'Prompt',
+  'prompt.preview': 'Preview prompt',
+  'prompt.hide': 'Hide prompt',
+  'prompt.copy': 'Copy',
+  'prompt.empty': 'Select at least one update to generate the prompt.',
+  'footer.selected': '{selected} of {total} selected',
+  'footer.note': 'Nothing is installed from here.',
+  'notice.copied': 'The prompt was copied to the clipboard.',
+  'notice.copyUnavailable':
+    'The clipboard is not available in this host; select the prompt text and copy it.',
   'notice.assessUnavailable': 'This release cannot be assessed: its version is not display-safe.',
   'notice.assessWritten': 'The assessment request was added to the composer.',
-  'notice.copied': 'The update plan was copied to the clipboard.',
-  'notice.copyUnavailable':
-    'The clipboard is not available in this host; select the plan text instead.',
+  'handoff.added':
+    'Prompt added to the composer — review and send it. Nothing was installed; the release still has to be installed before a row turns current.',
 }
 
 interface ClientContext {
@@ -126,14 +144,24 @@ interface ClientContext {
   effect(callback: () => () => void): () => void
 }
 
+interface TabsFace {
+  register(definition: object): () => void
+}
+
 interface SlotsFace {
   inject(key: string, callback: () => () => void): () => void
-  register<TProps>(options: object, component: (props: TProps) => ReactNode): () => void
+  register(options: object, component: (props: TabBodyProps) => ReactNode): () => void
 }
 
 interface LocaleFace {
   register(namespace: string, locale: string, dictionary: Record<string, string>): () => void
   bind(namespace: string): Translate
+}
+
+/** Framework props a session-scoped tab body receives. */
+export interface TabBodyProps {
+  readonly t?: Translate
+  readonly sessionId: string
 }
 
 interface ModulesFace {
@@ -165,67 +193,87 @@ function defaultRequest(ctx: ClientContext): SnapshotRequest {
   }
 }
 
-/** Mount the settings section and its navigation icon. */
+/**
+ * The tab body over the shared store and availability source. It re-renders
+ * from `useSyncExternalStore`; selection and the prompt preview stay component
+ * state, so closing the tab resets them to the default all-updates selection.
+ */
+export function createTabBody(
+  store: DependenciesStore,
+  handoff: ComposerHandoff,
+  source: HandoffSource,
+  locale: LocaleFace,
+): (props: TabBodyProps) => ReactNode {
+  return function DependenciesTab(props) {
+    const snapshot = useSyncExternalStore(store.subscribe, store.getSnapshot)
+    const availability = useSyncExternalStore(source.subscribe, source.getSnapshot)
+    const t = props.t ?? locale.bind(NS)
+    return (
+      <DependenciesView
+        t={t}
+        snapshot={snapshot}
+        availability={availability}
+        handoff={handoff}
+        onCheck={() => {
+          void store.refresh()
+        }}
+      />
+    )
+  }
+}
+
+/**
+ * Start the once-per-run check and, when the right-sidebar services exist,
+ * register the locale, the tab type, the guide card, and the body.
+ * @param ctx - the client plugin context.
+ * @param options - the request seam used by tests.
+ */
 export function apply(
   ctx: ClientContext,
   options: { readonly request?: SnapshotRequest } = {},
 ): void {
+  // The check starts at registration even in a host without the right sidebar,
+  // so a profile that cannot show the tab still collects its snapshot.
+  const store = createDependenciesStore(options.request ?? defaultRequest(ctx))
+  void store.load()
+
+  const tabs = ctx.get('sidebarRightTabs') as TabsFace | undefined
   const slots = ctx.get('slots') as SlotsFace | undefined
   const locale = ctx.get('locale') as LocaleFace | undefined
-  if (slots === undefined || locale === undefined) return
+  if (tabs === undefined || slots === undefined || locale === undefined) return
+
   ctx.effect(() => locale.register(NS, 'en', EN))
-  const store = createDependenciesStore(options.request ?? defaultRequest(ctx))
-  const handoff: ComposerHandoff = createHandoff(ctx)
+  const handoff = createHandoff(ctx)
   const handoffSource = createHandoffSource(ctx, handoff)
   ctx.effect(() => () => {
     handoffSource.dispose()
   })
-  void store.load()
 
+  const t = locale.bind(NS)
   ctx.effect(() =>
-    slots.inject('settings.section.icon', () =>
-      slots.register(
-        { name: 'settings.section.icon', id: SECTION_ID, order: 17, locale: NS },
-        (props: { size: number }) => <DependenciesIcon size={props.size} />,
-      ),
-    ),
+    tabs.register({
+      id: DEPENDENCIES_ID,
+      kind: DEPENDENCIES_KIND,
+      patterns: [ROOT_ADDRESS],
+      priority: 'extension',
+      canOpen: (address: string) => address === ROOT_ADDRESS,
+      title: () => t('title'),
+      guide: [
+        {
+          id: 'open',
+          commandId: 'dependencies.panel',
+          order: 10,
+          title: () => t('guide.title'),
+          description: () => t('guide.description'),
+        },
+      ],
+    }),
   )
 
+  const Body = createTabBody(store, handoff, handoffSource, locale)
   ctx.effect(() =>
-    slots.inject('settings.section', () => {
-      let dispose: (() => void) | undefined
-      let label = navLabel(store.getSnapshot().data)
-      const mount = (): void => {
-        dispose = slots.register(
-          {
-            name: 'settings.section',
-            id: SECTION_ID,
-            order: 17,
-            label: () => navLabel(store.getSnapshot().data),
-            locale: NS,
-            inject: () => ({
-              hooks: { snapshot: store, handoffAvailability: handoffSource },
-              handoff,
-              check: () => {
-                void store.refresh()
-              },
-            }),
-          },
-          DependenciesPage,
-        )
-      }
-      mount()
-      const unsubscribe = store.subscribe(() => {
-        const next = navLabel(store.getSnapshot().data)
-        if (next === label) return
-        label = next
-        dispose?.()
-        mount()
-      })
-      return () => {
-        unsubscribe()
-        dispose?.()
-      }
-    }),
+    slots.inject('sidebar.right.pane.tab', () =>
+      slots.register({ name: 'sidebar.right.pane.tab', key: DEPENDENCIES_ID, locale: NS }, Body),
+    ),
   )
 }

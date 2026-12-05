@@ -126,8 +126,19 @@ describe('workflow definition schema', () => {
     expect(create?.evidence?.kind === 'all' ? create.evidence.items : []).toHaveLength(2)
     const spec = definition.steps.find((step) => step.id === 'spec')
     const specItems = spec?.evidence?.kind === 'all' ? spec.evidence.items : []
-    expect(specItems).toHaveLength(5)
-    expect(specItems.map((item) => item.kind)).toEqual(['file', 'file', 'file', 'spec', 'check'])
+    expect(specItems).toHaveLength(6)
+    expect(specItems.map((item) => item.kind)).toEqual([
+      'file',
+      'file',
+      'file',
+      'spec',
+      'check',
+      'check',
+    ])
+    expect(specItems[5]).toEqual({
+      kind: 'check',
+      command: 'pnpm design:mockups:check {name}',
+    })
     const review = definition.steps.find((step) => step.id === 'spec-review')
     expect(review?.executor).toBe('review')
     expect(review?.ownership).toBeUndefined()

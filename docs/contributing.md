@@ -281,6 +281,10 @@ third-party pins and documented prerequisites. `pnpm gen` embeds its parsed valu
 derived upstream has no row or a row disagrees with its owner. The inventory itself is not a source
 of truth: the lockfile, manifest, installer, NOTICE, or document named as each row's owner is.
 
+Every row also declares a non-empty `usedBy` label: the plugin or feature that consumes the upstream.
+It is display metadata for the table, the Environment, the prompt, and the row detail; it never
+replaces the owning document in the pin-agreement check.
+
 A row has one of five shapes, and only that shape's comparison is asked for:
 
 - `release`: newest published release inside the declared range (or the pinned major series when no

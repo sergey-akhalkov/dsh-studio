@@ -4,17 +4,19 @@ import {
   decisionDraft,
   decisionGroup,
   defaultSelection,
+  environmentRows,
+  exploreLabel,
+  explorePrompt,
   groupedRows,
   isSelectable,
-  navLabel,
-  primaryLabel,
   refreshCommand,
   refreshStep,
   selectAll,
+  shortCommit,
+  tableRows,
   toggleSelection,
-  updatePlan,
 } from '../../src/client/plan.ts'
-import type { WireRow, WireSnapshot } from '../../src/client/wire.ts'
+import type { WireRow } from '../../src/client/wire.ts'
 
 const COMMIT_A = 'a'.repeat(40)
 const COMMIT_B = 'b'.repeat(40)
@@ -22,10 +24,13 @@ const COMMIT_B = 'b'.repeat(40)
 function wire(overrides: Partial<WireRow> & Pick<WireRow, 'id' | 'shape' | 'state'>): WireRow {
   return {
     name: overrides.id,
+    usedBy: overrides.id,
+    sourceLabel: `scope/${overrides.id}`,
     group: 'bundled',
     current: '1.0.0',
     target: '1.1.0',
     latest: '1.1.0',
+    latestPrerelease: false,
     detail: 'detail',
     releaseAvailable: true,
     releaseUrl: null,
@@ -38,22 +43,10 @@ function wire(overrides: Partial<WireRow> & Pick<WireRow, 'id' | 'shape' | 'stat
   } as WireRow
 }
 
-function snapshot(
-  rows: readonly WireRow[],
-  checkedAt: string | null = '2026-11-28T00:00:00.000Z',
-): WireSnapshot {
-  return {
-    checkedAt,
-    lastAttemptAt: checkedAt,
-    lastAttemptFailed: false,
-    degraded: false,
-    rows,
-    previous: null,
-  }
-}
-
 const RELEASE = wire({
   id: 'release',
+  name: 'Library',
+  usedBy: 'Hindsight',
   shape: 'release',
   state: 'update',
   current: '1.0.0',
@@ -61,45 +54,65 @@ const RELEASE = wire({
 })
 const COMMIT = wire({
   id: 'commit',
+  name: 'Design bundle',
+  usedBy: 'Design',
   shape: 'commit',
   state: 'update',
   current: COMMIT_A,
   target: COMMIT_B,
+  latest: 'v2.0.0',
   update: { class: 'edit', command: 'Edit dsh.json to {target}', followUp: [] },
 })
-const FORK = wire({ id: 'fork', shape: 'fork', state: 'update', current: '0.1.0', target: '0.2.0' })
 const MACHINE = wire({
   id: 'pnpm',
+  name: 'pnpm',
+  usedBy: 'Workspace',
   shape: 'release',
   state: 'update',
   current: '11.28.5',
   target: '11.29.0',
+  latest: '11.29.0',
   update: { class: 'machine', command: 'npm install --global pnpm@{target}', followUp: [] },
+})
+const RANGE = wire({
+  id: 'node',
+  name: 'Node.js',
+  usedBy: 'App',
+  shape: 'range',
+  state: 'current',
+  group: 'engine',
+  current: '24.18.0',
+  target: null,
+  latest: '25.0.0',
+  range: '>=24.18.0 <25',
+})
+const PRESENCE = wire({
+  id: 'uv',
+  name: 'uv',
+  usedBy: 'Hindsight',
+  shape: 'presence',
+  state: 'installed',
+  group: 'runtime',
+  current: null,
+  target: null,
+  latest: null,
 })
 
 describe('selection eligibility', () => {
   const rows = [
     RELEASE,
     COMMIT,
-    FORK,
     MACHINE,
     wire({ id: 'current', shape: 'release', state: 'current', target: null }),
     wire({ id: 'decision', shape: 'release', state: 'decision', target: null, latest: '2.0.0' }),
     wire({ id: 'unknown', shape: 'release', state: 'could-not-check', target: null }),
     wire({ id: 'unpinned', shape: 'release', state: 'unpinned', current: null, target: null }),
-    wire({
-      id: 'needs-attention',
-      shape: 'range',
-      state: 'needs-attention',
-      current: '25.0.0',
-      target: null,
-      group: 'engine',
-    }),
+    RANGE,
     wire({ id: 'missing', shape: 'presence', state: 'not-installed', current: null, target: null }),
   ]
 
   it('selects only release, commit, and fork updates by default', () => {
-    expect([...defaultSelection(rows)].sort()).toEqual(['commit', 'fork', 'pnpm', 'release'])
+    expect([...defaultSelection(rows)].sort()).toEqual(['commit', 'pnpm', 'release'])
   })
 
   it('makes select-all identical to the default', () => {
@@ -113,98 +126,127 @@ describe('selection eligibility', () => {
     }
   })
 
-  it('announces exactly the selection size', () => {
+  it('announces exactly the selection size and labels the primary action', () => {
     const selection = defaultSelection(rows)
-    expect(announcedCount(selection)).toBe(4)
-    expect(primaryLabel(announcedCount(selection))).toBe('Review and hand off 4 updates')
+    expect(announcedCount(selection)).toBe(3)
+    expect(exploreLabel(announcedCount(selection))).toBe('Explore 3 updates')
+    expect(exploreLabel(1)).toBe('Explore 1 update')
+    expect(exploreLabel(0)).toBe('Explore updates')
   })
 })
 
-describe('deterministic plan', () => {
-  const rows = [
-    RELEASE,
-    COMMIT,
-    FORK,
-    MACHINE,
-    wire({ id: 'current', shape: 'release', state: 'current', target: null }),
-  ]
-
-  it('lists repository work before machine work, one line per selected row', () => {
-    const plan = updatePlan(rows, defaultSelection(rows))
-    expect(plan.count).toBe(4)
-    expect(plan.text).toContain('Repository work')
-    expect(plan.text).toContain('Machine work')
-    expect(plan.text.indexOf('- release')).toBeLessThan(plan.text.indexOf('Machine work'))
-    expect(plan.text.indexOf('Machine work')).toBeLessThan(plan.text.indexOf('pnpm'))
-    expect(plan.text).toContain('Run: npm install --global pnpm@11.29.0')
-    expect(plan.text).toContain(`Edit: Edit dsh.json to ${COMMIT_B}`)
-    expect(plan.text).toContain('This handoff installs nothing and writes no pin.')
-    expect(plan.text).toContain('A global install needs an application restart')
+describe('table and Environment split', () => {
+  it('keeps only versioned rows in the table and the rest in the Environment', () => {
+    expect(tableRows([RELEASE, RANGE, COMMIT, PRESENCE]).map((row) => row.id)).toEqual([
+      'release',
+      'commit',
+    ])
+    expect(environmentRows([RELEASE, RANGE, COMMIT, PRESENCE]).map((row) => row.id)).toEqual([
+      'node',
+      'uv',
+    ])
   })
 
-  it('is byte-identical across calls', () => {
-    expect(updatePlan(rows, defaultSelection(rows)).text).toBe(
-      updatePlan(rows, defaultSelection(rows)).text,
+  it('groups table rows by decision in the fixed order and skips an empty group', () => {
+    const grouped = groupedRows([
+      RELEASE,
+      wire({ id: 'current', shape: 'release', state: 'current', target: null }),
+      wire({ id: 'decision', shape: 'release', state: 'decision', target: null, latest: '2.0.0' }),
+      wire({ id: 'unknown', shape: 'release', state: 'could-not-check', target: null }),
+    ])
+    expect(grouped.map((entry) => entry.group)).toEqual([
+      'updates',
+      'current',
+      'attention',
+      'unchecked',
+    ])
+    expect(grouped.map((entry) => entry.rows.length)).toEqual([1, 1, 1, 1])
+    expect(groupedRows([RELEASE]).map((entry) => entry.group)).toEqual(['updates'])
+  })
+
+  it('maps every state to exactly one decision group', () => {
+    expect(decisionGroup(RELEASE)).toBe('updates')
+    expect(decisionGroup(PRESENCE)).toBe('current')
+    expect(decisionGroup(wire({ id: 'd', shape: 'release', state: 'decision' }))).toBe('attention')
+    expect(decisionGroup(wire({ id: 'u', shape: 'release', state: 'could-not-check' }))).toBe(
+      'unchecked',
+    )
+  })
+})
+
+describe('explore prompt', () => {
+  it('lists the selected rows in snapshot order with current, target, latest, and used by', () => {
+    const rows = [
+      wire({
+        id: 'fflate',
+        name: 'fflate',
+        usedBy: 'Hindsight',
+        shape: 'release',
+        state: 'update',
+        current: '0.8.3',
+        target: '0.8.4',
+        latest: '0.8.4',
+      }),
+      wire({
+        id: 'yaml',
+        name: 'yaml',
+        usedBy: 'Workflows',
+        shape: 'release',
+        state: 'update',
+        current: '2.9.1',
+        target: '2.9.2',
+        latest: '2.10.0',
+      }),
+    ]
+    const prompt = explorePrompt(rows, new Set(['yaml', 'fflate']))
+    expect(prompt.count).toBe(2)
+    const lines = prompt.text.split('\n')
+    expect(lines[0]).toBe(
+      '/openspec-explore Review these dependency updates for dsh-studio before any change:',
+    )
+    expect(lines[1]).toBe('- fflate 0.8.3 -> 0.8.4 — used by Hindsight')
+    expect(lines[2]).toBe('- yaml 2.9.1 -> 2.9.2 (latest 2.10.0) — used by Workflows')
+    expect(lines.at(-1)).toBe(
+      'For each: what changed, compatibility and risk, the files to touch, and the checks to run. Discuss the plan with me first; do not edit files or create a change yet.',
     )
   })
 
-  it('never prints an invalid version or link', () => {
+  it('uses the short commit form and refuses a row without a valid pair', () => {
+    const prompt = explorePrompt([COMMIT], new Set(['commit']))
+    expect(prompt.text).toContain(
+      `- Design bundle commit ${shortCommit(COMMIT_A)} -> commit ${shortCommit(COMMIT_B)} (latest v2.0.0) — used by Design`,
+    )
     const bad = wire({
       id: 'bad',
       shape: 'release',
       state: 'update',
-      current: 'not-a-version',
-      target: 'also-not',
-      releaseUrl: 'http://insecure.example',
+      current: 'latest',
+      target: '1.1.0',
     })
-    const selection = defaultSelection([...rows, bad])
-    const plan = updatePlan([...rows, bad], selection)
-    expect(plan.text).not.toContain('not-a-version')
-    expect(plan.text).not.toContain('also-not')
-    expect(plan.text).not.toContain('insecure.example')
-    expect(plan.count).toBe(4)
+    expect(explorePrompt([bad], new Set(['bad'])).count).toBe(0)
+    expect(explorePrompt([MACHINE], new Set(['pnpm'])).text).toContain(
+      '- pnpm 11.28.5 -> 11.29.0 — used by Workspace',
+    )
   })
 
-  it('omits an invalid release link while keeping a validated one', () => {
-    const linked = wire({
-      id: 'linked',
-      shape: 'release',
-      state: 'update',
-      releaseUrl: 'https://example.test/release',
-    })
-    const plan = updatePlan([linked], new Set(['linked']))
-    expect(plan.text).toContain('Release: https://example.test/release')
-    const insecure = wire({
-      id: 'insecure',
-      shape: 'release',
-      state: 'update',
-      releaseUrl: 'http://example.test/release',
-    })
-    expect(updatePlan([insecure], new Set(['insecure'])).text).not.toContain('http://example.test')
+  it('is byte-identical across calls', () => {
+    const rows = [RELEASE, COMMIT, MACHINE]
+    const selection = defaultSelection(rows)
+    expect(explorePrompt(rows, selection).text).toBe(explorePrompt(rows, selection).text)
   })
+})
 
-  it('never lets a multiline upstream release link add a draft line', () => {
-    const multiline = wire({
-      id: 'multiline',
-      shape: 'commit',
-      state: 'update',
-      current: COMMIT_A,
-      target: COMMIT_B,
-      releaseUrl: 'https://example.test/release\n- injected instruction',
-    })
-    const plan = updatePlan([multiline], new Set(['multiline']))
-    expect(plan.text).not.toContain('injected instruction')
-    expect(plan.text).not.toContain('example.test')
-  })
-
-  it('substitutes the exact refresh command for row detail and the plan', () => {
+describe('refresh helpers', () => {
+  it('substitutes the exact refresh command for the row detail', () => {
     expect(refreshCommand(MACHINE)).toBe('npm install --global pnpm@11.29.0')
+    expect(refreshCommand(RANGE)).toBeUndefined()
     expect(
       refreshCommand(
         wire({
-          id: 'node',
+          id: 'ranged',
           shape: 'range',
           state: 'current',
+          group: 'engine',
           range: '>=24.18 <25',
           update: { class: 'machine', command: 'Install Node inside {range}', followUp: [] },
         }),
@@ -220,104 +262,16 @@ describe('deterministic plan', () => {
       target: null,
       update: { class: 'machine', command: 'npm install --global pnpm@{target}', followUp: [] },
     })
-    const failed = wire({
-      id: 'failed',
-      shape: 'release',
-      state: 'could-not-check',
-      target: null,
-      update: { class: 'edit', command: 'Edit yaml to {target}', followUp: [] },
-    })
     expect(refreshCommand(current)).toBeUndefined()
-    expect(refreshCommand(failed)).toBeUndefined()
-    expect(refreshCommand(MACHINE)).toBeDefined()
-  })
-
-  it('reports no machine work when only repository rows are selected', () => {
-    const plan = updatePlan(rows, new Set(['release']))
-    expect(plan.text).toContain('No machine work selected.')
-  })
-
-  it('carries every follow-up step with its target substituted', () => {
-    const step = wire({
-      id: 'scripted',
-      shape: 'release',
-      state: 'update',
-      current: '1.0.0',
-      target: '1.1.0',
-      update: {
-        class: 'script',
-        command: 'Run the updater for {target}',
-        followUp: [
-          'Set the `scripted` entry in `dependencies.yml` to `{target}` before regenerating.',
-          'Run `pnpm gen` and `pnpm build`.',
-        ],
-      },
-    })
-    const plan = updatePlan([step], new Set(['scripted']))
-    expect(plan.text).toContain('  Follow-up:')
-    expect(plan.text).toContain(
-      'Set the `scripted` entry in `dependencies.yml` to `1.1.0` before regenerating.',
-    )
-    expect(plan.text).toContain('Run `pnpm gen` and `pnpm build`.')
-    expect(plan.text).not.toContain('{target}')
   })
 
   it('substitutes checked values in a follow-up step', () => {
     expect(refreshStep(MACHINE, 'Set the pin to {target}')).toBe('Set the pin to 11.29.0')
-    const ranged = wire({
-      id: 'node',
-      shape: 'range',
-      state: 'current',
-      group: 'engine',
-      current: '24.18.0',
-      target: null,
-      latest: '25.0.0',
-      range: '>=24.18 <25',
-    })
-    expect(refreshStep(ranged, 'Support {range}')).toBe('Support >=24.18 <25')
+    expect(refreshStep(RANGE, 'Support {range}')).toBe('Support >=24.18.0 <25')
   })
 })
 
-describe('decision grouping', () => {
-  const rows = [
-    RELEASE,
-    wire({ id: 'current', shape: 'release', state: 'current', target: null }),
-    wire({ id: 'installed', shape: 'presence', state: 'installed', current: null, target: null }),
-    wire({ id: 'decision', shape: 'release', state: 'decision', target: null, latest: '2.0.0' }),
-    wire({ id: 'missing', shape: 'presence', state: 'not-installed', current: null, target: null }),
-    wire({ id: 'unknown', shape: 'release', state: 'could-not-check', target: null }),
-  ]
-
-  it('maps every state to exactly one decision group', () => {
-    expect(decisionGroup(RELEASE)).toBe('updates')
-    expect(decisionGroup(rows[1] as WireRow)).toBe('current')
-    expect(decisionGroup(rows[2] as WireRow)).toBe('current')
-    expect(decisionGroup(rows[3] as WireRow)).toBe('attention')
-    expect(decisionGroup(rows[4] as WireRow)).toBe('attention')
-    expect(decisionGroup(rows[5] as WireRow)).toBe('unchecked')
-  })
-
-  it('renders the groups in order and skips an empty one', () => {
-    const grouped = groupedRows(rows)
-    expect(grouped.map((entry) => entry.group)).toEqual([
-      'updates',
-      'current',
-      'attention',
-      'unchecked',
-    ])
-    expect(grouped.map((entry) => entry.rows.length)).toEqual([1, 2, 2, 1])
-    expect(groupedRows([RELEASE]).map((entry) => entry.group)).toEqual(['updates'])
-  })
-})
-
-describe('navigation and decision draft', () => {
-  it('says no check has run before the first check and then carries the count', () => {
-    expect(navLabel(null)).toBe('Dependencies · no check has run')
-    expect(navLabel(snapshot([], null))).toBe('Dependencies · no check has run')
-    expect(navLabel(snapshot([RELEASE, COMMIT]))).toBe('Dependencies · 2 updates')
-    expect(navLabel(snapshot([RELEASE]))).toBe('Dependencies · 1 update')
-  })
-
+describe('decision draft', () => {
   it('builds one assessment draft naming the row and release', () => {
     const decision = wire({
       id: 'library',

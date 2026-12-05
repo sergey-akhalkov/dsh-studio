@@ -1,48 +1,38 @@
 /**
- * The Dependencies settings page: one purpose line, rows grouped by decision,
- * each row's name and id with a fixed status column and a quiet reason line, an
- * expandable detail per row, and a sticky footer with one secondary and one
- * primary action. The confirmation uses the house modal and writes the plan as
- * a composer draft; no colour carries a state and no control is hidden from the
- * keyboard.
+ * The Dependencies tab body: one purpose line, a versioned table grouped by
+ * decision, a separately reported Environment, a prompt preview, and a sticky
+ * footer with one secondary preview and one filled primary action. The page
+ * appends one `/openspec-explore` prompt to the composer and changes no row
+ * state; no colour is the only carrier of a condition.
  */
 
-import { Button, Checkbox, Modal, Pill } from '@deepseek-ai/dsh-client-ui-primitives'
+import { Button, Checkbox, Pill } from '@deepseek-ai/dsh-client-ui-primitives'
 import { type ReactNode, useRef, useState } from 'react'
 import type { PresenceFact } from '../host/check.ts'
 import { validHttpsUrl } from '../host/version.ts'
-import type { ComposerHandoff, DraftToken, HandoffAvailability } from './handoff.ts'
+import type { ComposerHandoff, HandoffAvailability } from './handoff.ts'
 import {
-  announcedCount,
   decisionDraft,
   defaultSelection,
+  environmentRows,
+  exploreLabel,
+  explorePrompt,
   followUpsFor,
   GROUP_LABEL,
   groupedRows,
   isSelectable,
-  primaryLabel,
   refreshCommand,
   refreshStep,
   STATE_LABEL,
-  selectAll,
+  shortCommit,
+  tableRows,
   toggleSelection,
-  updatePlan,
 } from './plan.ts'
 import type { StoreState } from './store.ts'
 import { timestampText, type WireRow } from './wire.ts'
 
-/** Translation function shape shared with the dialog and row views. */
+/** Translation function shape shared with the table and Environment views. */
 export type Translate = (key: string, params?: Readonly<Record<string, unknown>>) => string
-
-/** Props the connected page receives from the slot registration. */
-export interface DependenciesPageProps {
-  readonly t: Translate
-  readonly close?: () => void
-  readonly handoff: ComposerHandoff
-  readonly check: () => void
-  readonly useSnapshot: <T>(selector: (state: StoreState) => T) => T
-  readonly useHandoffAvailability: <T>(selector: (availability: HandoffAvailability) => T) => T
-}
 
 /** Props of the pure page body; the render tests drive this directly. */
 export interface DependenciesViewProps {
@@ -51,31 +41,6 @@ export interface DependenciesViewProps {
   readonly availability: HandoffAvailability
   readonly handoff: ComposerHandoff
   readonly onCheck: () => void
-}
-
-/** The market-page icon shown in the settings navigation row. */
-export function DependenciesIcon(props: { readonly size: number }): ReactNode {
-  return (
-    <svg
-      width={props.size}
-      height={props.size}
-      viewBox="0 0 32 32"
-      aria-hidden="true"
-      focusable="false"
-    >
-      <path
-        d="M9 8v5.5M23 8v5.5M9 18.5V24M23 18.5V24M9 13.5h6.5a2 2 0 0 1 2 2v5a2 2 0 0 0 2 2H23"
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="2"
-        strokeLinecap="round"
-      />
-      <circle cx="9" cy="7.5" r="2" fill="currentColor" />
-      <circle cx="23" cy="7.5" r="2" fill="currentColor" />
-      <circle cx="9" cy="24.5" r="2" fill="currentColor" />
-      <circle cx="23" cy="24.5" r="2" fill="currentColor" />
-    </svg>
-  )
 }
 
 function presenceText(presence: PresenceFact, t: Translate): string {
@@ -89,8 +54,6 @@ function presenceText(presence: PresenceFact, t: Translate): string {
 }
 
 function nonSelectableReason(row: WireRow, t: Translate): string {
-  if (row.shape === 'range') return t('reason.range')
-  if (row.shape === 'presence') return t('reason.presence')
   switch (row.state) {
     case 'current':
       return t('reason.current')
@@ -109,7 +72,127 @@ function nonSelectableReason(row: WireRow, t: Translate): string {
   }
 }
 
-interface RowViewProps {
+function displayCurrent(row: WireRow): string {
+  if (row.current === null) return ''
+  return row.shape === 'commit' ? shortCommit(row.current) : row.current
+}
+
+function envSubline(row: WireRow, t: Translate): string {
+  if (row.shape === 'range') {
+    return `${t('env.running', { version: row.current ?? '' })} · ${t('env.window', {
+      range: row.range ?? '',
+    })}`
+  }
+  const presence = row.presence
+  if (presence?.state === 'installed') {
+    return presence.path === undefined
+      ? t('env.presenceFound')
+      : t('env.presencePath', { path: presence.path })
+  }
+  const state = presence?.state ?? row.state
+  if (state === 'not-installed') return t('env.presenceAbsent')
+  if (state === 'could-not-check') return t('env.presenceUnknown')
+  return t('env.presenceFound')
+}
+
+function StateWord(props: { readonly row: WireRow; readonly t: Translate }): ReactNode {
+  return (
+    <span className={`dsh-deps-stateword dsh-deps-stateword-${props.row.state}`}>
+      <i className="dsh-deps-dot" aria-hidden="true" />
+      {props.t(STATE_LABEL[props.row.state])}
+    </span>
+  )
+}
+
+interface RowDetailProps {
+  readonly row: WireRow
+  readonly t: Translate
+  readonly availability: HandoffAvailability
+  readonly onAssess: (button: HTMLButtonElement) => void
+}
+
+/** The detail fields shared by a table row and an Environment item. */
+function RowDetail(props: RowDetailProps): ReactNode {
+  const { row, t } = props
+  const command = refreshCommand(row)
+  const followUps = followUpsFor(row)
+  return (
+    <div className="dsh-deps-detail">
+      <dl>
+        <dt>{t('detail.result')}</dt>
+        <dd>{row.detail}</dd>
+        <dt>{t('detail.usedBy')}</dt>
+        <dd>{row.usedBy}</dd>
+        <dt>{t('detail.owner')}</dt>
+        <dd>
+          <code>{row.owner.document}</code>
+          {row.owner.field === undefined ? null : ` — ${row.owner.field}`}
+        </dd>
+        <dt>{t('detail.package')}</dt>
+        <dd>
+          <code>{row.sourceLabel}</code>
+        </dd>
+        {row.presence === null ? null : (
+          <>
+            <dt>{t('detail.presence')}</dt>
+            <dd>{presenceText(row.presence, t)}</dd>
+          </>
+        )}
+        <dt>{t('detail.refresh')}</dt>
+        <dd>
+          {command === undefined ? (
+            <span>{t('detail.refreshUnavailable')}</span>
+          ) : (
+            <code>{command}</code>
+          )}
+          <span className="dsh-deps-updateclass"> ({t(`class.${row.update.class}`)})</span>
+        </dd>
+        {followUps.length === 0 ? null : (
+          <>
+            <dt>{t('detail.followUp')}</dt>
+            <dd>
+              <ul>
+                {followUps.map((step) => (
+                  <li key={step}>{refreshStep(row, step)}</li>
+                ))}
+              </ul>
+            </dd>
+          </>
+        )}
+        {row.releaseUrl !== null && validHttpsUrl(row.releaseUrl) ? (
+          <>
+            <dt>{t('detail.release')}</dt>
+            <dd>
+              <a href={row.releaseUrl} target="_blank" rel="noreferrer noopener">
+                {row.releaseUrl}
+              </a>
+            </dd>
+          </>
+        ) : null}
+        <dt>{t('detail.risk')}</dt>
+        <dd>{row.risk}</dd>
+      </dl>
+      {row.state === 'decision' && row.shape === 'release' ? (
+        <div className="dsh-deps-assess">
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={!props.availability.available}
+            onClick={(event) => {
+              props.onAssess(event.currentTarget)
+            }}
+          >
+            {t('row.assess')}
+          </Button>
+          {props.availability.available ? null : <p role="status">{props.availability.reason}</p>}
+        </div>
+      ) : null}
+    </div>
+  )
+}
+
+interface TableRowProps {
   readonly row: WireRow
   readonly selected: boolean
   readonly expanded: boolean
@@ -117,208 +200,146 @@ interface RowViewProps {
   readonly t: Translate
   readonly onSelect: (checked: boolean) => void
   readonly onExpand: () => void
-  readonly onAssess: (opener: HTMLButtonElement) => void
+  readonly onAssess: (button: HTMLButtonElement) => void
 }
 
-function RowView(props: RowViewProps): ReactNode {
+function TableRow(props: TableRowProps): ReactNode {
   const { row, t } = props
   const selectable = isSelectable(row)
-  const command = refreshCommand(row)
   const detailsId = `dsh-deps-expand-${row.id}`
-  const current = row.shape === 'presence' ? null : row.current
   return (
-    <li
-      className="dsh-deps-row"
-      data-state={row.state}
-      data-shape={row.shape}
-      data-selected={props.selected}
-    >
-      <div className="dsh-deps-rowselect">
-        {selectable ? (
-          <Checkbox
-            checked={props.selected}
-            className="dsh-deps-check"
-            label={t('row.select', { name: row.name })}
-            onChange={props.onSelect}
-          />
-        ) : null}
-      </div>
+    <>
+      <tr
+        className="dsh-deps-row"
+        data-state={row.state}
+        data-selected={props.selected}
+        data-id={row.id}
+      >
+        <td className="dsh-deps-cell dsh-deps-cell-check">
+          {selectable ? (
+            <Checkbox
+              checked={props.selected}
+              className="dsh-deps-check"
+              label={t('row.select', { name: row.name })}
+              onChange={props.onSelect}
+            />
+          ) : (
+            <span className="dsh-deps-na" aria-hidden="true">
+              —
+            </span>
+          )}
+        </td>
+        <td className="dsh-deps-cell dsh-deps-cell-name">
+          <button
+            type="button"
+            className="dsh-deps-rowtoggle"
+            aria-expanded={props.expanded}
+            aria-controls={detailsId}
+            onClick={props.onExpand}
+          >
+            <span className="dsh-deps-chev" aria-hidden="true">
+              ›
+            </span>
+            <span className="dsh-deps-nametext">
+              <span className="dsh-deps-name" title={row.name}>
+                {row.name}
+              </span>
+              <code className="dsh-deps-pkg" title={row.sourceLabel}>
+                {row.sourceLabel}
+              </code>
+            </span>
+            <span className="dsh-deps-rowmeta">
+              <Pill
+                className="dsh-deps-usedby"
+                title={`${t('detail.owner')}: ${row.owner.document}`}
+              >
+                {row.usedBy}
+              </Pill>
+              <StateWord row={row} t={t} />
+            </span>
+          </button>
+        </td>
+        <td className="dsh-deps-cell dsh-deps-cell-used">
+          <Pill className="dsh-deps-usedby" title={`${t('detail.owner')}: ${row.owner.document}`}>
+            {row.usedBy}
+          </Pill>
+        </td>
+        <td className="dsh-deps-cell dsh-deps-cell-version">
+          <code title={row.current ?? ''}>{displayCurrent(row)}</code>
+        </td>
+        <td className="dsh-deps-cell dsh-deps-cell-version">
+          {row.latest === null ? (
+            <span className="dsh-deps-muted">{t('row.latestUnavailable')}</span>
+          ) : (
+            <span className="dsh-deps-latest">
+              <code title={row.latest}>{row.latest}</code>
+              {row.latestPrerelease ? (
+                <span className="dsh-deps-pre" title={t('row.preTitle')}>
+                  {t('row.pre')}
+                </span>
+              ) : null}
+            </span>
+          )}
+        </td>
+        <td className="dsh-deps-cell dsh-deps-cell-status">
+          <StateWord row={row} t={t} />
+          {selectable ? null : (
+            <span className="dsh-deps-reason">{nonSelectableReason(row, t)}</span>
+          )}
+        </td>
+      </tr>
+      {props.expanded ? (
+        <tr className="dsh-deps-detailrow" id={detailsId}>
+          <td colSpan={6}>
+            <RowDetail
+              row={row}
+              t={t}
+              availability={props.availability}
+              onAssess={props.onAssess}
+            />
+          </td>
+        </tr>
+      ) : null}
+    </>
+  )
+}
+
+interface EnvironmentItemProps {
+  readonly row: WireRow
+  readonly expanded: boolean
+  readonly availability: HandoffAvailability
+  readonly t: Translate
+  readonly onExpand: () => void
+  readonly onAssess: (button: HTMLButtonElement) => void
+}
+
+function EnvironmentItem(props: EnvironmentItemProps): ReactNode {
+  const { row, t } = props
+  const detailsId = `dsh-deps-env-detail-${row.id}`
+  return (
+    <div className="dsh-deps-envitem" data-state={row.state}>
       <button
         type="button"
-        className="dsh-deps-rowmain"
+        className="dsh-deps-envtoggle"
         aria-expanded={props.expanded}
         aria-controls={detailsId}
         onClick={props.onExpand}
       >
-        <span className="dsh-deps-rowtext">
-          <span className="dsh-deps-nameline">
-            <span className="dsh-deps-name" title={row.name}>
-              {row.name}
-            </span>
-            <code className="dsh-deps-id" title={row.id}>
-              {row.id}
-            </code>
+        <span className="dsh-deps-envmain">
+          <span className="dsh-deps-name" title={row.name}>
+            {row.name}
           </span>
-          <span className="dsh-deps-subline">
-            {row.shape === 'presence' ? null : (
-              <span className="dsh-deps-versions">
-                {current === null ? null : (
-                  <>
-                    <span className="dsh-deps-version-label">
-                      {row.shape === 'range' ? t('row.running') : t('row.pinned')}
-                    </span>
-                    <code title={current}>{current}</code>
-                    {row.shape === 'range' || row.target === null ? null : (
-                      <>
-                        <span className="dsh-deps-arrow" aria-hidden="true">
-                          →
-                        </span>
-                        <span className="dsh-deps-sr">{t('row.targetLabel')}</span>
-                        <code title={row.target}>{row.target}</code>
-                      </>
-                    )}
-                  </>
-                )}
-                {row.latest === null ? (
-                  <span className="dsh-deps-latest dsh-deps-latest-missing">
-                    {t('row.latestUnavailable')}
-                  </span>
-                ) : row.latest !== current && row.latest !== row.target ? (
-                  <span className="dsh-deps-latest">
-                    <span className="dsh-deps-version-label">{t('row.latest')}</span>
-                    <code title={row.latest}>{row.latest}</code>
-                  </span>
-                ) : null}
-              </span>
-            )}
-            {row.presence === null ? null : (
-              <span className="dsh-deps-presence">
-                {t('row.presence')}: {presenceText(row.presence, t)}
-              </span>
-            )}
-            {selectable ? null : (
-              <span className="dsh-deps-reason">
-                {t('row.notSelectable')}: {nonSelectableReason(row, t)}
-              </span>
-            )}
-          </span>
+          <Pill className="dsh-deps-usedby">{row.usedBy}</Pill>
         </span>
-        <span className="dsh-deps-statuscol">
-          <Pill className={`dsh-deps-chip dsh-deps-chip-${row.state}`}>
-            {t(STATE_LABEL[row.state])}
-          </Pill>
-        </span>
+        <StateWord row={row} t={t} />
+        <span className="dsh-deps-envsub">{envSubline(row, t)}</span>
       </button>
       {props.expanded ? (
-        <section className="dsh-deps-expanded" id={detailsId} aria-label={row.name}>
-          <dl>
-            <dt>{t('detail.result')}</dt>
-            <dd>{row.detail}</dd>
-            <dt>{t('detail.owner')}</dt>
-            <dd>
-              <code>{row.owner.document}</code>
-              {row.owner.field === undefined ? null : ` — ${row.owner.field}`}
-            </dd>
-            <dt>{t('detail.refresh')}</dt>
-            <dd>
-              {command === undefined ? (
-                <span>{t('detail.refreshUnavailable')}</span>
-              ) : (
-                <code>{command}</code>
-              )}
-              <span className="dsh-deps-updateclass"> ({t(`class.${row.update.class}`)})</span>
-            </dd>
-            {followUpsFor(row).length === 0 ? null : (
-              <>
-                <dt>{t('detail.followUp')}</dt>
-                <dd>
-                  <ul>
-                    {followUpsFor(row).map((step) => (
-                      <li key={step}>{refreshStep(row, step)}</li>
-                    ))}
-                  </ul>
-                </dd>
-              </>
-            )}
-            {row.releaseUrl !== null && validHttpsUrl(row.releaseUrl) ? (
-              <>
-                <dt>{t('detail.release')}</dt>
-                <dd>
-                  <a href={row.releaseUrl} target="_blank" rel="noreferrer noopener">
-                    {row.releaseUrl}
-                  </a>
-                </dd>
-              </>
-            ) : null}
-            <dt>{t('detail.risk')}</dt>
-            <dd>{row.risk}</dd>
-          </dl>
-          {row.state === 'decision' && row.shape === 'release' ? (
-            <div className="dsh-deps-assess">
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                disabled={!props.availability.available}
-                onClick={(event) => {
-                  props.onAssess(event.currentTarget)
-                }}
-              >
-                {t('row.assess')}
-              </Button>
-              {props.availability.available ? null : (
-                <p role="status">{props.availability.reason}</p>
-              )}
-            </div>
-          ) : null}
-        </section>
+        <div className="dsh-deps-envdetail" id={detailsId}>
+          <RowDetail row={row} t={t} availability={props.availability} onAssess={props.onAssess} />
+        </div>
       ) : null}
-    </li>
-  )
-}
-
-interface ConfirmationProps {
-  readonly t: Translate
-  readonly title: string
-  readonly writeLabel: string
-  readonly planText: string
-  readonly existingDraft: string
-  readonly availability: HandoffAvailability
-  readonly onConfirm: () => void
-  readonly onCancel: () => void
-}
-
-/** The one confirmation step in the house modal; Escape and its close button cancel. */
-function Confirmation(props: ConfirmationProps): ReactNode {
-  const occupied = props.existingDraft !== ''
-  return (
-    <Modal
-      open
-      onClose={props.onCancel}
-      title={props.title}
-      closeLabel={props.t('confirm.cancel')}
-      footer={
-        <>
-          <Button type="button" variant="ghost" onClick={props.onCancel}>
-            {props.t('confirm.cancel')}
-          </Button>
-          <Button
-            type="button"
-            variant="primary"
-            className="dsh-deps-primary"
-            disabled={!props.availability.available}
-            onClick={props.onConfirm}
-          >
-            {props.writeLabel}
-          </Button>
-        </>
-      }
-    >
-      <pre className="dsh-deps-plan">{props.planText}</pre>
-      <p>{occupied ? props.t('confirm.occupied') : props.t('confirm.empty')}</p>
-      <p>{props.t('confirm.effects')}</p>
-      {props.availability.available ? null : <p role="status">{props.availability.reason}</p>}
-    </Modal>
+    </div>
   )
 }
 
@@ -331,52 +352,44 @@ export function DependenciesView(props: DependenciesViewProps): ReactNode {
   const rows = snapshot.data?.rows ?? []
   const [selectionState, setSelectionState] = useState<ReadonlySet<string> | null>(null)
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => new Set())
-  const [confirmation, setConfirmation] = useState<null | {
-    readonly kind: 'plan' | 'assess'
-    readonly planText: string
-    readonly existingDraft: string
-    readonly token: DraftToken
-    readonly count: number
-  }>(null)
+  const [previewOpen, setPreviewOpen] = useState(false)
   const [handedOff, setHandedOff] = useState<number | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
-  const primary = useRef<HTMLButtonElement | null>(null)
-  const checkButton = useRef<HTMLButtonElement | null>(null)
-  const opener = useRef<HTMLButtonElement | null>(null)
+  const promptRef = useRef<HTMLPreElement | null>(null)
 
   const chosen = selectionState ?? defaultSelection(rows)
   const selected = new Set(
     [...chosen].filter((id) => rows.some((row) => row.id === id && isSelectable(row))),
   )
-  const count = announcedCount(selected)
-  const eligible = rows.filter(isSelectable).length
+  const count = selected.size
+  const selectableRows = rows.filter(isSelectable)
+  const allSelected = selectableRows.length > 0 && count === selectableRows.length
+  const mixed = count > 0 && !allSelected
+  const updates = defaultSelection(rows).size
   const unchecked = rows.filter((row) => row.state === 'could-not-check').length
+  const prompt = count === 0 ? null : explorePrompt(rows, selected)
+  const versioned = tableRows(rows)
+  const environment = environmentRows(rows)
+  const missing = environment.filter((row) => row.state === 'not-installed').length
 
-  // Return focus to an enabled control: the opener when it survived, then the
-  // primary action, then the always-present check action.
-  const returnFocus = (): void => {
-    const target = opener.current
-    opener.current = null
-    if (target !== null && target.isConnected !== false && !target.disabled) {
-      target.focus()
-      return
-    }
-    if (primary.current !== null && !primary.current.disabled) {
-      primary.current.focus()
-      return
-    }
-    checkButton.current?.focus()
-  }
-
-  const changeSelection = (id: string, checked: boolean): void => {
+  const toggleRow = (id: string, checked: boolean): void => {
     setSelectionState((previous) =>
       toggleSelection(rows, previous ?? defaultSelection(rows), id, checked),
     )
   }
 
-  const openConfirmation = (): void => {
-    if (count === 0) {
-      setNotice(t('notice.noSelection'))
+  const toggleExpanded = (id: string): void => {
+    setExpanded((previous) => {
+      const next = new Set(previous)
+      if (next.has(id)) next.delete(id)
+      else next.add(id)
+      return next
+    })
+  }
+
+  const deliver = (): void => {
+    if (prompt === null) {
+      setNotice(t('reason.noSelection'))
       return
     }
     if (!props.availability.available) {
@@ -388,42 +401,16 @@ export function DependenciesView(props: DependenciesViewProps): ReactNode {
       setNotice(begun.reason)
       return
     }
-    const plan = updatePlan(rows, selected)
-    opener.current = primary.current
-    setNotice(null)
-    setConfirmation({
-      kind: 'plan',
-      planText: plan.text,
-      existingDraft: begun.existingDraft,
-      token: begun.token,
-      count: plan.count,
-    })
-  }
-
-  const confirm = (): void => {
-    if (confirmation === null) return
-    if (!props.availability.available) {
-      setNotice(props.availability.reason)
-      return
-    }
-    const result = props.handoff.write(confirmation.planText, confirmation.token)
+    const result = props.handoff.write(prompt.text, begun.token)
     if (!result.ok) {
       setNotice(result.reason)
       return
     }
-    if (confirmation.kind === 'plan') setHandedOff(confirmation.count)
-    else setNotice(t('notice.assessWritten'))
-    setConfirmation(null)
-    returnFocus()
+    setHandedOff(prompt.count)
+    setNotice(null)
   }
 
-  const cancel = (): void => {
-    if (confirmation !== null) props.handoff.cancel(confirmation.token)
-    setConfirmation(null)
-    returnFocus()
-  }
-
-  const assess = (row: WireRow, assessButton: HTMLButtonElement): void => {
+  const assess = (row: WireRow): void => {
     const text = decisionDraft(row)
     if (text === undefined) {
       setNotice(t('notice.assessUnavailable'))
@@ -438,39 +425,44 @@ export function DependenciesView(props: DependenciesViewProps): ReactNode {
       setNotice(begun.reason)
       return
     }
-    opener.current = assessButton
-    setNotice(null)
-    setConfirmation({
-      kind: 'assess',
-      planText: text,
-      existingDraft: begun.existingDraft,
-      token: begun.token,
-      count: 0,
-    })
-  }
-
-  const preview = count === 0 ? null : updatePlan(rows, selected)
-  const copyPlan = (text: string): void => {
-    const clipboard = globalThis.navigator?.clipboard
-    if (clipboard === undefined) {
-      setNotice(t('notice.copyUnavailable'))
+    const result = props.handoff.write(text, begun.token)
+    if (!result.ok) {
+      setNotice(result.reason)
       return
     }
-    void clipboard
-      .writeText(text)
-      .then(() => {
-        setNotice(t('notice.copied'))
-      })
-      .catch(() => {
-        setNotice(t('notice.copyUnavailable'))
-      })
+    setNotice(t('notice.assessWritten'))
   }
 
-  const checkDisabled = snapshot.checking
+  const copyPrompt = (): void => {
+    if (prompt === null) return
+    const clipboard = globalThis.navigator?.clipboard
+    const fallback = (): void => {
+      promptRef.current?.focus?.()
+      setNotice(t('notice.copyUnavailable'))
+    }
+    if (clipboard === undefined) {
+      fallback()
+      return
+    }
+    void clipboard.writeText(prompt.text).then(
+      () => {
+        setNotice(t('notice.copied'))
+      },
+      () => {
+        fallback()
+      },
+    )
+  }
+
+  const checkedAt = snapshot.data?.checkedAt ?? null
   const meta =
-    snapshot.data?.checkedAt === null || snapshot.data === null
+    snapshot.data === null || checkedAt === null
       ? t('meta.noCheck')
-      : t('meta.checkedAt', { time: timestampText(snapshot.data.checkedAt) })
+      : [
+          t('meta.checked', { time: timestampText(checkedAt) }),
+          t(updates === 1 ? 'meta.updateOne' : 'meta.updates', { count: updates }),
+          t(unchecked === 1 ? 'meta.uncheckedOne' : 'meta.unchecked', { count: unchecked }),
+        ].join(' · ')
 
   let body: ReactNode
   if (snapshot.phase === 'loading' && snapshot.data === null) {
@@ -498,60 +490,120 @@ export function DependenciesView(props: DependenciesViewProps): ReactNode {
       </div>
     )
   } else {
-    body = groupedRows(rows).map((group) => (
-      <section
-        className="dsh-deps-group"
-        key={group.group}
-        aria-labelledby={`dsh-deps-group-${group.group}`}
-      >
-        <h3 id={`dsh-deps-group-${group.group}`} className="dsh-deps-grouphead">
-          <span>{t(GROUP_LABEL[group.group])}</span>
-          <span className="dsh-deps-count">{group.rows.length}</span>
-        </h3>
-        <ul className="dsh-deps-rows">
-          {group.rows.map((row) => (
-            <RowView
-              key={row.id}
-              row={row}
-              selected={selected.has(row.id)}
-              expanded={expanded.has(row.id)}
-              availability={props.availability}
-              t={t}
-              onSelect={(checked) => {
-                changeSelection(row.id, checked)
-              }}
-              onExpand={() => {
-                setExpanded((previous) => {
-                  const next = new Set(previous)
-                  if (next.has(row.id)) next.delete(row.id)
-                  else next.add(row.id)
-                  return next
-                })
-              }}
-              onAssess={(assessButton) => {
-                assess(row, assessButton)
-              }}
-            />
-          ))}
-        </ul>
-      </section>
-    ))
+    body = (
+      <>
+        {versioned.length === 0 ? null : (
+          <div className="dsh-deps-tablewrap">
+            <table className="dsh-deps-table">
+              <thead>
+                <tr>
+                  <th className="dsh-deps-cell dsh-deps-cell-check" scope="col">
+                    <span
+                      className="dsh-deps-selectall"
+                      data-mixed={mixed}
+                      ref={(node) => {
+                        if (node === null || !mixed) return
+                        const input = (
+                          node as { querySelector?: (selector: string) => unknown }
+                        ).querySelector?.('input[type="checkbox"]')
+                        if (input !== undefined && input !== null) {
+                          ;(input as { indeterminate: boolean }).indeterminate = true
+                        }
+                      }}
+                    >
+                      <Checkbox
+                        checked={allSelected}
+                        disabled={selectableRows.length === 0}
+                        label={t('table.selectAll')}
+                        onChange={(checked) => {
+                          setSelectionState(checked ? defaultSelection(rows) : new Set())
+                        }}
+                      />
+                    </span>
+                  </th>
+                  <th className="dsh-deps-cell dsh-deps-cell-name" scope="col">
+                    {t('table.name')}
+                  </th>
+                  <th className="dsh-deps-cell dsh-deps-cell-used" scope="col">
+                    {t('table.usedBy')}
+                  </th>
+                  <th className="dsh-deps-cell dsh-deps-cell-version" scope="col">
+                    {t('table.current')}
+                  </th>
+                  <th className="dsh-deps-cell dsh-deps-cell-version" scope="col">
+                    {t('table.latest')}
+                  </th>
+                  <th className="dsh-deps-cell dsh-deps-cell-status" scope="col">
+                    {t('table.status')}
+                  </th>
+                </tr>
+              </thead>
+              <tbody>
+                {groupedRows(versioned).map((group) => (
+                  <GroupRows
+                    key={group.group}
+                    group={group}
+                    selected={selected}
+                    expanded={expanded}
+                    availability={props.availability}
+                    t={t}
+                    onSelect={toggleRow}
+                    onExpand={toggleExpanded}
+                    onAssess={assess}
+                  />
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+        {environment.length === 0 ? null : (
+          <section className="dsh-deps-env" aria-label={t('env.title')}>
+            <div className="dsh-deps-envhead">
+              <h3>{t('env.title')}</h3>
+              <span>{t('env.note', { count: missing })}</span>
+            </div>
+            <div className="dsh-deps-envgrid">
+              {environment.map((row) => (
+                <EnvironmentItem
+                  key={row.id}
+                  row={row}
+                  expanded={expanded.has(row.id)}
+                  availability={props.availability}
+                  t={t}
+                  onExpand={() => {
+                    toggleExpanded(row.id)
+                  }}
+                  onAssess={() => {
+                    assess(row)
+                  }}
+                />
+              ))}
+            </div>
+          </section>
+        )}
+      </>
+    )
   }
 
-  const footerReason = !props.availability.available
+  const reason = !props.availability.available
     ? props.availability.reason
     : snapshot.data === null
       ? t(snapshot.checking ? 'reason.checking' : 'reason.noCheck')
       : count === 0
         ? t('reason.noSelection')
         : ''
+  const note =
+    reason !== ''
+      ? null
+      : handedOff === null
+        ? t('footer.note')
+        : t('handoff.added', { count: handedOff })
 
   return (
     <div className="dsh-deps">
       <style>{PAGE_CSS}</style>
       <header className="dsh-deps-head">
         <div className="dsh-deps-heading">
-          <h2>{t('title')}</h2>
           <p className="dsh-deps-purpose">{t('purpose')}</p>
           <p className="dsh-deps-meta" role="status">
             {meta}
@@ -561,9 +613,8 @@ export function DependenciesView(props: DependenciesViewProps): ReactNode {
           type="button"
           variant="outline"
           size="sm"
-          ref={checkButton}
           onClick={props.onCheck}
-          disabled={checkDisabled}
+          disabled={snapshot.checking}
         >
           {snapshot.checking ? t('action.checking') : t('action.check')}
         </Button>
@@ -591,7 +642,7 @@ export function DependenciesView(props: DependenciesViewProps): ReactNode {
             variant="outline"
             size="sm"
             onClick={props.onCheck}
-            disabled={checkDisabled}
+            disabled={snapshot.checking}
           >
             {t('action.retry')}
           </Button>
@@ -608,37 +659,38 @@ export function DependenciesView(props: DependenciesViewProps): ReactNode {
         </p>
       ) : null}
       <div className="dsh-deps-scroll">{body}</div>
-      {preview === null ? null : (
-        <section className="dsh-deps-preview" aria-label={t('plan.preview')}>
-          <div className="dsh-deps-preview-head">
-            <h3>{t('plan.preview')}</h3>
+      {previewOpen ? (
+        <section className="dsh-deps-prompt" id="dsh-deps-prompt" aria-label={t('prompt.title')}>
+          <div className="dsh-deps-prompthead">
+            <h3>{t('prompt.title')}</h3>
             <Button
               type="button"
               variant="ghost"
               size="sm"
-              onClick={() => {
-                copyPlan(preview.text)
-              }}
+              disabled={prompt === null}
+              onClick={copyPrompt}
             >
-              {t('plan.copy')}
+              {t('prompt.copy')}
             </Button>
           </div>
-          <pre className="dsh-deps-plan">{preview.text}</pre>
+          <pre className="dsh-deps-prompttext" tabIndex={-1} ref={promptRef}>
+            {prompt?.text ?? t('prompt.empty')}
+          </pre>
         </section>
-      )}
+      ) : null}
       <footer className="dsh-deps-footer">
-        <div className="dsh-deps-footer-meta">
-          <p className="dsh-deps-footer-count" role="status">
-            {t('footer.selected', { count })}
+        <div className="dsh-deps-footermeta">
+          <p className="dsh-deps-footercount" role="status">
+            {t('footer.selected', { selected: count, total: selectableRows.length })}
           </p>
-          {footerReason === '' ? null : (
-            <p role="status" className="dsh-deps-footer-reason">
-              {footerReason}
+          {reason === '' ? null : (
+            <p role="status" className="dsh-deps-footerreason">
+              {reason}
             </p>
           )}
-          {handedOff === null ? null : (
-            <p role="status" className="dsh-deps-handoff">
-              {t('handoff.done', { count: handedOff })}
+          {note === null ? null : (
+            <p role="status" className="dsh-deps-footernote">
+              {note}
             </p>
           )}
           {notice === null ? null : (
@@ -647,159 +699,180 @@ export function DependenciesView(props: DependenciesViewProps): ReactNode {
             </p>
           )}
         </div>
-        <div className="dsh-deps-footer-actions">
+        <div className="dsh-deps-footeractions">
           <Button
             type="button"
             variant="ghost"
             size="sm"
-            disabled={eligible === 0}
+            aria-expanded={previewOpen}
+            aria-controls="dsh-deps-prompt"
             onClick={() => {
-              setSelectionState(selectAll(rows))
+              setPreviewOpen((open) => !open)
             }}
           >
-            {t('action.selectAll')}
+            {previewOpen ? t('prompt.hide') : t('prompt.preview')}
           </Button>
           <Button
             type="button"
             variant="primary"
             className="dsh-deps-primary"
-            ref={primary}
             disabled={count === 0 || !props.availability.available || snapshot.data === null}
-            onClick={openConfirmation}
+            onClick={deliver}
           >
-            {primaryLabel(count)}
+            {exploreLabel(count)}
           </Button>
         </div>
       </footer>
-      {confirmation === null ? null : (
-        <Confirmation
-          t={t}
-          title={confirmation.kind === 'plan' ? t('confirm.title') : t('confirm.assessTitle')}
-          writeLabel={confirmation.kind === 'plan' ? t('confirm.write') : t('confirm.assessWrite')}
-          planText={confirmation.planText}
-          existingDraft={confirmation.existingDraft}
-          availability={props.availability}
-          onConfirm={confirm}
-          onCancel={cancel}
-        />
-      )}
     </div>
   )
 }
 
-/** The connected page: the slot machinery provides the two hook props. */
-export function DependenciesPage(props: DependenciesPageProps): ReactNode {
-  const snapshot = props.useSnapshot((state) => state)
-  const availability = props.useHandoffAvailability((value) => value)
+interface GroupRowsProps {
+  readonly group: ReturnType<typeof groupedRows>[number]
+  readonly selected: ReadonlySet<string>
+  readonly expanded: ReadonlySet<string>
+  readonly availability: HandoffAvailability
+  readonly t: Translate
+  readonly onSelect: (id: string, checked: boolean) => void
+  readonly onExpand: (id: string) => void
+  readonly onAssess: (row: WireRow) => void
+}
+
+function GroupRows(props: GroupRowsProps): ReactNode {
+  const { group, t } = props
   return (
-    <DependenciesView
-      t={props.t}
-      snapshot={snapshot}
-      availability={availability}
-      handoff={props.handoff}
-      onCheck={props.check}
-    />
+    <>
+      <tr className="dsh-deps-grouprow" data-group={group.group}>
+        <th className="dsh-deps-cell" colSpan={6} scope="colgroup">
+          <span>{t(GROUP_LABEL[group.group])}</span>
+          <span className="dsh-deps-count">{group.rows.length}</span>
+        </th>
+      </tr>
+      {group.rows.map((row) => (
+        <TableRow
+          key={row.id}
+          row={row}
+          selected={props.selected.has(row.id)}
+          expanded={props.expanded.has(row.id)}
+          availability={props.availability}
+          t={t}
+          onSelect={(checked) => {
+            props.onSelect(row.id, checked)
+          }}
+          onExpand={() => {
+            props.onExpand(row.id)
+          }}
+          onAssess={() => {
+            props.onAssess(row)
+          }}
+        />
+      ))}
+    </>
   )
 }
 
-/** Styles are page-owned so the settings shell keeps its own layout. */
+/** Styles are page-owned so the right-sidebar shell keeps its own layout. */
 export const PAGE_CSS = `
 .dsh-deps {
-  --dsh-deps-status-width: 148px;
   display: flex;
   flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
   width: 100%;
-  max-width: 880px;
-  margin: 0 auto;
-  padding: 4px 0 16px;
-  min-height: 100%;
-  position: relative;
   container-type: inline-size;
   color: var(--dsw-alias-label-primary);
 }
-.dsh-deps :is(button, a, input):focus-visible {
+.dsh-deps :is(button, a, input, pre):focus-visible {
   outline: var(--dsw-focus-ring-width) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
   outline-offset: 2px;
 }
-.dsh-deps-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; padding: 4px 0 12px; }
+.dsh-deps-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding: 10px 12px 8px; }
 .dsh-deps-heading { min-width: 0; }
-.dsh-deps-head h2 { margin: 0; font-size: 18px; line-height: 26px; }
-.dsh-deps-purpose { margin: 4px 0 0; max-width: 72ch; color: var(--dsw-alias-label-secondary); font-size: 13px; line-height: 19px; }
-.dsh-deps-meta { margin: 6px 0 0; color: var(--dsw-alias-label-tertiary); font-size: 12px; line-height: 18px; }
-.dsh-deps-scroll { flex: 1 1 auto; overflow: auto; padding-right: 4px; }
-.dsh-deps-group { margin: 0 0 20px; }
-.dsh-deps-grouphead { display: flex; align-items: baseline; gap: 8px; margin: 0 0 8px; color: var(--dsw-alias-label-secondary); font-size: 12px; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; }
-.dsh-deps-count { display: inline-flex; align-items: center; justify-content: center; min-width: 20px; height: 18px; padding: 0 5px; border-radius: var(--dsw-radius-sm); background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-secondary); font-size: 11px; font-weight: 500; letter-spacing: 0; }
-.dsh-deps-rows { display: flex; flex-direction: column; gap: 6px; margin: 0; padding: 0; list-style: none; }
-.dsh-deps-row { display: grid; grid-template-columns: 44px minmax(0, 1fr); align-items: stretch; border: 1px solid var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-lg); background: var(--dsw-alias-bg-layer-1); }
-.dsh-deps-row[data-selected="true"] { border-color: var(--dsw-alias-brand-primary); }
-.dsh-deps-rowselect { grid-column: 1; grid-row: 1; display: flex; align-items: center; justify-content: center; min-height: 44px; }
-.dsh-deps-check { min-width: 44px; min-height: 44px; justify-content: center; }
-.dsh-deps-check span { position: absolute; width: 1px; height: 1px; overflow: hidden; white-space: nowrap; clip-path: inset(50%); }
-.dsh-deps-rowmain { grid-column: 2; grid-row: 1; display: grid; grid-template-columns: minmax(0, 1fr) var(--dsh-deps-status-width); align-items: center; gap: 12px; min-height: 44px; padding: 9px 12px 9px 0; border: 0; border-radius: var(--dsw-radius-lg); background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }
-.dsh-deps-rowmain:hover { background: var(--dsw-alias-interactive-bg-hover); }
-.dsh-deps-rowtext { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
-.dsh-deps-nameline { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
-.dsh-deps-name { flex: 0 1 auto; min-width: 0; overflow: hidden; font-size: 14px; font-weight: 600; line-height: 20px; text-overflow: ellipsis; white-space: nowrap; }
-.dsh-deps-id { flex: 0 1 auto; min-width: 0; overflow: hidden; color: var(--dsw-alias-label-tertiary); font-family: var(--dsw-font-markdown-code-font-family, ui-monospace, SFMono-Regular, Consolas, monospace); font-size: 12px; line-height: 18px; text-overflow: ellipsis; white-space: nowrap; }
-.dsh-deps-subline { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 10px; min-width: 0; color: var(--dsw-alias-label-tertiary); font-size: 12px; line-height: 18px; }
-.dsh-deps-versions { display: inline-flex; align-items: baseline; gap: 4px; min-width: 0; color: var(--dsw-alias-label-secondary); }
-.dsh-deps-versions code { max-width: 22ch; overflow: hidden; font-family: var(--dsw-font-markdown-code-font-family, ui-monospace, SFMono-Regular, Consolas, monospace); text-overflow: ellipsis; white-space: nowrap; }
-.dsh-deps-version-label { color: var(--dsw-alias-label-tertiary); font-size: 11px; font-weight: 500; letter-spacing: 0.02em; }
-.dsh-deps-arrow { margin-left: 2px; color: var(--dsw-alias-label-tertiary); }
-.dsh-deps-latest { display: inline-flex; align-items: baseline; gap: 4px; min-width: 0; }
-.dsh-deps-latest-missing { color: var(--dsw-alias-label-tertiary); font-size: 12px; }
-.dsh-deps-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; white-space: nowrap; clip-path: inset(50%); }
-.dsh-deps-presence { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.dsh-deps-reason { min-width: 0; color: var(--dsw-alias-label-tertiary); font-weight: 400; }
-.dsh-deps-statuscol { display: flex; align-items: center; justify-content: flex-end; min-width: 0; }
-.dsh-deps-chip { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.dsh-deps-chip-update { color: var(--dsw-alias-brand-primary); }
-.dsh-deps-chip-current, .dsh-deps-chip-installed { color: var(--dsw-alias-label-secondary); }
-.dsh-deps-chip-decision, .dsh-deps-chip-needs-attention, .dsh-deps-chip-unpinned, .dsh-deps-chip-not-installed { background: var(--dsw-alias-state-warn-tertiary); color: var(--dsw-alias-state-warn-label); }
-.dsh-deps-chip-could-not-check { color: var(--dsw-alias-label-tertiary); }
-.dsh-deps-expanded { grid-column: 1 / -1; grid-row: 2; margin: 0 12px 10px; padding-top: 10px; border-top: 1px solid var(--dsw-alias-border-l2); font-size: 12px; line-height: 18px; }
-.dsh-deps-expanded dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 14px; margin: 0; }
-.dsh-deps-expanded dt { color: var(--dsw-alias-label-tertiary); }
-.dsh-deps-expanded dd { margin: 0; min-width: 0; }
-.dsh-deps-expanded code { overflow-wrap: anywhere; font-family: var(--dsw-font-markdown-code-font-family, ui-monospace, SFMono-Regular, Consolas, monospace); }
-.dsh-deps-expanded ul { margin: 0; padding-left: 18px; }
-.dsh-deps-expanded a { color: var(--dsw-alias-link); overflow-wrap: anywhere; }
+.dsh-deps-purpose { margin: 0; max-width: 72ch; color: var(--dsw-alias-label-secondary); font-size: 13px; line-height: 19px; }
+.dsh-deps-meta { margin: 4px 0 0; color: var(--dsw-alias-label-tertiary); font-size: 12px; line-height: 18px; }
+.dsh-deps-scroll { flex: 1 1 auto; overflow: auto; min-height: 0; padding: 0 12px; }
+.dsh-deps-tablewrap { border: 1px solid var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-lg); overflow: auto; max-height: 100%; }
+.dsh-deps-table { width: 100%; border-collapse: separate; border-spacing: 0; font-size: 12px; }
+.dsh-deps-table thead th { position: sticky; top: 0; z-index: 1; padding: 7px 8px; border-bottom: 1px solid var(--dsw-alias-border-l2); background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-tertiary); font-size: 11px; font-weight: 600; letter-spacing: 0.03em; text-align: left; text-transform: uppercase; }
+.dsh-deps-cell { padding: 7px 8px; vertical-align: middle; }
+.dsh-deps-cell-check { width: 34px; text-align: center; }
+.dsh-deps-cell-name { min-width: 0; }
+.dsh-deps-cell-used { width: 112px; }
+.dsh-deps-cell-version { width: 104px; }
+.dsh-deps-cell-status { width: 128px; }
+.dsh-deps-grouprow th { padding: 9px 8px 5px; border-bottom: 1px solid var(--dsw-alias-border-l2); background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-secondary); font-size: 11px; font-weight: 600; letter-spacing: 0.04em; text-align: left; text-transform: uppercase; }
+.dsh-deps-grouprow .dsh-deps-count { margin-left: 8px; color: var(--dsw-alias-label-tertiary); letter-spacing: 0; }
+.dsh-deps-row > td { border-bottom: 1px solid var(--dsw-alias-border-l2); }
+.dsh-deps-row[data-selected="true"] > td { background: var(--dsw-alias-bg-layer-2); }
+.dsh-deps-rowtoggle { display: grid; grid-template-columns: 14px minmax(0, 1fr); grid-template-rows: auto auto; align-items: center; column-gap: 6px; width: 100%; padding: 0; border: 0; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.dsh-deps-chev { grid-column: 1; grid-row: 1; color: var(--dsw-alias-label-tertiary); font-size: 14px; line-height: 1; transition: transform 120ms ease; }
+.dsh-deps-rowtoggle[aria-expanded="true"] .dsh-deps-chev { transform: rotate(90deg); }
+.dsh-deps-nametext { grid-column: 2; grid-row: 1; display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+.dsh-deps-name { flex: 0 1 auto; min-width: 0; overflow: hidden; font-size: 13px; font-weight: 600; line-height: 18px; text-overflow: ellipsis; white-space: nowrap; }
+.dsh-deps-pkg { flex: 0 1 auto; min-width: 0; overflow: hidden; color: var(--dsw-alias-label-tertiary); font-family: var(--dsw-font-markdown-code-font-family, ui-monospace, SFMono-Regular, Consolas, monospace); font-size: 11px; line-height: 16px; text-overflow: ellipsis; white-space: nowrap; }
+.dsh-deps-rowmeta { display: none; }
+.dsh-deps-usedby { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; }
+.dsh-deps-cell-version code, .dsh-deps-latest code { font-family: var(--dsw-font-markdown-code-font-family, ui-monospace, SFMono-Regular, Consolas, monospace); font-size: 11px; }
+.dsh-deps-latest { display: inline-flex; align-items: center; gap: 4px; min-width: 0; }
+.dsh-deps-pre { padding: 0 4px; border: 1px solid var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-sm); color: var(--dsw-alias-label-secondary); font-size: 10px; font-weight: 600; text-transform: uppercase; }
+.dsh-deps-muted, .dsh-deps-na { color: var(--dsw-alias-label-tertiary); }
+.dsh-deps-stateword { display: inline-flex; align-items: center; gap: 5px; font-size: 11px; line-height: 16px; }
+.dsh-deps-dot { display: block; flex: none; width: 5px; height: 5px; border-radius: 50%; background: currentColor; }
+.dsh-deps-stateword-update { color: var(--dsw-alias-brand-primary); }
+.dsh-deps-stateword-current, .dsh-deps-stateword-installed { color: var(--dsw-alias-label-secondary); }
+.dsh-deps-stateword-decision, .dsh-deps-stateword-needs-attention, .dsh-deps-stateword-unpinned, .dsh-deps-stateword-not-installed { color: var(--dsw-alias-state-warn-label); }
+.dsh-deps-stateword-could-not-check { color: var(--dsw-alias-label-tertiary); }
+.dsh-deps-reason { display: block; margin-top: 2px; color: var(--dsw-alias-label-tertiary); font-size: 11px; line-height: 15px; }
+.dsh-deps-detailrow > td { padding: 0; border-bottom: 1px solid var(--dsw-alias-border-l2); background: var(--dsw-alias-bg-base); }
+.dsh-deps-detail { padding: 10px 12px; font-size: 12px; line-height: 18px; }
+.dsh-deps-detail dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 14px; margin: 0; }
+.dsh-deps-detail dt { color: var(--dsw-alias-label-tertiary); }
+.dsh-deps-detail dd { margin: 0; min-width: 0; }
+.dsh-deps-detail code { overflow-wrap: anywhere; font-family: var(--dsw-font-markdown-code-font-family, ui-monospace, SFMono-Regular, Consolas, monospace); }
+.dsh-deps-detail ul { margin: 0; padding-left: 18px; }
+.dsh-deps-detail a { color: var(--dsw-alias-link); overflow-wrap: anywhere; }
+.dsh-deps-updateclass { color: var(--dsw-alias-label-tertiary); }
 .dsh-deps-assess { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 10px; }
 .dsh-deps-assess p { margin: 0; color: var(--dsw-alias-label-tertiary); }
+.dsh-deps-env { margin: 16px 0; }
+.dsh-deps-envhead { display: flex; align-items: baseline; gap: 8px; margin-bottom: 8px; }
+.dsh-deps-envhead h3 { margin: 0; color: var(--dsw-alias-label-secondary); font-size: 12px; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; }
+.dsh-deps-envhead span { color: var(--dsw-alias-label-tertiary); font-size: 11px; }
+.dsh-deps-envgrid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 6px; }
+.dsh-deps-envitem { border: 1px solid var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-md); background: var(--dsw-alias-bg-layer-1); }
+.dsh-deps-envtoggle { display: grid; grid-template-columns: minmax(0, 1fr) auto; grid-template-rows: auto auto; align-items: center; gap: 2px 8px; width: 100%; padding: 7px 9px; border: 0; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.dsh-deps-envmain { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.dsh-deps-envsub { grid-column: 1 / -1; color: var(--dsw-alias-label-tertiary); font-size: 11px; line-height: 16px; overflow-wrap: anywhere; }
+.dsh-deps-envsub code { font-family: var(--dsw-font-markdown-code-font-family, ui-monospace, SFMono-Regular, Consolas, monospace); }
+.dsh-deps-envdetail { border-top: 1px solid var(--dsw-alias-border-l2); }
 .dsh-deps-state { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; padding: 32px 0; }
 .dsh-deps-state p { margin: 0; }
 .dsh-deps-state-title { font-size: 14px; font-weight: 600; }
 .dsh-deps-state-hint { color: var(--dsw-alias-label-secondary); font-size: 13px; }
-.dsh-deps-banner { margin: 0 0 10px; padding: 8px 10px; border: 1px solid var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-md); background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-secondary); font-size: 12px; line-height: 18px; }
+.dsh-deps-banner { margin: 0 12px 8px; padding: 7px 9px; border: 1px solid var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-md); background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-secondary); font-size: 12px; line-height: 18px; }
 .dsh-deps-banner p { margin: 0 0 6px; }
 .dsh-deps-banner-quiet { color: var(--dsw-alias-label-tertiary); }
 .dsh-deps-banner-alert { border-color: var(--dsw-alias-state-warn-primary); color: var(--dsw-alias-state-warn-label); }
-.dsh-deps-preview { margin: 8px 0 10px; border: 1px solid var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-lg); background: var(--dsw-alias-bg-layer-1); padding: 8px 10px; }
-.dsh-deps-preview-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-.dsh-deps-preview-head h3 { margin: 0; font-size: 13px; }
-.dsh-deps-plan { margin: 8px 0 0; padding: 10px; border-radius: var(--dsw-radius-md); background: var(--dsw-alias-bg-base); color: var(--dsw-alias-label-primary); font-family: var(--dsw-font-markdown-code-font-family, ui-monospace, SFMono-Regular, Consolas, monospace); font-size: 12px; line-height: 18px; overflow: auto; white-space: pre-wrap; }
-.dsh-deps-footer { position: sticky; bottom: 0; z-index: 1; display: flex; align-items: flex-end; justify-content: space-between; gap: 12px; margin-top: 8px; padding: 10px 12px; border-top: 1px solid var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-md) var(--dsw-radius-md) 0 0; background: var(--dsw-alias-bg-layer-1); }
-.dsh-deps-footer-meta { min-width: 0; }
-.dsh-deps-footer-meta p { margin: 0; }
-.dsh-deps-footer-count { font-size: 13px; font-weight: 600; line-height: 20px; }
-.dsh-deps-footer-reason, .dsh-deps-notice { margin-top: 2px; color: var(--dsw-alias-label-tertiary); font-size: 12px; line-height: 18px; }
-.dsh-deps-handoff { margin-top: 2px; color: var(--dsw-alias-state-success-primary); font-size: 12px; line-height: 18px; }
-.dsh-deps-footer-actions { display: flex; align-items: center; gap: 8px; flex: none; }
+.dsh-deps-prompt { margin: 0 12px 8px; border: 1px solid var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-lg); background: var(--dsw-alias-bg-layer-1); padding: 8px 10px; }
+.dsh-deps-prompthead { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.dsh-deps-prompthead h3 { margin: 0; font-size: 13px; }
+.dsh-deps-prompttext { margin: 8px 0 0; padding: 10px; border-radius: var(--dsw-radius-md); background: var(--dsw-alias-bg-base); color: var(--dsw-alias-label-primary); font-family: var(--dsw-font-markdown-code-font-family, ui-monospace, SFMono-Regular, Consolas, monospace); font-size: 12px; line-height: 18px; overflow: auto; white-space: pre-wrap; }
+.dsh-deps-footer { position: sticky; bottom: 0; z-index: 1; display: flex; align-items: flex-end; justify-content: space-between; gap: 12px; padding: 10px 12px; border-top: 1px solid var(--dsw-alias-border-l2); background: var(--dsw-alias-bg-layer-1); }
+.dsh-deps-footermeta { min-width: 0; }
+.dsh-deps-footermeta p { margin: 0; }
+.dsh-deps-footercount { font-size: 13px; font-weight: 600; line-height: 20px; }
+.dsh-deps-footerreason, .dsh-deps-notice, .dsh-deps-footernote { margin-top: 2px; color: var(--dsw-alias-label-tertiary); font-size: 12px; line-height: 18px; }
+.dsh-deps-footeractions { display: flex; align-items: center; gap: 8px; flex: none; }
 @container (width <= 560px) {
   .dsh-deps-head { flex-direction: column; }
-  .dsh-deps-rowmain { grid-template-columns: minmax(0, 1fr); }
-  .dsh-deps-statuscol { grid-column: 1; grid-row: 2; justify-content: flex-start; padding-bottom: 9px; }
-  .dsh-deps-id { display: none; }
+  .dsh-deps-scroll { padding: 0 8px; }
+  .dsh-deps-cell-used, .dsh-deps-cell-status { display: none; }
+  .dsh-deps-cell-version { width: 86px; }
+  .dsh-deps-rowmeta { display: flex; grid-column: 2; grid-row: 2; align-items: center; gap: 6px; min-width: 0; margin-top: 2px; }
+  .dsh-deps-pkg { display: none; }
+  .dsh-deps-envgrid { grid-template-columns: minmax(0, 1fr); }
   .dsh-deps-footer { flex-direction: column; align-items: stretch; }
-  .dsh-deps-footer-actions { justify-content: flex-end; }
-}
-@media (max-width: 560px) {
-  .dsh-deps-head { flex-direction: column; }
-  .dsh-deps-rowmain { grid-template-columns: minmax(0, 1fr); }
-  .dsh-deps-statuscol { grid-column: 1; grid-row: 2; justify-content: flex-start; padding-bottom: 9px; }
-  .dsh-deps-id { display: none; }
-  .dsh-deps-footer { flex-direction: column; align-items: stretch; }
-  .dsh-deps-footer-actions { justify-content: flex-end; }
+  .dsh-deps-footeractions { justify-content: flex-end; }
+  .dsh-deps-banner, .dsh-deps-prompt { margin-left: 8px; margin-right: 8px; }
 }
 `
