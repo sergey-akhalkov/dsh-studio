@@ -169,8 +169,10 @@ an instance. Changing the token (a new bot) or the owner resets routing and also
   per-session import watermark is advanced before each send, so a repeated selection imports only
   events above it and a crash may skip the remaining events but never repeats a delivered one;
   imported prompts also claim the owner-echo watermark so a later observation is not echoed again. A
-  missing or failed history read warns once and leaves the confirmed topic linked, and imported sends
-  take the same group-queue slots as live traffic.
+  missing or failed history read warns once and leaves the confirmed topic linked; a failure during
+  the import resumes above the watermark on the next selection, while a topic created without a
+  readable cutoff is not backfilled later. Imported sends take the same group-queue slots as live
+  traffic.
 - **Formatted delivery.** Streamed assistant text and turn completions are sent as Telegram HTML:
   plain `&`, `<`, and `>` are escaped, and only complete, equal-width, word-bounded
   `**bold**`/`__bold__`, `*italic*`/`_italic_`, backtick code, triple-backtick fences, `~~strike~~`,
@@ -312,7 +314,7 @@ is derived data, and a missing or unparsable file starts from defaults.
   A General start notice missed by a restart is not replayed, while an imported message is never
   re-delivered: the topic cutoff and the import watermark are durable. A topic that predates this
   change has no cutoff and is not backfilled; a failed cold-history read leaves the linked topic empty
-  and warns once, and a later selection retries above the watermark.
+  and warns once, and a failure during the import resumes above the watermark on the next selection.
 - A `409 Conflict` means another consumer polls the same bot: this host warns, backs off
   exponentially with jitter, and keeps polling. Two machines sharing one token are the deployment
   error that produces it; the audience check cannot detect the shared token because Telegram

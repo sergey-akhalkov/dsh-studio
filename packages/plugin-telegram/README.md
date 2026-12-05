@@ -111,10 +111,10 @@ one quoted `You:` message and each assistant text message uses the normal HTML d
 order, up to the topic's recorded history cutoff. Tool calls, results, command payloads, reasoning,
 commands, bridge-admitted prompts, and non-direct sources stay local. Imported sends share the group
 budget, and a durable per-session watermark advances before each send, so a retry or a repeated
-selection never duplicates a delivered message and a failed run resumes above the watermark. A topic
-created by a live trigger records that trigger's sequence, so a later selection imports only what
-precedes the live message; topics that existed before this change have no cutoff and are not
-backfilled.
+selection never duplicates a delivered message and a failed run resumes above the watermark. A
+selection whose history read fails links the topic and warns once without a backfill. A topic created
+by a live trigger records that trigger's sequence, so a later selection imports only what precedes
+the live message; topics that existed before this change have no cutoff and are not backfilled.
 
 `/new <idea>` is accepted only in the General topic and uses the raw remainder as the idea; it calls
 `sessionController.create({})` with no requested session id, records the returned identity, and links
