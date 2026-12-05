@@ -108,11 +108,13 @@ an instance. Changing the token (a new bot) or the owner resets routing and also
 
 ## Behavior
 
-- **Command menu.** Once the audience check verifies the bound group, the bridge publishes `/start`,
-  `/sessions`, `/stop`, and `/new` with a short description each for the served chat, so typing `/`
-  lists them with explanations. Publication is best-effort: a failure warns and is retried on the
-  next verification, never closes delivery, and a rate-limited rejection waits for Telegram's retry
-  deadline. The list is static and names only the commands the bridge serves.
+- **Command menu.** Once the audience check verifies the bound group, the bridge publishes one command
+  list for the served chat, so typing `/` lists these commands with their descriptions: `/start`
+  (Bind this group and this machine instance to the bot), `/sessions` (List root sessions and link
+  one to its topic), `/stop` (Stop the session linked to this topic), and `/new` (Start a new root
+  session from General: /new <idea>). Publication is best-effort: a failure warns and is retried on
+  the next verification, never closes delivery, and a rate-limited rejection waits for Telegram's
+  retry deadline. The list is static and names only the commands the bridge serves.
 - **Topics.** Every root session that runs a turn gets one forum topic, created lazily at the start of
   its first root turn, immediately before its first outbound content when no live topic exists yet,
   or when the owner selects it in `/sessions`; a session start, a title, or a `step/start` never
