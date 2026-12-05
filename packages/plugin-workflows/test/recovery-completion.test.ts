@@ -173,7 +173,6 @@ function fakeHost(
         return { workflowOwned: false, specReview: true, taskProgress: true, laneFanout: true }
       }
       if (name === 'goalContinuityStatus') return { automation: false }
-      if (name === 'verificationGateStatus') return { steering: false }
       if (name === 'commands') return { register: () => () => {} }
       if (provided.has(name)) return provided.get(name)
       return undefined

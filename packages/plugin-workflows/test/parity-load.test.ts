@@ -44,7 +44,9 @@ describe('parity report load filter', () => {
     const result = parityLoadIssues(definitions, undefined, 'missing.json', 'not found')
     expect([...result.refused].sort()).toEqual(bound.sort())
     expect(result.issues).toHaveLength(bound.length)
-    for (const issue of result.issues) expect(issue).toContain('legacy gate')
+    for (const issue of result.issues) {
+      expect(issue).toMatch(/legacy checkpoint gate|fix the parity report/u)
+    }
   })
 
   it('refuses the bound definitions when a gate or its retained replay is not pass', () => {

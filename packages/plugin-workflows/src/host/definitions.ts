@@ -1505,7 +1505,6 @@ export interface LegacySignalState {
 /** The exact profile switch that owns each legacy signal. */
 export const SWITCH_BY_SIGNAL: Readonly<Record<string, string>> = {
   work_checkpoint: 'checkpoint.automation',
-  'verification-gate': 'the verification-gate row',
 }
 
 function retirementRemedy(

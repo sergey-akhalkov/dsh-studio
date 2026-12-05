@@ -171,26 +171,6 @@ stock `@deepseek-ai/dsh-subagent-codex` bundle is not selected by the installer.
 The list is the single source in [`dsh.json`](../dsh.json) (`installBundles`); the standalone installer
 contains its own copy, and repository validation fails if the two disagree.
 
-### Setup-provided plugin bundles
-
-In addition to the shipped DSH bundles above, the setup bundle mounts its own `@dsh-studio/plugin-*`
-rows; the root `README.md` plugin table lists them all. The verification gate is inert until an owner
-configures it:
-
-- **Verification gate** — `@dsh-studio/plugin-verification-gate` (row `dsh-studio-verification-gate`).
-  It refuses to close a code-changing turn until one exact check command succeeds after the last
-  edit. The shipped row has no `commands`, so every turn closes as before. To use it, name the check
-  in the profile's `cordis.patch.yml` (a patch replaces the whole config, so restate it):
-
-  ```yaml
-  - id: dsh-studio-verification-gate
-    config:
-      commands:
-        - pnpm check
-  ```
-
-  `maxBlocks` defaults to 8. See [verification-gate.md](verification-gate.md).
-
 ### Pinned third-party bundle
 
 The installer also installs one third-party bundle from a commit-pinned git spec:
@@ -483,7 +463,6 @@ id not listed here in its old spelling.
 | `dsh-setup-serena-guidance`     | `dsh-studio-serena-guidance`     |
 | `dsh-setup-settings`            | `dsh-studio-settings`            |
 | `dsh-setup-telegram`            | `dsh-studio-telegram`            |
-| `dsh-setup-verification-gate`   | `dsh-studio-verification-gate`   |
 | `dsh-setup-workflows`           | `dsh-studio-workflows`           |
 | `dsh-setup-working-principles`  | `dsh-studio-working-principles`  |
 | `dsh-setup-worktrees`           | `dsh-studio-worktrees`           |
@@ -494,7 +473,7 @@ If the patch copies the shipped observability map, also replace its four `mounte
 `dsh-studio:serena`. A copied map that keeps an old section reports that signal as `not mounted` in
 the Observability view.
 
-Three retired ids have no current counterpart and keep their old spelling. Leave them where they are;
+Five retired ids have no current counterpart and keep their old spelling. Leave them where they are;
 they load as no-ops:
 
 - `dsh-setup-nuphus-mcp` and `dsh-setup-serena` configure nothing. Control the servers with the
@@ -506,6 +485,13 @@ they load as no-ops:
 - `dsh-setup-delegation-rules` was removed without a replacement plugin. Move its intent to the
   workflows `reviewers` map and the shipped review definitions in
   [workflows.md](workflows.md#migration-and-rollback); the composed profile ignores the old entry.
+- `dsh-setup-verification-gate` and `dsh-studio-verification-gate` are the removed verification-gate
+  row. Both load as no-ops. Verification is configured on the `dsh-studio-workflows` row with
+  `verify.commands` and `verify.maxBlocks`; a profile that selected the standalone
+  `@dsh-studio/plugin-verification-gate` bundle also removes that bundle from
+  `dsh.profile.bundles` and its profile dependency, and moves the configured command and cap to those
+  settings. Rollback is a version downgrade. See
+  [workflows.md](workflows.md#migration-and-rollback).
 
 A reviewer override is not retargeted either: an entry that still names the removed
 `codex-subagent` or `codex-subagent-write` provider must become `provider: spawn` with

@@ -74,7 +74,7 @@ describe('setup release composition', () => {
     expect((workflows.reviewQueue as Record<string, unknown>).maxQueued).toBeUndefined()
     const parsed = parse(await loadPatch()) as Array<{ insert?: PatchRow[] }> | PatchRow[]
     const rows = parsed.flatMap((entry) => ('insert' in entry ? (entry.insert ?? []) : []))
-    expect(rows.find((row) => row.id === 'dsh-studio-verification-gate')?.disabled).toBe(true)
+    expect(rows.find((row) => row.id === 'dsh-studio-verification-gate')).toBeUndefined()
   })
 
   it('loads the built setup tree in a fresh profile', async () => {

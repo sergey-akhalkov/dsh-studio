@@ -519,20 +519,24 @@ export async function loadApprovedDefinitions(workspace, options) {
                     errors.push(`definition "${id}" is refused: the approved local copy drops or weakens the installed definition's declared "${installed.settings.gate}" gate (it must keep the active trigger, its exact match, settings.gate, and the {name} capture), so the installed definition remains effective; re-save a copy from the installed template and approve it (the retired <name> token cannot be used)`);
                     continue;
                 }
-                // The copy may not drop or swap the installed legacy binding: ownership
-                // is resolved from that binding, so editing it bypasses the switch.
-                if (!sameLegacyBinding(installed, parsed)) {
-                    errors.push(`definition "${id}" is refused: the approved local copy removes or replaces the installed definition's legacy ownership binding, so the installed definition remains effective; re-save a copy from the installed template and approve it`);
+            }
+            // The copy may not drop or swap the installed legacy binding: ownership is
+            // resolved from that binding, so editing it bypasses the profile switch.
+            // A stale copy from a pre-removal template declares a binding the shipped
+            // definition no longer has, so the shipped gate stays effective.
+            const declaresLegacy = parsed.settings.legacy !== undefined ||
+                parsed.steps.some((step) => step.legacy !== undefined);
+            if (installed !== undefined && declaresLegacy && !sameLegacyBinding(installed, parsed)) {
+                errors.push(`definition "${id}" is refused: the approved local copy removes or replaces the installed definition's legacy ownership binding, so the installed definition remains effective; re-save a copy from the installed template and approve it`);
+                continue;
+            }
+            // The override must itself load under the profile's ownership rules;
+            // otherwise applyLoadRules would drop both it and the installed gate.
+            if (installed?.settings.gate !== undefined && options.installedLegacy !== undefined) {
+                const resolution = resolveOwnership(parsed, options.installedLegacy, options.enabledLegacy);
+                if (resolution.issues.length > 0) {
+                    errors.push(`definition "${id}" is refused: the approved local copy would not load under the profile's ownership rules (${resolution.issues[0]?.slice(0, 200)}), so the installed definition with its "${installed.settings.gate}" gate remains effective; re-save a copy from the installed template and approve it`);
                     continue;
-                }
-                // The override must itself load under the profile's ownership rules;
-                // otherwise applyLoadRules would drop both it and the installed gate.
-                if (options.installedLegacy !== undefined) {
-                    const resolution = resolveOwnership(parsed, options.installedLegacy, options.enabledLegacy);
-                    if (resolution.issues.length > 0) {
-                        errors.push(`definition "${id}" is refused: the approved local copy would not load under the profile's ownership rules (${resolution.issues[0]?.slice(0, 200)}), so the installed definition with its "${installed.settings.gate}" gate remains effective; re-save a copy from the installed template and approve it`);
-                        continue;
-                    }
                 }
             }
             local.set(id, parsed);

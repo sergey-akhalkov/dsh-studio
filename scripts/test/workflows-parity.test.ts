@@ -101,6 +101,46 @@ describe('retirement parity report', { timeout: 180_000 }, () => {
     }
   })
 
+  it('fails --check when a frozen verification decision and its outcome are edited together', async () => {
+    const original = readFileSync(BASELINE_FILE, 'utf8')
+    const marker = [
+      "  'verify-code-write-missing-check': refuse(",
+      "    'the legacy gate refused a code write with no passing check',",
+      '  ),',
+    ].join('\n')
+    const edited = original.replace(
+      marker,
+      "  'verify-code-write-missing-check': allow('an edited frozen decision'),",
+    )
+    expect(edited).not.toBe(original)
+    try {
+      writeFileSync(BASELINE_FILE, edited, 'utf8')
+      // The decision and its matching workflow outcome move together, so only
+      // the baseline fingerprint can catch the edit.
+      const cases = PARITY_CASES.map((entry) =>
+        entry.id === 'verify-code-write-missing-check'
+          ? {
+              ...entry,
+              legacy: { decision: 'allow' as const, reason: 'an edited frozen decision' },
+              legacyCheck: async () => ({
+                decision: 'allow' as const,
+                reason: 'an edited frozen decision',
+              }),
+              workflow: async () => ({
+                decision: 'allow' as const,
+                reason: 'the matching workflow outcome',
+              }),
+            }
+          : entry,
+      )
+      const check = await checkParityReport(shippedParityReportPath(), cases)
+      expect(check.ok).toBe(false)
+      expect(check.detail).toMatch(/stale|baseline/u)
+    } finally {
+      writeFileSync(BASELINE_FILE, original, 'utf8')
+    }
+  })
+
   it('passes every replayed gate and records the replay counts', async () => {
     const report = await buildParityReport(new Date('2026-11-08T00:00:00.000Z'))
     expect(report.change).toBe('retire-legacy-gates')

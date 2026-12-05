@@ -109,10 +109,7 @@ describe('shipped ownership after the retirement flip', () => {
 
     const verify = definition('verify')
     expect(verify.settings.gateOwnership).toBe('own')
-    expect(verify.settings.legacy).toEqual({
-      plugin: 'verification-gate',
-      signal: 'verification-gate',
-    })
+    expect(verify.settings.legacy).toBeUndefined()
     expect(verify.trigger.applicability).toBe('code-write')
   })
 

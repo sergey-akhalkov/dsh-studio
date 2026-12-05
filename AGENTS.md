@@ -98,10 +98,10 @@ turn without the record is refused ([docs/workflows.md](docs/workflows.md)).
 ([docs/workflows.md](docs/workflows.md#review-severity-rubric)); the rest is P1/hardening, and after
 a unit's third round only a new P0 blocks.
 
-**Review and gate ownership.** `workflows` owns every review and gate close; `goal-continuity` and
-`verification-gate` keep their rows and legacy sources, and a legacy behavior moves to `own` only
-after the tracked parity report passes (`--check` in the release gate). Rollback is a version
-downgrade ([migration](docs/workflows.md#migration-and-rollback)).
+**Review and gate ownership.** `workflows` owns every review and gate close; `goal-continuity` keeps
+its row and checkpoint legacy source, and a legacy behavior moves to `own` only after the tracked
+parity report passes (`--check` in the release gate). Rollback is a version downgrade
+([migration](docs/workflows.md#migration-and-rollback)).
 
 A checked task needs a committed `openspec/changes/<change>/reviews/<taskId>.json` task-review PASS.
 With `archiveGate: true` the engine refuses `openspec archive` and archive moves until every checked

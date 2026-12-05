@@ -4,11 +4,6 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { CheckpointHarness } from '../../plugin-goal-continuity/test/checkpoint-harness.ts'
-import { decideVerifyClose } from '../../plugin-verification-gate/src/host/index.ts'
-import {
-  shellResult,
-  Harness as VerifyHarness,
-} from '../../plugin-verification-gate/test/harness.ts'
 import { parseArchiveCommand } from '../lib/command-parse.js'
 import type { Evidence } from '../lib/definitions.js'
 import { currentSpecDigest, verifyEvidence } from '../lib/evidence.js'
@@ -38,7 +33,7 @@ import {
   recognizeArchiveCommands,
   reviewerBindingOf,
 } from '../src/shared/approval.ts'
-import { RETAINED_BASELINE } from './parity-baseline.ts'
+import { RETAINED_BASELINE, VERIFICATION_BASELINE } from './parity-baseline.ts'
 
 /**
  * The shared retirement-parity fixture table. Each case carries the legacy
@@ -46,7 +41,9 @@ import { RETAINED_BASELINE } from './parity-baseline.ts'
  * and an executable legacy replay plus a workflow-side evaluation that calls
  * the same function the owned gate calls. The retired gates are compared; the
  * replayed spec-review, integration, progress, and lane cases run both sides so
- * a missing evaluator or a changed decision fails certification.
+ * a missing evaluator or a changed decision fails certification. The
+ * verification cases' legacy side is the retained baseline: the removed plugin
+ * imports nothing, and the workflow side still executes.
  */
 
 export type ParityGate = 'checkpoint' | 'task-review' | 'verification'
@@ -755,6 +752,7 @@ export const PARITY_CASES: readonly ParityCase[] = [
     id: 'verify-code-write-missing-check',
     gate: 'verification',
     legacy: REFUSE,
+    legacyCheck: verificationBaseline('verify-code-write-missing-check'),
     workflow: () =>
       verifyWorkflow({
         commands: ['pnpm check'],
@@ -766,6 +764,7 @@ export const PARITY_CASES: readonly ParityCase[] = [
     id: 'verify-code-write-success',
     gate: 'verification',
     legacy: ALLOW,
+    legacyCheck: verificationBaseline('verify-code-write-success'),
     workflow: () =>
       verifyWorkflow({
         commands: ['pnpm check'],
@@ -777,6 +776,7 @@ export const PARITY_CASES: readonly ParityCase[] = [
     id: 'verify-code-write-failed-check',
     gate: 'verification',
     legacy: REFUSE,
+    legacyCheck: verificationBaseline('verify-code-write-failed-check'),
     workflow: () =>
       verifyWorkflow({
         commands: ['pnpm check'],
@@ -788,18 +788,21 @@ export const PARITY_CASES: readonly ParityCase[] = [
     id: 'verify-non-code-turn',
     gate: 'verification',
     legacy: ALLOW,
+    legacyCheck: verificationBaseline('verify-non-code-turn'),
     workflow: () => verifyWorkflow({ commands: ['pnpm check'], results: [] }),
   },
   {
     id: 'verify-inert-no-commands',
     gate: 'verification',
     legacy: ALLOW,
+    legacyCheck: verificationBaseline('verify-inert-no-commands'),
     workflow: () => verifyWorkflow({ commands: [], lastWriteAt: 100, results: [] }),
   },
   {
     id: 'verify-background-check',
     gate: 'verification',
     legacy: REFUSE,
+    legacyCheck: verificationBaseline('verify-background-check'),
     workflow: () =>
       verifyWorkflow({
         commands: ['pnpm check'],
@@ -811,6 +814,7 @@ export const PARITY_CASES: readonly ParityCase[] = [
     id: 'verify-settings-profile-a',
     gate: 'verification',
     legacy: ALLOW,
+    legacyCheck: verificationBaseline('verify-settings-profile-a'),
     workflow: () =>
       verifyWorkflow({
         commands: ['pnpm check'],
@@ -822,6 +826,7 @@ export const PARITY_CASES: readonly ParityCase[] = [
     id: 'verify-settings-profile-b',
     gate: 'verification',
     legacy: ALLOW,
+    legacyCheck: verificationBaseline('verify-settings-profile-b'),
     workflow: () =>
       verifyWorkflow({
         commands: ['rtk pnpm check', 'cargo test'],
@@ -833,12 +838,14 @@ export const PARITY_CASES: readonly ParityCase[] = [
     id: 'verify-cap-129-refuses-below',
     gate: 'verification',
     legacy: REFUSE,
+    legacyCheck: verificationBaseline('verify-cap-129-refuses-below'),
     workflow: async () => verifyCapDecision(129, 128),
   },
   {
     id: 'verify-cap-129-allows-at-cap',
     gate: 'verification',
     legacy: ALLOW,
+    legacyCheck: verificationBaseline('verify-cap-129-allows-at-cap'),
     workflow: async () => verifyCapDecision(129, 129),
   },
   {
@@ -1084,28 +1091,15 @@ async function legacyCheckpointCase(kind: string): Promise<ParityDecision> {
   }
 }
 
-async function legacyVerifyCase(
-  kind: string,
-  commands: readonly string[] = ['pnpm check'],
-  maxBlocks = 8,
-): Promise<ParityDecision> {
-  const short = kind.replace(/^verify-/u, '')
-  const configured = short === 'inert-no-commands' ? [] : commands
-  const harness = new VerifyHarness({ commands: [...configured], maxBlocks })
-  await harness.preStep(1)
-  if (short !== 'non-code-turn') await harness.write('src/a.ts')
-  const command = configured.at(-1) ?? 'pnpm check'
-  if (short === 'code-write-success') {
-    await harness.shell(command, shellResult())
+/** The frozen legacy decision for one verification case; the workflow side executes. */
+function verificationBaseline(id: string): () => Promise<ParityDecision> {
+  return async () => {
+    const frozen = VERIFICATION_BASELINE[id]
+    if (frozen === undefined) {
+      throw new Error(`the frozen verification decision "${id}" is missing from the baseline`)
+    }
+    return frozen
   }
-  if (short === 'code-write-failed-check') {
-    await harness.shell(command, shellResult({ exitCode: 1 }))
-  }
-  if (short === 'background-check') {
-    await harness.shell(command, shellResult({ kind: 'background' }))
-  }
-  await harness.stop(1)
-  return harness.steerTexts().length > 0 ? REFUSE : ALLOW
 }
 
 async function legacyReviewCase(verdict?: string): Promise<ParityDecision> {
@@ -1148,19 +1142,6 @@ const LEGACY_CHECKS: Readonly<Record<string, () => Promise<ParityDecision>>> = {
   'task-review-pass': () => legacyReviewCase('PASS'),
   'task-review-error-intermediate': () => legacyReviewCase('ERROR'),
   'task-review-findings': () => legacyReviewCase('FINDINGS'),
-  'verify-code-write-missing-check': () => legacyVerifyCase('verify-code-write-missing-check'),
-  'verify-code-write-success': () => legacyVerifyCase('verify-code-write-success'),
-  'verify-code-write-failed-check': () => legacyVerifyCase('verify-code-write-failed-check'),
-  'verify-non-code-turn': () => legacyVerifyCase('non-code-turn'),
-  'verify-inert-no-commands': () => legacyVerifyCase('inert-no-commands'),
-  'verify-background-check': () => legacyVerifyCase('verify-background-check'),
-  'verify-settings-profile-a': () => legacyVerifyCase('code-write-success', ['pnpm check'], 8),
-  'verify-settings-profile-b': () =>
-    legacyVerifyCase('code-write-success', ['rtk pnpm check', 'cargo test'], 129),
-  'verify-cap-129-refuses-below': () =>
-    Promise.resolve(decideVerifyClose(true, 128, 129) === 'refuse' ? REFUSE : ALLOW),
-  'verify-cap-129-allows-at-cap': () =>
-    Promise.resolve(decideVerifyClose(true, 129, 129) === 'unverified' ? ALLOW : REFUSE),
 }
 
 /* ------------------------------------------------------------------ */

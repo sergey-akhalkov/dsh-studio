@@ -38,7 +38,6 @@
     "@dsh-studio/plugin-serena": "3.0.0",
     "@dsh-studio/plugin-settings": "3.0.0",
     "@dsh-studio/plugin-telegram": "3.0.0",
-    "@dsh-studio/plugin-verification-gate": "3.0.0",
     "@dsh-studio/plugin-workflows": "3.0.0",
     "@dsh-studio/plugin-working-principles": "3.0.0",
     "@dsh-studio/plugin-worktrees": "3.0.0",
@@ -76,7 +75,6 @@
     "@dsh-studio/plugin-serena",
     "@dsh-studio/plugin-settings",
     "@dsh-studio/plugin-telegram",
-    "@dsh-studio/plugin-verification-gate",
     "@dsh-studio/plugin-workflows",
     "@dsh-studio/plugin-working-principles",
     "@dsh-studio/plugin-worktrees"

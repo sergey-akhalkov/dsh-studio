@@ -279,8 +279,9 @@ describe('shipped observability signal map', () => {
     const eligible = shippedRows().filter((row) => row.eligible !== undefined)
     // The workflow-owned gate rows stay eligible; other rows must not join them.
     expect(eligible.map((row) => row.id)).toEqual(
-      expect.arrayContaining(['goal-continuity', 'verification-gate', 'workflows']),
+      expect.arrayContaining(['goal-continuity', 'workflows']),
     )
+    expect(eligible.map((row) => row.id)).not.toContain('verification-gate')
     const workflows = shippedRows().find((row) => row.id === 'workflows')
     expect(workflows).toMatchObject({ kind: 'signal', label: 'Workflows' })
     expect(workflows?.match).toEqual([{ tool: 'workflows' }, { sourceKind: 'workflows-gate' }])

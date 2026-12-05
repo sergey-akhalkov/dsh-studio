@@ -145,9 +145,6 @@
     - id: dsh-studio-telegram
       name: "@dsh-studio/plugin-telegram"
       disabled: true
-    - id: dsh-studio-verification-gate
-      name: "@dsh-studio/plugin-verification-gate"
-      disabled: true
     - id: dsh-studio-workflows
       name: "@dsh-studio/plugin-workflows"
       config:
@@ -251,16 +248,6 @@
         match:
           - tool: workflows
           - sourceKind: workflows-gate
-        eligible:
-          - tool: edit
-          - tool: write
-      - id: verification-gate
-        label: Verification gate
-        kind: signal
-        trigger: the verification gate steers a turn close
-        goal: a turn closes only with evidence
-        match:
-          - sourceKind: verification-gate
         eligible:
           - tool: edit
           - tool: write
