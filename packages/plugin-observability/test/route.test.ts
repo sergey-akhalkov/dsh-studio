@@ -714,7 +714,7 @@ describe('report route', () => {
       response as unknown as ServerResponse,
     )
     expect(response.status).toBe(400)
-    expect((response.json() as { error: string }).error).toContain('session, day, week, month')
+    expect((response.json() as { error: string }).error).toContain('session, day, week, month, all')
     expect(test.calls).toEqual(['admission'])
   })
 
@@ -768,8 +768,13 @@ describe('report route', () => {
 interface ReportBody {
   failures: Array<Record<string, unknown>>
   failureTotals: { total: number; toolFailures: number; recovered: number }
+  failureGroups: Array<{
+    latest: { message?: string; argumentsExcerpt?: string; trace: unknown[] }
+  }>
   toolOutcomes: Array<{ tool: string; calls: number; failed: number }>
   rows: Array<{ id: string; readiness?: string; trigger?: string }>
+  plugins?: Array<{ id: string; status: string }>
+  pluginListStatus?: string
 }
 
 async function failureResponse(
@@ -785,7 +790,7 @@ async function failureResponse(
 }
 
 describe('failure report', () => {
-  it('carries failure entries and no message text, arguments, or raw reason', async () => {
+  it('carries the failure message, arguments excerpt, and grouped exception', async () => {
     const { status, body, text } = await failureResponse(failureQuery())
     expect(status).toBe(200)
     expect(body.failures).toHaveLength(1)
@@ -806,9 +811,10 @@ describe('failure report', () => {
       recovered: 0,
     })
     expect(body.toolOutcomes).toEqual([{ tool: 'edit', calls: 1, failed: 1 }])
-    expect(text).not.toContain(SECRET)
+    expect(body.failureGroups).toHaveLength(1)
+    expect(body.failureGroups[0]?.latest.message).toBe(SECRET)
+    expect(body.failureGroups[0]?.latest.argumentsExcerpt).toBe(ARGUMENTS)
     expect(text).not.toContain(RAW_REASON)
-    expect(text).not.toContain('secret-notes.md')
   })
 
   it('names the failure sessions through the batch title lookup', async () => {
@@ -927,5 +933,111 @@ describe('guidance readiness route', () => {
         },
       }),
     ).toBe('not mounted')
+  })
+})
+
+describe('all range and installed plugin route', () => {
+  const editorRows = [{ id: 'editor', label: 'Editor', kind: 'signal', match: [{ tool: 'edit' }] }]
+
+  function configEditor(names: readonly string[]): { get(name: string): unknown } {
+    return {
+      get(name) {
+        if (name !== 'configEditor') return undefined
+        return { entries: () => names.map((value) => ({ options: { name: value } })) }
+      },
+    }
+  }
+
+  it('serves range=all with 30 buckets, no baseline, plugins, and grouped failures', async () => {
+    const test = harness({
+      query: failureQuery(undefined, true),
+      reflect: configEditor(['@dsh-studio/plugin-editor']),
+      rows: editorRows,
+    })
+    const response = new FakeResponse()
+    await test.route.handler(
+      request(`${REPORT_PATH}?range=all&session=session-1`),
+      response as unknown as ServerResponse,
+    )
+    expect(response.status).toBe(200)
+    const body = response.json() as ReportBody & {
+      range: string
+      from: number
+      to: number
+      bucketLabels: string[]
+      baseline?: unknown
+      pluginListStatus?: string
+    }
+    expect(body.range).toBe('all')
+    expect(body.from).toBe(0)
+    expect(body.bucketLabels).toHaveLength(30)
+    expect(body.baseline).toBeUndefined()
+    expect(body.plugins).toHaveLength(1)
+    expect(body.plugins?.[0]?.id).toBe('editor')
+    expect(body.pluginListStatus).toBe('available')
+    expect(body.failureGroups).toHaveLength(1)
+    expect(body.failureGroups[0]?.latest.trace.length).toBeLessThanOrEqual(8)
+  })
+
+  it('reads no session twice when the new fields are computed', async () => {
+    let sessionsRead = 0
+    const base = failureQuery()
+    const query: SessionQueryService = {
+      ...base,
+      async readSession(id) {
+        sessionsRead += 1
+        return base.readSession(id)
+      },
+    }
+    const test = harness({
+      query,
+      reflect: configEditor(['@dsh-studio/plugin-editor']),
+      rows: editorRows,
+    })
+    const response = new FakeResponse()
+    await test.route.handler(
+      request(`${REPORT_PATH}?range=week&session=session-1`),
+      response as unknown as ServerResponse,
+    )
+    expect(response.status).toBe(200)
+    // One read for the session, none for the groups or the plugin rows.
+    expect(sessionsRead).toBe(1)
+  })
+
+  it('records the cache evidence for a first all request and its follow-up', async () => {
+    let listCalls = 0
+    const base = failureQuery()
+    const query: SessionQueryService = {
+      ...base,
+      async listSessions() {
+        listCalls += 1
+        return base.listSessions()
+      },
+    }
+    const test = harness({ query })
+    const firstStarted = performance.now()
+    const first = new FakeResponse()
+    await test.route.handler(
+      request(`${REPORT_PATH}?range=all&session=session-1`),
+      first as unknown as ServerResponse,
+    )
+    const firstMs = performance.now() - firstStarted
+    const secondStarted = performance.now()
+    const second = new FakeResponse()
+    await test.route.handler(
+      request(`${REPORT_PATH}?range=all&session=session-1`),
+      second as unknown as ServerResponse,
+    )
+    const secondMs = performance.now() - secondStarted
+    expect(first.status).toBe(200)
+    expect(second.status).toBe(200)
+    // The 10-second report cache answers the repeat without a corpus read.
+    expect(listCalls).toBe(1)
+    expect(secondMs).toBeLessThanOrEqual(firstMs)
+    expect(second.json()).toEqual(first.json())
+    // Measurable evidence for the apply report.
+    console.log(
+      `observability all-range cache evidence: first=${firstMs.toFixed(2)}ms second=${secondMs.toFixed(2)}ms`,
+    )
   })
 })

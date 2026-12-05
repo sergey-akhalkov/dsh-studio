@@ -217,6 +217,21 @@ describe('baseline reader', () => {
     expect(baseline).toBeUndefined()
   })
 
+  it('has no baseline for the all range and reads nothing', async () => {
+    const window = rangeWindow('all', NOW, 0)
+    const query = new FakeQuery([record('now', '/workspace')], new Map())
+    const baseline = await readBaseline({
+      query,
+      range: 'all',
+      now: NOW,
+      sessionId: 'now' as unknown as SessionId,
+      windowFrom: window.from,
+      windowTo: window.to,
+    })
+    expect(baseline).toBeUndefined()
+    expect(query.calls).toHaveLength(0)
+  })
+
   it('uses an equal-length previous window for a week and a month', async () => {
     for (const range of ['week', 'month'] as const) {
       const window = rangeWindow(range, NOW, 0)
@@ -412,6 +427,21 @@ describe('session reader', () => {
     expect(sessions.find((meta) => meta.id === 'child')?.parentSession).toBe('parent')
     const toolCalls = records.filter((value) => value.eventType === 'tool/call')
     expect(toolCalls.map((value) => value.tool).sort()).toEqual(['delegate', 'task_progress'])
+  })
+
+  it('reads every session in scope for the all range, descendants and old history included', async () => {
+    const { query } = workspace()
+    const { records, sessions } = await readSessions({
+      query,
+      range: 'all',
+      now: NOW,
+      sessionId: 'parent' as unknown as SessionId,
+    })
+    expect(query.calls.map((call) => call.id).sort()).toEqual(['child', 'old', 'parent'])
+    expect(sessions.map((meta) => meta.id).sort()).toEqual(['child', 'old', 'parent'])
+    expect(records.some((value) => value.sessionId === 'child')).toBe(true)
+    // The old session's events are older than a month and still in scope.
+    expect(records.some((value) => value.sessionId === 'old')).toBe(true)
   })
 
   it('builds a session report containing the child episode', async () => {

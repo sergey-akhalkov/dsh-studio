@@ -2,11 +2,11 @@ import type { TestableRow } from './builtins.js'
 import { matchesOwnedTool } from './builtins.js'
 import type { TraceRecord } from './records.js'
 
-/** The four fixed ranges of the view. */
-export type Range = 'session' | 'day' | 'week' | 'month'
+/** The fixed ranges of the view; `all` covers every session in scope. */
+export type Range = 'session' | 'day' | 'week' | 'month' | 'all'
 
 /** Every accepted range, in selector order. */
-export const RANGES: readonly Range[] = ['session', 'day', 'week', 'month']
+export const RANGES: readonly Range[] = ['session', 'day', 'week', 'month', 'all']
 
 /** Whether a value is one of the accepted ranges. */
 export function isRange(value: unknown): value is Range {
@@ -66,6 +66,20 @@ export function rangeWindow(range: Range, now: number, turns: number): RangeWind
     }
     buckets.push({ label: 'Outside turn', from: 0, to: 0 })
     return { range, from: 0, to: 0, buckets }
+  }
+  if (range === 'all') {
+    // All-time window: every recorded instant lies in [0, now], split into 30
+    // equal buckets. No baseline exists for it.
+    const end = now + 1
+    const buckets: BucketWindow[] = Array.from({ length: 30 }, (_unused, index) => {
+      const from = Math.floor((index * end) / 30)
+      return {
+        label: monthDayLabel(from),
+        from,
+        to: index === 29 ? end : Math.floor(((index + 1) * end) / 30),
+      }
+    })
+    return { range, from: 0, to: end, buckets }
   }
   if (range === 'day') {
     const from = startOfLocalHour(now) - 23 * HOUR_MS

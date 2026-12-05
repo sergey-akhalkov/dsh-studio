@@ -46,6 +46,20 @@ describe('aggregation buckets', () => {
     expect(aggregate(records, [], 'day', NOW).buckets).toHaveLength(24)
     expect(aggregate(records, [], 'week', NOW).buckets).toHaveLength(7)
     expect(aggregate(records, [], 'month', NOW).buckets).toHaveLength(30)
+    const all = aggregate(records, [], 'all', NOW)
+    expect(all.buckets).toHaveLength(30)
+    expect(all.from).toBe(0)
+    expect(all.to).toBe(NOW + 1)
+  })
+
+  it('keeps history older than a month inside the all range', () => {
+    const records = extractRecords('s', [
+      event('step/start', { turn: 1, step: 1 }, NOW - 60 * 24 * HOUR),
+      event('step/start', { turn: 1, step: 1 }, NOW - MINUTE),
+    ])
+    const all = aggregate(records, builtinRows(records), 'all', NOW)
+    expect(all.rows.get('activity.steps')?.counts.reduce((sum, count) => sum + count, 0)).toBe(2)
+    expect(aggregate(records, builtinRows(records), 'month', NOW).totals.records).toBe(1)
   })
 
   it('returns zero counts for an empty window in every range', () => {

@@ -278,7 +278,9 @@ describe('failure list', () => {
     })
     const turn = built.failures.find((failure) => failure.severity === 'turn failure')
     expect(turn?.errorCode).toBe('E_LLM')
-    expect(JSON.stringify(built)).not.toContain('PROVIDER-MESSAGE')
+    const group = built.failureGroups.find((entry) => entry.severity === 'turn failure')
+    expect(group?.latest.message).toBe('PROVIDER-MESSAGE')
+    expect(group?.ownerId).toBeUndefined()
   })
 
   it('shows a cut turn without any failed result', () => {
@@ -1169,5 +1171,278 @@ describe('checkpoint plan metrics', () => {
     })
     expect(report.plan?.checkpoints).toBe(1)
     expect(JSON.stringify(report)).not.toContain(secret)
+  })
+})
+
+/** One failed edit result with its call, for the redesign contract tests. */
+function failedEdit(
+  callId: string,
+  time: number,
+  options: {
+    readonly text?: string
+    readonly arguments_?: string
+    readonly name?: string
+    readonly code?: string
+  } = {},
+): SessionEvent[] {
+  return [
+    event(
+      'tool/call',
+      {
+        turn: 1,
+        step: 1,
+        callId,
+        name: 'edit',
+        arguments: options.arguments_ ?? '{"path":"notes.md"}',
+      },
+      time,
+    ),
+    event(
+      'tool/result',
+      {
+        turn: 1,
+        step: 1,
+        message: {
+          role: 'tool',
+          id: `m-${callId}`,
+          content: options.text === undefined ? [] : [{ type: 'text', text: options.text }],
+          source: { kind: 'tool', callId },
+          toolCallId: callId,
+          isError: true,
+        },
+        error: { name: options.name ?? 'ToolError', code: options.code ?? 'E_EDIT' },
+      },
+      time + 1000,
+    ),
+  ]
+}
+
+const editRow = parseRows({
+  rows: [{ id: 'editor', label: 'Editor', kind: 'signal', match: [{ tool: 'edit' }] }],
+})
+
+const installedWorkflows = {
+  status: 'available' as const,
+  plugins: [
+    { packageName: '@dsh-studio/plugin-editor', id: 'editor', label: 'Editor' },
+    { packageName: '@dsh-studio/plugin-telegram', id: 'telegram', label: 'Telegram' },
+  ],
+}
+
+describe('plugin and failure report fields', () => {
+  it('adds plugins, groups, and totals without changing the legacy failure list', () => {
+    const records = extractRecords('session-1', failedEdit('c1', NOW - 2 * MINUTE))
+    const report = buildReport({
+      range: 'session',
+      now: NOW,
+      records,
+      configured: editRow,
+      registry: new Set(['edit']),
+      installed: installedWorkflows,
+    })
+    expect(report.pluginListStatus).toBe('available')
+    expect(report.plugins.map((row) => [row.id, row.group, row.status])).toEqual([
+      ['editor', 'plugin', 'error'],
+      ['telegram', 'not instrumented', 'not instrumented'],
+    ])
+    expect(report.plugins[0]).toMatchObject({
+      installed: true,
+      observedCalls: 1,
+      errors: 1,
+      unrecoveredErrors: 1,
+      errorRate: 1,
+    })
+    expect(report.failureGroups).toHaveLength(1)
+    expect(report.failureGroups[0]).toMatchObject({
+      ownerId: 'editor',
+      ownerLabel: 'Editor',
+      events: 1,
+      sessions: 1,
+      severity: 'tool failure',
+    })
+    expect(report.failureGroupTotals).toEqual({
+      groups: 1,
+      sessions: 1,
+      fullyRecovered: 0,
+      unownedEvents: 0,
+    })
+    // The legacy shape is additive and unchanged.
+    expect(report.failures).toHaveLength(1)
+    expect(report.failureTotals.total).toBe(1)
+  })
+
+  it('computes the all range over every session, 30 buckets, and no baseline', () => {
+    const old = extractRecords('session-old', [
+      event('turn/start', { turn: 1 }, 1000),
+      ...failedEdit('o1', 2000),
+    ])
+    const recent = extractRecords('session-recent', [...failedEdit('r1', NOW - 2 * MINUTE)])
+    const baseline = extractRecords('session-previous', failedEdit('p1', NOW - 20 * MINUTE))
+    const report = buildReport({
+      range: 'all',
+      now: NOW,
+      records: [...old, ...recent],
+      configured: editRow,
+      registry: new Set(['edit']),
+      installed: installedWorkflows,
+      baseline: {
+        kind: 'previous equal window',
+        records: baseline,
+        from: NOW - 40 * MINUTE,
+        to: NOW - 20 * MINUTE,
+      },
+    })
+    expect(report.from).toBe(0)
+    expect(report.to).toBe(NOW + 1)
+    expect(report.bucketLabels).toHaveLength(30)
+    expect(report.activity).toHaveLength(30)
+    expect(report.baseline).toBeUndefined()
+    expect(report.totals.sessions).toBe(2)
+    // Both sessions feed the same plugin row and its groups.
+    expect(report.plugins[0]?.observedCalls).toBe(2)
+    expect(report.plugins[0]?.errors).toBe(2)
+    expect(report.failureGroups[0]?.sessions).toBe(2)
+  })
+
+  it('keeps a group whole when an older session falls outside the legacy failure bound', () => {
+    const newer: SessionEvent[] = []
+    for (let index = 0; index < FAILURE_LIMIT + 5; index += 1) {
+      newer.push(...failedEdit(`n${String(index)}`, NOW - (300 - index) * 1000))
+    }
+    const older = failedEdit('o1', NOW - 400_000)
+    const records = [
+      ...extractRecords('session-new', newer),
+      ...extractRecords('session-old', older),
+    ]
+    const report = buildReport({
+      range: 'session',
+      now: NOW,
+      records,
+      configured: editRow,
+      registry: new Set(['edit']),
+    })
+    expect(report.failures).toHaveLength(FAILURE_LIMIT)
+    expect(report.failures.some((failure) => failure.sessionId === 'session-old')).toBe(false)
+    expect(report.failureGroups).toHaveLength(1)
+    expect(report.failureGroups[0]?.events).toBe(FAILURE_LIMIT + 6)
+    expect(report.failureGroups[0]?.sessions).toBe(2)
+    expect(report.failureGroups[0]?.sessionList.map((session) => session.sessionId)).toContain(
+      'session-old',
+    )
+  })
+
+  it('redacts and bounds the message and the arguments excerpt', () => {
+    const secretMessage = 'token=SUPERSECRETVALUE'
+    const arguments_ = JSON.stringify({
+      password: 'hunter2',
+      path: 'notes.md',
+      blob: 'x'.repeat(2500),
+    })
+    const records = extractRecords(
+      'session-1',
+      failedEdit('c1', NOW - 5 * MINUTE, {
+        text: `${secretMessage} ${'m'.repeat(2100)}`,
+        arguments_,
+      }),
+    )
+    const report = buildReport({
+      range: 'session',
+      now: NOW,
+      records,
+      configured: editRow,
+      registry: new Set(['edit']),
+    })
+    const latest = report.failureGroups[0]?.latest
+    expect(latest?.message?.length).toBeLessThanOrEqual(2000)
+    expect(latest?.message?.endsWith('…')).toBe(true)
+    expect(latest?.argumentsExcerpt?.length).toBeLessThanOrEqual(1500)
+    expect(latest?.argumentsExcerpt?.endsWith('…')).toBe(true)
+    expect(latest?.truncated).toBe(true)
+    const payload = JSON.stringify(report)
+    expect(payload).not.toContain('SUPERSECRETVALUE')
+    expect(payload).not.toContain('hunter2')
+    expect(latest?.message).toContain('[redacted]')
+  })
+
+  it('never carries work_checkpoint verified or lane text into a record or the report', () => {
+    const verified = 'VERIFIED-SECRET-LIST'
+    const lane = 'LANE-SECRET-OWNER'
+    const records = extractRecords('session-1', [
+      event(
+        'tool/call',
+        {
+          turn: 1,
+          step: 1,
+          callId: 'cp1',
+          name: 'work_checkpoint',
+          arguments: JSON.stringify({
+            outcome: 'continue',
+            verified: [verified],
+            lanes: [{ id: lane, owner: lane, scope: ['src'], state: 'running' }],
+            bottleneck: {
+              id: 'n',
+              owner: lane,
+              action: 'worker_start',
+              blockingLanes: [lane],
+            },
+            next: 'continue',
+          }),
+        },
+        NOW - 3 * MINUTE,
+      ),
+      event(
+        'tool/result',
+        {
+          turn: 1,
+          step: 1,
+          message: {
+            role: 'tool',
+            id: 'm1',
+            content: [{ type: 'text', text: 'the checkpoint was rejected' }],
+            source: { kind: 'tool', callId: 'cp1' },
+            toolCallId: 'cp1',
+            isError: true,
+          },
+          error: { name: 'CheckpointError', code: 'BAD_PLAN' },
+        },
+        NOW - 2 * MINUTE,
+      ),
+    ])
+    const failed = records.find((record) => record.eventType === 'tool/result')
+    expect(failed?.failed).toBe(true)
+    expect(failed?.argumentsExcerpt).toBeUndefined()
+    const report = buildReport({
+      range: 'session',
+      now: NOW,
+      records,
+      configured: [],
+      registry: new Set(),
+    })
+    const payload = JSON.stringify(report)
+    expect(payload).not.toContain(verified)
+    expect(payload).not.toContain(lane)
+  })
+
+  it('counts an overlapping pair of rows once through the owning row', () => {
+    const configured = parseRows({
+      rows: [
+        { id: 'first', label: 'First', kind: 'signal', match: [{ tool: 'edit' }] },
+        { id: 'second', label: 'Second', kind: 'signal', match: [{ tool: 'edit' }] },
+      ],
+    })
+    const records = extractRecords('session-1', failedEdit('c1', NOW - 2 * MINUTE))
+    const report = buildReport({
+      range: 'session',
+      now: NOW,
+      records,
+      configured,
+      registry: new Set(['edit']),
+    })
+    expect(report.failureGroups).toHaveLength(1)
+    expect(report.failureGroups[0]?.ownerId).toBe('first')
+    const total = report.plugins.reduce((sum, row) => sum + row.errors, 0)
+    expect(total).toBe(1)
+    expect(report.plugins.find((row) => row.id === 'first')?.errors).toBe(1)
+    expect(report.plugins.find((row) => row.id === 'second')?.errors).toBe(0)
   })
 })
