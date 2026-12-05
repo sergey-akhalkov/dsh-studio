@@ -42,8 +42,13 @@ The `verify` definition SHALL be the only verification gate: after a code-writin
 
 #### Scenario: Legacy row is silent
 
-- **WHEN** a profile still carries a `dsh-studio-verification-gate` or `dsh-setup-verification-gate` override
+- **WHEN** a setup profile still carries an orphaned `dsh-studio-verification-gate` or `dsh-setup-verification-gate` row override
 - **THEN** the override mounts no row, produces no steer, and `verify` is the only verification gate
+
+#### Scenario: Standalone bundle is migrated
+
+- **WHEN** a profile selected the standalone `@dsh-studio/plugin-verification-gate` bundle with a configured command and cap
+- **THEN** removing the bundle selection and dependency and moving the command and cap to `dsh-studio-workflows` leaves `verify` as the only gate, and the configured command still blocks an unchecked close
 
 #### Scenario: No configured command keeps it inert
 
@@ -56,10 +61,10 @@ A legacy gate behavior SHALL move to a workflow `own` definition only after a re
 report passes. The report SHALL be a tracked asset at `assets/parity/retire-legacy-gates.json`, replay
 legacy scenarios in shadow, and include the covered template hashes. The legacy side of each retained
 case SHALL come from a retained executable baseline in the workflows test package that imports no
-deleted plugin code, or, for a removed source, from the recorded case decisions in that baseline; the
-workflow side SHALL still execute. The baseline fingerprint SHALL cover those decisions, so editing a
-frozen decision and its matching workflow outcome SHALL still make the tracked report stale. A baseline
-change MUST regenerate the report before `--check` passes again.
+deleted plugin code. The verification cases MAY use their recorded decisions, which SHALL live in that
+baseline; the workflow side SHALL still execute. The baseline fingerprint SHALL cover those decisions,
+so editing a frozen decision and its matching workflow outcome SHALL still make the tracked report
+stale. A baseline change MUST regenerate the report before `--check` passes again.
 `pnpm workflows:parity --check` MUST fail on a missing, stale, or mismatched report or a missing
 baseline evaluator; a fresh installation SHALL load the shipped report and `own` definitions. The
 `integration-review` is now a required review, so the legacy soft integration scenario SHALL NOT be
@@ -136,7 +141,8 @@ The engine SHALL ship the built-in process definitions: `task-review`, `spec-rev
 carry no legacy source. `retro` keeps its surviving `goal-continuity` `work_checkpoint` source reference
 and the per-signal ownership check that refuses it while that source is enabled. When an approved local
 copy of a shipped definition is refused by the ownership or parity rules, the engine SHALL keep the
-shipped definition effective and SHALL report the refusal and the reapproval remedy. `change-intake`
+shipped definition effective only when the shipped definition itself passes the ownership and parity
+rules; otherwise both are refused. The refusal SHALL name the reapproval remedy. `change-intake`
 SHALL be contributed by `@dsh-studio/plugin-openspec`. The review definitions are the built-in process,
 not product-specific content: a new product-specific definition MUST NOT be added without its own
 delta, and a contributed definition MUST run from the generic schema and MUST NOT require a new
@@ -147,10 +153,15 @@ id-specific engine behavior.
 - **WHEN** a fresh installation loads the engine definitions
 - **THEN** `task-review`, `spec-review`, `integration-review`, `retro`, and `verify` load with their `own` ownership, the review definitions and `verify` carry no legacy source, and `retro` keeps its surviving `goal-continuity` source reference
 
-#### Scenario: Refused local override keeps the shipped gate
+#### Scenario: Refused local override keeps the certified shipped gate
 
-- **WHEN** an approved local `verify` copy from the pre-removal setup fails the ownership or parity rules after the upgrade
+- **WHEN** an approved local `verify` copy fails the ownership or parity rules and the shipped `verify` definition passes the same rules
 - **THEN** the shipped `verify` definition remains effective, a configured command still blocks an unchecked close, and the refusal names the reapproval remedy
+
+#### Scenario: Missing or failed report blocks the fallback
+
+- **WHEN** an approved local `verify` copy fails parity and the shipped `verify` definition is also refused by a missing or failed report
+- **THEN** neither definition loads and the refusal names the report and the reapproval remedy
 
 #### Scenario: Contributed intake loads
 

@@ -16,10 +16,12 @@ documentation to maintain.
 - Remove the `verify` definition's `legacy` block and the workflows engine's
   `verificationGateStatus` read, so the legacy verification signal is no longer a rollback source.
 - Keep the shipped `verify` definition effective when an approved local override from the old setup
-  fails the ownership or parity rules; the refusal names the reapproval remedy.
+  fails the ownership or parity rules and the shipped definition passes the same rules; otherwise
+  both are refused. The refusal names the reapproval remedy.
 - Keep the verification cases in the release-bound parity report as frozen decisions in the retained
-  executable baseline, so the report digest covers them. The workflow side still executes; the
-  report no longer imports the removed plugin.
+  executable baseline, so the report digest covers them; the delegation retained cases keep their
+  executable evaluators. The workflow side still executes; the report no longer imports the removed
+  plugin.
 - Regenerate the setup tree and the parity report, update the workflow spec, and add one migration
   note: a setup profile with a leftover `dsh-studio-verification-gate` or
   `dsh-setup-verification-gate` override is ignored; a profile that selected the standalone bundle

@@ -76,10 +76,10 @@ The verification cases stay in the shared parity table with their recorded legac
 decisions live in `parity-baseline.ts`, the retained executable baseline; `baselineDigest()` hashes
 that file, so editing a frozen decision without regenerating the report makes `--check` stale. The
 workflow side still executes and must match; the plugin imports and the `VerifyHarness` replay are
-removed. The report is regenerated for the changed template hash and the baseline digest. The
-`Retirement parity` requirement is updated to allow a removed source's cases to keep their recorded
-decisions while the workflow side still executes, and to require the baseline fingerprint to cover
-those decisions.
+removed. The delegation retained cases keep their executable evaluators. The report is regenerated
+for the changed template hash and the baseline digest. The `Retirement parity` requirement is updated
+to allow the verification cases to keep their recorded decisions while the workflow side still
+executes, and to require the baseline fingerprint to cover those decisions.
 
 Alternatives considered: copy the legacy harness into the workflows test package (preserves an
 executable legacy comparison but keeps the dead implementation and its maintenance cost), or drop
@@ -101,9 +101,10 @@ outside the pnpm workspace, so no install runs inside it.
 row. A profile that selected the standalone `@dsh-studio/plugin-verification-gate` bundle keeps that
 row while the bundle is selected; it must remove the bundle from `dsh.profile.bundles` and the
 profile dependency. Both paths move `verify.commands` / `verify.maxBlocks` to the
-`dsh-studio-workflows` row; rollback is a version downgrade. The OpenSpec archive, the historical
-sections of `docs/openspec-status.md`, committed review records, and git history are not rewritten.
-The status page gets a new entry when the change archives.
+`dsh-studio-workflows` row; the standalone acceptance starts with a configured command and cap and
+verifies those settings on the workflow after deselection. Rollback is a version downgrade. The
+OpenSpec archive, the historical sections of `docs/openspec-status.md`, committed review records, and
+git history are not rewritten. The status page gets a new entry when the change archives.
 
 ### D6 — A stale local verify override must not remove the gate
 
@@ -112,8 +113,10 @@ legacy source or an `own` copy with the old template. After the upgrade the firs
 ownership rules and the second fails the new parity report. The load path must keep the shipped
 `verify` effective in both cases and report the reapproval remedy; otherwise the profile silently
 loses verification. Implementation: extend the local-override guard to a legacy binding, and fall
-back to the shipped definition when a local override is refused by the parity report. The upgrade
-test covers both forms with a configured command.
+back to the shipped definition only when the shipped candidate passes the same ownership and parity
+checks; otherwise both are refused. The upgrade test covers both old forms, a local-only hash
+mismatch that restores the certified shipped definition, and a missing or failed report that leaves
+both refused.
 
 Alternatives considered: let the local copy win (no verification gate) or refuse every local
 override (breaks unrelated overrides). Both are worse.
