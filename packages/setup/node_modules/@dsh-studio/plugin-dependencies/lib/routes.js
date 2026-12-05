@@ -18,11 +18,19 @@ function fallbackRow(row) {
         current: row.pinned,
         target: null,
         latest: null,
+        latestPrerelease: false,
         detail: 'The check did not complete; retry when its source is reachable.',
         releaseAvailable: false,
         releaseUrl: sourceLink(row) ?? null,
         presence: null,
     };
+}
+function sourceLabel(row) {
+    if (row.source.kind === 'npm' || row.source.kind === 'pypi')
+        return row.source.package;
+    if (row.source.kind === 'github')
+        return row.source.repository;
+    return 'nodejs.org';
 }
 function safeLink(candidate, row) {
     if (candidate !== null && candidate !== undefined && validHttpsUrl(candidate))
@@ -47,11 +55,15 @@ function wireRows(inventory, outcome) {
     const results = new Map((outcome?.rows ?? []).map((row) => [row.id, row]));
     return inventory.rows.map((row) => {
         const result = results.get(row.id) ?? fallbackRow(row);
+        const latest = safeLatest(result.latest, row.shape);
         return {
             ...result,
-            latest: safeLatest(result.latest, row.shape),
+            latest,
+            latestPrerelease: latest !== null && result.latestPrerelease,
             releaseUrl: safeLink(result.releaseUrl, row),
             name: row.name,
+            usedBy: row.usedBy,
+            sourceLabel: sourceLabel(row),
             group: row.group,
             shape: row.shape,
             range: row.range ?? null,

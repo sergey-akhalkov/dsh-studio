@@ -1,7 +1,7 @@
 {
   "name": "@dsh-studio/plugin-dependencies",
   "version": "4.0.0",
-  "description": "Dependency dashboard: a validated inventory of the setup's third-party pins, a bounded read-only update check, and a grouped Settings page that hands an ordered update plan to the current session",
+  "description": "Dependency dashboard: a validated inventory of the setup's third-party pins, a bounded read-only update check, and a right-sidebar tab that hands one /openspec-explore prompt for the selected updates to the current session",
   "license": "MIT",
   "icon": "./icon.svg",
   "type": "module",
@@ -46,7 +46,7 @@
       "platform": "web",
       "immediately": true,
       "inject": [
-        "@deepseek-ai/dsh-client-ui-settings-general"
+        "@deepseek-ai/dsh-client-ui-commands"
       ],
       "external": [
         "@deepseek-ai/dsh-client-ui-primitives"

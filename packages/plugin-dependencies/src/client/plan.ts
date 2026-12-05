@@ -4,8 +4,8 @@
  * selectable and what text the handoff carries.
  */
 
-import { validHttpsUrl, validVersionText } from '../host/version.ts'
-import type { WireRow, WireSnapshot } from './wire.ts'
+import { validVersionText } from '../host/version.ts'
+import type { WireRow } from './wire.ts'
 
 /** The table's four decision groups, in render order. */
 export const GROUPS = ['updates', 'current', 'attention', 'unchecked'] as const
@@ -122,11 +122,6 @@ export function announcedCount(selection: ReadonlySet<string>): number {
   return selection.size
 }
 
-/** The primary action's label. */
-export function primaryLabel(count: number): string {
-  return `Review and hand off ${String(count)} ${count === 1 ? 'update' : 'updates'}`
-}
-
 /** The new table's primary action label. */
 export function exploreLabel(count: number): string {
   if (count === 0) return 'Explore updates'
@@ -203,82 +198,6 @@ export function explorePrompt(
     'For each: what changed, compatibility and risk, the files to touch, and the checks to run. Discuss the plan with me first; do not edit files or create a change yet.',
   ].join('\n')
   return { text, count: selected.length }
-}
-
-/** The navigation label's text: the last completed check's count or its absence. */
-export function navLabel(snapshot: WireSnapshot | null): string {
-  if (snapshot === null || snapshot.checkedAt === null) return 'Dependencies · no check has run'
-  const count = snapshot.rows.filter(isSelectable).length
-  return `Dependencies · ${String(count)} ${count === 1 ? 'update' : 'updates'}`
-}
-
-/** One selected row's deterministic plan entry. */
-export interface PlanLine {
-  readonly id: string
-  readonly group: 'repository' | 'machine'
-  readonly text: string
-}
-
-/** The rendered handoff. */
-export interface UpdatePlan {
-  readonly text: string
-  readonly lines: readonly PlanLine[]
-  readonly count: number
-}
-
-function lineFor(row: WireRow): PlanLine {
-  const action = row.update.class === 'edit' ? 'Edit' : 'Run'
-  const link =
-    row.releaseUrl !== null && validHttpsUrl(row.releaseUrl) ? `\n  Release: ${row.releaseUrl}` : ''
-  const command = refreshCommand(row) ?? 'No concrete command: the check produced no target.'
-  // The inventory pin is part of every refresh: the owning document and the row
-  // must agree before the regenerated output can pass `validate:repo`.
-  const followUps = followUpsFor(row)
-  const steps =
-    followUps.length === 0
-      ? ''
-      : `\n  Follow-up:\n${followUps.map((step) => `  - ${refreshStep(row, step)}`).join('\n')}`
-  return {
-    id: row.id,
-    group: row.update.class === 'machine' ? 'machine' : 'repository',
-    text: `- ${row.name}: ${row.current ?? ''} -> ${row.target ?? ''}\n  ${action}: ${command}\n  Owner: ${row.owner.document}${steps}${link}`,
-  }
-}
-
-/**
- * Build the one ordered plan. Selected rows are sorted by id, repository work
- * before machine work, and every value is validated before it can enter the
- * text; an invalid row is dropped rather than printed. Kept until the page and
- * acceptance tests migrate to `explorePrompt` in the same change.
- */
-export function updatePlan(rows: readonly WireRow[], selection: ReadonlySet<string>): UpdatePlan {
-  const selected = rows
-    .filter((row) => selection.has(row.id) && isSelectable(row))
-    .sort((left, right) => left.id.localeCompare(right.id))
-  const lines = selected.map(lineFor)
-  const repository = lines.filter((line) => line.group === 'repository')
-  const machine = lines.filter((line) => line.group === 'machine')
-  const sections = [
-    'Repository work',
-    repository.length === 0
-      ? '- No repository work selected.'
-      : repository.map((line) => line.text).join('\n'),
-    'Machine work',
-    machine.length === 0
-      ? '- No machine work selected.'
-      : machine.map((line) => line.text).join('\n'),
-  ]
-  const text = [
-    `Update plan: ${String(selected.length)} selected ${selected.length === 1 ? 'update' : 'updates'}.`,
-    '',
-    ...sections,
-    '',
-    'This handoff installs nothing and writes no pin.',
-    'A global install needs an application restart after the update is installed.',
-    'Every bundled pin becomes current only after the release carrying it is installed.',
-    '',
-  ].join('\n')
-  return { text, lines, count: selected.length }
 }
 
 /** The decision-row assessment draft; undefined when the checked latest value is not display-safe. */

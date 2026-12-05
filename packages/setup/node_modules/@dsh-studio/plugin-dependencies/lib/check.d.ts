@@ -22,9 +22,12 @@ export interface CheckRow {
     /**
      * The newest upstream value the source reported for this check, even when it
      * is outside the admissible range or older than the pin. Separate from
-     * `target`, which is only what the plan may install.
+     * `target`, which is only what the plan may install. Stable-first: a stable
+     * release wins over any newer prerelease.
      */
     readonly latest: string | null;
+    /** True when `latest` is a prerelease chosen because no stable release exists. */
+    readonly latestPrerelease: boolean;
     readonly detail: string;
     /** False when the row's upstream source failed, even if its local state stands. */
     readonly releaseAvailable: boolean;
