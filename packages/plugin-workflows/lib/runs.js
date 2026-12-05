@@ -2,6 +2,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { mkdirSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { mkdir, readdir, readFile, realpath, rename, stat, unlink, writeFile, } from 'node:fs/promises';
 import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { isInside } from './fs-change.js';
 /**
  * Durable workflow obligation runs. A run is one JSON file under
@@ -153,6 +154,38 @@ export function writeRunSync(workspace, run, auth, options = {}) {
         throw error;
     }
 }
+/** Windows reports a reader holding the target as one of these transient codes. */
+const REPLACE_RETRY_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
+const REPLACE_ATTEMPTS = 8;
+/**
+ * Replace one run file atomically. On Windows a concurrent reader can hold the
+ * destination, so a replace fails transiently with EPERM/EBUSY/EACCES; retry
+ * the same prepared temp file with a short jittered backoff instead of failing
+ * the whole transition. Every attempt rechecks cancellation, the reader never
+ * sees a torn file, and a persistent block still throws the original error
+ * after the bounded budget (about 250 ms worst case).
+ */
+async function renameRunFile(renameFile, from, to, cancelled) {
+    for (let attempt = 0;; attempt += 1) {
+        if (cancelled())
+            return false;
+        try {
+            await renameFile(from, to);
+            return true;
+        }
+        catch (error) {
+            const code = error?.code;
+            if (process.platform !== 'win32' ||
+                code === undefined ||
+                !REPLACE_RETRY_CODES.has(code) ||
+                attempt >= REPLACE_ATTEMPTS - 1) {
+                throw error;
+            }
+            const ceiling = Math.min(64, 4 * 2 ** attempt);
+            await delay(Math.ceil(ceiling * (0.5 + Math.random() * 0.5)));
+        }
+    }
+}
 export async function writeRun(workspace, run, auth, options = {}) {
     const directory = runsDirectory(workspace);
     await mkdir(directory, { recursive: true });
@@ -173,13 +206,17 @@ export async function writeRun(workspace, run, auth, options = {}) {
         return false;
     }
     try {
-        await (options.rename ?? rename)(temporary, target);
+        const published = await renameRunFile(options.rename ?? rename, temporary, target, () => options.cancelled?.() === true);
+        if (!published) {
+            await unlink(temporary).catch(() => undefined);
+            return false;
+        }
+        return true;
     }
     catch (error) {
         await unlink(temporary).catch(() => undefined);
         throw error;
     }
-    return true;
 }
 /**
  * Read one stored record. Legacy files wrote `definition` as an id string plus
