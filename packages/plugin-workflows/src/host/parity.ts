@@ -151,9 +151,11 @@ export function reportBoundDefinitions(
  * The remedy for a refused retirement definition. Only the checkpoint keeps a
  * legacy switch; every other id is remedied by fixing the report.
  */
-function retirementSwitch(definitionId: string): string {
-  if (definitionId === 'retro') return 'checkpoint.automation: true'
-  return 'fix the parity report, the retained baseline, or the definition'
+function retirementRemedy(definitionId: string): string {
+  if (definitionId === 'retro') {
+    return 'set checkpoint.automation: true to fall back to the legacy checkpoint gate'
+  }
+  return 'fix the parity report, the retained baseline, or the definition, then run pnpm workflows:parity'
 }
 
 /** The assets/parity directory, resolving from src and from lib. */
@@ -400,9 +402,9 @@ export function parityLoadIssues(
         }
         continue
       }
-      const rollback = retirementSwitch(definition.id)
+      const remedy = retirementRemedy(definition.id)
       issues.push(
-        `workflow definition "${definition.id}": set ${rollback} to fall back to the legacy gate; the parity report is missing at "${reportPath}" (${reportError ?? 'no report'})`,
+        `workflow definition "${definition.id}": ${remedy}; the parity report is missing at "${reportPath}" (${reportError ?? 'no report'})`,
       )
     }
     return { issues, refused }
@@ -425,10 +427,10 @@ export function parityLoadIssues(
       }
       continue
     }
-    const rollback = retirementSwitch(definition.id)
+    const remedy = retirementRemedy(definition.id)
     if (mismatch !== undefined) {
       refused.add(definition.id)
-      issues.push(`workflow definition "${definition.id}": set ${rollback}; ${mismatch}`)
+      issues.push(`workflow definition "${definition.id}": ${remedy}; ${mismatch}`)
       continue
     }
     const expected = report.templates[definition.id]
@@ -436,14 +438,14 @@ export function parityLoadIssues(
     if (expected === undefined) {
       refused.add(definition.id)
       issues.push(
-        `workflow definition "${definition.id}": the parity report does not cover its template hash (actual ${actual}); set ${rollback} or run pnpm workflows:parity`,
+        `workflow definition "${definition.id}": ${remedy}; the parity report does not cover its template hash (actual ${actual})`,
       )
       continue
     }
     if (expected !== actual) {
       refused.add(definition.id)
       issues.push(
-        `workflow definition "${definition.id}": template hash ${actual} does not match the report's ${expected}; set ${rollback} or run pnpm workflows:parity`,
+        `workflow definition "${definition.id}": ${remedy}; template hash ${actual} does not match the report's ${expected}`,
       )
       continue
     }
@@ -459,12 +461,12 @@ export function parityLoadIssues(
     if (gate === undefined || gate.status !== 'pass' || gate.mismatches !== 0) {
       refused.add(definition.id)
       issues.push(
-        `workflow definition "${definition.id}": the parity gate is not pass (${gate?.status ?? 'missing'}); set ${rollback} or fix the parity cases`,
+        `workflow definition "${definition.id}": ${remedy}; the parity gate is not pass (${gate?.status ?? 'missing'})`,
       )
     }
   }
-  // A deferred verify is not report-bound: the settings matrix gates only the
-  // own definition, so a legacy rollback would load.
+  // The settings matrix gates the own verify definition in addition to its
+  // template hash; a rolled-back definition is not report-bound.
   if (verifyIsBound && !verifySettingsMatrixValid(report.settings)) {
     refused.add('verify')
     issues.push(
