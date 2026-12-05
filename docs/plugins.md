@@ -460,12 +460,39 @@ time. A plain view request skips the hypothesis windows (they may span the whole
 tab asks for them with `&hypotheses=1` and states that it is reading the comparison windows while the
 rest of the view is already usable. Nothing survives a Host restart.
 
+**Primary view.** The tab opens on **Plugins**: one row per configured plugin, joined to the installed
+`@dsh-studio/plugin-*` set the Host can enumerate (best effort through the optional profile service;
+when that list is unavailable the view says so and lists configured rows only, without inferring that
+plugins are absent). A row carries its status word (`error`, `active`, `silent`, `not loaded`, `not
+instrumented`, `not installed`), observed tool calls, owned errors, error rate, last error, and last
+activity. Error status means an unrecovered failure; a recovered-only window stays `active` even
+though the total error count stays in the column and the detail. The first configured signal row whose
+predicate names the failed tool and argument owns a failure, so overlapping rows never double-count; a
+failure no row owns is listed as not owned by a plugin. A plugin whose only mapping is a guidance row
+shows its readiness and no activity counts, and an installed plugin with no row reads `not
+instrumented`, never healthy. The table expands in place: exception groups per plugin, each opening the
+newest occurrence with its message, context, arguments excerpt, actions, and recorded trace. **Errors**
+is one tab away: the same groups as a newest-first master list (owner, events, sessions, last seen)
+with a detail panel, filters by plugin, scope, and text, and a turn-cuts filter. Dashboard (the former
+Overview), Episodes (the former Tasks), and Hypotheses stay behind the **More** menu.
+
+**Failure detail is bounded and redacted.** The Host extracts the failed result's joined text and the
+failed call's arguments during record extraction, masks token/secret/password/key/credential/
+authorization/cookie values plus bearer and common key-prefix tokens, and bounds the message to 2,000
+characters and the arguments excerpt to 1,500 before either enters the report; `work_checkpoint`
+arguments never contribute an excerpt. The detail shows the newest message, session, turn, step, tool,
+call, duration, recovery state, and at most eight recorded events around the failure, taken from the
+failure's own session only; the trace never repeats message text. No JavaScript stack is recorded and
+the view says so, with Trajectory as the path to the full call. The copy action uses the same redacted
+values. Redaction is heuristic and the session log remains the source of truth.
+
 **Ranges.** `session` is the open session and its descendant sessions, drawn as a time-based timeline;
-`day`, `week`, and `month` are 24 hourly, 7 daily, and 30 daily buckets. Wider ranges cover every
-session in the open session's workspace whose events fall in the window, subagent children included,
-and a seed's copied prefix is skipped at `inheritedEventCount`, so an event counts once. When a child
-overlaps a window without its parent, the parent chain is read too, so the human message that started
-the episode is available.
+`day`, `week`, and `month` are 24 hourly, 7 daily, and 30 daily buckets; `all` covers every session in
+scope, uses 30 equal buckets for the legacy charts, and has no previous-window baseline. Wider ranges
+cover every session in the open session's workspace whose events fall in the window, subagent children
+included, and a seed's copied prefix is skipped at `inheritedEventCount`, so an event counts once. When
+a child overlaps a window without its parent, the parent chain is read too, so the human message that
+started the episode is available.
 
 **Task episodes are the unit.** An episode starts at a `user/message` whose source kind is `user` and
 keeps machine messages and tool activity inside it. It ends before the next human message, at session

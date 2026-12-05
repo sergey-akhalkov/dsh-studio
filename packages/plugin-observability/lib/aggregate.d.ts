@@ -1,7 +1,7 @@
 import type { TestableRow } from './builtins.js';
 import type { TraceRecord } from './records.js';
-/** The four fixed ranges of the view. */
-export type Range = 'session' | 'day' | 'week' | 'month';
+/** The fixed ranges of the view; `all` covers every session in scope. */
+export type Range = 'session' | 'day' | 'week' | 'month' | 'all';
 /** Every accepted range, in selector order. */
 export declare const RANGES: readonly Range[];
 /** Whether a value is one of the accepted ranges. */

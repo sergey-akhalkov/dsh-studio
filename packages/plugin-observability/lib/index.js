@@ -2,6 +2,7 @@ import { isRange, RANGES, rangeWindow } from './aggregate.js';
 import { SessionCache } from './cache.js';
 import { parseConfig } from './config.js';
 import { FULL_WINDOW } from './metrics.js';
+import { installedPlugins } from './plugins.js';
 import { readBaseline, readSessions, readSessionTitles, } from './reader.js';
 import { attachSessionTitles, buildReport, metricValuesFor } from './report.js';
 import { configuredArgumentFields } from './rows.js';
@@ -51,6 +52,14 @@ async function readReadiness(ctx) {
         }
     }
     return sources;
+}
+/**
+ * Read the live profile's installed plugin set. The service is optional and its
+ * entry shape is not part of this plugin's contract, so a missing or unreadable
+ * service reports unavailable instead of an empty set.
+ */
+function readInstalledPlugins(ctx) {
+    return installedPlugins(optionalService(ctx, 'configEditor'));
 }
 function writeJson(res, status, value) {
     res.writeHead(status, {
@@ -173,6 +182,7 @@ includeHypotheses = true) {
         registry,
         readiness,
         sessions,
+        installed: readInstalledPlugins(ctx),
         config: {
             idleGapMinutes: config.idleGapMinutes,
             minEpisodes: config.minEpisodes,
