@@ -205,6 +205,8 @@ export declare function turnEndOf(event: SessionEventLike): TurnEndInfo | undefi
 export interface AssistantTextMessage {
     readonly turn: number;
     readonly messageId: string;
+    /** The event sequence: a topic created here records it as the history cutoff. */
+    readonly seq: number;
     readonly text: string;
 }
 /** Read one `assistant/message` event's text, or undefined when it carries none. */

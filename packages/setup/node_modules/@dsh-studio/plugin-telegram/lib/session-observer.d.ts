@@ -2,6 +2,7 @@
  * Root-session observation: topic lifecycle, completion and error
  * notifications, turn tracking for /stop, and archive reconciliation input.
  */
+import type { HistorySourceLike } from './history.js';
 import { type Outbox } from './outbox.js';
 import type { StateStore } from './state.js';
 import { type SessionEventLike, type SessionLike } from './surfaces.js';
@@ -17,6 +18,8 @@ export interface SessionObserverOptions {
     readonly warn?: (message: string) => void;
     /** Delivery-gate generation; a change between arrival and lookup means suspension. */
     readonly suspension?: () => number;
+    /** Reads the prior conversation for the selection import. */
+    readonly history?: HistorySourceLike | undefined;
 }
 /** Observes root sessions only; subagent and fork children stay silent. */
 export declare class SessionObserver {
@@ -45,6 +48,11 @@ export declare class SessionObserver {
     stop(): void;
     /** The last turn still open for one session, if any. */
     openTurn(sessionId: string): number | undefined;
+    /**
+     * Import a session's eligible prior conversation behind its live event queue.
+     * The caller has already created or linked the topic and sent its confirmation.
+     */
+    importHistory(sessionId: string, cutoff: number): void;
     /** Observe one session event; handlers stay ordered per session and errors stay contained. */
     observe(session: SessionLike, event: SessionEventLike): void;
     /** Observe an `agent/error` outside the turn-end path. */
@@ -82,6 +90,12 @@ export declare class SessionObserver {
     /** Append one handler to its session's ordered chain and forget the chain when idle. */
     private enqueue;
     private handle;
+    /**
+     * Send the eligible prior conversation, claiming each event before its send so
+     * a crash never repeats a delivered message. The shared group budget applies
+     * and no completion, error, or fallback notice is sent for imported content.
+     */
+    private runHistoryImport;
     /**
      * Claim and forward one direct owner prompt as one quoted message. The claim
      * is durable before any send and covers refused outcomes too; a refused echo

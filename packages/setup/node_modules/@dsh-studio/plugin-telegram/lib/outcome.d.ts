@@ -37,6 +37,7 @@ export declare const OUTCOME: {
     readonly topicRetryUnavailable: "Topic retry is unavailable without a bound group.";
     readonly selectionArchived: "That session is archived; it has no live topic.";
     readonly selectionLinked: "This topic now follows the selected session.";
+    readonly newSession: "🆕 New session:";
     readonly legacyCommand: "This pending command predates address validation; send it again to authorize it.";
     readonly newUsage: "Send /new followed by the idea, for example: /new Build the parser.";
     readonly newGeneralOnly: "Send /new in the General topic; nothing was created.";

@@ -4,12 +4,13 @@
  * topic lifecycle, membership monitoring, and the polling lifecycle.
  */
 import type { ApprovalBroker } from './approvals.js';
+import type { HistorySourceLike } from './history.js';
 import { type Journal } from './journal.js';
 import type { Outbox } from './outbox.js';
 import { type QuestionBroker } from './questions.js';
 import type { SessionObserver } from './session-observer.js';
 import { type StateStore } from './state.js';
-import type { AgentsLike, BridgeLogger, SessionControllerLike, SessionQueryLike, SessionsLike, SessionTitleLike, TypertGatewayLike, WorkspaceRegistryLike } from './surfaces.js';
+import type { AgentsLike, BridgeLogger, SessionControllerLike, SessionLike, SessionQueryLike, SessionsLike, SessionTitleLike, TypertGatewayLike, WorkspaceRegistryLike } from './surfaces.js';
 import { type TelegramUpdate } from './telegram-client.js';
 import type { TopicManager } from './topics.js';
 /** The client surface the bridge itself uses. */
@@ -61,6 +62,8 @@ export interface BridgeOptions {
     readonly workspaceRegistry: WorkspaceRegistryLike | undefined;
     /** Reads a cold stored session log; undefined only in minimal test wiring. */
     readonly sessionQuery?: SessionQueryLike | undefined;
+    /** Resolves the prior conversation for the selection import. */
+    readonly history?: HistorySourceLike | undefined;
     readonly logger: BridgeLogger;
     readonly now?: () => number;
     readonly sleep?: (ms: number) => Promise<void>;
@@ -103,11 +106,21 @@ export declare class Bridge {
     private readonly deferredThisDrain;
     /** Actions already handled in this drain; a blocked prefix must not loop them. */
     private readonly processedThisDrain;
+    /** Sessions announced in General during this process; a restart never replays. */
+    private readonly announced;
+    /** Set while the bridge itself creates a `/new` session: no start notice. */
+    private creatingNewSession;
     constructor(options: BridgeOptions);
     /** `active` once bound and verified, `binding-only` while waiting to bind. */
     get stateMode(): string;
     /** Content-free counters, safe to log or assert in tests. */
     get counters(): Readonly<BridgeStats>;
+    /**
+     * Announce one newly created root session in General, at most once in memory.
+     * A `/new` session, a child, an archived one, one already mapped to a topic,
+     * or suspended delivery is skipped; the notice never creates a topic.
+     */
+    sessionStarted(session: SessionLike): Promise<void>;
     /** Report a 403 from an outbound call: group rights were lost. */
     onForbidden(): void;
     /** Confirm identity, reconcile archives, gate delivery, and start polling. */

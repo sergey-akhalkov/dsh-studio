@@ -37,6 +37,7 @@ export const OUTCOME = {
     topicRetryUnavailable: 'Topic retry is unavailable without a bound group.',
     selectionArchived: 'That session is archived; it has no live topic.',
     selectionLinked: 'This topic now follows the selected session.',
+    newSession: '🆕 New session:',
     legacyCommand: 'This pending command predates address validation; send it again to authorize it.',
     newUsage: 'Send /new followed by the idea, for example: /new Build the parser.',
     newGeneralOnly: 'Send /new in the General topic; nothing was created.',

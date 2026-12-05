@@ -405,11 +405,13 @@ describe('packaged-host acceptance', () => {
           ),
         30_000,
       )
-      expect(
-        server.calls.some(
-          (call) => call.method === 'sendMessage' && call.body.text === 'prior assistant text',
-        ),
-      ).toBe(true)
+      await waitFor(
+        () =>
+          server.calls.some(
+            (call) => call.method === 'sendMessage' && call.body.text === 'prior assistant text',
+          ),
+        30_000,
+      )
       expect(server.calls.filter((call) => call.method === 'createForumTopic')).toHaveLength(1)
       expect(host.warn).toEqual([])
     } finally {

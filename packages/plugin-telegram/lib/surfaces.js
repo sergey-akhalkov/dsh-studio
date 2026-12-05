@@ -54,7 +54,7 @@ export function assistantTextMessageOf(event) {
     const id = message.id;
     // Distinct namespaces: an explicit id "seq:7" can never collide with a fallback.
     const messageId = typeof id === 'string' && id !== '' ? `id:${id}` : `seq:${String(event.seq)}`;
-    return { turn, messageId, text };
+    return { turn, messageId, seq: event.seq, text };
 }
 /** Read the last assistant text message of one turn, or undefined when it has none. */
 export function assistantTextMessageOfTurn(events, turn) {

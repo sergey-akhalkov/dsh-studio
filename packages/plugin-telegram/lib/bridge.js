@@ -48,6 +48,10 @@ export class Bridge {
     deferredThisDrain = new Set();
     /** Actions already handled in this drain; a blocked prefix must not loop them. */
     processedThisDrain = new Set();
+    /** Sessions announced in General during this process; a restart never replays. */
+    announced = new Set();
+    /** Set while the bridge itself creates a `/new` session: no start notice. */
+    creatingNewSession = false;
     constructor(options) {
         this.options = options;
         this.now = options.now ?? Date.now;
@@ -60,6 +64,38 @@ export class Bridge {
     /** Content-free counters, safe to log or assert in tests. */
     get counters() {
         return { ...this.stats };
+    }
+    /**
+     * Announce one newly created root session in General, at most once in memory.
+     * A `/new` session, a child, an archived one, one already mapped to a topic,
+     * or suspended delivery is skipped; the notice never creates a topic.
+     */
+    async sessionStarted(session) {
+        const sessionId = session.id;
+        if (this.creatingNewSession || this.announced.has(sessionId))
+            return;
+        if (!isRootSession(session))
+            return;
+        // Claim the in-memory slot even while delivery is closed: a later resume
+        // never replays this announcement.
+        this.announced.add(sessionId);
+        if (!this.options.state.isDeliveryEnabled())
+            return;
+        if (this.isArchived(sessionId))
+            return;
+        if (this.options.topics.record(sessionId) !== undefined)
+            return;
+        const title = displayTitle(this.options.sessionTitle?.get(session)?.title, sessionId);
+        try {
+            // General-topic send: the Open button routes through the existing selection.
+            await this.options.outbox.send(undefined, `${OUTCOME.newSession} “${title}”`, {
+                maxChars: this.options.config.maxTextChars,
+                replyMarkup: [[{ text: 'Open', callback_data: `sel:${sessionId}` }]],
+            });
+        }
+        catch (error) {
+            this.options.logger.warn(`telegram start notice failed: ${messageOf(error)}`);
+        }
     }
     /** Report a 403 from an outbound call: group rights were lost. */
     onForbidden() {
@@ -571,6 +607,9 @@ export class Bridge {
         this.setNewArgs(entry, { creation: 'attempted' });
         this.options.logger.info('telegram bridge: /new session creation requested');
         let created;
+        // The Host emits `session/created` during this call: its confirmation is the
+        // only new-session message, so the General start notice stays silent.
+        this.creatingNewSession = true;
         try {
             created = await create.call(controller, {});
         }
@@ -585,6 +624,9 @@ export class Bridge {
             this.options.logger.info(`telegram bridge: /new create rejected: ${messageOf(error)}`);
             await this.notifyNewOnce(entry, OUTCOME.newCreateFailed);
             return { outcome: 'skipped', notice: 'session creation failed' };
+        }
+        finally {
+            this.creatingNewSession = false;
         }
         const sessionId = typeof created?.sessionId === 'string' && created.sessionId !== ''
             ? created.sessionId
@@ -640,7 +682,8 @@ export class Bridge {
             return { outcome: 'skipped', notice: 'topic creation failed' };
         }
         this.setNewArgs(entry, { topic: 'attempted' });
-        const outcome = await this.options.topics.ensureNew(sessionId);
+        // `/new` history is empty: the idea is live and its topic starts clean.
+        const outcome = await this.options.topics.ensureNew(sessionId, 0);
         if (outcome === 'retry') {
             // Nothing reached Telegram: clear the marker so the operation may retry.
             this.clearNewArg(entry, 'topic');
@@ -1758,7 +1801,20 @@ export class Bridge {
             await this.notice(threadId, OUTCOME.selectionArchived);
             return;
         }
-        const topic = await this.options.topics.ensure(sessionId, row.title, row.running ? 'working' : 'idle');
+        // An existing record keeps its stored cutoff; a new topic imports through
+        // the latest event now. A failed read leaves the topic without a backfill.
+        const existing = this.options.topics.record(sessionId);
+        let cutoff;
+        let readable = true;
+        if (existing !== undefined) {
+            cutoff = existing.historyCutoffSeq ?? 0;
+        }
+        else {
+            const resolved = await this.options.history?.read(sessionId);
+            cutoff = resolved?.cutoff ?? 0;
+            readable = resolved !== undefined;
+        }
+        const topic = await this.options.topics.ensure(sessionId, row.title, row.running ? 'working' : 'idle', cutoff);
         if (topic === undefined || topic.threadId === null) {
             await this.notice(threadId, 'This session has no live topic yet; retry from /sessions.');
             return;
@@ -1770,8 +1826,13 @@ export class Bridge {
             maxChars: this.options.config.maxTextChars,
         })
             .catch(() => 0);
-        if (sent === 0)
+        if (sent === 0) {
             await this.notice(threadId, OUTCOME.selectionArchived);
+            return;
+        }
+        // The session's live events queue behind the import on the observer queue.
+        if (readable)
+            this.options.observer.importHistory(sessionId, cutoff);
     }
     async sendPanel(threadId, offset = 0) {
         if (this.options.controller === undefined) {

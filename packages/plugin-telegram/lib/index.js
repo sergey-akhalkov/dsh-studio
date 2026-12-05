@@ -1,12 +1,13 @@
 import { ApprovalBroker } from './approvals.js';
 import { Bridge } from './bridge.js';
 import { defaultStatePath, resolveConfig } from './config.js';
+import { HistorySource } from './history.js';
 import { isAbsentSessionError, Journal } from './journal.js';
 import { Outbox } from './outbox.js';
 import { QuestionBroker } from './questions.js';
 import { SessionObserver } from './session-observer.js';
 import { StateStore } from './state.js';
-import { isRootSession, questionContinuedInLog, questionSettledInLog, questionStateFrom, } from './surfaces.js';
+import { errorMessageOf, isRootSession, questionContinuedInLog, questionSettledInLog, questionStateFrom, } from './surfaces.js';
 import { TelegramClient } from './telegram-client.js';
 import { TopicCreationFailedError, TopicExcludedError, TopicManager } from './topics.js';
 /** Cordis plugin name, equal to the package name. */
@@ -150,6 +151,11 @@ export function apply(ctx, config = {}) {
         const session = sessions.get(sessionId);
         return session === undefined ? undefined : sessionTitle.get(session)?.title;
     };
+    const history = new HistorySource({
+        sessions,
+        sessionQuery,
+        warn: (message) => logger.warn(message),
+    });
     const client = new TelegramClient({ token: resolvedConfig.token });
     let bridge;
     let topicsRef;
@@ -200,6 +206,7 @@ export function apply(ctx, config = {}) {
         titleFor,
         warn: (message) => logger.warn(message),
         suspension: () => state.deliveryEpoch(),
+        history,
     });
     observerRef = observer;
     const eligible = () => state.isDeliveryEnabled() && boundToConfigured();
@@ -298,9 +305,15 @@ export function apply(ctx, config = {}) {
         typertGateway,
         workspaceRegistry,
         sessionQuery,
+        history,
         logger: logger,
     });
     listen(ctx, 'session/event', (session, event) => observer.observe(session, event));
+    listen(ctx, 'session/created', (session) => {
+        void bridge?.sessionStarted(session).catch((error) => {
+            logger.warn(`telegram start notice failed: ${errorMessageOf(error)}`);
+        });
+    });
     listen(ctx, 'agent/error', (payload) => observer.observeAgentError(payload.agent, payload.turn, payload.error));
     listen(ctx, 'workspace/session-archived', ({ sessionId }) => observer.archive(sessionId));
     listen(ctx, 'user-questions/request', (request, next) => questions.onRequest(request, next), { prepend: true });

@@ -74,14 +74,16 @@ export declare class TopicManager {
     /** Read or create the topic for one session; an archived or failed one is not recreated. */
     ensure(sessionId: string, title?: string, 
     /** The marker for a freshly created topic (a cold selected idle session). */
-    state?: 'working' | 'idle'): Promise<TopicRecord | undefined>;
+    state?: 'working' | 'idle', 
+    /** Exclusive history-import bound, persisted only on a newly created record. */
+    historyCutoffSeq?: number): Promise<TopicRecord | undefined>;
     /**
      * Create the topic of one `/new` session. The operation identity is persisted
      * before the call and its automatic creation retry is suppressed: an unknown
      * outcome marks the mapping owner-recovery-only instead of retrying, and a
      * definite failure keeps the predecessor's one generic notice.
      */
-    ensureNew(sessionId: string): Promise<NewTopicOutcome>;
+    ensureNew(sessionId: string, historyCutoffSeq?: number): Promise<NewTopicOutcome>;
     /** Run the one recorded automatic retry at startup or after connectivity recovers. */
     runRecordedRetries(): Promise<void>;
     /** Retire a pending creation that policy (child session) forbids. */

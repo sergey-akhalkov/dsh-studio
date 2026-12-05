@@ -44,6 +44,15 @@ export class SessionObserver {
     openTurn(sessionId) {
         return this.openTurns.get(sessionId);
     }
+    /**
+     * Import a session's eligible prior conversation behind its live event queue.
+     * The caller has already created or linked the topic and sent its confirmation.
+     */
+    importHistory(sessionId, cutoff) {
+        if (this.stopped)
+            return;
+        this.enqueue(sessionId, () => this.runHistoryImport(sessionId, cutoff), `history import failed for ${sessionId}`);
+    }
     /** Observe one session event; handlers stay ordered per session and errors stay contained. */
     observe(session, event) {
         if (this.stopped || !isRootSession(session))
@@ -405,7 +414,8 @@ export class SessionObserver {
                         this.openTurns.set(sessionId, this.highestStarted(sessionId) ?? turn);
                 }
                 if (threadId === undefined && this.options.outbox.deliveryEnabled) {
-                    await this.options.topics.ensure(sessionId, title);
+                    // The trigger's own sequence is the exclusive history bound.
+                    await this.options.topics.ensure(sessionId, title, 'working', event.seq);
                     if (this.stopped)
                         return;
                     // Re-read the live mapping: an archive during creation must not get typing.
@@ -505,6 +515,66 @@ export class SessionObserver {
         }
     }
     /**
+     * Send the eligible prior conversation, claiming each event before its send so
+     * a crash never repeats a delivered message. The shared group budget applies
+     * and no completion, error, or fallback notice is sent for imported content.
+     */
+    async runHistoryImport(sessionId, cutoff) {
+        const history = this.options.history;
+        if (history === undefined || this.stopped)
+            return;
+        const resolved = await history.read(sessionId, cutoff);
+        if (resolved === undefined || this.stopped)
+            return;
+        for (const message of resolved.messages) {
+            if (this.stopped)
+                return;
+            if (this.options.topics.isArchived(sessionId))
+                return;
+            if (!this.options.outbox.deliveryEnabled)
+                return;
+            let claimed;
+            try {
+                claimed = this.options.state.claimHistoryImported(sessionId, message.seq);
+            }
+            catch (error) {
+                this.options.warn?.(`history import refused for ${sessionId}: the watermark could not be written: ${errorMessageOf(error)}`);
+                return;
+            }
+            if (!claimed)
+                continue;
+            // A later duplicate observation must not echo an imported prompt again.
+            if (message.kind === 'prompt') {
+                try {
+                    this.options.state.claimOwnerEcho(sessionId, message.seq);
+                }
+                catch {
+                    // The quote still goes out once; the live duplicate is the lesser risk.
+                }
+            }
+            try {
+                const sent = await this.options.outbox.sendResolved(() => this.options.topics.currentThreadId(sessionId), message.text, message.kind === 'prompt'
+                    ? { maxChars: this.options.maxTextChars, format: 'quote', single: true }
+                    : { maxChars: this.options.maxTextChars, format: 'html' });
+                // An inactive mapping keeps the remaining events for the next selection.
+                if (sent === 0)
+                    return;
+            }
+            catch (error) {
+                // A suspended or missing destination is retried by a later selection; the
+                // claimed event itself is never repeated.
+                if (error instanceof TelegramError &&
+                    (error.code === 'suspended' ||
+                        error.code === 'forbidden' ||
+                        error.code === 'thread-not-found')) {
+                    return;
+                }
+                // An accepted prefix is terminal: the watermark already covers this event.
+                this.options.warn?.(`history import failed for ${sessionId}: ${errorMessageOf(error)}`);
+            }
+        }
+    }
+    /**
      * Claim and forward one direct owner prompt as one quoted message. The claim
      * is durable before any send and covers refused outcomes too; a refused echo
      * is warned about once and never queued, retained, or replayed.
@@ -532,7 +602,8 @@ export class SessionObserver {
         const arrivalEpoch = this.options.suspension?.();
         try {
             if (this.options.topics.currentThreadId(sessionId) === undefined) {
-                await this.options.topics.ensure(sessionId);
+                // The echo event is the live trigger: history before it is imported later.
+                await this.options.topics.ensure(sessionId, undefined, 'working', prompt.seq);
                 if (this.stopped)
                     return;
                 // Creation can outlive an archive or a delivery close: never send then.
@@ -616,7 +687,8 @@ export class SessionObserver {
                 // The first message is the first content: create the topic right before
                 // this send. A creation that cannot link now stays queued, so a retry
                 // that activates the topic before the FIFO slot still delivers the text.
-                await this.options.topics.ensure(sessionId);
+                // The message's own sequence is the exclusive history bound.
+                await this.options.topics.ensure(sessionId, undefined, 'working', message.seq);
                 if (this.stopped)
                     return;
                 // Creation can outlive an archive or a delivery close: never send then.

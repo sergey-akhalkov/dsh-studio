@@ -41,6 +41,8 @@ export interface TopicRecord {
     desiredState?: 'working' | 'idle';
     /** A topic created for one `/new` operation: its automatic creation retry is suppressed. */
     newOperation?: boolean;
+    /** Exclusive history-import bound: only events with `seq < historyCutoffSeq` are imported. */
+    historyCutoffSeq?: number;
 }
 /** One journaled update action. Prompts carry the exact text and target. */
 export interface InboxEntry {
@@ -150,6 +152,8 @@ export interface BridgeState {
     archiveReported: string[];
     /** Highest direct owner-message sequence claimed per session, for the echo. */
     ownerEcho: Record<string, number>;
+    /** Highest session-event sequence imported per session, for the history import. */
+    historyImportedSeq: Record<string, number>;
     deliverySuspended: boolean;
     suspensionReason?: string;
 }
@@ -293,6 +297,12 @@ export declare class StateStore {
     advance(): number;
     /** The highest direct owner-message sequence already claimed for one session. */
     ownerEchoWatermark(sessionId: string): number | undefined;
+    /**
+     * Claim one history event before its imported send. One atomic write covers a
+     * delivered and a refused send; false means the sequence was already claimed,
+     * and a failed write throws so the message is never sent.
+     */
+    claimHistoryImported(sessionId: string, seq: number): boolean;
     /**
      * Claim one direct owner prompt before its echo is attempted. One atomic
      * write covers a delivered and a refused echo; false means the sequence was

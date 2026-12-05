@@ -51,7 +51,9 @@ export class TopicManager {
     /** Read or create the topic for one session; an archived or failed one is not recreated. */
     async ensure(sessionId, title, 
     /** The marker for a freshly created topic (a cold selected idle session). */
-    state = 'working') {
+    state = 'working', 
+    /** Exclusive history-import bound, persisted only on a newly created record. */
+    historyCutoffSeq) {
         if (this.options.isRoot?.(sessionId) === false)
             return undefined;
         // An evicted mapping must not recreate a topic for a workspace-archived session.
@@ -81,7 +83,7 @@ export class TopicManager {
         if (chatId === undefined)
             return undefined;
         const resolvedTitle = this.resolveTitle(sessionId, title);
-        this.rememberCreating(sessionId, resolvedTitle, state);
+        this.rememberCreating(sessionId, resolvedTitle, state, false, historyCutoffSeq);
         return await this.startCreating(sessionId, chatId, false);
     }
     /**
@@ -90,7 +92,7 @@ export class TopicManager {
      * outcome marks the mapping owner-recovery-only instead of retrying, and a
      * definite failure keeps the predecessor's one generic notice.
      */
-    async ensureNew(sessionId) {
+    async ensureNew(sessionId, historyCutoffSeq) {
         if (this.options.isRoot?.(sessionId) === false)
             return 'failed';
         if (this.isArchived(sessionId))
@@ -113,7 +115,7 @@ export class TopicManager {
         const chatId = this.options.chatId();
         if (chatId === undefined)
             return 'retry';
-        this.rememberCreating(sessionId, this.resolveTitle(sessionId), 'working', true);
+        this.rememberCreating(sessionId, this.resolveTitle(sessionId), 'working', true, historyCutoffSeq);
         await this.startCreating(sessionId, chatId, false);
         const current = this.record(sessionId);
         // A blocked attempt (gate, 403, 429) discards its record so a later pass may
@@ -617,7 +619,7 @@ export class TopicManager {
         }
         return updated;
     }
-    rememberCreating(sessionId, title, state = 'working', dedicated = false) {
+    rememberCreating(sessionId, title, state = 'working', dedicated = false, historyCutoffSeq) {
         this.options.state.save((targetState) => {
             targetState.topics[sessionId] = {
                 sessionId,
@@ -630,6 +632,7 @@ export class TopicManager {
                 messageId: null,
                 desiredState: state,
                 ...(dedicated ? { newOperation: true } : {}),
+                ...(historyCutoffSeq === undefined ? {} : { historyCutoffSeq }),
                 createdAt: this.now(),
                 updatedAt: this.now(),
             };
