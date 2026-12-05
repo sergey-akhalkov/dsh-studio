@@ -254,7 +254,9 @@ describe('read-only safety', () => {
     const permitted = (target: string): boolean => inside(target) || laneRootStore(target)
     expect(paths.every(permitted)).toBe(true)
     expect(mutation.paths.length).toBeGreaterThan(0)
-    expect(mutation.paths.every(permitted)).toBe(true)
+    // Name the offending path in the failure: CI's fresh home can expose a
+    // write this machine already has, and the bare boolean hides it.
+    expect(mutation.paths.filter((target) => !permitted(target)).join('\n')).toBe('')
     expect(inside(join(workspace, '.dsh', 'workflows-escaped-probe'))).toBe(false)
     expect(inside(join(workspace, '.dsh', 'workflows', '..', '.escaped-probe'))).toBe(false)
     host.dispose()

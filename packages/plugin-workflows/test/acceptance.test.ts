@@ -421,7 +421,15 @@ describe('local acceptance: the lane review loop', () => {
       host.steers
         .map((message) => (message.content ?? []).map((block) => block.text ?? '').join(''))
         .join('\n')
-    await waitFor(() => steerText().includes('due review unit(s) have no live review'), 60_000)
+    try {
+      await waitFor(() => steerText().includes('due review unit(s) have no live review'), 60_000)
+    } catch {
+      throw new Error(
+        `no lane refusal steer; steers=${JSON.stringify(host.steers)} activations=${JSON.stringify(
+          reviewer.activations.map((entry) => entry.key),
+        )}`,
+      )
+    }
     const refusal = steerText()
     expect(refusal).toContain('due review unit(s) have no live review')
     expect(refusal).toContain('only a current PASS ends the review')
