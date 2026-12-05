@@ -245,6 +245,8 @@ export function turnEndOf(event: SessionEventLike): TurnEndInfo | undefined {
 export interface AssistantTextMessage {
   readonly turn: number
   readonly messageId: string
+  /** The event sequence: a topic created here records it as the history cutoff. */
+  readonly seq: number
   readonly text: string
 }
 
@@ -269,7 +271,7 @@ export function assistantTextMessageOf(event: SessionEventLike): AssistantTextMe
   const id = message.id
   // Distinct namespaces: an explicit id "seq:7" can never collide with a fallback.
   const messageId = typeof id === 'string' && id !== '' ? `id:${id}` : `seq:${String(event.seq)}`
-  return { turn, messageId, text }
+  return { turn, messageId, seq: event.seq, text }
 }
 
 /** Read the last assistant text message of one turn, or undefined when it has none. */

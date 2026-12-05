@@ -115,6 +115,8 @@ export class TopicManager {
     title?: string,
     /** The marker for a freshly created topic (a cold selected idle session). */
     state: 'working' | 'idle' = 'working',
+    /** Exclusive history-import bound, persisted only on a newly created record. */
+    historyCutoffSeq?: number,
   ): Promise<TopicRecord | undefined> {
     if (this.options.isRoot?.(sessionId) === false) return undefined
     // An evicted mapping must not recreate a topic for a workspace-archived session.
@@ -138,7 +140,7 @@ export class TopicManager {
     const chatId = this.options.chatId()
     if (chatId === undefined) return undefined
     const resolvedTitle = this.resolveTitle(sessionId, title)
-    this.rememberCreating(sessionId, resolvedTitle, state)
+    this.rememberCreating(sessionId, resolvedTitle, state, false, historyCutoffSeq)
     return await this.startCreating(sessionId, chatId, false)
   }
 
@@ -148,7 +150,7 @@ export class TopicManager {
    * outcome marks the mapping owner-recovery-only instead of retrying, and a
    * definite failure keeps the predecessor's one generic notice.
    */
-  async ensureNew(sessionId: string): Promise<NewTopicOutcome> {
+  async ensureNew(sessionId: string, historyCutoffSeq?: number): Promise<NewTopicOutcome> {
     if (this.options.isRoot?.(sessionId) === false) return 'failed'
     if (this.isArchived(sessionId)) return 'failed'
     const existing = this.record(sessionId)
@@ -165,7 +167,13 @@ export class TopicManager {
     if (this.options.canAct?.() === false) return 'retry'
     const chatId = this.options.chatId()
     if (chatId === undefined) return 'retry'
-    this.rememberCreating(sessionId, this.resolveTitle(sessionId), 'working', true)
+    this.rememberCreating(
+      sessionId,
+      this.resolveTitle(sessionId),
+      'working',
+      true,
+      historyCutoffSeq,
+    )
     await this.startCreating(sessionId, chatId, false)
     const current = this.record(sessionId)
     // A blocked attempt (gate, 403, 429) discards its record so a later pass may
@@ -641,6 +649,7 @@ export class TopicManager {
     title: string,
     state: 'working' | 'idle' = 'working',
     dedicated = false,
+    historyCutoffSeq?: number,
   ): void {
     this.options.state.save((targetState) => {
       targetState.topics[sessionId] = {
@@ -654,6 +663,7 @@ export class TopicManager {
         messageId: null,
         desiredState: state,
         ...(dedicated ? { newOperation: true } : {}),
+        ...(historyCutoffSeq === undefined ? {} : { historyCutoffSeq }),
         createdAt: this.now(),
         updatedAt: this.now(),
       }

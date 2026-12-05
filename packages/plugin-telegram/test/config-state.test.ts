@@ -588,6 +588,92 @@ describe('durable bridge state', () => {
     expect(parsed.topics.creating?.retryConsumed).toBe(true)
   })
 
+  it('round-trips a topic history cutoff and ignores an invalid one', () => {
+    const path = tempPath()
+    const store = new StateStore(path)
+    store.save((state) => {
+      state.topics['session-a'] = { ...topic('session-a', false), historyCutoffSeq: 12 }
+    })
+    expect(new StateStore(path).state.topics['session-a']?.historyCutoffSeq).toBe(12)
+
+    const parsed = parseState({
+      version: 1,
+      topics: {
+        zero: { ...topic('zero', false), historyCutoffSeq: 0 },
+        negative: { ...topic('negative', false), historyCutoffSeq: -1 },
+        fractional: { ...topic('fractional', false), historyCutoffSeq: 2.5 },
+        text: { ...topic('text', false), historyCutoffSeq: '7' },
+      },
+    })
+    expect(parsed.topics.zero?.historyCutoffSeq).toBe(0)
+    expect(parsed.topics.negative?.historyCutoffSeq).toBeUndefined()
+    expect(parsed.topics.fractional?.historyCutoffSeq).toBeUndefined()
+    expect(parsed.topics.text?.historyCutoffSeq).toBeUndefined()
+  })
+
+  it('claims and persists the history-import watermark', () => {
+    const path = tempPath()
+    const store = new StateStore(path)
+    expect(store.claimHistoryImported('session-a', 5)).toBe(true)
+    expect(store.claimHistoryImported('session-a', 5)).toBe(false)
+    expect(store.claimHistoryImported('session-a', 4)).toBe(false)
+    expect(store.claimHistoryImported('session-a', 6)).toBe(true)
+    expect(new StateStore(path).state.historyImportedSeq).toEqual({ 'session-a': 6 })
+
+    const invalid = new StateStore(tempPath())
+    expect(invalid.claimHistoryImported('session-a', 1.5)).toBe(false)
+    expect(invalid.state.historyImportedSeq).toEqual({})
+  })
+
+  it('drops invalid persisted history-import watermarks', () => {
+    const parsed = parseState({
+      version: 1,
+      historyImportedSeq: {
+        'session-a': 4,
+        '': 5,
+        'session-b': -1,
+        'session-c': 'x',
+        'session-d': 2.5,
+      },
+    })
+    expect(parsed.historyImportedSeq).toEqual({ 'session-a': 4 })
+  })
+
+  it('refuses a history-import claim after the state was retired', () => {
+    const store = new StateStore(tempPath())
+    store.revoke()
+    expect(() => store.claimHistoryImported('session-a', 6)).toThrow()
+  })
+
+  it('retires a history-import watermark with its mapping and on a binding reset', () => {
+    const path = tempPath()
+    const store = new StateStore(path)
+    store.confirmIdentity(900, 42)
+    store.bind(-100, 'instance-a')
+    store.save((state) => {
+      for (let index = 0; index < MAX_ARCHIVED_TOPICS; index += 1) {
+        state.topics[`archived-${String(index)}`] = topic(`archived-${String(index)}`, true, index)
+        state.historyImportedSeq[`archived-${String(index)}`] = index + 1
+      }
+      state.topics.live = topic('live', false, MAX_ARCHIVED_TOPICS + 1)
+      state.historyImportedSeq.live = 99
+    })
+    store.archiveTopic('live')
+    // The oldest archived mapping and its watermark retire together; the newest
+    // archived mapping keeps its live watermark.
+    expect(store.state.historyImportedSeq['archived-0']).toBeUndefined()
+    expect(store.state.historyImportedSeq.live).toBe(99)
+
+    store.settleForRebind(new Map())
+    expect(store.state.historyImportedSeq).toEqual({})
+
+    store.save((state) => {
+      state.historyImportedSeq.stale = 3
+    })
+    store.confirmIdentity(900, 43)
+    expect(store.state.historyImportedSeq).toEqual({})
+  })
+
   it('keeps every staged action across the inbox bound and a reload', () => {
     const path = tempPath()
     const store = new StateStore(path)

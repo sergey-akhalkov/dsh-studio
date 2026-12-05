@@ -55,6 +55,8 @@ export interface TopicRecord {
   desiredState?: 'working' | 'idle'
   /** A topic created for one `/new` operation: its automatic creation retry is suppressed. */
   newOperation?: boolean
+  /** Exclusive history-import bound: only events with `seq < historyCutoffSeq` are imported. */
+  historyCutoffSeq?: number
 }
 
 /** One journaled update action. Prompts carry the exact text and target. */
@@ -171,6 +173,8 @@ export interface BridgeState {
   archiveReported: string[]
   /** Highest direct owner-message sequence claimed per session, for the echo. */
   ownerEcho: Record<string, number>
+  /** Highest session-event sequence imported per session, for the history import. */
+  historyImportedSeq: Record<string, number>
   deliverySuspended: boolean
   suspensionReason?: string
 }
@@ -222,6 +226,7 @@ export function defaultState(): BridgeState {
     callbackReceipts: [],
     archiveReported: [],
     ownerEcho: {},
+    historyImportedSeq: {},
     deliverySuspended: true,
     suspensionReason: 'not bound',
   }
@@ -305,6 +310,8 @@ function readTopic(value: unknown): TopicRecord | undefined {
       ? { desiredState: value.desiredState }
       : {}),
     ...(value.newOperation === true ? { newOperation: true } : {}),
+    // A cutoff must be an exact non-negative sequence; a corrupt value is ignored.
+    ...(isSafeId(value.historyCutoffSeq) ? { historyCutoffSeq: value.historyCutoffSeq } : {}),
   }
 }
 
@@ -610,6 +617,12 @@ export function parseState(raw: unknown): BridgeState {
       if (sessionId !== '' && isSafeId(value)) state.ownerEcho[sessionId] = value
     }
   }
+  if (isRecord(raw.historyImportedSeq)) {
+    // The import watermark is per session and lives until its mapping is retired.
+    for (const [sessionId, value] of Object.entries(raw.historyImportedSeq)) {
+      if (sessionId !== '' && isSafeId(value)) state.historyImportedSeq[sessionId] = value
+    }
+  }
   if (Array.isArray(raw.receipts)) {
     state.receipts = raw.receipts.flatMap((entry) => {
       const parsed = readReceipt(entry)
@@ -635,6 +648,7 @@ export function parseState(raw: unknown): BridgeState {
     state.callbackReceipts = []
     // The mapping that gave the watermark meaning is gone; a later binding starts fresh.
     state.ownerEcho = {}
+    state.historyImportedSeq = {}
   }
   if (isFiniteNumber(raw.audienceVerifiedAt)) state.audienceVerifiedAt = raw.audienceVerifiedAt
   if (isFiniteNumber(raw.audienceExpiresAt)) state.audienceExpiresAt = raw.audienceExpiresAt
@@ -817,8 +831,9 @@ export class StateStore {
         }
       }
       delete state.topics[topic.sessionId]
-      // A retired session mapping takes its owner-echo watermark with it.
+      // A retired session mapping takes its owner-echo and import watermarks with it.
       delete state.ownerEcho[topic.sessionId]
+      delete state.historyImportedSeq[topic.sessionId]
     }
     // Deferred archive edits are not routing data: keep them until a successful
     // edit or rebind retires them, even beyond the mapping cap.
@@ -897,6 +912,7 @@ export class StateStore {
         state.archiveReported = []
         // Session topics were dropped; their echo watermarks no longer bind anything.
         state.ownerEcho = {}
+        state.historyImportedSeq = {}
         this.clearTransitionState(state)
         state.pendingRebindReport = undefined
       })
@@ -1147,6 +1163,22 @@ export class StateStore {
   }
 
   /**
+   * Claim one history event before its imported send. One atomic write covers a
+   * delivered and a refused send; false means the sequence was already claimed,
+   * and a failed write throws so the message is never sent.
+   */
+  claimHistoryImported(sessionId: string, seq: number): boolean {
+    if (this.revoked) throw new Error('the bridge state is retired')
+    if (!isSafeId(seq)) return false
+    const claimed = this.current.historyImportedSeq[sessionId]
+    if (claimed !== undefined && seq <= claimed) return false
+    this.save((state) => {
+      state.historyImportedSeq[sessionId] = seq
+    })
+    return true
+  }
+
+  /**
    * Claim one direct owner prompt before its echo is attempted. One atomic
    * write covers a delivered and a refused echo; false means the sequence was
    * already claimed, and a failed write throws so the echo is never sent.
@@ -1223,6 +1255,7 @@ export class StateStore {
       state.archiveReported = []
       // The old topic mappings are retired, so their echo watermarks go too.
       state.ownerEcho = {}
+      state.historyImportedSeq = {}
       this.clearTransitionState(state)
       state.pendingRebindReport = { delivered, skipped }
       report = { delivered, skipped }
@@ -1287,6 +1320,7 @@ export class StateStore {
       state.questions = {}
       state.pendingNotices = []
       state.ownerEcho = {}
+      state.historyImportedSeq = {}
       state.audienceVerifiedAt = undefined
       state.audienceExpiresAt = undefined
       state.deliverySuspended = true
