@@ -76,6 +76,10 @@ export class Bridge {
             return;
         if (!isRootSession(session))
             return;
+        // A restored session re-publishes `session/created`; its log already carries
+        // the end-seed marker, so it is not a new session.
+        if (session.snapshotEvents().some((event) => event.type === 'session/end-seed'))
+            return;
         // Claim the in-memory slot even while delivery is closed: a later resume
         // never replays this announcement.
         this.announced.add(sessionId);
@@ -607,26 +611,34 @@ export class Bridge {
         this.setNewArgs(entry, { creation: 'attempted' });
         this.options.logger.info('telegram bridge: /new session creation requested');
         let created;
+        let createError;
+        let createFailed = false;
         // The Host emits `session/created` during this call: its confirmation is the
-        // only new-session message, so the General start notice stays silent.
+        // only new-session message, so the General start notice stays silent. The
+        // guard covers only this call; a notice sent afterwards must not suppress an
+        // unrelated session created meanwhile.
         this.creatingNewSession = true;
         try {
             created = await create.call(controller, {});
         }
         catch (error) {
-            if (isCreateOutcomeUnknown(error)) {
+            createError = error;
+            createFailed = true;
+        }
+        finally {
+            this.creatingNewSession = false;
+        }
+        if (createFailed) {
+            if (isCreateOutcomeUnknown(createError)) {
                 this.setNewArgs(entry, { creation: 'ambiguous' });
-                this.options.logger.warn(`telegram bridge: /new create outcome unknown: ${messageOf(error)}`);
+                this.options.logger.warn(`telegram bridge: /new create outcome unknown: ${messageOf(createError)}`);
                 await this.notifyNewOnce(entry, OUTCOME.newCreateRecovery);
                 return { outcome: 'skipped', notice: 'session creation ambiguous' };
             }
             this.setNewArgs(entry, { creation: 'failed' });
-            this.options.logger.info(`telegram bridge: /new create rejected: ${messageOf(error)}`);
+            this.options.logger.info(`telegram bridge: /new create rejected: ${messageOf(createError)}`);
             await this.notifyNewOnce(entry, OUTCOME.newCreateFailed);
             return { outcome: 'skipped', notice: 'session creation failed' };
-        }
-        finally {
-            this.creatingNewSession = false;
         }
         const sessionId = typeof created?.sessionId === 'string' && created.sessionId !== ''
             ? created.sessionId
@@ -1831,8 +1843,11 @@ export class Bridge {
             return;
         }
         // The session's live events queue behind the import on the observer queue.
+        // A live handler can create the topic between the read above and `ensure`;
+        // the record it stored carries the authoritative cutoff, so a message that
+        // arrived in that window is not imported a second time.
         if (readable)
-            this.options.observer.importHistory(sessionId, cutoff);
+            this.options.observer.importHistory(sessionId, topic.historyCutoffSeq ?? cutoff);
     }
     async sendPanel(threadId, offset = 0) {
         if (this.options.controller === undefined) {
