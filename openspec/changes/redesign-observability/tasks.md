@@ -43,10 +43,10 @@
 
 ## 6. Integration and gate
 
-- [ ] 6.1 Run the narrow suites for the touched host and client tests, then typecheck and lint the package; record the exact commands and results.
+- [x] 6.1 Run the narrow suites for the touched host and client tests, then typecheck and lint the package; record the exact commands and results.
 - [ ] 6.2 Run `pnpm build`, open the Web dev host, and verify the two tabs against real profile data: a plugin with errors, an unattributed group, a guidance plugin, a not-instrumented plugin, and the All range. Compare the running view with both `.dsh/design/` mockups and record the evidence; do not restart the host.
-- [ ] 6.3 Run `pnpm gen:check`, `pnpm validate:repo`, and `pnpm check`; then `pnpm build && git diff --exit-code` and the runtime budget for the touched suites. Record every result.
-- [ ] 6.4 Run the full route/report/client regression after the final integration commit; confirm no existing legacy test regressed and the change artifacts are committed.
+- [x] 6.3 Run `pnpm gen:check`, `pnpm validate:repo`, and `pnpm check`; then `pnpm build && git diff --exit-code` and the runtime budget for the touched suites. Record every result.
+- [x] 6.4 Run the full route/report/client regression after the final integration commit; confirm no existing legacy test regressed and the change artifacts are committed.
 
 ## Workflow follow-up
 
