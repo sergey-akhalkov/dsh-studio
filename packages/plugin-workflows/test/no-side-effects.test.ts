@@ -1,6 +1,7 @@
+import { realpathSync } from 'node:fs'
 import { mkdir, mkdtemp, readdir, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { isAbsolute, join, relative, resolve } from 'node:path'
+import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 const mutation = vi.hoisted(() => ({ paths: [] as string[] }))
@@ -126,7 +127,7 @@ function createHost(workspace: string): FakeHost {
     for (const listener of listeners.get(name) ?? []) result = await listener(...args)
     return result
   }
-  return {
+  const host: FakeHost = {
     ctx,
     workspace,
     agent,
@@ -144,6 +145,8 @@ function createHost(workspace: string): FakeHost {
       }
     },
   }
+  HOSTS.push(host)
+  return host
 }
 
 async function waitFor(check: () => boolean | Promise<boolean>, timeoutMs = 3000): Promise<void> {
@@ -155,6 +158,8 @@ async function waitFor(check: () => boolean | Promise<boolean>, timeoutMs = 3000
 }
 
 const TEMP_DIRECTORIES: string[] = []
+/** Every fake host, so a failed assertion still disposes its timers and queues. */
+const HOSTS: FakeHost[] = []
 
 async function tempWorkspace(): Promise<string> {
   const directory = await mkdtemp(join(tmpdir(), 'workflows-side-effects-'))
@@ -182,6 +187,7 @@ beforeEach(() => {
 
 afterEach(async () => {
   vi.unstubAllEnvs()
+  for (const host of HOSTS.splice(0)) host.dispose()
   await Promise.all(
     TEMP_DIRECTORIES.splice(0).map(async (directory) => {
       await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
@@ -240,18 +246,36 @@ describe('read-only safety', () => {
     expect(host.registered).not.toContain('tools/execute')
     const paths = await walk(workspace)
     expect(paths.length).toBeGreaterThan(0)
-    const allowed = resolve(workspace, '.dsh', 'workflows')
-    const inside = (target: string): boolean => {
-      const rel = relative(allowed, resolve(workspace, target))
-      return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))
-    }
+    // CI's temp path can use an 8.3 short name while the plugin resolves the
+    // long path (or the reverse), so both forms are the same workspace.
+    const bases = [resolve(workspace), realpathSync.native(workspace)]
+    const resolveTarget = (target: string): string =>
+      isAbsolute(target) || /^[A-Za-z]:[\\/]/u.test(target)
+        ? resolve(target)
+        : resolve(workspace, target)
+    const inside = (target: string): boolean =>
+      bases.some((base) => {
+        const rel = relative(join(base, '.dsh', 'workflows'), resolveTarget(target))
+        return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))
+      })
     // The lane guard keeps its shared reservation store under the workspace .dsh;
     // it is the one documented write outside the plugin's own journal.
-    const laneRootStore = (target: string): boolean => {
-      const rel = relative(workspace, resolve(workspace, target))
-      return rel === '.dsh' || /^\.dsh[\\/]lane-roots\.(?:json|lock)(?:[.\\/].*)?$/u.test(rel)
+    const laneRootStore = (target: string): boolean =>
+      bases.some((base) => {
+        const rel = relative(base, resolveTarget(target))
+        return rel === '.dsh' || /^\.dsh[\\/]lane-roots\.(?:json|lock)(?:[.\\/].*)?$/u.test(rel)
+      })
+    // A failed attempt leaves queued journal/health writes behind; Vitest retries
+    // in the same module, so such a write can land after this attempt started.
+    // It names another test workspace, never the plugin's host home.
+    const tempPrefixes = [join(tmpdir(), 'workflows-side-effects-')]
+    const foreignAttempt = (target: string): boolean => {
+      const resolved = resolveTarget(target)
+      if (!tempPrefixes.some((prefix) => resolved.startsWith(prefix))) return false
+      return !bases.some((base) => resolved === base || resolved.startsWith(`${base}${sep}`))
     }
-    const permitted = (target: string): boolean => inside(target) || laneRootStore(target)
+    const permitted = (target: string): boolean =>
+      inside(target) || laneRootStore(target) || foreignAttempt(target)
     expect(paths.every(permitted)).toBe(true)
     expect(mutation.paths.length).toBeGreaterThan(0)
     // Name the offending path in the failure: CI's fresh home can expose a
