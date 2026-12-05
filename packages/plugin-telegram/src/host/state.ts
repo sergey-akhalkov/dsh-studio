@@ -1179,6 +1179,31 @@ export class StateStore {
   }
 
   /**
+   * Claim one imported owner prompt before its send: advance the import
+   * watermark and the owner-echo watermark in one atomic write, so a crash can
+   * never send a quote whose live echo is still unclaimed. False means the
+   * sequence was already imported; a failed write throws and the import stops
+   * before sending.
+   */
+  claimImportedPrompt(sessionId: string, seq: number): boolean {
+    if (this.revoked) throw new Error('the bridge state is retired')
+    if (!isSafeId(seq)) return false
+    const claimed = this.current.historyImportedSeq[sessionId]
+    const advanced = claimed === undefined || seq > claimed
+    this.save((state) => {
+      if (advanced) state.historyImportedSeq[sessionId] = seq
+      const echoed = state.ownerEcho[sessionId]
+      if (echoed === undefined || seq > echoed) state.ownerEcho[sessionId] = seq
+    })
+    return advanced
+  }
+
+  /** The highest event sequence one session imported; undefined before any import. */
+  historyImportedThrough(sessionId: string): number | undefined {
+    return this.current.historyImportedSeq[sessionId]
+  }
+
+  /**
    * Claim one direct owner prompt before its echo is attempted. One atomic
    * write covers a delivered and a refused echo; false means the sequence was
    * already claimed, and a failed write throws so the echo is never sent.

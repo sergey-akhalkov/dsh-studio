@@ -569,6 +569,10 @@ export class SessionObserver {
         ) {
           return
         }
+        // A final answer the history import already delivered is not repeated as
+        // this turn's completion: the import watermark covers its sequence.
+        const imported = this.options.state.historyImportedThrough(sessionId)
+        if (final !== undefined && imported !== undefined && final.seq <= imported) return
         if (suspendedAtEnd) {
           this.options.warn?.(`completion refused for ${sessionId}: delivery is suspended`)
           return
@@ -615,22 +619,21 @@ export class SessionObserver {
       if (!this.options.outbox.deliveryEnabled) return
       let claimed: boolean
       try {
-        claimed = this.options.state.claimHistoryImported(sessionId, message.seq)
+        // One atomic write claims the import watermark and, for an owner prompt,
+        // the live echo watermark together: a crash cannot leave a sent quote
+        // exposed to a second live echo. A failed write stops the import before
+        // any send.
+        claimed =
+          message.kind === 'prompt'
+            ? this.options.state.claimImportedPrompt(sessionId, message.seq)
+            : this.options.state.claimHistoryImported(sessionId, message.seq)
       } catch (error) {
         this.options.warn?.(
-          `history import refused for ${sessionId}: the watermark could not be written: ${errorMessageOf(error)}`,
+          `history import stopped for ${sessionId}: the watermark could not be written: ${errorMessageOf(error)}`,
         )
         return
       }
       if (!claimed) continue
-      // A later duplicate observation must not echo an imported prompt again.
-      if (message.kind === 'prompt') {
-        try {
-          this.options.state.claimOwnerEcho(sessionId, message.seq)
-        } catch {
-          // The quote still goes out once; the live duplicate is the lesser risk.
-        }
-      }
       try {
         const sent = await this.options.outbox.sendResolved(
           () => this.options.topics.currentThreadId(sessionId),

@@ -489,8 +489,9 @@ they load as no-ops:
   row. Both load as no-ops. Verification is configured on the `dsh-studio-workflows` row with
   `verify.commands` and `verify.maxBlocks`; a profile that selected the standalone
   `@dsh-studio/plugin-verification-gate` bundle also removes that bundle from
-  `dsh.profile.bundles` and its profile dependency, and moves the configured command and cap to those
-  settings. Rollback is a version downgrade. See
+  `dsh.profile.bundles` and its profile dependency, selects `@dsh-studio/plugin-workflows` or
+  `@dsh-studio/setup` first if that row is not present, and then moves the configured command and cap
+  to those settings. Rollback is a version downgrade. See
   [workflows.md](workflows.md#migration-and-rollback).
 
 A reviewer override is not retargeted either: an entry that still names the removed

@@ -159,8 +159,11 @@ prompts and `/stop`, and starts a root session from `/new <idea>` in the General
 the Host's returned session id, verifying durable admission before the confirmation, and stopping
 with one General recovery notice on an ambiguous create. It also announces each new root session in
 General with one **Open** action and imports the session's prior conversation when the owner selects
-it; a per-topic history cutoff and a durable per-session import watermark keep that import ordered
-and at-most-once, and topics that predate the change are not backfilled. It long-polls the Bot API
+it; the `/new` session is the exception — its command confirmation is the only new-session message
+and no General notice is sent. A per-topic history cutoff and a durable per-session import watermark
+keep that import ordered and at-most-once, and topics that predate the change are not backfilled.
+Imported messages use the same shared group budget as live traffic (about 20 sends a minute), and
+each part of a split message takes one slot. It long-polls the Bot API
 over HTTPS and opens no inbound listener. Its `apply` registers the session observer, the
 `session/created`, `session/event`, `agent/error`, and `workspace/session-archived` listeners, and
 both answerer waterfalls with `{ prepend: true }`; no Client half or prompt section ships. The setup bundle mounts

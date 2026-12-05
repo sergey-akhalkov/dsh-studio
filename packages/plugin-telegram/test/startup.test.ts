@@ -704,12 +704,16 @@ describe('telegram plugin entry point', () => {
     const fork = sessions.add(new FakeSession('session-fork', { parentSession: 'session-root' }))
     const archived = sessions.add(new FakeSession('session-archived'))
     const existing = sessions.add(new FakeSession('session-existing'))
+    const restored = sessions.add(new FakeSession('session-restored'))
+    // A restored session re-publishes `session/created` with its end-seed marker.
+    restored.push(event('session/end-seed', {}, 1))
     titles.titles.set('session-root', 'Root session')
     titles.titles.set('session-child', 'Child session')
     titles.titles.set('session-fork', 'Fork child session')
     titles.titles.set('session-archived', 'Archived session')
     titles.titles.set('session-existing', 'Existing session')
-    for (const session of [root, child, fork, archived, existing]) {
+    titles.titles.set('session-restored', 'Restored session')
+    for (const session of [root, child, fork, archived, existing, restored]) {
       controller.items.push({ sessionId: session.id })
     }
     workspace.archivedSessionIds = ['session-archived']
@@ -718,7 +722,7 @@ describe('telegram plugin entry point', () => {
       await waitFor(() => calls.includes('getChatMember'))
       await waitFor(() => calls.includes('getUpdates'))
 
-      for (const session of [root, child, fork, archived, existing]) {
+      for (const session of [root, child, fork, archived, existing, restored]) {
         dispatch(host, 'session/created', session)
       }
       await waitFor(
@@ -753,6 +757,13 @@ describe('telegram plugin entry point', () => {
       if (release === undefined) queued.push(update)
       else release(reply({ ok: true, result: [update] }))
       await waitFor(() => sent.some((body) => body.text === OUTCOME.selectionLinked), 30_000)
+      // The link confirmation passes the same queue behind every filtered event,
+      // so the notice count is still exact after the selection drain.
+      expect(
+        sent.filter(
+          (body) => typeof body.text === 'string' && body.text.includes(OUTCOME.newSession),
+        ),
+      ).toHaveLength(1)
       expect(calls.filter((method) => method === 'createForumTopic')).toHaveLength(1)
       expect(sent.find((body) => body.text === OUTCOME.selectionLinked)?.message_thread_id).toBe(10)
     } finally {

@@ -28,6 +28,7 @@
 - [x] 5.1 Extend the packaged-host acceptance in `acceptance.test.ts` to bind a fake Telegram server, create a root session, assert the start notice and its Open callback, select the session, and assert the imported owner quote and assistant text; verify with `pnpm exec vitest run packages/plugin-telegram/test/acceptance.test.ts`.
 - [x] 5.2 Run `pnpm build`, `pnpm gen`, `pnpm gen:check`, and `git diff --exit-code` after committing the source, and verify the committed `lib/**`, plugin patch, and vendored setup output match their sources.
 - [x] 5.3 Run `pnpm check` and `openspec validate add-telegram-history-and-start --type change --strict`, and record both results in the change.
+  Result: `pnpm check` exits 0 (270 files, 5719 tests; run with `VITEST_MAX_WORKERS=1` because the loaded default pool flakes two timing tests in `host-wiring.test.ts` that pass in isolation), and `openspec validate add-telegram-history-and-start --type change --strict` exits 0.
 
 ## Workflow follow-up
 

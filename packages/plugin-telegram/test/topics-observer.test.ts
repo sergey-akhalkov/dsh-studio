@@ -3943,6 +3943,8 @@ describe('history cutoff and import', () => {
       'second answer',
     ])
     expect(harness.state.state.historyImportedSeq['session-a']).toBe(4)
+    // The prompt claims both watermarks in one write: its live echo is covered.
+    expect(harness.state.state.ownerEcho['session-a']).toBe(3)
     expect(harness.telegram.sent.some((message) => message.text.includes('Session error'))).toBe(
       false,
     )
@@ -3981,6 +3983,22 @@ describe('history cutoff and import', () => {
     await reloaded.idle()
     await harness.outbox.idle()
     expect(harness.telegram.sent).toHaveLength(1)
+  })
+
+  it('sends nothing when the combined import claim cannot be written', async () => {
+    const harness = createHarness()
+    const session = harness.sessions.add(new FakeSession('session-a'))
+    await harness.topics.ensure('session-a', 'Claim')
+    session.push(userPrompt('unclaimed prompt', 1))
+    vi.spyOn(harness.state, 'save').mockImplementationOnce(() => {
+      throw new Error('disk full')
+    })
+    harness.observer.importHistory('session-a', 2)
+    await harness.observer.idle()
+    await harness.outbox.idle()
+    expect(harness.telegram.sent).toHaveLength(0)
+    expect(harness.state.state.historyImportedSeq['session-a']).toBe(undefined)
+    expect(harness.state.state.ownerEcho['session-a']).toBe(undefined)
   })
 
   it('splits an oversized imported assistant message into ordered parts', async () => {

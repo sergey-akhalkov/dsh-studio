@@ -487,12 +487,25 @@ function sameLegacyBinding(installed: Definition, local: Definition): boolean {
       return false
     }
   }
+  // A step that exists only in the local copy can declare a legacy binding the
+  // shipped definition never had; accepting it would let one local step defer
+  // the whole shipped gate to a source the profile may not enable.
+  for (const step of local.steps) {
+    if (installed.steps.some((entry) => entry.id === step.id)) continue
+    if (step.legacy !== undefined) return false
+  }
   return true
 }
 
 function preservesGate(installed: Definition, local: Definition): boolean {
   if (installed.trigger.kind !== local.trigger.kind) return false
   if (local.trigger.mode !== 'active') return false
+  // A local copy keeps every installed step: dropping a required step (for
+  // example `architecture` in `change-intake`) would bypass the gate while the
+  // trigger still matches.
+  if (installed.steps.some((step) => !local.steps.some((entry) => entry.id === step.id))) {
+    return false
+  }
   // An applicability gate would skip the definition on most events and thereby
   // disable enforcement; the installed gate has none.
   if (installed.trigger.applicability !== local.trigger.applicability) return false
@@ -638,7 +651,7 @@ export async function loadApprovedDefinitions(
       if (installed?.settings.gate !== undefined) {
         if (parsed.settings.gate !== installed.settings.gate || !preservesGate(installed, parsed)) {
           errors.push(
-            `definition "${id}" is refused: the approved local copy drops or weakens the installed definition's declared "${installed.settings.gate}" gate (it must keep the active trigger, its exact match, settings.gate, and the {name} capture), so the installed definition remains effective; re-save a copy from the installed template and approve it (the retired <name> token cannot be used)`,
+            `definition "${id}" is refused: the approved local copy drops or weakens the installed definition's declared "${installed.settings.gate}" gate (it must keep the active trigger, its exact match, settings.gate, and the {name} capture); the installed definition is checked again and remains effective only if it passes the same ownership and parity checks; re-save a copy from the installed template and approve it (the retired <name> token cannot be used)`,
           )
           continue
         }
@@ -652,7 +665,7 @@ export async function loadApprovedDefinitions(
         parsed.steps.some((step) => step.legacy !== undefined)
       if (installed !== undefined && declaresLegacy && !sameLegacyBinding(installed, parsed)) {
         errors.push(
-          `definition "${id}" is refused: the approved local copy removes or replaces the installed definition's legacy ownership binding, so the installed definition remains effective; re-save a copy from the installed template and approve it`,
+          `definition "${id}" is refused: the approved local copy removes or replaces the installed definition's legacy ownership binding; the installed definition is checked again and remains effective only if it passes the same ownership and parity checks; re-save a copy from the installed template and approve it`,
         )
         continue
       }
@@ -662,7 +675,7 @@ export async function loadApprovedDefinitions(
         const resolution = resolveOwnership(parsed, options.installedLegacy, options.enabledLegacy)
         if (resolution.issues.length > 0) {
           errors.push(
-            `definition "${id}" is refused: the approved local copy would not load under the profile's ownership rules (${resolution.issues[0]?.slice(0, 200)}), so the installed definition with its "${installed.settings.gate}" gate remains effective; re-save a copy from the installed template and approve it`,
+            `definition "${id}" is refused: the approved local copy would not load under the profile's ownership rules (${resolution.issues[0]?.slice(0, 200)}); the installed definition is checked again and remains effective only if it passes the same ownership and parity checks; re-save a copy from the installed template and approve it`,
           )
           continue
         }

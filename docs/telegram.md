@@ -167,8 +167,10 @@ an instance. Changing the token (a new bot) or the owner resets routing and also
   imports only what precedes the live message and never repeats it; `/new` records zero. A topic
   without a cutoff behaves as zero, so topics that predate this change are not backfilled. A durable
   per-session import watermark is advanced before each send, so a repeated selection imports only
-  events above it and a crash may skip the remaining events but never repeats a delivered one;
-  imported prompts also claim the owner-echo watermark so a later observation is not echoed again. A
+  events above it and a crash may skip the remaining events but never repeats a delivered one. A
+  crash between the watermark write and the send can leave that one event undelivered for good; the
+  next selection continues above the saved watermark. Imported prompts also claim the owner-echo
+  watermark in that same write, so a later observation is not echoed again. A
   missing or failed history read warns once and leaves the confirmed topic linked; a failure during
   the import resumes above the watermark on the next selection, while a topic created without a
   readable cutoff is not backfilled later. Imported sends take the same group-queue slots as live

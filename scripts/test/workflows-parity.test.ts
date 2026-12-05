@@ -584,11 +584,24 @@ describe('retirement parity report', { timeout: 180_000 }, () => {
       id: 'deliberate-mismatch',
       gate: 'verification' as const,
       legacy: { decision: 'allow' as const, reason: 'legacy allows' },
+      legacyCheck: async () => ({ decision: 'allow' as const, reason: 'legacy allows' }),
       workflow: async () => ({ decision: 'refuse' as const, reason: 'workflow refuses' }),
     }
     const result = await runParityCase(mismatch)
     expect(result.ok).toBe(false)
     expect(result.workflow?.decision).toBe('refuse')
+  })
+
+  it('refuses a verification case whose frozen-decision reader is missing', async () => {
+    const unbacked = {
+      id: 'verify-missing-evaluator',
+      gate: 'verification' as const,
+      legacy: { decision: 'allow' as const, reason: 'legacy allows' },
+      workflow: async () => ({ decision: 'allow' as const, reason: 'workflow allows' }),
+    }
+    const result = await runParityCase(unbacked)
+    expect(result.ok).toBe(false)
+    expect(result.missing).toBe('legacy')
   })
 
   it('fails --check when the report is missing, stale, or template-mismatched', {

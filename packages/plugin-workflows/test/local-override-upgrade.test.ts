@@ -133,6 +133,34 @@ describe('stale verify override upgrade', () => {
     expect(loaded.definitions.find((definition) => definition.id === 'verify')).toBe(verify)
   })
 
+  it('refuses a local-only delegated step on verify and keeps the shipped gate', async () => {
+    const workspace = await tempWorkspace()
+    await installVerifyCopy(workspace, (copy) => {
+      const steps = copy.steps as Array<Record<string, unknown>>
+      steps.push({
+        id: 'checkpoint',
+        title: 'Legacy checkpoint',
+        executor: 'main',
+        prompt: 'The legacy checkpoint step.',
+        evidence: { kind: 'check', source: 'verify-settings' },
+        next: 'end',
+        blockTurnClose: true,
+        ownership: 'defer',
+        legacy: { plugin: 'goal-continuity', signal: 'goal-continuity/work_checkpoint' },
+      })
+    })
+    const verify = shippedVerify()
+    const loaded = await loadApprovedDefinitions(workspace, {
+      auth: auth(),
+      shipped: [verify],
+      installedLegacy: new Set(['goal-continuity', 'verification-gate']),
+      // checkpoint.automation is off: the delegated step cannot own the gate.
+      enabledLegacy: new Set(['verification-gate/verification-gate']),
+    })
+    expect(loaded.errors.join('\n')).toMatch(/legacy ownership binding/u)
+    expect(loaded.definitions.find((definition) => definition.id === 'verify')).toBe(verify)
+  })
+
   it('restores the certified shipped definition after a local-only hash mismatch', async () => {
     const workspace = await tempWorkspace()
     await installVerifyCopy(workspace, (copy) => {

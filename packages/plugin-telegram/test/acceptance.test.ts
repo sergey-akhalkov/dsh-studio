@@ -402,16 +402,24 @@ describe('packaged-host acceptance', () => {
             (call) =>
               call.method === 'sendMessage' &&
               call.body.text === '<blockquote>You: prior owner prompt</blockquote>',
-          ),
-        30_000,
-      )
-      await waitFor(
-        () =>
+          ) &&
           server.calls.some(
             (call) => call.method === 'sendMessage' && call.body.text === 'prior assistant text',
           ),
         30_000,
       )
+      // The import targets the chosen topic, in event order, not General.
+      const sends = server.calls.filter((call) => call.method === 'sendMessage')
+      const quoteIndex = sends.findIndex(
+        (call) => call.body.text === '<blockquote>You: prior owner prompt</blockquote>',
+      )
+      const answerIndex = sends.findIndex((call) => call.body.text === 'prior assistant text')
+      expect(quoteIndex).toBeGreaterThan(-1)
+      expect(answerIndex).toBeGreaterThan(quoteIndex)
+      for (const call of [sends[quoteIndex], sends[answerIndex]]) {
+        expect(call?.body.chat_id).toBe(-100)
+        expect(call?.body.message_thread_id).toBe(10)
+      }
       expect(server.calls.filter((call) => call.method === 'createForumTopic')).toHaveLength(1)
       expect(host.warn).toEqual([])
     } finally {

@@ -1382,7 +1382,11 @@ export async function runParityCase(parityCase: ParityCase): Promise<ParityCaseR
   const replay = LEGACY_CHECKS[parityCase.id]
   const legacyReplay = replay === undefined ? await parityCase.legacyCheck?.() : await replay()
   const workflow = await parityCase.workflow()
+  // A verification case whose frozen-decision reader is gone is uncertified:
+  // falling back to the recorded table decision would let a deleted evaluator
+  // pass silently. Synthetic cases keep the decision-table comparison.
   if (legacyReplay === undefined) {
+    if (parityCase.gate === 'verification') return { ok: false, missing: 'legacy' }
     return { ok: workflow.decision === parityCase.legacy.decision, workflow }
   }
   // The replay is the authority; a recorded decision that disagrees is a stale
