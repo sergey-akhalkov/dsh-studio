@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { ApprovalBroker } from '../../src/host/approvals.js'
 import { Bridge } from '../../src/host/bridge.js'
+import { HistorySource } from '../../src/host/history.js'
 import { Journal } from '../../src/host/journal.js'
 import { Outbox } from '../../src/host/outbox.js'
 import { QuestionBroker } from '../../src/host/questions.js'
@@ -560,6 +561,7 @@ export interface Harness {
   readonly workspace: FakeWorkspace
   readonly titles: FakeTitles
   readonly sessionQuery: FakeSessionQuery
+  readonly history: HistorySource
   readonly warnings: string[]
   lateAnswer: (
     sessionId: string,
@@ -649,6 +651,11 @@ export function createHarness(
   const titles = new FakeTitles()
   const sessionQuery = new FakeSessionQuery()
   const warnings: string[] = []
+  const history = new HistorySource({
+    sessions,
+    sessionQuery,
+    warn: (message) => warnings.push(message),
+  })
   const titleFor = (sessionId: string): string | undefined => {
     const session = sessions.get(sessionId)
     return session === undefined ? undefined : titles.titles.get(session.id)
@@ -677,6 +684,7 @@ export function createHarness(
     titleFor,
     warn: (message) => warnings.push(message),
     suspension: () => state.deliveryEpoch(),
+    history,
   })
   observerRef = observer
   const harness = {
@@ -697,6 +705,7 @@ export function createHarness(
     workspace,
     titles,
     sessionQuery,
+    history,
     warnings,
   } as Omit<Harness, 'questions' | 'approvals' | 'journal' | 'bridge' | 'lateAnswer'> & {
     questions: QuestionBroker
@@ -815,6 +824,7 @@ export function createHarness(
     typertGateway: gateway,
     workspaceRegistry: workspace,
     sessionQuery,
+    history,
     logger: quietLogger,
     now: clock.now,
     ...(options.sleep === undefined ? { sleep: clock.sleep } : { sleep: options.sleep }),

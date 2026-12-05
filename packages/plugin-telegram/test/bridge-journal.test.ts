@@ -926,6 +926,96 @@ describe('inbound routing and journaled admission', () => {
     expect(harness.telegram.sent.some((message) => message.text.includes('now follows'))).toBe(true)
   })
 
+  it('imports the prior conversation when a selection creates the topic', async () => {
+    const harness = createHarness()
+    const session = harness.sessions.add(new FakeSession('session-a'))
+    harness.controller.items = [{ sessionId: 'session-a' }]
+    harness.titles.titles.set('session-a', 'Selected history')
+    session.push(userPrompt('earlier question', 1), assistant(1, 'earlier answer', 2))
+    await harness.bridge.handleUpdates([callbackUpdate(1, 'sel:session-a')])
+    await harness.observer.idle()
+    await harness.outbox.idle()
+    const threadId = harness.state.state.topics['session-a']?.threadId
+    expect(threadId).not.toBeNull()
+    expect(harness.state.state.topics['session-a']?.historyCutoffSeq).toBe(3)
+    const texts = harness.telegram.sent
+      .filter((message) => message.threadId === threadId)
+      .map((message) => message.text)
+    expect(texts).toEqual([
+      OUTCOME.selectionLinked,
+      '<blockquote>You: earlier question</blockquote>',
+      'earlier answer',
+    ])
+  })
+
+  it('imports only the history before a live-created topic trigger', async () => {
+    const harness = createHarness()
+    const session = harness.sessions.add(new FakeSession('session-a'))
+    harness.controller.items = [{ sessionId: 'session-a' }]
+    harness.titles.titles.set('session-a', 'Live topic')
+    const before = userPrompt('before the trigger', 1)
+    const start = turnStart(1, 4)
+    const live = assistant(1, 'live answer', 5)
+    session.push(before, start, live)
+    harness.observer.observe(session, start)
+    await harness.observer.idle()
+    await harness.outbox.idle()
+    expect(harness.state.state.topics['session-a']?.historyCutoffSeq).toBe(4)
+    harness.observer.observe(session, live)
+    await harness.observer.idle()
+    await harness.outbox.idle()
+    await harness.bridge.handleUpdates([callbackUpdate(2, 'sel:session-a')])
+    await harness.observer.idle()
+    await harness.outbox.idle()
+    const threadId = harness.state.state.topics['session-a']?.threadId
+    const texts = harness.telegram.sent
+      .filter((message) => message.threadId === threadId)
+      .map((message) => message.text)
+    expect(texts).toEqual([
+      'live answer',
+      OUTCOME.selectionLinked,
+      '<blockquote>You: before the trigger</blockquote>',
+    ])
+  })
+
+  it('imports nothing on a repeated selection', async () => {
+    const harness = createHarness()
+    const session = harness.sessions.add(new FakeSession('session-a'))
+    harness.controller.items = [{ sessionId: 'session-a' }]
+    session.push(userPrompt('one question', 1), assistant(1, 'one answer', 2))
+    await harness.bridge.handleUpdates([callbackUpdate(1, 'sel:session-a')])
+    await harness.observer.idle()
+    await harness.outbox.idle()
+    await harness.bridge.handleUpdates([callbackUpdate(2, 'sel:session-a')])
+    await harness.observer.idle()
+    await harness.outbox.idle()
+    const threadId = harness.state.state.topics['session-a']?.threadId
+    const texts = harness.telegram.sent
+      .filter((message) => message.threadId === threadId)
+      .map((message) => message.text)
+    expect(texts.filter((text) => text.includes('one question'))).toHaveLength(1)
+    expect(texts.filter((text) => text === 'one answer')).toHaveLength(1)
+    expect(texts.filter((text) => text === OUTCOME.selectionLinked)).toHaveLength(2)
+  })
+
+  it('imports no history for an archived selection', async () => {
+    const harness = createHarness()
+    const session = harness.sessions.add(new FakeSession('session-a'))
+    harness.controller.items = [{ sessionId: 'session-a' }]
+    harness.workspace.archivedSessionIds = ['session-a']
+    session.push(userPrompt('archived question', 1), assistant(1, 'archived answer', 2))
+    await harness.bridge.handleUpdates([callbackUpdate(1, 'sel:session-a')])
+    await harness.observer.idle()
+    await harness.outbox.idle()
+    expect(
+      harness.telegram.sent.some((message) => message.text.includes('archived question')),
+    ).toBe(false)
+    expect(harness.telegram.sent.some((message) => message.text === 'archived answer')).toBe(false)
+    expect(
+      harness.telegram.sent.some((message) => message.text === OUTCOME.selectionArchived),
+    ).toBe(true)
+  })
+
   it('passes a question through when no eligible Telegram destination exists', async () => {
     const harness = createHarness()
     harness.state.setAudience(false, 'suspended')
@@ -3301,6 +3391,30 @@ describe('new session from Telegram', () => {
     if (session !== undefined && ideaEvent !== undefined)
       harness.observer.observe(session, ideaEvent)
     expect(harness.telegram.sent.some((message) => message.text.includes('You:'))).toBe(false)
+  })
+
+  it('creates a /new session without a General start notice', async () => {
+    const harness = await started()
+    const onCreate = harness.controller.onCreate
+    // The Host emits `session/created` inside create; the bridge is already
+    // creating this session, so the command confirmation stays the only message.
+    harness.controller.onCreate = (sessionId) => {
+      onCreate?.(sessionId)
+      const session = harness.sessions.get(sessionId)
+      if (session !== undefined) void harness.bridge.sessionStarted(session)
+    }
+    await harness.bridge.handleUpdates([
+      messageUpdate(1, { text: '/new Build the parser', chatId: harness.chatId }),
+    ])
+    await harness.outbox.idle()
+    expect(harness.telegram.sent.some((message) => message.text.includes('New session'))).toBe(
+      false,
+    )
+    expect(
+      harness.telegram.sent.filter((message) => message.text === OUTCOME.newConfirmed),
+    ).toHaveLength(1)
+    // The `/new` topic starts with an empty history.
+    expect(harness.state.state.topics['created-1']?.historyCutoffSeq).toBe(0)
   })
 
   it('answers an empty /new with one usage notice and creates nothing', async () => {

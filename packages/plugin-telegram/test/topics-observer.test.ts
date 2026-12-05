@@ -3906,6 +3906,126 @@ describe('dedicated /new topic creation', () => {
   })
 })
 
+describe('history cutoff and import', () => {
+  it('stores the exclusive cutoff only when it creates the topic', async () => {
+    const harness = createHarness()
+    harness.sessions.add(new FakeSession('session-a'))
+    harness.sessions.add(new FakeSession('session-b'))
+    const created = await harness.topics.ensure('session-a', 'History', 'working', 12)
+    expect(created?.historyCutoffSeq).toBe(12)
+    // An existing record keeps its stored cutoff even when a later call passes one.
+    const existing = await harness.topics.ensure('session-a', 'Changed', 'idle', 30)
+    expect(existing?.historyCutoffSeq).toBe(12)
+    await expect(harness.topics.ensureNew('session-b', 0)).resolves.toBe('active')
+    expect(harness.state.state.topics['session-b']?.historyCutoffSeq).toBe(0)
+  })
+
+  it('imports prompts and assistant text in event order without a completion notice', async () => {
+    const harness = createHarness()
+    const session = harness.sessions.add(new FakeSession('session-a'))
+    await harness.topics.ensure('session-a', 'History')
+    const firstPrompt = userPrompt('first question', 1)
+    session.push(
+      firstPrompt,
+      assistant(1, '**first** answer', 2),
+      userPrompt('second question', 3),
+      assistant(2, 'second answer', 4),
+      event('tool/result', { message: { toolCallId: 'call-1' } }, 5),
+      turnEnd(2, 'completed', undefined, 6),
+    )
+    harness.observer.importHistory('session-a', 7)
+    await harness.observer.idle()
+    await harness.outbox.idle()
+    expect(harness.telegram.sent.map((message) => message.text)).toEqual([
+      '<blockquote>You: first question</blockquote>',
+      '<b>first</b> answer',
+      '<blockquote>You: second question</blockquote>',
+      'second answer',
+    ])
+    expect(harness.state.state.historyImportedSeq['session-a']).toBe(4)
+    expect(harness.telegram.sent.some((message) => message.text.includes('Session error'))).toBe(
+      false,
+    )
+    // The imported prompt already claimed the owner-echo watermark: no live echo.
+    harness.observer.observe(session, firstPrompt)
+    await harness.observer.idle()
+    await harness.outbox.idle()
+    expect(harness.telegram.sent).toHaveLength(4)
+  })
+
+  it('never repeats an event whose send was lost after the durable claim', async () => {
+    const harness = createHarness()
+    const session = harness.sessions.add(new FakeSession('session-a'))
+    await harness.topics.ensure('session-a', 'Crash')
+    session.push(userPrompt('claimed then lost', 1), assistant(1, 'first attempt survives', 2))
+    vi.spyOn(harness.outbox, 'sendResolved').mockRejectedValueOnce(new Error('crash'))
+    harness.observer.importHistory('session-a', 3)
+    await harness.observer.idle()
+    await harness.outbox.idle()
+    // The first event was claimed before its send and is never repeated; the
+    // second event still imports in the same pass.
+    expect(harness.telegram.sent.map((message) => message.text)).toEqual(['first attempt survives'])
+    expect(harness.state.state.historyImportedSeq['session-a']).toBe(2)
+
+    const reloaded = new SessionObserver({
+      topics: harness.topics,
+      outbox: harness.outbox,
+      state: harness.state,
+      maxTextChars: 4096,
+      titleFor: (sessionId) => harness.titles.titles.get(sessionId),
+      warn: (message) => harness.warnings.push(message),
+      suspension: () => harness.state.deliveryEpoch(),
+      history: harness.history,
+    })
+    reloaded.importHistory('session-a', 3)
+    await reloaded.idle()
+    await harness.outbox.idle()
+    expect(harness.telegram.sent).toHaveLength(1)
+  })
+
+  it('splits an oversized imported assistant message into ordered parts', async () => {
+    const harness = createHarness({ maxTextChars: 20 })
+    const session = harness.sessions.add(new FakeSession('session-a'))
+    await harness.topics.ensure('session-a', 'Split')
+    session.push(assistant(1, `${'word '.repeat(20)}`, 1))
+    harness.observer.importHistory('session-a', 2)
+    await harness.observer.idle()
+    await harness.outbox.idle()
+    expect(harness.telegram.sent.length).toBeGreaterThan(1)
+    for (const message of harness.telegram.sent) {
+      expect([...stripTelegramHtml(message.text)].length).toBeLessThanOrEqual(20)
+    }
+  })
+
+  it('records the trigger cutoff for an owner echo, a turn start, and a first message', async () => {
+    const echoHarness = createHarness()
+    const echoSession = echoHarness.sessions.add(new FakeSession('session-echo'))
+    echoHarness.observer.observe(echoSession, userPrompt('live prompt', 15))
+    await echoHarness.observer.idle()
+    await echoHarness.outbox.idle()
+    expect(echoHarness.state.state.topics['session-echo']?.historyCutoffSeq).toBe(15)
+    expect(echoHarness.telegram.sent.map((message) => message.text)).toEqual([
+      '<blockquote>You: live prompt</blockquote>',
+    ])
+
+    const turnHarness = createHarness()
+    const turnSession = turnHarness.sessions.add(new FakeSession('session-turn'))
+    turnHarness.observer.observe(turnSession, turnStart(1, 7))
+    await turnHarness.observer.idle()
+    await turnHarness.outbox.idle()
+    expect(turnHarness.state.state.topics['session-turn']?.historyCutoffSeq).toBe(7)
+    expect(turnHarness.telegram.sent).toEqual([])
+
+    const textHarness = createHarness()
+    const textSession = textHarness.sessions.add(new FakeSession('session-text'))
+    textHarness.observer.observe(textSession, assistant(1, 'live text', 9))
+    await textHarness.observer.idle()
+    await textHarness.outbox.idle()
+    expect(textHarness.state.state.topics['session-text']?.historyCutoffSeq).toBe(9)
+    expect(textHarness.telegram.sent.map((message) => message.text)).toEqual(['live text'])
+  })
+})
+
 /** Poll a condition with real time; the observer queues are microtask-driven. */
 async function waitFor(check: () => boolean, timeoutMs = 1500): Promise<void> {
   const start = Date.now()

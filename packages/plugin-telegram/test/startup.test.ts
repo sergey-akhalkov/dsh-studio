@@ -4,8 +4,11 @@ import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { apply } from '../src/host/index.js'
+import { OUTCOME } from '../src/host/outcome.js'
 import {
   assistant,
+  callbackUpdate,
+  createHarness,
   event,
   FakeController,
   FakeGateway,
@@ -618,6 +621,157 @@ describe('telegram plugin entry point', () => {
       expect(calls).not.toContain('getChatMemberCount')
       expect(calls).not.toContain('sendMessage')
     }
+  })
+
+  it('announces a new root session in General and links it from the Open action', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'dsh-telegram-start-'))
+    process.env.DSH_HOME = home
+    const statePath = join(home, '.dsh-setup-telegram.json')
+    writeFileSync(
+      statePath,
+      JSON.stringify({
+        version: 1,
+        botId: 900,
+        ownerId: 42,
+        boundChatId: -100,
+        boundAt: 0,
+        offset: 0,
+        uncommittedOffset: 0,
+        topics: {
+          'session-existing': {
+            sessionId: 'session-existing',
+            threadId: 5,
+            title: 'Existing session',
+            status: 'active',
+            retryConsumed: false,
+            replacements: 0,
+            archived: false,
+            messageId: null,
+            createdAt: 0,
+            updatedAt: 0,
+          },
+        },
+        questions: {},
+        inbox: [],
+        receipts: [],
+        deliverySuspended: false,
+      }),
+    )
+    const calls: string[] = []
+    const sent: Record<string, unknown>[] = []
+    const queued: unknown[] = []
+    let held: ((response: Response) => void) | undefined
+    vi.stubGlobal('fetch', async (url: string | URL | Request, init?: RequestInit) => {
+      const method = String(url).split('/').at(-1) ?? ''
+      calls.push(method)
+      const body = JSON.parse(typeof init?.body === 'string' ? init.body : '{}') as {
+        user_id?: number
+      }
+      if (method === 'getMe') return reply({ ok: true, result: { id: 900, is_bot: true } })
+      if (method === 'getChatMemberCount') return reply({ ok: true, result: 2 })
+      if (method === 'getChatMember') {
+        return reply({
+          ok: true,
+          result: {
+            status: body.user_id === 42 ? 'member' : 'administrator',
+            user: { id: body.user_id },
+          },
+        })
+      }
+      if (method === 'getUpdates') {
+        const next = queued.shift()
+        if (next !== undefined) return reply({ ok: true, result: [next] })
+        return new Promise<Response>((resolve) => {
+          held = resolve
+        })
+      }
+      if (method === 'sendMessage') {
+        sent.push(body as unknown as Record<string, unknown>)
+        return reply({ ok: true, result: { message_id: sent.length + 1, chat: { id: -100 } } })
+      }
+      if (method === 'createForumTopic')
+        return reply({ ok: true, result: { message_thread_id: 10, name: 'topic' } })
+      if (method === 'editForumTopic') return reply({ ok: true, result: true })
+      return reply({ ok: true, result: true })
+    })
+    const host = fakeHost()
+    const sessions = host.services.sessions as FakeSessions
+    const controller = host.services.sessionController as FakeController
+    const titles = host.services.sessionTitle as FakeTitles
+    const workspace = host.services.workspaceRegistry as FakeWorkspace
+    const root = sessions.add(new FakeSession('session-root'))
+    const child = sessions.add(new FakeSession('session-child', { origin: 'subagent' }))
+    const fork = sessions.add(new FakeSession('session-fork', { parentSession: 'session-root' }))
+    const archived = sessions.add(new FakeSession('session-archived'))
+    const existing = sessions.add(new FakeSession('session-existing'))
+    titles.titles.set('session-root', 'Root session')
+    titles.titles.set('session-child', 'Child session')
+    titles.titles.set('session-fork', 'Fork child session')
+    titles.titles.set('session-archived', 'Archived session')
+    titles.titles.set('session-existing', 'Existing session')
+    for (const session of [root, child, fork, archived, existing]) {
+      controller.items.push({ sessionId: session.id })
+    }
+    workspace.archivedSessionIds = ['session-archived']
+    try {
+      apply(host.ctx, { token: 'secret', ownerId: 42, chatId: -100, instanceId: 'instance-a' })
+      await waitFor(() => calls.includes('getChatMember'))
+      await waitFor(() => calls.includes('getUpdates'))
+
+      for (const session of [root, child, fork, archived, existing]) {
+        dispatch(host, 'session/created', session)
+      }
+      await waitFor(
+        () =>
+          sent.some((body) => typeof body.text === 'string' && body.text.includes('Root session')),
+        30_000,
+      )
+      // Only the root session is announced, and the notice creates no topic.
+      const notices = sent.filter(
+        (body) => typeof body.text === 'string' && body.text.includes(OUTCOME.newSession),
+      )
+      expect(notices).toHaveLength(1)
+      expect(notices[0]?.message_thread_id).toBeUndefined()
+      expect(notices[0]?.reply_markup).toEqual({
+        inline_keyboard: [[{ text: 'Open', callback_data: 'sel:session-root' }]],
+      })
+      expect(calls).not.toContain('createForumTopic')
+
+      // A duplicate emission is deduped in memory.
+      dispatch(host, 'session/created', root)
+      await new Promise((resolve) => setTimeout(resolve, 25))
+      expect(
+        sent.filter(
+          (body) => typeof body.text === 'string' && body.text.includes(OUTCOME.newSession),
+        ),
+      ).toHaveLength(1)
+
+      // The Open callback reaches the existing selection path and links one topic.
+      const update = callbackUpdate(2, 'sel:session-root')
+      const release = held
+      held = undefined
+      if (release === undefined) queued.push(update)
+      else release(reply({ ok: true, result: [update] }))
+      await waitFor(() => sent.some((body) => body.text === OUTCOME.selectionLinked), 30_000)
+      expect(calls.filter((method) => method === 'createForumTopic')).toHaveLength(1)
+      expect(sent.find((body) => body.text === OUTCOME.selectionLinked)?.message_thread_id).toBe(10)
+    } finally {
+      for (const disposer of host.disposers) disposer()
+    }
+  })
+
+  it('announces nothing while delivery is suspended and never replays it', async () => {
+    const harness = createHarness()
+    const session = new FakeSession('session-suspended')
+    harness.titles.titles.set('session-suspended', 'Suspended start')
+    harness.state.setAudience(false, 'suspended')
+    await harness.bridge.sessionStarted(session)
+    await harness.outbox.idle()
+    expect(harness.telegram.sent).toEqual([])
+    harness.state.setAudience(true)
+    await harness.bridge.sessionStarted(session)
+    await harness.outbox.idle()
+    expect(harness.telegram.sent).toEqual([])
   })
 
   it('stamps the configured instance on a fresh start and warns nothing', async () => {

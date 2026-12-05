@@ -7,6 +7,8 @@ import type { Context } from '@deepseek-ai/cordis'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { parse as parseYaml } from 'yaml'
 import {
+  assistant,
+  callbackUpdate,
   event,
   FakeController,
   FakeGateway,
@@ -18,6 +20,7 @@ import {
   FakeWorkspace,
   turnEnd,
   turnStart,
+  userPrompt,
 } from './support/fakes.js'
 
 interface Recorded {
@@ -28,6 +31,8 @@ interface Recorded {
 interface FakeServer {
   readonly url: string
   readonly calls: Recorded[]
+  /** Answer the held long poll (or the next one) with one update page. */
+  queue(update: unknown): void
   close(): Promise<void>
 }
 
@@ -48,6 +53,8 @@ async function readBody(request: IncomingMessage): Promise<Record<string, unknow
 async function startTelegram(): Promise<FakeServer> {
   const calls: Recorded[] = []
   const pending: ServerResponse[] = []
+  const queued: unknown[] = []
+  let held: ServerResponse | undefined
   const sockets = new Set<import('node:net').Socket>()
   let updatesServed = false
   const startUpdate = {
@@ -89,7 +96,13 @@ async function startTelegram(): Promise<FakeServer> {
           reply(response, { ok: true, result: [startUpdate] })
           return
         }
-        // Hold the long poll open until teardown destroys the socket.
+        const next = queued.shift()
+        if (next !== undefined) {
+          reply(response, { ok: true, result: [next] })
+          return
+        }
+        // Hold the long poll open until a queued update or teardown arrives.
+        held = response
         pending.push(response)
         return
       }
@@ -110,7 +123,19 @@ async function startTelegram(): Promise<FakeServer> {
   return {
     url: `http://127.0.0.1:${String(address.port)}`,
     calls,
+    queue(update: unknown) {
+      const waiting = held
+      held = undefined
+      if (waiting === undefined) {
+        queued.push(update)
+        return
+      }
+      const index = pending.indexOf(waiting)
+      if (index >= 0) pending.splice(index, 1)
+      reply(waiting, { ok: true, result: [update] })
+    },
     close: async () => {
+      held = undefined
       for (const response of pending.splice(0)) response.destroy()
       for (const socket of sockets) socket.destroy()
       await new Promise<void>((resolve) => {
@@ -292,6 +317,101 @@ describe('packaged-host acceptance', () => {
       const topics = server.calls.filter((call) => call.method === 'createForumTopic')
       expect(topics).toHaveLength(1)
       expect(topics[0]?.body.chat_id).toBe(-100)
+    } finally {
+      for (const disposer of host.disposers) disposer()
+      await server.close()
+    }
+  })
+
+  it('announces a root session and imports its conversation on selection', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'dsh-telegram-acceptance-start-'))
+    process.env.DSH_HOME = home
+    const server = await startTelegram()
+    const realFetch = globalThis.fetch
+    vi.stubGlobal('fetch', (input: string | URL | Request, init?: RequestInit) => {
+      const source =
+        typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      return realFetch(source.replace('https://api.telegram.org', server.url), init)
+    })
+    const session = new FakeSession('session-a')
+    session.push(userPrompt('prior owner prompt', 1), assistant(1, 'prior assistant text', 2))
+    const controller = new FakeController()
+    controller.items = [{ sessionId: 'session-a' }]
+    const host = acceptanceHost(session, controller)
+    const setupDir = fileURLToPath(new URL('../../setup/', import.meta.url))
+    const patch = parseYaml(readFileSync(join(setupDir, 'cordis.patch.yml'), 'utf8')) as unknown
+    const row = setupRow(patch, 'dsh-studio-telegram')
+    const rowConfig =
+      typeof row?.config === 'object' && row.config !== null
+        ? (row.config as Record<string, unknown>)
+        : {}
+    const entry = join(setupDir, 'node_modules', String(row?.name), 'lib', 'index.js')
+    const packaged = (await import(pathToFileURL(entry).href)) as {
+      apply: (ctx: Context, config?: Record<string, unknown>) => void
+    }
+    try {
+      packaged.apply(host.ctx, {
+        ...rowConfig,
+        enabled: true,
+        token: 'synthetic-token',
+        ownerId: 42,
+        chatId: -100,
+        instanceId: 'instance-a',
+      })
+      const statePath = join(home, '.dsh-setup-telegram.json')
+      const readState = (): Record<string, unknown> => {
+        try {
+          return JSON.parse(readFileSync(statePath, 'utf8')) as Record<string, unknown>
+        } catch {
+          return {}
+        }
+      }
+      await waitFor(() => readState().boundChatId === -100)
+      await waitFor(() => readState().deliverySuspended === false)
+
+      // Creating a root session announces it in General without creating a topic.
+      dispatch(host, 'session/created', session)
+      await waitFor(
+        () =>
+          server.calls.some(
+            (call) =>
+              call.method === 'sendMessage' &&
+              typeof call.body.text === 'string' &&
+              call.body.text.includes('Acceptance session'),
+          ),
+        20_000,
+      )
+      const notice = server.calls.find(
+        (call) =>
+          call.method === 'sendMessage' &&
+          typeof call.body.text === 'string' &&
+          call.body.text.includes('Acceptance session'),
+      )
+      expect(notice?.body.message_thread_id).toBeUndefined()
+      expect(notice?.body.reply_markup).toEqual({
+        inline_keyboard: [[{ text: 'Open', callback_data: 'sel:session-a' }]],
+      })
+      expect(server.calls.some((call) => call.method === 'createForumTopic')).toBe(false)
+
+      // The Open action links the topic and imports the prior conversation.
+      server.queue(callbackUpdate(2, 'sel:session-a'))
+      await waitFor(() => server.calls.some((call) => call.method === 'createForumTopic'), 20_000)
+      await waitFor(
+        () =>
+          server.calls.some(
+            (call) =>
+              call.method === 'sendMessage' &&
+              call.body.text === '<blockquote>You: prior owner prompt</blockquote>',
+          ),
+        30_000,
+      )
+      expect(
+        server.calls.some(
+          (call) => call.method === 'sendMessage' && call.body.text === 'prior assistant text',
+        ),
+      ).toBe(true)
+      expect(server.calls.filter((call) => call.method === 'createForumTopic')).toHaveLength(1)
+      expect(host.warn).toEqual([])
     } finally {
       for (const disposer of host.disposers) disposer()
       await server.close()

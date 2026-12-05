@@ -7,6 +7,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import { ApprovalBroker } from './approvals.js'
 import { Bridge } from './bridge.js'
 import { type Config, defaultStatePath, resolveConfig } from './config.js'
+import { HistorySource } from './history.js'
 import { isAbsentSessionError, Journal } from './journal.js'
 import { Outbox } from './outbox.js'
 import { QuestionBroker } from './questions.js'
@@ -31,6 +32,7 @@ import type {
   WorkspaceRegistryLike,
 } from './surfaces.js'
 import {
+  errorMessageOf,
   isRootSession,
   questionContinuedInLog,
   questionSettledInLog,
@@ -204,6 +206,11 @@ export function apply(ctx: Context, config: Config = {}): void {
     const session = sessions.get(sessionId)
     return session === undefined ? undefined : sessionTitle.get(session)?.title
   }
+  const history = new HistorySource({
+    sessions,
+    sessionQuery,
+    warn: (message) => logger.warn(message),
+  })
   const client = new TelegramClient({ token: resolvedConfig.token })
   let bridge: Bridge | undefined
   let topicsRef: TopicManager | undefined
@@ -254,6 +261,7 @@ export function apply(ctx: Context, config: Config = {}): void {
     titleFor,
     warn: (message) => logger.warn(message),
     suspension: () => state.deliveryEpoch(),
+    history,
   })
   observerRef = observer
   const eligible = (): boolean => state.isDeliveryEnabled() && boundToConfigured()
@@ -351,11 +359,17 @@ export function apply(ctx: Context, config: Config = {}): void {
     typertGateway,
     workspaceRegistry,
     sessionQuery,
+    history,
     logger: logger as BridgeLogger,
   })
   listen(ctx, 'session/event', (session: SessionLike, event: SessionEventLike) =>
     observer.observe(session, event),
   )
+  listen(ctx, 'session/created', (session: SessionLike) => {
+    void bridge?.sessionStarted(session).catch((error: unknown) => {
+      logger.warn(`telegram start notice failed: ${errorMessageOf(error)}`)
+    })
+  })
   listen(ctx, 'agent/error', (payload: { agent: AgentLike; turn: number; error: unknown }) =>
     observer.observeAgentError(payload.agent, payload.turn, payload.error),
   )
