@@ -415,9 +415,14 @@ describe('local acceptance: the lane review loop', () => {
     await waitFor(() => reviewer.activations.length >= 5, 60_000)
     const secondRound = reviewer.activations.slice(firstRound.length)
     expect(secondRound.filter((entry) => entry.key === laneOneKey)).toHaveLength(0)
-    const refusal = host.steers
-      .map((message) => (message.content ?? []).map((block) => block.text ?? '').join(''))
-      .join('\n')
+    // The refusal steer lands after the close dispatch; await the message itself
+    // instead of racing the new review's activation count.
+    const steerText = (): string =>
+      host.steers
+        .map((message) => (message.content ?? []).map((block) => block.text ?? '').join(''))
+        .join('\n')
+    await waitFor(() => steerText().includes('due review unit(s) have no live review'), 60_000)
+    const refusal = steerText()
     expect(refusal).toContain('due review unit(s) have no live review')
     expect(refusal).toContain('only a current PASS ends the review')
     // The documented remedy starts exactly one fresh lane round on its unit key.
