@@ -1978,10 +1978,15 @@ export class Bridge {
     // An existing record keeps its stored cutoff; a new topic imports through
     // the latest event now. A failed read leaves the topic without a backfill.
     const existing = this.options.topics.record(sessionId)
-    const cutoff =
-      existing !== undefined
-        ? (existing.historyCutoffSeq ?? 0)
-        : ((await this.options.history?.read(sessionId))?.cutoff ?? 0)
+    let cutoff: number
+    let readable = true
+    if (existing !== undefined) {
+      cutoff = existing.historyCutoffSeq ?? 0
+    } else {
+      const resolved = await this.options.history?.read(sessionId)
+      cutoff = resolved?.cutoff ?? 0
+      readable = resolved !== undefined
+    }
     const topic = await this.options.topics.ensure(
       sessionId,
       row.title,
@@ -2004,7 +2009,7 @@ export class Bridge {
       return
     }
     // The session's live events queue behind the import on the observer queue.
-    this.options.observer.importHistory(sessionId, cutoff)
+    if (readable) this.options.observer.importHistory(sessionId, cutoff)
   }
 
   private async sendPanel(threadId: number | undefined, offset = 0): Promise<void> {
