@@ -4,7 +4,7 @@
  */
 
 import { formatTelegramHtml, stripTelegramHtml } from './format.js'
-import type { HistorySourceLike } from './history.js'
+import { cutoffOf, type HistorySourceLike } from './history.js'
 import { type Outbox, PartialSendError } from './outbox.js'
 import type { StateStore } from './state.js'
 import {
@@ -195,10 +195,13 @@ export class SessionObserver {
           return
         }
         const text = `❌ Session error (${sessionName(title, sessionId)}): ${errorMessageOf(error)}`
+        // An error notice can create the first topic mid-turn; record the live
+        // journal position so a later selection still knows its history cutoff.
+        const cutoff = cutoffOf(agent.session.snapshotEvents())
         const retain = (): void => {
           this.decideError(sessionId, turn, 'retained')
           // A retained error notice keeps the single-message trim contract.
-          this.retainCompletion(sessionId, turn, text, title, false, true)
+          this.retainCompletion(sessionId, turn, text, title, false, true, cutoff)
         }
         if (this.options.topics.currentThreadId(sessionId) === undefined) {
           retain()

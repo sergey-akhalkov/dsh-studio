@@ -3,6 +3,7 @@
  * notifications, turn tracking for /stop, and archive reconciliation input.
  */
 import { formatTelegramHtml, stripTelegramHtml } from './format.js';
+import { cutoffOf } from './history.js';
 import { PartialSendError } from './outbox.js';
 import { assistantTextMessageOf, assistantTextMessageOfTurn, BRIDGE_REQUEST_ID_PREFIX, errorMessageOf, isRootSession, openTurnsOf, ownerPromptMessageOf, turnEndOf, } from './surfaces.js';
 import { TelegramError } from './telegram-client.js';
@@ -124,10 +125,13 @@ export class SessionObserver {
                 return;
             }
             const text = `❌ Session error (${sessionName(title, sessionId)}): ${errorMessageOf(error)}`;
+            // An error notice can create the first topic mid-turn; record the live
+            // journal position so a later selection still knows its history cutoff.
+            const cutoff = cutoffOf(agent.session.snapshotEvents());
             const retain = () => {
                 this.decideError(sessionId, turn, 'retained');
                 // A retained error notice keeps the single-message trim contract.
-                this.retainCompletion(sessionId, turn, text, title, false, true);
+                this.retainCompletion(sessionId, turn, text, title, false, true, cutoff);
             };
             if (this.options.topics.currentThreadId(sessionId) === undefined) {
                 retain();
