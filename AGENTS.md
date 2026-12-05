@@ -13,7 +13,7 @@ dogfood), [docs/releasing.md](docs/releasing.md); bundle composition:
 [docs/setup-composition.md](docs/setup-composition.md).
 Accepted requirements live in `openspec/specs/`; the parent change is archived at
 [openspec/changes/archive/2026-10-26-add-portable-dsh-setup](openspec/changes/archive/2026-10-26-add-portable-dsh-setup).
-Read this file, then open only the page the task needs.
+Read this file, then only the page needed.
 
 ## 1. One-paragraph mental model
 
@@ -63,7 +63,7 @@ resume interrupted runs after any reload.
 - Generated output is committed: after a source change, run `pnpm gen` and/or `pnpm build`, then
   commit; CI rejects drift.
 
-The full path-by-path table:
+Path-by-path table:
 [docs/contributing.md](docs/contributing.md#repository-map-handwritten-vs-generated).
 
 ## 4. Create a new plugin package
@@ -224,5 +224,9 @@ local reproduction: [docs/contributing.md](docs/contributing.md#ci-gate-what-blo
 | Validation assertions                   | `scripts/validate-repo.ts`, `scripts/validate-composition.ts`, `scripts/validate-installer.ts` |
 | DSH API types                           | `node_modules/@deepseek-ai/cordis`, `node_modules/@deepseek-ai/dsh-client-ui-*`                |
 
-Troubleshooting and the full reference table:
+Troubleshooting and reference table:
 [docs/contributing.md](docs/contributing.md#troubleshooting).
+
+## Language
+
+- Answer in Russian only.
