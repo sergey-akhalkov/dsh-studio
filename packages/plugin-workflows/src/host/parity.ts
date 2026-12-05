@@ -7,6 +7,7 @@ import {
   type LegacySignalState,
   type OwnershipResolution,
   resolveOwnership,
+  sourceOf,
 } from './definitions.js'
 import {
   adHocLaneFingerprint,
@@ -147,13 +148,11 @@ export function reportBoundDefinitions(
 }
 
 /**
- * The remedy for a refused retirement definition. A review definition has no
- * legacy switch after Release B; the surviving checkpoint and verification
- * sources keep theirs.
+ * The remedy for a refused retirement definition. Only the checkpoint keeps a
+ * legacy switch; every other id is remedied by fixing the report.
  */
 function retirementSwitch(definitionId: string): string {
   if (definitionId === 'retro') return 'checkpoint.automation: true'
-  if (definitionId === 'verify') return 'enable the verification-gate row'
   return 'fix the parity report, the retained baseline, or the definition'
 }
 
@@ -283,7 +282,6 @@ export function readParityReport(file: string = shippedParityReportPath()): {
 /** The rollback switch a refused definition names. */
 export function legacySwitchFor(plugin: string, signal: string): string {
   if (plugin === 'goal-continuity') return 'checkpoint.automation: true'
-  if (plugin === 'verification-gate') return 'enable the verification-gate row'
   return `enable "${plugin}/${signal}"`
 }
 
@@ -466,14 +464,68 @@ export function parityLoadIssues(
     }
   }
   // A deferred verify is not report-bound: the settings matrix gates only the
-  // own definition, so the documented rollback (defer + enabled row) loads.
+  // own definition, so a legacy rollback would load.
   if (verifyIsBound && !verifySettingsMatrixValid(report.settings)) {
     refused.add('verify')
     issues.push(
-      `workflow definition "verify": set ${legacySwitchFor('verification-gate', 'verification-gate')} or run pnpm workflows:parity; the report settings matrix must list at least two non-empty command lists and a positive safe maxBlocks above 128`,
+      `workflow definition "verify": fix the parity report, the retained baseline, or the definition, then run pnpm workflows:parity; the report settings matrix must list at least two non-empty command lists and a positive safe maxBlocks above 128`,
     )
   }
   return { issues, refused }
+}
+
+/** The shipped definitions kept effective when an approved local copy is parity-refused. */
+export interface ParityOverrideFallback {
+  /** The certified shipped definitions that replace a refused local copy. */
+  readonly definitions: readonly Definition[]
+  /** The local ids the shipped definition replaces. */
+  readonly replaced: ReadonlySet<string>
+  /** One bounded line per refused pair, always naming the reapproval remedy. */
+  readonly issues: readonly string[]
+}
+
+/**
+ * The stale-local-override upgrade: a parity-refused local copy must not
+ * silently remove the shipped gate. Its shipped definition stays effective
+ * only when that definition passes the same ownership and parity rules;
+ * otherwise both are refused and the refusal names the report and the
+ * reapproval remedy.
+ */
+export function shippedFallbackForRefusedOverrides(
+  definitions: readonly Definition[],
+  shipped: readonly Definition[],
+  refused: ReadonlySet<string>,
+  report: ParityReport | undefined,
+  reportPath: string,
+  reportError: string | undefined,
+  legacy?: LegacySignalState,
+): ParityOverrideFallback {
+  const kept: Definition[] = []
+  const replaced = new Set<string>()
+  const issues: string[] = []
+  for (const definition of definitions) {
+    if (!refused.has(definition.id) || sourceOf(definition) !== 'local') continue
+    const candidate = shipped.find((entry) => entry.id === definition.id)
+    if (candidate === undefined) continue
+    const ownership = resolveOwnership(
+      candidate,
+      legacy?.installed ?? NO_LEGACY.installed,
+      legacy?.enabled ?? NO_LEGACY.enabled,
+    )
+    const certified = parityLoadIssues([candidate], report, reportPath, reportError, legacy)
+    if (ownership.issues.length === 0 && certified.refused.size === 0) {
+      kept.push(candidate)
+      replaced.add(definition.id)
+      issues.push(
+        `workflow definition "${definition.id}": the approved local copy was refused by the parity report, so the shipped definition remains effective; re-save a copy from the installed template and approve it`,
+      )
+    } else {
+      issues.push(
+        `workflow definition "${definition.id}": neither the approved local copy nor the shipped definition loads; fix the parity report with pnpm workflows:parity and re-save a copy from the installed template and approve it`,
+      )
+    }
+  }
+  return { definitions: kept, replaced, issues }
 }
 
 /** The tracked settings matrix must mirror the validated verify settings. */

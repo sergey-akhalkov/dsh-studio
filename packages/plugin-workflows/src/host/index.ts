@@ -134,6 +134,7 @@ import {
   resolveVerifySettings,
   retiredGateIssue,
   reviewerBinding,
+  shippedFallbackForRefusedOverrides,
   shippedParityReportPath,
   taskReviewCompletion,
   withVerifySettings,
@@ -2178,11 +2179,6 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
       if (checkpoint?.automation === true) {
         enabled.add('goal-continuity/work_checkpoint')
       }
-      const verification = ctx.get('verificationGateStatus') as { steering?: unknown } | undefined
-      if (verification !== undefined) {
-        installed.add('verification-gate')
-        if (verification.steering === true) enabled.add('verification-gate/verification-gate')
-      }
     } catch {
       // An unreadable status service proves nothing; the signal stays disabled.
     }
@@ -2219,9 +2215,10 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
       try {
         if (await hasLocalDefinitionFiles(workspace)) await ensureAuth()
         const legacy = legacySignalState()
+        const shippedCandidates = definitionsRegistry.definitions().map((entry) => entry.definition)
         const loaded = await loadApprovedDefinitions(workspace, {
           ...(storedAuth === undefined ? {} : { auth: storedAuth }),
-          shipped: definitionsRegistry.definitions().map((entry) => entry.definition),
+          shipped: shippedCandidates,
           installedLegacy: legacy.installed,
           enabledLegacy: legacy.enabled,
         })
@@ -2235,10 +2232,26 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
           parity.error,
           legacy,
         )
-        const loadErrors = [...loaded.errors, ...parityCheck.issues]
-        const accepted = loaded.definitions
-          .filter((definition) => !parityCheck.refused.has(definition.id))
-          .map((definition) => withVerifySettings(definition, verifySettings))
+        // A stale approved local override may not silently remove the shipped
+        // gate: the certified shipped definition replaces it when it passes the
+        // same ownership and parity rules.
+        const fallback = shippedFallbackForRefusedOverrides(
+          loaded.definitions,
+          shippedCandidates,
+          parityCheck.refused,
+          parity.report,
+          shippedParityReportPath(),
+          parity.error,
+          legacy,
+        )
+        const loadErrors = [...loaded.errors, ...parityCheck.issues, ...fallback.issues]
+        const accepted = [
+          ...loaded.definitions.filter(
+            (definition) =>
+              !parityCheck.refused.has(definition.id) && !fallback.replaced.has(definition.id),
+          ),
+          ...fallback.definitions,
+        ].map((definition) => withVerifySettings(definition, verifySettings))
         if (pluginDisposed) return
         publish(accepted)
         // A run is authoritative only when signed, so an active definition

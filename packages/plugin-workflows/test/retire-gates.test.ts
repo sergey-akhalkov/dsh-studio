@@ -164,13 +164,11 @@ describe('parity load gate and verify settings', () => {
       'the report file does not exist',
     )
     for (const issue of missing.issues) {
-      expect(issue.slice(0, 300)).toMatch(
-        /checkpoint\.automation: true|fix the parity report|verification-gate/u,
-      )
+      expect(issue.slice(0, 300)).toMatch(/checkpoint\.automation: true|fix the parity report/u)
     }
   })
 
-  it('refuses verify only when the settings matrix is invalid or verify is bound', () => {
+  it('refuses verify only when the settings matrix is invalid', () => {
     const definitions = loadShippedDefinitions()
     const report = readParityReport().report
     if (report === undefined) throw new Error('the tracked parity report is missing')
@@ -185,26 +183,15 @@ describe('parity load gate and verify settings', () => {
       ...parityLoadIssues(definitions, invalid, '/plugins/parity.json', undefined).refused,
     ]).toContain('verify')
 
-    const deferred = definitions.map((entry) =>
-      entry.id === 'verify'
-        ? { ...entry, settings: { ...entry.settings, gateOwnership: 'defer' as const } }
-        : entry,
-    )
-    const deferredResult = parityLoadIssues(
-      deferred,
-      { ...report, settings: {} as never },
-      '/plugins/parity.json',
-      undefined,
-    )
-    expect([...deferredResult.refused]).not.toContain('verify')
+    // The shipped verify definition is `own`, so a passing report certifies it
+    // and no legacy rollback exists beside the matrix.
+    expect([
+      ...parityLoadIssues(definitions, report, '/plugins/parity.json', undefined).refused,
+    ]).not.toContain('verify')
   })
 
-  it('binds the retirement ids by name even when their legacy metadata is removed', () => {
-    const definitions = loadShippedDefinitions().map((entry) =>
-      entry.id === 'verify'
-        ? { ...entry, settings: { ...entry.settings, legacy: undefined } }
-        : entry,
-    )
+  it('binds the retirement ids by name without legacy metadata', () => {
+    const definitions = loadShippedDefinitions()
     const missing = parityLoadIssues(definitions, undefined, '/plugins/parity.json', 'missing')
     expect([...missing.refused]).toContain('verify')
     const report = readParityReport().report
@@ -216,7 +203,7 @@ describe('parity load gate and verify settings', () => {
       undefined,
     )
     expect([...stale.refused]).toContain('verify')
-    expect(stale.issues.join('\n')).toContain('enable the verification-gate row')
+    expect(stale.issues.join('\n')).toContain('fix the parity report')
   })
 
   it('refuses an own definition whose parity gate is failed, missing, or mismatched', () => {
@@ -2022,22 +2009,18 @@ describe('owned verification evidence', () => {
     expect(check2.ok).toBe(true)
   })
 
-  it('refuses an own verify beside the enabled row and a defer verify beside the disabled row', () => {
+  it('ships verify as a plain own definition with no legacy source', () => {
     const verify = shipped('verify')
-    const verificationEnabled = new Set(['verification-gate/verification-gate'])
+    expect(verify.settings.gateOwnership).toBe('own')
+    expect(verify.settings.legacy).toBeUndefined()
+    // No installed legacy source can steer or split it any more.
     expect(
-      resolveOwnership(verify, new Set(['verification-gate']), verificationEnabled).issues.join(
-        '\n',
-      ),
-    ).toMatch(/still enabled/u)
-    expect(resolveOwnership(verify, new Set(['verification-gate']), new Set()).issues).toEqual([])
-    const deferred = {
-      ...verify,
-      settings: { ...verify.settings, gateOwnership: 'defer' as const },
-    }
-    expect(
-      resolveOwnership(deferred, new Set(['verification-gate']), new Set()).issues.join('\n'),
-    ).toMatch(/no enforcing legacy gate/u)
+      resolveOwnership(
+        verify,
+        new Set(['verification-gate']),
+        new Set(['verification-gate/verification-gate']),
+      ).issues,
+    ).toEqual([])
   })
 })
 

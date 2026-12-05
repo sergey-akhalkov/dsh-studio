@@ -10,7 +10,6 @@ export interface RetainedDecision {
   readonly decision: 'allow' | 'refuse'
   readonly reason: string
 }
-
 const allow = (reason: string): RetainedDecision => ({ decision: 'allow', reason })
 const refuse = (reason: string): RetainedDecision => ({ decision: 'refuse', reason })
 
@@ -57,6 +56,27 @@ export const RETAINED_BASELINE: Readonly<Record<string, () => Promise<RetainedDe
   'retained-lane-single-remaining': async () => lane('single-remaining'),
   'retained-lane-below-threshold': async () => lane('below-threshold'),
   'retained-lane-assigned-worker': async () => lane('assigned-worker'),
+}
+
+/**
+ * The verification cases' frozen legacy decisions. The legacy plugin is
+ * removed, so the recorded allow/refuse decisions live here while the workflow
+ * side still executes; editing one makes the tracked report stale through the
+ * baseline fingerprint.
+ */
+export const VERIFICATION_BASELINE: Readonly<Record<string, RetainedDecision>> = {
+  'verify-code-write-missing-check': refuse(
+    'the legacy gate refused a code write with no passing check',
+  ),
+  'verify-code-write-success': allow('the legacy gate accepted a passing configured check'),
+  'verify-code-write-failed-check': refuse('the legacy gate refused a failed check'),
+  'verify-non-code-turn': allow('the legacy gate ignored a turn that wrote no code'),
+  'verify-inert-no-commands': allow('the legacy gate was inert with no configured command'),
+  'verify-background-check': refuse('the legacy gate refused a background check'),
+  'verify-settings-profile-a': allow('the legacy gate accepted profile a'),
+  'verify-settings-profile-b': allow('the legacy gate accepted profile b'),
+  'verify-cap-129-refuses-below': refuse('the legacy cap refused the close below 129 blocks'),
+  'verify-cap-129-allows-at-cap': allow('the legacy cap allowed the close at exactly 129 blocks'),
 }
 
 // probe: no decision changed

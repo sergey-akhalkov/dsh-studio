@@ -497,7 +497,6 @@ function fakeHost(
           epochFor: () => options.goalEpoch,
         }
       }
-      if (name === 'verificationGateStatus') return { steering: false }
       if (name === 'userQuestions' && options.userQuestions === true) {
         return {
           ask: async (request: { questions: Array<{ id: string }>; agent?: unknown }) => {

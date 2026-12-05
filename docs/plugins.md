@@ -787,8 +787,8 @@ with a host-signed approval in `.dsh/workflows/approved.json`; the host key is h
 gives tamper-evidence against model-mediated writes, while a hostile same-user shell is outside the
 threat model. Completed intake and adoption write authenticated receipts under
 `.dsh/workflows/receipts/`. The engine ships `spec-review`, `task-review`, `integration-review`,
-`retro`, and `verify`: the three review definitions are `own` with no legacy source, while `retro`
-and `verify` keep their `goal-continuity` and `verification-gate` source references. The three review
+`retro`, and `verify`: the three review definitions and `verify` are `own` with no legacy source,
+while `retro` keeps its `goal-continuity` checkpoint source reference. The three review
 definitions run on the `review` executor, and the OpenSpec plugin contributes `change-intake`
 (active, see [OpenSpec workflow contribution](#openspec-workflow-contribution)).
 The review executor resolves a reviewer from the workflows row's `reviewers` map, starts its provider

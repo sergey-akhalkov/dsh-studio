@@ -2899,7 +2899,6 @@ describe('review publication identity', () => {
 describe('per-signal switch diagnostics', () => {
   const SWITCHES: ReadonlyArray<readonly [string, string, string]> = [
     ['goal-continuity', 'work_checkpoint', 'checkpoint.automation'],
-    ['verification-gate', 'verification-gate', 'the verification-gate row'],
   ]
 
   function localDefinition(plugin: string, signal: string): Definition {

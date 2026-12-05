@@ -117,16 +117,6 @@
         eligible:
           - tool: edit
           - tool: write
-      - id: verification-gate
-        label: Verification gate
-        kind: signal
-        trigger: the verification gate steers a turn close
-        goal: a turn closes only with evidence
-        match:
-          - sourceKind: verification-gate
-        eligible:
-          - tool: edit
-          - tool: write
       - id: loop-guard
         label: Loop guard
         kind: signal
@@ -243,9 +233,8 @@
 - id: dsh-studio-telegram
   disabled: true
 # The workflows engine owns the checkpoint, review, work-progress, lane and
-# verification closes in this release; the verification-gate row stays installed
-# but disabled for one release. The verify definition has no shipped commands,
-# matching the inert legacy row, until a profile configures them.
+# verification closes in this release. The verify definition has no shipped
+# commands until a profile configures them.
 - id: dsh-studio-workflows
   config:
     checkpointApplicability:
@@ -279,8 +268,6 @@
       maxDelayMs: 60000
     timeouts:
       review: 1800000
-- id: dsh-studio-verification-gate
-  disabled: true
 
 # Worktree cleanup: a safe daily sweep over merged and clean lane worktrees.
 # A configuration patch replaces the whole object, so every key is restated.

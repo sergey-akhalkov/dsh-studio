@@ -16,8 +16,7 @@
     "risk": "low",
     "gateOwnership": "own",
     "maxBlocks": 8,
-    "allowIntent": false,
-    "legacy": { "plugin": "verification-gate", "signal": "verification-gate" }
+    "allowIntent": false
   },
   "steps": [
     {

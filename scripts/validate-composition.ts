@@ -264,7 +264,6 @@ function main(): number {
           'dsh-studio-serena-guidance',
           'dsh-studio-goal-continuity',
           'preset-goal-reviewer',
-          'dsh-studio-verification-gate',
           'reasoningEffort: xhigh',
           'preference: dark',
           'selectedDefault: cordis',
@@ -279,16 +278,30 @@ function main(): number {
         }
       })
 
-      step('ignore an orphaned removed-row override without mounting it', () => {
+      step('ignore orphaned removed-row overrides without mounting them', () => {
         writeFileSync(
           join(profileDir, 'cordis.patch.yml'),
-          '- id: dsh-setup-delegation-rules\n  config: {}\n',
+          [
+            '- id: dsh-setup-delegation-rules',
+            '  config: {}',
+            '- id: dsh-studio-verification-gate',
+            '  disabled: false',
+            '- id: dsh-setup-verification-gate',
+            '  config: {}',
+            '',
+          ].join('\n'),
           'utf8',
         )
         const loaded = run(base, ['--profile', 'ci', '--dump-config'], env)
         if (loaded.status !== 0) throw failure(loaded)
-        if (loaded.stdout.includes('dsh-setup-delegation-rules')) {
-          throw new Error('the removed delegation row was mounted')
+        for (const id of [
+          'dsh-setup-delegation-rules',
+          'dsh-studio-verification-gate',
+          'dsh-setup-verification-gate',
+        ]) {
+          if (loaded.stdout.includes(id)) {
+            throw new Error(`the removed ${id} row was mounted`)
+          }
         }
       })
 
@@ -361,14 +374,11 @@ function main(): number {
         }
       })
 
-      step('compose the verification-gate row disabled with no configuration', () => {
-        const row = rowBlock(dump.stdout, 'dsh-studio-verification-gate')
-        if (row === '') throw new Error('verification-gate row is missing')
-        if (!rowHasLine(row, 'disabled: true')) {
-          throw new Error('verification-gate row is not disabled')
-        }
-        if (row.includes('config:') || row.includes('commands:')) {
-          throw new Error('the setup shipped verification-gate configuration')
+      step('compose no removed verification-gate row', () => {
+        for (const id of ['dsh-studio-verification-gate', 'dsh-setup-verification-gate']) {
+          if (rowBlock(dump.stdout, id) !== '') {
+            throw new Error(`the removed ${id} row is mounted`)
+          }
         }
       })
 
