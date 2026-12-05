@@ -27,7 +27,7 @@ import { readInvolvement, readInvolvementResult, writeInvolvement } from './invo
 import { Journal, MAX_RECORD_BYTES, toolResultText, workflowsDirectory, } from './journal.js';
 import { LaneRootStoreError, laneRootOfChild, laneRootStoreRoot, linkedWorktreeRoot, markLaneRootLive, releaseLaneRoot, releaseLaneRootByChild, reserveLaneRoot, reserveLaneRootWhenFree, } from './lane-roots.js';
 import { writeProgressNote } from './notes.js';
-import { bindingAcceptsProvider, checkpointGateIssue, parityLoadIssues, portableTaskReview, readParityReport, readPortableApproval, resolveVerifySettings, retiredGateIssue, reviewerBinding, shippedParityReportPath, taskReviewCompletion, withVerifySettings, } from './parity.js';
+import { bindingAcceptsProvider, checkpointGateIssue, parityLoadIssues, portableTaskReview, readParityReport, readPortableApproval, resolveVerifySettings, retiredGateIssue, reviewerBinding, shippedFallbackForRefusedOverrides, shippedParityReportPath, taskReviewCompletion, withVerifySettings, } from './parity.js';
 import { registerActiveRunsContext } from './prompt.js';
 import { issueCompletionReceipt, listReceipts } from './receipts.js';
 import { definitionsRegistry } from './registry.js';
@@ -1605,12 +1605,6 @@ export function apply(ctx, config = {}) {
             if (checkpoint?.automation === true) {
                 enabled.add('goal-continuity/work_checkpoint');
             }
-            const verification = ctx.get('verificationGateStatus');
-            if (verification !== undefined) {
-                installed.add('verification-gate');
-                if (verification.steering === true)
-                    enabled.add('verification-gate/verification-gate');
-            }
         }
         catch {
             // An unreadable status service proves nothing; the signal stays disabled.
@@ -1644,9 +1638,10 @@ export function apply(ctx, config = {}) {
                 if (await hasLocalDefinitionFiles(workspace))
                     await ensureAuth();
                 const legacy = legacySignalState();
+                const shippedCandidates = definitionsRegistry.definitions().map((entry) => entry.definition);
                 const loaded = await loadApprovedDefinitions(workspace, {
                     ...(storedAuth === undefined ? {} : { auth: storedAuth }),
-                    shipped: definitionsRegistry.definitions().map((entry) => entry.definition),
+                    shipped: shippedCandidates,
                     installedLegacy: legacy.installed,
                     enabledLegacy: legacy.enabled,
                 });
@@ -1654,10 +1649,15 @@ export function apply(ctx, config = {}) {
                 // verified profile settings are applied only after its template check.
                 const parity = readParityReport();
                 const parityCheck = parityLoadIssues(loaded.definitions, parity.report, shippedParityReportPath(), parity.error, legacy);
-                const loadErrors = [...loaded.errors, ...parityCheck.issues];
-                const accepted = loaded.definitions
-                    .filter((definition) => !parityCheck.refused.has(definition.id))
-                    .map((definition) => withVerifySettings(definition, verifySettings));
+                // A stale approved local override may not silently remove the shipped
+                // gate: the certified shipped definition replaces it when it passes the
+                // same ownership and parity rules.
+                const fallback = shippedFallbackForRefusedOverrides(loaded.definitions, shippedCandidates, parityCheck.refused, parity.report, shippedParityReportPath(), parity.error, legacy);
+                const loadErrors = [...loaded.errors, ...parityCheck.issues, ...fallback.issues];
+                const accepted = [
+                    ...loaded.definitions.filter((definition) => !parityCheck.refused.has(definition.id) && !fallback.replaced.has(definition.id)),
+                    ...fallback.definitions,
+                ].map((definition) => withVerifySettings(definition, verifySettings));
                 if (pluginDisposed)
                     return;
                 publish(accepted);

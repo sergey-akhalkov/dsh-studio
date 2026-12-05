@@ -80,6 +80,23 @@ export interface ParityLoadResult {
  * definition or step to defer, so it is none of parity's business.
  */
 export declare function parityLoadIssues(definitions: readonly Definition[], report: ParityReport | undefined, reportPath: string, reportError: string | undefined, legacy?: LegacySignalState): ParityLoadResult;
+/** The shipped definitions kept effective when an approved local copy is parity-refused. */
+export interface ParityOverrideFallback {
+    /** The certified shipped definitions that replace a refused local copy. */
+    readonly definitions: readonly Definition[];
+    /** The local ids the shipped definition replaces. */
+    readonly replaced: ReadonlySet<string>;
+    /** One bounded line per refused pair, always naming the reapproval remedy. */
+    readonly issues: readonly string[];
+}
+/**
+ * The stale-local-override upgrade: a parity-refused local copy must not
+ * silently remove the shipped gate. Its shipped definition stays effective
+ * only when that definition passes the same ownership and parity rules;
+ * otherwise both are refused and the refusal names the report and the
+ * reapproval remedy.
+ */
+export declare function shippedFallbackForRefusedOverrides(definitions: readonly Definition[], shipped: readonly Definition[], refused: ReadonlySet<string>, report: ParityReport | undefined, reportPath: string, reportError: string | undefined, legacy?: LegacySignalState): ParityOverrideFallback;
 /** The profile's verify settings: validated values outside the template hash. */
 export interface VerifySettings {
     readonly commands: readonly string[];

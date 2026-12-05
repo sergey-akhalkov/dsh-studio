@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { resolveOwnership, } from './definitions.js';
+import { resolveOwnership, sourceOf, } from './definitions.js';
 import { adHocLaneFingerprint, LANE_ID, PLAN_LANE_ID, planHeadingFingerprint, startTagsOf, tagNamesLane, } from './lanes.js';
 import { sectionSelectable, sectionSelector, taskLanes, taskSections, } from './tasks.js';
 /**
@@ -77,16 +77,14 @@ export function reportBoundDefinitions(definitions, legacy) {
     });
 }
 /**
- * The remedy for a refused retirement definition. A review definition has no
- * legacy switch after Release B; the surviving checkpoint and verification
- * sources keep theirs.
+ * The remedy for a refused retirement definition. Only the checkpoint keeps a
+ * legacy switch; every other id is remedied by fixing the report.
  */
-function retirementSwitch(definitionId) {
-    if (definitionId === 'retro')
-        return 'checkpoint.automation: true';
-    if (definitionId === 'verify')
-        return 'enable the verification-gate row';
-    return 'fix the parity report, the retained baseline, or the definition';
+function retirementRemedy(definitionId) {
+    if (definitionId === 'retro') {
+        return 'set checkpoint.automation: true to fall back to the legacy checkpoint gate';
+    }
+    return 'fix the parity report, the retained baseline, or the definition, then run pnpm workflows:parity';
 }
 /** The assets/parity directory, resolving from src and from lib. */
 export function parityAssetDirectory() {
@@ -204,8 +202,6 @@ export function readParityReport(file = shippedParityReportPath()) {
 export function legacySwitchFor(plugin, signal) {
     if (plugin === 'goal-continuity')
         return 'checkpoint.automation: true';
-    if (plugin === 'verification-gate')
-        return 'enable the verification-gate row';
     return `enable "${plugin}/${signal}"`;
 }
 /** The report gate key for one legacy-gate definition id. */
@@ -291,8 +287,8 @@ export function parityLoadIssues(definitions, report, reportPath, reportError, l
                 }
                 continue;
             }
-            const rollback = retirementSwitch(definition.id);
-            issues.push(`workflow definition "${definition.id}": set ${rollback} to fall back to the legacy gate; the parity report is missing at "${reportPath}" (${reportError ?? 'no report'})`);
+            const remedy = retirementRemedy(definition.id);
+            issues.push(`workflow definition "${definition.id}": ${remedy}; the parity report is missing at "${reportPath}" (${reportError ?? 'no report'})`);
         }
         return { issues, refused };
     }
@@ -314,22 +310,22 @@ export function parityLoadIssues(definitions, report, reportPath, reportError, l
             }
             continue;
         }
-        const rollback = retirementSwitch(definition.id);
+        const remedy = retirementRemedy(definition.id);
         if (mismatch !== undefined) {
             refused.add(definition.id);
-            issues.push(`workflow definition "${definition.id}": set ${rollback}; ${mismatch}`);
+            issues.push(`workflow definition "${definition.id}": ${remedy}; ${mismatch}`);
             continue;
         }
         const expected = report.templates[definition.id];
         const actual = templateHash(definition);
         if (expected === undefined) {
             refused.add(definition.id);
-            issues.push(`workflow definition "${definition.id}": the parity report does not cover its template hash (actual ${actual}); set ${rollback} or run pnpm workflows:parity`);
+            issues.push(`workflow definition "${definition.id}": ${remedy}; the parity report does not cover its template hash (actual ${actual})`);
             continue;
         }
         if (expected !== actual) {
             refused.add(definition.id);
-            issues.push(`workflow definition "${definition.id}": template hash ${actual} does not match the report's ${expected}; set ${rollback} or run pnpm workflows:parity`);
+            issues.push(`workflow definition "${definition.id}": ${remedy}; template hash ${actual} does not match the report's ${expected}`);
             continue;
         }
         if (definition.id === 'spec-review' || definition.id === 'integration-review') {
@@ -343,16 +339,46 @@ export function parityLoadIssues(definitions, report, reportPath, reportError, l
         const gate = report.gates[gateKeyOf(definition.id)];
         if (gate === undefined || gate.status !== 'pass' || gate.mismatches !== 0) {
             refused.add(definition.id);
-            issues.push(`workflow definition "${definition.id}": the parity gate is not pass (${gate?.status ?? 'missing'}); set ${rollback} or fix the parity cases`);
+            issues.push(`workflow definition "${definition.id}": ${remedy}; the parity gate is not pass (${gate?.status ?? 'missing'})`);
         }
     }
-    // A deferred verify is not report-bound: the settings matrix gates only the
-    // own definition, so the documented rollback (defer + enabled row) loads.
+    // The settings matrix gates the own verify definition in addition to its
+    // template hash; a rolled-back definition is not report-bound.
     if (verifyIsBound && !verifySettingsMatrixValid(report.settings)) {
         refused.add('verify');
-        issues.push(`workflow definition "verify": set ${legacySwitchFor('verification-gate', 'verification-gate')} or run pnpm workflows:parity; the report settings matrix must list at least two non-empty command lists and a positive safe maxBlocks above 128`);
+        issues.push(`workflow definition "verify": fix the parity report, the retained baseline, or the definition, then run pnpm workflows:parity; the report settings matrix must list at least two non-empty command lists and a positive safe maxBlocks above 128`);
     }
     return { issues, refused };
+}
+/**
+ * The stale-local-override upgrade: a parity-refused local copy must not
+ * silently remove the shipped gate. Its shipped definition stays effective
+ * only when that definition passes the same ownership and parity rules;
+ * otherwise both are refused and the refusal names the report and the
+ * reapproval remedy.
+ */
+export function shippedFallbackForRefusedOverrides(definitions, shipped, refused, report, reportPath, reportError, legacy) {
+    const kept = [];
+    const replaced = new Set();
+    const issues = [];
+    for (const definition of definitions) {
+        if (!refused.has(definition.id) || sourceOf(definition) !== 'local')
+            continue;
+        const candidate = shipped.find((entry) => entry.id === definition.id);
+        if (candidate === undefined)
+            continue;
+        const ownership = resolveOwnership(candidate, legacy?.installed ?? NO_LEGACY.installed, legacy?.enabled ?? NO_LEGACY.enabled);
+        const certified = parityLoadIssues([candidate], report, reportPath, reportError, legacy);
+        if (ownership.issues.length === 0 && certified.refused.size === 0) {
+            kept.push(candidate);
+            replaced.add(definition.id);
+            issues.push(`workflow definition "${definition.id}": the approved local copy was refused by the parity report, so the shipped definition remains effective; re-save a copy from the installed template and approve it`);
+        }
+        else {
+            issues.push(`workflow definition "${definition.id}": neither the approved local copy nor the shipped definition loads; fix the parity report with pnpm workflows:parity and re-save a copy from the installed template and approve it`);
+        }
+    }
+    return { definitions: kept, replaced, issues };
 }
 /** The tracked settings matrix must mirror the validated verify settings. */
 function verifySettingsMatrixValid(settings) {

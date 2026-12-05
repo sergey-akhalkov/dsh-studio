@@ -1073,7 +1073,6 @@ function signalEnabled(plugin, signal, installed, enabled) {
 /** The exact profile switch that owns each legacy signal. */
 export const SWITCH_BY_SIGNAL = {
     work_checkpoint: 'checkpoint.automation',
-    'verification-gate': 'the verification-gate row',
 };
 function retirementRemedy(plugin, signal, state) {
     const key = `"${plugin}/${signal}"`;
