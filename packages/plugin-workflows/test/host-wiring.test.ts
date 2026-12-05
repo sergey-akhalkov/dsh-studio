@@ -6095,6 +6095,19 @@ describe('one main step per session', () => {
   })
 })
 
+/**
+ * Await the host's startup recovery through the status command. Seeding runs
+ * before this barrier races recovery: a later repair pass would restore only
+ * the records recovery already interrupted.
+ */
+async function readyWorkflowsCommand(host: ReturnType<typeof fakeHost>): Promise<void> {
+  const command = host.commands.find((entry) => entry.name === 'workflows') as
+    | { handler: (invocation: unknown) => Promise<unknown> }
+    | undefined
+  if (command === undefined) throw new Error('the workflows command is not registered')
+  await command.handler({ agent: host.agent, commandId: 'cmd-ready', rawInput: ' status' })
+}
+
 describe('run admission at capacity', { timeout: 180_000 }, () => {
   it('suppresses a new run when open runs reach maxRuns', async () => {
     process.env.DSH_WORKFLOWS_HOST_KEY = KEY
@@ -6140,6 +6153,11 @@ describe('run admission at capacity', { timeout: 180_000 }, () => {
       )
     })
     await installDefinition(workspace, join(workspace, 'capacity.json'), auth)
+    const host = fakeHost(workspace)
+    apply(host.ctx as never)
+    // Wait for startup recovery before seeding: a 100 ms sleep races it and the
+    // fixture would restore only the runs recovery already interrupted.
+    await readyWorkflowsCommand(host)
     for (let index = 0; index < 20; index += 1) {
       const run = runs.createRun({
         definition: 'change-intake',
@@ -6150,15 +6168,6 @@ describe('run admission at capacity', { timeout: 180_000 }, () => {
         id: `run-cap-${String(index)}`,
       })
       await runs.writeRun(workspace, run, auth)
-    }
-    const host = fakeHost(workspace)
-    apply(host.ctx as never)
-    await new Promise((resolve) => setTimeout(resolve, 100))
-    // The boot recovery interrupts runs a previous process left behind; the fixture needs live slots.
-    for (const entry of await runs.listAuthenticatedRuns(workspace, auth)) {
-      if (entry.status === 'interrupted') {
-        await runs.writeRun(workspace, runs.setRunStatus(entry, 'running', 2_000), auth)
-      }
     }
     await host.emit(
       'tools/pre-execute',
@@ -6291,16 +6300,12 @@ describe('configured maxRuns', { timeout: 120_000 }, () => {
       steps: ['requirements'],
       id: 'run-only-one',
     })
-    await runs.writeRun(workspace, first, auth)
     const host = fakeHost(workspace)
     apply(host.ctx as never, { maxRuns: 1 })
-    await new Promise((resolve) => setTimeout(resolve, 100))
-    // The boot recovery interrupts runs a previous process left behind; the fixture needs live slots.
-    for (const entry of await runs.listAuthenticatedRuns(workspace, auth)) {
-      if (entry.status === 'interrupted') {
-        await runs.writeRun(workspace, runs.setRunStatus(entry, 'running', 2_000), auth)
-      }
-    }
+    // The boot recovery interrupts runs a previous process left behind; seed
+    // the live slot only after recovery has settled.
+    await readyWorkflowsCommand(host)
+    await runs.writeRun(workspace, first, auth)
     await host.emit(
       'tools/pre-execute',
       { agent: host.agent, callId: 'over-limit', name: 'read', arguments: {} },
@@ -6349,6 +6354,11 @@ describe('configured maxRuns', { timeout: 120_000 }, () => {
     const runs = await import('../src/host/runs.ts')
     const { HostAuth } = await import('../src/host/host-auth.ts')
     const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+    const host = fakeHost(workspace)
+    apply(host.ctx as never)
+    // Settle startup recovery before filling the limit; otherwise the fixture
+    // restores only the records recovery already interrupted.
+    await readyWorkflowsCommand(host)
     // Fill the generic run limit before either start is attempted.
     for (let index = 0; index < 20; index += 1) {
       await runs.writeRun(
@@ -6363,15 +6373,6 @@ describe('configured maxRuns', { timeout: 120_000 }, () => {
         }),
         auth,
       )
-    }
-    const host = fakeHost(workspace)
-    apply(host.ctx as never)
-    await new Promise((resolve) => setTimeout(resolve, 100))
-    // The boot recovery interrupts runs a previous process left behind; the fixture needs live slots.
-    for (const entry of await runs.listAuthenticatedRuns(workspace, auth)) {
-      if (entry.status === 'interrupted') {
-        await runs.writeRun(workspace, runs.setRunStatus(entry, 'running', 2_000), auth)
-      }
     }
     // The plan change reaches the review trigger at capacity.
     await writeFile(join(changeDir, 'tasks.md'), '- [x] 1.1 Task\n', 'utf8')

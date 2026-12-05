@@ -1,7 +1,7 @@
 import { mkdir, mkdtemp, readdir, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { isAbsolute, join, relative, resolve } from 'node:path'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 const mutation = vi.hoisted(() => ({ paths: [] as string[] }))
 
@@ -57,7 +57,7 @@ interface FakeHost {
   readonly steers: unknown[]
   readonly injects: unknown[]
   readonly registered: string[]
-  emit(name: string, ...args: unknown[]): unknown
+  emit(name: string, ...args: unknown[]): Promise<unknown>
   dispose(): void
 }
 
@@ -121,9 +121,9 @@ function createHost(workspace: string): FakeHost {
       return () => {}
     },
   }
-  const emit = (name: string, ...args: unknown[]): unknown => {
+  const emit = async (name: string, ...args: unknown[]): Promise<unknown> => {
     let result: unknown
-    for (const listener of listeners.get(name) ?? []) result = listener(...args)
+    for (const listener of listeners.get(name) ?? []) result = await listener(...args)
     return result
   }
   return {
@@ -173,7 +173,15 @@ async function walk(directory: string, prefix = ''): Promise<string[]> {
   return paths
 }
 
+beforeEach(() => {
+  // HostAuth must not create the owner home key file: that directory is outside
+  // the workspace and would be recorded as a forbidden side effect.
+  vi.stubEnv('DSH_WORKFLOWS_HOST_KEY', 'a'.repeat(64))
+  mutation.paths.length = 0
+})
+
 afterEach(async () => {
+  vi.unstubAllEnvs()
   await Promise.all(
     TEMP_DIRECTORIES.splice(0).map(async (directory) => {
       await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
@@ -198,21 +206,26 @@ describe('read-only safety', () => {
       },
       async () => ({ kind: 'continue' }),
     )
-    host.emit('agent/created', { agent: host.agent, source: 'fresh' })
-    host.emit(
+    await host.emit('agent/created', { agent: host.agent, source: 'fresh' })
+    await host.emit(
       'tools/result',
       { agent: host.agent, callId: 'call-1', name: 'read', arguments: {} },
       { isError: false, content: [{ type: 'text', text: 'ok' }] },
     )
-    host.emit('subagent/start', { runId: 'run-1', provider: 'spawn', id: 'child-1', local: true })
-    host.emit('subagent/end', {
+    await host.emit('subagent/start', {
+      runId: 'run-1',
+      provider: 'spawn',
+      id: 'child-1',
+      local: true,
+    })
+    await host.emit('subagent/end', {
       runId: 'run-1',
       provider: 'spawn',
       id: 'child-1',
       local: true,
       stopReason: 'completed',
     })
-    host.emit('agent/turn-stopping', {
+    await host.emit('agent/turn-stopping', {
       agent: host.agent,
       turn: 1,
       signal: new AbortController().signal,
@@ -256,20 +269,18 @@ describe('read-only safety', () => {
     await expect(
       (async () => {
         for (const name of ['agent/turn-stopping', 'tools/result']) {
-          expect(() => {
-            host.emit(
-              name,
-              {
-                agent: host.agent,
-                turn: 1,
-                signal: new AbortController().signal,
-                callId: 'c',
-                name: 'read',
-                arguments: {},
-              },
-              { isError: true, error: { message: 'x' }, content: [] },
-            )
-          }).not.toThrow()
+          await host.emit(
+            name,
+            {
+              agent: host.agent,
+              turn: 1,
+              signal: new AbortController().signal,
+              callId: 'c',
+              name: 'read',
+              arguments: {},
+            },
+            { isError: true, error: { message: 'x' }, content: [] },
+          )
         }
       })(),
     ).resolves.toBeUndefined()

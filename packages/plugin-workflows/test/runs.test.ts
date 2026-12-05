@@ -3,6 +3,7 @@ import {
   mkdtemp,
   readdir,
   readFile,
+  rename,
   rm,
   stat,
   symlink,
@@ -582,6 +583,79 @@ it('keeps the previous authenticated file when asynchronous replacement fails', 
   ).rejects.toThrow(/rename failed/u)
   expect((await readAuthenticatedRun(workspace, original.id, auth()))?.status).toBe('completed')
 })
+
+it.runIf(process.platform === 'win32')(
+  'retries a transient Windows replace and keeps the previous file readable meanwhile',
+  async () => {
+    const workspace = await tempWorkspace()
+    const original = await writeAndComplete(workspace, 'auth', 1_000)
+    const updated = setRunStatus(original, 'cancelled', 2_000)
+    let attempts = 0
+    await expect(
+      writeRun(workspace, updated, auth(), {
+        rename: async (from, to) => {
+          attempts += 1
+          // Every retry reuses the same prepared temp file and the destination
+          // still holds the previous complete record.
+          expect(await readAuthenticatedRun(workspace, original.id, auth())).toEqual(original)
+          if (attempts < 3) throw Object.assign(new Error('busy'), { code: 'EPERM' })
+          await rename(from, to)
+        },
+      }),
+    ).resolves.toBe(true)
+    expect(attempts).toBe(3)
+    expect((await readAuthenticatedRun(workspace, original.id, auth()))?.status).toBe('cancelled')
+    expect(
+      (await readdir(runsDirectory(workspace))).filter((name) => name.endsWith('.tmp')),
+    ).toEqual([])
+  },
+)
+
+it.runIf(process.platform === 'win32')(
+  'throws the original error after the bounded Windows retry budget',
+  async () => {
+    const workspace = await tempWorkspace()
+    const original = await writeAndComplete(workspace, 'auth', 1_000)
+    const updated = setRunStatus(original, 'cancelled', 2_000)
+    let attempts = 0
+    await expect(
+      writeRun(workspace, updated, auth(), {
+        rename: async () => {
+          attempts += 1
+          throw Object.assign(new Error('still busy'), { code: 'EPERM' })
+        },
+      }),
+    ).rejects.toThrow(/still busy/u)
+    expect(attempts).toBe(8)
+    expect((await readAuthenticatedRun(workspace, original.id, auth()))?.status).toBe('completed')
+    expect(
+      (await readdir(runsDirectory(workspace))).filter((name) => name.endsWith('.tmp')),
+    ).toEqual([])
+  },
+)
+
+it.runIf(process.platform === 'win32')(
+  'stops retrying a Windows replace when the run is cancelled',
+  async () => {
+    const workspace = await tempWorkspace()
+    const original = await writeAndComplete(workspace, 'auth', 1_000)
+    const updated = setRunStatus(original, 'cancelled', 2_000)
+    let cancelled = false
+    let attempts = 0
+    await expect(
+      writeRun(workspace, updated, auth(), {
+        cancelled: () => cancelled,
+        rename: async () => {
+          attempts += 1
+          cancelled = true
+          throw Object.assign(new Error('busy'), { code: 'EPERM' })
+        },
+      }),
+    ).resolves.toBe(false)
+    expect(attempts).toBe(1)
+    expect((await readAuthenticatedRun(workspace, original.id, auth()))?.status).toBe('completed')
+  },
+)
 
 it('keeps the previous authenticated file when synchronous replacement fails', async () => {
   const workspace = await tempWorkspace()

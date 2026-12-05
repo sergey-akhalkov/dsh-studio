@@ -11,6 +11,7 @@ import {
   writeFile,
 } from 'node:fs/promises'
 import { join } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 import { isInside } from './fs-change.js'
 import type { HostAuth } from './host-auth.js'
 
@@ -313,6 +314,45 @@ export interface WriteRunAsyncOptions {
   readonly cancelled?: () => boolean
 }
 
+/** Windows reports a reader holding the target as one of these transient codes. */
+const REPLACE_RETRY_CODES = new Set(['EPERM', 'EBUSY', 'EACCES'])
+const REPLACE_ATTEMPTS = 8
+
+/**
+ * Replace one run file atomically. On Windows a concurrent reader can hold the
+ * destination, so a replace fails transiently with EPERM/EBUSY/EACCES; retry
+ * the same prepared temp file with a short jittered backoff instead of failing
+ * the whole transition. Every attempt rechecks cancellation, the reader never
+ * sees a torn file, and a persistent block still throws the original error
+ * after the bounded budget (about 250 ms worst case).
+ */
+async function renameRunFile(
+  renameFile: typeof rename,
+  from: string,
+  to: string,
+  cancelled: () => boolean,
+): Promise<boolean> {
+  for (let attempt = 0; ; attempt += 1) {
+    if (cancelled()) return false
+    try {
+      await renameFile(from, to)
+      return true
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | undefined)?.code
+      if (
+        process.platform !== 'win32' ||
+        code === undefined ||
+        !REPLACE_RETRY_CODES.has(code) ||
+        attempt >= REPLACE_ATTEMPTS - 1
+      ) {
+        throw error
+      }
+      const ceiling = Math.min(64, 4 * 2 ** attempt)
+      await delay(Math.ceil(ceiling * (0.5 + Math.random() * 0.5)))
+    }
+  }
+}
+
 export async function writeRun(
   workspace: string,
   run: WorkflowRun,
@@ -338,12 +378,21 @@ export async function writeRun(
     return false
   }
   try {
-    await (options.rename ?? rename)(temporary, target)
+    const published = await renameRunFile(
+      options.rename ?? rename,
+      temporary,
+      target,
+      () => options.cancelled?.() === true,
+    )
+    if (!published) {
+      await unlink(temporary).catch(() => undefined)
+      return false
+    }
+    return true
   } catch (error) {
     await unlink(temporary).catch(() => undefined)
     throw error
   }
-  return true
 }
 
 interface ParsedRun {
