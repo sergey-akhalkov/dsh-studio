@@ -1,9 +1,11 @@
 # @dsh-studio/plugin-telegram
 
 Telegram bridge for DeepSeek Harness: one private forum group with a topic per root session,
-streamed assistant messages and error notices, a quoted echo of each direct GUI prompt, questions and
-approvals with inline keyboards, remote prompts, `/stop`, `/sessions`, `/new <idea>` to start a root
-session from Telegram, and durable journaled admission.
+streamed assistant messages and error notices, a quoted echo of each direct GUI prompt, a General
+start notice with an **Open** action for each new root session, prior-conversation import when a
+topic is linked from selection, questions and approvals with inline keyboards, remote prompts,
+`/stop`, `/sessions`, `/new <idea>` to start a root session from Telegram, and durable journaled
+admission.
 
 Host-only and outbound-only. The bridge long-polls the Bot API over HTTPS and never opens a port or a
 public URL. The row ships **disabled** in the setup bundle and is inert until a machine-local profile
@@ -98,6 +100,22 @@ durable per-session watermark is claimed before the send and covers delivered an
 a reload never repeats one; an echo claimed just before a crash may be lost and is never repeated.
 An oversized echo is trimmed to the cap with its blockquote closed.
 
+Each new root session also sends exactly one General-topic notice with its title (or `Untitled`) and
+one **Open** action that links the topic through the ordinary selection path; the notice never creates
+a topic and is skipped for a session the bridge itself creates for `/new`, a subagent or fork child,
+an archived session, a session with a live topic, and suspended delivery. The notice is at-most-once
+in memory and is not replayed after a restart.
+
+Selecting a root session imports its prior conversation into the topic: each direct GUI prompt becomes
+one quoted `You:` message and each assistant text message uses the normal HTML delivery, in event
+order, up to the topic's recorded history cutoff. Tool calls, results, command payloads, reasoning,
+commands, bridge-admitted prompts, and non-direct sources stay local. Imported sends share the group
+budget, and a durable per-session watermark advances before each send, so a retry or a repeated
+selection never duplicates a delivered message and a failed run resumes above the watermark. A topic
+created by a live trigger records that trigger's sequence, so a later selection imports only what
+precedes the live message; topics that existed before this change have no cutoff and are not
+backfilled.
+
 `/new <idea>` is accepted only in the General topic and uses the raw remainder as the idea; it calls
 `sessionController.create({})` with no requested session id, records the returned identity, and links
 a topic before admitting the idea. The idea is not echoed, and the confirmation is sent only after
@@ -109,9 +127,9 @@ reuses the recorded session and verifies durable admission, and the confirmation
 its send so a crash or unknown outcome never resends it. The session uses the Host's default
 directory and agent preset, and there is no `/panel` new-session button.
 
-Assistant-message, completion, notice, and owner-echo sends, keyboard edits, and their retries share
-one group queue at about twenty messages per minute, honor `retry_after`, and disable link previews
-for session text. Assistant text over the configured cap is split into ordered parts instead of
+Assistant-message, completion, notice, owner-echo, and imported-history sends, keyboard edits, and
+their retries share one group queue at about twenty messages per minute, honor `retry_after`, and
+disable link previews for session text. Assistant text over the configured cap is split into ordered parts instead of
 trimmed, so a message of N parts costs N slots; single-message actionable and notice text keeps the
 bounded trim, and each echo or `/new` notice takes one slot with no merging. Each streamed assistant
 message and each split part consumes one slot of that budget, so a busy turn can delay its own

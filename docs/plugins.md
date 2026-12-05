@@ -157,10 +157,13 @@ messages and error notices, echoes each direct GUI prompt once as a quoted `You:
 at-most-once durable watermark, carries actionable question and approval messages, admits remote
 prompts and `/stop`, and starts a root session from `/new <idea>` in the General topic — recording
 the Host's returned session id, verifying durable admission before the confirmation, and stopping
-with one General recovery notice on an ambiguous create. It long-polls the Bot API over HTTPS and
-opens no inbound listener. Its `apply` registers the session observer, the `session/event`,
-`agent/error`, and `workspace/session-archived` listeners, and both answerer waterfalls with
-`{ prepend: true }`; no Client half or prompt section ships. The setup bundle mounts
+with one General recovery notice on an ambiguous create. It also announces each new root session in
+General with one **Open** action and imports the session's prior conversation when the owner selects
+it; a per-topic history cutoff and a durable per-session import watermark keep that import ordered
+and at-most-once, and topics that predate the change are not backfilled. It long-polls the Bot API
+over HTTPS and opens no inbound listener. Its `apply` registers the session observer, the
+`session/created`, `session/event`, `agent/error`, and `workspace/session-archived` listeners, and
+both answerer waterfalls with `{ prepend: true }`; no Client half or prompt section ships. The setup bundle mounts
 `dsh-studio-telegram` with `disabled: true`, and a profile patch enables it with the machine-local
 token, owner id, group id, and `instanceId`. One instance is one bot and one private group: never
 share a token between machines, and two distinct bots in one group fail the owner-and-bot-only

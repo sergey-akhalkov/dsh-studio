@@ -3,9 +3,11 @@
 `@dsh-studio/plugin-telegram` (row `dsh-studio-telegram`) mirrors DeepSeek Harness sessions into one
 private Telegram forum group: one topic per root session, assistant text messages and error notices
 in it (a message over the cap is split into ordered parts), inline keyboards for questions and
-approvals, each direct GUI prompt echoed as a quoted message, `/new <idea>` starting a root session
-from Telegram, and text typed in a topic going back to that session. It is Host-only and
-outbound-only — the bridge long-polls `getUpdates` over HTTPS and never opens a port or a public URL.
+approvals, each direct GUI prompt echoed as a quoted message, a General start notice with an **Open**
+action for each new root session, prior-conversation import when a topic is linked from selection,
+`/new <idea>` starting a root session from Telegram, and text typed in a topic going back to that
+session. It is Host-only and outbound-only — the bridge long-polls `getUpdates` over HTTPS and never
+opens a port or a public URL.
 
 The setup bundle ships the row **disabled**. It stays inert until the profile patch supplies the bot
 token, owner id, group id, and machine-local `instanceId` and enables it.
@@ -151,6 +153,24 @@ an instance. Changing the token (a new bot) or the owner resets routing and also
   decision, while a suspended or late paired error is refused once (or ignored) and never retained.
   Status changes are renames; Telegram documents no notification for an edit, and the member-side
   quiet-rename observation is still unverified (see Live verification).
+- **Start notice and history import.** A new root session sends exactly one General-topic notice
+  naming its title (or `Untitled`) with one **Open** inline action whose `sel:<sessionId>` callback
+  goes through the ordinary selection path; the notice creates no topic. It is skipped for a session
+  the bridge creates for `/new`, a subagent or fork child, an archived session, a session with a live
+  topic, and suspended delivery, and it is at-most-once in memory and not replayed after a restart.
+  Selecting a root session creates or links its topic and imports the prior conversation in event
+  order: each direct owner prompt with string text becomes one quoted `You:` message and each
+  assistant text message uses the formatted delivery and split rules, up to the topic's exclusive
+  history cutoff. Tool calls, tool results, command payloads, reasoning, commands, bridge-admitted
+  prompts, and non-direct sources are never imported. A selection records the latest event sequence
+  plus one; a topic created by a live trigger records that trigger's sequence, so a later selection
+  imports only what precedes the live message and never repeats it; `/new` records zero. A topic
+  without a cutoff behaves as zero, so topics that predate this change are not backfilled. A durable
+  per-session import watermark is advanced before each send, so a repeated selection imports only
+  events above it and a crash may skip the remaining events but never repeats a delivered one;
+  imported prompts also claim the owner-echo watermark so a later observation is not echoed again. A
+  missing or failed history read warns once and leaves the confirmed topic linked, and imported sends
+  take the same group-queue slots as live traffic.
 - **Formatted delivery.** Streamed assistant text and turn completions are sent as Telegram HTML:
   plain `&`, `<`, and `>` are escaped, and only complete, equal-width, word-bounded
   `**bold**`/`__bold__`, `*italic*`/`_italic_`, backtick code, triple-backtick fences, `~~strike~~`,
@@ -228,13 +248,14 @@ an instance. Changing the token (a new bot) or the owner resets routing and also
   the next uncommitted offset. The offset advances only across a contiguous prefix of settled updates
   and an entry retires only after the target session's flush resolves `true`. A vanished session or a
   permanently invalid request is consumed once and reported; a transient detach stays retryable. The
-  inbound journal, offset, topic mappings, per-session owner-echo watermark, and `/new`
-  creation/admission/topic/confirmation state are durable; the outbound queue of assistant messages,
-  completions, and notices is memory only and is not replayed after a restart.
-- **Rate limits and link previews.** Assistant-message, completion, notice, and owner-echo sends,
-  keyboard edits, and their retries share one group queue at about twenty messages per minute with
-  `retry_after`; a 429 delays subsequent operations, and text over the cap is split into cap-bounded
-  ordered parts, so a message of N parts costs N sends. Forwarding starts at the assistant event and
+  inbound journal, offset, topic mappings, per-session owner-echo watermark, per-session
+  history-import watermark, per-topic history cutoff, and `/new` creation/admission/topic/confirmation
+  state are durable; the General start notice, the outbound queue of assistant messages, completions,
+  and notices are memory only and are not replayed after a restart.
+- **Rate limits and link previews.** Assistant-message, completion, notice, owner-echo, and
+  imported-history sends, keyboard edits, and their retries share one group queue at about twenty
+  messages per minute with `retry_after`; a 429 delays subsequent operations, and text over the cap is
+  split into cap-bounded ordered parts, so a message of N parts costs N sends. Forwarding starts at the assistant event and
   is delivered as group slots allow, so a short turn can end while its text still waits; each
   streamed message and each split part consumes one slot, a plain-text parse fallback reserves its
   own, and each echo or `/new` notice takes one slot with no merging. A busy turn can therefore
@@ -286,8 +307,12 @@ is derived data, and a missing or unparsable file starts from defaults.
   resumes or its topic activates; an inactive resolver keeps the attempted head queued.
 - The completion's duplicate suppression is in memory for the running observer. A mid-turn host reload
   can therefore repeat once the final assistant text, including text that was delivered, refused, or
-  left uncertain before the reload: the inbound journal, topic mappings, and owner-echo watermark are
-  durable, but the outbound queue and handled-message identities are not.
+  left uncertain before the reload: the inbound journal, topic mappings, owner-echo watermark, and
+  history-import watermark are durable, but the outbound queue and handled-message identities are not.
+  A General start notice missed by a restart is not replayed, while an imported message is never
+  re-delivered: the topic cutoff and the import watermark are durable. A topic that predates this
+  change has no cutoff and is not backfilled; a failed cold-history read leaves the linked topic empty
+  and warns once, and a later selection retries above the watermark.
 - A `409 Conflict` means another consumer polls the same bot: this host warns, backs off
   exponentially with jitter, and keeps polling. Two machines sharing one token are the deployment
   error that produces it; the audience check cannot detect the shared token because Telegram
@@ -321,5 +346,6 @@ fake-server tests, and this documentation are the evidence; the live calibration
 A packaged-host acceptance runs in the suite (`packages/plugin-telegram/test/acceptance.test.ts`):
 it loads the vendored setup plugin in a throwaway `DSH_HOME` with synthetic credentials, rewrites
 `fetch` for `api.telegram.org` to a local fake Telegram server, binds by `/start`, creates one
-topic, and checks one completion send. It exercises packaging and routing, not the real bot; the
-itemized live checks above remain task 2.1.
+topic, and checks one completion send; it also announces a new root session in General, presses its
+**Open** action, and checks the imported owner quote and assistant text. It exercises packaging and
+routing, not the real bot; the itemized live checks above remain task 2.1.
