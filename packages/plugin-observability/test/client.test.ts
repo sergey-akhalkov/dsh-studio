@@ -643,12 +643,6 @@ function statefulPanel(): (props: Record<string, unknown>) => unknown {
   return statefulComponent('ObservabilityPanel')
 }
 
-interface Registration {
-  readonly options: Record<string, unknown>
-  readonly component: (props: Record<string, unknown>) => unknown
-}
-
-/** Apply the bundle with an optional service resolver and return its registrations. */
 describe('Observability Client half', () => {
   it('registers the conversation view with id, order, and a localized label', () => {
     const { module } = loadBundle()
