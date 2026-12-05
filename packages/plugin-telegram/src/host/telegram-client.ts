@@ -69,6 +69,12 @@ export interface InlineKeyboardButton {
 /** One inline keyboard: rows of buttons. */
 export type InlineKeyboard = readonly (readonly InlineKeyboardButton[])[]
 
+/** One bot command published to Telegram's command menu. */
+export interface TelegramBotCommand {
+  readonly command: string
+  readonly description: string
+}
+
 /** Minimal callback query. */
 export interface TelegramCallbackQuery {
   readonly id: string
@@ -450,5 +456,15 @@ export class TelegramClient {
       message_thread_id: threadId,
       name,
     })
+  }
+
+  /** Publish the bot command list for one chat; Telegram returns true. */
+  async setMyCommands(commands: readonly TelegramBotCommand[], chatId: number): Promise<boolean> {
+    const result = await this.call<unknown>('setMyCommands', {
+      commands,
+      scope: { type: 'chat', chat_id: chatId },
+    })
+    if (result !== true) throw new TelegramError('bad-request', 'setMyCommands: malformed result')
+    return true
   }
 }

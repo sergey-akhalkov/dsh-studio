@@ -28,6 +28,7 @@ import type {
 import { isRootSession, questionStateFrom } from '../../src/host/surfaces.js'
 import type {
   InlineKeyboard,
+  TelegramBotCommand,
   TelegramCallbackQuery,
   TelegramChatMemberUpdated,
   TelegramMessage,
@@ -104,6 +105,8 @@ export class FakeTelegram {
   pollAttempts = 0
   getMeError: Error | undefined
   memberCountError: Error | undefined
+  readonly publishedCommands: { chatId: number; commands: readonly TelegramBotCommand[] }[] = []
+  setMyCommandsErrors: Error[] = []
   updates: TelegramUpdate[] = []
   lastPollOffset: number | undefined
   now: () => number = () => 0
@@ -136,6 +139,16 @@ export class FakeTelegram {
       user: { id: userId },
       ...(isMember === undefined ? {} : { is_member: isMember }),
     })
+  }
+
+  setMyCommands(
+    commands: readonly TelegramBotCommand[],
+    chatId: number,
+  ): Promise<boolean> {
+    const error = this.setMyCommandsErrors.shift()
+    if (error !== undefined) return Promise.reject(error)
+    this.publishedCommands.push({ chatId, commands })
+    return Promise.resolve(true)
   }
 
   getUpdates(offset: number | undefined): Promise<TelegramUpdate[]> {

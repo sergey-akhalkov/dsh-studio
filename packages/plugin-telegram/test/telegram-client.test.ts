@@ -107,6 +107,31 @@ describe('Telegram client over a local fake server', () => {
     expect(edit?.body.reply_markup).toEqual({ inline_keyboard: [] })
   })
 
+  it('publishes the command menu for one chat and rejects a malformed result', async () => {
+    const good = await startServer((method, _body, response) => {
+      reply(response, 200, { ok: true, result: method === 'setMyCommands' ? true : {} })
+    })
+    servers.push(good)
+    const client = new TelegramClient({ token: 'test-token', baseUrl: good.url })
+    const commands = [
+      { command: 'start', description: 'Bind this group and this machine instance to the bot' },
+      { command: 'new', description: 'Start a new root session from General: /new <idea>' },
+    ]
+    await expect(client.setMyCommands(commands, -100)).resolves.toBe(true)
+    const call = good.calls.find((entry) => entry.method === 'setMyCommands')
+    expect(call?.body.commands).toEqual(commands)
+    expect(call?.body.scope).toEqual({ type: 'chat', chat_id: -100 })
+
+    const bad = await startServer((_method, _body, response) => {
+      reply(response, 200, { ok: true, result: {} })
+    })
+    servers.push(bad)
+    const broken = new TelegramClient({ token: 'test-token', baseUrl: bad.url })
+    await expect(broken.setMyCommands(commands, -100)).rejects.toMatchObject({
+      code: 'bad-request',
+    })
+  })
+
   it('classifies the documented failures without carrying the token', async () => {
     const server = await startServer((method, body, response) => {
       if (method === 'createForumTopic') {

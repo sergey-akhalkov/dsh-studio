@@ -7,6 +7,8 @@ import { TELEGRAM_TEXT_LIMIT } from './format.js';
 import { TRIM_MARKER } from './outbox.js';
 import { OUTCOME } from './outcome.js';
 const MARKER = /\[#([0-9a-f]{8})\.([0-9a-f]{6})\]/g;
+/** The command names the router serves; the bridge builds its menu from this set. */
+export const SERVED_COMMANDS = ['start', 'sessions', 'stop', 'new'];
 /** Build the marker appended to every actionable message. */
 export function actionMarker(callRef, copyId) {
     return `[#${callRef}.${copyId}]`;

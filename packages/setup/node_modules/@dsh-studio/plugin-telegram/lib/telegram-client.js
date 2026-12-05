@@ -274,4 +274,14 @@ export class TelegramClient {
             name,
         });
     }
+    /** Publish the bot command list for one chat; Telegram returns true. */
+    async setMyCommands(commands, chatId) {
+        const result = await this.call('setMyCommands', {
+            commands,
+            scope: { type: 'chat', chat_id: chatId },
+        });
+        if (result !== true)
+            throw new TelegramError('bad-request', 'setMyCommands: malformed result');
+        return true;
+    }
 }

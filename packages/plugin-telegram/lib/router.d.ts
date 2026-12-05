@@ -10,6 +10,8 @@ export interface ActionMarker {
     readonly callRef: string;
     readonly copyId: string;
 }
+/** The command names the router serves; the bridge builds its menu from this set. */
+export declare const SERVED_COMMANDS: readonly ["start", "sessions", "stop", "new"];
 /** Build the marker appended to every actionable message. */
 export declare function actionMarker(callRef: string, copyId: string): string;
 /** Read the last marker in a message, or undefined for ordinary text. */

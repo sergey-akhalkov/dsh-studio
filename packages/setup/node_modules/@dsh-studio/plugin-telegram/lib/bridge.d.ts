@@ -11,7 +11,7 @@ import { type QuestionBroker } from './questions.js';
 import type { SessionObserver } from './session-observer.js';
 import { type StateStore } from './state.js';
 import type { AgentsLike, BridgeLogger, SessionControllerLike, SessionLike, SessionQueryLike, SessionsLike, SessionTitleLike, TypertGatewayLike, WorkspaceRegistryLike } from './surfaces.js';
-import { type TelegramUpdate } from './telegram-client.js';
+import { type TelegramBotCommand, type TelegramUpdate } from './telegram-client.js';
 import type { TopicManager } from './topics.js';
 /** The client surface the bridge itself uses. */
 export interface BridgeClient {
@@ -29,8 +29,11 @@ export interface BridgeClient {
         };
     }>;
     getUpdates(offset: number | undefined, timeoutSec: number, signal: AbortSignal): Promise<TelegramUpdate[]>;
+    setMyCommands(commands: readonly TelegramBotCommand[], chatId: number): Promise<boolean>;
     answerCallbackQuery(callbackQueryId: string, text?: string): Promise<boolean>;
 }
+/** The published command list; the menu and the router share one served set. */
+export declare const BOT_COMMANDS: readonly TelegramBotCommand[];
 /** Aggregated operational counters; no content is kept. */
 export interface BridgeStats {
     foreignSenders: number;
@@ -87,6 +90,10 @@ export declare class Bridge {
     private lastSuspensionNotice;
     /** Offset of the previous stalled full page, to detect repeated re-reads. */
     private stalledFullPageOffset;
+    /** The chat the command menu was published to; undefined until a verified publication. */
+    private publishedCommandsFor;
+    /** Telegram's next allowed command-menu publication after a rate-limited rejection. */
+    private commandsRetryAt;
     /** Invalidates audience checks that started before a restrictive event. */
     private audienceEpoch;
     private audienceRetryStarted;
@@ -213,6 +220,11 @@ export declare class Bridge {
      * stored instance other than the configured one as the configured binding.
      */
     private bindingSuspensionReason;
+    /**
+     * Publish the command menu once per chat and bridge instance. A failure warns
+     * and lets the next verified audience retry; a 429 waits for Telegram's deadline.
+     */
+    private publishCommands;
     /** One fresh audience read; distinguishes transient failure from a real result. */
     private checkAudience;
     /** Retry a transient audience failure with bounded backoff, independent of updates. */

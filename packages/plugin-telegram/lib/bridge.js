@@ -7,11 +7,23 @@ import { isValidPromptText } from './journal.js';
 import { OUTCOME } from './outcome.js';
 import { PollLoop, UPDATE_RETENTION_MS } from './poll.js';
 import { QuestionAnswerDeferredError } from './questions.js';
-import { classifyCallback, classifyMessage, parseCallbackCallRef, renderPanel } from './router.js';
+import { classifyCallback, classifyMessage, parseCallbackCallRef, renderPanel, SERVED_COMMANDS, } from './router.js';
 import { entryKey, isPromptBearing, UPDATE_CURSOR_RESET_MS, } from './state.js';
 import { isRootSession, openTurnOf, requestInEvents } from './surfaces.js';
 import { TelegramError, UPDATE_PAGE_LIMIT, } from './telegram-client.js';
 import { displayTitle } from './title.js';
+/** The command menu Telegram shows for the served group; names come from the router. */
+const COMMAND_DESCRIPTIONS = {
+    start: 'Bind this group and this machine instance to the bot',
+    sessions: 'List root sessions and link one to its topic',
+    stop: 'Stop the session linked to this topic',
+    new: 'Start a new root session from General: /new <idea>',
+};
+/** The published command list; the menu and the router share one served set. */
+export const BOT_COMMANDS = SERVED_COMMANDS.map((command) => ({
+    command,
+    description: COMMAND_DESCRIPTIONS[command],
+}));
 /** One bridge instance owns one bot and one private group. */
 export class Bridge {
     options;
@@ -29,6 +41,10 @@ export class Bridge {
     lastSuspensionNotice;
     /** Offset of the previous stalled full page, to detect repeated re-reads. */
     stalledFullPageOffset;
+    /** The chat the command menu was published to; undefined until a verified publication. */
+    publishedCommandsFor;
+    /** Telegram's next allowed command-menu publication after a rate-limited rejection. */
+    commandsRetryAt = 0;
     /** Invalidates audience checks that started before a restrictive event. */
     audienceEpoch = 0;
     audienceRetryStarted = false;
@@ -1009,6 +1025,28 @@ export class Bridge {
             ? 'configured chat id changed; rebind required'
             : 'configured instance id changed; rebind required';
     }
+    /**
+     * Publish the command menu once per chat and bridge instance. A failure warns
+     * and lets the next verified audience retry; a 429 waits for Telegram's deadline.
+     */
+    async publishCommands() {
+        const chatId = this.options.config.chatId;
+        if (this.publishedCommandsFor === chatId)
+            return;
+        if (this.now() < this.commandsRetryAt)
+            return;
+        this.publishedCommandsFor = chatId;
+        try {
+            await this.options.client.setMyCommands(BOT_COMMANDS, chatId);
+        }
+        catch (error) {
+            this.publishedCommandsFor = undefined;
+            if (error instanceof TelegramError && error.code === 'rate-limited') {
+                this.commandsRetryAt = this.now() + (error.retryAfterMs ?? 1000);
+            }
+            this.options.logger.warn(`telegram bridge: command menu not published (${messageOf(error)})`);
+        }
+    }
     /** One fresh audience read; distinguishes transient failure from a real result. */
     async checkAudience(quiet = false) {
         const bound = this.options.state.state.boundChatId;
@@ -1097,6 +1135,8 @@ export class Bridge {
             this.audienceAppliedSeq = seq;
             const wasSuspended = this.options.state.state.deliverySuspended;
             this.options.state.setAudience(true);
+            // Best-effort: fire-and-forget so publication never delays the gate.
+            void this.publishCommands();
             this.lastSuspensionNotice = undefined;
             this.stalledFullPageOffset = undefined;
             if (wasSuspended && !quiet)

@@ -59,7 +59,8 @@ token, owner id, group id, and machine-local `instanceId` and enables it.
 4. Start or reload the Harness host, then send `/start` in the group. On a fresh installation
    `/start` persists the binding before any session content; an existing single-instance state file
    can be adopted on this first start without `/start` (see Migrating an existing installation). A
-   different chat or instance cannot rebind.
+   different chat or instance cannot rebind. Once the audience check verifies the group, typing `/`
+   lists the bot's commands with short descriptions.
 
 ## Multiple machines
 
@@ -107,6 +108,11 @@ an instance. Changing the token (a new bot) or the owner resets routing and also
 
 ## Behavior
 
+- **Command menu.** Once the audience check verifies the bound group, the bridge publishes `/start`,
+  `/sessions`, `/stop`, and `/new` with a short description each for the served chat, so typing `/`
+  lists them with explanations. Publication is best-effort: a failure warns and is retried on the
+  next verification, never closes delivery, and a rate-limited rejection waits for Telegram's retry
+  deadline. The list is static and names only the commands the bridge serves.
 - **Topics.** Every root session that runs a turn gets one forum topic, created lazily at the start of
   its first root turn, immediately before its first outbound content when no live topic exists yet,
   or when the owner selects it in `/sessions`; a session start, a title, or a `step/start` never

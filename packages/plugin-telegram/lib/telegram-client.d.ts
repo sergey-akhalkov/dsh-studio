@@ -47,6 +47,11 @@ export interface InlineKeyboardButton {
 }
 /** One inline keyboard: rows of buttons. */
 export type InlineKeyboard = readonly (readonly InlineKeyboardButton[])[];
+/** One bot command published to Telegram's command menu. */
+export interface TelegramBotCommand {
+    readonly command: string;
+    readonly description: string;
+}
 /** Minimal callback query. */
 export interface TelegramCallbackQuery {
     readonly id: string;
@@ -144,4 +149,6 @@ export declare class TelegramClient {
     }>;
     /** Rename a forum topic; Telegram never notifies on an edit. */
     editForumTopic(chatId: number, threadId: number, name: string): Promise<boolean>;
+    /** Publish the bot command list for one chat; Telegram returns true. */
+    setMyCommands(commands: readonly TelegramBotCommand[], chatId: number): Promise<boolean>;
 }

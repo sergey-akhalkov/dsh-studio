@@ -12,7 +12,13 @@ import { OUTCOME } from './outcome.js'
 import { PollLoop, UPDATE_RETENTION_MS } from './poll.js'
 import { QuestionAnswerDeferredError, type QuestionBroker } from './questions.js'
 import type { PanelRow } from './router.js'
-import { classifyCallback, classifyMessage, parseCallbackCallRef, renderPanel } from './router.js'
+import {
+  classifyCallback,
+  classifyMessage,
+  parseCallbackCallRef,
+  renderPanel,
+  SERVED_COMMANDS,
+} from './router.js'
 import type { SessionObserver } from './session-observer.js'
 import {
   entryKey,
@@ -34,6 +40,7 @@ import type {
 } from './surfaces.js'
 import { isRootSession, openTurnOf, requestInEvents } from './surfaces.js'
 import {
+  type TelegramBotCommand,
   type TelegramChatMemberUpdated,
   TelegramError,
   type TelegramMessage,
@@ -61,8 +68,23 @@ export interface BridgeClient {
     timeoutSec: number,
     signal: AbortSignal,
   ): Promise<TelegramUpdate[]>
+  setMyCommands(commands: readonly TelegramBotCommand[], chatId: number): Promise<boolean>
   answerCallbackQuery(callbackQueryId: string, text?: string): Promise<boolean>
 }
+
+/** The command menu Telegram shows for the served group; names come from the router. */
+const COMMAND_DESCRIPTIONS: Record<(typeof SERVED_COMMANDS)[number], string> = {
+  start: 'Bind this group and this machine instance to the bot',
+  sessions: 'List root sessions and link one to its topic',
+  stop: 'Stop the session linked to this topic',
+  new: 'Start a new root session from General: /new <idea>',
+}
+
+/** The published command list; the menu and the router share one served set. */
+export const BOT_COMMANDS: readonly TelegramBotCommand[] = SERVED_COMMANDS.map((command) => ({
+  command,
+  description: COMMAND_DESCRIPTIONS[command],
+}))
 
 /** Aggregated operational counters; no content is kept. */
 export interface BridgeStats {
@@ -127,6 +149,10 @@ export class Bridge {
   private lastSuspensionNotice: string | undefined
   /** Offset of the previous stalled full page, to detect repeated re-reads. */
   private stalledFullPageOffset: number | undefined
+  /** The chat the command menu was published to; undefined until a verified publication. */
+  private publishedCommandsFor: number | undefined
+  /** Telegram's next allowed command-menu publication after a rate-limited rejection. */
+  private commandsRetryAt = 0
   /** Invalidates audience checks that started before a restrictive event. */
   private audienceEpoch = 0
   private audienceRetryStarted = false
@@ -1130,6 +1156,26 @@ export class Bridge {
       : 'configured instance id changed; rebind required'
   }
 
+  /**
+   * Publish the command menu once per chat and bridge instance. A failure warns
+   * and lets the next verified audience retry; a 429 waits for Telegram's deadline.
+   */
+  private async publishCommands(): Promise<void> {
+    const chatId = this.options.config.chatId
+    if (this.publishedCommandsFor === chatId) return
+    if (this.now() < this.commandsRetryAt) return
+    this.publishedCommandsFor = chatId
+    try {
+      await this.options.client.setMyCommands(BOT_COMMANDS, chatId)
+    } catch (error) {
+      this.publishedCommandsFor = undefined
+      if (error instanceof TelegramError && error.code === 'rate-limited') {
+        this.commandsRetryAt = this.now() + (error.retryAfterMs ?? 1000)
+      }
+      this.options.logger.warn(`telegram bridge: command menu not published (${messageOf(error)})`)
+    }
+  }
+
   /** One fresh audience read; distinguishes transient failure from a real result. */
   private async checkAudience(quiet = false): Promise<'verified' | 'restricted' | 'transient'> {
     const bound = this.options.state.state.boundChatId
@@ -1213,6 +1259,8 @@ export class Bridge {
       this.audienceAppliedSeq = seq
       const wasSuspended = this.options.state.state.deliverySuspended
       this.options.state.setAudience(true)
+      // Best-effort: fire-and-forget so publication never delays the gate.
+      void this.publishCommands()
       this.lastSuspensionNotice = undefined
       this.stalledFullPageOffset = undefined
       if (wasSuspended && !quiet) await this.notice(undefined, OUTCOME.audienceRestored)
