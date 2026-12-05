@@ -1,0 +1,16 @@
+{
+  "rule": "task-review",
+  "change": "add-telegram-command-menu",
+  "scope": "task",
+  "taskId": "d8e588b5226ddafa",
+  "digest": "e662dd2d5650a2b9e5df510dfec5e525f62bbcad76a98fd07623abec6f1f7f97",
+  "worktreeDigest": "d487d8129deceacc843e8a800b1651e98a593bdbc103d210b42722a593db33bf",
+  "verdict": "PASS",
+  "findings": [],
+  "target": {
+    "provider": "spawn",
+    "model": "gpt-6.2-astra",
+    "reasoningEffort": "xhigh"
+  },
+  "time": "2026-12-05T22:34:37.425Z"
+}
