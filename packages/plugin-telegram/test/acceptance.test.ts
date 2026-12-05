@@ -321,12 +321,7 @@ describe('packaged-host acceptance', () => {
       const menu = server.calls.find((call) => call.method === 'setMyCommands')
       expect(menu?.body.scope).toEqual({ type: 'chat', chat_id: -100 })
       const commands = menu?.body.commands as { command: string }[]
-      expect(commands.map((entry) => entry.command)).toEqual([
-        'start',
-        'sessions',
-        'stop',
-        'new',
-      ])
+      expect(commands.map((entry) => entry.command)).toEqual(['start', 'sessions', 'stop', 'new'])
     } finally {
       for (const disposer of host.disposers) disposer()
       await server.close()

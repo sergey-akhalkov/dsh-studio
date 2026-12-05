@@ -141,10 +141,7 @@ export class FakeTelegram {
     })
   }
 
-  setMyCommands(
-    commands: readonly TelegramBotCommand[],
-    chatId: number,
-  ): Promise<boolean> {
+  setMyCommands(commands: readonly TelegramBotCommand[], chatId: number): Promise<boolean> {
     const error = this.setMyCommandsErrors.shift()
     if (error !== undefined) return Promise.reject(error)
     this.publishedCommands.push({ chatId, commands })
