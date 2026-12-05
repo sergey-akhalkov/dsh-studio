@@ -1189,11 +1189,15 @@ export class StateStore {
     if (this.revoked) throw new Error('the bridge state is retired')
     if (!isSafeId(seq)) return false
     const claimed = this.current.historyImportedSeq[sessionId]
+    const echoed = this.current.ownerEcho[sessionId]
     const advanced = claimed === undefined || seq > claimed
+    // A repeated selection must not rewrite the whole state file once both
+    // watermarks already cover the event.
+    if (!advanced && echoed !== undefined && seq <= echoed) return false
     this.save((state) => {
       if (advanced) state.historyImportedSeq[sessionId] = seq
-      const echoed = state.ownerEcho[sessionId]
-      if (echoed === undefined || seq > echoed) state.ownerEcho[sessionId] = seq
+      const previous = state.ownerEcho[sessionId]
+      if (previous === undefined || seq > previous) state.ownerEcho[sessionId] = seq
     })
     return advanced
   }

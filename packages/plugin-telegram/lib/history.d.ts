@@ -34,6 +34,8 @@ export declare class HistorySource implements HistorySourceLike {
     constructor(options: HistorySourceOptions);
     read(sessionId: string, belowSeq?: number): Promise<SessionHistory | undefined>;
 }
+/** The latest event sequence plus one; an empty log has cutoff zero. */
+export declare function cutoffOf(events: readonly SessionEventLike[]): number;
 /**
  * Read one event log into its eligible history: only direct owner prompts and
  * assistant text below the cutoff; tool calls, results, reasoning, and commands

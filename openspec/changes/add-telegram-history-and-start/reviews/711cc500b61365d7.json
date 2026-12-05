@@ -1,0 +1,16 @@
+{
+  "rule": "task-review",
+  "change": "add-telegram-history-and-start",
+  "scope": "task",
+  "taskId": "711cc500b61365d7",
+  "digest": "1e48f79ce9c5d2563521385066b757f85e6eb37652ee4242956f659a0277a888",
+  "worktreeDigest": "190037d1e5c32d456a01ebbc52bf9075307667214b5430d6b08afc67e4d0cef9",
+  "verdict": "PASS",
+  "findings": [],
+  "target": {
+    "provider": "spawn",
+    "model": "gpt-6.2-astra",
+    "reasoningEffort": "xhigh"
+  },
+  "time": "2026-12-05T17:45:55.293Z"
+}

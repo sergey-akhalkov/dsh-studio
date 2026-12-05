@@ -531,7 +531,7 @@ export async function loadApprovedDefinitions(workspace, options) {
             const installed = shipped.find((entry) => entry.id === id);
             if (installed?.settings.gate !== undefined) {
                 if (parsed.settings.gate !== installed.settings.gate || !preservesGate(installed, parsed)) {
-                    errors.push(`definition "${id}" is refused: the approved local copy drops or weakens the installed definition's declared "${installed.settings.gate}" gate (it must keep the active trigger, its exact match, settings.gate, and the {name} capture); the installed definition is checked again and remains effective only if it passes the same ownership and parity checks; re-save a copy from the installed template and approve it (the retired <name> token cannot be used)`);
+                    errors.push(`definition "${id}" is refused: re-save a copy from the installed template and approve it; the approved local copy drops or weakens the installed definition's declared "${installed.settings.gate}" gate (it must keep the active trigger, its exact match, settings.gate, and the {name} capture); the installed definition is checked again and remains effective only if it passes the same ownership and parity checks (the retired <name> token cannot be used)`);
                     continue;
                 }
             }
@@ -542,7 +542,7 @@ export async function loadApprovedDefinitions(workspace, options) {
             const declaresLegacy = parsed.settings.legacy !== undefined ||
                 parsed.steps.some((step) => step.legacy !== undefined);
             if (installed !== undefined && declaresLegacy && !sameLegacyBinding(installed, parsed)) {
-                errors.push(`definition "${id}" is refused: the approved local copy removes or replaces the installed definition's legacy ownership binding; the installed definition is checked again and remains effective only if it passes the same ownership and parity checks; re-save a copy from the installed template and approve it`);
+                errors.push(`definition "${id}" is refused: re-save a copy from the installed template and approve it; the approved local copy removes or replaces the installed definition's legacy ownership binding; the installed definition is checked again and remains effective only if it passes the same ownership and parity checks`);
                 continue;
             }
             // The override must itself load under the profile's ownership rules;
@@ -550,7 +550,7 @@ export async function loadApprovedDefinitions(workspace, options) {
             if (installed?.settings.gate !== undefined && options.installedLegacy !== undefined) {
                 const resolution = resolveOwnership(parsed, options.installedLegacy, options.enabledLegacy);
                 if (resolution.issues.length > 0) {
-                    errors.push(`definition "${id}" is refused: the approved local copy would not load under the profile's ownership rules (${resolution.issues[0]?.slice(0, 200)}); the installed definition is checked again and remains effective only if it passes the same ownership and parity checks; re-save a copy from the installed template and approve it`);
+                    errors.push(`definition "${id}" is refused: re-save a copy from the installed template and approve it; the approved local copy would not load under the profile's ownership rules (${resolution.issues[0]?.slice(0, 200)}); the installed definition is checked again and remains effective only if it passes the same ownership and parity checks`);
                     continue;
                 }
             }

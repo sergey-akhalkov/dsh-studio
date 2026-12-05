@@ -1,0 +1,16 @@
+{
+  "rule": "task-review",
+  "change": "remove-verification-gate",
+  "scope": "task",
+  "taskId": "00a8d9c9184e1a29",
+  "digest": "22deba79080506fa5f982313d90dbc607677ff4801c80809956101a30716322e",
+  "worktreeDigest": "c0d3eefa1c4698b475cc8a99038facbbf4205e32c0da74863be12c8b2906d0bb",
+  "verdict": "PASS",
+  "findings": [],
+  "target": {
+    "provider": "spawn",
+    "model": "gpt-6.2-astra",
+    "reasoningEffort": "xhigh"
+  },
+  "time": "2026-12-05T17:46:21.952Z"
+}

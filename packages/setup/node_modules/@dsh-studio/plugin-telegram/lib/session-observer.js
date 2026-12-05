@@ -249,7 +249,7 @@ export class SessionObserver {
             // recorded-retry pass never sees it; drive the normal creation path here.
             if (this.options.topics.record(sessionId) === undefined) {
                 void this.options.topics
-                    .ensure(sessionId, this.options.titleFor(sessionId))
+                    .ensure(sessionId, this.options.titleFor(sessionId), undefined, queue[0]?.cutoff)
                     .then((topic) => {
                     const created = topic?.threadId;
                     if (created !== undefined && created !== null)
@@ -492,7 +492,7 @@ export class SessionObserver {
                     this.options.warn?.(`completion refused for ${sessionId}: delivery is suspended`);
                     return;
                 }
-                await this.sendCompletion(sessionId, end.turn, text, title, true);
+                await this.sendCompletion(sessionId, end.turn, text, title, true, false, final?.seq ?? event.seq);
                 return;
             }
             if (end.kind !== 'error')
@@ -513,7 +513,7 @@ export class SessionObserver {
             else {
                 this.decideError(sessionId, end.turn, 'sent');
             }
-            await this.sendCompletion(sessionId, end.turn, text, title, false, true);
+            await this.sendCompletion(sessionId, end.turn, text, title, false, true, event.seq);
         }
         finally {
             this.retireErrorDecision(sessionId, end.turn);
@@ -632,14 +632,14 @@ export class SessionObserver {
         }
     }
     /** Send to the live thread now, or retain one completion until the topic activates. */
-    async sendCompletion(sessionId, turn, text, title, format = false, single = false) {
+    async sendCompletion(sessionId, turn, text, title, format = false, single = false, cutoff) {
         if (this.options.topics.isArchived(sessionId))
             return;
         // A later suspension defers an arrival-eligible completion; an inactive or
         // failed mapping is retained too and may recover before the next drain.
         if (!this.options.outbox.deliveryEnabled ||
             this.options.topics.currentThreadId(sessionId) === undefined) {
-            this.retainCompletion(sessionId, turn, text, title, format, single);
+            this.retainCompletion(sessionId, turn, text, title, format, single, cutoff);
             return;
         }
         try {
@@ -667,7 +667,7 @@ export class SessionObserver {
         // activation or delivery resume.
         if (this.stopped || this.options.topics.isArchived(sessionId))
             return;
-        this.retainCompletion(sessionId, turn, text, title, format, single);
+        this.retainCompletion(sessionId, turn, text, title, format, single, cutoff);
     }
     /** Forward one assistant text message, at most once per message identity. */
     async forwardAssistantText(sessionId, message) {
@@ -845,12 +845,12 @@ export class SessionObserver {
      * flushes it, so a mapping left `creating` by a reload or a failed retry still
      * delivers. The queue drains in turn order once the topic is active.
      */
-    retainCompletion(sessionId, turn, text, title, format = false, single = false) {
+    retainCompletion(sessionId, turn, text, title, format = false, single = false, cutoff) {
         if (this.options.topics.isArchived(sessionId))
             return;
         const queue = this.pendingCompletions.get(sessionId) ?? [];
         const existing = queue.findIndex((entry) => entry.turn === turn);
-        const entry = { turn, text, format, single };
+        const entry = { turn, text, format, single, ...(cutoff === undefined ? {} : { cutoff }) };
         if (existing >= 0)
             queue[existing] = entry;
         else
@@ -858,7 +858,7 @@ export class SessionObserver {
         queue.sort((left, right) => left.turn - right.turn);
         this.pendingCompletions.set(sessionId, queue);
         void this.options.topics
-            .ensure(sessionId, title)
+            .ensure(sessionId, title, undefined, cutoff)
             .then((topic) => {
             if (topic?.threadId !== undefined && topic.threadId !== null) {
                 this.flushCompletion(sessionId, topic.threadId);

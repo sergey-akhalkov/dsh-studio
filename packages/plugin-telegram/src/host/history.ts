@@ -69,7 +69,7 @@ export class HistorySource implements HistorySourceLike {
 }
 
 /** The latest event sequence plus one; an empty log has cutoff zero. */
-function cutoffOf(events: readonly SessionEventLike[]): number {
+export function cutoffOf(events: readonly SessionEventLike[]): number {
   let latest = -1
   for (const event of events) {
     if (typeof event.seq === 'number' && event.seq > latest) latest = event.seq

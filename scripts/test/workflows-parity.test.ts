@@ -507,6 +507,10 @@ describe('retirement parity report', { timeout: 180_000 }, () => {
       id: 'verify-with-incompatible-evidence',
       gate: 'verification' as const,
       legacy: { decision: 'allow' as const, reason: 'legacy allows the successful check' },
+      legacyCheck: async () => ({
+        decision: 'allow' as const,
+        reason: 'legacy allows the successful check',
+      }),
       workflow: async (): Promise<{ decision: 'allow' | 'refuse'; reason: string }> => {
         const step = rewordedEvidence.steps.find((entry) => entry.id === 'check')
         if (step?.evidence === undefined) throw new Error('check evidence missing')
@@ -548,6 +552,10 @@ describe('retirement parity report', { timeout: 180_000 }, () => {
       id: 'verify-without-blocking-close',
       gate: 'verification' as const,
       legacy: { decision: 'refuse' as const, reason: 'legacy refuses the unverified close' },
+      legacyCheck: async () => ({
+        decision: 'refuse' as const,
+        reason: 'legacy refuses the unverified close',
+      }),
       workflow: (): Promise<{ decision: 'allow' | 'refuse'; reason: string }> => {
         const outcome = evaluateTurnClose({
           run: createRun({

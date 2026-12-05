@@ -3985,6 +3985,19 @@ describe('history cutoff and import', () => {
     expect(harness.telegram.sent).toHaveLength(1)
   })
 
+  it('records the final answer cutoff when a completion first creates the topic', async () => {
+    const harness = createHarness()
+    const session = harness.sessions.add(new FakeSession('session-a'))
+    const answer = assistant(1, 'final answer', 1)
+    const end = turnEnd(1, 'completed', undefined, 2)
+    session.push(answer, end)
+    harness.observer.observe(session, end)
+    await harness.observer.idle()
+    await harness.outbox.idle()
+    expect(harness.telegram.sent.map((message) => message.text)).toEqual(['final answer'])
+    expect(harness.state.state.topics['session-a']?.historyCutoffSeq).toBe(1)
+  })
+
   it('sends nothing when the combined import claim cannot be written', async () => {
     const harness = createHarness()
     const session = harness.sessions.add(new FakeSession('session-a'))

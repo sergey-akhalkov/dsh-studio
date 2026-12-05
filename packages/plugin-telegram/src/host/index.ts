@@ -7,7 +7,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import { ApprovalBroker } from './approvals.js'
 import { Bridge } from './bridge.js'
 import { type Config, defaultStatePath, resolveConfig } from './config.js'
-import { HistorySource } from './history.js'
+import { cutoffOf, HistorySource } from './history.js'
 import { isAbsentSessionError, Journal } from './journal.js'
 import { Outbox } from './outbox.js'
 import { QuestionBroker } from './questions.js'
@@ -267,8 +267,13 @@ export function apply(ctx: Context, config: Config = {}): void {
   const eligible = (): boolean => state.isDeliveryEnabled() && boundToConfigured()
   const ensureTopic = async (sessionId: string) => {
     let topic: Awaited<ReturnType<TopicManager['ensure']>>
+    // A question or approval can create the first topic mid-turn; record the
+    // live journal position so the topic never looks like a pre-change one with
+    // no cutoff, which would permanently disable its history import.
+    const live = sessions.get(sessionId)
+    const cutoff = live === undefined ? undefined : cutoffOf(live.snapshotEvents())
     try {
-      topic = await topics.ensure(sessionId, titleFor(sessionId))
+      topic = await topics.ensure(sessionId, titleFor(sessionId), undefined, cutoff)
     } catch {
       // A storage failure while creating an eligible topic is an outage, not an
       // excluded destination.

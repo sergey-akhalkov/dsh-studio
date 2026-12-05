@@ -32,7 +32,7 @@ export class HistorySource {
     }
 }
 /** The latest event sequence plus one; an empty log has cutoff zero. */
-function cutoffOf(events) {
+export function cutoffOf(events) {
     let latest = -1;
     for (const event of events) {
         if (typeof event.seq === 'number' && event.seq > latest)
