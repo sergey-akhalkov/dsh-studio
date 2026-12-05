@@ -823,8 +823,8 @@ While an installed legacy plugin owns a behavior, a step that covers it SHALL de
 
 #### Scenario: Step-level defer
 
-- **WHEN** a definition is `own` but its `verify` step is `defer` to the legacy verification gate
-- **THEN** the workflow reads that gate's record and the legacy gate is the only steer for the verification
+- **WHEN** a local definition is `own` but one of its steps declares `ownership: defer` to an installed and enabled legacy source
+- **THEN** the workflow reads that source's record and the legacy gate is the only steer for the behavior
 
 #### Scenario: Shipped intake composes with the strict review rule
 
@@ -1376,16 +1376,20 @@ The editor MUST NOT execute definition code, MUST use JSONLogic for conditions, 
 
 A legacy gate behavior SHALL move to a workflow `own` definition only after a release-bound parity
 report passes. The report SHALL be a tracked asset at `assets/parity/retire-legacy-gates.json`, replay
-legacy scenarios in shadow, and include the covered template hashes. The replay SHALL run from a retained
-executable baseline in the workflows test package that imports no deleted plugin code; a baseline change
-MUST regenerate the report before `--check` passes again. `pnpm workflows:parity --check` MUST fail on a
-missing, stale, or mismatched report or a missing baseline evaluator; a fresh installation SHALL load the
-shipped report and `own` definitions. The `integration-review` is now a required review, so the legacy
-soft integration scenario SHALL NOT be replayed and its parity entry SHALL be removed from the report;
-the removal is a declared, documented difference and MUST NOT count as a parity mismatch. The remaining
-scenarios, the report, and the template hashes SHALL be regenerated together. After the delegation plugin
-is removed, a failing parity report is remedied by fixing the report, the retained baseline, or the
-definition; no legacy switch is available to re-enable.
+legacy scenarios in shadow, and include the covered template hashes. The legacy side of each retained
+case SHALL come from a retained executable baseline in the workflows test package that imports no
+deleted plugin code. The verification cases MAY use their recorded decisions, which SHALL live in that
+baseline; the workflow side SHALL still execute. The baseline fingerprint SHALL cover those decisions,
+so editing a frozen decision and its matching workflow outcome SHALL still make the tracked report
+stale. A baseline change MUST regenerate the report before `--check` passes again.
+`pnpm workflows:parity --check` MUST fail on a missing, stale, or mismatched report or a missing
+baseline evaluator; a fresh installation SHALL load the shipped report and `own` definitions. The
+`integration-review` is now a required review, so the legacy soft integration scenario SHALL NOT be
+replayed and its parity entry SHALL be removed from the report; the removal is a declared, documented
+difference and MUST NOT count as a parity mismatch. The remaining scenarios, the report, and the
+template hashes SHALL be regenerated together. After the delegation plugin is removed, a failing parity
+report is remedied by fixing the report, the retained baseline, or the definition; no legacy switch is
+available to re-enable.
 
 #### Scenario: Parity passes
 
@@ -1436,6 +1440,11 @@ definition; no legacy switch is available to re-enable.
 
 - **WHEN** the delegation plugin is absent and every retained scenario still matches the retained executable baseline
 - **THEN** `pnpm workflows:parity --check` passes and the `own` definitions load
+
+#### Scenario: Verification cases outlive the runtime
+
+- **WHEN** the verification plugin is absent and its cases keep the recorded legacy decisions in the retained baseline
+- **THEN** the workflow side still executes, `pnpm workflows:parity --check` passes, and the `verify` definition loads
 
 #### Scenario: Edited baseline is stale
 
@@ -1771,13 +1780,7 @@ When the session's tick completes the change's task list, the owned task-review 
 
 ### Requirement: Owned verification
 
-The `verify` definition SHALL reproduce the verification gate: after a code-writing turn,
-it SHALL require a foreground zero-exit result for the configured commands after the last
-write, and refuse the close until that result exists. The definition MUST NOT execute the
-command; the agent runs it. In the migrated setup, the legacy `verification-gate` row MUST
-be disabled and MUST NOT steer. A profile that configures an empty `commands` list SHALL keep
-the definition inert: the step records `no-command` evidence and the turn close is allowed
-without a verification steer.
+The `verify` definition SHALL be the only verification gate: after a code-writing turn, it SHALL require a foreground zero-exit result for the configured commands after the last write, and refuse the close until that result exists. The definition MUST NOT execute the command; the agent runs it. A profile that configures an empty `commands` list SHALL keep the definition inert: the step records `no-command` evidence and the turn close is allowed without a verification steer.
 
 #### Scenario: Check is required
 
@@ -1791,14 +1794,18 @@ without a verification steer.
 
 #### Scenario: Legacy row is silent
 
-- **WHEN** the verification-gate row is disabled
-- **THEN** it produces no steer and the workflow is the only gate
+- **WHEN** a setup profile still carries an orphaned `dsh-studio-verification-gate` or `dsh-setup-verification-gate` row override
+- **THEN** the override mounts no row, produces no steer, and `verify` is the only verification gate
+
+#### Scenario: Standalone bundle is migrated
+
+- **WHEN** a profile selected the standalone `@dsh-studio/plugin-verification-gate` bundle with a configured command and cap
+- **THEN** removing the bundle selection and dependency and moving the command and cap to `dsh-studio-workflows` leaves `verify` as the only gate, and the configured command still blocks an unchecked close
 
 #### Scenario: No configured command keeps it inert
 
 - **WHEN** a profile configures `verify.commands` as an empty list and a turn writes code
-- **THEN** the step records `no-command` evidence, the close is allowed, and no verification
-  steer is added
+- **THEN** the step records `no-command` evidence, the close is allowed, and no verification steer is added
 
 ### Requirement: Profile settings parity
 
@@ -1996,18 +2003,31 @@ A local definition that shadows an installed definition MUST NOT remove or weake
 ### Requirement: Installed definitions
 
 The engine SHALL ship the built-in process definitions: `task-review`, `spec-review`,
-`integration-review`, `retro`, and `verify`. The three review definitions declare `own` and carry no
-legacy source. `retro` and `verify` keep their surviving legacy source references (`goal-continuity`
-`work_checkpoint` and `verification-gate`) and the per-signal ownership check that refuses them while
-that source is enabled. `change-intake` SHALL be contributed by `@dsh-studio/plugin-openspec`. The
-review definitions are the built-in process, not product-specific content: a new product-specific
-definition MUST NOT be added without its own delta, and a contributed definition MUST run from the
-generic schema and MUST NOT require a new id-specific engine behavior.
+`integration-review`, `retro`, and `verify`. The three review definitions and `verify` declare `own` and
+carry no legacy source. `retro` keeps its surviving `goal-continuity` `work_checkpoint` source reference
+and the per-signal ownership check that refuses it while that source is enabled. When an approved local
+copy of a shipped definition is refused by the ownership or parity rules, the engine SHALL keep the
+shipped definition effective only when the shipped definition itself passes the ownership and parity
+rules; otherwise both are refused. The refusal SHALL name the reapproval remedy. `change-intake`
+SHALL be contributed by `@dsh-studio/plugin-openspec`. The review definitions are the built-in process,
+not product-specific content: a new product-specific definition MUST NOT be added without its own
+delta, and a contributed definition MUST run from the generic schema and MUST NOT require a new
+id-specific engine behavior.
 
 #### Scenario: Engine-shipped exceptions
 
 - **WHEN** a fresh installation loads the engine definitions
-- **THEN** `task-review`, `spec-review`, `integration-review`, `retro`, and `verify` load with their `own` ownership, and `retro` and `verify` keep their surviving legacy source references
+- **THEN** `task-review`, `spec-review`, `integration-review`, `retro`, and `verify` load with their `own` ownership, the review definitions and `verify` carry no legacy source, and `retro` keeps its surviving `goal-continuity` source reference
+
+#### Scenario: Refused local override keeps the certified shipped gate
+
+- **WHEN** an approved local `verify` copy fails the ownership or parity rules and the shipped `verify` definition passes the same rules
+- **THEN** the shipped `verify` definition remains effective, a configured command still blocks an unchecked close, and the refusal names the reapproval remedy
+
+#### Scenario: Missing or failed report blocks the fallback
+
+- **WHEN** an approved local `verify` copy fails parity and the shipped `verify` definition is also refused by a missing or failed report
+- **THEN** neither definition loads and the refusal names the report and the reapproval remedy
 
 #### Scenario: Contributed intake loads
 
@@ -3595,28 +3615,17 @@ but the shipped default MUST NOT be the weaker model and MUST NOT name a removed
 - **WHEN** a profile overrides `reviewers.codex`
 - **THEN** its provider, route, model, and effort replace the shipped values for that reviewer
 
-### Requirement: Surviving legacy ownership
+### Requirement: Surviving checkpoint ownership
 
 Legacy ownership SHALL be resolved per declared signal, not per provider. An `own` definition or step
 MUST be refused while its matching legacy signal is enabled; a `defer` definition or step MUST be refused
-unless that signal is enabled. The surviving sources are the checkpoint signal (`retro` to
-`goal-continuity` `work_checkpoint`, following `checkpoint.automation`) and verification (`verify` to the
-`verification-gate` row, following its row configuration and command).
+unless that signal is enabled. The surviving source is the checkpoint signal: `retro` to `goal-continuity`
+`work_checkpoint`, following `checkpoint.automation`.
 
 #### Scenario: Defer with the checkpoint switch off is refused
 
 - **WHEN** `retro` is `defer` and `checkpoint.automation` is false
 - **THEN** the definition is refused and neither owner is silently left enforcing the checkpoint
-
-#### Scenario: Defer with the verification row disabled is refused
-
-- **WHEN** a `verify` definition is `defer` and the verification-gate row is disabled
-- **THEN** the definition is refused and neither owner is silently left enforcing verification
-
-#### Scenario: Defer with an inert verification row is refused
-
-- **WHEN** a `verify` definition is `defer` and the verification-gate row is active but has no configured command
-- **THEN** the definition is refused because the row would not steer
 
 #### Scenario: Enabled defer loads
 
@@ -3635,8 +3644,8 @@ unless that signal is enabled. The surviving sources are the checkpoint signal (
 
 #### Scenario: Rollback
 
-- **WHEN** the owner re-enables the surviving legacy signal and flips the definition back to `defer`
-- **THEN** the legacy signal steers again and the workflow adds no second steer
+- **WHEN** the owner re-enables `checkpoint.automation` and flips `retro` back to `defer`
+- **THEN** the checkpoint signal steers again and the workflow adds no second steer
 
 ### Requirement: Lane review unit
 

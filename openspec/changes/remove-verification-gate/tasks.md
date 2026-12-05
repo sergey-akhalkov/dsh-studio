@@ -21,7 +21,7 @@ Owns `packages/plugin-verification-gate/**`, `packages/plugin-workflows/{src/hos
 - [x] 2.3 Run `pnpm gen` after the report; verify the setup manifest, patch, vendor tree, and vendored parity report carry no removed package or row and do carry the new report; run `pnpm gen:check`.
 - [ ] 2.4 Run the repository-wide checks after the generated output exists: `rg` for the removed package and row ids (no live reference), `pnpm check`, `pnpm gen:check`, `pnpm validate:repo`, `pnpm validate:composition`, `pnpm validate:installer`, and `pnpm build && git diff --exit-code`; verify every command exits 0.
 - [ ] 2.5 Run the post-removal acceptance. In the setup profile, the orphaned row override is ignored and no such row mounts. In the standalone profile from 1.1, remove the bundle selection and dependency, select the workflows or setup bundle, move the configured command and cap to `dsh-studio-workflows`, and verify only the workflow steers and the configured command still blocks an unchecked close. Record the transcripts.
-- [ ] 2.6 Sync the delta into `openspec/specs/workflows/spec.md`, run `openspec validate remove-verification-gate --strict`, and verify the main spec carries the conditional fallback scenarios, the standalone migration scenario, the checkpoint-only ownership requirement, and the baseline-fingerprint sentence.
+- [x] 2.6 Sync the delta into `openspec/specs/workflows/spec.md`, run `openspec validate remove-verification-gate --strict`, and verify the main spec carries the conditional fallback scenarios, the standalone migration scenario, the checkpoint-only ownership requirement, and the baseline-fingerprint sentence.
 
 ## Workflow follow-up
 
