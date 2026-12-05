@@ -318,15 +318,12 @@ describe('packaged-host acceptance', () => {
       expect(topics).toHaveLength(1)
       expect(topics[0]?.body.chat_id).toBe(-100)
       await waitFor(() => server.calls.some((call) => call.method === 'setMyCommands'))
-      const menu = server.calls.find((call) => call.method === 'setMyCommands')
+      const menus = server.calls.filter((call) => call.method === 'setMyCommands')
+      expect(menus).toHaveLength(1)
+      const menu = menus[0]
       expect(menu?.body.scope).toEqual({ type: 'chat', chat_id: -100 })
       const commands = menu?.body.commands as { command: string }[]
-      expect(commands.map((entry) => entry.command)).toEqual([
-        'start',
-        'sessions',
-        'stop',
-        'new',
-      ])
+      expect(commands.map((entry) => entry.command)).toEqual(['start', 'sessions', 'stop', 'new'])
     } finally {
       for (const disposer of host.disposers) disposer()
       await server.close()

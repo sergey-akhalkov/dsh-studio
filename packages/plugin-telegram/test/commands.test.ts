@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { BOT_COMMANDS } from '../src/host/bridge.js'
 import { classifyMessage, SERVED_COMMANDS } from '../src/host/router.js'
 import { TelegramError } from '../src/host/telegram-client.js'
-import { createHarness, FakeSession, messageUpdate } from './support/fakes.js'
+import { createHarness, FakeSession, messageUpdate, quietLogger } from './support/fakes.js'
 
 describe('telegram command menu', () => {
   it('publishes the served menu once after the audience verifies', async () => {
@@ -16,9 +16,12 @@ describe('telegram command menu', () => {
   })
 
   it('publishes nothing before a binding is verified', async () => {
-    const harness = createHarness({ bind: false })
-    await harness.bridge.start()
-    expect(harness.telegram.publishedCommands).toHaveLength(0)
+    const unbound = createHarness({ bind: false })
+    await unbound.bridge.start()
+    expect(unbound.telegram.publishedCommands).toHaveLength(0)
+    const foreign = createHarness({ boundChatId: -200 })
+    await foreign.bridge.start()
+    expect(foreign.telegram.publishedCommands).toHaveLength(0)
   })
 
   it('maps every served command name to its router action', async () => {
@@ -52,13 +55,19 @@ describe('telegram command menu', () => {
   })
 
   it('retries a plain publication failure on the next verification', async () => {
-    const harness = createHarness()
+    const warnings: string[] = []
+    const harness = createHarness({
+      logger: { ...quietLogger, warn: (message) => warnings.push(message) },
+    })
     harness.telegram.setMyCommandsErrors.push(new TelegramError('server', 'setMyCommands: 500'))
     await harness.bridge.start()
     expect(harness.telegram.publishedCommands).toHaveLength(0)
     expect(harness.state.isDeliveryEnabled()).toBe(true)
+    expect(warnings).toHaveLength(1)
+    expect(warnings[0]).toContain('command menu not published')
     await harness.bridge.verifyAudience()
     expect(harness.telegram.publishedCommands).toHaveLength(1)
+    expect(warnings).toHaveLength(1)
   })
 
   it('waits for the retry deadline after a rate-limited publication', async () => {

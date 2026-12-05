@@ -141,10 +141,7 @@ export class FakeTelegram {
     })
   }
 
-  setMyCommands(
-    commands: readonly TelegramBotCommand[],
-    chatId: number,
-  ): Promise<boolean> {
+  setMyCommands(commands: readonly TelegramBotCommand[], chatId: number): Promise<boolean> {
     const error = this.setMyCommandsErrors.shift()
     if (error !== undefined) return Promise.reject(error)
     this.publishedCommands.push({ chatId, commands })
@@ -601,6 +598,7 @@ export function createHarness(
     readonly startPolling?: boolean
     readonly sleep?: (ms: number) => Promise<void>
     readonly sessionExists?: (sessionId: string) => Promise<boolean>
+    readonly logger?: BridgeLogger
   } = {},
 ): Harness {
   const ownerId = options.ownerId ?? 42
@@ -838,7 +836,7 @@ export function createHarness(
     workspaceRegistry: workspace,
     sessionQuery,
     history,
-    logger: quietLogger,
+    logger: options.logger ?? quietLogger,
     now: clock.now,
     ...(options.sleep === undefined ? { sleep: clock.sleep } : { sleep: options.sleep }),
     startPolling: options.startPolling ?? false,
