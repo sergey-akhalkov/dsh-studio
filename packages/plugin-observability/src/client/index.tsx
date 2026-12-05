@@ -442,6 +442,7 @@ export const EN: Record<string, string> = {
   'errors.scope.plugin': 'Plugin-owned',
   'errors.scope.none': 'Unattributed',
   'errors.sorted': 'Last seen ↓',
+  'errors.bounded': 'Showing the newest',
   'errors.table.label': 'Exception groups',
   'errors.column.exception': 'Exception',
   'errors.column.plugin': 'Plugin',

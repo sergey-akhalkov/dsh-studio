@@ -1,6 +1,6 @@
 import { matchesOwnedTool } from './builtins.js';
 /** Every accepted range, in selector order. */
-export const RANGES = ['session', 'day', 'week', 'month'];
+export const RANGES = ['session', 'day', 'week', 'month', 'all'];
 /** Whether a value is one of the accepted ranges. */
 export function isRange(value) {
     return typeof value === 'string' && RANGES.includes(value);
@@ -38,6 +38,20 @@ export function rangeWindow(range, now, turns) {
         }
         buckets.push({ label: 'Outside turn', from: 0, to: 0 });
         return { range, from: 0, to: 0, buckets };
+    }
+    if (range === 'all') {
+        // All-time window: every recorded instant lies in [0, now], split into 30
+        // equal buckets. No baseline exists for it.
+        const end = now + 1;
+        const buckets = Array.from({ length: 30 }, (_unused, index) => {
+            const from = Math.floor((index * end) / 30);
+            return {
+                label: monthDayLabel(from),
+                from,
+                to: index === 29 ? end : Math.floor(((index + 1) * end) / 30),
+            };
+        });
+        return { range, from: 0, to: end, buckets };
     }
     if (range === 'day') {
         const from = startOfLocalHour(now) - 23 * HOUR_MS;

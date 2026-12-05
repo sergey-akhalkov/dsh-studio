@@ -82,7 +82,7 @@ window.__ModuleLoader__.load({
       apply: () => apply,
       categoryBand: () => categoryBand,
       chartWidth: () => chartWidth,
-      copyText: () => copyText2,
+      copyText: () => copyText,
       counted: () => counted,
       durationText: () => durationText,
       failureCopyText: () => failureCopyText,
@@ -227,7 +227,7 @@ window.__ModuleLoader__.load({
       const boundary = MAX_FIX_PROMPT_CHARS - t("fix.truncated").length - 1;
       return `${text.slice(0, Math.max(0, boundary))}\u2026${t("fix.truncated")}`;
     }
-    function copyText2(text) {
+    function copyText(text) {
       const clipboard = typeof navigator === "undefined" ? void 0 : navigator.clipboard;
       if (clipboard === void 0) return;
       void clipboard.writeText(text).catch(() => {
@@ -407,7 +407,7 @@ window.__ModuleLoader__.load({
           {
             type: "button",
             className: "dsh-obs-btn",
-            onClick: () => copyText2(groupCopyText(group, t)),
+            onClick: () => copyText(groupCopyText(group, t)),
             children: t("detail.copy")
           }
         ),
@@ -423,14 +423,14 @@ window.__ModuleLoader__.load({
       t,
       onOpenPlugins
     }) {
-      const groups = report.failureGroups;
-      const errors = groups.filter((group) => group.severity !== "turn cut").reduce((sum, group) => sum + group.events, 0);
+      const groupCount = report.failureGroupTotals.groups;
+      const errors = report.failureTotals.total - report.failureTotals.turnCuts;
       return /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("section", { className: "dsh-obs-verdict", role: "status", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("strong", { children: counted(groups.length, t("errors.verdict.group"), t("errors.verdict.groups")) }),
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("strong", { children: counted(groupCount, t("errors.verdict.group"), t("errors.verdict.groups")) }),
         /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { className: "dsh-obs-sep", children: "\xB7" }),
         /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { children: `${counted(errors, t("errors.verdict.error"), t("errors.verdict.errors"))} ${t("errors.verdict.in")} ${counted(report.failureGroupTotals.sessions, t("errors.verdict.session"))}` }),
         /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { className: "dsh-obs-sep", children: "\xB7" }),
-        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { children: `${String(report.failureGroupTotals.fullyRecovered)} ${t("errors.verdict.of")} ${String(groups.length)} ${t("errors.verdict.recovered")}` }),
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { children: `${String(report.failureGroupTotals.fullyRecovered)} ${t("errors.verdict.of")} ${String(groupCount)} ${t("errors.verdict.recovered")}` }),
         /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("button", { type: "button", className: "dsh-obs-link", onClick: onOpenPlugins, children: t("errors.verdict.back") })
       ] });
     }
@@ -633,6 +633,7 @@ window.__ModuleLoader__.load({
           ),
           /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { className: "dsh-obs-sort", children: t("errors.sorted") })
         ] }),
+        report.failureGroupTotals.groups > report.failureGroups.length ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("p", { className: "dsh-obs-muted", children: `${t("errors.bounded")} ${String(report.failureGroups.length)} ${t("errors.verdict.of")} ${String(report.failureGroupTotals.groups)}` }) : null,
         groups.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("p", { className: "dsh-obs-empty", children: t("errors.empty") }) : visible.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("p", { className: "dsh-obs-empty", children: t("errors.filteredEmpty") }) : /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: "dsh-obs-split", children: [
           /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "dsh-obs-card", children: /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("table", { className: "dsh-obs-table", "aria-label": t("errors.table.label"), children: [
             /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("thead", { children: /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("tr", { children: [
@@ -2226,7 +2227,7 @@ window.__ModuleLoader__.load({
     };
     function PluginStatusPill({ row, t }) {
       if (row.group === "guidance") {
-        return /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("span", { className: "dsh-obs-pill", "data-status": "guidance", "data-readiness": row.readiness, children: row.readiness === void 0 ? t("status.guidance") : t(READINESS_KEYS[row.readiness]) });
+        return /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("span", { className: "dsh-obs-pill", "data-status": "guidance", "data-readiness": row.readiness, children: row.readiness === void 0 ? t("status.guidance") : t(READINESS_KEYS[row.readiness] ?? "status.guidance") });
       }
       return /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("span", { className: "dsh-obs-pill", "data-status": row.status, children: t(STATUS_KEYS[row.status]) });
     }
@@ -2557,7 +2558,7 @@ window.__ModuleLoader__.load({
             /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("h3", { children: `${t("plugins.guidance.title")} \xB7 ${String(guidance.length)}` }),
             /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("span", { children: t("plugins.guidance.sub") })
           ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("div", { className: "dsh-obs-tags", children: guidance.map((row) => /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("span", { className: "dsh-obs-tag", "data-readiness": row.readiness, children: `${row.label} \xB7 ${row.readiness === void 0 ? t("status.guidance") : t(READINESS_KEYS[row.readiness])}` }, row.id)) }),
+          /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("div", { className: "dsh-obs-tags", children: guidance.map((row) => /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("span", { className: "dsh-obs-tag", "data-readiness": row.readiness, children: `${row.label} \xB7 ${row.readiness === void 0 ? t("status.guidance") : t(READINESS_KEYS[row.readiness] ?? "status.guidance")}` }, row.id)) }),
           /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("p", { children: t("plugins.guidance.note") })
         ] }) : null,
         report.pluginListStatus === "unavailable" ? /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("p", { className: "dsh-obs-foot-card dsh-obs-muted", children: t("plugins.unavailable") }) : /* @__PURE__ */ (0, import_jsx_runtime4.jsxs)("section", { className: "dsh-obs-foot-card", "aria-label": t("plugins.notInstrumented.title"), children: [
@@ -2950,6 +2951,7 @@ window.__ModuleLoader__.load({
       "errors.scope.plugin": "Plugin-owned",
       "errors.scope.none": "Unattributed",
       "errors.sorted": "Last seen \u2193",
+      "errors.bounded": "Showing the newest",
       "errors.table.label": "Exception groups",
       "errors.column.exception": "Exception",
       "errors.column.plugin": "Plugin",

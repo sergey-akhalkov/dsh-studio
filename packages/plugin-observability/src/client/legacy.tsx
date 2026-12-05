@@ -11,9 +11,11 @@ import type {
   Report,
   ReportRow,
   Scorecard,
+  ToolOutcome,
 } from '../host/report.js'
 import {
   categoryBand,
+  copyText,
   counted,
   ERRORS_PANEL_ID,
   formatTime,
@@ -33,10 +35,6 @@ export const EPISODE_TABLE_LIMIT = 200
 // shortcut: the report carries no configured minEpisodes; 10 matches the shipped default,
 // upgrade once the report exposes the configured minimum.
 export const MIN_EPISODES = 10
-
-/** A short-lived client cache: switching tabs shows the last report at once. */
-const _REPORT_CACHE_MS = 30_000
-const _reportCache = new Map<string, { at: number; report: Report }>()
 
 const SUB_VIEW_KEYS: Record<SubView, string> = {
   overview: 'tab.overview',

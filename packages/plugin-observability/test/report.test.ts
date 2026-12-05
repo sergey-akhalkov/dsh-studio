@@ -1331,6 +1331,27 @@ describe('plugin and failure report fields', () => {
     )
   })
 
+  it('keeps whole-window group counts when the rendered group list is bounded', () => {
+    const events: SessionEvent[] = [event('turn/start', { turn: 1 }, NOW - 10 * MINUTE)]
+    for (let index = 0; index < 101; index += 1) {
+      events.push(
+        ...failedEdit(`c${String(index)}`, NOW - 9 * MINUTE + index * 100, {
+          code: `E_${String(index)}`,
+        }),
+      )
+    }
+    const report = buildReport({
+      range: 'session',
+      now: NOW,
+      records: extractRecords('session-1', events),
+      configured: [],
+      registry: new Set(),
+    })
+    expect(report.failureGroups).toHaveLength(100)
+    expect(report.failureGroupTotals.groups).toBe(101)
+    expect(report.failureTotals.total).toBe(101)
+  })
+
   it('redacts and bounds the message and the arguments excerpt', () => {
     const secretMessage = 'token=SUPERSECRETVALUE'
     const arguments_ = JSON.stringify({

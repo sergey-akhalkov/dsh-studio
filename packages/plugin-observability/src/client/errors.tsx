@@ -25,22 +25,18 @@ export function ErrorsVerdict({
   t: Translate
   onOpenPlugins: () => void
 }): ReactNode {
-  const groups = report.failureGroups
-  const errors = groups
-    .filter((group) => group.severity !== 'turn cut')
-    .reduce((sum, group) => sum + group.events, 0)
+  const groupCount = report.failureGroupTotals.groups
+  const errors = report.failureTotals.total - report.failureTotals.turnCuts
   return (
     <section className="dsh-obs-verdict" role="status">
-      <strong>
-        {counted(groups.length, t('errors.verdict.group'), t('errors.verdict.groups'))}
-      </strong>
+      <strong>{counted(groupCount, t('errors.verdict.group'), t('errors.verdict.groups'))}</strong>
       <span className="dsh-obs-sep">·</span>
       <span>
         {`${counted(errors, t('errors.verdict.error'), t('errors.verdict.errors'))} ${t('errors.verdict.in')} ${counted(report.failureGroupTotals.sessions, t('errors.verdict.session'))}`}
       </span>
       <span className="dsh-obs-sep">·</span>
       <span>
-        {`${String(report.failureGroupTotals.fullyRecovered)} ${t('errors.verdict.of')} ${String(groups.length)} ${t('errors.verdict.recovered')}`}
+        {`${String(report.failureGroupTotals.fullyRecovered)} ${t('errors.verdict.of')} ${String(groupCount)} ${t('errors.verdict.recovered')}`}
       </span>
       <button type="button" className="dsh-obs-link" onClick={onOpenPlugins}>
         {t('errors.verdict.back')}
@@ -295,6 +291,11 @@ export function ErrorsView({
         </button>
         <span className="dsh-obs-sort">{t('errors.sorted')}</span>
       </div>
+      {report.failureGroupTotals.groups > report.failureGroups.length ? (
+        <p className="dsh-obs-muted">
+          {`${t('errors.bounded')} ${String(report.failureGroups.length)} ${t('errors.verdict.of')} ${String(report.failureGroupTotals.groups)}`}
+        </p>
+      ) : null}
       {groups.length === 0 ? (
         <p className="dsh-obs-empty">{t('errors.empty')}</p>
       ) : visible.length === 0 ? (

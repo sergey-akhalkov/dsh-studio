@@ -1013,6 +1013,11 @@ describe('all range and installed plugin route', () => {
         listCalls += 1
         return base.listSessions()
       },
+      // A measurable corpus: the cached repeat must not pay this delay again.
+      async listEvents(id) {
+        await new Promise((resolve) => setTimeout(resolve, 5))
+        return base.listEvents(id)
+      },
     }
     const test = harness({ query })
     const firstStarted = performance.now()
@@ -1033,7 +1038,8 @@ describe('all range and installed plugin route', () => {
     expect(second.status).toBe(200)
     // The 10-second report cache answers the repeat without a corpus read.
     expect(listCalls).toBe(1)
-    expect(secondMs).toBeLessThanOrEqual(firstMs)
+    expect(firstMs).toBeGreaterThanOrEqual(4)
+    expect(secondMs).toBeLessThan(firstMs)
     expect(second.json()).toEqual(first.json())
     // Measurable evidence for the apply report.
     console.log(

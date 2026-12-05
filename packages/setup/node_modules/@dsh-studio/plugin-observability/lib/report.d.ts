@@ -4,6 +4,7 @@ import type { EpisodeCheckpoints, EpisodeGoals, EpisodeInterval, EpisodeOutcome 
 import type { Finding } from './findings.js';
 import type { Hypothesis, HypothesisResult, MetricValues } from './hypotheses.js';
 import type { AutonomySummary, CostSummary, DataQuality, PlanSummary, QualitySummary, SpeedSummary, SubagentSummary, Window } from './metrics.js';
+import type { InstalledPluginRead } from './plugins.js';
 import type { ProcessSummary, ProcessTimelineData } from './process.js';
 import type { SessionMeta, TokenUsage, TraceRecord } from './records.js';
 import type { Row } from './rows.js';
@@ -48,6 +49,108 @@ export interface FailureTotals {
     readonly turnCuts: number;
     readonly toolFailures: number;
     readonly recovered: number;
+}
+/** The status words a Plugins-tab row can carry. */
+export type PluginStatus = RowStatus | 'guidance' | 'not instrumented' | 'not installed';
+/** Whether the Host could enumerate the installed plugin set. */
+export type PluginListStatus = 'available' | 'unavailable';
+/** One recorded event in a failure trace; metadata only, never message text. */
+export interface FailureTraceEvent {
+    readonly time: number;
+    readonly eventType: string;
+    readonly turn?: number;
+    readonly step?: number;
+    readonly tool?: string;
+    readonly callId?: string;
+    readonly command?: string;
+    /** The trace marks the failed event. */
+    readonly failed?: true;
+    /** A successful result or completed turn near the failure. */
+    readonly ok?: true;
+    readonly turnEnd?: string;
+    readonly errorName?: string;
+    readonly errorCode?: string;
+}
+/** The newest occurrence of one failure group, bounded and redacted. */
+export interface FailureOccurrence {
+    readonly sessionId: string;
+    readonly sessionTitle?: string;
+    readonly seq: number;
+    readonly time: number;
+    readonly turn?: number;
+    readonly step?: number;
+    readonly tool?: string;
+    readonly callId?: string;
+    /** Time from the failed call to its result; absent when the call is unknown. */
+    readonly durationMs?: number;
+    readonly recovered: boolean;
+    /** Redacted, bounded tool-result text; absent when the log records none. */
+    readonly message?: string;
+    /** Redacted, bounded arguments of the failed call; absent without a call. */
+    readonly argumentsExcerpt?: string;
+    /** At most eight recorded events around the failure, ordered by time. */
+    readonly trace: readonly FailureTraceEvent[];
+    /** Whether the message or excerpt hit its bound. */
+    readonly truncated?: true;
+}
+/** One session a failure group was seen in, bounded for the occurrence list. */
+export interface FailureSession {
+    readonly sessionId: string;
+    readonly sessionTitle?: string;
+    readonly events: number;
+    readonly lastSeen: number;
+}
+/** One grouped exception: one row per owner, severity, and error identity. */
+export interface FailureGroup {
+    readonly id: string;
+    readonly ownerId?: string;
+    readonly ownerLabel?: string;
+    readonly severity: FailureSeverity;
+    readonly errorName?: string;
+    readonly errorCode?: string;
+    readonly events: number;
+    readonly sessions: number;
+    readonly recovered: number;
+    readonly firstSeen: number;
+    readonly lastSeen: number;
+    readonly latest: FailureOccurrence;
+    /** Newest first, bounded; the counts above stay whole-window. */
+    readonly sessionList: readonly FailureSession[];
+}
+/** Whole-window group counts, independent of the rendered bound. */
+export interface FailureGroupTotals {
+    readonly groups: number;
+    readonly sessions: number;
+    readonly fullyRecovered: number;
+    /** Failure events no configured signal row owns. */
+    readonly unownedEvents: number;
+}
+/** One row of the Plugins table: an installed plugin joined to its configured row. */
+export interface PluginRow {
+    readonly id: string;
+    readonly label: string;
+    readonly kind: Row['kind'];
+    readonly group: 'plugin' | 'guidance' | 'not instrumented';
+    readonly status: PluginStatus;
+    /** A guidance row's declared contribution checked against the live registries. */
+    readonly readiness?: Readiness;
+    /** Absent when the Host cannot enumerate installed plugins; false means not installed. */
+    readonly installed?: boolean;
+    readonly note: string;
+    readonly goal?: string;
+    readonly trigger?: string;
+    /** Tools the row's predicates bind. */
+    readonly tools: readonly string[];
+    /** Tool calls started inside the window. */
+    readonly observedCalls: number;
+    /** Owned failure events in the window; the Errors column. */
+    readonly errors: number;
+    /** Owned failure events whose turn did not recover them. */
+    readonly unrecoveredErrors: number;
+    /** Failed shares of the window's calls, in [0, 1]; absent without a call. */
+    readonly errorRate?: number;
+    readonly lastError?: number;
+    readonly lastActivity?: number;
 }
 /** One tool's in-window call population and how many of those calls failed. */
 export interface ToolOutcome {
@@ -224,6 +327,13 @@ export interface Report {
     /** Newest failures first; bounded to {@link FAILURE_LIMIT} entries. */
     readonly failures: readonly FailureEntry[];
     readonly failureTotals: FailureTotals;
+    /** Grouped exceptions, newest first; bounded by the rendered group limit. */
+    readonly failureGroups: readonly FailureGroup[];
+    /** Whole-window group counts, independent of the rendered bound. */
+    readonly failureGroupTotals: FailureGroupTotals;
+    /** Rows of the Plugins tab, joined to the installed plugin set. */
+    readonly plugins: readonly PluginRow[];
+    readonly pluginListStatus: PluginListStatus;
     /** In-window tool calls and the failing share of each, joined by call identity. */
     readonly toolOutcomes: readonly ToolOutcome[];
     readonly rows: readonly ReportRow[];
@@ -287,6 +397,8 @@ export declare function buildReport(options: {
     };
     /** Session titles by id; applied to failures and episodes. */
     readonly titles?: ReadonlyMap<string, string>;
+    /** The installed plugin set, or its absence; absent means unavailable. */
+    readonly installed?: InstalledPluginRead;
     /**
      * Metric values per hypothesis window, when the caller resolved windows other
      * than the requested range. Without it a hypothesis falls back to the report's

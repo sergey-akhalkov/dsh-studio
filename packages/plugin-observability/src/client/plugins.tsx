@@ -30,7 +30,9 @@ export function PluginStatusPill({ row, t }: { row: PluginRow; t: Translate }): 
   if (row.group === 'guidance') {
     return (
       <span className="dsh-obs-pill" data-status="guidance" data-readiness={row.readiness}>
-        {row.readiness === undefined ? t('status.guidance') : t(READINESS_KEYS[row.readiness])}
+        {row.readiness === undefined
+          ? t('status.guidance')
+          : t(READINESS_KEYS[row.readiness] ?? 'status.guidance')}
       </span>
     )
   }
@@ -507,7 +509,7 @@ export function PluginsView({
           <div className="dsh-obs-tags">
             {guidance.map((row) => (
               <span key={row.id} className="dsh-obs-tag" data-readiness={row.readiness}>
-                {`${row.label} · ${row.readiness === undefined ? t('status.guidance') : t(READINESS_KEYS[row.readiness])}`}
+                {`${row.label} · ${row.readiness === undefined ? t('status.guidance') : t(READINESS_KEYS[row.readiness] ?? 'status.guidance')}`}
               </span>
             ))}
           </div>

@@ -188,126 +188,8 @@ function failureReport(): Report {
 }
 
 /** A window whose only failure is recovered by a completed turn. */
-function _recoveredOnlyReport(): Report {
-  const records = extractRecords('session-1', [
-    event('turn/start', { turn: 1 }, NOW - 6 * MINUTE),
-    event(
-      'tool/call',
-      { turn: 1, step: 1, callId: 'c1', name: 'delegate', arguments: '{}' },
-      NOW - 5 * MINUTE,
-    ),
-    event(
-      'tool/call',
-      { turn: 1, step: 1, callId: 'c2', name: 'write', arguments: '{"path":"notes.md"}' },
-      NOW - 4 * MINUTE,
-    ),
-    event(
-      'tool/result',
-      {
-        turn: 1,
-        step: 1,
-        message: {
-          role: 'tool',
-          id: 'm1',
-          content: [],
-          source: { kind: 'tool', callId: 'c2' },
-          toolCallId: 'c2',
-          isError: true,
-        },
-      },
-      NOW - 3 * MINUTE,
-    ),
-    event('turn/end', { turn: 1, reason: { kind: 'completed' } }, NOW - 2 * MINUTE),
-  ])
-  return buildReport({
-    range: 'session',
-    now: NOW,
-    records,
-    configured: parseRows({
-      rows: [
-        { id: 'delegation', label: 'Delegation', kind: 'signal', match: [{ tool: 'delegate' }] },
-      ],
-    }),
-    registry: new Set(['delegate', 'write']),
-    installed: installedPlugins('delegation'),
-  })
-}
-
 /** A configured tool whose only failure was recovered by a completed turn. */
-function _recoveredRowReport(): Report {
-  const records = extractRecords('session-1', [
-    event('turn/start', { turn: 1 }, NOW - 6 * MINUTE),
-    event(
-      'tool/call',
-      { turn: 1, step: 1, callId: 'c2', name: 'write', arguments: '{}' },
-      NOW - 5 * MINUTE,
-    ),
-    event(
-      'tool/result',
-      {
-        turn: 1,
-        step: 1,
-        message: {
-          role: 'tool',
-          id: 'm1',
-          content: [],
-          source: { kind: 'tool', callId: 'c2' },
-          toolCallId: 'c2',
-          isError: true,
-        },
-      },
-      NOW - 4 * MINUTE,
-    ),
-    event('turn/end', { turn: 1, reason: { kind: 'completed' } }, NOW - 3 * MINUTE),
-  ])
-  return buildReport({
-    range: 'session',
-    now: NOW,
-    records,
-    configured: parseRows({
-      rows: [{ id: 'writes', label: 'Writes', kind: 'signal', match: [{ tool: 'write' }] }],
-    }),
-    registry: new Set(['write']),
-    installed: installedPlugins('writes'),
-  })
-}
-
 /** Two sessions of activity, so the session denominator must count both. */
-function _silentAcrossSessionsReport(): Report {
-  const records = [
-    ...extractRecords('session-1', [
-      event('turn/start', { turn: 1 }, NOW - 5 * MINUTE),
-      event('turn/end', { turn: 1, reason: { kind: 'completed' } }, NOW - 4 * MINUTE),
-    ]),
-    ...extractRecords('session-2', [
-      event(
-        'tool/call',
-        { turn: 1, step: 1, callId: 'c1', name: 'delegate', arguments: '{}' },
-        NOW - 3 * MINUTE,
-      ),
-    ]),
-  ]
-  return buildReport({
-    range: 'session',
-    now: NOW,
-    records,
-    configured: parseRows({
-      rows: [
-        { id: 'delegation', label: 'Delegation', kind: 'signal', match: [{ tool: 'delegate' }] },
-        {
-          id: 'silent-signal',
-          label: 'Silent plugin',
-          kind: 'signal',
-          trigger: 'a progress note is recorded',
-          match: [{ tool: 'task_progress' }],
-        },
-      ],
-    }),
-    registry: new Set(['delegate', 'task_progress']),
-    installed: installedPlugins('delegation', 'silent-signal'),
-  })
-}
-
 /** A configured tool with two unrecovered failures; the newer identity must win. */
 function errorCardReport(): Report {
   const records = extractRecords('session-1', [
@@ -370,48 +252,6 @@ function errorCardReport(): Report {
 }
 
 /** 179 calls with 17 failures, so a bar must draw a partial failing share. */
-function _mixedToolReport(): Report {
-  const events: SessionEvent[] = [event('turn/start', { turn: 1 }, NOW - 60 * MINUTE)]
-  for (let index = 0; index < 179; index += 1) {
-    const callId = `m${String(index)}`
-    events.push(
-      event(
-        'tool/call',
-        { turn: 1, step: 1, callId, name: 'edit', arguments: '{}' },
-        NOW - 60 * MINUTE + index,
-      ),
-    )
-  }
-  for (let index = 0; index < 17; index += 1) {
-    const callId = `m${String(index)}`
-    events.push(
-      event(
-        'tool/result',
-        {
-          turn: 1,
-          step: 1,
-          message: {
-            role: 'tool',
-            id: `r${String(index)}`,
-            content: [],
-            source: { kind: 'tool', callId },
-            toolCallId: callId,
-            isError: true,
-          },
-        },
-        NOW - 30 * MINUTE + index,
-      ),
-    )
-  }
-  return buildReport({
-    range: 'session',
-    now: NOW,
-    records: extractRecords('session-1', events),
-    configured: [],
-    registry: new Set(['edit']),
-  })
-}
-
 /** One session-range report over an explicit event and row set. */
 function windowReport(options: {
   readonly events?: SessionEvent[]
@@ -470,40 +310,6 @@ function entry(overrides: Partial<FailureEntry> = {}): FailureEntry {
 }
 
 /** One unrecovered tool failure in the given session. */
-function _singleFailureReport(sessionId: string): Report {
-  const events = [
-    event(
-      'tool/call',
-      { turn: 1, step: 1, callId: 'x1', name: 'edit', arguments: '{}' },
-      NOW - 2 * MINUTE,
-    ),
-    event(
-      'tool/result',
-      {
-        turn: 1,
-        step: 1,
-        message: {
-          role: 'tool',
-          id: 'mx',
-          content: [],
-          source: { kind: 'tool', callId: 'x1' },
-          toolCallId: 'x1',
-          isError: true,
-        },
-        error: { name: 'ToolError', code: 'E_X' },
-      },
-      NOW - MINUTE,
-    ),
-  ]
-  return buildReport({
-    range: 'session',
-    now: NOW,
-    records: extractRecords(sessionId, events),
-    configured: [],
-    registry: new Set(['edit']),
-  })
-}
-
 /** One failed write whose message and arguments carry secret-like values. */
 function detailReport(): Report {
   const events = [
@@ -843,37 +649,6 @@ interface Registration {
 }
 
 /** Apply the bundle with an optional service resolver and return its registrations. */
-function _registrationsWithReflect(reflect?: { get(name: string): unknown }): Registration[] {
-  const { module } = loadBundle()
-  const registrations: Registration[] = []
-  module.apply?.({
-    effect(callback: () => () => void) {
-      callback()
-      return () => {}
-    },
-    locale: {
-      register() {
-        return () => {}
-      },
-      bind() {
-        return translate
-      },
-    },
-    slots: {
-      inject(_key: string, callback: () => () => void) {
-        callback()
-        return () => {}
-      },
-      register(options: Record<string, unknown>, component: Registration['component']) {
-        registrations.push({ options, component })
-        return () => {}
-      },
-    },
-    ...(reflect === undefined ? {} : { reflect }),
-  })
-  return registrations
-}
-
 describe('Observability Client half', () => {
   it('registers the conversation view with id, order, and a localized label', () => {
     const { module } = loadBundle()
@@ -948,7 +723,7 @@ describe('Observability Client half', () => {
     ;(control?.props.onClick as (() => void) | undefined)?.()
     expect(opened).toHaveLength(1)
     // The flat failure list is gone; no client export remains.
-    expect(module.FailureList).toBeUndefined()
+    expect('FailureList' in (module as Record<string, unknown>)).toBe(false)
   })
 
   it('counts with one pluralization helper', () => {
@@ -1652,6 +1427,27 @@ describe('Observability Client half', () => {
     const cutText = childText(cutView)
     expect(cutText).toContain('0 errors')
     expect(cutText).toContain('severity.turnCut')
+    // The verdict counts the whole window, not the rendered groups, and a
+    // bounded list says so.
+    const bounded: Report = {
+      ...failureReport(),
+      failureGroupTotals: { groups: 250, sessions: 17, fullyRecovered: 3, unownedEvents: 0 },
+    }
+    const boundedView = renderTree(
+      module.ErrorsView?.({
+        report: bounded,
+        t: translate,
+        now: NOW,
+        onPluginFilter: () => {},
+        actions: {},
+        onOpenPlugins: () => {},
+      }),
+    )
+    const boundedText = childText(boundedView)
+    expect(boundedText).toContain('250 errors.verdict.groups')
+    expect(boundedText).toContain('21 errors.verdict.errors')
+    expect(boundedText).toContain('3 errors.verdict.of 250 errors.verdict.recovered')
+    expect(boundedText).toContain('errors.bounded 22 errors.verdict.of 250')
   })
   it('refetches the report when the range changes', async () => {
     loadBundle()
