@@ -1,5 +1,16 @@
+import { boundText, redact } from './redact.js';
+/** One redacted excerpt and whether the bound cut it. */
+function excerpt(value, limit) {
+    const redacted = redact(value);
+    const text = boundText(redacted, limit);
+    return { text, truncated: text.length < redacted.length };
+}
 /** The tool that records a work checkpoint. */
 const CHECKPOINT_TOOL = 'work_checkpoint';
+/** The bound a failure message carries into a record, in characters. */
+export const ERROR_MESSAGE_LIMIT = 2000;
+/** The bound a failed call's redacted arguments excerpt carries, in characters. */
+export const ARGUMENT_EXCERPT_LIMIT = 1500;
 /**
  * The tools that start a worker. The plugin gate additionally requires the
  * checkpoint id in the arguments; this metric does not, so it stays metadata.
@@ -464,6 +475,11 @@ export function extractRecords(sessionId, events, start = 0, fields, cwd) {
         let callId;
         let errorName;
         let errorCode;
+        let errorMessage;
+        let errorMessageTruncated;
+        let argumentsExcerpt;
+        let argumentsTruncated;
+        let durationMs;
         let delegateStartedValue;
         let turnEnd;
         let usage;
@@ -490,7 +506,19 @@ export function extractRecords(sessionId, events, start = 0, fields, cwd) {
                     }
                 }
                 if (tool !== undefined && callId !== undefined) {
-                    callById.set(callId, values === undefined ? { tool } : { tool, values });
+                    // The excerpt is redacted and bounded here, so no raw arguments reach a record.
+                    const rawArguments = text(data.arguments);
+                    const masked = tool === CHECKPOINT_TOOL || rawArguments === undefined
+                        ? undefined
+                        : excerpt(rawArguments, ARGUMENT_EXCERPT_LIMIT);
+                    callById.set(callId, {
+                        tool,
+                        time: event.time,
+                        ...(values === undefined ? {} : { values }),
+                        ...(masked === undefined
+                            ? {}
+                            : { excerpt: masked.text, excerptTruncated: masked.truncated }),
+                    });
                 }
                 break;
             }
@@ -507,8 +535,23 @@ export function extractRecords(sessionId, events, start = 0, fields, cwd) {
                 const error = asRecord(data.error);
                 errorName = text(error?.name);
                 errorCode = text(error?.code);
-                if (message?.isError === true || data.error !== undefined)
+                if (message?.isError === true || data.error !== undefined) {
                     failed = true;
+                    // The joined result text is the failure message; it never survives raw.
+                    const resultText = toolResultText(message);
+                    if (resultText !== '') {
+                        const masked = excerpt(resultText, ERROR_MESSAGE_LIMIT);
+                        errorMessage = masked.text;
+                        if (masked.truncated)
+                            errorMessageTruncated = true;
+                    }
+                    if (call !== undefined) {
+                        durationMs = Math.max(0, event.time - call.time);
+                        argumentsExcerpt = call.excerpt;
+                        if (call.excerptTruncated === true)
+                            argumentsTruncated = true;
+                    }
+                }
                 if (tool === 'delegate')
                     delegateStartedValue = delegateStarted(toolResultText(message));
                 break;
@@ -538,7 +581,16 @@ export function extractRecords(sessionId, events, start = 0, fields, cwd) {
                 turnEnd = text(reason?.kind);
                 if (reason?.kind === 'error') {
                     failed = true;
-                    errorCode = text(asRecord(reason.error)?.code);
+                    const failure = asRecord(reason.error);
+                    errorName = text(failure?.name);
+                    errorCode = text(failure?.code);
+                    const message = text(failure?.message);
+                    if (message !== undefined) {
+                        const masked = excerpt(message, ERROR_MESSAGE_LIMIT);
+                        errorMessage = masked.text;
+                        if (masked.truncated)
+                            errorMessageTruncated = true;
+                    }
                 }
                 if (reason?.kind === 'aborted') {
                     const cause = asRecord(reason.reason);
@@ -565,6 +617,11 @@ export function extractRecords(sessionId, events, start = 0, fields, cwd) {
             ...(callId === undefined ? {} : { callId }),
             ...(errorName === undefined ? {} : { errorName }),
             ...(errorCode === undefined ? {} : { errorCode }),
+            ...(errorMessage === undefined ? {} : { errorMessage }),
+            ...(errorMessageTruncated === undefined ? {} : { errorMessageTruncated }),
+            ...(argumentsExcerpt === undefined ? {} : { argumentsExcerpt }),
+            ...(argumentsTruncated === undefined ? {} : { argumentsTruncated }),
+            ...(durationMs === undefined ? {} : { durationMs }),
             ...(delegateStartedValue === undefined ? {} : { delegateStarted: delegateStartedValue }),
             ...(turnEnd === undefined ? {} : { turnEnd }),
             ...(usage === undefined ? {} : { usage }),

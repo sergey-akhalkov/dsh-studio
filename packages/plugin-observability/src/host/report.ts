@@ -20,6 +20,8 @@ import {
 } from './episodes.js'
 import type { Finding } from './findings.js'
 import { serialRunFindings } from './findings.js'
+import type { ClassifiedFailure } from './groups.js'
+import { buildFailureGroups, classifyFailures } from './groups.js'
 import type { Hypothesis, HypothesisResult, MetricValues } from './hypotheses.js'
 import { evaluateHypotheses } from './hypotheses.js'
 import type {
@@ -48,6 +50,8 @@ import {
   subagentSummary,
   usageCoverage,
 } from './metrics.js'
+import type { InstalledPluginRead } from './plugins.js'
+import { buildPluginRows, pluginListStatus } from './plugins.js'
 import type { ProcessSummary, ProcessTimelineData, StepBucket } from './process.js'
 import { buildProcessTimeline, processSummary } from './process.js'
 import type { SessionMeta, TokenUsage, TraceRecord } from './records.js'
@@ -115,6 +119,116 @@ export interface FailureTotals {
   readonly turnCuts: number
   readonly toolFailures: number
   readonly recovered: number
+}
+
+/** The status words a Plugins-tab row can carry. */
+export type PluginStatus = RowStatus | 'guidance' | 'not instrumented' | 'not installed'
+
+/** Whether the Host could enumerate the installed plugin set. */
+export type PluginListStatus = 'available' | 'unavailable'
+
+/** One recorded event in a failure trace; metadata only, never message text. */
+export interface FailureTraceEvent {
+  readonly time: number
+  readonly eventType: string
+  readonly turn?: number
+  readonly step?: number
+  readonly tool?: string
+  readonly callId?: string
+  readonly command?: string
+  /** The trace marks the failed event. */
+  readonly failed?: true
+  /** A successful result or completed turn near the failure. */
+  readonly ok?: true
+  readonly turnEnd?: string
+  readonly errorName?: string
+  readonly errorCode?: string
+}
+
+/** The newest occurrence of one failure group, bounded and redacted. */
+export interface FailureOccurrence {
+  readonly sessionId: string
+  readonly sessionTitle?: string
+  readonly seq: number
+  readonly time: number
+  readonly turn?: number
+  readonly step?: number
+  readonly tool?: string
+  readonly callId?: string
+  /** Time from the failed call to its result; absent when the call is unknown. */
+  readonly durationMs?: number
+  readonly recovered: boolean
+  /** Redacted, bounded tool-result text; absent when the log records none. */
+  readonly message?: string
+  /** Redacted, bounded arguments of the failed call; absent without a call. */
+  readonly argumentsExcerpt?: string
+  /** At most eight recorded events around the failure, ordered by time. */
+  readonly trace: readonly FailureTraceEvent[]
+  /** Whether the message or excerpt hit its bound. */
+  readonly truncated?: true
+}
+
+/** One session a failure group was seen in, bounded for the occurrence list. */
+export interface FailureSession {
+  readonly sessionId: string
+  readonly sessionTitle?: string
+  readonly events: number
+  readonly lastSeen: number
+}
+
+/** One grouped exception: one row per owner, severity, and error identity. */
+export interface FailureGroup {
+  readonly id: string
+  readonly ownerId?: string
+  readonly ownerLabel?: string
+  readonly severity: FailureSeverity
+  readonly errorName?: string
+  readonly errorCode?: string
+  readonly events: number
+  readonly sessions: number
+  readonly recovered: number
+  readonly firstSeen: number
+  readonly lastSeen: number
+  readonly latest: FailureOccurrence
+  /** Newest first, bounded; the counts above stay whole-window. */
+  readonly sessionList: readonly FailureSession[]
+}
+
+/** Whole-window group counts, independent of the rendered bound. */
+export interface FailureGroupTotals {
+  readonly groups: number
+  readonly sessions: number
+  readonly fullyRecovered: number
+  /** Failure events no configured signal row owns. */
+  readonly unownedEvents: number
+}
+
+/** One row of the Plugins table: an installed plugin joined to its configured row. */
+export interface PluginRow {
+  readonly id: string
+  readonly label: string
+  readonly kind: Row['kind']
+  readonly group: 'plugin' | 'guidance' | 'not instrumented'
+  readonly status: PluginStatus
+  /** A guidance row's declared contribution checked against the live registries. */
+  readonly readiness?: Readiness
+  /** Absent when the Host cannot enumerate installed plugins; false means not installed. */
+  readonly installed?: boolean
+  readonly note: string
+  readonly goal?: string
+  readonly trigger?: string
+  /** Tools the row's predicates bind. */
+  readonly tools: readonly string[]
+  /** Tool calls started inside the window. */
+  readonly observedCalls: number
+  /** Owned failure events in the window; the Errors column. */
+  readonly errors: number
+  /** Owned failure events whose turn did not recover them. */
+  readonly unrecoveredErrors: number
+  /** Failed shares of the window's calls, in [0, 1]; absent without a call. */
+  readonly errorRate?: number
+  readonly lastError?: number
+  readonly lastActivity?: number
 }
 
 /** One tool's in-window call population and how many of those calls failed. */
@@ -287,8 +401,6 @@ export const FAILURE_LIMIT = 200
 /** How many episodes the report carries; the counts remain uncapped. */
 export const EPISODE_LIMIT = 200
 
-const CUT_KINDS: ReadonlySet<string> = new Set(['max-tokens', 'interrupted'])
-
 function inWindow(record: TraceRecord, range: Range, window: Aggregate): boolean {
   if (range === 'session') return true
   return record.time >= window.from && record.time < window.to
@@ -306,41 +418,6 @@ function detail(record: TraceRecord, signalId: string): DetailRow {
     ...(record.tool === undefined ? {} : { tool: record.tool }),
     ...(record.failed === true ? { failed: true as const } : {}),
   }
-}
-
-/** The severity a record earns by the log's own reason, if it is a failure at all. */
-function failureSeverity(record: TraceRecord): FailureSeverity | undefined {
-  if (record.eventType === 'turn/end') {
-    if (record.turnEnd === 'error') return 'turn failure'
-    return record.turnEnd !== undefined && CUT_KINDS.has(record.turnEnd) ? 'turn cut' : undefined
-  }
-  if (record.eventType === 'tool/result' && record.failed === true) return 'tool failure'
-  return undefined
-}
-
-/** The last closer per session and turn, over the full record set. */
-function turnClosers(records: readonly TraceRecord[]): Map<string, Map<number, string>> {
-  const closers = new Map<string, Map<number, string>>()
-  for (const record of records) {
-    if (record.eventType !== 'turn/end' || record.turn === undefined) continue
-    let byTurn = closers.get(record.sessionId)
-    if (byTurn === undefined) {
-      byTurn = new Map()
-      closers.set(record.sessionId, byTurn)
-    }
-    if (record.turnEnd !== undefined) byTurn.set(record.turn, record.turnEnd)
-  }
-  return closers
-}
-
-/** A tool failure is recovered when its turn completed; nothing else can be. */
-function isRecovered(
-  record: TraceRecord,
-  severity: FailureSeverity,
-  closers: ReadonlyMap<string, ReadonlyMap<number, string>>,
-): boolean {
-  if (severity !== 'tool failure' || record.turn === undefined) return false
-  return closers.get(record.sessionId)?.get(record.turn) === 'completed'
 }
 
 function failureEntry(
@@ -924,6 +1001,13 @@ export interface Report {
   /** Newest failures first; bounded to {@link FAILURE_LIMIT} entries. */
   readonly failures: readonly FailureEntry[]
   readonly failureTotals: FailureTotals
+  /** Grouped exceptions, newest first; bounded by the rendered group limit. */
+  readonly failureGroups: readonly FailureGroup[]
+  /** Whole-window group counts, independent of the rendered bound. */
+  readonly failureGroupTotals: FailureGroupTotals
+  /** Rows of the Plugins tab, joined to the installed plugin set. */
+  readonly plugins: readonly PluginRow[]
+  readonly pluginListStatus: PluginListStatus
   /** In-window tool calls and the failing share of each, joined by call identity. */
   readonly toolOutcomes: readonly ToolOutcome[]
   readonly rows: readonly ReportRow[]
@@ -988,6 +1072,8 @@ export function buildReport(options: {
   }
   /** Session titles by id; applied to failures and episodes. */
   readonly titles?: ReadonlyMap<string, string>
+  /** The installed plugin set, or its absence; absent means unavailable. */
+  readonly installed?: InstalledPluginRead
   /**
    * Metric values per hypothesis window, when the caller resolved windows other
    * than the requested range. Without it a hypothesis falls back to the report's
@@ -1022,15 +1108,18 @@ export function buildReport(options: {
   const compared = cards.reduce((sum, card) => sum + card.treated.n + card.control.n, 0)
   const data = dataQuality(cohort, coverage, index.unlinked.length, compared)
   const current = metricValues(cohort, quality, cost, autonomy, subagents, plan)
+  // All-time has no previous equal window, so it carries no baseline even when a
+  // caller resolves one.
+  const baselineOption = options.range === 'all' ? undefined : options.baseline
   const comparison =
-    options.baseline === undefined
+    baselineOption === undefined
       ? undefined
       : baselineComparison({
-          kind: options.baseline.kind,
-          records: options.baseline.records,
-          sessions: options.baseline.sessions,
-          from: options.baseline.from,
-          to: options.baseline.to,
+          kind: baselineOption.kind,
+          records: baselineOption.records,
+          sessions: baselineOption.sessions,
+          from: baselineOption.from,
+          to: baselineOption.to,
           idleGapMs,
         })
   const baselineValues = comparison?.metrics
@@ -1051,20 +1140,33 @@ export function buildReport(options: {
       valuesFor(hypothesis.window).baseline,
     ).map((result) => ({ ...result, index: hypothesisIndex })),
   )
-  const closers = turnClosers(options.records)
-  const failures: FailureEntry[] = []
-  for (const record of options.records) {
-    if (!inWindow(record, options.range, window)) continue
-    const severity = failureSeverity(record)
-    if (severity === undefined) continue
-    failures.push(failureEntry(record, severity, isRecovered(record, severity, closers)))
-  }
-  failures.sort((left, right) => right.time - left.time || right.seq - left.seq)
+  // One classification feeds the legacy failure list, the grouped exceptions, and
+  // the plugin rows, so each failure gets its owning row exactly once.
+  const classified: ClassifiedFailure[] = classifyFailures(
+    options.records,
+    options.configured,
+    (record) => inWindow(record, options.range, window),
+  )
+  const failures: FailureEntry[] = classified
+    .map((entry) => failureEntry(entry.record, entry.severity, entry.recovered))
+    .sort((left, right) => right.time - left.time || right.seq - left.seq)
   const failureTotals = countFailures(failures)
   const failureByRecord = new Map(
     failures.map((failure) => [`${failure.sessionId}:${String(failure.seq)}`, failure]),
   )
+  const grouped = buildFailureGroups(classified, options.records, { titles })
   const readinessSources: ReadinessSources = options.readiness ?? { skillsComplete: false }
+  const installedRead: InstalledPluginRead = options.installed ?? { status: 'unavailable' }
+  const plugins = buildPluginRows({
+    configured: options.configured,
+    installed: installedRead,
+    records: options.records,
+    inWindow: (record) => inWindow(record, options.range, window),
+    aggregates: window.rows,
+    registry: options.registry,
+    readiness: readinessSources,
+    failures: classified,
+  })
   const report: ReportRow[] = rows.map((entry) => {
     const rowAggregate = window.rows.get(entry.row.id)
     const traces = rowAggregate === undefined ? 0 : totalTraces(rowAggregate)
@@ -1155,6 +1257,10 @@ export function buildReport(options: {
     errorSeries: series.errorSeries,
     failures: failures.slice(0, FAILURE_LIMIT),
     failureTotals,
+    failureGroups: grouped.groups,
+    failureGroupTotals: grouped.totals,
+    plugins,
+    pluginListStatus: pluginListStatus(installedRead),
     toolOutcomes: callOutcomes(options.records, options.range, window),
     rows: report,
     episodes: bounded
@@ -1190,6 +1296,18 @@ export function attachSessionTitles(report: Report, titles: ReadonlyMap<string, 
     failures: report.failures.map((failure) => {
       const title = titles.get(failure.sessionId)
       return title === undefined ? failure : { ...failure, sessionTitle: title }
+    }),
+    failureGroups: report.failureGroups.map((group) => {
+      const latestTitle = titles.get(group.latest.sessionId)
+      return {
+        ...group,
+        latest:
+          latestTitle === undefined ? group.latest : { ...group.latest, sessionTitle: latestTitle },
+        sessionList: group.sessionList.map((session) => {
+          const title = titles.get(session.sessionId)
+          return title === undefined ? session : { ...session, sessionTitle: title }
+        }),
+      }
     }),
     episodes: report.episodes.map((episode) => {
       const title = titles.get(episode.sessionId)

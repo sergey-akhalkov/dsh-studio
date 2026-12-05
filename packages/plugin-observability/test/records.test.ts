@@ -179,23 +179,28 @@ describe('neutral record extraction', () => {
     expect(JSON.stringify(unfiltered)).not.toContain(secret)
   })
 
-  it('never records message text, tool arguments, or the failure message', () => {
-    const secret = 'SECRET-USER-TEXT-123'
+  it('records the failure message but never user message text or the raw reason', () => {
+    const userText = 'USER-TEXT-123'
+    const rawReason = 'RAW-REASON-123'
+    const providerMessage = 'PROVIDER-MESSAGE-123'
     const records = extractRecords('s1', [
       event('user/message', {
         role: 'user',
         id: 'm0',
-        content: [{ type: 'text', text: secret }],
+        content: [{ type: 'text', text: userText }],
         source: { kind: 'user' },
       }),
       call('c1', 'write', '{"path":"notes.md"}'),
-      result('c1', { isError: true, error: { name: 'E', code: 'C', reason: secret } }),
+      result('c1', { isError: true, error: { name: 'E', code: 'C', reason: rawReason } }),
       event('turn/end', {
         turn: 1,
-        reason: { kind: 'error', error: { message: secret, code: 'C' } },
+        reason: { kind: 'error', error: { message: providerMessage, code: 'C' } },
       }),
     ])
-    expect(JSON.stringify(records)).not.toContain(secret)
+    const text = JSON.stringify(records)
+    expect(text).not.toContain(userText)
+    expect(text).not.toContain(rawReason)
+    expect(records[3]?.errorMessage).toBe(providerMessage)
   })
 
   it('keeps the five usage fields and leaves a message without usage empty', () => {
@@ -988,6 +993,107 @@ describe('neutral record extraction', () => {
     expect(records[1]?.argumentValues).toBeUndefined()
     expect(records[2]?.argumentValues).toEqual({ outcome: 'done' })
     expect(records[3]?.argumentValues).toEqual({ outcome: 'done' })
+    expect(JSON.stringify(records)).not.toContain(secret)
+  })
+})
+
+describe('failure detail extraction', () => {
+  it('joins the result text blocks and redacts the message', () => {
+    const records = extractRecords('s1', [
+      call('c1', 'edit'),
+      event(
+        'tool/result',
+        {
+          turn: 1,
+          step: 1,
+          message: {
+            role: 'tool',
+            id: 'm1',
+            content: [
+              { type: 'text', text: 'first line' },
+              { type: 'text', text: 'token=abc123456' },
+              { type: 'text', text: 'last line' },
+            ],
+            source: { kind: 'tool', callId: 'c1' },
+            toolCallId: 'c1',
+            isError: true,
+          },
+        },
+        NOW,
+      ),
+    ])
+    expect(records[1]?.errorMessage).toContain('first line')
+    expect(records[1]?.errorMessage).toContain('last line')
+    expect(records[1]?.errorMessage).not.toContain('abc123456')
+    expect(records[1]?.errorMessageTruncated).toBeUndefined()
+  })
+
+  it('truncates an oversized message and arguments excerpt and marks both', () => {
+    const records = extractRecords('s1', [
+      call('c1', 'edit', JSON.stringify({ path: 'notes.md', blob: 'x'.repeat(4000) })),
+      result('c1', { isError: true, text: 'm'.repeat(4000) }),
+    ])
+    expect(records[1]?.errorMessage?.length).toBe(2000)
+    expect(records[1]?.errorMessage?.endsWith('…')).toBe(true)
+    expect(records[1]?.errorMessageTruncated).toBe(true)
+    expect(records[1]?.argumentsExcerpt?.length).toBe(1500)
+    expect(records[1]?.argumentsExcerpt?.endsWith('…')).toBe(true)
+    expect(records[1]?.argumentsTruncated).toBe(true)
+  })
+
+  it('omits the arguments and duration when the call is missing from the read', () => {
+    const records = extractRecords('s1', [result('c1', { isError: true, text: 'failed' })])
+    expect(records[0]?.failed).toBe(true)
+    expect(records[0]?.argumentsExcerpt).toBeUndefined()
+    expect(records[0]?.durationMs).toBeUndefined()
+    expect(records[0]?.tool).toBeUndefined()
+  })
+
+  it('omits the arguments excerpt when the call recorded no arguments', () => {
+    const records = extractRecords('s1', [
+      event('tool/call', { turn: 1, step: 1, callId: 'c1', name: 'edit' }, NOW),
+      result('c1', { isError: true }),
+    ])
+    expect(records[1]?.argumentsExcerpt).toBeUndefined()
+    expect(records[1]?.durationMs).toBe(0)
+  })
+
+  it('extracts the turn failure message and duration from the call map', () => {
+    const records = extractRecords('s1', [
+      call('c1', 'edit', '{"path":"notes.md"}', NOW - 5000),
+      result('c1', { time: NOW, isError: true }),
+      event(
+        'turn/end',
+        {
+          turn: 1,
+          reason: {
+            kind: 'error',
+            error: { name: 'LlmFailure', code: 'E_RATE_LIMIT', message: 'rate limited' },
+          },
+        },
+        NOW + 1,
+      ),
+    ])
+    expect(records[1]?.durationMs).toBe(5000)
+    expect(records[2]?.errorMessage).toBe('rate limited')
+    expect(records[2]?.errorName).toBe('LlmFailure')
+    expect(records[2]?.errorCode).toBe('E_RATE_LIMIT')
+  })
+
+  it('excludes work_checkpoint arguments while a normal failure keeps its excerpt', () => {
+    const secret = 'CHECKPOINT-ARGS-SECRET'
+    const records = extractRecords('s1', [
+      call(
+        'c1',
+        'work_checkpoint',
+        checkpoint({ outcome: 'done', verified: [secret], next: 'ok' }),
+      ),
+      result('c1', { isError: true }),
+      call('c2', 'edit', '{"path":"notes.md"}'),
+      result('c2', { isError: true }),
+    ])
+    expect(records[1]?.argumentsExcerpt).toBeUndefined()
+    expect(records[3]?.argumentsExcerpt).toBe('{"path":"notes.md"}')
     expect(JSON.stringify(records)).not.toContain(secret)
   })
 })

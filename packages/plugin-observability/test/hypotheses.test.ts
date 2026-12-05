@@ -82,7 +82,7 @@ describe('hypothesis configuration', () => {
       'observability config: hypotheses[0].direction must be "increase" or "decrease"',
     )
     expect(rejection(() => parseHypotheses([{ ...base, window: 'year' }]))).toBe(
-      'observability config: hypotheses[0].window must be one of: session, day, week, month',
+      'observability config: hypotheses[0].window must be one of: session, day, week, month, all',
     )
     expect(rejection(() => parseHypotheses([{ ...base, minSamples: 0 }]))).toBe(
       'observability config: hypotheses[0].minSamples must be a positive integer',

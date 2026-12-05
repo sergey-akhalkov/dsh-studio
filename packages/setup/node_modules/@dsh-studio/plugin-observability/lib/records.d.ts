@@ -47,6 +47,16 @@ export interface TraceRecord {
     readonly errorName?: string;
     /** A failed result's code, or the turn failure's stable `LlmFailure.code`. */
     readonly errorCode?: string;
+    /** A failed tool result's or turn failure's text, redacted and bounded. */
+    readonly errorMessage?: string;
+    /** Whether the message hit its bound. */
+    readonly errorMessageTruncated?: true;
+    /** The failed call's arguments, redacted and bounded; never the raw value. */
+    readonly argumentsExcerpt?: string;
+    /** Whether the arguments excerpt hit its bound. */
+    readonly argumentsTruncated?: true;
+    /** Time from the failed call to its result; absent when the call is unknown. */
+    readonly durationMs?: number;
     /**
      * A delegate result's classification, kept as a boolean: false means the
      * result reports reuse or a pending/queued run, so it is not a worker start.
@@ -83,6 +93,10 @@ export interface TraceRecord {
     /** Completion time of the matched remedy evidence; absent when nothing matched. */
     readonly checkpointRemedyResolvedAt?: number;
 }
+/** The bound a failure message carries into a record, in characters. */
+export declare const ERROR_MESSAGE_LIMIT = 2000;
+/** The bound a failed call's redacted arguments excerpt carries, in characters. */
+export declare const ARGUMENT_EXCERPT_LIMIT = 1500;
 /**
  * The tools that start a worker. The plugin gate additionally requires the
  * checkpoint id in the arguments; this metric does not, so it stays metadata.

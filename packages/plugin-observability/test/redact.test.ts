@@ -1,0 +1,65 @@
+import { describe, expect, it } from 'vitest'
+import { boundText, REDACTED, redact, redactText } from '../src/host/redact.ts'
+
+describe('redaction', () => {
+  it('masks the value of every secret-named key', () => {
+    const text = redact(
+      JSON.stringify({
+        token: 'token-value-123',
+        api_key: 'key-value-456',
+        password: 'password-value-789',
+        Authorization: 'Custom auth-value',
+        nested: { credentials: { secret: 'nested-secret' } },
+      }),
+    )
+    expect(text).not.toContain('token-value-123')
+    expect(text).not.toContain('key-value-456')
+    expect(text).not.toContain('password-value-789')
+    expect(text).not.toContain('auth-value')
+    expect(text).not.toContain('nested-secret')
+    expect(text.match(/\[redacted\]/gu)?.length).toBe(5)
+  })
+
+  it('masks bearer values, key-prefix tokens, cookies, and assignments', () => {
+    const bearer = redact('authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig')
+    expect(bearer).not.toContain('eyJhbGciOiJIUzI1NiJ9')
+    const plain = redact('the header carried Bearer abcdef123456 and the call failed')
+    expect(plain).not.toContain('abcdef123456')
+    for (const token of [
+      'sk-proj-abcdefgh12345678',
+      'ghp_abcdefgh12345678',
+      'github_pat_ABCDEFGH12345678',
+      'glpat-abcdefgh12345678',
+      'xoxb-123456789012-abcdefghijkl',
+      'AKIAABCDEFGHIJKLMNOP',
+    ]) {
+      const masked = redact(`failed with ${token} here`)
+      expect(masked).not.toContain(token)
+      expect(masked).toContain(REDACTED)
+    }
+    expect(redact('Cookie: sid=abc; theme=dark')).not.toContain('sid=abc')
+    expect(redact('TOKEN=abc123; retry')).not.toContain('abc123')
+  })
+
+  it('leaves an ordinary path, message, and non-secret key readable', () => {
+    const path = 'packages/plugin-observability/src/host/records.ts'
+    const message = 'old_string was not found in the file'
+    expect(redact(path)).toBe(path)
+    expect(redact(message)).toBe(message)
+    expect(redact(JSON.stringify({ file_path: path, count: 3 }))).toBe(
+      JSON.stringify({ file_path: path, count: 3 }),
+    )
+    // A name that merely ends in `key` is not a credential name.
+    expect(redact('monkey=banana')).toBe('monkey=banana')
+  })
+
+  it('bounds a string with an ellipsis and never truncates before masking', () => {
+    expect(boundText('abcdefghij', 5)).toBe('abcd…')
+    expect(boundText('abc', 5)).toBe('abc')
+    expect(boundText('abc', 3)).toBe('abc')
+    const masked = redactText(`${'x'.repeat(40)} token=abcdef123456`, 20)
+    expect(masked.length).toBe(20)
+    expect(masked.endsWith('…')).toBe(true)
+    expect(masked).not.toContain('abcdef123456')
+  })
+})

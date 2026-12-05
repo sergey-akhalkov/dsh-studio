@@ -1,4 +1,12 @@
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
+import { boundText, redact } from './redact.js'
+
+/** One redacted excerpt and whether the bound cut it. */
+function excerpt(value: string, limit: number): { text: string; truncated: boolean } {
+  const redacted = redact(value)
+  const text = boundText(redacted, limit)
+  return { text, truncated: text.length < redacted.length }
+}
 
 /**
  * Token usage recorded on one assistant message. A record without it carries
@@ -50,6 +58,16 @@ export interface TraceRecord {
   readonly errorName?: string
   /** A failed result's code, or the turn failure's stable `LlmFailure.code`. */
   readonly errorCode?: string
+  /** A failed tool result's or turn failure's text, redacted and bounded. */
+  readonly errorMessage?: string
+  /** Whether the message hit its bound. */
+  readonly errorMessageTruncated?: true
+  /** The failed call's arguments, redacted and bounded; never the raw value. */
+  readonly argumentsExcerpt?: string
+  /** Whether the arguments excerpt hit its bound. */
+  readonly argumentsTruncated?: true
+  /** Time from the failed call to its result; absent when the call is unknown. */
+  readonly durationMs?: number
   /**
    * A delegate result's classification, kept as a boolean: false means the
    * result reports reuse or a pending/queued run, so it is not a worker start.
@@ -89,6 +107,12 @@ export interface TraceRecord {
 
 /** The tool that records a work checkpoint. */
 const CHECKPOINT_TOOL = 'work_checkpoint'
+
+/** The bound a failure message carries into a record, in characters. */
+export const ERROR_MESSAGE_LIMIT = 2000
+
+/** The bound a failed call's redacted arguments excerpt carries, in characters. */
+export const ARGUMENT_EXCERPT_LIMIT = 1500
 
 /**
  * The tools that start a worker. The plugin gate additionally requires the
@@ -575,7 +599,16 @@ export function extractRecords(
   cwd?: string,
 ): TraceRecord[] {
   const records: TraceRecord[] = []
-  const callById = new Map<string, { tool: string; values?: Record<string, string> }>()
+  const callById = new Map<
+    string,
+    {
+      tool: string
+      values?: Record<string, string>
+      time: number
+      excerpt?: string
+      excerptTruncated?: boolean
+    }
+  >()
   const checkpointFactsByIndex = new Map<number, CheckpointFacts>()
   // The write destination is read for remedy matching only; it never reaches a record.
   const filePaths = new Map<string, string>()
@@ -595,6 +628,11 @@ export function extractRecords(
     let callId: string | undefined
     let errorName: string | undefined
     let errorCode: string | undefined
+    let errorMessage: string | undefined
+    let errorMessageTruncated: true | undefined
+    let argumentsExcerpt: string | undefined
+    let argumentsTruncated: true | undefined
+    let durationMs: number | undefined
     let delegateStartedValue: boolean | undefined
     let turnEnd: string | undefined
     let usage: TokenUsage | undefined
@@ -621,7 +659,20 @@ export function extractRecords(
           }
         }
         if (tool !== undefined && callId !== undefined) {
-          callById.set(callId, values === undefined ? { tool } : { tool, values })
+          // The excerpt is redacted and bounded here, so no raw arguments reach a record.
+          const rawArguments = text(data.arguments)
+          const masked =
+            tool === CHECKPOINT_TOOL || rawArguments === undefined
+              ? undefined
+              : excerpt(rawArguments, ARGUMENT_EXCERPT_LIMIT)
+          callById.set(callId, {
+            tool,
+            time: event.time,
+            ...(values === undefined ? {} : { values }),
+            ...(masked === undefined
+              ? {}
+              : { excerpt: masked.text, excerptTruncated: masked.truncated }),
+          })
         }
         break
       }
@@ -638,7 +689,21 @@ export function extractRecords(
         const error = asRecord(data.error)
         errorName = text(error?.name)
         errorCode = text(error?.code)
-        if (message?.isError === true || data.error !== undefined) failed = true
+        if (message?.isError === true || data.error !== undefined) {
+          failed = true
+          // The joined result text is the failure message; it never survives raw.
+          const resultText = toolResultText(message)
+          if (resultText !== '') {
+            const masked = excerpt(resultText, ERROR_MESSAGE_LIMIT)
+            errorMessage = masked.text
+            if (masked.truncated) errorMessageTruncated = true
+          }
+          if (call !== undefined) {
+            durationMs = Math.max(0, event.time - call.time)
+            argumentsExcerpt = call.excerpt
+            if (call.excerptTruncated === true) argumentsTruncated = true
+          }
+        }
         if (tool === 'delegate') delegateStartedValue = delegateStarted(toolResultText(message))
         break
       }
@@ -667,7 +732,15 @@ export function extractRecords(
         turnEnd = text(reason?.kind)
         if (reason?.kind === 'error') {
           failed = true
-          errorCode = text(asRecord(reason.error)?.code)
+          const failure = asRecord(reason.error)
+          errorName = text(failure?.name)
+          errorCode = text(failure?.code)
+          const message = text(failure?.message)
+          if (message !== undefined) {
+            const masked = excerpt(message, ERROR_MESSAGE_LIMIT)
+            errorMessage = masked.text
+            if (masked.truncated) errorMessageTruncated = true
+          }
         }
         if (reason?.kind === 'aborted') {
           const cause = asRecord(reason.reason)
@@ -694,6 +767,11 @@ export function extractRecords(
       ...(callId === undefined ? {} : { callId }),
       ...(errorName === undefined ? {} : { errorName }),
       ...(errorCode === undefined ? {} : { errorCode }),
+      ...(errorMessage === undefined ? {} : { errorMessage }),
+      ...(errorMessageTruncated === undefined ? {} : { errorMessageTruncated }),
+      ...(argumentsExcerpt === undefined ? {} : { argumentsExcerpt }),
+      ...(argumentsTruncated === undefined ? {} : { argumentsTruncated }),
+      ...(durationMs === undefined ? {} : { durationMs }),
       ...(delegateStartedValue === undefined ? {} : { delegateStarted: delegateStartedValue }),
       ...(turnEnd === undefined ? {} : { turnEnd }),
       ...(usage === undefined ? {} : { usage }),

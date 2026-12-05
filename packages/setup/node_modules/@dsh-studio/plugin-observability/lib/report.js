@@ -2,8 +2,10 @@ import { aggregate } from './aggregate.js';
 import { builtinRows, matchesOwnedTool, testableRow } from './builtins.js';
 import { addUsage, buildEpisodes, clipIntervals, intervalLength, laneIntervals, NO_USAGE, } from './episodes.js';
 import { serialRunFindings } from './findings.js';
+import { buildFailureGroups, classifyFailures } from './groups.js';
 import { evaluateHypotheses } from './hypotheses.js';
 import { autonomySummary, costSummary, cutoffOf, dataQuality, episodeWork, FULL_WINDOW, overlapsWindow, planSummary, qualitySummary, speedSummary, startsIn, subagentSummary, usageCoverage, } from './metrics.js';
+import { buildPluginRows, pluginListStatus } from './plugins.js';
 import { buildProcessTimeline, processSummary } from './process.js';
 import { scorecards as buildScorecards } from './scorecards.js';
 import { GUIDANCE_NOTE, guidanceReadiness, rowState, } from './status.js';
@@ -22,7 +24,6 @@ export const DETAIL_LIMIT = 25;
 export const FAILURE_LIMIT = 200;
 /** How many episodes the report carries; the counts remain uncapped. */
 export const EPISODE_LIMIT = 200;
-const CUT_KINDS = new Set(['max-tokens', 'interrupted']);
 function inWindow(record, range, window) {
     if (range === 'session')
         return true;
@@ -39,39 +40,6 @@ function detail(record, signalId) {
         ...(record.tool === undefined ? {} : { tool: record.tool }),
         ...(record.failed === true ? { failed: true } : {}),
     };
-}
-/** The severity a record earns by the log's own reason, if it is a failure at all. */
-function failureSeverity(record) {
-    if (record.eventType === 'turn/end') {
-        if (record.turnEnd === 'error')
-            return 'turn failure';
-        return record.turnEnd !== undefined && CUT_KINDS.has(record.turnEnd) ? 'turn cut' : undefined;
-    }
-    if (record.eventType === 'tool/result' && record.failed === true)
-        return 'tool failure';
-    return undefined;
-}
-/** The last closer per session and turn, over the full record set. */
-function turnClosers(records) {
-    const closers = new Map();
-    for (const record of records) {
-        if (record.eventType !== 'turn/end' || record.turn === undefined)
-            continue;
-        let byTurn = closers.get(record.sessionId);
-        if (byTurn === undefined) {
-            byTurn = new Map();
-            closers.set(record.sessionId, byTurn);
-        }
-        if (record.turnEnd !== undefined)
-            byTurn.set(record.turn, record.turnEnd);
-    }
-    return closers;
-}
-/** A tool failure is recovered when its turn completed; nothing else can be. */
-function isRecovered(record, severity, closers) {
-    if (severity !== 'tool failure' || record.turn === undefined)
-        return false;
-    return closers.get(record.sessionId)?.get(record.turn) === 'completed';
 }
 function failureEntry(record, severity, recovered) {
     return {
@@ -603,14 +571,17 @@ export function buildReport(options) {
     const compared = cards.reduce((sum, card) => sum + card.treated.n + card.control.n, 0);
     const data = dataQuality(cohort, coverage, index.unlinked.length, compared);
     const current = metricValues(cohort, quality, cost, autonomy, subagents, plan);
-    const comparison = options.baseline === undefined
+    // All-time has no previous equal window, so it carries no baseline even when a
+    // caller resolves one.
+    const baselineOption = options.range === 'all' ? undefined : options.baseline;
+    const comparison = baselineOption === undefined
         ? undefined
         : baselineComparison({
-            kind: options.baseline.kind,
-            records: options.baseline.records,
-            sessions: options.baseline.sessions,
-            from: options.baseline.from,
-            to: options.baseline.to,
+            kind: baselineOption.kind,
+            records: baselineOption.records,
+            sessions: baselineOption.sessions,
+            from: baselineOption.from,
+            to: baselineOption.to,
             idleGapMs,
         });
     const baselineValues = comparison?.metrics;
@@ -626,20 +597,27 @@ export function buildReport(options) {
         };
     };
     const hypotheses = (options.config?.hypotheses ?? []).flatMap((hypothesis, hypothesisIndex) => evaluateHypotheses([hypothesis], valuesFor(hypothesis.window).current, valuesFor(hypothesis.window).baseline).map((result) => ({ ...result, index: hypothesisIndex })));
-    const closers = turnClosers(options.records);
-    const failures = [];
-    for (const record of options.records) {
-        if (!inWindow(record, options.range, window))
-            continue;
-        const severity = failureSeverity(record);
-        if (severity === undefined)
-            continue;
-        failures.push(failureEntry(record, severity, isRecovered(record, severity, closers)));
-    }
-    failures.sort((left, right) => right.time - left.time || right.seq - left.seq);
+    // One classification feeds the legacy failure list, the grouped exceptions, and
+    // the plugin rows, so each failure gets its owning row exactly once.
+    const classified = classifyFailures(options.records, options.configured, (record) => inWindow(record, options.range, window));
+    const failures = classified
+        .map((entry) => failureEntry(entry.record, entry.severity, entry.recovered))
+        .sort((left, right) => right.time - left.time || right.seq - left.seq);
     const failureTotals = countFailures(failures);
     const failureByRecord = new Map(failures.map((failure) => [`${failure.sessionId}:${String(failure.seq)}`, failure]));
+    const grouped = buildFailureGroups(classified, options.records, { titles });
     const readinessSources = options.readiness ?? { skillsComplete: false };
+    const installedRead = options.installed ?? { status: 'unavailable' };
+    const plugins = buildPluginRows({
+        configured: options.configured,
+        installed: installedRead,
+        records: options.records,
+        inWindow: (record) => inWindow(record, options.range, window),
+        aggregates: window.rows,
+        registry: options.registry,
+        readiness: readinessSources,
+        failures: classified,
+    });
     const report = rows.map((entry) => {
         const rowAggregate = window.rows.get(entry.row.id);
         const traces = rowAggregate === undefined ? 0 : totalTraces(rowAggregate);
@@ -729,6 +707,10 @@ export function buildReport(options) {
         errorSeries: series.errorSeries,
         failures: failures.slice(0, FAILURE_LIMIT),
         failureTotals,
+        failureGroups: grouped.groups,
+        failureGroupTotals: grouped.totals,
+        plugins,
+        pluginListStatus: pluginListStatus(installedRead),
         toolOutcomes: callOutcomes(options.records, options.range, window),
         rows: report,
         episodes: bounded
@@ -764,6 +746,17 @@ export function attachSessionTitles(report, titles) {
         failures: report.failures.map((failure) => {
             const title = titles.get(failure.sessionId);
             return title === undefined ? failure : { ...failure, sessionTitle: title };
+        }),
+        failureGroups: report.failureGroups.map((group) => {
+            const latestTitle = titles.get(group.latest.sessionId);
+            return {
+                ...group,
+                latest: latestTitle === undefined ? group.latest : { ...group.latest, sessionTitle: latestTitle },
+                sessionList: group.sessionList.map((session) => {
+                    const title = titles.get(session.sessionId);
+                    return title === undefined ? session : { ...session, sessionTitle: title };
+                }),
+            };
         }),
         episodes: report.episodes.map((episode) => {
             const title = titles.get(episode.sessionId);

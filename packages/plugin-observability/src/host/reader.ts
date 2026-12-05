@@ -398,6 +398,8 @@ function hasActivity(records: readonly TraceRecord[], from: number, to: number):
 export async function readBaseline(options: BaselineOptions): Promise<BaselineRead | undefined> {
   const { query, range, sessionId, cache, argumentFields, windowFrom, windowTo } = options
   const limit = options.concurrency ?? READ_CONCURRENCY
+  // All-time has no previous equal window, so it has no baseline.
+  if (range === 'all') return undefined
   if (range !== 'session') {
     // The previous equal window: same duration, ending where the current begins.
     const length = Math.max(1, windowTo - windowFrom)

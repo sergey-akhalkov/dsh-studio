@@ -8,6 +8,7 @@ import { SessionCache } from './cache.js'
 import { type PluginConfig, parseConfig } from './config.js'
 import type { MetricValues } from './hypotheses.js'
 import { FULL_WINDOW } from './metrics.js'
+import { type InstalledPluginRead, installedPlugins } from './plugins.js'
 import {
   readBaseline,
   readSessions,
@@ -98,6 +99,15 @@ async function readReadiness(ctx: Context): Promise<ReadinessSources> {
     }
   }
   return sources
+}
+
+/**
+ * Read the live profile's installed plugin set. The service is optional and its
+ * entry shape is not part of this plugin's contract, so a missing or unreadable
+ * service reports unavailable instead of an empty set.
+ */
+function readInstalledPlugins(ctx: Context): InstalledPluginRead {
+  return installedPlugins(optionalService<unknown>(ctx, 'configEditor'))
 }
 
 function writeJson(res: ServerResponse, status: number, value: unknown): void {
@@ -239,6 +249,7 @@ export async function computeReport(
     registry,
     readiness,
     sessions,
+    installed: readInstalledPlugins(ctx as unknown as Context),
     config: {
       idleGapMinutes: config.idleGapMinutes,
       minEpisodes: config.minEpisodes,

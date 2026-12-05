@@ -5,6 +5,7 @@ import type { SessionEvent } from '@deepseek-ai/dsh-session'
 import { buildSync } from 'esbuild'
 import { describe, expect, it } from 'vitest'
 import type { HypothesisResult } from '../src/host/hypotheses.ts'
+import type { InstalledPluginRead } from '../src/host/plugins.ts'
 import { extractRecords } from '../src/host/records.ts'
 import type {
   EpisodeReport,
@@ -17,12 +18,27 @@ import { buildReport, type Report } from '../src/host/report.ts'
 import { parseRows } from '../src/host/rows.ts'
 import type { Scorecard } from '../src/host/scorecards.ts'
 import type { ReadinessSources } from '../src/host/status.ts'
+import { failureGroup, occurrence } from './fixtures/contract.ts'
 
 const packageDir = fileURLToPath(new URL('..', import.meta.url))
 
 const NOW = new Date(2026, 9, 31, 12, 30).getTime()
 const MINUTE = 60_000
 const SECRET = 'SECRET-TOKEN-123'
+
+/** An installed plugin set for the fixtures; the label is the id unless overridden. */
+function installedPlugins(
+  ...plugins: Array<{ id: string; label?: string } | string>
+): InstalledPluginRead {
+  return {
+    status: 'available',
+    plugins: plugins.map((plugin) => {
+      const id = typeof plugin === 'string' ? plugin : plugin.id
+      const label = typeof plugin === 'string' ? plugin : (plugin.label ?? plugin.id)
+      return { packageName: `@dsh-studio/plugin-${id}`, id, label }
+    }),
+  }
+}
 
 let seq = 0
 
@@ -105,6 +121,14 @@ function fixtureReport(range: 'session' | 'week' = 'session'): Report {
     records,
     configured,
     registry: new Set(['delegate', 'task_progress', 'write']),
+    installed: installedPlugins(
+      'delegation',
+      'writes',
+      'silent-signal',
+      'missing-signal',
+      'prompt-only',
+      { id: 'telegram', label: 'Telegram' },
+    ),
   })
 }
 
@@ -159,127 +183,13 @@ function failureReport(): Report {
       ],
     }),
     registry: new Set(['delegate', 'edit', 'write', 'read']),
+    installed: installedPlugins({ id: 'delegation', label: 'Delegation' }),
   })
 }
 
 /** A window whose only failure is recovered by a completed turn. */
-function recoveredOnlyReport(): Report {
-  const records = extractRecords('session-1', [
-    event('turn/start', { turn: 1 }, NOW - 6 * MINUTE),
-    event(
-      'tool/call',
-      { turn: 1, step: 1, callId: 'c1', name: 'delegate', arguments: '{}' },
-      NOW - 5 * MINUTE,
-    ),
-    event(
-      'tool/call',
-      { turn: 1, step: 1, callId: 'c2', name: 'write', arguments: '{"path":"notes.md"}' },
-      NOW - 4 * MINUTE,
-    ),
-    event(
-      'tool/result',
-      {
-        turn: 1,
-        step: 1,
-        message: {
-          role: 'tool',
-          id: 'm1',
-          content: [],
-          source: { kind: 'tool', callId: 'c2' },
-          toolCallId: 'c2',
-          isError: true,
-        },
-      },
-      NOW - 3 * MINUTE,
-    ),
-    event('turn/end', { turn: 1, reason: { kind: 'completed' } }, NOW - 2 * MINUTE),
-  ])
-  return buildReport({
-    range: 'session',
-    now: NOW,
-    records,
-    configured: parseRows({
-      rows: [
-        { id: 'delegation', label: 'Delegation', kind: 'signal', match: [{ tool: 'delegate' }] },
-      ],
-    }),
-    registry: new Set(['delegate', 'write']),
-  })
-}
-
 /** A configured tool whose only failure was recovered by a completed turn. */
-function recoveredRowReport(): Report {
-  const records = extractRecords('session-1', [
-    event('turn/start', { turn: 1 }, NOW - 6 * MINUTE),
-    event(
-      'tool/call',
-      { turn: 1, step: 1, callId: 'c2', name: 'write', arguments: '{}' },
-      NOW - 5 * MINUTE,
-    ),
-    event(
-      'tool/result',
-      {
-        turn: 1,
-        step: 1,
-        message: {
-          role: 'tool',
-          id: 'm1',
-          content: [],
-          source: { kind: 'tool', callId: 'c2' },
-          toolCallId: 'c2',
-          isError: true,
-        },
-      },
-      NOW - 4 * MINUTE,
-    ),
-    event('turn/end', { turn: 1, reason: { kind: 'completed' } }, NOW - 3 * MINUTE),
-  ])
-  return buildReport({
-    range: 'session',
-    now: NOW,
-    records,
-    configured: parseRows({
-      rows: [{ id: 'writes', label: 'Writes', kind: 'signal', match: [{ tool: 'write' }] }],
-    }),
-    registry: new Set(['write']),
-  })
-}
-
 /** Two sessions of activity, so the session denominator must count both. */
-function silentAcrossSessionsReport(): Report {
-  const records = [
-    ...extractRecords('session-1', [
-      event('turn/start', { turn: 1 }, NOW - 5 * MINUTE),
-      event('turn/end', { turn: 1, reason: { kind: 'completed' } }, NOW - 4 * MINUTE),
-    ]),
-    ...extractRecords('session-2', [
-      event(
-        'tool/call',
-        { turn: 1, step: 1, callId: 'c1', name: 'delegate', arguments: '{}' },
-        NOW - 3 * MINUTE,
-      ),
-    ]),
-  ]
-  return buildReport({
-    range: 'session',
-    now: NOW,
-    records,
-    configured: parseRows({
-      rows: [
-        { id: 'delegation', label: 'Delegation', kind: 'signal', match: [{ tool: 'delegate' }] },
-        {
-          id: 'silent-signal',
-          label: 'Silent plugin',
-          kind: 'signal',
-          trigger: 'a progress note is recorded',
-          match: [{ tool: 'task_progress' }],
-        },
-      ],
-    }),
-    registry: new Set(['delegate', 'task_progress']),
-  })
-}
-
 /** A configured tool with two unrecovered failures; the newer identity must win. */
 function errorCardReport(): Report {
   const records = extractRecords('session-1', [
@@ -337,58 +247,18 @@ function errorCardReport(): Report {
       rows: [{ id: 'writes', label: 'Writes', kind: 'signal', match: [{ tool: 'write' }] }],
     }),
     registry: new Set(['write']),
+    installed: installedPlugins('writes'),
   })
 }
 
 /** 179 calls with 17 failures, so a bar must draw a partial failing share. */
-function mixedToolReport(): Report {
-  const events: SessionEvent[] = [event('turn/start', { turn: 1 }, NOW - 60 * MINUTE)]
-  for (let index = 0; index < 179; index += 1) {
-    const callId = `m${String(index)}`
-    events.push(
-      event(
-        'tool/call',
-        { turn: 1, step: 1, callId, name: 'edit', arguments: '{}' },
-        NOW - 60 * MINUTE + index,
-      ),
-    )
-  }
-  for (let index = 0; index < 17; index += 1) {
-    const callId = `m${String(index)}`
-    events.push(
-      event(
-        'tool/result',
-        {
-          turn: 1,
-          step: 1,
-          message: {
-            role: 'tool',
-            id: `r${String(index)}`,
-            content: [],
-            source: { kind: 'tool', callId },
-            toolCallId: callId,
-            isError: true,
-          },
-        },
-        NOW - 30 * MINUTE + index,
-      ),
-    )
-  }
-  return buildReport({
-    range: 'session',
-    now: NOW,
-    records: extractRecords('session-1', events),
-    configured: [],
-    registry: new Set(['edit']),
-  })
-}
-
 /** One session-range report over an explicit event and row set. */
 function windowReport(options: {
   readonly events?: SessionEvent[]
   readonly rows?: unknown[]
   readonly registry?: string[]
   readonly readiness?: ReadinessSources
+  readonly installed?: InstalledPluginRead
 }): Report {
   return buildReport({
     range: 'session',
@@ -397,6 +267,7 @@ function windowReport(options: {
     configured: parseRows({ rows: options.rows ?? [] }),
     registry: new Set(options.registry ?? []),
     readiness: options.readiness,
+    installed: options.installed,
   })
 }
 
@@ -418,6 +289,7 @@ function readinessReport(sources: ReadinessSources): Report {
     }),
     registry: new Set(),
     readiness: sources,
+    installed: installedPlugins('ponytail'),
   })
 }
 
@@ -438,12 +310,20 @@ function entry(overrides: Partial<FailureEntry> = {}): FailureEntry {
 }
 
 /** One unrecovered tool failure in the given session. */
-function singleFailureReport(sessionId: string): Report {
+/** One failed write whose message and arguments carry secret-like values. */
+function detailReport(): Report {
   const events = [
+    event('turn/start', { turn: 1 }, NOW - 6 * MINUTE),
     event(
       'tool/call',
-      { turn: 1, step: 1, callId: 'x1', name: 'edit', arguments: '{}' },
-      NOW - 2 * MINUTE,
+      {
+        turn: 1,
+        step: 1,
+        callId: 'd1',
+        name: 'write',
+        arguments: '{"path":"notes.md","password":"hunter2"}',
+      },
+      NOW - 5 * MINUTE,
     ),
     event(
       'tool/result',
@@ -452,23 +332,59 @@ function singleFailureReport(sessionId: string): Report {
         step: 1,
         message: {
           role: 'tool',
-          id: 'mx',
-          content: [],
-          source: { kind: 'tool', callId: 'x1' },
-          toolCallId: 'x1',
+          id: 'md',
+          content: [{ type: 'text', text: 'the write failed with token=SUPERSECRETVALUE' }],
+          source: { kind: 'tool', callId: 'd1' },
+          toolCallId: 'd1',
           isError: true,
         },
-        error: { name: 'ToolError', code: 'E_X' },
+        error: { name: 'WriteError', code: 'E_WRITE' },
       },
-      NOW - MINUTE,
+      NOW - 4 * MINUTE,
     ),
+    event('turn/end', { turn: 1, reason: { kind: 'completed' } }, NOW - 3 * MINUTE),
   ]
   return buildReport({
     range: 'session',
     now: NOW,
-    records: extractRecords(sessionId, events),
+    records: extractRecords('session-1', events),
+    configured: parseRows({
+      rows: [{ id: 'writes', label: 'Writes', kind: 'signal', match: [{ tool: 'write' }] }],
+    }),
+    registry: new Set(['write']),
+    installed: installedPlugins('writes'),
+  })
+}
+
+/** A window holding only a cut turn, no error. */
+function cutOnlyReport(): Report {
+  return buildReport({
+    range: 'session',
+    now: NOW,
+    records: extractRecords('session-1', [
+      event('turn/end', { turn: 1, reason: { kind: 'max-tokens' } }, NOW - MINUTE),
+    ]),
     configured: [],
-    registry: new Set(['edit']),
+    registry: new Set(),
+  })
+}
+
+/** A window with a guidance row and no signal row at all. */
+function guidanceOnlyReport(): Report {
+  return windowReport({
+    rows: [{ id: 'ponytail', label: 'Ponytail', kind: 'guidance' }],
+    installed: installedPlugins('ponytail'),
+  })
+}
+
+/** A window whose installed plugin set cannot be enumerated. */
+function unavailableReport(): Report {
+  return windowReport({
+    events: [event('turn/start', { turn: 1 }, NOW - MINUTE)],
+    rows: [
+      { id: 'delegation', label: 'Delegation', kind: 'signal', match: [{ tool: 'delegate' }] },
+    ],
+    registry: ['delegate'],
   })
 }
 
@@ -537,20 +453,32 @@ interface LoadedModule {
   failureFacts?: (failure: FailureEntry, t: (key: string) => string) => string[]
   failureCopyText?: (failures: readonly FailureEntry[], t: (key: string) => string) => string
   failureFixPrompt?: (failures: readonly FailureEntry[], t: (key: string) => string) => string
-  FAILURE_SECTION_ID?: string
   MAX_FIX_PROMPT_CHARS?: number
+  ERRORS_PANEL_ID?: string
+  PLUGINS_PANEL_ID?: string
   KpiStrip?: (props: Record<string, unknown>) => unknown
-  HealthBanner?: (props: Record<string, unknown>) => unknown
-  PluginBoard?: (props: Record<string, unknown>) => unknown
-  PluginCard?: (props: Record<string, unknown>) => unknown
-  StatusPill?: (props: Record<string, unknown>) => unknown
-  Sparkline?: (props: Record<string, unknown>) => unknown
-  FailureList?: (props: Record<string, unknown>) => unknown
   ToolsPanel?: (props: Record<string, unknown>) => unknown
   BlindSpots?: (props: Record<string, unknown>) => unknown
   RangeSelector?: (props: Record<string, unknown>) => unknown
+  WindowLine?: (props: Record<string, unknown>) => unknown
+  TabBar?: (props: Record<string, unknown>) => unknown
   ObservabilityPanel?: (props: Record<string, unknown>) => unknown
   ObservabilityView?: (props: Record<string, unknown>) => unknown
+  PluginsView?: (props: Record<string, unknown>) => unknown
+  PluginsVerdict?: (props: Record<string, unknown>) => unknown
+  PluginTable?: (props: Record<string, unknown>) => unknown
+  PluginDetail?: (props: Record<string, unknown>) => unknown
+  PluginStatusPill?: (props: Record<string, unknown>) => unknown
+  ErrorsView?: (props: Record<string, unknown>) => unknown
+  ErrorsVerdict?: (props: Record<string, unknown>) => unknown
+  ErrorsDetail?: (props: Record<string, unknown>) => unknown
+  OccurrenceBlock?: (props: Record<string, unknown>) => unknown
+  TraceList?: (props: Record<string, unknown>) => unknown
+  GroupActionBar?: (props: Record<string, unknown>) => unknown
+  groupCopyText?: (group: unknown, t: (key: string) => string) => string
+  groupTitle?: (group: unknown, t: (key: string) => string) => string
+  groupOwner?: (group: unknown, t: (key: string) => string) => string
+  durationText?: (durationMs: number | undefined) => string
   SUB_VIEWS?: readonly string[]
   MIN_EPISODES?: number
   EPISODE_TABLE_LIMIT?: number
@@ -668,8 +596,8 @@ function nodesOf(tree: unknown, type: string, predicate?: (element: Element) => 
   )
 }
 
-/** A presentational panel renderer backed by a stateful React double. */
-function statefulPanel(): (props: Record<string, unknown>) => unknown {
+/** A stateful renderer for one bundle component, backed by a React double. */
+function statefulComponent(name: keyof LoadedModule): (props: Record<string, unknown>) => unknown {
   const file = join(packageDir, 'lib', 'client.js')
   let registration: LoaderRegistration | undefined
   const window = {
@@ -703,47 +631,16 @@ function statefulPanel(): (props: Record<string, unknown>) => unknown {
     if (id === 'react') return react
     return {}
   }) as LoadedModule
+  const component = module[name] as ((props: Record<string, unknown>) => unknown) | undefined
   return (props) => {
     cursor = 0
-    return renderTree(module.ObservabilityPanel?.(props))
+    return renderTree(component?.(props))
   }
 }
 
-interface Registration {
-  readonly options: Record<string, unknown>
-  readonly component: (props: Record<string, unknown>) => unknown
-}
-
-/** Apply the bundle with an optional service resolver and return its registrations. */
-function registrationsWithReflect(reflect?: { get(name: string): unknown }): Registration[] {
-  const { module } = loadBundle()
-  const registrations: Registration[] = []
-  module.apply?.({
-    effect(callback: () => () => void) {
-      callback()
-      return () => {}
-    },
-    locale: {
-      register() {
-        return () => {}
-      },
-      bind() {
-        return translate
-      },
-    },
-    slots: {
-      inject(_key: string, callback: () => () => void) {
-        callback()
-        return () => {}
-      },
-      register(options: Record<string, unknown>, component: Registration['component']) {
-        registrations.push({ options, component })
-        return () => {}
-      },
-    },
-    ...(reflect === undefined ? {} : { reflect }),
-  })
-  return registrations
+/** A stateful ObservabilityPanel renderer. */
+function statefulPanel(): (props: Record<string, unknown>) => unknown {
+  return statefulComponent('ObservabilityPanel')
 }
 
 describe('Observability Client half', () => {
@@ -801,961 +698,751 @@ describe('Observability Client half', () => {
     )
   })
 
-  it('renders the KPI strip from the whole-window totals and makes the failure count a control', () => {
+  it('renders the KPI strip from the whole-window totals and points the failure count at Errors', () => {
     const { module } = loadBundle()
-    const revealed: number[] = []
+    const opened: boolean[] = []
     const rendered = renderTree(
       module.KpiStrip?.({
         report: failureReport(),
         t: translate,
-        failuresOpen: false,
-        onRevealFailures: () => {
-          revealed.push(1)
-        },
+        onRevealFailures: () => opened.push(true),
       }),
     )
-    const kpis = nodesOf(rendered, 'div', (element) => element.props['data-kpi'] !== undefined)
-    const values = new Map(kpis.map((kpi) => [String(kpi.props['data-kpi']), childText(kpi)]))
-    expect(values.get('turns')).toContain('2')
-    expect(values.get('steps')).toContain('0')
-    expect(values.get('toolCalls')).toContain('20')
     const control = elements(rendered).find(
-      (element) =>
-        element.type === 'button' &&
-        element.props['data-kpi'] === 'failures' &&
-        element.props['aria-expanded'] === false,
+      (element) => element.type === 'button' && element.props['data-kpi'] === 'failures',
     )
     expect(control).toBeDefined()
-    expect(control?.props['aria-controls']).toBe(module.FAILURE_SECTION_ID)
+    expect(control?.props['aria-controls']).toBe(module.ERRORS_PANEL_ID)
     expect(childText(control)).toContain('22')
-    expect(control?.props['data-tone']).toBe('error')
     ;(control?.props.onClick as (() => void) | undefined)?.()
-    expect(revealed).toHaveLength(1)
-  })
-
-  it('puts the health verdict first and never derives it from silence or a recovered failure', () => {
-    const { module } = loadBundle()
-    const recovered = renderTree(
-      module.HealthBanner?.({ report: recoveredOnlyReport(), t: translate }),
-    )
-    expect(childText(recovered)).toContain('health.ok')
-    expect(childText(recovered)).not.toContain('health.attention')
-    expect(childText(recovered)).toContain('1 health.failure')
-    expect(elements(recovered).some((element) => element.props['data-tone'] === 'ok')).toBe(true)
-
-    const failed = renderTree(module.HealthBanner?.({ report: failureReport(), t: translate }))
-    expect(childText(failed)).toContain('health.attention')
-    expect(elements(failed).some((element) => element.props['data-tone'] === 'attention')).toBe(
-      true,
-    )
-
-    const missing = renderTree(module.HealthBanner?.({ report: fixtureReport(), t: translate }))
-    expect(childText(missing)).toContain('health.missing')
-
-    const notMounted = renderTree(
-      module.HealthBanner?.({
-        report: readinessReport({ sections: new Set(), skillsComplete: false }),
-        t: translate,
-      }),
-    )
-    expect(childText(notMounted)).toContain('health.notMounted')
-    expect(childText(notMounted)).toContain('1 health.notMountedCount')
-  })
-
-  it('earns the verdict from each attention condition independently', () => {
-    const { module } = loadBundle()
-    const verdict = (report: Report): { text: string; tone: unknown } => {
-      const tree = renderTree(module.HealthBanner?.({ report, t: translate }))
-      return {
-        text: childText(tree),
-        tone: elements(tree).find((element) => element.props['data-tone'] !== undefined)?.props[
-          'data-tone'
-        ],
-      }
-    }
-    const turnFailure = windowReport({
-      events: [
-        event(
-          'turn/end',
-          { turn: 1, reason: { kind: 'error', error: { message: 'x', code: 'E' } } },
-          NOW,
-        ),
-      ],
-    })
-    expect(verdict(turnFailure).text).toContain('health.attention')
-    expect(verdict(turnFailure).tone).toBe('attention')
-
-    const turnCut = windowReport({
-      events: [event('turn/end', { turn: 1, reason: { kind: 'max-tokens' } }, NOW)],
-    })
-    expect(verdict(turnCut).text).toContain('health.attention')
-
-    const unrecovered = windowReport({
-      events: [
-        event(
-          'tool/call',
-          { turn: 1, step: 1, callId: 'c1', name: 'edit', arguments: '{}' },
-          NOW - MINUTE,
-        ),
-        event(
-          'tool/result',
-          {
-            turn: 1,
-            step: 1,
-            message: {
-              role: 'tool',
-              id: 'm1',
-              content: [],
-              source: { kind: 'tool', callId: 'c1' },
-              toolCallId: 'c1',
-              isError: true,
-            },
-          },
-          NOW - 30_000,
-        ),
-      ],
-    })
-    expect(verdict(unrecovered).text).toContain('health.attention')
-
-    const notLoaded = windowReport({
-      rows: [{ id: 'gone', label: 'Gone', kind: 'signal', match: [{ tool: 'retired' }] }],
-    })
-    expect(verdict(notLoaded).text).toContain('health.missing')
-    expect(verdict(notLoaded).tone).toBe('attention')
-
-    // Silence plus an unknown readiness check is not a fault.
-    const healthy = windowReport({
-      events: [
-        event('turn/start', { turn: 1 }, NOW - 5 * MINUTE),
-        event(
-          'tool/call',
-          { turn: 1, step: 1, callId: 'c1', name: 'write', arguments: '{}' },
-          NOW - 4 * MINUTE,
-        ),
-        event(
-          'tool/result',
-          {
-            turn: 1,
-            step: 1,
-            message: {
-              role: 'tool',
-              id: 'm1',
-              content: [],
-              source: { kind: 'tool', callId: 'c1' },
-              toolCallId: 'c1',
-              isError: true,
-            },
-          },
-          NOW - 3 * MINUTE,
-        ),
-        event('turn/end', { turn: 1, reason: { kind: 'completed' } }, NOW - 2 * MINUTE),
-      ],
-      rows: [
-        {
-          id: 'silent',
-          label: 'Silent',
-          kind: 'signal',
-          trigger: 'a progress note is recorded',
-          match: [{ tool: 'task_progress' }],
-        },
-        {
-          id: 'guidance',
-          label: 'Guidance',
-          kind: 'guidance',
-          mounted: { section: 'dsh-studio:ponytail' },
-        },
-      ],
-      registry: ['write', 'task_progress'],
-      readiness: { skillsComplete: false },
-    })
-    expect(verdict(healthy).text).toContain('health.ok')
-    expect(verdict(healthy).text).not.toContain('health.attention')
-    expect(verdict(healthy).tone).toBe('ok')
-  })
-
-  it('groups cards by attention, keeps silent rows compact, and words each state', () => {
-    const { module } = loadBundle()
-    const filtered: Array<string | undefined> = []
-    const rendered = renderTree(
-      module.PluginBoard?.({
-        report: fixtureReport(),
-        t: translate,
-        now: NOW,
-        onShowFailures: (tool?: string) => {
-          filtered.push(tool)
-        },
-      }),
-    )
-    const cards = nodesOf(rendered, 'article')
-    const byStatus = (status: string) =>
-      cards.filter((card) => card.props['data-status'] === status)
-    expect(byStatus('error')).toHaveLength(2)
-    expect(byStatus('active')).toHaveLength(1)
-    expect(byStatus('not loaded')).toHaveLength(1)
-    const cardText = cards.map(childText).join('\n')
-    expect(cardText).toContain('Delegation')
-    expect(cardText).toContain('Missing plugin')
-    expect(cardText).toContain('delegate')
-    const pillText = (card: Element): string =>
-      childText(
-        nodesOf(
-          card,
-          'span',
-          (element) => String(element.props.className ?? '') === 'dsh-obs-pill',
-        )[0],
-      )
-    expect(pillText(cards.find((card) => childText(card).includes('Delegation')) as Element)).toBe(
-      'status.active',
-    )
-    expect(
-      pillText(cards.find((card) => childText(card).includes('Missing plugin')) as Element),
-    ).toBe('status.not loaded')
-    expect(pillText(cards.find((card) => childText(card).includes('Writes')) as Element)).toBe(
-      'status.error',
-    )
-
-    // Silence is a compact row with its status word, trigger, and window
-    // denominators, and the absence note appears once in the section header.
-    const silentRows = nodesOf(
-      rendered,
-      'li',
-      (element) => element.props['data-status'] === 'silent',
-    )
-    expect(silentRows).toHaveLength(1)
-    const silentText = childText(silentRows[0])
-    expect(silentText).toContain('Silent plugin')
-    expect(silentText).toContain('a progress note is recorded')
-    expect(silentText).toContain('0 failure.of 1 kpi.turn')
-    expect(silentText).toContain('0 failure.of 2 kpi.toolCall')
-    expect(silentText).toContain('0 failure.of 1 kpi.session')
-    expect(
-      childText(
-        nodesOf(
-          silentRows[0],
-          'span',
-          (element) => String(element.props.className ?? '') === 'dsh-obs-pill',
-        )[0],
-      ),
-    ).toBe('status.silent')
-    expect(childText(rendered).split('section.absence')).toHaveLength(2)
-
-    // The error card names its last failure and links to the filtered list.
-    const errorCard = cards.find((card) => childText(card).includes('Writes'))
-    expect(childText(errorCard)).toContain('write')
-    const link = elements(errorCard).find(
-      (element) => element.type === 'button' && childText(element) === 'card.showFailures',
-    )
-    ;(link?.props.onClick as (() => void) | undefined)?.()
-    expect(filtered).toEqual(['write'])
-
-    expect(childText(rendered)).toContain('Prompt-only plugin')
-    expect(childText(rendered)).toContain('status.guidance')
-
-    // Cards belong to the matching section, in attention-first order.
-    const sections = nodesOf(rendered, 'section')
-    const section = (key: string) =>
-      sections.find((candidate) => childText(candidate).includes(key))
-    const statuses = (key: string) =>
-      nodesOf(section(key), 'article').map((card) => card.props['data-status'])
-    // The fixture's tool failures were all recovered, so they need no attention.
-    expect(statuses('section.attention')).toEqual(['not loaded'])
-    expect(statuses('section.active')).toEqual(['active', 'error', 'error'])
-    expect(childText(section('section.silent'))).toContain('Silent plugin')
-    expect(childText(section('section.guidance'))).toContain('Prompt-only plugin')
-    const order = childText(rendered)
-    const attentionAt = order.indexOf('section.attention')
-    const activeAt = order.indexOf('section.active')
-    const silentAt = order.indexOf('section.silent')
-    const guidanceAt = order.indexOf('section.guidance')
-    expect(attentionAt).toBeLessThan(activeAt)
-    expect(activeAt).toBeLessThan(silentAt)
-    expect(silentAt).toBeLessThan(guidanceAt)
-  })
-
-  it('shows the readiness word on a guidance row and never a silent status', () => {
-    const { module } = loadBundle()
-    const sources: ReadinessSources = {
-      sections: new Set(['dsh-studio:ponytail']),
-      skills: new Set(),
-      skillsComplete: true,
-    }
-    const rendered = renderTree(
-      module.PluginBoard?.({ report: readinessReport(sources), t: translate, now: NOW }),
-    )
-    const text = childText(rendered)
-    expect(text).toContain('readiness.notMounted')
-    expect(text).not.toContain('health.silent')
-    const missing = renderTree(
-      module.PluginBoard?.({
-        report: readinessReport({
-          sections: new Set(['dsh-studio:ponytail']),
-          skills: new Set(['ponytail']),
-          skillsComplete: true,
-        }),
-        t: translate,
-        now: NOW,
-      }),
-    )
-    expect(childText(missing)).toContain('readiness.mounted')
-    const unknown = renderTree(
-      module.PluginBoard?.({
-        report: readinessReport({ skillsComplete: false }),
-        t: translate,
-        now: NOW,
-      }),
-    )
-    expect(childText(unknown)).toContain('readiness.unknown')
-  })
-
-  it('renders a sparkline with one titled bar per bucket', () => {
-    const { module } = loadBundle()
-    const rendered = renderTree(module.Sparkline?.({ counts: [0, 2, 1], label: 'Delegation' }))
-    expect(nodesOf(rendered, 'title').map(childText)).toEqual([
-      'Delegation: 0',
-      'Delegation: 2',
-      'Delegation: 1',
-    ])
-  })
-
-  it('limits the expanded trace list to five metadata entries', () => {
-    const { module } = loadBundle()
-    const events = Array.from({ length: 8 }, (_unused, index) =>
-      event('step/start', { turn: 1, step: index + 1 }, NOW - (8 - index) * MINUTE),
-    )
-    const report = buildReport({
-      range: 'session',
-      now: NOW,
-      records: extractRecords('session-1', [
-        event('turn/start', { turn: 1 }, NOW - 20 * MINUTE),
-        ...events,
-      ]),
-      configured: parseRows({
-        rows: [
-          { id: 'steps', label: 'Steps', kind: 'signal', match: [{ eventType: 'step/start' }] },
-        ],
-      }),
-      registry: new Set(),
-    })
-    const row = report.rows.find((candidate) => candidate.id === 'steps')
-    if (row === undefined) throw new Error('row missing')
-    const rendered = renderTree(module.PluginCard?.({ row, t: translate, now: NOW }))
-    expect(nodesOf(rendered, 'li')).toHaveLength(5)
-    expect(childText(rendered)).toContain('card.recent')
-  })
-
-  it('draws the failing share proportionally over the call population', () => {
-    const { module } = loadBundle()
-    const rendered = renderTree(
-      module.ToolsPanel?.({ outcomes: failureReport().toolOutcomes, t: translate }),
-    )
-    const items = nodesOf(rendered, 'li')
-    expect(items.length).toBeGreaterThan(0)
-    const text = items.map(childText).join('\n')
-    expect(text).toContain('edit')
-    // edit made 5 calls and every one failed: 5 of 5 · 100%.
-    expect(text).toContain('5 failure.of 5 · 100%')
-    const failed = nodesOf(rendered, 'span', (element) =>
-      String(element.props.className ?? '').includes('dsh-obs-bars-fail'),
-    )
-    expect(failed.length).toBeGreaterThan(0)
-    expect(failed[0]?.props.title).toBe('5 tools.share')
-  })
-
-  it('draws no failing share for a tool whose calls did not fail', () => {
-    const { module } = loadBundle()
-    const rendered = renderTree(
-      module.ToolsPanel?.({ outcomes: fixtureReport().toolOutcomes, t: translate }),
-    )
-    const items = nodesOf(rendered, 'li')
-    expect(items).toHaveLength(2)
-    const text = items.map(childText).join('\n')
-    expect(text).toContain('delegate')
-    expect(text).toContain('1 failure.of 1 · 100%')
-    expect(
-      nodesOf(rendered, 'span', (element) =>
-        String(element.props.className ?? '').includes('dsh-obs-bars-fail'),
-      ),
-    ).toHaveLength(1)
-  })
-
-  it('renders every observed tool, not only a top slice', () => {
-    const { module } = loadBundle()
-    const outcomes = Array.from({ length: 10 }, (_unused, index) => ({
-      tool: `tool_${String(index)}`,
-      calls: 1,
-      failed: 0,
-    }))
-    const rendered = renderTree(module.ToolsPanel?.({ outcomes, t: translate }))
-    expect(nodesOf(rendered, 'li')).toHaveLength(10)
-    expect(childText(rendered)).toContain('tool_9')
-  })
-
-  it('lists every failure collapsed, grouped by severity, with metadata only', () => {
-    const { module } = loadBundle()
-    const report = failureReport()
-    const rendered = renderTree(
-      module.FailureList?.({
-        failures: report.failures,
-        totals: report.failureTotals,
-        t: translate,
-        open: false,
-      }),
-    )
-    expect(childText(rendered)).toContain('failure.title (22 failure.entries)')
-    expect(nodesOf(rendered, 'details')[0]?.props.open).toBe(false)
-    const groups = nodesOf(
-      rendered,
-      'div',
-      (element) => element.props['data-severity'] !== undefined,
-    )
-    expect(groups.map((group) => group.props['data-severity'])).toEqual([
-      'turn failure',
-      'turn cut',
-      'tool failure',
-    ])
-    const entries = nodesOf(rendered, 'li')
-    expect(entries).toHaveLength(22)
-    const text = entries.map(childText).join('\n')
-    expect(text).toContain('severity.turnFailure')
-    expect(text).toContain('severity.turnCut')
-    expect(text).toContain('severity.toolFailure')
-    expect(text).toContain('turn 1')
-    expect(text).toContain('step 1')
-    expect(text).toContain('E_19')
-    expect(text).toContain('E_LLM')
-    // Only metadata: the raw reason and the stored message text never reach the view.
-    expect(JSON.stringify(rendered)).not.toContain(SECRET)
-    const copy = module.failureCopyText?.(report.failures, translate) ?? ''
-    expect(copy.split('\n')).toHaveLength(22)
-    expect(copy).toContain('E_19')
-    expect(copy).not.toContain(SECRET)
-  })
-
-  it('marks recovered entries and states the rendered bound', () => {
-    const { module } = loadBundle()
-    const recovered = entry({ recovered: true })
-    expect(module.failureFacts?.(recovered, translate)).toContain('entry.recovered')
-    const failures = [
-      entry({ seq: 3, recovered: true }),
-      entry({ seq: 2 }),
-      entry({ seq: 1, tool: 'read' }),
-    ]
-    const rendered = renderTree(
-      module.FailureList?.({
-        failures,
-        totals: { total: 5, turnFailures: 0, turnCuts: 0, toolFailures: 5, recovered: 1 },
-        t: translate,
-        open: true,
-      }),
-    )
-    expect(nodesOf(rendered, 'details')[0]?.props.open).toBe(true)
-    expect(childText(rendered)).toContain('failure.bound 3 failure.of 5')
-    expect(
-      nodesOf(rendered, 'li', (element) => element.props['data-recovered'] === 'true'),
-    ).toHaveLength(1)
-  })
-
-  it('renders no failure section for an empty window', () => {
-    const { module } = loadBundle()
-    expect(
-      module.FailureList?.({
-        failures: [],
-        totals: { total: 0, turnFailures: 0, turnCuts: 0, toolFailures: 0, recovered: 0 },
-        t: translate,
-        open: false,
-      }),
-    ).toBeNull()
+    expect(opened).toHaveLength(1)
+    // The flat failure list is gone; no client export remains.
+    expect('FailureList' in (module as Record<string, unknown>)).toBe(false)
   })
 
   it('counts with one pluralization helper', () => {
     const { module } = loadBundle()
-    expect(module.counted?.(1, 'entry', 'entries')).toBe('1 entry')
+    expect(module.counted?.(0, 'entry')).toBe('0 entrys')
+    expect(module.counted?.(1, 'entry')).toBe('1 entry')
     expect(module.counted?.(2, 'entry', 'entries')).toBe('2 entries')
-    expect(module.counted?.(2, 'trace')).toBe('2 traces')
-  })
-
-  it('opens an entry through the inspector or the session, and never across a missing service', () => {
-    const { module } = loadBundle()
-    const inspected: string[] = []
-    const viewed: Array<[string, string]> = []
-    const opened: string[] = []
-    const workspace = {
-      openSession: (id: string) => opened.push(id),
-      startSession: () => {},
-    }
-    const panel = (report: Report, props: Record<string, unknown> = {}): unknown =>
-      renderTree(
-        module.ObservabilityPanel?.({
-          range: 'session',
-          report,
-          error: null,
-          t: translate,
-          onRange: () => {},
-          now: NOW,
-          sessionId: 'session-1',
-          workspace,
-          inspectCall: (id: string) => inspected.push(id),
-          openView: (view: string, focus: string) => viewed.push([view, focus]),
-          ...props,
-        }),
-      )
-    const openButtons = (tree: unknown): Element[] =>
-      elements(tree).filter(
-        (element) => element.type === 'button' && childText(element) === 'failure.open',
-      )
-
-    // Same session: the recorded call is inspected, not re-opened as a session.
-    const local = panel(failureReport())
-    const localButtons = openButtons(local)
-    expect(localButtons).toHaveLength(20)
-    ;(localButtons[0]?.props.onClick as (() => void) | undefined)?.()
-    expect(inspected).toEqual(['c19'])
-    expect(viewed).toEqual([])
-    expect(opened).toEqual([])
-    ;(localButtons[1]?.props.onClick as (() => void) | undefined)?.()
-    expect(inspected).toEqual(['c19', 'c18'])
-
-    // openView is the fallback when inspectCall is absent.
-    const fallback = panel(failureReport(), { inspectCall: undefined })
-    const fallbackButtons = openButtons(fallback)
-    ;(fallbackButtons[0]?.props.onClick as (() => void) | undefined)?.()
-    expect(viewed).toEqual([['trajectory', 'c19']])
-
-    // Another session opens through the optional Workspace service.
-    const remote = panel(singleFailureReport('session-2'))
-    const remoteButtons = openButtons(remote)
-    expect(remoteButtons).toHaveLength(1)
-    ;(remoteButtons[0]?.props.onClick as (() => void) | undefined)?.()
-    expect(opened).toEqual(['session-2'])
-    expect(inspected).toEqual(['c19', 'c18'])
-
-    // A turn failure has no call to focus, so it carries metadata only.
-    const turnOnly = panel({
-      ...failureReport(),
-      failures: failureReport().failures.filter((failure) => failure.severity !== 'tool failure'),
-      failureTotals: {
-        total: 2,
-        turnFailures: 1,
-        turnCuts: 1,
-        toolFailures: 0,
-        recovered: 0,
-      },
-    })
-    expect(openButtons(turnOnly)).toHaveLength(0)
-  })
-
-  it('opens a prefilled fix draft with append mode and no submit', () => {
-    const { module } = loadBundle()
-    const started: Array<Record<string, unknown>> = []
-    const workspace = {
-      openSession: () => {},
-      startSession: (_workspaceId?: string, options?: Record<string, unknown>) => {
-        started.push(options ?? {})
-      },
-    }
-    const rendered = renderTree(
-      module.ObservabilityPanel?.({
-        range: 'session',
-        report: failureReport(),
-        error: null,
-        t: translate,
-        onRange: () => {},
-        now: NOW,
-        sessionId: 'session-1',
-        workspace,
-      }),
-    )
-    const fix = elements(rendered).find(
-      (element) => element.type === 'button' && childText(element) === 'failure.fix',
-    )
-    expect(fix).toBeDefined()
-    ;(fix?.props.onClick as (() => void) | undefined)?.()
-    expect(started).toHaveLength(1)
-    expect(started[0]?.whenDraftExists).toBe('append')
-    const prompt = String(started[0]?.prompt)
-    expect(prompt).toContain('fix.head')
-    expect(prompt).toContain('fix.instructions')
-    expect(prompt).not.toContain(SECRET)
-    expect(prompt).not.toContain('RAW-REASON')
-    expect(started[0]).not.toHaveProperty('submit')
-  })
-
-  it('degrades to the copyable list when a new session cannot be opened', () => {
-    const { module } = loadBundle()
-    const rendered = renderTree(
-      module.ObservabilityPanel?.({
-        range: 'session',
-        report: failureReport(),
-        error: null,
-        t: translate,
-        onRange: () => {},
-        now: NOW,
-        sessionId: 'session-1',
-      }),
-    )
-    const buttons = elements(rendered).filter((element) => element.type === 'button')
-    expect(buttons.some((element) => childText(element) === 'failure.fix')).toBe(false)
-    expect(buttons.some((element) => childText(element) === 'failure.open')).toBe(false)
-    expect(buttons.some((element) => childText(element) === 'failure.copy')).toBe(true)
-    expect(childText(rendered)).toContain('failure.entries')
   })
 
   it('bounds the fix prompt, keeping identifiers, the omitted tail, and the instructions', () => {
     const { module } = loadBundle()
-    const limit = module.MAX_FIX_PROMPT_CHARS ?? 0
-    const many = Array.from({ length: 205 }, (_unused, index) =>
-      entry({ seq: index + 7, tool: `tool_${String(index)}` }),
+    const failures = Array.from({ length: 40 }, (_unused, index) =>
+      entry({
+        seq: index + 1,
+        time: NOW - index * MINUTE,
+        sessionId: `session-${String(index)}`,
+        tool: `tool_${'x'.repeat(80)}_${String(index)}`,
+        errorName: 'ToolError',
+        errorCode: `E_${String(index)}`,
+      }),
     )
-    const prompt = module.failureFixPrompt?.(many, translate) ?? ''
-    expect(prompt.length).toBeLessThanOrEqual(limit)
-    expect(prompt).toContain('fix.omitted')
+    const prompt = module.failureFixPrompt?.(failures, translate) ?? ''
+    expect(prompt.length).toBeLessThanOrEqual(module.MAX_FIX_PROMPT_CHARS ?? 0)
+    expect(prompt).toContain('fix.head')
     expect(prompt).toContain('fix.instructions')
-    expect(prompt).toContain('fix.event 7')
-    expect(prompt).toContain('session session-1')
-    // An oversized entry loses its descriptive tail, never the locator or instructions.
-    const huge = module.failureFixPrompt?.(
-      [
-        entry({ seq: 42, errorName: 'A'.repeat(2000), errorCode: 'B'.repeat(2000) }),
-        entry({ seq: 43 }),
-        entry({ seq: 44 }),
-      ],
-      translate,
-    )
-    const text = String(huge)
-    expect(text.length).toBeLessThanOrEqual(limit)
-    expect(text).toContain('fix.head')
-    expect(text).toContain('fix.instructions')
-    expect(text).toContain('fix.event 42')
-    expect(text).toContain('session session-1')
+    expect(prompt).toContain('fix.omitted')
+    expect(prompt).toContain('event 1 · session session-0')
   })
 
-  it('names a failure by its title, falling back to a short session id', () => {
-    const { module } = loadBundle()
-    const totals = { total: 1, turnFailures: 0, turnCuts: 0, toolFailures: 1, recovered: 0 }
-    const titled = renderTree(
-      module.FailureList?.({
-        failures: [entry({ sessionTitle: 'Fix the parser' })],
-        totals,
-        t: translate,
-        open: true,
-      }),
-    )
-    expect(childText(titled)).toContain('Fix the parser')
-    const untitled = renderTree(
-      module.FailureList?.({
-        failures: [entry({ sessionId: 'abcdef12-3456-7890', sessionTitle: undefined })],
-        totals,
-        t: translate,
-        open: true,
-      }),
-    )
-    const text = childText(untitled)
-    expect(text).toContain('abcdef12')
-    expect(text).not.toContain('abcdef12-3456-7890')
-  })
-
-  it('keeps the KPI control in sync with the native summary toggle and moves focus', () => {
-    const { module } = loadBundle()
+  it('opens on the Plugins tab with Errors one tab away', () => {
     const render = statefulPanel()
-    const report = failureReport()
-    const base = {
-      range: 'session',
-      report,
-      error: null,
-      t: translate,
-      onRange: () => {},
-      now: NOW,
-      sessionId: 'session-1',
-    }
-    const kpiOf = (tree: unknown) =>
-      elements(tree).find(
-        (element) => element.type === 'button' && element.props['data-kpi'] === 'failures',
-      )
-    const detailsOf = (tree: unknown) => nodesOf(tree, 'details')[0]
-    const toggle = (tree: unknown, open: boolean): void => {
-      const handler = detailsOf(tree)?.props.onToggle as
-        | ((event: { currentTarget: { open: boolean } }) => void)
+    const tree = render(panelProps(detailReport()))
+    const tabs = nodesOf(tree, 'button', (element) => element.props.role === 'tab')
+    expect(tabs.map(childText)).toEqual(['tab.plugins', 'tab.errors'])
+    expect(tabs[0]?.props['aria-selected']).toBe(true)
+    expect(tabs[1]?.props['aria-selected']).toBe(false)
+    const panel = nodesOf(tree, 'section', (element) => element.props.role === 'tabpanel')[0]
+    expect(panel?.props.id).toBe('dsh-obs-panel-plugins')
+    expect(panel?.props['aria-labelledby']).toBe('dsh-obs-tab-plugins')
+    expect(childText(tree)).toContain('plugins.column.plugin')
+  })
+
+  it('moves between the primary tabs with the arrow keys, Home, and End', () => {
+    const render = statefulPanel()
+    const view = (): unknown => render(panelProps(detailReport()))
+    const tabs = (tree: unknown): Element[] =>
+      nodesOf(tree, 'button', (element) => element.props.role === 'tab')
+    const press = (tree: unknown, index: number, key: string): void => {
+      const handler = tabs(tree)[index]?.props.onKeyDown as
+        | ((event: { key: string; preventDefault: () => void }) => void)
         | undefined
-      handler?.({ currentTarget: { open } })
+      handler?.({ key, preventDefault: () => {} })
     }
-
-    let tree = render(base)
-    expect(detailsOf(tree)?.props.open).toBe(false)
-    expect(kpiOf(tree)?.props['aria-expanded']).toBe(false)
-
-    toggle(tree, true)
-    tree = render(base)
-    expect(detailsOf(tree)?.props.open).toBe(true)
-    expect(kpiOf(tree)?.props['aria-expanded']).toBe(true)
-
-    toggle(tree, false)
-    tree = render(base)
-    expect(detailsOf(tree)?.props.open).toBe(false)
-    expect(kpiOf(tree)?.props['aria-expanded']).toBe(false)
-
-    const focused: string[] = []
-    const focusCalls: string[] = []
-    const globals = globalThis as { document?: unknown }
-    const original = globals.document
-    globals.document = {
-      getElementById(id: string) {
-        focused.push(id)
-        return {
-          focus: () => {
-            focusCalls.push(id)
-          },
-        }
-      },
-    }
-    try {
-      const onClick = kpiOf(tree)?.props.onClick as (() => void) | undefined
-      expect(onClick).toBeDefined()
-      onClick?.()
-      tree = render(base)
-      expect(detailsOf(tree)?.props.open).toBe(true)
-      expect(focused).toEqual(['dsh-obs-failures'])
-      expect(focusCalls).toEqual(['dsh-obs-failures'])
-      // The focus target is the section itself, focusable only with tabIndex -1.
-      const section = nodesOf(
-        tree,
-        'section',
-        (element) => element.props.id === module.FAILURE_SECTION_ID,
-      )[0]
-      expect(section?.props.tabIndex).toBe(-1)
-    } finally {
-      globals.document = original
-    }
+    press(view(), 0, 'ArrowRight')
+    let tree = view()
+    expect(tabs(tree)[1]?.props['aria-selected']).toBe(true)
+    expect(
+      nodesOf(tree, 'section', (element) => element.props.role === 'tabpanel')[0]?.props.id,
+    ).toBe('dsh-obs-panel-errors')
+    press(tree, 1, 'ArrowRight')
+    tree = view()
+    expect(tabs(tree)[0]?.props['aria-selected']).toBe(true)
+    press(tree, 0, 'End')
+    tree = view()
+    expect(tabs(tree)[1]?.props['aria-selected']).toBe(true)
+    press(tree, 1, 'Home')
+    tree = view()
+    expect(tabs(tree)[0]?.props['aria-selected']).toBe(true)
   })
 
-  it('resolves the optional Workspace and forwards it with the view props', () => {
-    const workspace = { openSession: () => {}, startSession: () => {} }
-    const inspectCall = () => {}
-    const openView = () => {}
-    const resolved = registrationsWithReflect({
-      get: (name) => (name === 'uiWorkspace' ? workspace : undefined),
-    })[0]
-    if (resolved === undefined) throw new Error('the view was not registered')
-    const element = resolved.component({ sessionId: 's1', inspectCall, openView }) as {
-      props: Record<string, unknown>
-    }
-    expect(element.props.workspace).toBe(workspace)
-    expect(element.props.inspectCall).toBe(inspectCall)
-    expect(element.props.openView).toBe(openView)
-
-    const absent = registrationsWithReflect()[0]
-    if (absent === undefined) throw new Error('the view was not registered')
-    const withoutService = absent.component({}) as { props: Record<string, unknown> }
-    expect(withoutService.props.workspace).toBeUndefined()
-
-    const throwing = registrationsWithReflect({
-      get: () => {
-        throw new Error('service unavailable')
-      },
-    })[0]
-    if (throwing === undefined) throw new Error('the view was not registered')
-    const degraded = throwing.component({}) as { props: Record<string, unknown> }
-    expect(degraded.props.workspace).toBeUndefined()
-  })
-
-  it('hides remote actions without Workspace while keeping local navigation and copy', () => {
-    const { module } = loadBundle()
-    const render = (report: Report, props: Record<string, unknown> = {}): unknown =>
-      renderTree(
-        module.ObservabilityPanel?.({
-          range: 'session',
-          report,
-          error: null,
-          t: translate,
-          onRange: () => {},
-          now: NOW,
-          sessionId: 'session-1',
-          ...props,
-        }),
-      )
-    const buttons = (tree: unknown): string[] =>
-      elements(tree)
-        .filter((element) => element.type === 'button')
-        .map(childText)
-
-    // A remote entry with no Workspace service has no Open and no Fix.
-    const localOnly = render(singleFailureReport('session-2'), { inspectCall: () => {} })
-    expect(buttons(localOnly)).not.toContain('failure.open')
-    expect(buttons(localOnly)).not.toContain('failure.fix')
-    expect(buttons(localOnly)).toContain('failure.copy')
-    // The same entry is actionable once the optional service resolves.
-    const withWorkspace = render(singleFailureReport('session-2'), {
-      inspectCall: () => {},
-      workspace: { openSession: () => {}, startSession: () => {} },
-    })
-    expect(buttons(withWorkspace)).toContain('failure.open')
-    expect(buttons(withWorkspace)).toContain('failure.fix')
-  })
-
-  it('keeps a recovered-only failing tool out of needs attention', () => {
-    const { module } = loadBundle()
-    const report = recoveredRowReport()
-    const row = report.rows.find((candidate) => candidate.id === 'writes')
-    expect(row?.status).toBe('error')
-    expect(row?.unrecoveredErrors).toBe(0)
-    const banner = renderTree(module.HealthBanner?.({ report, t: translate }))
-    expect(childText(banner)).toContain('health.ok')
-    const board = renderTree(module.PluginBoard?.({ report, t: translate, now: NOW }))
-    const sections = nodesOf(board, 'section')
-    const section = (key: string) =>
-      sections.find((candidate) => childText(candidate).includes(key))
-    expect(section('section.attention')).toBeUndefined()
-    expect(childText(section('section.active'))).toContain('Writes')
-    expect(childText(board)).toContain('1 card.errors')
-  })
-
-  it('draws a mixed failing share proportionally with its count and percentage', () => {
+  it('renders one plugin row per plugin with status words and the seven columns', () => {
     const { module } = loadBundle()
     const rendered = renderTree(
-      module.ToolsPanel?.({ outcomes: mixedToolReport().toolOutcomes, t: translate }),
-    )
-    const fail = nodesOf(rendered, 'span', (element) =>
-      String(element.props.className ?? '').includes('dsh-obs-bars-fail'),
-    )[0]
-    expect(fail?.props.style).toEqual({ width: '9%' })
-    expect(childText(rendered)).toContain('17 failure.of 179 · 9%')
-  })
-
-  it('counts distinct sessions in the silent-row denominators', () => {
-    const { module } = loadBundle()
-    const report = silentAcrossSessionsReport()
-    expect(report.totals.sessions).toBe(2)
-    const board = renderTree(module.PluginBoard?.({ report, t: translate, now: NOW }))
-    const silent = nodesOf(board, 'li', (element) => element.props['data-status'] === 'silent')
-    expect(silent).toHaveLength(1)
-    expect(childText(silent[0])).toContain('0 failure.of 2 kpi.session')
-  })
-
-  it('names the latest failure tool, error name, and code on an error card', () => {
-    const { module } = loadBundle()
-    const report = errorCardReport()
-    const board = renderTree(module.PluginBoard?.({ report, t: translate, now: NOW }))
-    const card = nodesOf(board, 'article').find((element) => childText(element).includes('Writes'))
-    expect(childText(card)).toContain('write · NewError · E_NEW')
-    expect(childText(card)).not.toContain('E_OLD')
-    expect(
-      childText(
-        nodesOf(
-          card as Element,
-          'span',
-          (element) => String(element.props.className ?? '') === 'dsh-obs-pill',
-        )[0],
-      ),
-    ).toBe('status.error')
-  })
-
-  it('keeps blind spots in a collapsed block', () => {
-    const { module } = loadBundle()
-    const rendered = renderTree(module.BlindSpots?.({ report: fixtureReport(), t: translate }))
-    const details = nodesOf(rendered, 'details')[0]
-    expect(details?.props.open).toBeUndefined()
-    expect(childText(rendered)).toContain('blind.title')
-  })
-
-  it('shows loading, empty, and route-error states', () => {
-    const { module } = loadBundle()
-    const panel = (props: Record<string, unknown>): string =>
-      childText(
-        renderTree(
-          module.ObservabilityPanel?.({
-            range: 'session',
-            t: translate,
-            onRange: () => {},
-            now: NOW,
-            ...props,
-          }),
-        ),
-      )
-    expect(panel({ report: null, error: null })).toContain('state.loading')
-    expect(
-      panel({
-        report: {
-          range: 'session',
-          from: 0,
-          to: 0,
-          bucketLabels: [],
-          totals: { turns: 0, steps: 0, toolCalls: 0, errors: 0, records: 0, sessions: 0 },
-          activity: [],
-          errorSeries: [],
-          rows: [],
-          blindSpots: [],
-        },
-        error: null,
-      }),
-    ).toContain('state.empty')
-    const failed = renderTree(
-      module.ObservabilityPanel?.({
-        range: 'session',
-        report: null,
-        error: 'boom',
+      module.PluginsView?.({
+        report: fixtureReport(),
         t: translate,
-        onRange: () => {},
         now: NOW,
+        onOpenErrors: () => {},
+        actions: {},
       }),
     )
-    expect(childText(failed)).toContain('state.error boom')
-    expect(nodesOf(failed, 'p').some((element) => element.props.role === 'alert')).toBe(true)
+    const headers = nodesOf(rendered, 'th')
+    expect(headers.map(childText)).toEqual([
+      'plugins.column.plugin',
+      'plugins.column.status',
+      'plugins.column.observed',
+      'plugins.column.errors',
+      'plugins.column.errorRate',
+      'plugins.column.lastError',
+      'plugins.column.lastActivity',
+    ])
+    expect(headers.every((header) => header.props.scope === 'col')).toBe(true)
+    const text = childText(rendered)
+    expect(text).toContain('Delegation')
+    expect(text).toContain('Writes')
+    expect(text).toContain('Silent plugin')
+    expect(text).toContain('Missing plugin')
+    // Status is written, not colour alone; a recovered-only failure stays active.
+    expect(text).toContain('status.active')
+    expect(text).toContain('status.silent')
+    expect(text).toContain('status.not loaded')
+    expect(text).not.toContain('status.error')
+    // One joined row per plugin, never a duplicate.
+    expect((text.match(/Delegation/g) ?? []).length).toBe(1)
+
+    const failing = renderTree(
+      module.PluginsView?.({
+        report: errorCardReport(),
+        t: translate,
+        now: NOW,
+        onOpenErrors: () => {},
+        actions: {},
+      }),
+    )
+    expect(childText(failing)).toContain('status.error')
+    expect(childText(failing)).toContain('2 plugins.calls')
   })
 
-  it('offers four ranges and selects the active one', () => {
+  it('filters the plugin table by status chip and by text', () => {
+    const props = (report: Report): Record<string, unknown> => ({
+      report,
+      t: translate,
+      now: NOW,
+      onOpenErrors: () => {},
+      actions: {},
+    })
+    const chip = (tree: unknown, label: string): Element | undefined =>
+      elements(tree).find(
+        (element) =>
+          element.type === 'button' &&
+          element.props['aria-pressed'] !== undefined &&
+          childText(element).startsWith(label),
+      )
+    const filtered = statefulComponent('PluginsView')
+    let tree = filtered(props(fixtureReport()))
+    ;(chip(tree, 'plugins.filter.errors')?.props.onClick as (() => void) | undefined)?.()
+    tree = filtered(props(fixtureReport()))
+    // A recovered-only failure window has no error row.
+    expect(childText(tree)).toContain('plugins.filteredEmpty')
+
+    const failing = statefulComponent('PluginsView')
+    let failingTree = failing(props(errorCardReport()))
+    ;(chip(failingTree, 'plugins.filter.errors')?.props.onClick as (() => void) | undefined)?.()
+    failingTree = failing(props(errorCardReport()))
+    expect(childText(failingTree)).toContain('Writes')
+    expect(childText(failingTree)).not.toContain('plugins.filteredEmpty')
+
+    const searched = statefulComponent('PluginsView')
+    let searchTree = searched(props(fixtureReport()))
+    const search = nodesOf(searchTree, 'input', (element) => element.props.type === 'search')[0]
+    ;(search?.props.onChange as ((event: unknown) => void) | undefined)?.({
+      currentTarget: { value: 'silent' },
+    })
+    searchTree = searched(props(fixtureReport()))
+    expect(childText(searchTree)).toContain('Silent plugin')
+    expect(childText(searchTree)).not.toContain('Delegation')
+  })
+
+  it('opens the Errors tab filtered by plugin from a row error count', () => {
+    const render = statefulPanel()
+    let tree = render(panelProps(detailReport()))
+    const errorButton = elements(tree).find(
+      (element) =>
+        element.type === 'button' &&
+        String(element.props.className ?? '').includes('dsh-obs-err') &&
+        childText(element) === '1',
+    )
+    expect(errorButton).toBeDefined()
+    ;(errorButton?.props.onClick as (() => void) | undefined)?.()
+    tree = render(panelProps(detailReport()))
+    const select = elements(tree).find((element) => element.type === 'select')
+    expect(select?.props.value).toBe('writes')
+    expect(childText(tree)).toContain('errors.column.exception')
+    expect(childText(tree)).toContain('WriteError · E_WRITE')
+    expect(childText(tree)).toContain('Writes')
+  })
+
+  it('expands a plugin into its exception groups and the newest occurrence', () => {
+    const render = statefulComponent('PluginsView')
+    const props = {
+      report: detailReport(),
+      t: translate,
+      now: NOW,
+      onOpenErrors: () => {},
+      actions: { onOpen: () => {}, canOpen: () => true },
+    }
+    let tree = render(props)
+    const rowButton = elements(tree).find(
+      (element) =>
+        element.type === 'button' && String(element.props.className ?? '') === 'dsh-obs-row-btn',
+    )
+    expect(rowButton?.props['aria-expanded']).toBe(false)
+    expect(String(rowButton?.props['aria-controls'] ?? '')).toContain('dsh-obs-plugin-writes')
+    ;(rowButton?.props.onClick as (() => void) | undefined)?.()
+    tree = render(props)
+    expect(childText(tree)).toContain('plugins.detail.groups')
+    expect(childText(tree)).toContain('WriteError · E_WRITE')
+    expect(childText(tree)).toContain('plugins.detail.groupHint')
+    // The detail row carries the id the row control addresses.
+    const detail = elements(tree).find(
+      (element) => String(element.props.id ?? '') === 'dsh-obs-plugin-writes',
+    )
+    expect(detail).toBeDefined()
+    expect(childText(tree)).toContain('detail.stackNote')
+    expect(childText(tree)).toContain('detail.stackNotRecorded')
+    const groupButton = elements(tree).find(
+      (element) =>
+        element.type === 'button' && String(element.props.className ?? '') === 'dsh-obs-group-btn',
+    )
+    expect(groupButton?.props['aria-expanded']).toBe(true)
+    ;(groupButton?.props.onClick as (() => void) | undefined)?.()
+    tree = render(props)
+    expect(childText(tree)).not.toContain('detail.stackNote')
+  })
+
+  it('shows guidance readiness, not-instrumented plugins, and unowned failures separately', () => {
     const { module } = loadBundle()
-    let selected = ''
-    const tree = renderTree(
-      module.RangeSelector?.({
-        range: 'week',
+    const report = fixtureReport()
+    const rendered = renderTree(
+      module.PluginsView?.({
+        report,
         t: translate,
-        onRange: (value: string) => {
-          selected = value
+        now: NOW,
+        onOpenErrors: () => {},
+        actions: {},
+      }),
+    )
+    const text = childText(rendered)
+    expect(text).toContain('plugins.guidance.title · 1')
+    expect(text).toContain('Prompt-only plugin · status.guidance')
+    expect(text).toContain('plugins.notInstrumented.title · 1')
+    expect(text).toContain('Telegram')
+    // A guidance entry is never also an installed-but-not-instrumented entry.
+    expect((text.match(/Prompt-only plugin/g) ?? []).length).toBe(1)
+    const unowned = renderTree(
+      module.PluginsView?.({
+        report: failureReport(),
+        t: translate,
+        now: NOW,
+        onOpenErrors: () => {},
+        actions: {},
+      }),
+    )
+    expect(childText(unowned)).toContain('plugins.unowned.title')
+
+    const readiness = renderTree(
+      module.PluginsView?.({
+        report: readinessReport({
+          skillsComplete: true,
+          sections: new Set(['dsh-studio:ponytail']),
+          skills: new Set(['ponytail']),
+        }),
+        t: translate,
+        now: NOW,
+        onOpenErrors: () => {},
+        actions: {},
+      }),
+    )
+    expect(childText(readiness)).toContain('readiness.mounted')
+  })
+
+  it('covers the Plugins states without a false healthy claim', () => {
+    const { module } = loadBundle()
+    const render = statefulComponent('PluginsView')
+    const empty = renderTree(
+      module.PluginsView?.({
+        report: windowReport({}),
+        t: translate,
+        now: NOW,
+        onOpenErrors: () => {},
+        actions: {},
+      }),
+    )
+    expect(childText(empty)).toContain('plugins.empty')
+    expect(childText(empty)).toContain('plugins.verdict.calm')
+
+    const props = {
+      report: fixtureReport(),
+      t: translate,
+      now: NOW,
+      onOpenErrors: () => {},
+      actions: {},
+    }
+    let tree = render(props)
+    const search = nodesOf(tree, 'input', (element) => element.props.type === 'search')[0]
+    ;(search?.props.onChange as ((event: unknown) => void) | undefined)?.({
+      currentTarget: { value: 'nothing-matches-this' },
+    })
+    tree = render(props)
+    expect(childText(tree)).toContain('plugins.filteredEmpty')
+
+    const unavailable = renderTree(
+      module.PluginsView?.({
+        report: unavailableReport(),
+        t: translate,
+        now: NOW,
+        onOpenErrors: () => {},
+        actions: {},
+      }),
+    )
+    expect(childText(unavailable)).toContain('plugins.unavailable')
+    expect(nodesOf(unavailable, 'table')).toHaveLength(1)
+
+    const guidance = renderTree(
+      module.PluginsView?.({
+        report: guidanceOnlyReport(),
+        t: translate,
+        now: NOW,
+        onOpenErrors: () => {},
+        actions: {},
+      }),
+    )
+    expect(childText(guidance)).toContain('plugins.guidance.title · 1')
+    expect(childText(guidance)).toContain('plugins.verdict.calm')
+  })
+
+  it('covers the report error state with a retry and a local tab switch', () => {
+    const { module } = loadBundle()
+    const render = statefulPanel()
+    let retried = 0
+    let tree = render({
+      ...panelProps(fixtureReport()),
+      report: null,
+      error: 'the report request failed',
+      onRetry: () => {
+        retried += 1
+      },
+    })
+    const alert = nodesOf(tree, 'div', (element) => element.props.role === 'alert')[0]
+    expect(alert).toBeDefined()
+    expect(childText(alert)).toContain('state.error the report request failed')
+    const retry = findButton(alert, 'state.retry')
+    expect(retry).toBeDefined()
+    ;(retry?.props.onClick as (() => void) | undefined)?.()
+    expect(retried).toBe(1)
+    // A local tab switch needs no report and no refetch.
+    ;(
+      nodesOf(tree, 'button', (element) => element.props.role === 'tab')[1]?.props.onClick as
+        | (() => void)
+        | undefined
+    )?.()
+    tree = render({
+      ...panelProps(fixtureReport()),
+      report: null,
+      error: 'the report request failed',
+      onRetry: () => {},
+    })
+    expect(
+      nodesOf(tree, 'button', (element) => element.props.role === 'tab')[1]?.props['aria-selected'],
+    ).toBe(true)
+
+    const loading = renderTree(
+      module.ObservabilityPanel?.({ ...panelProps(fixtureReport()), report: null, error: null }),
+    )
+    expect(childText(loading)).toContain('state.loading')
+    const noSessions = renderTree(module.ObservabilityPanel?.({ ...panelProps(windowReport({})) }))
+    expect(childText(noSessions)).toContain('state.empty')
+  })
+
+  it('opens a prefilled fix draft with append mode from the Errors tab', () => {
+    const { module } = loadBundle()
+    const report = detailReport()
+    const group = report.failureGroups[0]
+    if (group === undefined) return
+    const started: Array<{ prompt?: string; whenDraftExists?: string }> = []
+    const rendered = renderTree(
+      module.ErrorsDetail?.({
+        group,
+        t: translate,
+        now: NOW,
+        actions: {
+          onFix: () => {
+            started.push({ prompt: 'draft', whenDraftExists: 'append' })
+          },
         },
       }),
     )
-    const buttons = nodesOf(tree, 'button')
-    expect(buttons.map((button) => button.props.children)).toEqual([
-      'range.session',
-      'range.day',
-      'range.week',
-      'range.month',
-    ])
-    expect(buttons[2]?.props['aria-pressed']).toBe(true)
-    expect(buttons[0]?.props['aria-pressed']).toBe(false)
-    const click = buttons[1]?.props.onClick as () => void
-    click()
-    expect(selected).toBe('day')
-  })
+    const fix = findButton(rendered, 'detail.fix')
+    ;(fix?.props.onClick as (() => void) | undefined)?.()
+    expect(started).toEqual([{ prompt: 'draft', whenDraftExists: 'append' }])
 
-  it('never renders message text or tool arguments and shows metadata on demand', () => {
-    loadBundle()
+    // The shell builds the actual bounded draft and appends it to an existing one.
     const render = statefulPanel()
-    const report = fixtureReport()
-    const props = {
-      range: 'session',
-      report,
-      error: null,
-      t: translate,
-      onRange: () => {},
-      now: NOW,
+    let tree = render(panelProps(report))
+    const errorsTab = nodesOf(tree, 'button', (element) => element.props.role === 'tab')[1]
+    ;(errorsTab?.props.onClick as (() => void) | undefined)?.()
+    const sessions: Array<Record<string, unknown>> = []
+    const workspace = {
+      openSession: () => {},
+      startSession: (_workspaceId?: string, options?: Record<string, unknown>) => {
+        sessions.push(options ?? {})
+      },
     }
-    let rendered = render(props)
-    ;(findButton(rendered, 'tab.plugins')?.props.onClick as (() => void) | undefined)?.()
-    rendered = render(props)
-    const visible = childText(rendered)
-    expect(visible).not.toContain(SECRET)
-    expect(JSON.stringify(rendered)).not.toContain(SECRET)
-    expect(JSON.stringify(report)).not.toContain(SECRET)
-    expect(JSON.stringify(report)).not.toContain('notes.md')
-    const failures = report.rows.find((row) => row.id === 'tool-failures')
-    const entry = failures?.details[0]
-    if (entry === undefined) throw new Error('failure detail missing')
-    expect(visible).toContain(new Date(entry.time).toLocaleString())
-    expect(visible).toContain('tool-failures')
-    expect(visible).toContain('turn 1')
-    expect(visible).toContain('error')
+    tree = render({ ...panelProps(report), workspace })
+    const fixButton = findButton(tree, 'detail.fix')
+    expect(fixButton).toBeDefined()
+    ;(fixButton?.props.onClick as (() => void) | undefined)?.()
+    expect(sessions).toHaveLength(1)
+    expect(sessions[0]?.whenDraftExists).toBe('append')
+    expect(String(sessions[0]?.prompt)).toContain('fix.head')
+    expect(String(sessions[0]?.prompt)).toContain('WriteError')
   })
 
+  it('keeps status words, table semantics, focus rings, and reduced motion in the styles', () => {
+    const render = statefulPanel()
+    const tree = render(panelProps(detailReport()))
+    const table = nodesOf(tree, 'table')[0]
+    expect(table?.props['aria-label']).toBe('plugins.table.label')
+    const style = nodesOf(tree, 'style')[0]
+    const css = String(childText(style))
+    expect(css).toContain(':focus-visible')
+    expect(css).toContain('prefers-reduced-motion')
+    expect(css).toContain('.dsh-obs-pill')
+    // The flat failure list control is gone from the shell.
+    expect(
+      elements(tree).find((element) => String(element.props.id ?? '') === 'dsh-obs-failures'),
+    ).toBeUndefined()
+  })
+
+  it('lists grouped exceptions newest first with their owner, events, and sessions', () => {
+    const { module } = loadBundle()
+    const report = failureReport()
+    const rendered = renderTree(
+      module.ErrorsView?.({
+        report,
+        t: translate,
+        now: NOW,
+        onPluginFilter: () => {},
+        actions: {},
+        onOpenPlugins: () => {},
+      }),
+    )
+    const rows = nodesOf(rendered, 'tr', (element) =>
+      String(element.props.className ?? '').includes('dsh-obs-issue-row'),
+    )
+    expect(rows.length).toBe(report.failureGroups.length)
+    // The cut turn is the newest group and sorts first; it is a cut, not an error.
+    expect(childText(rows[0])).toContain('severity.turnCut')
+    const text = childText(rendered)
+    expect(text).toContain('errors.column.exception')
+    expect(text).toContain('owner.unowned')
+    expect(text).toContain('Delegation')
+    // The verdict counts groups and errors separately and excludes cuts.
+    expect(text).toContain('errors.verdict.groups')
+    expect(text).toContain('errors.verdict.errors')
+    const detail = nodesOf(
+      rendered,
+      'aside',
+      (element) => element.props['aria-label'] === 'errors.detail.selected',
+    )
+    expect(detail).toHaveLength(1)
+  })
+
+  it('restores focus to the selected exception row', () => {
+    const { module } = loadBundle()
+    const focused: string[] = []
+    const globalDoc = globalThis as { document?: unknown }
+    const original = globalDoc.document
+    globalDoc.document = {
+      getElementById: (id: string) => ({ focus: () => focused.push(id) }),
+    }
+    try {
+      const rendered = renderTree(
+        module.ErrorsView?.({
+          report: failureReport(),
+          t: translate,
+          now: NOW,
+          onPluginFilter: () => {},
+          actions: {},
+          onOpenPlugins: () => {},
+        }),
+      )
+      const rows = nodesOf(rendered, 'tr', (element) =>
+        String(element.props.className ?? '').includes('dsh-obs-issue-row'),
+      )
+      const rowButton = nodesOf(rows[1] ?? rows[0], 'button')[0]
+      ;(rowButton?.props.onClick as (() => void) | undefined)?.()
+      expect(focused).toHaveLength(1)
+      expect(focused[0]).toContain('dsh-obs-issue-')
+    } finally {
+      if (original === undefined) delete globalDoc.document
+      else globalDoc.document = original
+    }
+  })
+
+  it('filters exceptions by plugin, scope, text, and turn cuts', () => {
+    const { module } = loadBundle()
+    const base = {
+      report: failureReport(),
+      t: translate,
+      now: NOW,
+      onPluginFilter: () => {},
+      actions: {},
+      onOpenPlugins: () => {},
+    }
+    // The plugin filter is controlled by the shell; a filter prop narrows the list.
+    const ownerRows = (tree: unknown): string =>
+      nodesOf(tree, 'tr', (element) =>
+        String(element.props.className ?? '').includes('dsh-obs-issue-row'),
+      )
+        .map(childText)
+        .join('|')
+    const unownedOnly = renderTree(module.ErrorsView?.({ ...base, pluginFilter: 'none' }))
+    expect(ownerRows(unownedOnly)).toContain('owner.unowned')
+    expect(ownerRows(unownedOnly)).not.toContain('Delegation')
+    const ownedOnly = renderTree(module.ErrorsView?.({ ...base, pluginFilter: 'delegation' }))
+    expect(ownerRows(ownedOnly)).toContain('Delegation')
+    expect(ownerRows(ownedOnly)).not.toContain('owner.unowned')
+
+    const render = statefulComponent('ErrorsView')
+    let tree = render(base)
+    const chip = (label: string): Element | undefined =>
+      elements(tree).find(
+        (element) =>
+          element.type === 'button' &&
+          element.props['aria-pressed'] !== undefined &&
+          childText(element).startsWith(label),
+      )
+    ;(chip('errors.filter.cuts')?.props.onClick as (() => void) | undefined)?.()
+    tree = render(base)
+    const rows = nodesOf(tree, 'tr', (element) =>
+      String(element.props.className ?? '').includes('dsh-obs-issue-row'),
+    )
+    expect(rows).toHaveLength(1)
+    expect(childText(rows[0])).toContain('severity.turnCut')
+    const search = nodesOf(tree, 'input', (element) => element.props.type === 'search')[0]
+    ;(search?.props.onChange as ((event: unknown) => void) | undefined)?.({
+      currentTarget: { value: 'nothing-matches' },
+    })
+    tree = render(base)
+    expect(childText(tree)).toContain('errors.filteredEmpty')
+  })
+
+  it('renders a tool failure detail with message, facts, arguments, and trace', () => {
+    const { module } = loadBundle()
+    const report = detailReport()
+    const group = report.failureGroups[0]
+    expect(group).toBeDefined()
+    if (group === undefined) return
+    expect(group.latest.message).toContain('[redacted]')
+    expect(group.latest.argumentsExcerpt).toContain('[redacted]')
+    const rendered = renderTree(
+      module.ErrorsDetail?.({
+        group,
+        t: translate,
+        now: NOW,
+        actions: { onOpen: () => {}, canOpen: () => true },
+      }),
+    )
+    const text = childText(rendered)
+    expect(text).toContain('WriteError · E_WRITE')
+    expect(text).toContain('detail.session')
+    expect(text).toContain('detail.turnStep')
+    expect(text).toContain('detail.call')
+    expect(text).toContain('detail.duration')
+    expect(text).toContain('detail.recoveredYes')
+    expect(text).toContain('detail.args')
+    expect(text).toContain('detail.trace')
+    expect(text).toContain('detail.stackNotRecorded')
+    expect(text).not.toContain('SUPERSECRETVALUE')
+    expect(text).not.toContain('hunter2')
+    const trace = nodesOf(rendered, 'li', (element) => element.props['data-fail'] === 'true')
+    expect(trace).toHaveLength(1)
+  })
+
+  it('renders a turn failure detail with the provider note and no arguments', () => {
+    const { module } = loadBundle()
+    const report = cutOnlyReport()
+    const group = report.failureGroups[0]
+    if (group === undefined) return
+    const rendered = renderTree(
+      module.ErrorsDetail?.({ group, t: translate, now: NOW, actions: {} }),
+    )
+    const text = childText(rendered)
+    expect(text).toContain('detail.stackNoteProvider')
+    expect(text).not.toContain('detail.args')
+    expect(text).toContain('severity.turnCut')
+  })
+
+  it('renders an absent trace and arguments excerpt without inventing them', () => {
+    const { module } = loadBundle()
+    const rendered = renderTree(
+      module.ErrorsDetail?.({
+        group: failureGroup({
+          ownerId: 'writes',
+          ownerLabel: 'Writes',
+          errorName: 'ToolError',
+          errorCode: 'E_EMPTY',
+          latest: occurrence({ tool: 'write', callId: 'c9', durationMs: undefined }),
+        }),
+        t: translate,
+        now: NOW,
+        actions: {},
+      }),
+    )
+    const text = childText(rendered)
+    expect(text).toContain('detail.traceEmpty')
+    expect(text).not.toContain('detail.args')
+  })
+
+  it('wires the actions with availability rules and a redacted copy text', async () => {
+    const { module } = loadBundle()
+    const report = detailReport()
+    const group = report.failureGroups[0]
+    if (group === undefined) return
+    const opened: string[] = []
+    const fixes: string[] = []
+    const copied: string[] = []
+    const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: {
+        clipboard: {
+          writeText: async (value: string) => {
+            copied.push(value)
+          },
+        },
+      },
+    })
+    try {
+      const rendered = renderTree(
+        module.ErrorsDetail?.({
+          group,
+          t: translate,
+          now: NOW,
+          actions: {
+            onOpen: () => opened.push('open'),
+            canOpen: () => true,
+            openLabel: () => 'detail.open',
+            onFix: () => fixes.push('fix'),
+          },
+        }),
+      )
+      const openButton = findButton(rendered, 'detail.open')
+      expect(openButton).toBeDefined()
+      ;(openButton?.props.onClick as (() => void) | undefined)?.()
+      expect(opened).toEqual(['open'])
+      const fixButton = findButton(rendered, 'detail.fix')
+      ;(fixButton?.props.onClick as (() => void) | undefined)?.()
+      expect(fixes).toEqual(['fix'])
+      const copyButton = findButton(rendered, 'detail.copy')
+      ;(copyButton?.props.onClick as (() => void) | undefined)?.()
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      expect(copied).toHaveLength(1)
+      expect(copied[0]).toContain('WriteError · E_WRITE')
+      expect(copied[0]).toContain('[redacted]')
+      expect(copied[0]).not.toContain('SUPERSECRETVALUE')
+      expect(copied[0]).not.toContain('hunter2')
+
+      // A group outside this client's reach hides the primary action only.
+      const unreachable = renderTree(
+        module.ErrorsDetail?.({
+          group,
+          t: translate,
+          now: NOW,
+          actions: { canOpen: () => false, onOpen: () => {} },
+        }),
+      )
+      expect(findButton(unreachable, 'detail.open')).toBeUndefined()
+      expect(findButton(unreachable, 'detail.copy')).toBeDefined()
+      const degraded = renderTree(
+        module.ErrorsDetail?.({
+          group,
+          t: translate,
+          now: NOW,
+          actions: { degraded: true },
+        }),
+      )
+      expect(childText(degraded)).toContain('detail.degraded')
+      expect(findButton(degraded, 'detail.openSession')).toBeUndefined()
+    } finally {
+      if (descriptor === undefined) delete (globalThis as { navigator?: unknown }).navigator
+      else Object.defineProperty(globalThis, 'navigator', descriptor)
+    }
+  })
+
+  it('covers the Errors states, including a cut-only window that is not an error', () => {
+    const { module } = loadBundle()
+    const empty = renderTree(
+      module.ErrorsView?.({
+        report: windowReport({ events: [event('turn/start', { turn: 1 }, NOW - MINUTE)] }),
+        t: translate,
+        now: NOW,
+        onPluginFilter: () => {},
+        actions: {},
+        onOpenPlugins: () => {},
+      }),
+    )
+    expect(childText(empty)).toContain('errors.empty')
+    const cut = cutOnlyReport()
+    const cutView = renderTree(
+      module.ErrorsView?.({
+        report: cut,
+        t: translate,
+        now: NOW,
+        onPluginFilter: () => {},
+        actions: {},
+        onOpenPlugins: () => {},
+      }),
+    )
+    const cutText = childText(cutView)
+    expect(cutText).toContain('0 errors')
+    expect(cutText).toContain('severity.turnCut')
+    // The verdict counts the whole window, not the rendered groups, and a
+    // bounded list says so.
+    const bounded: Report = {
+      ...failureReport(),
+      failureGroupTotals: { groups: 250, sessions: 17, fullyRecovered: 3, unownedEvents: 0 },
+    }
+    const boundedView = renderTree(
+      module.ErrorsView?.({
+        report: bounded,
+        t: translate,
+        now: NOW,
+        onPluginFilter: () => {},
+        actions: {},
+        onOpenPlugins: () => {},
+      }),
+    )
+    const boundedText = childText(boundedView)
+    expect(boundedText).toContain('250 errors.verdict.groups')
+    expect(boundedText).toContain('21 errors.verdict.errors')
+    expect(boundedText).toContain('3 errors.verdict.of 250 errors.verdict.recovered')
+    expect(boundedText).toContain('errors.bounded 22 errors.verdict.of 250')
+  })
   it('refetches the report when the range changes', async () => {
     loadBundle()
     const urls: string[] = []
@@ -1920,7 +1607,7 @@ describe('Observability Client half', () => {
       if (registration === undefined) throw new Error('the client bundle did not register a module')
       const states: unknown[] = []
       let cursor = 0
-      const effects: Array<() => void | (() => void)> = []
+      const effects: Array<() => undefined | (() => void)> = []
       const react = {
         useState(initial: unknown) {
           const index = cursor
@@ -1936,7 +1623,7 @@ describe('Observability Client half', () => {
           }
           return [states[index], set]
         },
-        useEffect(effect: () => void | (() => void)) {
+        useEffect(effect: () => undefined | (() => void)) {
           effects.push(effect)
         },
       }
@@ -2709,136 +2396,185 @@ function pillText(element: Element | undefined): string {
 }
 
 describe('sub-views, outcome tiles, tasks, and hypotheses', () => {
-  it('opens on Overview and switches among four sub-views without leaving the range selector', () => {
-    loadBundle()
+  it('opens the legacy Dashboard, Episodes, and Hypotheses from the More menu', () => {
     const render = statefulPanel()
-    const base = panelProps(fixtureReport())
-    const tabs = (tree: unknown): Element[] =>
-      nodesOf(tree, 'button', (element) => element.props.role === 'tab')
-    const selected = (tree: unknown): string[] =>
-      tabs(tree)
-        .filter((tab) => tab.props['aria-selected'] === true)
-        .map(childText)
+    const opened: string[] = []
+    const base = {
+      ...panelProps(fixtureReport()),
+      onSubView: (view: string) => opened.push(view),
+    }
     let tree = render(base)
-    expect(tabs(tree).map(childText)).toEqual([
-      'tab.overview',
-      'tab.plugins',
-      'tab.tasks',
-      'tab.hypotheses',
-    ])
-    expect(tabs(tree).map((tab) => tab.props['aria-selected'])).toEqual([true, false, false, false])
-    expect(tabs(tree)[0]?.props.tabIndex).toBe(0)
-    expect(tabs(tree)[1]?.props.tabIndex).toBe(-1)
-    const tabpanel = nodesOf(tree, 'div', (element) => element.props.role === 'tabpanel')[0]
-    expect(tabpanel?.props.id).toBe('dsh-obs-panel-overview')
-    expect(tabpanel?.props['aria-labelledby']).toBe('dsh-obs-tab-overview')
+    const menuItem = (label: string): Element | undefined =>
+      elements(tree).find((element) => element.type === 'button' && childText(element) === label)
+    expect(menuItem('tab.overview')).toBeDefined()
+    expect(menuItem('tab.tasks')).toBeDefined()
+    expect(menuItem('tab.hypotheses')).toBeDefined()
+    ;(menuItem('tab.overview')?.props.onClick as (() => void) | undefined)?.()
+    tree = render(base)
+    // The legacy Dashboard is the former Overview, behind More.
     expect(childText(tree)).toContain('verdict.insufficient')
-    expect(
-      nodesOf(tree, 'fieldset', (element) => element.props['aria-label'] === 'range.label'),
-    ).toHaveLength(1)
-
-    ;(findButton(tree, 'tab.plugins')?.props.onClick as (() => void) | undefined)?.()
+    expect(childText(tree)).toContain('kpi.turns')
+    expect(nodesOf(tree, 'button', (element) => element.props.role === 'tab')).toHaveLength(2)
+    ;(
+      nodesOf(tree, 'button', (element) => element.props.role === 'tab')[0]?.props.onClick as
+        | (() => void)
+        | undefined
+    )?.()
     tree = render(base)
-    expect(selected(tree)).toEqual(['tab.plugins'])
-    expect(nodesOf(tree, 'div', (element) => element.props.role === 'tabpanel')[0]?.props.id).toBe(
-      'dsh-obs-panel-plugins',
-    )
-    expect(childText(tree)).toContain('section.attention')
-
-    ;(findButton(tree, 'tab.tasks')?.props.onClick as (() => void) | undefined)?.()
+    expect(childText(tree)).toContain('plugins.column.plugin')
+    // Episodes is the former Tasks.
+    ;(menuItem('tab.tasks')?.props.onClick as (() => void) | undefined)?.()
     tree = render(base)
-    expect(selected(tree)).toEqual(['tab.tasks'])
     expect(childText(tree)).toContain('tasks.title')
-
-    ;(findButton(tree, 'tab.hypotheses')?.props.onClick as (() => void) | undefined)?.()
-    tree = render(base)
-    expect(selected(tree)).toEqual(['tab.hypotheses'])
-    expect(childText(tree)).toContain('hypothesis.title')
-
-    ;(findButton(tree, 'tab.overview')?.props.onClick as (() => void) | undefined)?.()
-    tree = render(base)
-    expect(selected(tree)).toEqual(['tab.overview'])
+    ;(menuItem('tab.hypotheses')?.props.onClick as (() => void) | undefined)?.()
+    expect(opened).toEqual(['overview', 'tasks', 'hypotheses'])
   })
 
   it('opens the matching plugin row from a scorecard link', () => {
-    loadBundle()
-    const render = statefulPanel()
-    const base = panelProps(richReport())
-    let tree = render(base)
-    const link = elements(tree).find(
-      (element) => element.type === 'button' && childText(element) === 'scorecard.rowDetail',
-    )
-    expect(link).toBeDefined()
-    ;(link?.props.onClick as (() => void) | undefined)?.()
-    tree = render(base)
-    expect(
-      nodesOf(
-        tree,
-        'button',
-        (element) => element.props.role === 'tab' && element.props['aria-selected'] === true,
-      ).map(childText),
-    ).toEqual(['tab.plugins'])
-    const focused = nodesOf(tree, 'article', (element) => element.props['data-focus'] === 'true')
-    expect(focused).toHaveLength(1)
-    expect(childText(focused[0])).toContain('Goal continuity')
-  })
-
-  it('moves between the sub-views with the keyboard', () => {
-    loadBundle()
+    const { module } = loadBundle()
     const render = statefulPanel()
     const base = panelProps(fixtureReport())
     let tree = render(base)
-    const selected = (current: unknown): string[] =>
-      nodesOf(
-        current,
-        'button',
-        (element) => element.props.role === 'tab' && element.props['aria-selected'] === true,
-      ).map(childText)
-    const press = (key: string): void => {
-      const tab = nodesOf(
-        tree,
-        'button',
-        (element) => element.props.role === 'tab' && element.props['aria-selected'] === true,
-      )[0]
-      const handler = tab?.props.onKeyDown as
-        | ((event: { key: string; preventDefault: () => void }) => void)
-        | undefined
-      handler?.({ key, preventDefault: () => {} })
+    const dashboard = elements(tree).find(
+      (element) => element.type === 'button' && childText(element) === 'tab.overview',
+    )
+    ;(dashboard?.props.onClick as (() => void) | undefined)?.()
+    tree = render(base)
+    const rowLink = elements(tree).find(
+      (element) => element.type === 'button' && childText(element) === 'scorecard.rowDetail',
+    )
+    expect(rowLink).toBeDefined()
+    // The row a scorecard link names opens expanded on the Plugins tab.
+    const focused = renderTree(
+      module.PluginsView?.({
+        report: fixtureReport(),
+        t: translate,
+        now: NOW,
+        onOpenErrors: () => {},
+        actions: {},
+        focusPlugin: 'delegation',
+      }),
+    )
+    expect(childText(focused)).toContain('plugins.detail.groups')
+    expect(childText(focused)).toContain('Delegation')
+  })
+
+  it('opens the weekly hypothesis window on first open while Day is selected', async () => {
+    const report: Report = {
+      ...fixtureReport(),
+      hypotheses: [
+        {
+          index: 0,
+          description: 'A weekly hypothesis',
+          metric: 'failure-rate',
+          direction: 'decrease',
+          threshold: 0.1,
+          window: 'week',
+          minSamples: 5,
+          samples: 12,
+          current: 0.2,
+          baseline: 0.3,
+          status: 'supported',
+          label: 'supported in the observed window',
+          observed: 'association, not proof',
+        },
+      ],
     }
-    press('ArrowRight')
-    tree = render(base)
-    expect(selected(tree)).toEqual(['tab.plugins'])
-    press('End')
-    tree = render(base)
-    expect(selected(tree)).toEqual(['tab.hypotheses'])
-    press('Home')
-    tree = render(base)
-    expect(selected(tree)).toEqual(['tab.overview'])
-    press('ArrowLeft')
-    tree = render(base)
-    expect(selected(tree)).toEqual(['tab.hypotheses'])
-    press('ArrowRight')
-    tree = render(base)
-    expect(selected(tree)).toEqual(['tab.overview'])
+    const urls: string[] = []
+    const originalFetch = globalThis.fetch
+    globalThis.fetch = (async (input: string) => {
+      urls.push(input)
+      return { ok: true, status: 200, json: async () => report }
+    }) as unknown as typeof fetch
+    const states: unknown[] = []
+    let cursor = 0
+    let effectCursor = 0
+    const effects: Array<{ run: () => void; deps?: readonly unknown[]; ran: boolean }> = []
+    const react = {
+      useState(initial: unknown) {
+        const index = cursor
+        cursor += 1
+        if (!(index in states)) {
+          states[index] = typeof initial === 'function' ? (initial as () => unknown)() : initial
+        }
+        const set = (next: unknown): void => {
+          states[index] =
+            typeof next === 'function' ? (next as (value: unknown) => unknown)(states[index]) : next
+        }
+        return [states[index], set]
+      },
+      useEffect(run: () => void, deps?: readonly unknown[]) {
+        const index = effectCursor
+        effectCursor += 1
+        const previous = effects[index]
+        const changed =
+          previous === undefined ||
+          deps === undefined ||
+          previous.deps === undefined ||
+          deps.length !== previous.deps.length ||
+          deps.some((value, at) => value !== previous.deps?.[at])
+        if (changed) effects[index] = { run, ...(deps === undefined ? {} : { deps }), ran: false }
+      },
+    }
+    const file = join(packageDir, 'lib', 'client.js')
+    let registration: LoaderRegistration | undefined
+    const window = {
+      __ModuleLoader__: {
+        load(value: LoaderRegistration): void {
+          registration = value
+        },
+      },
+    }
+    new Function('window', readFileSync(file, 'utf8'))(window)
+    if (registration === undefined) throw new Error('bundle missing')
+    const hooked = registration.factory((id) => {
+      if (id === 'react/jsx-runtime') return { jsx, jsxs: jsx, Fragment }
+      if (id === 'react') return react
+      return {}
+    })
+    const flush = (): void => {
+      for (const effect of effects) {
+        if (!effect.ran) {
+          effect.ran = true
+          effect.run()
+        }
+      }
+    }
+    const render = (): unknown => {
+      cursor = 0
+      effectCursor = 0
+      return renderTree(hooked.ObservabilityView?.({ t: translate, sessionId: 'session-1' }))
+    }
+    const settle = async (): Promise<unknown> => {
+      let tree = render()
+      flush()
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      tree = render()
+      return tree
+    }
+    try {
+      let tree = await settle()
+      const dayButton = findButton(tree, 'range.day')
+      ;(dayButton?.props.onClick as (() => void) | undefined)?.()
+      tree = await settle()
+      const hypotheses = elements(tree).find(
+        (element) => element.type === 'button' && childText(element) === 'tab.hypotheses',
+      )
+      ;(hypotheses?.props.onClick as (() => void) | undefined)?.()
+      tree = await settle()
+      expect(urls).toEqual([
+        '/plugins/dsh-studio-observability/report?range=session&session=session-1',
+        '/plugins/dsh-studio-observability/report?range=day&session=session-1',
+        '/plugins/dsh-studio-observability/report?range=day&session=session-1&hypotheses=1',
+      ])
+      const text = childText(tree)
+      expect(text).toContain('A weekly hypothesis')
+      expect(text).toContain('hypothesis.metric.failureRate')
+      expect(text).toContain('hypothesis.status.supported')
+    } finally {
+      globalThis.fetch = originalFetch
+    }
   })
-
-  it('asks the view for the hypothesis windows when that tab opens', () => {
-    const opened: string[] = []
-    const render = statefulPanel()
-    const base = { ...panelProps(fixtureReport()), onSubView: (view: string) => opened.push(view) }
-    const tree = render(base)
-    const hypothesesTab = nodesOf(
-      tree,
-      'button',
-      (element) => element.props.role === 'tab' && childText(element) === 'tab.hypotheses',
-    )[0]
-    ;(hypothesesTab?.props.onClick as (() => void) | undefined)?.()
-    expect(opened).toEqual(['hypotheses'])
-    // While the declared windows load, the tab says so instead of showing stale cards.
-    const loading = render({ ...base, hypothesesLoading: true })
-    expect(childText(loading)).toContain('hypothesis.loading')
-  })
-
   it('moves keyboard focus to the selected tab', () => {
     const { module } = loadBundle()
     const focused: string[] = []
@@ -3011,17 +2747,15 @@ describe('sub-views, outcome tiles, tasks, and hypotheses', () => {
     expect(module.sufficiency?.(report)).toBe('insufficient')
   })
 
-  it('keeps failure access on the Overview', () => {
+  it('keeps failure access on the Overview and opens the Errors tab instead of a list', () => {
     const { module } = loadBundle()
     const report = failureReport()
+    const opened: boolean[] = []
     const rendered = renderTree(
       module.OverviewView?.({
         report,
         t: translate,
-        failuresOpen: false,
-        onToggleFailures: () => {},
-        onRevealFailures: () => {},
-        onClearFilter: () => {},
+        onOpenErrors: () => opened.push(true),
       }),
     )
     const control = elements(rendered).find(
@@ -3029,10 +2763,14 @@ describe('sub-views, outcome tiles, tasks, and hypotheses', () => {
     )
     expect(control).toBeDefined()
     expect(childText(control)).toContain('22')
+    expect(control?.props['aria-controls']).toBe(module.ERRORS_PANEL_ID)
+    ;(control?.props.onClick as (() => void) | undefined)?.()
+    expect(opened).toEqual([true])
+    // No flat failure list and no old failure section remain.
     expect(
       nodesOf(rendered, 'section', (element) => element.props.id === 'dsh-obs-failures'),
-    ).toHaveLength(1)
-    expect(childText(rendered)).toContain('failure.title')
+    ).toHaveLength(0)
+    expect(childText(rendered)).not.toContain('failure.title')
     expect(childText(rendered)).toContain('verdict.insufficient')
   })
 
@@ -3578,21 +3316,36 @@ describe('sub-views, outcome tiles, tasks, and hypotheses', () => {
     const scanned = richReport()
     expect(JSON.stringify(scanned)).not.toContain(SECRET)
     let tree = render(base)
+    // The default Plugins tab writes each status as a word.
     expect(childText(tree)).toContain('status.silent')
+    expect(JSON.stringify(tree)).not.toContain(SECRET)
+    const tab = (label: string): Element | undefined =>
+      nodesOf(
+        tree,
+        'button',
+        (element) => element.props.role === 'tab' && childText(element) === label,
+      )[0]
+    const menuItem = (label: string): Element | undefined =>
+      elements(tree).find((element) => element.type === 'button' && childText(element) === label)
+    ;(tab('tab.errors')?.props.onClick as (() => void) | undefined)?.()
+    tree = render(base)
+    expect(childText(tree)).not.toContain(SECRET)
+    expect(JSON.stringify(tree)).not.toContain(SECRET)
+    ;(menuItem('tab.overview')?.props.onClick as (() => void) | undefined)?.()
+    tree = render(base)
     expect(childText(tree)).toContain('scorecard.insufficient')
-    for (const label of ['tab.plugins', 'tab.tasks', 'tab.hypotheses', 'tab.overview']) {
-      ;(findButton(tree, label)?.props.onClick as (() => void) | undefined)?.()
-      tree = render(base)
-      expect(childText(tree)).not.toContain(SECRET)
-      expect(JSON.stringify(tree)).not.toContain(SECRET)
-    }
-    ;(findButton(tree, 'tab.tasks')?.props.onClick as (() => void) | undefined)?.()
+    expect(JSON.stringify(tree)).not.toContain(SECRET)
+    ;(menuItem('tab.tasks')?.props.onClick as (() => void) | undefined)?.()
     tree = render(base)
     const rowButton = nodesOf(nodesOf(tree, 'tbody')[0], 'button')[0]
     ;(rowButton?.props.onClick as (() => void) | undefined)?.()
     tree = render(base)
     expect(childText(tree)).toContain('tasks.detail')
     expect(childText(tree)).not.toContain(SECRET)
+    expect(JSON.stringify(tree)).not.toContain(SECRET)
+    ;(menuItem('tab.hypotheses')?.props.onClick as (() => void) | undefined)?.()
+    tree = render(base)
+    expect(childText(tree)).toContain('hypothesis.title')
     expect(JSON.stringify(tree)).not.toContain(SECRET)
   })
 
