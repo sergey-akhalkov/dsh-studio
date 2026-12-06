@@ -349,7 +349,7 @@ The tab SHALL use the house control primitives and `--dsw-*` tokens, one visible
 #### Scenario: Row anatomy, group headers, and footer hierarchy
 
 - **WHEN** the tab renders rows with updates available, up to date, needs attention, and could not check
-- **THEN** each group heading names its decision and row count, and each row shows a checkbox only when the row is selectable, its name and monospace package or repository, a used-by label, the installed pin or running runtime, the checked latest stable value in monospace or `Unavailable`, and a status word with a dot
+- **THEN** each group heading names its decision and row count, and each row shows a checkbox only when the row is selectable, its name and monospace package or repository, a used-by label, the installed pin or running runtime, the checked latest stable value in monospace or `Unavailable`, and the installed version coloured by the row's state
 - **AND** the sticky footer states the selected count, places **Preview prompt** as a secondary action beside the single filled primary action, and states the reason when the primary action is disabled because no live session resolves or nothing is selected
 
 #### Scenario: Environment anatomy
@@ -361,7 +361,7 @@ The tab SHALL use the house control primitives and `--dsw-*` tokens, one visible
 #### Scenario: Narrow panel
 
 - **WHEN** the tab is narrower than the breakpoint
-- **THEN** the used-by label and status move under the dependency name and the current and latest values stay readable at the right
+- **THEN** the used-by label moves under the dependency name and the current and latest values stay readable at the right
 - **AND** the package or repository stays available in the row detail and as the row title
 
 #### Scenario: Prompt preview
@@ -513,7 +513,7 @@ failed later check MUST keep the previous successful snapshot.
 
 ### Requirement: Keyboard access and stated conditions
 
-Each row SHALL state its condition in words in addition to any colour or icon, and the tab SHALL be operable from the keyboard: every row disclosure, every checkbox, the header select-all, the Environment disclosure, the prompt preview and Copy, the primary action, and the retry action MUST be reachable and activatable in order, with a visible focus ring. The empty, loading, degraded, handed-off, and no-live-session states MUST each state the next action.
+Each row's condition SHALL be stated in words in addition to any colour or icon — in its group heading, in its row detail, and to assistive technology — and the tab SHALL be operable from the keyboard: every row disclosure, every checkbox, the header select-all, the Environment disclosure, the prompt preview and Copy, the primary action, and the retry action MUST be reachable and activatable in order, with a visible focus ring. The empty, loading, degraded, handed-off, and no-live-session states MUST each state the next action.
 
 #### Scenario: Condition in words
 

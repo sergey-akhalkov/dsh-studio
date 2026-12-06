@@ -463,7 +463,7 @@ describe('table anatomy', () => {
     expect(
       textOf(
         must(
-          findAll(render.tree, (element) => element.props.className === 'dsh-deps-rowstate')[0],
+          findAll(render.tree, (element) => element.props.className === 'dsh-deps-sr')[0],
           'row state',
         ),
       ),
@@ -479,7 +479,7 @@ describe('table anatomy', () => {
     ).toBe('update')
     expect(
       findAll(render.tree, (element) => element.props.className === 'dsh-deps-dot'),
-    ).toHaveLength(2)
+    ).toHaveLength(1)
     expect(
       must(
         findAll(
@@ -1035,7 +1035,7 @@ describe('accessibility and responsive contract', () => {
     expect(PAGE_CSS).toContain('grid-row: 2')
     expect(PAGE_CSS).toContain('position: sticky')
     expect(PAGE_CSS).toContain('.dsh-deps-cell-check label > span')
-    expect(PAGE_CSS).toContain('.dsh-deps-row[data-state="update"] .dsh-deps-latest')
+    expect(PAGE_CSS).toContain('.dsh-deps-row[data-state="update"] .dsh-deps-current')
     expect(PAGE_CSS).not.toContain('dsh-deps-cell-status')
     expect(PAGE_CSS).not.toMatch(/#[0-9a-f]{3,6}/iu)
 

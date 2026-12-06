@@ -682,24 +682,21 @@ window.__ModuleLoader__.load({
                     /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { className: "dsh-deps-nametext", children: [
                       /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-deps-name", title: row.name, children: row.name }),
                       /* @__PURE__ */ (0, import_jsx_runtime.jsx)("code", { className: "dsh-deps-pkg", title: row.sourceLabel, children: row.sourceLabel }),
-                      /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-deps-rowstate", children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(StateWord, { row, t }) })
+                      /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-deps-sr", children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(StateWord, { row, t }) })
                     ] }),
-                    /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { className: "dsh-deps-rowmeta", children: [
-                      /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
-                        import_dsh_client_ui_primitives.Pill,
-                        {
-                          className: "dsh-deps-usedby",
-                          title: `${t("detail.owner")}: ${row.owner.document}`,
-                          children: row.usedBy
-                        }
-                      ),
-                      /* @__PURE__ */ (0, import_jsx_runtime.jsx)(StateWord, { row, t })
-                    ] })
+                    /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-deps-rowmeta", children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+                      import_dsh_client_ui_primitives.Pill,
+                      {
+                        className: "dsh-deps-usedby",
+                        title: `${t("detail.owner")}: ${row.owner.document}`,
+                        children: row.usedBy
+                      }
+                    ) })
                   ]
                 }
               ) }),
               /* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", { className: "dsh-deps-cell dsh-deps-cell-used", children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(import_dsh_client_ui_primitives.Pill, { className: "dsh-deps-usedby", title: `${t("detail.owner")}: ${row.owner.document}`, children: row.usedBy }) }),
-              /* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", { className: "dsh-deps-cell dsh-deps-cell-version", children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("code", { title: row.current ?? "", children: displayCurrent(row) }) }),
+              /* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", { className: "dsh-deps-cell dsh-deps-cell-version", children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("code", { className: "dsh-deps-current", title: row.current ?? "", children: displayCurrent(row) }) }),
               /* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", { className: "dsh-deps-cell dsh-deps-cell-version", children: row.latest === null ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-deps-muted", children: t("row.latestUnavailable") }) : /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { className: "dsh-deps-latest", children: [
                 /* @__PURE__ */ (0, import_jsx_runtime.jsx)("code", { title: row.latest, children: row.latest }),
                 row.latestPrerelease ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-deps-pre", title: t("row.preTitle"), children: t("row.pre") }) : null
@@ -1105,10 +1102,10 @@ window.__ModuleLoader__.load({
     .dsh-deps-table thead th { position: sticky; top: 0; z-index: 1; padding: 7px 8px; border-bottom: 1px solid var(--dsw-alias-border-l2); background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-tertiary); font-size: 11px; font-weight: 600; letter-spacing: 0.03em; text-align: left; text-transform: uppercase; }
     .dsh-deps-cell { padding: 7px 8px; vertical-align: middle; }
     .dsh-deps-cell-check { width: 32px; padding: 0; text-align: center; }
-    .dsh-deps-table thead th.dsh-deps-cell-check { padding: 7px 0; }
+    .dsh-deps-table thead th.dsh-deps-cell-check { padding: 7px 0; text-align: center; }
     .dsh-deps-cell-check label { position: relative; }
     /* Checkbox renders its label as visible text; the column shows the box only, so hide the name from layout but keep it for screen readers. */
-    .dsh-deps-cell-check label > span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+    .dsh-deps-cell-check label > span, .dsh-deps-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
     .dsh-deps-cell-name { min-width: 0; }
     .dsh-deps-cell-used { width: 112px; }
     .dsh-deps-cell-version { width: 104px; }
@@ -1123,15 +1120,14 @@ window.__ModuleLoader__.load({
     .dsh-deps-name { flex: 0 1 auto; min-width: 0; overflow: hidden; font-size: 13px; font-weight: 600; line-height: 18px; text-overflow: ellipsis; white-space: nowrap; }
     /* The package collapses before the name does, so the dependency name is what a narrow row keeps. */
     .dsh-deps-pkg { flex: 0 1000 auto; min-width: 0; overflow: hidden; color: var(--dsw-alias-label-tertiary); font-family: var(--dsw-font-markdown-code-font-family, ui-monospace, SFMono-Regular, Consolas, monospace); font-size: 11px; line-height: 16px; text-overflow: ellipsis; white-space: nowrap; }
-    .dsh-deps-rowstate { flex: none; margin-left: auto; }
     .dsh-deps-rowmeta { display: none; }
     .dsh-deps-usedby { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; }
     .dsh-deps-cell-version code, .dsh-deps-latest code { font-family: var(--dsw-font-markdown-code-font-family, ui-monospace, SFMono-Regular, Consolas, monospace); font-size: 11px; }
     .dsh-deps-latest { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px; min-width: 0; }
-    /* The version itself is the state cue; the row's state word keeps the condition readable as text. */
-    .dsh-deps-row[data-state="update"] .dsh-deps-latest { color: var(--dsw-alias-state-error-primary); }
-    .dsh-deps-row[data-state="current"] .dsh-deps-latest, .dsh-deps-row[data-state="installed"] .dsh-deps-latest { color: var(--dsw-alias-state-success-primary); }
-    .dsh-deps-row[data-state="decision"] .dsh-deps-latest, .dsh-deps-row[data-state="needs-attention"] .dsh-deps-latest, .dsh-deps-row[data-state="unpinned"] .dsh-deps-latest, .dsh-deps-row[data-state="not-installed"] .dsh-deps-latest { color: var(--dsw-alias-state-warn-primary); }
+    /* The installed version is the state cue: red when a newer release exists, green when current, orange when a decision is needed. */
+    .dsh-deps-row[data-state="update"] .dsh-deps-current { color: var(--dsw-alias-state-error-primary); }
+    .dsh-deps-row[data-state="current"] .dsh-deps-current, .dsh-deps-row[data-state="installed"] .dsh-deps-current { color: var(--dsw-alias-state-success-primary); }
+    .dsh-deps-row[data-state="decision"] .dsh-deps-current, .dsh-deps-row[data-state="needs-attention"] .dsh-deps-current, .dsh-deps-row[data-state="unpinned"] .dsh-deps-current, .dsh-deps-row[data-state="not-installed"] .dsh-deps-current { color: var(--dsw-alias-state-warn-primary); }
     .dsh-deps-latest code { white-space: nowrap; }
     .dsh-deps-pre { padding: 0 4px; border: 1px solid var(--dsw-alias-border-l2); border-radius: var(--dsw-radius-sm); color: var(--dsw-alias-label-secondary); font-size: 10px; font-weight: 600; text-transform: uppercase; }
     .dsh-deps-muted, .dsh-deps-na { color: var(--dsw-alias-label-tertiary); }
@@ -1187,7 +1183,6 @@ window.__ModuleLoader__.load({
       .dsh-deps-scroll { padding: 0 8px; }
       .dsh-deps-cell-used { display: none; }
       .dsh-deps-cell-version { width: 86px; }
-      .dsh-deps-rowstate { display: none; }
       .dsh-deps-rowmeta { display: flex; grid-column: 2; grid-row: 2; align-items: center; gap: 6px; min-width: 0; margin-top: 2px; }
       .dsh-deps-pkg { display: none; }
       .dsh-deps-envgrid { grid-template-columns: minmax(0, 1fr); }
