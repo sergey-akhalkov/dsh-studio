@@ -4,6 +4,7 @@ import {
   cp,
   mkdir,
   mkdtemp,
+  opendir,
   readdir,
   readFile,
   realpath,
@@ -16,7 +17,7 @@ import {
 } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
-import { afterAll, describe, expect, it } from 'vitest'
+import { afterAll, describe, expect, it, vi } from 'vitest'
 import {
   type CheckoutEntry,
   containedLeaf,
@@ -47,6 +48,13 @@ import {
 import { planWorktree } from '../src/host/policy.ts'
 
 const temporary: string[] = []
+
+// The nested-checkout walk opens the checkout with `opendir`; a display read
+// must not enumerate it at all.
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>()
+  return { ...actual, opendir: vi.fn(actual.opendir) }
+})
 
 afterAll(async () => {
   await Promise.all(
@@ -289,6 +297,96 @@ describe('worktree inventory', () => {
     expect(facts.changed).toEqual([])
     expect(facts.flaggedComplete).toBe(true)
     expect(facts.flagged).toContainEqual({ path: 'skipped.txt', tag: 'S', differs: true })
+  })
+})
+
+/** The deep-only Git commands a display read must never issue. */
+function deepCommands(commands: readonly (readonly string[])[]): string[] {
+  const seen = new Set<string>()
+  for (const args of commands) {
+    if (args[0] === 'ls-files' && args.includes('-v')) seen.add('ls-files -v')
+    if (args[0] === 'ls-files' && args.includes('-s')) seen.add('ls-files -s')
+    if (args[0] === 'ls-tree' && args.includes('-r') && args.includes('-d')) {
+      seen.add('ls-tree -r -d')
+    }
+    if (args[0] === 'ls-files' && args.includes('--others') && args.includes('--ignored')) {
+      seen.add('ls-files --others --ignored')
+    }
+  }
+  return [...seen]
+}
+
+describe('read depth', () => {
+  it('issues no deep command and walks no directory for a display read', async () => {
+    const root = await newRepo()
+    const lane = await laneFor(root, 'display-depth')
+    await writeFile(join(lane, 'untracked.txt'), 'new file\n', 'utf8')
+    await writeFile(join(lane, 'flagged.txt'), 'original\n', 'utf8')
+    git(lane, ['add', 'flagged.txt'])
+    git(lane, ['commit', '-qm', 'flagged file'])
+    git(lane, ['update-index', '--assume-unchanged', 'flagged.txt'])
+    await writeFile(join(lane, 'flagged.txt'), 'edited\n', 'utf8')
+    await mkdir(join(lane, '.dsh', 'nested'), { recursive: true })
+    git(join(lane, '.dsh', 'nested'), ['init', '-q'])
+    await writeFile(join(lane, '.dsh', 'owner.txt'), 'owner\n', 'utf8')
+    const identity = await resolveRepositoryIdentity(root)
+    const checkouts = await listCheckouts(root)
+    const entry = await checkoutAt(checkouts, lane)
+    if (entry === undefined) throw new Error(`no checkout at ${lane}`)
+
+    const walk = vi.mocked(opendir)
+    const walkedInto = async (): Promise<boolean> => {
+      for (const [path] of walk.mock.calls) {
+        if (await sameFixturePath(String(path), lane)) return true
+      }
+      return false
+    }
+
+    walk.mockClear()
+    const displayCommands: string[][] = []
+    const display = await readWorktree(entry, identity, {
+      readDepth: 'display',
+      run: (args, cwd, options) => {
+        displayCommands.push([...args])
+        return defaultGitRunner(args, cwd, options)
+      },
+    })
+    expect(display.deep).toBe(false)
+    expect(display.statusComplete).toBe(true)
+    expect(display.changed.some((file) => file.path === 'untracked.txt')).toBe(true)
+    expect(display.flaggedComplete).toBe(false)
+    expect(display.ignoredComplete).toBe(false)
+    expect(display.nestedComplete).toBe(false)
+    expect(display.submodulePopulated).toBe(false)
+    expect(display.nestedCheckouts).toEqual([])
+    expect(display.submoduleCheckouts).toEqual([])
+    expect(deepCommands(displayCommands)).toEqual([])
+    // The display read still covers the status inventory and the ancestry.
+    expect(displayCommands.some((args) => args[0] === 'status')).toBe(true)
+    expect(displayCommands.some((args) => args[0] === 'merge-base')).toBe(true)
+    expect(await walkedInto()).toBe(false)
+
+    walk.mockClear()
+    const fullCommands: string[][] = []
+    const full = await readWorktree(entry, identity, {
+      run: (args, cwd, options) => {
+        fullCommands.push([...args])
+        return defaultGitRunner(args, cwd, options)
+      },
+    })
+    expect(full.deep).toBe(true)
+    expect(full.flaggedComplete).toBe(true)
+    expect(full.ignoredComplete).toBe(true)
+    expect(full.nestedComplete).toBe(true)
+    expect(full.nestedCheckouts).toEqual(['.dsh/nested'])
+    expect(full.ignored).toContain('.dsh/owner.txt')
+    expect(deepCommands(fullCommands)).toEqual([
+      'ls-files -v',
+      'ls-files -s',
+      'ls-tree -r -d',
+      'ls-files --others --ignored',
+    ])
+    expect(await walkedInto()).toBe(true)
   })
 })
 
