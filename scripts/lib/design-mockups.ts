@@ -30,7 +30,7 @@ export interface DesignMockupResult {
 const CHANGE_NAME = /^[a-z0-9]+(?:-[a-z0-9]+)*$/u
 const MOCKUP_LINE = /^\s*mockup:\s*(.+?)\s*$/imu
 const SOURCE_LINE = /^\s*source:\s*(.+?)\s*$/imu
-const INLINE_CODE = /`([^`\n]+)`/u
+const INLINE_CODE_SPAN = /`([^`\n]+)`/gu
 const TASK_ITEM = /^\s*-\s*\[[ xX]\]\s*\d+\.\d+\s+(.+)$/u
 const VISUAL_CONTRACT_REQUIREMENT = /^###\s+Requirement:\s*Visual contract\s*$/iu
 const REQUIREMENT = /^###\s+Requirement:/u
@@ -46,8 +46,9 @@ const INLINE_LINK = /\[[^\]]*\]\([^)]*\)/gu
 const INLINE_LINK_TARGET = /\[[^\]]*\]\(\s*(<[^>]+>|[^)\s]+)\)/gu
 const REFERENCE_LINK = /\[[^\]]*\]\[[^\]]*\]/gu
 const BRACKET_LABEL = /\[[^\]]*\]/gu
-const IMPLEMENTATION = /\b(?:implementation|implemented)\b/iu
-const COMPARISON = /\b(?:compare|compares|verify|verifies|match|matches|check|checks)\b/iu
+const IMPLEMENTATION_WORD = /\b(?:implementation|implemented)\b/iu
+const MEDIA_FILENAME =
+  /(?:"[^"\n]*?\.(?:html?|png|jpe?g|webp|gif|svg|mp4|mov|webm|pdf)"|'[^'\n]*?\.(?:html?|png|jpe?g|webp|gif|svg|mp4|mov|webm|pdf)'|\b[A-Za-z0-9._-]+\.(?:html?|png|jpe?g|webp|gif|svg|mp4|mov|webm|pdf)\b)/giu
 
 function normalizePath(path: string): string {
   return posix.normalize(path.replaceAll('\\', '/')).replace(/^\.\//u, '')
@@ -55,6 +56,16 @@ function normalizePath(path: string): string {
 
 function stripFragmentQuery(path: string): string {
   return path.split('#')[0]?.split('?')[0] ?? ''
+}
+
+/** Strip one matching pair of outer single or double quotes. */
+function stripOuterQuotes(value: string): string {
+  const trimmed = value.trim()
+  const first = trimmed[0]
+  if ((first === '"' || first === "'") && trimmed.at(-1) === first) {
+    return trimmed.slice(1, -1).trim()
+  }
+  return trimmed
 }
 
 function readText(root: string, path: string): string | undefined {
@@ -85,18 +96,31 @@ function digest(bytes: Buffer): string {
   return createHash('sha256').update(bytes).digest('hex')
 }
 
-/** The machine-line value: plain path or one inline-code span, outer quotes stripped. */
-function machineValue(text: string, pattern: RegExp): string | null {
+interface MachineValue {
+  /** The one plain path or inline-code path, or null when the line is absent/empty. */
+  readonly value: string | null
+  /** True when the line carries a composite or link value instead of one path. */
+  readonly invalid: boolean
+}
+
+/**
+ * Read one machine line. It accepts exactly one plain path (which may contain
+ * spaces) or exactly one inline-code path; a composite such as a link with an
+ * inline-code label is refused.
+ */
+function machineValue(text: string, pattern: RegExp): MachineValue {
   const match = pattern.exec(text)
-  if (match === null) return null
-  const content = match[1] ?? ''
-  const code = INLINE_CODE.exec(content)?.[1]
-  let value = (code ?? content).trim()
-  const first = value[0]
-  if ((first === '"' || first === "'") && value.at(-1) === first) {
-    value = value.slice(1, -1).trim()
+  if (match === null) return { value: null, invalid: false }
+  const content = (match[1] ?? '').trim()
+  if (content === '') return { value: null, invalid: false }
+  const code = /^`([^`\n]+)`$/u.exec(content)
+  if (code !== null) {
+    const value = stripOuterQuotes(code[1] ?? '')
+    return { value: value === '' ? null : value, invalid: false }
   }
-  return value === '' ? null : value
+  if (content.includes('`') || /[[\]]/u.test(content)) return { value: null, invalid: true }
+  const value = stripOuterQuotes(content)
+  return { value: value === '' ? null : value, invalid: false }
 }
 
 /** The delta spec's Visual contract requirement body, when declared. */
@@ -180,17 +204,28 @@ function inlineTargets(text: string): string[] {
 }
 
 /**
- * True when the document cites one of the allowed paths as a plain or
- * inline-code path, or as the target of an inline Markdown link. A link label
- * and every reference-style definition are never citations.
+ * True when the document cites one of the allowed paths as a plain path, an
+ * inline-code path (which may contain spaces), or the target of an inline
+ * Markdown link. A link label and every reference-style definition are never
+ * citations.
  */
 function namesPath(text: string, allowed: readonly string[]): boolean {
+  const body = plainText(text)
+  for (const match of body.matchAll(INLINE_CODE_SPAN)) {
+    const value = normalizePath((match[1] ?? '').trim())
+    if (allowed.includes(value)) return true
+  }
   if (inlineTargets(text).some((target) => allowed.includes(target))) return true
-  for (const match of plainText(text).matchAll(PATH_RUN)) {
+  for (const match of body.matchAll(PATH_RUN)) {
     const token = normalizePath(match[0].replace(/[.,;:!?]+$/u, ''))
     if (allowed.includes(token)) return true
   }
   return false
+}
+
+/** Plain prose with links, inline code, and media filenames removed. */
+function implementationProse(text: string): string {
+  return plainText(text).replace(INLINE_CODE_SPAN, ' ').replace(MEDIA_FILENAME, ' ')
 }
 
 interface DraftRecord {
@@ -205,7 +240,7 @@ function draftRecord(root: string, name: string): DraftRecord {
   if (text === undefined || MOCKUP_LINE.exec(text) === null) {
     return { declared: false, path: null }
   }
-  const value = machineValue(text, MOCKUP_LINE)
+  const value = machineValue(text, MOCKUP_LINE).value
   if (value === null || value.toLowerCase() === 'none') return { declared: true, path: null }
   return { declared: true, path: normalizePath(value) }
 }
@@ -255,16 +290,22 @@ function checkCapture(
 
   const copyMachine = machineValue(readme, MOCKUP_LINE)
   const sourceMachine = machineValue(readme, SOURCE_LINE)
-  const copyRelative = copyMachine === null ? null : normalizePath(copyMachine)
+  const copyValue = copyMachine.value
+  const sourceValue = sourceMachine.value
+  const copyRelative = copyValue === null ? null : normalizePath(copyValue)
   const copyPath =
     copyRelative !== null && /^mockups\/[^/]+$/u.test(copyRelative)
       ? `${changeDir}/${copyRelative}`
       : null
   const copyName = copyPath === null ? null : basename(copyPath)
-  const source = sourceMachine === null ? null : normalizePath(sourceMachine)
+  const source = sourceValue === null ? null : normalizePath(sourceValue)
   const approved = draftPath ?? source
 
-  if (copyMachine === null) {
+  if (copyMachine.invalid) {
+    problems.push(
+      `${readmePath} \`mockup:\` must be exactly one plain path or one inline-code path; a link or composite value is not accepted`,
+    )
+  } else if (copyValue === null) {
     problems.push(`${readmePath} has no \`mockup: mockups/<tracked copy file>\` machine line`)
   } else if (
     copyPath === null ||
@@ -272,14 +313,20 @@ function checkCapture(
     copyRelative?.includes('..')
   ) {
     problems.push(
-      `${readmePath} records ${copyMachine}; \`mockup:\` must name one file under mockups/ and not README.md`,
+      `${readmePath} records ${copyValue}; \`mockup:\` must name one file under mockups/ and not README.md`,
+    )
+  }
+
+  if (sourceMachine.invalid) {
+    problems.push(
+      `${readmePath} \`source:\` must be exactly one plain path or one inline-code path; a link or composite value is not accepted`,
     )
   }
 
   if (draftPath !== null) {
-    if (sourceMachine === null || !sameApprovedMockup(sourceMachine, draftPath)) {
+    if (sourceValue === null || !sameApprovedMockup(sourceValue, draftPath)) {
       problems.push(
-        `${readmePath} source ${sourceMachine ?? '(missing)'} does not identify the draft-approved ${draftPath}; the tracked copy is stale`,
+        `${readmePath} source ${sourceValue ?? '(missing)'} does not identify the draft-approved ${draftPath}; the tracked copy is stale`,
       )
     }
   }
@@ -368,7 +415,11 @@ function checkCapture(
     if (task === null) return false
     const text = task[1] ?? ''
     if (!namesPath(text, copyAllowed)) return false
-    if (!IMPLEMENTATION.test(text) || !COMPARISON.test(text)) return false
+    if (!IMPLEMENTATION_WORD.test(implementationProse(text))) return false
+    const comparesWith =
+      /\bcompare\b[\s\S]*\b(?:with|against)\b/iu.test(text) ||
+      /\bverify\b[\s\S]*\bmatches?\b/iu.test(text)
+    if (!comparesWith) return false
     return widths.every((width) => new RegExp(`(?:^|[^0-9])${width}(?![0-9])`, 'u').test(text))
   })
   if (!visualTask) {

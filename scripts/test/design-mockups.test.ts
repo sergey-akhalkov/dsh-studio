@@ -229,6 +229,78 @@ describe('strict mockup capture contract', () => {
     )
   })
 
+  it('refuses a check-only task and an implementation word from a link or filename', () => {
+    for (const task of [
+      'Check that mockups/review.html opens at 430, 500, and 700 px before starting implementation.',
+      'Compare the [implementation](mockups/running-state.png) with mockups/review.html at 430, 500, and 700 px.',
+      'Compare "implementation state.png" with mockups/review.html at 430, 500, and 700 px.',
+    ]) {
+      const root = workspace()
+      captured(root)
+      write(root, `${CHANGE_DIR}/tasks.md`, `- [ ] 1.1 ${task}\n`)
+      expect(checkDesignMockups(root, NAME).problems.join('\n'), task).toContain(
+        'no numbered visual verification task',
+      )
+    }
+  })
+
+  it('requires a comparison construction, not check plus implementation separately', () => {
+    const root = workspace()
+    captured(root)
+    write(
+      root,
+      `${CHANGE_DIR}/tasks.md`,
+      '- [ ] 1.1 Check the implementation against mockups/review.html at 430, 500, and 700 px.\n',
+    )
+    expect(checkDesignMockups(root, NAME).problems.join('\n')).toContain(
+      'no numbered visual verification task',
+    )
+  })
+
+  it('refuses a composite machine-line value', () => {
+    const root = workspace()
+    captured(root)
+    write(
+      root,
+      `${CHANGE_DIR}/mockups/README.md`,
+      '# Checklist\n\nmockup: [`mockups/review.html`][selected]\n\n[selected]: mockups/approved.html\n\n1. **Table.** Columns and groups match.\n',
+    )
+    expect(checkDesignMockups(root, NAME).problems.join('\n')).toContain(
+      'must be exactly one plain path or one inline-code path',
+    )
+  })
+
+  it('accepts an inline-code copy path containing a space', () => {
+    const root = workspace()
+    const copy = 'mockups/sidebar review.html'
+    write(
+      root,
+      `${CHANGE_DIR}/mockups/README.md`,
+      `# Checklist\n\nmockup: ${copy}\n\n1. **Table.** Columns and groups match.\n`,
+    )
+    write(root, `${CHANGE_DIR}/${copy}`, 'mockup-bytes')
+    for (const artifact of ['proposal.md', 'design.md']) {
+      write(root, `${CHANGE_DIR}/${artifact}`, `See \`${copy}\`.\n`)
+    }
+    write(
+      root,
+      `${CHANGE_DIR}/specs/dashboard/spec.md`,
+      [
+        '## ADDED Requirements',
+        '',
+        '### Requirement: Visual contract',
+        `The \`${copy}\` is the visual contract; compare at 430, 500, and 700 px in both themes.`,
+        '',
+      ].join('\n'),
+    )
+    write(
+      root,
+      `${CHANGE_DIR}/tasks.md`,
+      `- [ ] 1.1 Compare the implementation with \`${copy}\` at 430, 500, and 700 px in both themes.\n`,
+    )
+    expect(checkDesignMockups(root, NAME).problems).toEqual([])
+  })
+
   it('refuses a missing visual verification task', () => {
     const root = workspace()
     captured(root)
