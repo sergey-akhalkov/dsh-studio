@@ -276,6 +276,9 @@ window.__ModuleLoader__.load({
         return `tool/result ${event.tool ?? ""} \u2014 ${t("trace.completed")}`.trim();
       }
       if (event.eventType === "turn/end") {
+        if (event.turnEnd === "max-tokens" || event.turnEnd === "interrupted") {
+          return `turn/end \u2014 ${event.turnEnd}`;
+        }
         return event.outcome === "failed" ? `turn/end \u2014 ${t("trace.failed")}` : `turn/end \u2014 ${event.turnEnd ?? t("trace.completed")}`;
       }
       if (event.eventType === "step/start") {

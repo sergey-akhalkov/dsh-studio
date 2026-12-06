@@ -241,6 +241,11 @@ export function traceEventText(event: FailureTraceEvent, t: Translate): string {
     return `tool/result ${event.tool ?? ''} — ${t('trace.completed')}`.trim()
   }
   if (event.eventType === 'turn/end') {
+    // A cut keeps its recorded reason (max-tokens/interrupted); the selected
+    // marker and the call outcome stay separate from the reason text.
+    if (event.turnEnd === 'max-tokens' || event.turnEnd === 'interrupted') {
+      return `turn/end — ${event.turnEnd}`
+    }
     return event.outcome === 'failed'
       ? `turn/end — ${t('trace.failed')}`
       : `turn/end — ${event.turnEnd ?? t('trace.completed')}`
