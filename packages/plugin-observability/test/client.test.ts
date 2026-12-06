@@ -1394,8 +1394,29 @@ describe('Observability Client half', () => {
     expect(childText(toolLine)).toContain('trace.failed')
     expect(toolLine?.props['data-fail']).toBeUndefined()
     const cutLine = lines.find((line) => childText(line).includes('turn/end'))
-    expect(childText(cutLine)).toContain('trace.failed')
+    // A cut keeps its recorded reason instead of the generic failure word.
+    expect(childText(cutLine)).toContain('max-tokens')
     expect(cutLine?.props['data-fail']).toBe('true')
+    expect(nodesOf(rendered, 'li', (line) => line.props['data-fail'] === 'true')).toHaveLength(1)
+  })
+
+  it('opens the edit group and names the following max-tokens cut in its trace', () => {
+    const { module } = loadBundle()
+    const report = cutAfterFailureReport()
+    const edit = report.failureGroups.find((group) => group.severity === 'tool failure')
+    expect(edit).toBeDefined()
+    if (edit === undefined) return
+    const rendered = renderTree(
+      module.ErrorsDetail?.({ group: edit, t: translate, now: NOW, actions: {} }),
+    )
+    const lines = nodesOf(rendered, 'li')
+    const editLine = lines.find((line) => childText(line).includes('EditError · E_EDIT'))
+    expect(childText(editLine)).toContain('trace.failed')
+    expect(editLine?.props['data-fail']).toBe('true')
+    const cutLine = lines.find((line) => childText(line).includes('turn/end'))
+    expect(childText(cutLine)).toContain('max-tokens')
+    expect(childText(cutLine)).not.toContain('trace.failed')
+    expect(cutLine?.props['data-fail']).toBeUndefined()
     expect(nodesOf(rendered, 'li', (line) => line.props['data-fail'] === 'true')).toHaveLength(1)
   })
 
