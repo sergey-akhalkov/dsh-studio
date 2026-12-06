@@ -44,6 +44,7 @@ function facts(
       ...(detached === undefined ? {} : { detached }),
       ...(locked === undefined ? {} : { locked }),
     }),
+    deep: true,
     createdMs: NOW - DAY,
     createdComplete: true,
     lastActivityMs: NOW - DAY,
@@ -87,6 +88,42 @@ describe('derived status', () => {
     expect(row.status).toBe('merged')
     expect(row.eligible).toBe(true)
     expect(row.permanent).toBe(false)
+  })
+
+  it('never makes a display row safe or eligible', () => {
+    const display = facts('/repo/main/../wt-1', {
+      deep: false,
+      flaggedComplete: false,
+      ignoredComplete: false,
+      nestedComplete: false,
+    })
+    const row = plan(display)
+    expect(row.deep).toBe(false)
+    expect(row.safe).toBe(false)
+    expect(row.eligible).toBe(false)
+    expect(row.permanent).toBe(false)
+    expect(row.reason).toContain('the deep safety read runs when the removal starts')
+    // Only the safe path is withheld: the fingerprinted confirmation still runs.
+    expect('row' in confirmedDeleteRefusal(display, REPOSITORY, CONFIG, NOW, 0)).toBe(true)
+  })
+
+  it('keeps the display row protections it can still prove', () => {
+    const locked = plan(facts('/repo/main/../wt-locked', { deep: false, locked: 'held by a test' }))
+    expect(locked.status).toBe('locked')
+    expect(locked.permanent).toBe(true)
+    expect(locked.safe).toBe(false)
+    const live = plan(facts('/repo/main/../wt-live', { deep: false }), { liveAgents: 1 })
+    expect(live.status).toBe('in use')
+    expect(live.permanent).toBe(true)
+    expect(live.reason).toContain('running a turn')
+  })
+
+  it('keeps the full-row classification unchanged', () => {
+    const row = plan(facts('/repo/main/../wt-1'))
+    expect(row.deep).toBe(true)
+    expect(row.status).toBe('merged')
+    expect(row.safe).toBe(true)
+    expect(row.eligible).toBe(true)
   })
 
   it('keeps an unmerged worktree', () => {
@@ -542,5 +579,20 @@ describe('scope helpers', () => {
     const planned = planRepository(repository, CONFIG, NOW, 0)
     expect(planned.worktrees).toHaveLength(2)
     expect(planned.worktrees[1]?.eligible).toBe(true)
+  })
+
+  it('plans a display row as review-only in the repository plan', () => {
+    const repository = {
+      primary: PRIMARY,
+      commonDir: '/repo/main/.git',
+      base: 'main',
+      worktrees: [facts(PRIMARY), facts('/repo/main/../wt-display', { deep: false })],
+    }
+    const planned = planRepository(repository, CONFIG, NOW, 0)
+    const display = planned.worktrees[1]
+    expect(display?.deep).toBe(false)
+    expect(display?.safe).toBe(false)
+    expect(display?.eligible).toBe(false)
+    expect(display?.reason).toContain('the deep safety read runs when the removal starts')
   })
 })

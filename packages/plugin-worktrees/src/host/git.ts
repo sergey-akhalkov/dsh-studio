@@ -154,6 +154,11 @@ export function defaultGitRunner(
 /** Tuning for one repository read. */
 export interface GitOptions {
   readonly run?: GitRunner
+  /**
+   * `display` skips the deep safety reads (flagged files, the submodule index,
+   * the ignored listing, the nested-checkout walk); `full` is the default.
+   */
+  readonly readDepth?: 'display' | 'full'
   /** Per-command timeout. A timeout is an incomplete read, never a clean one. */
   readonly timeoutMs?: number
   /** Byte cap for one status read; reaching it marks the read truncated. */
@@ -183,6 +188,7 @@ function optionsWithDefaults(options: GitOptions): Required<Omit<GitOptions, 'ru
 } {
   return {
     run: options.run ?? defaultGitRunner,
+    readDepth: options.readDepth ?? 'full',
     timeoutMs: options.timeoutMs ?? DEFAULT_TIMEOUT_MS,
     statusMaxBytes: options.statusMaxBytes ?? DEFAULT_STATUS_MAX_BYTES,
     maxChangedFiles: options.maxChangedFiles ?? DEFAULT_MAX_CHANGED_FILES,
@@ -350,6 +356,11 @@ export interface FlaggedFile {
 /** Everything one read learns about one linked checkout. */
 export interface WorktreeFacts {
   readonly checkout: CheckoutEntry
+  /**
+   * The facts came from a full read. Only a full read proves removal safety; a
+   * display read leaves every deep fact unknown and is never planned as safe.
+   */
+  readonly deep: boolean
   /**
    * Creation time in epoch milliseconds: a linked checkout's Git registration
    * time, else the checkout directory's birth time.
@@ -1570,7 +1581,11 @@ export async function readWorktree(
   const resolved = { ...optionsWithDefaults(options), signal, inventorySlot }
   const cwd = checkout.path
   if (signal?.aborted) {
-    return incompleteWorktreeFacts(checkout, 'the worktree read was cancelled')
+    return incompleteWorktreeFacts(
+      checkout,
+      'the worktree read was cancelled',
+      resolved.readDepth !== 'display',
+    )
   }
   const [created, commit] = await Promise.all([
     creationMs(checkout, identity),
@@ -1622,6 +1637,47 @@ export async function readWorktree(
     }
     // An ancestry read that could not finish cannot prove an empty commit list.
     if (merged === undefined) unmergedComplete = false
+  }
+
+  if (resolved.readDepth === 'display') {
+    // The list read: creation, commit time, ancestry, and the status inventory.
+    // Every deep safety fact stays unknown, so a removal re-reads this candidate
+    // completely before it acts.
+    const status = await readStatus(resolved, cwd, signal)
+    const activity = await activityMsFor(
+      cwd,
+      status.changed.map((file) => file.path),
+    )
+    const activityComplete = commit.complete && status.complete && activity.complete
+    const activityIssue =
+      commit.issue ??
+      (status.complete ? undefined : (status.issue ?? 'the status read is incomplete')) ??
+      (activity.complete ? undefined : 'a changed path modification time could not be read')
+    return {
+      checkout,
+      deep: false,
+      createdMs: created.ms,
+      createdComplete: created.complete,
+      ...(created.issue === undefined ? {} : { createdIssue: created.issue }),
+      lastActivityMs: Math.max(commitMs, activity.ms),
+      activityComplete,
+      ...(activityIssue === undefined ? {} : { activityIssue }),
+      changed: status.changed,
+      statusComplete: status.complete,
+      ...(status.issue === undefined ? {} : { statusIssue: status.issue }),
+      ...(merged === undefined ? {} : { merged }),
+      unmerged,
+      unmergedComplete,
+      flagged: [],
+      flaggedComplete: false,
+      ignored: [],
+      ignoredComplete: false,
+      submodulePopulated: false,
+      nestedCheckouts: [],
+      submoduleCheckouts: [],
+      nestedComplete: false,
+      contains: [],
+    }
   }
 
   // Verify flagged files first and containment/submodules after them: a flagged
@@ -1780,6 +1836,7 @@ export async function readWorktree(
 
   return {
     checkout,
+    deep: true,
     createdMs: created.ms,
     createdComplete: created.complete,
     ...(created.issue === undefined ? {} : { createdIssue: created.issue }),
@@ -2046,9 +2103,14 @@ function errorText(error: unknown): string {
 }
 
 /** A kept row for a worktree whose initial inventory read did not finish. */
-function incompleteWorktreeFacts(checkout: CheckoutEntry, issue: string): WorktreeFacts {
+function incompleteWorktreeFacts(
+  checkout: CheckoutEntry,
+  issue: string,
+  deep: boolean,
+): WorktreeFacts {
   return {
     checkout,
+    deep,
     createdMs: 0,
     createdComplete: false,
     createdIssue: issue,
@@ -2079,6 +2141,7 @@ export async function readRepository(
   options: GitOptions = {},
 ): Promise<RepositoryFacts> {
   const resolved = optionsWithDefaults(options)
+  const deep = resolved.readDepth !== 'display'
   // One listing supplies both the identity and the rows: two listings can
   // straddle a base change or a detach, so the displayed ancestry would
   // describe a repository state that never existed for these rows.
@@ -2113,6 +2176,7 @@ export async function readRepository(
           facts[index] = incompleteWorktreeFacts(
             checkout,
             `the worktree read exceeded ${String(resolved.worktreeTimeoutMs)} ms and did not stop`,
+            deep,
           )
           return
         }
@@ -2120,12 +2184,14 @@ export async function readRepository(
           ? incompleteWorktreeFacts(
               checkout,
               `the worktree read exceeded ${String(resolved.worktreeTimeoutMs)} ms`,
+              deep,
             )
           : result
       } catch (error) {
         facts[index] = incompleteWorktreeFacts(
           checkout,
           `the worktree read failed: ${errorText(error)}`,
+          deep,
         )
       } finally {
         clearTimeout(timer)
@@ -2147,6 +2213,7 @@ export async function readRepository(
     return incompleteWorktreeFacts(
       checkout,
       'no inventory slot could make progress for this checkout',
+      deep,
     )
   })
   let resolvedInTime = true

@@ -43,6 +43,8 @@ export interface PlannedWorktree {
   readonly branch?: string
   /** This row is the repository's primary checkout (never removable). */
   readonly primary: boolean
+  /** The row's facts came from a full read; a display row is review-only. */
+  readonly deep: boolean
   readonly status: WorktreeStatus
   readonly reason: string
   /** The owner's confirmed delete is refused too, not only the automatic sweep. */
@@ -201,6 +203,7 @@ export function planWorktree(
     head: facts.checkout.head,
     ...(branch === undefined ? {} : { branch }),
     primary: samePath(repository.primary, path),
+    deep: facts.deep !== false,
     status,
     reason,
     permanent: options.permanent === true,
@@ -246,9 +249,10 @@ export function planWorktree(
       status: 'in use',
       reason: `contains the nested Git checkout ${first}${more}`,
     }
-  } else if (!facts.submodulePopulated && !facts.nestedComplete) {
+  } else if (facts.deep !== false && !facts.submodulePopulated && !facts.nestedComplete) {
     // A populated submodule already refuses removal with its own reason; the
-    // independent-nested protection above does not depend on it.
+    // independent-nested protection above does not depend on it. A display read
+    // proves nothing about the nested scan, so its row is review-only below.
     permanent = {
       status: 'in use',
       reason: facts.nestedIssue ?? 'the nested-checkout scan is incomplete',
@@ -286,6 +290,12 @@ export function planWorktree(
   }
   if (permanent !== undefined) {
     return row(permanent.status, permanent.reason, { permanent: true })
+  }
+
+  if (facts.deep === false) {
+    // A display row proves no deep safety fact. It is never safe or eligible;
+    // every removal re-reads the candidate completely before it acts.
+    return row('modified', 'the deep safety read runs when the removal starts')
   }
 
   if (facts.checkout.detached) {
