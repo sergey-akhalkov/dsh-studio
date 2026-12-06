@@ -1,5 +1,6 @@
 import { testableRow } from './builtins.js';
-import { boundTools, GUIDANCE_NOTE, guidanceReadiness, rowState, SILENT_NOTE, } from './status.js';
+import { failureGroupKey } from './groups.js';
+import { GUIDANCE_NOTE, guidanceReadiness, rowState, SILENT_NOTE, } from './status.js';
 /** The note an installed plugin without a configured row carries. */
 export const NOT_INSTRUMENTED_NOTE = 'No configured signal row maps this plugin, so its work cannot be observed here.';
 /** The package prefix every shipped plugin bundle uses. */
@@ -49,8 +50,14 @@ function pluginLabel(entry, id) {
 }
 function parseInstalled(entries) {
     const found = new Map();
+    let recognized = 0;
     for (const entry of entries) {
-        for (const name of entryNames(entry)) {
+        const names = entryNames(entry);
+        // A recognized entry is one whose shape names a package, whether or not it
+        // is a shipped plugin; an entry that names nothing is an unknown shape.
+        if (names.length > 0)
+            recognized += 1;
+        for (const name of names) {
             if (!name.startsWith(PACKAGE_PREFIX))
                 continue;
             const id = name.slice(PACKAGE_PREFIX.length);
@@ -61,12 +68,17 @@ function parseInstalled(entries) {
             found.set(name, { packageName: name, id, label: pluginLabel(entry, id) });
         }
     }
-    return [...found.values()].sort((left, right) => left.id.localeCompare(right.id));
+    return {
+        plugins: [...found.values()].sort((left, right) => left.id.localeCompare(right.id)),
+        recognized,
+    };
 }
 /**
  * Read the installed plugin set through whatever shape the optional service
  * offers. A missing, throwing, or unreadable service is unavailable, never an
- * empty set: the view must not infer that plugins are absent.
+ * empty set: the view must not infer that plugins are absent. Entries whose
+ * shape is recognized but which name no shipped plugin are non-matching, not
+ * unknown, so an empty installed list stays available.
  */
 export function installedPlugins(service) {
     const record = asRecord(service);
@@ -81,16 +93,31 @@ export function installedPlugins(service) {
             if (!Array.isArray(returned))
                 continue;
             const parsed = parseInstalled(returned);
-            // Entries we cannot interpret are unknown, not an empty installed set.
-            if (returned.length > 0 && parsed.length === 0)
+            if (returned.length > 0 && parsed.recognized === 0)
                 return { status: 'unavailable' };
-            return { status: 'available', plugins: parsed };
+            return { status: 'available', plugins: parsed.plugins };
         }
         catch {
             return { status: 'unavailable' };
         }
     }
     return { status: 'unavailable' };
+}
+/** The handles a signal row observes: tools, commands, event types, sources. */
+export function observedHandles(row) {
+    const handles = [];
+    for (const predicate of row.match ?? []) {
+        for (const value of [
+            predicate.tool,
+            predicate.command,
+            predicate.eventType,
+            predicate.sourceKind,
+        ]) {
+            if (value !== undefined && !handles.includes(value))
+                handles.push(value);
+        }
+    }
+    return handles;
 }
 /** The plugin status word for a signal row: unrecovered errors make it an error. */
 function signalStatus(row, aggregate, options) {
@@ -153,10 +180,12 @@ export function buildPluginRows(options) {
                 note: GUIDANCE_NOTE,
                 ...(row.goal === undefined ? {} : { goal: row.goal }),
                 ...(row.trigger === undefined ? {} : { trigger: row.trigger }),
-                tools: boundTools(row),
+                tools: observedHandles(row),
                 observedCalls: 0,
                 errors: 0,
                 unrecoveredErrors: 0,
+                sessions: 0,
+                groups: 0,
             };
         }
         const test = testableRow(row).test;
@@ -169,6 +198,8 @@ export function buildPluginRows(options) {
         const aggregate = options.aggregates.get(row.id);
         const traces = totalTraces(aggregate);
         const unrecoveredErrors = owned.filter((failure) => !failure.recovered).length;
+        const ownedSessions = new Set(owned.map((failure) => failure.record.sessionId));
+        const ownedGroups = new Set(owned.map((failure) => failureGroupKey(failure)));
         const failedCalls = owned.filter((failure) => {
             const key = callKey(failure.record);
             return key !== undefined && callKeys.has(key);
@@ -193,10 +224,12 @@ export function buildPluginRows(options) {
             note,
             ...(row.goal === undefined ? {} : { goal: row.goal }),
             ...(row.trigger === undefined ? {} : { trigger: row.trigger }),
-            tools: boundTools(row),
+            tools: observedHandles(row),
             observedCalls: calls.length,
             errors: owned.length,
             unrecoveredErrors,
+            sessions: ownedSessions.size,
+            groups: ownedGroups.size,
             ...(calls.length === 0 ? {} : { errorRate: failedCalls / calls.length }),
             ...(lastError === Number.NEGATIVE_INFINITY ? {} : { lastError }),
             ...(lastActivity === Number.NEGATIVE_INFINITY ? {} : { lastActivity }),
@@ -218,6 +251,8 @@ export function buildPluginRows(options) {
                 observedCalls: 0,
                 errors: 0,
                 unrecoveredErrors: 0,
+                sessions: 0,
+                groups: 0,
             });
         }
     }

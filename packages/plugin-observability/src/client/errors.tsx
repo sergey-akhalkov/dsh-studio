@@ -15,6 +15,9 @@ import {
 
 type Scope = 'all' | 'plugin' | 'none'
 
+/** Buckets the occurrence strip draws. */
+export const OCCURRENCE_BUCKETS = 12
+
 /** The Errors tab's verdict: group count, errors, sessions, recovery. */
 export function ErrorsVerdict({
   report,
@@ -42,6 +45,48 @@ export function ErrorsVerdict({
         {t('errors.verdict.back')}
       </button>
     </section>
+  )
+}
+
+/** A bounded bucket series over the group's own occurrence times. */
+export function OccurrenceStrip({
+  group,
+  t,
+  now,
+}: {
+  group: FailureGroup
+  t: Translate
+  now: number
+}): ReactNode {
+  if (group.recent.length === 0) return null
+  const from = group.firstSeen
+  const to = Math.max(group.lastSeen, from + 1)
+  const width = Math.max(1, to - from)
+  const counts = new Array<number>(OCCURRENCE_BUCKETS).fill(0)
+  for (const time of group.recent) {
+    const index = Math.min(
+      OCCURRENCE_BUCKETS - 1,
+      Math.max(0, Math.floor(((time - from) / width) * OCCURRENCE_BUCKETS)),
+    )
+    counts[index] = (counts[index] ?? 0) + 1
+  }
+  const max = Math.max(1, ...counts)
+  return (
+    <div className="dsh-obs-strip" role="img" aria-label={t('errors.detail.strip')}>
+      <span className="dsh-obs-strip-bars" aria-hidden="true">
+        {counts.map((count, index) => (
+          <i
+            key={`${String(index)}:${String(count)}`}
+            data-count={count}
+            style={{ height: `${String(Math.max(2, Math.round((count / max) * 30)))}px` }}
+          />
+        ))}
+      </span>
+      <span className="dsh-obs-axis">
+        <span>{formatAge(from, now, t)}</span>
+        <span>{t('time.now')}</span>
+      </span>
+    </div>
   )
 }
 
@@ -95,6 +140,7 @@ function ExceptionRow({
       </td>
       <td className="dsh-obs-num">{group.events}</td>
       <td className="dsh-obs-num">{group.sessions}</td>
+      <td className="dsh-obs-num">{`${String(group.recovered)} / ${String(group.events)}`}</td>
       <td className="dsh-obs-num dsh-obs-last">{formatAge(group.lastSeen, now, t)}</td>
     </tr>
   )
@@ -144,7 +190,9 @@ export function ErrorsDetail({
             {t('errors.detail.recovered')}
           </span>
           <span>{`${t('errors.detail.firstSeen')} ${formatAge(group.firstSeen, now, t)}`}</span>
+          <span>{`${t('errors.detail.lastSeen')} ${formatAge(group.lastSeen, now, t)}`}</span>
         </div>
+        <OccurrenceStrip group={group} t={t} now={now} />
         <section className="dsh-obs-sec">
           <h4>{t('errors.detail.occurrence')}</h4>
           <OccurrenceBlock group={group} t={t} hideMessage />
@@ -157,7 +205,7 @@ export function ErrorsDetail({
                 <li key={session.sessionId}>
                   <span>{session.sessionTitle ?? session.sessionId.slice(0, 8)}</span>
                   <span className="dsh-obs-muted">
-                    {`${counted(session.events, t('errors.detail.event'), t('errors.detail.events'))} · ${formatAge(session.lastSeen, group.lastSeen, t)}`}
+                    {`${counted(session.events, t('errors.detail.event'), t('errors.detail.events'))} · ${formatAge(session.lastSeen, now, t)}`}
                   </span>
                 </li>
               ))}
@@ -201,6 +249,11 @@ export function ErrorsView({
     if (group.ownerId !== undefined && group.ownerLabel !== undefined) {
       owners.set(group.ownerId, group.ownerLabel)
     }
+  }
+  // A configured plugin with errors stays selectable even when its groups sit
+  // beyond the rendered group bound.
+  for (const row of report.plugins) {
+    if (row.group === 'plugin' && row.errors > 0) owners.set(row.id, row.label)
   }
   const ownerOptions = [...owners.entries()].sort(([, left], [, right]) =>
     left.localeCompare(right),
@@ -273,7 +326,7 @@ export function ErrorsView({
           <button
             key={value}
             type="button"
-            className="dsh-obs-chip"
+            className="dsh-obs-fchip"
             aria-pressed={scope === value}
             onClick={() => setScope(value)}
           >
@@ -283,7 +336,7 @@ export function ErrorsView({
         ))}
         <button
           type="button"
-          className="dsh-obs-chip"
+          className="dsh-obs-fchip"
           aria-pressed={cutsOnly}
           onClick={() => setCutsOnly(!cutsOnly)}
         >
@@ -313,6 +366,9 @@ export function ErrorsView({
                   </th>
                   <th scope="col" className="dsh-obs-num">
                     {t('errors.column.sessions')}
+                  </th>
+                  <th scope="col" className="dsh-obs-num">
+                    {t('errors.column.recovered')}
                   </th>
                   <th scope="col" className="dsh-obs-num">
                     {t('errors.column.lastSeen')}

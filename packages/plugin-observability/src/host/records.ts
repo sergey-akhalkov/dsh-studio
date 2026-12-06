@@ -607,6 +607,8 @@ export function extractRecords(
       time: number
       excerpt?: string
       excerptTruncated?: boolean
+      /** Whether the call recorded raw arguments at all. */
+      argumentsRecorded?: boolean
     }
   >()
   const checkpointFactsByIndex = new Map<number, CheckpointFacts>()
@@ -669,6 +671,7 @@ export function extractRecords(
             tool,
             time: event.time,
             ...(values === undefined ? {} : { values }),
+            ...(rawArguments === undefined ? {} : { argumentsRecorded: true }),
             ...(masked === undefined
               ? {}
               : { excerpt: masked.text, excerptTruncated: masked.truncated }),
@@ -699,9 +702,14 @@ export function extractRecords(
             if (masked.truncated) errorMessageTruncated = true
           }
           if (call !== undefined) {
-            durationMs = Math.max(0, event.time - call.time)
-            argumentsExcerpt = call.excerpt
-            if (call.excerptTruncated === true) argumentsTruncated = true
+            // The duration and the excerpt describe one recorded call; a call
+            // that recorded no arguments reports neither, so the detail never
+            // invents a fact the log does not hold.
+            if (call.argumentsRecorded === true) {
+              durationMs = Math.max(0, event.time - call.time)
+              argumentsExcerpt = call.excerpt
+              if (call.excerptTruncated === true) argumentsTruncated = true
+            }
           }
         }
         if (tool === 'delegate') delegateStartedValue = delegateStarted(toolResultText(message))

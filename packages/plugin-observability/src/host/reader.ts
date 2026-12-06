@@ -12,6 +12,7 @@ import {
   type SessionMeta,
   type TraceRecord,
 } from './records.js'
+import { redact } from './redact.js'
 
 /** One read's neutral records and the header metadata of the sessions they came from. */
 export interface SessionReadResult {
@@ -63,7 +64,11 @@ export async function readSessionTitles(
   for (const observation of observations) {
     if (observation.status !== 'fulfilled') continue
     const title = observation.value?.title?.title
-    if (title !== undefined && title !== '') titles.set(String(observation.sessionId), title)
+    // A title is display text: never let a value that looks like a credential
+    // reach the report, the route payload, or a copied detail line unmasked.
+    if (title !== undefined && title !== '') {
+      titles.set(String(observation.sessionId), redact(title))
+    }
   }
   return titles
 }

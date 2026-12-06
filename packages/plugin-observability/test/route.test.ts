@@ -1,5 +1,5 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { rangeWindow } from '../src/host/aggregate.ts'
 import { apply, REPORT_PATH } from '../src/host/index.ts'
 import type { SessionQueryService, TitleObservation } from '../src/host/reader.ts'
@@ -718,16 +718,20 @@ describe('report route', () => {
     expect(test.calls).toEqual(['admission'])
   })
 
-  it('rejects an unauthorized request', async () => {
-    const test = harness()
-    test.rejection = 401
-    const response = new FakeResponse()
-    await test.route.handler(
-      request(`${REPORT_PATH}?range=session&session=s`),
-      response as unknown as ServerResponse,
-    )
-    expect(response.status).toBe(401)
-    expect(response.json()).toEqual({ error: 'Unauthorized' })
+  it('rejects an unauthorized request with 401 and a forbidden one with 403', async () => {
+    for (const rejection of [401, 403] as const) {
+      const test = harness()
+      test.rejection = rejection
+      const response = new FakeResponse()
+      await test.route.handler(
+        request(`${REPORT_PATH}?range=session&session=s`),
+        response as unknown as ServerResponse,
+      )
+      expect(response.status).toBe(rejection)
+      expect(response.json()).toEqual({
+        error: rejection === 401 ? 'Unauthorized' : 'Forbidden',
+      })
+    }
   })
 
   it('allows only GET', async () => {
@@ -1047,3 +1051,259 @@ describe('all range and installed plugin route', () => {
     )
   })
 })
+describe('redaction at the route boundary', () => {
+  const MESSAGE_LEAK = 'password=MESSAGELEAK'
+  const ARG_LEAK = '{"credentials":{"value":"ARGLEAK"},"clientAccessToken":"CAMELLEAK"}'
+  const TITLE_LEAK = 'password=TITLELEAK'
+  const RAW = 'RAW-REASON-LEAK'
+
+  function leakingQuery(): SessionQueryService {
+    const now = Date.now()
+    const events = [
+      { type: 'turn/start', seq: 1, time: now - 10 * 60_000, data: { turn: 1 } },
+      {
+        type: 'tool/call',
+        seq: 2,
+        time: now - 9 * 60_000,
+        data: { turn: 1, step: 1, callId: 'c1', name: 'edit', arguments: ARG_LEAK },
+      },
+      {
+        type: 'tool/result',
+        seq: 3,
+        time: now - 8 * 60_000,
+        data: {
+          turn: 1,
+          step: 1,
+          message: {
+            role: 'tool',
+            id: 'm1',
+            content: [{ type: 'text', text: MESSAGE_LEAK }],
+            source: { kind: 'tool', callId: 'c1' },
+            toolCallId: 'c1',
+            isError: true,
+          },
+          error: { name: 'ToolError', code: 'E_LEAK', reason: RAW },
+        },
+      },
+    ]
+    return {
+      async listSessions() {
+        return [
+          { header: { id: 'session-1', cwd: '/workspace' }, live: true, persisted: true },
+        ] as unknown as Awaited<ReturnType<SessionQueryService['listSessions']>>
+      },
+      async readSession() {
+        return {
+          header: { id: 'session-1' },
+          events,
+          inheritedEventCount: 0,
+        } as unknown as Awaited<ReturnType<SessionQueryService['readSession']>>
+      },
+      async listEvents() {
+        return events as unknown as Awaited<ReturnType<SessionQueryService['listEvents']>>
+      },
+      async readTitleSnapshots(ids) {
+        return ids.map((sessionId) => ({
+          sessionId,
+          status: 'fulfilled' as const,
+          value: { title: { title: TITLE_LEAK } },
+        }))
+      },
+    }
+  }
+
+  it('serializes no secret-like value in a range=all payload', async () => {
+    const test = harness({ query: leakingQuery() })
+    const response = new FakeResponse()
+    await test.route.handler(
+      request(`${REPORT_PATH}?range=all&session=session-1`),
+      response as unknown as ServerResponse,
+    )
+    expect(response.status).toBe(200)
+    expect(response.headers['cache-control']).toBe('no-store')
+    const text = response.body
+    expect(text).not.toContain('MESSAGELEAK')
+    expect(text).not.toContain('ARGLEAK')
+    expect(text).not.toContain('CAMELLEAK')
+    expect(text).not.toContain('TITLELEAK')
+    expect(text).not.toContain(RAW)
+  })
+
+  it('masks a session title before it joins a failure group', async () => {
+    const test = harness({ query: leakingQuery() })
+    const response = new FakeResponse()
+    await test.route.handler(
+      request(`${REPORT_PATH}?range=week&session=session-1`),
+      response as unknown as ServerResponse,
+    )
+    expect(response.status).toBe(200)
+    const body = response.json() as {
+      failures: Array<{ sessionTitle?: string }>
+      failureGroups: Array<{
+        latest: { sessionTitle?: string }
+        sessionList: Array<{ sessionTitle?: string }>
+      }>
+    }
+    expect(body.failures[0]?.sessionTitle).toBe('password=[redacted]')
+    expect(body.failureGroups[0]?.latest.sessionTitle).toBe('password=[redacted]')
+    expect(body.failureGroups[0]?.sessionList[0]?.sessionTitle).toBe('password=[redacted]')
+  })
+})
+
+describe('failure group title lookup', () => {
+  it('names a visible group session beyond the legacy failure bound', async () => {
+    const requested: string[][] = []
+    const query = bulkGroupQuery(requested)
+    const test = harness({ query })
+    const response = new FakeResponse()
+    await test.route.handler(
+      request(`${REPORT_PATH}?range=week&session=new`),
+      response as unknown as ServerResponse,
+    )
+    expect(response.status).toBe(200)
+    const body = response.json() as {
+      failures: unknown[]
+      failureGroups: Array<{
+        events: number
+        latest: { sessionTitle?: string }
+        sessionList: Array<{ sessionId: string; sessionTitle?: string }>
+      }>
+    }
+    // The legacy list drops the oldest session; the group still names it.
+    expect(body.failures).toHaveLength(200)
+    expect(body.failureGroups[0]?.events).toBe(201)
+    expect(body.failureGroups[0]?.sessionList.map((session) => session.sessionId)).toContain('old')
+    expect(requested.some((ids) => ids.includes('old'))).toBe(true)
+    expect(
+      body.failureGroups[0]?.sessionList.find((s) => s.sessionId === 'old')?.sessionTitle,
+    ).toBe('password=[redacted]')
+    expect(body.failureGroups[0]?.latest.sessionTitle).toBe('New session')
+  })
+})
+
+describe('report cache clock', () => {
+  it('answers at 9,999 ms and recomputes at 10,000 ms', async () => {
+    let now = Date.now()
+    const spy = vi.spyOn(Date, 'now').mockImplementation(() => now)
+    const base = failureQuery()
+    let listCalls = 0
+    const query: SessionQueryService = {
+      ...base,
+      async listSessions() {
+        listCalls += 1
+        return base.listSessions()
+      },
+    }
+    try {
+      const test = harness({ query })
+      now = 1_000_000
+      const first = new FakeResponse()
+      await test.route.handler(
+        request(`${REPORT_PATH}?range=all&session=session-1`),
+        first as unknown as ServerResponse,
+      )
+      expect(listCalls).toBe(1)
+      now = 1_009_999
+      const second = new FakeResponse()
+      await test.route.handler(
+        request(`${REPORT_PATH}?range=all&session=session-1`),
+        second as unknown as ServerResponse,
+      )
+      // 9,999 ms after the first request is still a cache hit.
+      expect(listCalls).toBe(1)
+      now = 1_010_000
+      const third = new FakeResponse()
+      await test.route.handler(
+        request(`${REPORT_PATH}?range=all&session=session-1`),
+        third as unknown as ServerResponse,
+      )
+      // Exactly 10,000 ms is outside the window and recomputes.
+      expect(listCalls).toBe(2)
+    } finally {
+      spy.mockRestore()
+    }
+  })
+})
+/** One group spanning two sessions, the older beyond the legacy 200-failure list. */
+function bulkGroupQuery(requested: string[][]): SessionQueryService {
+  const now = Date.now()
+  const eventsFor = (sessionId: string, count: number, start: number): unknown[] => {
+    const events: unknown[] = []
+    for (let index = 0; index < count; index += 1) {
+      const callId = `${sessionId}-c${String(index)}`
+      const at = start + index * 1000
+      events.push({
+        type: 'tool/call',
+        seq: index * 2 + 1,
+        time: at,
+        data: { turn: 1, step: 1, callId, name: 'edit', arguments: '{}' },
+      })
+      events.push({
+        type: 'tool/result',
+        seq: index * 2 + 2,
+        time: at + 500,
+        data: {
+          turn: 1,
+          step: 1,
+          message: {
+            role: 'tool',
+            id: `m-${callId}`,
+            content: [],
+            source: { kind: 'tool', callId },
+            toolCallId: callId,
+            isError: true,
+          },
+          error: { name: 'ToolError', code: 'E_SHARED' },
+        },
+      })
+    }
+    return events
+  }
+  // New session: 200 failures an hour before now, oldest-first by index time.
+  const newEvents = eventsFor('new', 200, now - 220 * 60_000)
+  const oldEvents = eventsFor('old', 1, now - 250 * 60_000)
+  const events = new Map<string, unknown[]>([
+    ['new', newEvents],
+    ['old', oldEvents],
+  ])
+  return {
+    async listSessions() {
+      return [
+        {
+          header: { id: 'new', cwd: '/workspace', createdAt: now - 300 * 60_000 },
+          live: true,
+          persisted: true,
+        },
+        {
+          header: { id: 'old', cwd: '/workspace', createdAt: now - 400 * 60_000 },
+          live: false,
+          persisted: true,
+        },
+      ] as unknown as Awaited<ReturnType<SessionQueryService['listSessions']>>
+    },
+    async readSession(id: string) {
+      return {
+        header: { id },
+        events: events.get(id) ?? [],
+        inheritedEventCount: 0,
+      } as unknown as Awaited<ReturnType<SessionQueryService['readSession']>>
+    },
+    async listEvents(id: string) {
+      return (events.get(id) ?? []) as unknown as Awaited<
+        ReturnType<SessionQueryService['listEvents']>
+      >
+    },
+    async readTitleSnapshots(ids) {
+      requested.push(ids.map((sessionId) => String(sessionId)))
+      return ids.map((sessionId) => ({
+        sessionId,
+        status: 'fulfilled' as const,
+        value: {
+          title: {
+            title: String(sessionId) === 'old' ? 'password=GROUPSECRET' : 'New session',
+          },
+        },
+      }))
+    },
+  }
+}

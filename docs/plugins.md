@@ -617,40 +617,51 @@ flagged and an empty window produces no finding. Findings are heuristics over co
 proof, and carry no message text. Further process rules (blocking waits, human corrections, untested
 edits) are deliberately out of scope until this one is exercised.
 
-**Views.** `Overview` shows the data-sufficiency verdict, the attention findings, four outcome tiles
+**Views.** The tab opens on **Plugins**; **Errors** is one tab away; `Dashboard` (the former
+Overview), `Episodes` (the former Tasks), and `Hypotheses` sit behind a **More** menu. The primary tabs
+render the plugin health table with its in-place expansion and the grouped-exception inbox described
+above. The Dashboard shows the data-sufficiency verdict, the attention findings, four outcome tiles
 (quality, cost, speed, autonomy) with their sample size and p50/p90, the token mix, the activity
 timeline or range series, plugin scorecards, a compact silent group with triggers, the data-quality
-strip, and failure access. `Plugins` keeps the row board and the failure list; `Tasks` lists episodes
-newest first (capped at 200 while the counts stay uncapped) with sortable, outcome- and
-plugin-filterable columns and a detail view carrying the episode timeline, full-episode cost, tokens per
-step, subagents, goals, and checkpoints; `Hypotheses` shows one card per configured hypothesis with its
-metric, baseline, current value, threshold, sample size, window, guardrail, and status. Charts render at
-the container's measured width with no stretched aspect ratio, bars are bounded, the session range is a
-time timeline rather than one bucket per turn, and the layout is two columns above 900 px and one column
-below. Status is always written in words beside colour, and the charts use the published theme tokens
-without adding a dependency.
+strip, and failure access that opens Errors. Episodes lists episodes newest first (capped at 200 while
+the counts stay uncapped) with sortable, outcome- and plugin-filterable columns and a detail view
+carrying the episode timeline, full-episode cost, tokens per step, subagents, goals, and checkpoints;
+Hypotheses shows one card per configured hypothesis with its metric, baseline, current value,
+threshold, sample size, window, guardrail, and status. Charts render at the container's measured width
+with no stretched aspect ratio, bars are bounded, the session range is a time timeline rather than one
+bucket per turn, and the layout is two columns above 900 px and one column below. Status is always
+written in words beside colour, and the charts use the published theme tokens without adding a
+dependency.
 
-**Failures are a list, not a number.** Every failed or cut record in the window is listed newest first,
-independent of the configured rows: its time, session (title, or a short id when unavailable), turn,
-step, tool, and the error identity the log records (`name`/`code`). Severity comes from the log's own
+**Failures are grouped exceptions, not a flat list.** Every failed or cut record in the window lands
+in one group per owner, severity, and recorded error identity (`name`/`code`; with neither recorded,
+the tool name keeps different tools apart). A group carries its event and session counts, its recovered
+count, first and last seen, a bounded occurrence strip, the newest occurrence with its message, context,
+duration, and up to eight recorded events around it, and its bounded session list. The list is sorted
+newest first and rendered up to 100 groups while every whole-window count (groups, events, sessions,
+recovered) stays complete and the view says the list is bounded. Severity comes from the log's own
 reasons: `turn failure` (`turn/end` with `error`), `turn cut` (`max-tokens` or `interrupted`), and
 `tool failure` (`tool/result` with an error). A tool failure is `recovered` when its turn ended
 `completed`; recovery is resolved by turn over the session's full record set, so a closer outside the
-window still counts. The rendered list is bounded to the newest 200 entries while the counts cover the
-whole window, and raw failure reasons, message text, and tool arguments never appear. An entry from the
-open session focuses the Trajectory inspector on the recorded call; an entry from another session opens
-that session; "Fix in a new session" opens a blank with a bounded draft naming the listed failures and
-instructions to read their events and fix the root causes. The draft is never submitted automatically
-and never replaces existing draft text.
+window still counts. The newest occurrence's message is bounded to 2,000 characters and its arguments
+excerpt to 1,500, both redacted; session titles are redacted before joining. No JavaScript stack is
+recorded, and the detail says so. An occurrence from the open session focuses the Trajectory inspector
+on the recorded call; one from another session opens that session; "Fix in a new session" opens a blank
+with a bounded draft naming the newest occurrence and instructions to read its events and fix the root
+cause; "Copy event" copies the same redacted values. The draft is never submitted automatically and
+never replaces existing draft text.
 
-**Status words.** `active` means traces in the period, `error` means at least one failed trace,
-`not loaded` means a tool the row names is absent from the live tool registry, and `silent` means
-configured but no traces — labelled explicitly as the absence of traces, not proof of a fault. A silent
-row is compact and states what it waits for (its `trigger`, when configured) and its eligible-episode
-count beside its zero. A guidance row has no activity status: it is `guidance only`, or its readiness
-word when it declares a contribution. Every state is written in words as well as colour, and the tool
-distribution draws each tool's failing share over the calls made inside the window, joined by call
-identity, so the share never exceeds the call count.
+**Status words.** `active` means traces in the period, `error` means at least one unrecovered failure,
+`not loaded` means a tool the row names is absent from the live tool registry, `not instrumented` means
+an installed plugin with no configured row, `not installed` means a configured row with no matching
+installed entry, and `silent` means configured but no traces — labelled explicitly as the absence of
+traces, not proof of a fault. Silent rows sit in a compact collapsed group after the observed table and
+state what they wait for (their `trigger`, when configured). A guidance row has no activity status: it
+is `guidance only`, or its readiness word when it declares a contribution. The error rate is failed
+calls over the calls started inside the window, joined by session and call identity, and reads `—` when
+no call started; the total error count stays in the column and the detail even when every failure in
+the window recovered. Every state is written in words as well as colour, and the tool distribution
+draws each tool's failing share over the calls made inside the window.
 
 **Nothing is persisted.** Aggregates are computed on demand. Any caching is in memory, keyed by session
 identity and modification time, and no report or baseline writes a file. A Host restart recomputes the

@@ -66,6 +66,7 @@ import {
   rowState,
 } from './status.js'
 
+export type { Range } from './aggregate.js'
 /** The client renders these beside the report; re-exported so one module is enough. */
 export type { Finding } from './findings.js'
 export type { HypothesisResult } from './hypotheses.js'
@@ -157,6 +158,8 @@ export interface FailureOccurrence {
   readonly callId?: string
   /** Time from the failed call to its result; absent when the call is unknown. */
   readonly durationMs?: number
+  /** The turn/end reason kind, so a cut names the stop it took. */
+  readonly turnEnd?: string
   readonly recovered: boolean
   /** Redacted, bounded tool-result text; absent when the log records none. */
   readonly message?: string
@@ -192,6 +195,8 @@ export interface FailureGroup {
   readonly latest: FailureOccurrence
   /** Newest first, bounded; the counts above stay whole-window. */
   readonly sessionList: readonly FailureSession[]
+  /** Occurrence times for the bounded strip, oldest first; never message text. */
+  readonly recent: readonly number[]
 }
 
 /** Whole-window group counts, independent of the rendered bound. */
@@ -199,8 +204,14 @@ export interface FailureGroupTotals {
   readonly groups: number
   readonly sessions: number
   readonly fullyRecovered: number
-  /** Failure events no configured signal row owns. */
+  /** Failure events no configured signal row owns, turn cuts excluded. */
   readonly unownedEvents: number
+  /** Unowned failure events whose turn did not recover them, cuts excluded. */
+  readonly unownedUnrecoveredEvents: number
+  /** Distinct sessions of plugin-owned failure events. */
+  readonly ownedSessions: number
+  /** Plugin-owned failure events in the window. */
+  readonly ownedEvents: number
 }
 
 /** One row of the Plugins table: an installed plugin joined to its configured row. */
@@ -217,7 +228,7 @@ export interface PluginRow {
   readonly note: string
   readonly goal?: string
   readonly trigger?: string
-  /** Tools the row's predicates bind. */
+  /** Tools and predicates the row's configuration binds, for "Observed through". */
   readonly tools: readonly string[]
   /** Tool calls started inside the window. */
   readonly observedCalls: number
@@ -225,6 +236,10 @@ export interface PluginRow {
   readonly errors: number
   /** Owned failure events whose turn did not recover them. */
   readonly unrecoveredErrors: number
+  /** Distinct sessions the owned failure events span. */
+  readonly sessions: number
+  /** Distinct owned exception groups across the whole window. */
+  readonly groups: number
   /** Failed shares of the window's calls, in [0, 1]; absent without a call. */
   readonly errorRate?: number
   readonly lastError?: number

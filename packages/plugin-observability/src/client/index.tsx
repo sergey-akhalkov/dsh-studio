@@ -147,11 +147,10 @@ export const EN: Record<string, string> = {
   'tokens.input': 'Input',
   'tokens.output': 'Output',
   'tokens.empty': 'No tokens recorded in this scope.',
-  'section.attention': 'Needs attention',
-  'section.active': 'Active',
   'section.silent': 'Silent',
-  'section.guidance': 'Guidance only',
   'section.absence': 'No traces in this period; absence is not evidence of a fault.',
+  'health.failure': 'failure',
+  'health.failures': 'failures',
   'card.never': 'no traces',
   'failure.of': 'of',
   'severity.turnFailure': 'turn failure',
@@ -359,8 +358,10 @@ export const EN: Record<string, string> = {
   'range.all': 'All',
   'window.sessions': 'sessions',
   'window.observedOf': 'observed of',
+  'window.observed': 'observed',
   'window.installed': 'installed',
   'tab.more': 'More',
+  'tab.errors': 'Errors',
   'status.notInstrumented': 'not instrumented',
   'status.notInstalled': 'not installed',
   'owner.unowned': 'Not owned by a plugin',
@@ -393,6 +394,10 @@ export const EN: Record<string, string> = {
   'plugins.verdict.missingTool': 'configured tool is missing',
   'plugins.verdict.missingTools': 'configured tools are missing',
   'plugins.verdict.calm': 'No plugin has an unrecovered error in this window.',
+  'plugins.verdict.attention': 'Something needs attention',
+  'plugins.verdict.notMounted': 'prompt contribution is not mounted',
+  'plugins.verdict.notMountedPlural': 'prompt contributions are not mounted',
+  'plugins.verdict.sessions': 'sessions',
   'plugins.verdict.unowned': 'errors not owned by a plugin',
   'plugins.group.event': 'event',
   'plugins.group.events': 'events',
@@ -410,6 +415,10 @@ export const EN: Record<string, string> = {
   'plugins.detail.groups': 'Exception groups',
   'plugins.detail.groupHint': 'click a group to see its trace',
   'plugins.detail.noGroups': 'No grouped exception in this window.',
+  'plugins.detail.groupsCapped':
+    'These groups are beyond the rendered bound; the whole-window counts stay on the row.',
+  'plugins.detail.unrecovered': 'unrecovered',
+  'plugins.silent.title': 'Silent',
   'plugins.guidance.title': 'Guidance plugins',
   'plugins.guidance.sub': 'prompt-only, no tool calls to fail',
   'plugins.guidance.note':
@@ -419,6 +428,8 @@ export const EN: Record<string, string> = {
   'plugins.notInstrumented.note':
     'Their activity exists in session logs but cannot be attributed to them. A row is declarative config — adding one costs no code.',
   'plugins.unowned.title': 'Not owned by a plugin',
+  'plugins.unowned.beyondCap':
+    'Their groups are beyond the rendered bound; open Errors for the counts.',
   'plugins.viewInErrors': 'View in Errors →',
   'plugins.unavailable':
     'The installed plugin list is unavailable; only configured rows are shown. Missing plugins are not inferred.',
@@ -448,6 +459,7 @@ export const EN: Record<string, string> = {
   'errors.column.plugin': 'Plugin',
   'errors.column.events': 'Events',
   'errors.column.sessions': 'Sessions',
+  'errors.column.recovered': 'Recovered',
   'errors.column.lastSeen': 'Last seen',
   'errors.empty': 'No failures in this range.',
   'errors.filteredEmpty': 'Nothing matches these filters.',
@@ -457,6 +469,8 @@ export const EN: Record<string, string> = {
   'errors.detail.sessions': 'sessions',
   'errors.detail.recovered': 'recovered',
   'errors.detail.firstSeen': 'first seen',
+  'errors.detail.lastSeen': 'last seen',
+  'errors.detail.strip': 'Occurrences in this group over time',
   'errors.detail.occurrence': 'Latest occurrence',
   'errors.detail.sessionsHeader': 'Sessions in this group',
   'errors.detail.selected': 'Selected exception',
@@ -472,6 +486,9 @@ export const EN: Record<string, string> = {
   'detail.recoveredNo': 'no',
   'detail.owner': 'Owner',
   'detail.stack': 'Stack',
+  'detail.unknownTool': 'unknown tool',
+  'detail.unknownReason': 'unknown',
+  'detail.stopNote': 'The turn stopped without completing; the recorded stop reason is',
   'detail.stackNotRecorded': 'not recorded for tool failures',
   'detail.message': 'Message',
   'detail.args': 'Arguments · excerpt',
@@ -540,10 +557,15 @@ export function WindowLine({ report, t }: { report: Report; t: Translate }): Rea
   const observed = report.plugins.filter(
     (row) => row.group === 'plugin' || row.group === 'guidance',
   ).length
-  const installed = report.plugins.filter((row) => row.installed !== false).length
+  // An unavailable enumeration is unknown: name only the known observation
+  // count rather than inventing an installed total.
+  const installed =
+    report.pluginListStatus === 'available'
+      ? `${observed} ${t('window.observedOf')} ${String(report.plugins.filter((row) => row.installed === true).length)} ${t('window.installed')}`
+      : `${observed} ${t('window.observed')}`
   return (
     <span className="dsh-obs-window">
-      {`${report.totals.sessions} ${t('window.sessions')} · ${report.totals.records} ${t('window.events')} · ${observed} ${t('window.observedOf')} ${installed} ${t('window.installed')}`}
+      {`${report.totals.sessions} ${t('window.sessions')} · ${report.totals.records} ${t('window.events')} · ${installed}`}
     </span>
   )
 }
@@ -593,7 +615,8 @@ export function TabBar({
             className="dsh-obs-tab"
             aria-selected={legacy === undefined && tab === value}
             aria-controls={value === 'plugins' ? PLUGINS_PANEL_ID : ERRORS_PANEL_ID}
-            tabIndex={legacy === undefined && tab === value ? 0 : -1}
+            // While a More panel is open, the last primary tab stays in the Tab order.
+            tabIndex={tab === value ? 0 : -1}
             onClick={() => onTab(value)}
             onKeyDown={(event) => onKeyDown(event, index)}
           >
@@ -673,6 +696,9 @@ export function ObservabilityPanel({
   const openErrors = (pluginId?: string): void => {
     setErrorsPlugin(pluginId)
     openTab('errors')
+    // The control that opened the inbox (a table cell) is gone with the tab
+    // switch; hand the keyboard to the Errors tab.
+    if (typeof document !== 'undefined') document.getElementById('dsh-obs-tab-errors')?.focus()
   }
   const sortTasks = (key: TaskSortKey): void => {
     setTasksSort((current) =>
@@ -737,8 +763,6 @@ export function ObservabilityPanel({
         </div>
       ) : report === null ? (
         <p className="dsh-obs-loading">{t('state.loading')}</p>
-      ) : report.totals.records === 0 && report.plugins.length === 0 ? (
-        <p className="dsh-obs-empty">{t('state.empty')}</p>
       ) : (
         <>
           {legacy !== undefined ? (
@@ -779,7 +803,9 @@ export function ObservabilityPanel({
               id={tab === 'plugins' ? PLUGINS_PANEL_ID : ERRORS_PANEL_ID}
               aria-labelledby={`dsh-obs-tab-${tab}`}
             >
-              {tab === 'plugins' ? (
+              {report.totals.sessions === 0 ? (
+                <p className="dsh-obs-empty">{t('state.empty')}</p>
+              ) : tab === 'plugins' ? (
                 <PluginsView
                   report={report}
                   t={t}
@@ -1237,11 +1263,6 @@ button.dsh-obs-kpi:focus-visible {
   color: var(--dsw-alias-label-secondary);
   cursor: pointer;
   font-size: 12px;
-}
-.dsh-obs-more ol {
-  margin: 6px 0 0;
-  padding-left: 18px;
-  color: var(--dsw-alias-label-secondary);
 }
 .dsh-obs-silent {
   display: flex;
@@ -1767,6 +1788,10 @@ button.dsh-obs-kpi:focus-visible {
   font: inherit;
   font-size: 12px;
   outline: none;
+}
+.dsh-obs-search:focus-within {
+  border-color: var(--dsw-alias-state-business-primary);
+  box-shadow: 0 0 0 2px var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
 }
 .dsh-obs-select {
   font: inherit;
@@ -2331,6 +2356,53 @@ button.dsh-obs-kpi:focus-visible {
   flex-direction: column;
   gap: 16px;
 }
+.dsh-obs-strip {
+  margin-top: 10px;
+}
+.dsh-obs-strip-bars {
+  display: flex;
+  align-items: flex-end;
+  gap: 2px;
+  height: 32px;
+}
+.dsh-obs-strip-bars i {
+  flex: 1;
+  min-height: 2px;
+  border-radius: 1px 1px 0 0;
+  background: var(--dsw-alias-state-error-primary);
+  opacity: 0.75;
+}
+.dsh-obs-silent-group {
+  margin-top: 10px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-sm);
+  padding: 6px 10px;
+}
+.dsh-obs-silent-group summary {
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12px;
+  cursor: pointer;
+}
+.dsh-obs-silent-group ul {
+  list-style: none;
+  margin: 6px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.dsh-obs-silent-group li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px;
+  padding: 3px 0;
+  border-bottom: 1px solid var(--dsw-alias-border-l2);
+  font-size: 12px;
+}
+.dsh-obs-silent-group li:last-child {
+  border-bottom: 0;
+}
 @media (max-width: 1000px) {
   .dsh-obs-split {
     grid-template-columns: 1fr;
@@ -2353,6 +2425,21 @@ button.dsh-obs-kpi:focus-visible {
   }
   .dsh-obs-sub {
     max-width: 180px;
+  }
+}
+@media (max-width: 600px) {
+  .dsh-obs-tabrow {
+    flex-wrap: wrap;
+  }
+  .dsh-obs-toolbar .dsh-obs-search {
+    flex-basis: 100%;
+    max-width: none;
+  }
+  .dsh-obs-row .dsh-obs-num {
+    white-space: nowrap;
+  }
+  .dsh-obs-sub {
+    max-width: 120px;
   }
 }
 `

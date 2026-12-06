@@ -41,6 +41,35 @@ describe('redaction', () => {
     expect(redact('TOKEN=abc123; retry')).not.toContain('abc123')
   })
 
+  it('masks a whole object or array value under a secret key', () => {
+    const text = redact(
+      JSON.stringify({
+        credentials: { value: 'deep-secret', nested: { more: 'deeper-secret' } },
+        tokens: [{ value: 'array-secret' }, { value: 'array-secret-2' }],
+        clientAccessToken: 'camel-secret',
+        data: { note: 'keep me' },
+      }),
+    )
+    expect(text).not.toContain('deep-secret')
+    expect(text).not.toContain('deeper-secret')
+    expect(text).not.toContain('array-secret')
+    expect(text).not.toContain('camel-secret')
+    expect(text).toContain('keep me')
+    expect(text).toContain(`"credentials":"${REDACTED}"`)
+    expect(text).toContain(`"tokens":"${REDACTED}"`)
+    expect(text).toContain(`"clientAccessToken":"${REDACTED}"`)
+  })
+
+  it('masks a secret assignment after any label, whatever its case', () => {
+    expect(redact('Error: password=hunter2')).not.toContain('hunter2')
+    expect(redact('failure: token=abc123')).not.toContain('abc123')
+    expect(redact('clientAccessToken=abcdef123456')).not.toContain('abcdef123456')
+    expect(redact('BEARER abcdef123456')).not.toContain('abcdef123456')
+    expect(redact('Authorization: Bearer XYZ987')).not.toContain('XYZ987')
+    // A non-secret label keeps its ordinary value readable.
+    expect(redact('note: keep this')).toBe('note: keep this')
+  })
+
   it('leaves an ordinary path, message, and non-secret key readable', () => {
     const path = 'packages/plugin-observability/src/host/records.ts'
     const message = 'old_string was not found in the file'
