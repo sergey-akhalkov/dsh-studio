@@ -1078,15 +1078,18 @@ picker, panel and six skills keep working. The assets are read-only: editing the
 workspace-local copy through the engine's editor and approval flow, the plugin asset stays unchanged,
 and the plugin never writes `.dsh/workflows/`.
 
-The intake also captures an owner-approved design mockup. The interface draft records `mockup: <path>`
-or `mockup: none`; a recorded mockup is copied into `openspec/changes/<name>/mockups/`, gets a
-`mockups/README.md` 1:1 comparison checklist, is cited in the proposal, design, and tasks, and in a
-Visual contract: normally the delta-spec Visual contract, but the `design.md` Visual contract instead
-when the change records `skip_specs: true`. The spec step's evidence requires
-`pnpm design:mockups:check <name>` for every change; a change that records no mockup passes the check
-without a copy, and a recorded mockup whose copy, checklist, citations, or visual verification task is
-missing is refused. The definition keeps its seven steps and its review-executor-owned `spec-review`
-step.
+The intake also captures an owner-approved design mockup. The tracked
+`openspec/changes/<name>/mockups/README.md` carries machine lines near its top: `mockup: mockups/<tracked file>`
+(required) and `source: <original path>` (optional). The check requires that copy to be a regular non-empty
+file inside the change's `mockups/` directory, never `README.md`; when the source is readable its SHA-256 must
+match. Citations are plain or inline-code paths (`mockups/<file>` or `mockups/README.md`), one in
+`proposal.md`, `design.md`, `tasks.md`, and the Visual contract — normally the delta-spec Visual contract, and
+the `design.md` Visual contract instead when the change records `skip_specs: true`. Markdown links, link
+definitions, and fenced code do not count as citations. The numbered visual task names the exact copy path,
+the word `implementation`/`implemented`, a comparison verb, and all widths from the contract. A change without
+`mockups/README.md` passes without a copy. The spec step's evidence requires
+`pnpm design:mockups:check <name>` for every change. The definition keeps its seven steps and its
+review-executor-owned `spec-review` step.
 
 The validator is the repository script, not a tool the plugin installs, and the spec step's evidence
 still requires a `pnpm design:mockups:check <name>` result. A project that installs the plugin without
