@@ -1,3 +1,4 @@
+import { pathToFileURL } from 'node:url'
 import { checkDesignMockups } from './lib/design-mockups.ts'
 import { rootDir } from './lib/workspace.ts'
 
@@ -5,14 +6,17 @@ import { rootDir } from './lib/workspace.ts'
  * CLI: verify that a recorded design mockup was copied, checked against a
  * 1:1 checklist, cited, and given a visual verification task. A change that
  * records no mockup passes without a copy.
+ * @param argv - command-line arguments after the script path.
+ * @param root - repository root; tests point it at a fixture workspace.
+ * @returns the process exit code.
  */
-function main(): number {
-  const name = process.argv[2]
+export function main(argv: readonly string[] = process.argv.slice(2), root = rootDir): number {
+  const name = argv[0]
   if (name === undefined || name.trim() === '') {
     console.error('usage: pnpm design:mockups:check <change-name>')
     return 1
   }
-  const result = checkDesignMockups(rootDir, name.trim())
+  const result = checkDesignMockups(root, name.trim())
   if (result.recorded === null) {
     console.log(`design mockups: ${name} records no mockup; nothing to check`)
     return 0
@@ -26,9 +30,12 @@ function main(): number {
   return 0
 }
 
-try {
-  process.exitCode = main()
-} catch (error) {
-  console.error(`design:mockups:check: ${error instanceof Error ? error.message : String(error)}`)
-  process.exitCode = 1
+const invoked = process.argv[1]
+if (invoked !== undefined && import.meta.url === pathToFileURL(invoked).href) {
+  try {
+    process.exitCode = main()
+  } catch (error) {
+    console.error(`design:mockups:check: ${error instanceof Error ? error.message : String(error)}`)
+    process.exitCode = 1
+  }
 }
