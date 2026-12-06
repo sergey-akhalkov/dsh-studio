@@ -29,18 +29,35 @@ function captured(root: string): void {
     '# Interface\n\nmockup: .dsh/design/review.html\n',
   )
   write(root, `openspec/changes/${NAME}/mockups/review.html`, '<html></html>\n')
-  write(root, `openspec/changes/${NAME}/mockups/README.md`, '# Checklist\n')
+  write(
+    root,
+    `openspec/changes/${NAME}/mockups/README.md`,
+    '# Checklist\n\n1. **Right-sidebar tab.** The title and purpose line match.\n2. **Table.** Columns and groups match.\n',
+  )
   write(root, `openspec/changes/${NAME}/proposal.md`, 'See mockups/review.html.\n')
   write(root, `openspec/changes/${NAME}/design.md`, 'Reference mockups/review.html.\n')
   write(
     root,
     `openspec/changes/${NAME}/specs/dashboard/spec.md`,
-    'The mockups/review.html is the contract.\n',
+    [
+      '## ADDED Requirements',
+      '',
+      '### Requirement: Visual contract',
+      'The mockups/review.html is the visual contract; compare at 430, 500, and 700 px in both themes.',
+      '',
+      '#### Scenario: Match',
+      '- **WHEN** compared at 430, 500, and 700 px',
+      '- **THEN** it matches',
+      '',
+      '### Requirement: Other',
+      'Nothing here.',
+      '',
+    ].join('\n'),
   )
   write(
     root,
     `openspec/changes/${NAME}/tasks.md`,
-    '- [ ] 1.1 Compare with mockups/README.md at 430, 500, and 700 px in both themes.\n',
+    '- [ ] 1.1 Compare the implementation with mockups/review.html at 430, 500, and 700 px in both themes; verify every item in mockups/README.md.\n',
   )
 }
 
@@ -78,39 +95,92 @@ describe('design mockup capture check', () => {
     expect(problems).toContain('copy .dsh/design/review.html')
   })
 
-  it('refuses a missing checklist', () => {
-    const root = workspace()
-    captured(root)
-    rmSync(join(root, `openspec/changes/${NAME}/mockups/README.md`))
-    expect(checkDesignMockups(root, NAME).problems.join('\n')).toContain('missing ')
-    expect(checkDesignMockups(root, NAME).problems.join('\n')).toContain('README.md')
+  it('refuses a missing checklist file and an empty or header-only checklist', () => {
+    const missing = workspace()
+    captured(missing)
+    rmSync(join(missing, `openspec/changes/${NAME}/mockups/README.md`))
+    expect(checkDesignMockups(missing, NAME).problems.join('\n')).toContain('README.md')
+
+    const empty = workspace()
+    captured(empty)
+    write(empty, `openspec/changes/${NAME}/mockups/README.md`, '')
+    expect(checkDesignMockups(empty, NAME).problems.join('\n')).toContain('no checklist item')
+
+    const headerOnly = workspace()
+    captured(headerOnly)
+    write(
+      headerOnly,
+      `openspec/changes/${NAME}/mockups/README.md`,
+      '# Checklist\n\n## What is the contract\n',
+    )
+    expect(checkDesignMockups(headerOnly, NAME).problems.join('\n')).toContain('no checklist item')
   })
 
-  it('refuses a missing citation and names the artifact', () => {
+  it('refuses a citation of another mockup file and names the artifact', () => {
     const root = workspace()
     captured(root)
-    write(root, `openspec/changes/${NAME}/design.md`, 'No reference here.\n')
+    write(root, `openspec/changes/${NAME}/design.md`, 'Reference mockups/superseded.html.\n')
     const problems = checkDesignMockups(root, NAME).problems.join('\n')
-    expect(problems).toContain(`openspec/changes/${NAME}/design.md does not cite mockups/`)
+    expect(problems).toContain(`openspec/changes/${NAME}/design.md does not cite`)
     expect(problems).not.toContain('proposal.md does not cite')
   })
 
-  it('refuses a missing delta-spec citation', () => {
+  it('refuses a missing Visual contract section even when another line mentions mockups/', () => {
     const root = workspace()
     captured(root)
-    write(root, `openspec/changes/${NAME}/specs/dashboard/spec.md`, 'No reference here.\n')
+    write(
+      root,
+      `openspec/changes/${NAME}/specs/dashboard/spec.md`,
+      [
+        '## ADDED Requirements',
+        '',
+        '### Requirement: Other',
+        'The mockups/review.html is mentioned here outside a Visual contract.',
+        '',
+      ].join('\n'),
+    )
     expect(checkDesignMockups(root, NAME).problems.join('\n')).toContain(
-      'delta spec does not cite mockups/',
+      'no Visual contract requirement citing',
     )
   })
 
-  it('refuses a missing visual verification task and names the remedy', () => {
+  it('refuses a free note line instead of a numbered visual verification task', () => {
     const root = workspace()
     captured(root)
-    write(root, `openspec/changes/${NAME}/tasks.md`, '- [ ] 1.1 Write mockups/README.md.\n')
-    const problems = checkDesignMockups(root, NAME).problems.join('\n')
-    expect(problems).toContain('no visual verification task')
-    expect(problems).toContain('430, 500, and 700 px')
+    write(
+      root,
+      `openspec/changes/${NAME}/tasks.md`,
+      'Reference: mockups/README.md (430, 500, and 700 px).\n',
+    )
+    expect(checkDesignMockups(root, NAME).problems.join('\n')).toContain(
+      'no numbered visual verification task',
+    )
+  })
+
+  it('refuses a task that names widths other than the contract widths', () => {
+    const root = workspace()
+    captured(root)
+    write(
+      root,
+      `openspec/changes/${NAME}/tasks.md`,
+      '- [ ] 1.1 Compare the implementation with mockups/review.html at 390, 500, and 700 px.\n',
+    )
+    expect(checkDesignMockups(root, NAME).problems.join('\n')).toContain(
+      'no numbered visual verification task',
+    )
+  })
+
+  it('refuses a task without an explicit implementation comparison', () => {
+    const root = workspace()
+    captured(root)
+    write(
+      root,
+      `openspec/changes/${NAME}/tasks.md`,
+      '- [ ] 1.1 Write mockups/README.md at 430, 500, and 700 px.\n',
+    )
+    expect(checkDesignMockups(root, NAME).problems.join('\n')).toContain(
+      'no numbered visual verification task',
+    )
   })
 
   it('refuses a non-kebab-case change name', () => {

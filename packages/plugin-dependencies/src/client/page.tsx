@@ -7,7 +7,7 @@
  */
 
 import { Button, Checkbox, Pill } from '@deepseek-ai/dsh-client-ui-primitives'
-import { type ReactNode, useRef, useState } from 'react'
+import { type ReactNode, useEffect, useRef, useState } from 'react'
 import type { PresenceFact } from '../host/check.ts'
 import { validHttpsUrl } from '../host/version.ts'
 import type { ComposerHandoff, HandoffAvailability } from './handoff.ts'
@@ -21,6 +21,7 @@ import {
   GROUP_LABEL,
   groupedRows,
   isSelectable,
+  isTableRow,
   refreshCommand,
   refreshStep,
   STATE_LABEL,
@@ -172,6 +173,10 @@ function RowDetail(props: RowDetailProps): ReactNode {
         <dt>{t('detail.risk')}</dt>
         <dd>{row.risk}</dd>
       </dl>
+      {row.latestPrerelease ? <p className="dsh-deps-detailnote">{t('row.preTitle')}</p> : null}
+      {isTableRow(row) && !isSelectable(row) ? (
+        <p className="dsh-deps-detailreason">{nonSelectableReason(row, t)}</p>
+      ) : null}
       {row.state === 'decision' && row.shape === 'release' ? (
         <div className="dsh-deps-assess">
           <Button
@@ -233,6 +238,7 @@ function TableRow(props: TableRowProps): ReactNode {
           <button
             type="button"
             className="dsh-deps-rowtoggle"
+            title={row.sourceLabel}
             aria-expanded={props.expanded}
             aria-controls={detailsId}
             onClick={props.onExpand}
@@ -356,6 +362,13 @@ export function DependenciesView(props: DependenciesViewProps): ReactNode {
   const [handedOff, setHandedOff] = useState<number | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
   const promptRef = useRef<HTMLPreElement | null>(null)
+  const copyRef = useRef<HTMLButtonElement | null>(null)
+
+  // Opening the preview moves focus to Copy; the disclosure sits after the
+  // preview in DOM order, so plain Tab would skip the newly shown action.
+  useEffect(() => {
+    if (previewOpen) copyRef.current?.focus()
+  }, [previewOpen])
 
   const chosen = selectionState ?? defaultSelection(rows)
   const selected = new Set(
@@ -403,6 +416,9 @@ export function DependenciesView(props: DependenciesViewProps): ReactNode {
     }
     const result = props.handoff.write(prompt.text, begun.token)
     if (!result.ok) {
+      // A failed attempt must not keep its token: reopening the same session
+      // would otherwise be refused as "changed" on the next prompt.
+      props.handoff.cancel(begun.token)
       setNotice(result.reason)
       return
     }
@@ -427,6 +443,7 @@ export function DependenciesView(props: DependenciesViewProps): ReactNode {
     }
     const result = props.handoff.write(text, begun.token)
     if (!result.ok) {
+      props.handoff.cancel(begun.token)
       setNotice(result.reason)
       return
     }
@@ -437,7 +454,19 @@ export function DependenciesView(props: DependenciesViewProps): ReactNode {
     if (prompt === null) return
     const clipboard = globalThis.navigator?.clipboard
     const fallback = (): void => {
-      promptRef.current?.focus?.()
+      const node = promptRef.current
+      // The Clipboard API is unavailable: select the preview text so the
+      // stated Ctrl+C next action can copy it.
+      if (node !== null && typeof document !== 'undefined' && typeof getSelection === 'function') {
+        const range = document.createRange()
+        range.selectNodeContents(node)
+        const selection = getSelection()
+        if (selection !== null) {
+          selection.removeAllRanges()
+          selection.addRange(range)
+        }
+      }
+      node?.focus?.()
       setNotice(t('notice.copyUnavailable'))
     }
     if (clipboard === undefined) {
@@ -502,12 +531,12 @@ export function DependenciesView(props: DependenciesViewProps): ReactNode {
                       className="dsh-deps-selectall"
                       data-mixed={mixed}
                       ref={(node) => {
-                        if (node === null || !mixed) return
+                        if (node === null) return
                         const input = (
                           node as { querySelector?: (selector: string) => unknown }
                         ).querySelector?.('input[type="checkbox"]')
                         if (input !== undefined && input !== null) {
-                          ;(input as { indeterminate: boolean }).indeterminate = true
+                          ;(input as { indeterminate: boolean }).indeterminate = mixed
                         }
                       }}
                     >
@@ -667,6 +696,7 @@ export function DependenciesView(props: DependenciesViewProps): ReactNode {
               type="button"
               variant="ghost"
               size="sm"
+              ref={copyRef}
               disabled={prompt === null}
               onClick={copyPrompt}
             >
@@ -832,6 +862,7 @@ export const PAGE_CSS = `
 .dsh-deps-detail ul { margin: 0; padding-left: 18px; }
 .dsh-deps-detail a { color: var(--dsw-alias-link); overflow-wrap: anywhere; }
 .dsh-deps-updateclass { color: var(--dsw-alias-label-tertiary); }
+.dsh-deps-detailnote, .dsh-deps-detailreason { margin: 6px 0 0; color: var(--dsw-alias-label-tertiary); font-size: 12px; line-height: 18px; }
 .dsh-deps-assess { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 10px; }
 .dsh-deps-assess p { margin: 0; color: var(--dsw-alias-label-tertiary); }
 .dsh-deps-env { margin: 16px 0; }
