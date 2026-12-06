@@ -140,7 +140,7 @@ async function historyFixture(options: { fresh?: boolean } = {}) {
 }
 
 describe('reviews:check --change', () => {
-  it('keeps the repository marker and its v0.12.0 exception', () => {
+  it('keeps the repository marker and its v4.0.0 cutoff', () => {
     const root = join(import.meta.dirname, '..', '..')
     const marker = readMarker(join(root, 'openspec'))
     expect(marker.kind).toBe('marker')
@@ -150,7 +150,7 @@ describe('reviews:check --change', () => {
       archiveGate: true,
       taskRule: 'task-review',
       reviewerProvider: ['codex-subagent', 'spawn'],
-      cutoff: 'v0.12.0',
+      cutoff: 'v4.0.0',
     })
     expect(Object.keys(marker.marker.grandfathered ?? {}).sort()).toEqual([
       'add-goal-block-review',
