@@ -32,7 +32,7 @@ describe('telegram command menu', () => {
     expect(harness.state.isDeliveryEnabled()).toBe(false)
   })
 
-  it('maps every served command name to its router action', async () => {
+  it('maps served commands and routes other slash-led text to the text path', async () => {
     const harness = createHarness()
     harness.sessions.add(new FakeSession('session-a'))
     await harness.topics.ensure('session-a', 'Menu')
@@ -51,18 +51,28 @@ describe('telegram command menu', () => {
         ...(thread === undefined ? {} : { threadId: thread }),
       })
       if (update.message === undefined) throw new Error('messageUpdate produced no message')
-      return classifyMessage(update.message, context).kind
+      return classifyMessage(update.message, context)
     }
 
     expect([...SERVED_COMMANDS]).toEqual(['start', 'sessions', 'stop', 'new'])
     expect(BOT_COMMANDS.map((entry) => entry.command)).toEqual([...SERVED_COMMANDS])
-    expect(action('/start')).toBe('start')
-    expect(action('/sessions')).toBe('sessions')
-    expect(action('/stop', threadId)).toBe('stop')
-    expect(action('/new Build the parser')).toBe('new')
-    // A command name absent from the registry is inert, even in a linked topic.
-    expect(action('/list')).toBe('ignore')
-    expect(action('/list', threadId)).toBe('ignore')
+    expect(action('/start').kind).toBe('start')
+    expect(action('/sessions').kind).toBe('sessions')
+    expect(action('/stop', threadId).kind).toBe('stop')
+    expect(action('/new Build the parser').kind).toBe('new')
+    // A multi-line /new idea keeps its separate parser path.
+    expect(action('/new Build\nwith tests').kind).toBe('new')
+    // A name outside the registry is ordinary text: prompt in a topic, panel in General.
+    expect(action('/api returns 404', threadId)).toMatchObject({
+      kind: 'prompt',
+      sessionId: 'session-a',
+      threadId,
+      text: '/api returns 404',
+    })
+    expect(action('/api returns 404').kind).toBe('panel')
+    // A dispatch alias with no menu entry is text too, never a command.
+    expect(action('/list', threadId)).toMatchObject({ kind: 'prompt', text: '/list' })
+    expect(action('/list').kind).toBe('panel')
   })
 
   it('waits for the retry deadline after a rate-limited publication', async () => {

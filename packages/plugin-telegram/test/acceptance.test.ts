@@ -322,8 +322,16 @@ describe('packaged-host acceptance', () => {
       expect(menus).toHaveLength(1)
       const menu = menus[0]
       expect(menu?.body.scope).toEqual({ type: 'chat', chat_id: -100 })
-      const commands = menu?.body.commands as { command: string }[]
-      expect(commands.map((entry) => entry.command)).toEqual(['start', 'sessions', 'stop', 'new'])
+      // The same four {command, description} pairs documented in docs/telegram.md.
+      const commands = menu?.body.commands as { command: string; description: string }[]
+      expect(commands).toHaveLength(4)
+      for (const entry of commands) expect(entry.description).not.toBe('')
+      expect(commands).toEqual([
+        { command: 'start', description: 'Bind this group and this machine instance to the bot' },
+        { command: 'sessions', description: 'List root sessions and link one to its topic' },
+        { command: 'stop', description: 'Stop the session linked to this topic' },
+        { command: 'new', description: 'Start a new root session from General: /new <idea>' },
+      ])
     } finally {
       for (const disposer of host.disposers) disposer()
       await server.close()
