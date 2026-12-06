@@ -9,21 +9,28 @@ mutating the machine or the repository itself.
 
 ### Requirement: Single dependency inventory
 
-The system SHALL maintain one committed inventory listing every third-party upstream the setup relies
-on, with the value the repository pins or a statement that nothing is pinned, the document that owns
-that value, the upstream source, an optional compatibility range, an update class, and the command or
-edit that refreshes it. A row SHALL declare one of the shapes: release, commit, fork, range, or
-presence.
+The system SHALL maintain one committed inventory listing every third-party upstream the setup relies on, with the value the repository pins or a statement that nothing is pinned, the document that owns that value, the plugin or feature that uses it (`usedBy`), the upstream source, an optional compatibility range, an update class, and the command or edit that refreshes it. A row SHALL declare one of the shapes: release, commit, fork, range, or presence. `usedBy` SHALL be a non-empty display label and MUST NOT replace the owning document in the pin-agreement check.
 
 #### Scenario: Unpinned prerequisite
 
 - **WHEN** a prerequisite is documented but carries no version
 - **THEN** its row records that nothing is pinned and names the document that documents the command
+- **AND** it names the plugin or feature that uses the command through `usedBy`
 
 #### Scenario: One row per upstream
 
 - **WHEN** two records come from one upstream, such as the vendored OpenSpec assets and the documented OpenSpec CLI
 - **THEN** both rows name that one upstream and neither restates a value the other row owns
+
+#### Scenario: UsedBy required
+
+- **WHEN** a row omits or blanks `usedBy`
+- **THEN** the inventory is rejected naming the row and the field
+
+#### Scenario: UsedBy is not the owner
+
+- **WHEN** a row is displayed in the table and the prompt
+- **THEN** the used-by label comes from the row and the pin owner remains the owning document
 
 ### Requirement: Derived inventory completeness
 
@@ -109,31 +116,27 @@ disagreeing row.
 
 ### Requirement: Row shapes define their own comparison
 
-Every row's check SHALL use only its shape's source: the newest release for a release row, the newest
-upstream release tag's ancestry for a commit row, the newest published upstream package version for a
-fork row, the running version against the declared window for a range row, and the declared installation
-locations for a presence row. A commit row MUST NOT compare against a branch head or order by commit
-timestamps.
+Every row's check SHALL use only its shape's source: the newest stable release for a release row, the newest stable upstream release tag's ancestry for a commit row, the newest stable published upstream package version for a fork row, the running version against the declared window for a range row, and the declared installation locations for a presence row. When a version source publishes no stable release, the newest prerelease SHALL be used and marked. A commit row MUST NOT compare against a branch head or order by commit timestamps.
 
 #### Scenario: Commit row ordered by ancestry
 
-- **WHEN** a commit row's pinned commit is not the newest release tag's commit and that tag's commit is a strict descendant of the pin
+- **WHEN** a commit row's pinned commit is not the newest stable release tag's commit and that tag's commit is a strict descendant of the pin
 - **THEN** the row reports an available update naming that tag
 
 #### Scenario: Pinned commit is ahead
 
-- **WHEN** the pinned commit is a descendant of the newest release tag's commit
+- **WHEN** the pinned commit is a descendant of the newest stable release tag's commit
 - **THEN** the row does not report an update, and a changed branch head alone never reports one
 
 #### Scenario: Commit histories diverge
 
-- **WHEN** the pinned commit and the newest release tag's commit have diverged
-- **THEN** the row reports that a decision is required, names that tag as the checked latest value, and reports no plan target
+- **WHEN** the pinned commit and the newest stable release tag's commit have diverged
+- **THEN** the row reports that a decision is required, names that tag as the checked latest value, and reports no update target
 
 #### Scenario: Range row inside the window
 
 - **WHEN** the running version satisfies the declared window
-- **THEN** the row reports current, shows the newest release inside the window as information, and states a newer release outside the window as a note without offering it
+- **THEN** the row reports current, shows the newest stable release inside the window as information, and states a newer release outside the window as a note without offering it
 
 #### Scenario: Range row outside the window
 
@@ -177,13 +180,18 @@ timestamps.
 
 #### Scenario: Fork row
 
-- **WHEN** the newest published upstream package version is strictly greater than the version the fork declares
+- **WHEN** the newest stable published upstream package version is strictly greater than the version the fork declares
 - **THEN** the row reports an available update whose refresh is the fork's rebase procedure
 
 #### Scenario: Fork upstream is not newer
 
-- **WHEN** the newest published upstream package version equals or is older than the version the fork declares
+- **WHEN** the newest stable published upstream package version equals or is older than the version the fork declares
 - **THEN** the row reports current, states the difference when the fork is ahead, and is not selectable
+
+#### Scenario: Only prereleases
+
+- **WHEN** a version source publishes only prereleases
+- **THEN** the newest prerelease is the checked value, it is marked as a prerelease, and the row's state is decided from that value
 
 ### Requirement: Admissible update resolution
 
@@ -203,25 +211,32 @@ its pinned value.
 
 ### Requirement: Update state precedence
 
-A release row SHALL report an available update when an admissible release is newer than its pinned
-value, SHALL report that a decision is required when only a release outside its range is newer, and
-SHALL report current otherwise. It MUST NOT report both an update and a required decision, and a newer
-release outside the range SHALL be stated in the row's detail.
+A release row SHALL report an available update when an admissible stable release is newer than its pinned value, SHALL report that a decision is required when only a stable release outside its range is newer, and SHALL report current otherwise. The comparison SHALL use the newest stable release; a newer prerelease SHALL NOT create an update or a decision while a stable release exists, and when no stable release exists the newest prerelease SHALL be used and marked. It MUST NOT report both an update and a required decision, and a newer stable release outside the range SHALL be stated in the row's detail.
 
 #### Scenario: Release inside the range only
 
-- **WHEN** the newest published release satisfies the row's range and is newer than the pinned value
+- **WHEN** the newest stable published release satisfies the row's range and is newer than the pinned value
 - **THEN** the row reports an available update to that release
 
 #### Scenario: Release outside the range only
 
-- **WHEN** every newer published release is outside the row's range
-- **THEN** the row reports that a decision is required, names the newest such release as the checked latest value, and reports no plan target, so an unapproved major is never installable
+- **WHEN** every newer stable published release is outside the row's range
+- **THEN** the row reports that a decision is required, names the newest such release as the checked latest value, and reports no update target, so an unapproved major is never installable
 
 #### Scenario: Both exist
 
-- **WHEN** a release inside the range and a release outside it are both newer than the pinned value
+- **WHEN** a stable release inside the range and a stable release outside it are both newer than the pinned value
 - **THEN** the row reports an available update to the release inside the range, its detail names the outside release as requiring a decision, and the row stays selectable
+
+#### Scenario: Only a newer prerelease
+
+- **WHEN** a stable release at or below the pinned value exists and a newer prerelease is published
+- **THEN** the row reports current, the checked latest value is the stable release, and the prerelease creates neither an update nor a decision
+
+#### Scenario: No stable release
+
+- **WHEN** every published release is a prerelease
+- **THEN** the newest prerelease is the checked latest value, it is marked, and the update or decision state is decided from it
 
 ### Requirement: Row states
 
@@ -248,27 +263,17 @@ state, while a presence row's state IS the lookup result.
 
 ### Requirement: Checked upstream value
 
-The check SHALL report the newest upstream value it observed separately from the plan target, so a
-row can state the installed pin or running runtime, the checked latest value, and the target a plan
-would install. A release row's latest value SHALL be the newest published release even when it is
-outside the declared range, a fork row's SHALL be the newest published upstream version, a commit
-row's SHALL be the newest release tag, and a range row's SHALL be the newest published runtime
-release. A presence row has no version values. The latest value MUST be null when the row's source
-did not answer. Once a commit row's release list has answered, its newest release tag SHALL remain the
-latest value even when the tag object or ancestry comparison fails afterwards, with the plan target
-null. The Host MUST validate the latest value against the wire display contract before emitting it; an
-over-long or unsupported upstream value SHALL become unavailable at that row instead of rejecting the
-whole snapshot.
+The check SHALL report the newest upstream value it observed separately from the update target, so a row can state the installed pin or running runtime, the checked latest value, and the target an update would use. A release row's latest value SHALL be the newest stable published release even when it is outside the declared range; a fork row's SHALL be the newest stable published upstream version; a commit row's SHALL be the newest stable release tag; and a range row's SHALL be the newest stable published runtime release. When a version source publishes no stable release, the newest prerelease SHALL be the latest value and SHALL be marked as a prerelease. A presence row has no version values. The latest value MUST be null when the row's source did not answer. Once a commit row's release list has answered, its newest stable release tag SHALL remain the latest value even when the tag object or ancestry comparison fails afterwards, with the update target null. The reported latest value SHALL carry whether it is a prerelease so the page can mark it. The Host MUST validate the latest value against the wire display contract before emitting it; an over-long or unsupported upstream value SHALL become unavailable at that row instead of rejecting the whole snapshot.
 
 #### Scenario: Compatible patch and newer major
 
-- **WHEN** a release row's newest admissible release is a compatible patch and a newer major exists outside its range
-- **THEN** the row reports the patch as its plan target and the newer major as the checked latest value, and its detail states that the major requires a decision
+- **WHEN** a release row's newest admissible release is a compatible patch and a newer stable major exists outside its range
+- **THEN** the row reports the patch as its update target and the newer major as the checked latest value, and its detail states that the major requires a decision
 
 #### Scenario: Fork ahead of upstream
 
-- **WHEN** a fork's pinned version is newer than the newest published upstream version
-- **THEN** the row reports current, states the older upstream value as the checked latest value, and offers no update or plan target
+- **WHEN** a fork's pinned version is newer than the newest stable published upstream version
+- **THEN** the row reports current, states the older upstream value as the checked latest value, and offers no update or update target
 
 #### Scenario: Unavailable latest
 
@@ -277,69 +282,48 @@ whole snapshot.
 
 #### Scenario: Latest is separate from the target
 
-- **WHEN** a row's checked latest value is newer than its plan target, or older than its installed pin
+- **WHEN** a row's checked latest value is newer than its update target, or older than its installed pin
 - **THEN** the page shows both values so the target and the newest upstream value cannot be confused
 
 #### Scenario: Ancestry failure keeps the observed tag
 
 - **WHEN** a commit row's release list answers but the tag object or ancestry comparison later fails
-- **THEN** the row reports could not check with the observed tag as the checked latest value and no plan target
+- **THEN** the row reports could not check with the observed stable tag as the checked latest value and no update target
 
 #### Scenario: Over-long latest value
 
 - **WHEN** an upstream latest value is longer than the wire display contract allows
 - **THEN** that row's latest value is unavailable, the row keeps its own state, and every healthy sibling row still decodes and renders
 
-### Requirement: Settings section with a stated count
+#### Scenario: Stable preferred
 
-The page SHALL register as its own section in the application settings, independent of any session and
-any workspace, and its navigation label SHALL carry the number of rows that had an available update at
-the last completed check, stating that no check has completed when none has. The label MUST NOT present
-the number as live.
+- **WHEN** a stable release and a newer prerelease are published
+- **THEN** the checked latest value is the stable release, not the prerelease
 
-#### Scenario: Count in the navigation
+#### Scenario: Prerelease fallback
 
-- **WHEN** the last completed check found rows with an available update
-- **THEN** the section's navigation label carries that count
-
-#### Scenario: Before the first check
-
-- **WHEN** no check has completed in this application run
-- **THEN** the label and the page state that no check has run and offer the check action
-
-#### Scenario: No session required
-
-- **WHEN** no session is open
-- **THEN** the section is still reachable and renders its rows
-
-#### Scenario: Row removed
-
-- **WHEN** the bundle's row is disabled or the plugin is uninstalled
-- **THEN** the section is absent from settings
+- **WHEN** no stable release exists
+- **THEN** the checked latest value is the newest prerelease and it is marked as a prerelease
 
 ### Requirement: Grouped list and default selection
 
-The page SHALL group rows by the decision each row needs: updates ready, up to date, needs attention,
-or could not check, in that fixed order, and SHALL skip a group with no rows. Rows SHALL be selectable
-by checkbox, and the default selection SHALL be every selectable row reporting an available update.
-Release, commit, and fork rows are selectable when their check reports an update; range and presence
-rows, and any row reporting a required decision, could not check, unpinned, or not installed, MUST NOT
-be selected by the default, by select-all, or by the announced count.
+The tab SHALL present the versioned rows in a table grouped by the decision each row needs: updates available, up to date, needs attention, or could not check, in that fixed order, and SHALL skip a group with no rows. Range and presence rows SHALL be listed separately in an Environment section and MUST NOT appear in the selection table or the announced count. Versioned rows SHALL be selectable by checkbox; the default selection SHALL be every versioned row reporting an available update; the table's header checkbox SHALL select all updates and show a mixed state for a partial selection. Release, commit, and fork rows are selectable when their check reports an update; current, decision, could-not-check, unpinned, not-installed, and needs-attention rows MUST NOT be selected by the default, by select-all, or by the announced count.
 
 #### Scenario: Default selection
 
-- **WHEN** the page opens with a release update, a commit update, and a fork update
-- **THEN** all three are selected, the primary action names that count, and the plan contains one line for each
+- **WHEN** the tab opens with a release update, a commit update, and a fork update
+- **THEN** all three are selected, the primary action names that count, and the prompt contains one line for each
 
 #### Scenario: Select all
 
-- **WHEN** the user selects all rows
+- **WHEN** the user selects all through the header checkbox
 - **THEN** only rows whose shape allows selection and that report an update become selected
+- **AND** the header checkbox shows a mixed state when only part of the update rows are selected
 
 #### Scenario: Current release is not selectable
 
 - **WHEN** a release row reports current
-- **THEN** it cannot be selected by hand, by select-all, or by the announced count, because it has no target
+- **THEN** it cannot be selected by hand, by select-all, or by the announced count, because it has no update target
 
 #### Scenario: Decision row
 
@@ -349,96 +333,85 @@ be selected by the default, by select-all, or by the announced count.
 #### Scenario: Decision groups
 
 - **WHEN** the check reports rows in more than one decision group
-- **THEN** the page renders the non-empty group headings in the fixed order and states each group's row count
+- **THEN** the tab renders the non-empty group headings in the fixed order and states each group's row count
 - **AND** no heading is rendered for a group with no rows
+
+#### Scenario: Environment is separate
+
+- **WHEN** the check reports range and presence rows
+- **THEN** they appear in the Environment section with their used-by label and state
+- **AND** they carry no checkbox and never enter the selection, the select-all, or the announced count
 
 ### Requirement: Visual contract
 
-The page SHALL use the house control primitives and `--dsw-*` tokens, one visible purpose line, and
-one filled primary action; it MUST NOT introduce a page-specific colour, radius, or control style.
+The tab SHALL use the house control primitives and `--dsw-*` tokens, one visible purpose line, and one filled primary action; it MUST NOT introduce a page-specific colour, radius, or control style. The versioned rows SHALL be a table with a sticky header and the Environment SHALL be a separate list; the footer SHALL be sticky and state the selection and the reason when the primary action is disabled. The owner-approved mockup tracked at `mockups/dependencies-redesign.html` in this change SHALL be the visual reference for the tab header, table, Environment, footer, prompt preview, and narrow layout; the implementation SHALL match its anatomy, labels, and relative placement, and any deliberate difference SHALL be recorded in the design.
 
 #### Scenario: Row anatomy, group headers, and footer hierarchy
 
-- **WHEN** the page renders rows with updates ready, up to date, needs attention, and could not check
-- **THEN** each group heading names its decision and row count, and each row shows a checkbox only when the row is selectable, its name and monospace id on one line with truncation and a title, a right-aligned fixed-width status chip, the installed pin or running runtime, the plan target when it differs, and the checked latest value in monospace (or `Latest unavailable`), and any disabled reason as a quiet secondary line that is not part of the status chip
-- **AND** the sticky footer states the selected count, places **Select all eligible** as a secondary action beside the single filled primary action, and states the reason when the primary action is disabled because no live session resolves or nothing is selected
+- **WHEN** the tab renders rows with updates available, up to date, needs attention, and could not check
+- **THEN** each group heading names its decision and row count, and each row shows a checkbox only when the row is selectable, its name and monospace package or repository, a used-by label, the installed pin or running runtime, the checked latest stable value in monospace or `Unavailable`, and a status word with a dot
+- **AND** the sticky footer states the selected count, places **Preview prompt** as a secondary action beside the single filled primary action, and states the reason when the primary action is disabled because no live session resolves or nothing is selected
+
+#### Scenario: Environment anatomy
+
+- **WHEN** the tab renders the Environment
+- **THEN** each item shows its name, used-by label, state, and a subline with the running version and declared window or with the presence result
+- **AND** the item carries no checkbox and no update action
+
+#### Scenario: Narrow panel
+
+- **WHEN** the tab is narrower than the breakpoint
+- **THEN** the used-by label and status move under the dependency name and the current and latest values stay readable at the right
+- **AND** the package or repository stays available in the row detail and as the row title
+
+#### Scenario: Prompt preview
+
+- **WHEN** the user opens the prompt preview
+- **THEN** the footer area shows the exact prompt text and a Copy action without introducing a new control style
+
+#### Scenario: One purpose line and one primary action
+
+- **WHEN** the tab is ready
+- **THEN** exactly one purpose line names the job and exactly one filled primary action sits in the footer
+
+#### Scenario: Mockup match
+
+- **WHEN** the implementation is compared with the tracked mockup at 430, 500, and 700 px in both themes
+- **THEN** the tab header, table columns and group labels, Environment layout, footer actions, prompt preview, and narrow row layout match the mockup's anatomy and labels
+- **AND** the sample data and the review page's chrome are not part of the contract, and every deliberate difference is recorded in the design
 
 ### Requirement: Row detail and next action
 
-A row SHALL expand to show the document that owns its value, the exact command or edit that refreshes
-it, the follow-up steps that make the update effective (including the matching inventory pin edit
-before any regeneration), the upstream release link, and its risk note. A release row that requires a
-decision SHALL offer one secondary action that writes a composer draft asking for that newer release
-to be assessed; it MUST NOT update anything.
+A table row and an Environment item SHALL expand to show the dependency's name and package or repository, the document that owns the value, the plugin or feature that uses it, the exact command or edit that refreshes it, the follow-up steps that make the update effective (including the matching inventory pin edit before any regeneration), the upstream release link, the row's risk note, and the machine presence when the row declares one. A release row that requires a decision SHALL offer one secondary action that writes a composer draft asking for that newer release to be assessed; it MUST NOT update anything.
 
 #### Scenario: Expanded detail
 
-- **WHEN** the user expands a row
-- **THEN** it shows the owning document, the refresh command, the follow-up steps including the inventory pin edit, the release link, and the risk note
+- **WHEN** the user expands a table row
+- **THEN** it shows the check result, used by, owning document, package or repository, refresh command, follow-up steps including the inventory pin edit, the release link, and the risk note
+
+#### Scenario: Environment detail
+
+- **WHEN** the user expands an Environment item
+- **THEN** it shows the same package or repository, owner, used-by, refresh, risk, and release information that applies to its shape, with no update action
+
+#### Scenario: Machine presence
+
+- **WHEN** a versioned row declares a machine presence
+- **THEN** the detail states whether the command is installed, separately from the version state
 
 #### Scenario: Decision row next action
 
 - **WHEN** the user asks to assess a release row that requires a decision
 - **THEN** one composer draft naming that row and release appears in the current session and nothing is updated
 
-### Requirement: One confirmation step and a plan handoff
-
-The page's single primary action SHALL show one ordered plan for the selected rows, grouped into
-repository work and machine work, and state which effects the plan will not cause. Confirming SHALL
-write one composer draft into the current session without discarding text the composer already holds.
-The page MUST NOT install a package, write a pin, restart the application, or mark any row current.
-
-#### Scenario: Plan contents
-
-- **WHEN** the user confirms the primary action with repository rows and machine rows selected
-- **THEN** the plan lists each row's current and target value, its command or edit, and its documented follow-up steps, including the matching inventory pin edit before any regeneration, and states that nothing is installed yet and that a global install needs an application restart
-
-#### Scenario: Inventory pin edit and the OpenSpec CLI pair
-
-- **WHEN** the selected rows include the vendored OpenSpec assets row or only the OpenSpec CLI row
-- **THEN** the plan names the matching inventory pin edit for both rows, the `prerequisiteCoverage` command, and the documented install command, even when the other row is not selected
-- **AND** every inventory edit precedes the regeneration steps it makes valid
-
-#### Scenario: Codex CLI bundled fork version
-
-- **WHEN** the selected rows include the Codex CLI row
-- **THEN** the plan names the `codex-fork` row's bundled `@openai/codex` version and its NOTICE edit before regeneration
-
-#### Scenario: Occupied composer
-
-- **WHEN** the target composer already holds text
-- **THEN** the confirmation states that the plan will be added after that text, and confirming keeps the existing text intact
-
-#### Scenario: No live session
-
-- **WHEN** no live session resolves for the handoff
-- **THEN** both draft actions are unavailable with the stated reason, the plan stays visible and selectable, and nothing is reported as handed off
-
-#### Scenario: Session disappears
-
-- **WHEN** the session that opened the confirmation is no longer live at write time
-- **THEN** no draft is written, the plan stays visible, and the page states that a live session is required
-
-#### Scenario: Cancel
-
-- **WHEN** the user cancels the confirmation step
-- **THEN** no draft is written and no row changes state
-
-#### Scenario: Handed off
-
-- **WHEN** the draft write succeeds
-- **THEN** the page reports the plan as handed to the session and no row is marked current
-
 ### Requirement: Installed pins and re-evaluation
 
-Each report SHALL describe the pins of the bundle that is running. Installing a release SHALL change the
-pinned value only, and the row SHALL then be evaluated by its shape's own rules. Confirming the primary
-action SHALL change no state either: after a completed check the displayed state is that check's result.
+Each report SHALL describe the pins of the bundle that is running. Installing a release SHALL change the pinned value only, and the row SHALL then be evaluated by its shape's own rules. The prompt handoff SHALL change no state either: after a completed check the displayed state is that check's result.
 
 #### Scenario: Handoff alone preserves state
 
-- **WHEN** the plan is handed off and no further check has completed since
-- **THEN** the rows keep their previous states and the page states that the release has to be installed first
+- **WHEN** the prompt is handed off and no further check has completed since
+- **THEN** the rows keep their previous states and the tab states that the release has to be installed first
 
 #### Scenario: A later check decides
 
@@ -447,12 +420,12 @@ action SHALL change no state either: after a completed check the displayed state
 
 #### Scenario: Installed but still behind
 
-- **WHEN** a release carrying a newer pin is installed while a newer admissible release exists
+- **WHEN** a release carrying a newer pin is installed while a newer stable admissible release exists
 - **THEN** the row reports an available update to that release
 
 #### Scenario: Installed with only a newer outside-range release
 
-- **WHEN** a release carrying a newer pin is installed and the only newer release is outside the row's range
+- **WHEN** a release carrying a newer pin is installed and the only newer stable release is outside the row's range
 - **THEN** the row reports that a decision is required, exactly as the precedence rule yields
 
 ### Requirement: Release and runtime currency
@@ -473,20 +446,22 @@ current.
 
 ### Requirement: Offline installation and explicit checks
 
-The bundle MUST install, mount, and render every state from its built-in inventory with no network
-access. A check MUST run at most once per application run, a plain read SHALL share that run's result,
-and an explicit refresh SHALL start exactly one new check. No check runs at installation, at session
-start, or from the host at boot.
+The bundle MUST install, mount, and render every state from its built-in inventory with no network access. A check MUST run at most once per application run, a plain read SHALL share that run's result, and an explicit refresh SHALL start exactly one new check. No check runs at installation, at session start, from the host at boot, or when the tab opens.
 
 #### Scenario: Offline render
 
 - **WHEN** the machine has no network access
-- **THEN** rows using a registry report could not check, a range row keeps the state its local runtime gives while marking its release information unavailable, presence rows keep their local result, and the plan handoff stays described
+- **THEN** rows using a registry report could not check, a range row keeps the state its local runtime gives while marking its release information unavailable, the Environment keeps its presence results, and the prompt handoff stays described
 
 #### Scenario: Fresh run
 
 - **WHEN** the application starts and the dashboard module registers
-- **THEN** exactly one check runs, further plain reads send no requests, an explicit refresh starts one new check, and the label says no check has run until the first completes
+- **THEN** exactly one check runs, further plain reads send no requests, an explicit refresh starts one new check, and the tab header says no check has run until the first completes
+
+#### Scenario: Opening the tab shares the check
+
+- **WHEN** the tab opens after the first check completed
+- **THEN** it renders that snapshot and starts no new check
 
 #### Scenario: Registered route
 
@@ -538,10 +513,7 @@ failed later check MUST keep the previous successful snapshot.
 
 ### Requirement: Keyboard access and stated conditions
 
-Each row SHALL state its condition in words in addition to any colour or icon, and the page SHALL be
-operable from the keyboard: every row disclosure, every checkbox, the primary action, the confirmation
-step, and the retry action MUST be reachable and activatable in order, with a visible focus ring. The
-empty, loading, degraded, and handed-off states MUST each state the next action.
+Each row SHALL state its condition in words in addition to any colour or icon, and the tab SHALL be operable from the keyboard: every row disclosure, every checkbox, the header select-all, the Environment disclosure, the prompt preview and Copy, the primary action, and the retry action MUST be reachable and activatable in order, with a visible focus ring. The empty, loading, degraded, handed-off, and no-live-session states MUST each state the next action.
 
 #### Scenario: Condition in words
 
@@ -551,9 +523,82 @@ empty, loading, degraded, and handed-off states MUST each state the next action.
 #### Scenario: Keyboard operation
 
 - **WHEN** the user navigates with the keyboard alone
-- **THEN** they can select rows, expand a row, confirm the plan, and close the confirmation step with Escape without writing, and focus returns to the primary action
+- **THEN** they can select rows, toggle the header select-all, expand a row or an Environment item, open and copy the prompt preview, and activate the primary action in order with a visible focus ring
 
 #### Scenario: Degraded state next action
 
 - **WHEN** every source fails
-- **THEN** the page states that the affected rows are unknown and offers a retry
+- **THEN** the tab states that the affected rows are unknown and offers a retry
+
+#### Scenario: No live session
+
+- **WHEN** no live session resolves
+- **THEN** the primary action is disabled with its reason in words and the Copy action remains reachable
+
+#### Scenario: Handed-off state
+
+- **WHEN** the prompt write succeeds
+- **THEN** the footer states that the prompt was added to the composer in words and no row is marked current
+
+### Requirement: Right-sidebar tab
+The dashboard SHALL register as a session-scoped right-sidebar tab, opened from the right sidebar's guide and the command palette, and SHALL be absent from Settings. Its title SHALL name the tab, and its header SHALL state the last completed check's update count or that no check has run. A profile without the right-sidebar services SHALL keep the check without rendering the tab.
+
+#### Scenario: Guide opens the tab
+- **WHEN** the right-sidebar services are present and a session is live
+- **THEN** the guide lists a Dependencies card whose activation opens the tab at its root address
+
+#### Scenario: Command opens the tab
+- **WHEN** the user selects the Dependencies command
+- **THEN** the tab opens at its root address and its body renders the current snapshot
+
+#### Scenario: No live session
+- **WHEN** no session is live
+- **THEN** the tab is not available
+- **AND** the once-per-run check still starts at client registration
+
+#### Scenario: Header count
+- **WHEN** the last completed check found rows with an available update
+- **THEN** the tab header states that count and the check time
+- **AND** before the first check it states that no check has run
+
+#### Scenario: Settings absence
+- **WHEN** the user opens Settings
+- **THEN** no Dependencies section or navigation icon is present
+
+#### Scenario: Plugin absent
+- **WHEN** the bundle row is disabled or the plugin is uninstalled
+- **THEN** the tab and its guide card are absent
+
+### Requirement: Explore prompt handoff
+The dashboard's one primary action SHALL append a single `/openspec-explore` prompt for the selected update rows to the current session's composer, without submitting it or changing any row state. The prompt SHALL name each row's current and target value, latest value when different, and used-by label, and SHALL ask the agent to discuss first and not edit files or create a change. The prompt SHALL be previewable and copyable without a live session.
+
+#### Scenario: Prompt content
+- **WHEN** the user activates the primary action with selected update rows
+- **THEN** one prompt lists each selected row with its current value, target value, latest value when different, and used-by label
+- **AND** the prompt starts with `/openspec-explore` and ends with a request to discuss first and not edit files or create a change
+
+#### Scenario: Composer append
+- **WHEN** the composer already holds text
+- **THEN** the prompt is appended after that text and the existing text and reference chips are preserved
+- **AND** the composer is not submitted
+
+#### Scenario: No live session
+- **WHEN** no live session resolves
+- **THEN** the primary action is disabled with the reason and the prompt stays copyable
+
+#### Scenario: Session disappears
+- **WHEN** the session is no longer live at write time
+- **THEN** no draft is written, the page states that a live session is required, and no row changes state
+
+#### Scenario: No state change
+- **WHEN** the prompt is handed off and no further check completes
+- **THEN** every row keeps its previous state, no pin is written, nothing is installed, and the page states that the release has to be installed first
+
+#### Scenario: Decision assessment
+- **WHEN** the user activates the assessment action on a release row that requires a decision
+- **THEN** one assessment draft naming that row and release is appended to the composer and nothing is updated
+
+#### Scenario: Preview and copy
+- **WHEN** the user opens the prompt preview
+- **THEN** it shows the same text that the primary action writes
+- **AND** the Copy action copies it, or selects it with a stated next action when the clipboard is unavailable
