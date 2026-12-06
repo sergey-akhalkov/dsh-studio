@@ -4,12 +4,12 @@
 
 ### Requirement: Mockup capture in the change intake
 
-Changes that have an owner-approved design mockup SHALL record it in the intake interface draft as `mockup: <path>`, copy it into `openspec/changes/<name>/mockups/` at the spec step, add a `mockups/README.md` comparison checklist, cite it in the proposal, design, delta spec Visual contract, and at least one task, and run `pnpm design:mockups:check <name>`. A change that records no mockup SHALL pass the check without a copy.
+Changes that have an owner-approved design mockup SHALL record it in the intake interface draft as `mockup: <path>`, copy it into `openspec/changes/<name>/mockups/` at the spec step, add a `mockups/README.md` comparison checklist, cite it in the proposal, design, the Visual contract, and at least one task, and run `pnpm design:mockups:check <name>`. The Visual contract lives in the delta spec, or in `design.md` when the change records `skip_specs: true`. A change that records no mockup SHALL pass the check without a copy.
 
 #### Scenario: Recorded mockup is captured
 
 - **WHEN** the interface draft records `mockup: <path>`
-- **THEN** the spec step copies the mockup into the change's `mockups/` directory, writes the README checklist, cites it in the proposal, design, delta spec, and tasks, and `pnpm design:mockups:check <name>` passes
+- **THEN** the spec step copies the mockup into the change's `mockups/` directory, writes the README checklist, cites it in the proposal, design, and tasks plus the delta spec Visual contract (or the `design.md` Visual contract for a `skip_specs: true` change), and `pnpm design:mockups:check <name>` passes
 
 #### Scenario: No mockup
 
@@ -23,7 +23,7 @@ Changes that have an owner-approved design mockup SHALL record it in the intake 
 
 #### Scenario: Missing citation or verification is refused
 
-- **WHEN** the mockup copy exists but the proposal, design, delta spec, or tasks do not cite it, or the tasks have no visual verification task
+- **WHEN** the mockup copy exists but the proposal, design, or tasks do not cite it, the applicable Visual contract is missing, or the tasks have no visual verification task
 - **THEN** the check refuses and names the missing artifact and the remedy
 
 #### Scenario: Intake definition evidence
