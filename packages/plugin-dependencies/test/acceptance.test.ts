@@ -15,6 +15,8 @@ interface AcceptanceFixture {
   readonly rowIds: readonly string[]
   /** The replay's frozen baseline: a pin bump must update this fixture too. */
   readonly inventoryPins: Readonly<Record<string, string | null>>
+  /** The expected checked-latest prerelease flag for every replayed row. */
+  readonly latestPrerelease: Readonly<Record<string, boolean>>
   readonly presence: { readonly files: readonly string[]; readonly denied: readonly string[] }
   readonly promptLines: readonly string[]
   readonly responses: Readonly<Record<string, unknown>>
@@ -52,6 +54,10 @@ describe('dated acceptance replay', () => {
     })
     const rows = buildWireRows(inventory, outcome)
     const byId = new Map(rows.map((row) => [row.id, row]))
+    expect(Object.keys(fixture.latestPrerelease).sort()).toEqual([...fixture.rowIds].sort())
+    for (const [id, expected] of Object.entries(fixture.latestPrerelease)) {
+      expect(byId.get(id)?.latestPrerelease, id).toBe(expected)
+    }
     expect(byId.get('openspec-assets')).toMatchObject({
       shape: 'release',
       state: 'update',

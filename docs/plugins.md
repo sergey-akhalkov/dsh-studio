@@ -1190,7 +1190,9 @@ is absent, and each heading carries its row count. A row shows a checkbox only w
 its name and monospace package or repository, a used-by chip, the installed pin or running runtime
 (commits in their short form, with the full value on hover), the checked latest value in monospace, and
 a status word with a dot. The latest value reads `Unavailable` when the source did not answer and
-carries a `Pre` marker when it is the prerelease fallback. The status words are `Update`, `Current`,
+carries a `Pre` marker when it is the prerelease fallback. A commit row's Latest is the newest stable
+release tag in publication order, and a `Pre` marker there means the repository publishes only
+prerelease tags. The status words are `Update`, `Current`,
 `Needs decision`, `Installed`, `Not installed`, `Couldn't check`, and the shape states; a row that
 cannot be selected states the reason in words under the status. The header checkbox selects every
 available update and shows a mixed state for a partial selection. The table header is sticky.
@@ -1221,8 +1223,9 @@ without submitting it, preserving the existing text and reference chips; Copy wo
 session, and when the clipboard is unavailable the page selects the prompt and states the next action.
 After a successful append the footer states that the prompt was added and that the release still has
 to be installed before a row turns current. The page never installs a package, writes a pin, restarts
-the app, or marks a row current: the update happens in the agent turn the user sends, under the
-existing change, review, and release flow.
+the app, or marks a row current: sending the prompt starts a discussion in the agent turn the user
+sends, and the prompt itself asks the agent to discuss first, not to edit files, and not to create a
+change yet.
 
 **The check.** The first client registration starts one check, and a plain read shares it; **Check
 now** starts exactly one new check. Each check sends at most one request per release, fork, or range
@@ -1230,15 +1233,16 @@ row and at most four per commit row, at most four in flight, ten seconds per req
 seconds in total. Every request refuses redirects. The checked latest value is the highest stable
 release upstream publishes, or the highest prerelease marked `Pre` when no stable release exists; a
 newer prerelease creates neither an update nor a decision while a stable release exists, and the
-admissible target and the `includePrerelease` engine row keep their rules. A versioned row starts its
+admissible target and the `includePrerelease` engine row keep their rules. A commit row instead chooses
+the newest stable release tag in publication order, and the newest prerelease tag only when the
+repository publishes no stable tag; that tag's commit is compared with the pin, and the observed tag
+stays its checked latest value even when the tag or ancestry read fails. A versioned row starts its
 source evaluation and its presence lookup independently, so a stalled filesystem lookup does not
 discard an answered version result; the lookup alone becomes `Couldn't check` at the deadline, and no
 further probe starts while one is pending. A failed source makes the row that depends on it `Couldn't
 check`, never current; a range row keeps its locally decided state and marks its release information
 unavailable; an indeterminate presence makes the check incomplete while the fresh rows stay visible;
-and a check that is incomplete keeps the previous successful rows with their timestamp. A commit row
-keeps the observed release tag as its checked latest value even when the tag or ancestry read fails,
-and its publication order — not the highest semantic version — decides which tag is newest. An
+and a check that is incomplete keeps the previous successful rows with their timestamp. An
 all-source failure on the first check renders the degraded state with a retry; after a successful
 check it keeps that snapshot and marks the latest attempt failed.
 

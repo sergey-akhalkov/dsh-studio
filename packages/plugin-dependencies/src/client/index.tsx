@@ -142,6 +142,7 @@ export const EN: Record<string, string> = {
 interface ClientContext {
   get(name: string): unknown
   effect(callback: () => () => void): () => void
+  inject?(deps: readonly string[], callback: (ctx: ClientContext) => void): () => void
 }
 
 interface TabsFace {
@@ -151,6 +152,25 @@ interface TabsFace {
 interface SlotsFace {
   inject(key: string, callback: () => () => void): () => void
   register(options: object, component: (props: TabBodyProps) => ReactNode): () => void
+}
+
+interface SidebarRightFace {
+  openResource(address: string): void
+}
+
+interface ShortcutsFace {
+  register(command: {
+    readonly id: string
+    readonly label: () => string
+    readonly aliases: readonly string[]
+    readonly defaults: Readonly<Record<string, never>>
+    readonly regions: readonly string[]
+    readonly modals: readonly string[]
+    resolve: () =>
+      | { readonly status: 'handled'; run: () => void }
+      | { readonly status: 'blocked'; reason: string }
+      | { readonly status: 'pass' }
+  }): () => void
 }
 
 interface LocaleFace {
@@ -222,9 +242,15 @@ export function createTabBody(
   }
 }
 
+/** The shortcut command id the guide entry advertises. */
+export const PANEL_COMMAND_ID = 'dependencies.panel'
+
+/** Panel services; the tab and command registration waits for them through `ctx.inject`. */
+const PANEL_SERVICES = ['sidebarRightTabs', 'slots', 'locale', 'sidebarRight', 'shortcuts']
+
 /**
- * Start the once-per-run check and, when the right-sidebar services exist,
- * register the locale, the tab type, the guide card, and the body.
+ * Start the once-per-run check and, once the right-sidebar services exist,
+ * register the locale, the command, the tab type, the guide card, and the body.
  * @param ctx - the client plugin context.
  * @param options - the request seam used by tests.
  */
@@ -232,48 +258,77 @@ export function apply(
   ctx: ClientContext,
   options: { readonly request?: SnapshotRequest } = {},
 ): void {
-  // The check starts at registration even in a host without the right sidebar,
-  // so a profile that cannot show the tab still collects its snapshot.
+  // The check starts at activation, before a panel appears, so a profile that
+  // cannot mount the tab still collects its snapshot.
   const store = createDependenciesStore(options.request ?? defaultRequest(ctx))
   void store.load()
 
-  const tabs = ctx.get('sidebarRightTabs') as TabsFace | undefined
-  const slots = ctx.get('slots') as SlotsFace | undefined
-  const locale = ctx.get('locale') as LocaleFace | undefined
-  if (tabs === undefined || slots === undefined || locale === undefined) return
+  const registerPanel = (scope: ClientContext): void => {
+    const tabs = scope.get('sidebarRightTabs') as TabsFace | undefined
+    const slots = scope.get('slots') as SlotsFace | undefined
+    const locale = scope.get('locale') as LocaleFace | undefined
+    const sidebarRight = scope.get('sidebarRight') as SidebarRightFace | undefined
+    const shortcuts = scope.get('shortcuts') as ShortcutsFace | undefined
+    if (tabs === undefined || slots === undefined || locale === undefined) return
 
-  ctx.effect(() => locale.register(NS, 'en', EN))
-  const handoff = createHandoff(ctx)
-  const handoffSource = createHandoffSource(ctx, handoff)
-  ctx.effect(() => () => {
-    handoffSource.dispose()
-  })
+    scope.effect(() => locale.register(NS, 'en', EN))
+    const handoff = createHandoff(scope)
+    const handoffSource = createHandoffSource(scope, handoff)
+    scope.effect(() => () => {
+      handoffSource.dispose()
+    })
 
-  const t = locale.bind(NS)
-  ctx.effect(() =>
-    tabs.register({
-      id: DEPENDENCIES_ID,
-      kind: DEPENDENCIES_KIND,
-      patterns: [ROOT_ADDRESS],
-      priority: 'extension',
-      canOpen: (address: string) => address === ROOT_ADDRESS,
-      title: () => t('title'),
-      guide: [
-        {
-          id: 'open',
-          commandId: 'dependencies.panel',
-          order: 10,
-          title: () => t('guide.title'),
-          description: () => t('guide.description'),
-        },
-      ],
-    }),
-  )
+    const t = locale.bind(NS)
+    if (sidebarRight !== undefined && shortcuts !== undefined) {
+      scope.effect(() =>
+        shortcuts.register({
+          id: PANEL_COMMAND_ID,
+          label: () => t('guide.title'),
+          aliases: [t('title')],
+          defaults: {},
+          regions: ['page', 'editable', 'terminal'],
+          modals: [],
+          resolve: () => ({
+            status: 'handled',
+            run: () => {
+              sidebarRight.openResource(ROOT_ADDRESS)
+            },
+          }),
+        }),
+      )
+    }
+    scope.effect(() =>
+      tabs.register({
+        id: DEPENDENCIES_ID,
+        kind: DEPENDENCIES_KIND,
+        patterns: [ROOT_ADDRESS],
+        priority: 'extension',
+        canOpen: (address: string) => address === ROOT_ADDRESS,
+        title: () => t('title'),
+        guide: [
+          {
+            id: 'open',
+            commandId: PANEL_COMMAND_ID,
+            order: 10,
+            title: () => t('guide.title'),
+            description: () => t('guide.description'),
+          },
+        ],
+      }),
+    )
 
-  const Body = createTabBody(store, handoff, handoffSource, locale)
-  ctx.effect(() =>
-    slots.inject('sidebar.right.pane.tab', () =>
-      slots.register({ name: 'sidebar.right.pane.tab', key: DEPENDENCIES_ID, locale: NS }, Body),
-    ),
-  )
+    const Body = createTabBody(store, handoff, handoffSource, locale)
+    scope.effect(() =>
+      slots.inject('sidebar.right.pane.tab', () =>
+        slots.register({ name: 'sidebar.right.pane.tab', key: DEPENDENCIES_ID, locale: NS }, Body),
+      ),
+    )
+  }
+
+  const ready = PANEL_SERVICES.every((service) => ctx.get(service) !== undefined)
+  if (ready) {
+    registerPanel(ctx)
+    return
+  }
+  if (typeof ctx.inject === 'function') ctx.inject(PANEL_SERVICES, registerPanel)
 }

@@ -8,8 +8,10 @@ const runtime = vi.hoisted(() => {
     values: unknown[]
     refs: Array<{ current: unknown }>
     cursor: number
+    effects: Array<() => void>
+    focus: (() => void) | undefined
     rerender: () => void
-  } = { values: [], refs: [], cursor: 0, rerender: () => {} }
+  } = { values: [], refs: [], cursor: 0, effects: [], focus: undefined, rerender: () => {} }
   return state
 })
 
@@ -35,13 +37,24 @@ vi.mock('react', () => ({
     if (runtime.refs.length <= index) runtime.refs[index] = { current: initial }
     return runtime.refs[index]
   },
-  useEffect() {},
+  useEffect(callback: () => void) {
+    runtime.effects.push(callback)
+  },
   useSyncExternalStore: (_subscribe: unknown, getSnapshot: () => unknown) => getSnapshot(),
 }))
 
 const jsxRuntime = vi.hoisted(() => ({
   element(type: unknown, props: unknown): Element {
-    return { type, props: (props ?? {}) as Record<string, unknown> }
+    const record = (props ?? {}) as Record<string, unknown>
+    const ref = record.ref
+    if (typeof ref === 'object' && ref !== null && 'current' in ref) {
+      ;(ref as { current: unknown }).current = {
+        focus: () => {
+          runtime.focus?.()
+        },
+      }
+    }
+    return { type, props: record }
   },
 }))
 
@@ -166,6 +179,8 @@ function renderView(
   runtime.values = []
   runtime.refs = []
   runtime.cursor = 0
+  runtime.effects = []
+  runtime.focus = undefined
   const props = (): DependenciesViewProps => ({
     t,
     snapshot: current,
@@ -175,7 +190,11 @@ function renderView(
   })
   runtime.rerender = () => {
     runtime.cursor = 0
+    runtime.effects = []
     tree = DependenciesView(props()) as Element
+    const effects = runtime.effects
+    runtime.effects = []
+    for (const effect of effects) effect()
   }
   runtime.rerender()
   const render: Render = {
@@ -444,9 +463,20 @@ describe('table anatomy', () => {
     expect(
       findAll(render.tree, (element) => element.props.className === 'dsh-deps-dot'),
     ).toHaveLength(2)
+    expect(
+      must(
+        findAll(
+          render.tree,
+          (element) =>
+            element.type === 'button' &&
+            element.props['aria-controls'] === 'dsh-deps-expand-mcp-client',
+        )[0],
+        'row disclosure',
+      ).props.title,
+    ).toBe('@modelcontextprotocol/client')
   })
 
-  it('marks a prerelease fallback with Pre', () => {
+  it('marks a prerelease fallback with Pre and explains it in the row detail', () => {
     const preview = wire({
       id: 'preview',
       shape: 'release',
@@ -461,6 +491,12 @@ describe('table anatomy', () => {
     )
     expect(textOf(marker)).toBe('row.pre')
     expect(textOf(render.tree)).toContain('2.0.0-rc.1')
+    ;(disclosure(render.tree, 'dsh-deps-expand-preview').props.onClick as () => void)()
+    const note = must(
+      findAll(render.tree, (element) => element.props.className === 'dsh-deps-detailnote')[0],
+      'prerelease explanation',
+    )
+    expect(textOf(note)).toBe('row.preTitle')
   })
 
   it('groups versioned rows by decision in the fixed order with counts', () => {
@@ -525,6 +561,30 @@ describe('table anatomy', () => {
     expect(textOf(render.tree)).toContain('footer.selected:selected=2,total=2')
   })
 
+  it('clears the header indeterminate flag at zero selection and restores it on a partial one', () => {
+    const rows = [
+      wire({ id: 'a', shape: 'release', state: 'update', name: 'A' }),
+      wire({ id: 'b', shape: 'release', state: 'update', name: 'B' }),
+    ]
+    const render = renderView(ready(rows))
+    const input = { indeterminate: true }
+    const setInput = (): { indeterminate: boolean } => {
+      const selectAll = must(
+        findAll(render.tree, (element) => element.props.className === 'dsh-deps-selectall')[0],
+        'select all',
+      )
+      ;(selectAll.props.ref as (node: unknown) => void)({ querySelector: () => input })
+      return input
+    }
+    expect(setInput().indeterminate).toBe(false)
+    ;(checkbox(render.tree, 'A').props.onChange as (next: boolean) => void)(false)
+    expect(setInput().indeterminate).toBe(true)
+    ;(checkbox(render.tree, 'B').props.onChange as (next: boolean) => void)(false)
+    expect(setInput().indeterminate).toBe(false)
+    ;(headerCheckbox(render.tree).props.onChange as (next: boolean) => void)(true)
+    expect(setInput().indeterminate).toBe(false)
+  })
+
   it('states why a decision row cannot be selected', () => {
     const decision = wire({
       id: 'd',
@@ -534,9 +594,16 @@ describe('table anatomy', () => {
       target: null,
       latest: '2.0.0',
     })
-    const { tree } = renderView(ready([decision]))
+    const render = renderView(ready([decision]))
+    const tree = render.tree
     expect(findAll(tree, (element) => element.type === 'Checkbox')).toHaveLength(1)
     expect(textOf(tree)).toContain('reason.decision')
+    ;(disclosure(render.tree, 'dsh-deps-expand-d').props.onClick as () => void)()
+    const detailReason = must(
+      findAll(render.tree, (element) => element.props.className === 'dsh-deps-detailreason')[0],
+      'detail reason',
+    )
+    expect(textOf(detailReason)).toBe('reason.decision')
   })
 
   it('expands a row to its detail and keeps the exact refresh command', () => {
@@ -680,6 +747,52 @@ describe('Environment', () => {
     expect(textOf(tree)).toContain('env.presenceUnknown')
     expect(textOf(tree)).not.toContain('env.presenceAbsent')
   })
+
+  it('renders a needs-attention runtime with its version and window and no checkbox', () => {
+    const outside = wire({
+      id: 'node',
+      name: 'Node.js',
+      usedBy: 'App',
+      sourceLabel: 'nodejs.org',
+      group: 'engine',
+      shape: 'range',
+      state: 'needs-attention',
+      current: '25.0.0',
+      target: null,
+      latest: '25.1.0',
+      range: '>=24.18.0 <25',
+    })
+    const { tree } = renderView(ready([outside]))
+    const text = textOf(tree)
+    expect(text).toContain('state.needsAttention')
+    expect(text).toContain('env.running:version=25.0.0')
+    expect(text).toContain('env.window:range=>=24.18.0 <25')
+    expect(findAll(tree, (element) => element.type === 'Checkbox')).toHaveLength(0)
+    expect(findAll(tree, (element) => element.type === 'tr')).toHaveLength(0)
+  })
+
+  it('explains a prerelease fallback in an Environment item detail', () => {
+    const prerelease = wire({
+      id: 'node',
+      name: 'Node.js',
+      usedBy: 'App',
+      group: 'engine',
+      shape: 'range',
+      state: 'current',
+      current: '24.18.0',
+      target: null,
+      latest: '25.0.0-rc.1',
+      latestPrerelease: true,
+      range: '>=24.18.0 <25',
+    })
+    const render = renderView(ready([prerelease]))
+    ;(disclosure(render.tree, 'dsh-deps-env-detail-node').props.onClick as () => void)()
+    const note = must(
+      findAll(render.tree, (element) => element.props.className === 'dsh-deps-detailnote')[0],
+      'prerelease explanation',
+    )
+    expect(textOf(note)).toBe('row.preTitle')
+  })
 })
 
 describe('prompt preview and direct handoff', () => {
@@ -747,12 +860,36 @@ describe('prompt preview and direct handoff', () => {
     expect(textOf(render.tree)).toContain('state.update')
   })
 
+  it('releases a failed handoff attempt so a reopened session can retry', () => {
+    const release = wire({ id: 'a', shape: 'release', state: 'update', name: 'A' })
+    const handoff = fakeHandoff()
+    handoff.write.mockReturnValueOnce({ ok: false, reason: 'blocked' })
+    const render = renderView(ready([release]), { handoff })
+    click(render.tree, exploreLabel(1))
+    expect(handoff.cancel).toHaveBeenCalledWith(TOKEN)
+    render.setAvailability({ available: false, reason: 'The session closed.' })
+    render.setAvailability({ available: true, reason: '' })
+    click(render.tree, exploreLabel(1))
+    expect(handoff.begin).toHaveBeenCalledTimes(2)
+    expect(handoff.write).toHaveBeenCalledTimes(2)
+    expect(textOf(render.tree)).toContain('handoff.added')
+  })
+
   it('disables the primary action for a zero selection with the reason', () => {
     const current = wire({ id: 'a', shape: 'release', state: 'current', name: 'A', target: null })
     const render = renderView(ready([current]))
     expect(primary(render.tree).props.disabled).toBe(true)
     expect(textOf(render.tree)).toContain('reason.noSelection')
     expect(button(render.tree, 'prompt.preview')).toBeDefined()
+  })
+
+  it('moves focus to Copy when the prompt preview opens', () => {
+    const release = wire({ id: 'a', shape: 'release', state: 'update', name: 'A' })
+    const render = renderView(ready([release]))
+    runtime.focus = vi.fn()
+    expect(runtime.focus).not.toHaveBeenCalled()
+    click(render.tree, 'prompt.preview')
+    expect(runtime.focus).toHaveBeenCalledTimes(1)
   })
 
   it('copies the prompt, or selects it with a stated next action when the clipboard is missing', async () => {
@@ -768,9 +905,22 @@ describe('prompt preview and direct handoff', () => {
     })
 
     vi.stubGlobal('navigator', undefined)
+    const range = { selectNodeContents: vi.fn() }
+    const selection = { removeAllRanges: vi.fn(), addRange: vi.fn() }
+    vi.stubGlobal('document', { createRange: () => range })
+    vi.stubGlobal('getSelection', () => selection)
     const unavailable = renderView(ready([release]))
+    runtime.focus = vi.fn()
     click(unavailable.tree, 'prompt.preview')
+    const pre = must(
+      findAll(unavailable.tree, (element) => element.props.className === 'dsh-deps-prompttext')[0],
+      'prompt text',
+    )
+    const node = (pre.props.ref as { current: unknown }).current
     click(unavailable.tree, 'prompt.copy')
+    expect(range.selectNodeContents).toHaveBeenCalledWith(node)
+    expect(selection.addRange).toHaveBeenCalledWith(range)
+    expect(runtime.focus).toHaveBeenCalled()
     expect(textOf(unavailable.tree)).toContain('notice.copyUnavailable')
   })
 

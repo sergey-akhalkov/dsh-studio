@@ -353,6 +353,47 @@ describe('dependencies list route', () => {
     expect(decoded?.rows.find((entry) => entry.id === 'healthy')?.state).toBe('update')
   })
 
+  it('sanitizes an over-long admissible target at the row while keeping the row state', async () => {
+    const long = `1.0.0-z${'a'.repeat(120)}`
+    const longRow = row({
+      id: 'long-target',
+      shape: 'release',
+      pinned: '1.0.0-rc.1',
+      source: { kind: 'npm', package: 'long-target' },
+    })
+    const healthy = row({
+      id: 'healthy',
+      shape: 'release',
+      pinned: '1.0.0',
+      source: { kind: 'npm', package: 'healthy' },
+    })
+    const host = createDependenciesRoute({
+      inventory: inventory([longRow, healthy]),
+      fetcher: fakeFetch({
+        'https://registry.npmjs.org/long-target': {
+          versions: { '1.0.0-rc.1': {}, [long]: {} },
+        },
+        'https://registry.npmjs.org/healthy': { versions: { '1.0.0': {}, '1.1.0': {} } },
+      }).fetcher,
+      now: () => NOW.getTime(),
+    })
+    const payload = await host.read()
+    const targetWire = payload.rows.find((entry) => entry.id === 'long-target')
+    expect(targetWire?.state).toBe('update')
+    expect(targetWire?.target).toBeNull()
+    const decoded = decodeSnapshot({
+      checkedAt: payload.checkedAt,
+      lastAttemptAt: payload.lastAttemptAt,
+      lastAttemptFailed: payload.lastAttemptFailed,
+      degraded: payload.degraded,
+      rows: payload.rows,
+      previous: payload.previous,
+    })
+    expect(decoded?.rows).toHaveLength(2)
+    expect(decoded?.rows.find((entry) => entry.id === 'long-target')?.state).toBe('update')
+    expect(decoded?.rows.find((entry) => entry.id === 'healthy')?.target).toBe('1.1.0')
+  })
+
   it('registers the literal GET route and serves read and refresh through the registry', async () => {
     const registered: FetchRoute[] = []
     let checks = 0
