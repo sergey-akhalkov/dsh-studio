@@ -1,5 +1,8 @@
 # Dependencies redesign mockup — 1:1 reference
 
+mockup: mockups/dependencies-redesign.html
+source: .dsh/design/dependencies-redesign/mockups.html
+
 Source: the owner-approved design review page in the session workspace `.dsh/design/dependencies-redesign/mockups.html`. This tracked copy is the reference for the change; the review page stays the visual source until the change lands. The source page is not part of the deliverable and may be removed from the workspace; this tracked copy is the durable reference.
 
 ## What is the contract

@@ -22,554 +22,168 @@ function workspace(): string {
   return root
 }
 
-function captured(root: string): void {
+const CHANGE_DIR = `openspec/changes/${NAME}`
+
+function captured(root: string, extension = 'html'): void {
+  const copy = `mockups/review.${extension}`
   write(
     root,
-    `.dsh/workflows/drafts/${NAME}/interface.md`,
-    '# Interface\n\nmockup: .dsh/design/review.html\n',
+    `${CHANGE_DIR}/mockups/README.md`,
+    `# Checklist\n\nmockup: ${copy}\nsource: .dsh/design/review.${extension}\n\n1. **Table.** Columns and groups match.\n`,
   )
-  write(root, `openspec/changes/${NAME}/mockups/review.html`, '<html></html>\n')
+  write(root, `${CHANGE_DIR}/${copy}`, `mockup-bytes-${extension}`)
+  write(root, `${CHANGE_DIR}/proposal.md`, `See ${copy}.\n`)
+  write(root, `${CHANGE_DIR}/design.md`, `Reference ${copy}.\n`)
   write(
     root,
-    `openspec/changes/${NAME}/mockups/README.md`,
-    '# Checklist\n\nSource: `.dsh/design/review.html`\n\n1. **Right-sidebar tab.** The title and purpose line match.\n2. **Table.** Columns and groups match.\n',
-  )
-  write(root, `openspec/changes/${NAME}/proposal.md`, 'See mockups/review.html.\n')
-  write(root, `openspec/changes/${NAME}/design.md`, 'Reference mockups/review.html.\n')
-  write(
-    root,
-    `openspec/changes/${NAME}/specs/dashboard/spec.md`,
+    `${CHANGE_DIR}/specs/dashboard/spec.md`,
     [
       '## ADDED Requirements',
       '',
       '### Requirement: Visual contract',
-      'The mockups/review.html is the visual contract; compare at 430, 500, and 700 px in both themes.',
-      '',
-      '#### Scenario: Match',
-      '- **WHEN** compared at 430, 500, and 700 px',
-      '- **THEN** it matches',
-      '',
-      '### Requirement: Other',
-      'Nothing here.',
+      `The ${copy} is the visual contract; compare at 430, 500, and 700 px in both themes.`,
       '',
     ].join('\n'),
   )
   write(
     root,
-    `openspec/changes/${NAME}/tasks.md`,
-    '- [ ] 1.1 Compare the implementation with mockups/review.html at 430, 500, and 700 px in both themes; verify every item in mockups/README.md.\n',
+    `${CHANGE_DIR}/tasks.md`,
+    `- [ ] 1.1 Compare the implementation with ${copy} at 430, 500, and 700 px in both themes.\n`,
   )
 }
 
-function crlf(root: string): void {
-  for (const path of [
-    `.dsh/workflows/drafts/${NAME}/interface.md`,
-    `openspec/changes/${NAME}/mockups/README.md`,
-    `openspec/changes/${NAME}/proposal.md`,
-    `openspec/changes/${NAME}/design.md`,
-    `openspec/changes/${NAME}/specs/dashboard/spec.md`,
-    `openspec/changes/${NAME}/tasks.md`,
-  ]) {
-    writeFileSync(join(root, path), readFileSync(join(root, path), 'utf8').replaceAll('\n', '\r\n'))
-  }
-}
-
-function capturedSkipSpecs(root: string): void {
-  captured(root)
-  rmSync(join(root, `openspec/changes/${NAME}/specs`), { recursive: true, force: true })
-  write(root, `openspec/changes/${NAME}/.openspec.yaml`, 'skip_specs: true\n')
-  write(
-    root,
-    `openspec/changes/${NAME}/design.md`,
-    [
-      '# Design',
-      '',
-      'Reference mockups/review.html.',
-      '',
-      '## Visual contract',
-      'The mockups/review.html is the contract; compare at 430, 500, and 700 px in both themes.',
-      '',
-      '## Decisions',
-      'Nothing else.',
-      '',
-    ].join('\n'),
-  )
-}
-
-describe('design mockup capture check', () => {
-  it('passes a recorded mockup with its copy, checklist, citations, and visual task', () => {
+describe('strict mockup capture contract', () => {
+  it('passes a recorded mockup with its machine line, copy, checklist, citations, and task', () => {
     const root = workspace()
     captured(root)
     const result = checkDesignMockups(root, NAME)
-    expect(result.recorded).toBe('.dsh/design/review.html')
+    expect(result.recorded).toBe(`${CHANGE_DIR}/mockups/review.html`)
     expect(result.problems).toEqual([])
   })
 
-  it('passes without a copy when no mockup is recorded', () => {
-    const root = workspace()
-    expect(checkDesignMockups(root, NAME)).toEqual({ recorded: null, problems: [] })
-    write(root, `.dsh/workflows/drafts/${NAME}/interface.md`, 'mockup: none\n')
-    expect(checkDesignMockups(root, NAME).problems).toEqual([])
+  it('passes without a mockup when no mockups/README.md exists', () => {
+    expect(checkDesignMockups(workspace(), NAME)).toEqual({ recorded: null, problems: [] })
   })
 
-  it('uses the README as the authority without an interface draft', () => {
-    const root = workspace()
-    captured(root)
-    rmSync(join(root, '.dsh'), { recursive: true, force: true })
-    const result = checkDesignMockups(root, NAME)
-    expect(result.recorded).toBe('.dsh/design/review.html')
-    expect(result.problems).toEqual([])
-  })
-
-  it('fails a fresh clone whose tracked copy is missing instead of reporting no mockup', () => {
-    const root = workspace()
-    captured(root)
-    rmSync(join(root, `openspec/changes/${NAME}/mockups/review.html`))
-    const result = checkDesignMockups(root, NAME)
-    expect(result.recorded).not.toBeNull()
-    expect(result.problems.join('\n')).toContain('missing mockup copy')
-    expect(result.problems.join('\n')).toContain('copy .dsh/design/review.html')
-  })
-
-  it('reports a missing checklist when only the tracked file remains', () => {
-    const root = workspace()
-    captured(root)
-    rmSync(join(root, '.dsh'), { recursive: true, force: true })
-    rmSync(join(root, `openspec/changes/${NAME}/mockups/README.md`))
-    const result = checkDesignMockups(root, NAME)
-    expect(result.recorded).not.toBeNull()
-    expect(result.problems.join('\n')).toContain('README.md')
-  })
-
-  it('rejects a stale tracked copy when the draft names a newer approved mockup', () => {
-    const root = workspace()
-    captured(root)
-    write(
-      root,
-      `.dsh/workflows/drafts/${NAME}/interface.md`,
-      '# Interface\n\nmockup: .dsh/design/newer.html\n',
-    )
-    write(root, '.dsh/design/newer.html', '<html>newer approval</html>\n')
-    const problems = checkDesignMockups(root, NAME).problems.join('\n')
-    expect(problems).toContain('differs from .dsh/design/newer.html')
-  })
-
-  it('finds the tracked copy the README records without an interface draft', () => {
-    const root = workspace()
-    captured(root)
-    rmSync(join(root, '.dsh'), { recursive: true, force: true })
-    write(
-      root,
-      `openspec/changes/${NAME}/mockups/README.md`,
-      '# Checklist\n\nSource: `.dsh/design/review.html`\nTracked copy: `mockups/review.html`\n\n1. **Table.** Columns and groups match.\n',
-    )
-    expect(checkDesignMockups(root, NAME).problems).toEqual([])
-  })
-
-  it('maps an original mockup.html path recorded by the README to the tracked copy', () => {
-    const root = workspace()
-    captured(root)
-    rmSync(join(root, `openspec/changes/${NAME}/mockups/review.html`))
-    write(root, `openspec/changes/${NAME}/mockups/dependencies-redesign.html`, '<html></html>\n')
-    write(
-      root,
-      `openspec/changes/${NAME}/mockups/README.md`,
-      '# Checklist\n\nSource: `.dsh/design/dependencies-redesign/mockups.html`\n\n1. **Table.** Columns and groups match.\n',
-    )
-    write(root, `openspec/changes/${NAME}/proposal.md`, 'See mockups/README.md.\n')
-    write(root, `openspec/changes/${NAME}/design.md`, 'Reference mockups/README.md.\n')
-    write(
-      root,
-      `openspec/changes/${NAME}/specs/dashboard/spec.md`,
-      [
-        '## ADDED Requirements',
-        '',
-        '### Requirement: Visual contract',
-        'The [mockup](../../mockups/dependencies-redesign.html) is the visual contract; compare at 430, 500, and 700 px.',
-        '',
-      ].join('\n'),
-    )
-    write(
-      root,
-      `openspec/changes/${NAME}/tasks.md`,
-      '- [ ] 1.1 Compare the implementation with mockups/dependencies-redesign.html at 430, 500, and 700 px in both themes.\n',
-    )
-    expect(checkDesignMockups(root, NAME).problems).toEqual([])
-  })
-
-  it('refuses an empty tracked copy', () => {
-    const root = workspace()
-    captured(root)
-    write(root, `openspec/changes/${NAME}/mockups/review.html`, '')
-    expect(checkDesignMockups(root, NAME).problems.join('\n')).toContain('is empty')
-  })
-
-  it('refuses a tracked copy whose content differs from the available original', () => {
-    const root = workspace()
-    captured(root)
-    write(root, '.dsh/design/review.html', '<html>approved</html>\n')
-    write(root, `openspec/changes/${NAME}/mockups/review.html`, '<html>stale</html>\n')
-    expect(checkDesignMockups(root, NAME).problems.join('\n')).toContain('differs from')
-  })
-
-  it('accepts a tracked copy whose content matches the available original', () => {
-    const root = workspace()
-    captured(root)
-    write(root, '.dsh/design/review.html', '<html>approved</html>\n')
-    write(root, `openspec/changes/${NAME}/mockups/review.html`, '<html>approved</html>\n')
-    expect(checkDesignMockups(root, NAME).problems).toEqual([])
-  })
-
-  it('reads Source and Tracked copy independently of their field order', () => {
-    const sourceLine = 'Source: `.dsh/design/original.html`'
-    const copyLine = 'Tracked copy: `mockups/review.html`'
-    for (const fields of [
-      [copyLine, sourceLine],
-      [sourceLine, copyLine],
-    ]) {
-      const root = workspace()
-      captured(root)
-      rmSync(join(root, '.dsh/workflows'), { recursive: true, force: true })
-      write(root, '.dsh/design/original.html', 'approved-bytes')
-      write(root, `openspec/changes/${NAME}/mockups/review.html`, 'stale-bytes')
-      write(
-        root,
-        `openspec/changes/${NAME}/mockups/README.md`,
-        `# Checklist\n\n${fields.join('\n\n')}\n\n1. **Table.** Columns and groups match.\n`,
-      )
-      expect(checkDesignMockups(root, NAME).problems.join('\n'), fields.join(' | ')).toContain(
-        'differs from .dsh/design/original.html',
-      )
-    }
-  })
-
-  it('requires the exact recorded copy instead of a neighboring file', () => {
-    const root = workspace()
-    captured(root)
-    rmSync(join(root, '.dsh/workflows'), { recursive: true, force: true })
-    rmSync(join(root, `openspec/changes/${NAME}/mockups/review.html`))
-    write(root, `openspec/changes/${NAME}/mockups/archived.html`, '<html></html>\n')
-    write(
-      root,
-      `openspec/changes/${NAME}/mockups/README.md`,
-      '# Checklist\n\nSource: `.dsh/design/review.html`\nTracked copy: [mockup](mockups/review.html)\n\n1. **Table.** Columns and groups match.\n',
-    )
-    const result = checkDesignMockups(root, NAME)
-    expect(result.recorded).not.toBeNull()
-    expect(result.problems.join('\n')).toContain('missing mockup copy')
-    expect(result.problems.join('\n')).toContain('review.html')
-  })
-
-  it('resolves reference-style links without trusting their labels', () => {
-    const root = workspace()
-    captured(root)
-    write(
-      root,
-      `openspec/changes/${NAME}/proposal.md`,
-      '[mockups/review.html][backup]\n\n[backup]: mockups/review.html.bak\n',
-    )
-    expect(checkDesignMockups(root, NAME).problems.join('\n')).toContain(
-      `openspec/changes/${NAME}/proposal.md does not cite`,
-    )
-    write(
-      root,
-      `openspec/changes/${NAME}/proposal.md`,
-      '[mockup][backup]\n\n[backup]: mockups/review.html\n',
-    )
-    expect(checkDesignMockups(root, NAME).problems).toEqual([])
-  })
-
-  it('accepts a section-fragment link to the tracked copy', () => {
-    const root = workspace()
-    captured(root)
-    write(root, `openspec/changes/${NAME}/proposal.md`, '[mockup](mockups/review.html#design)\n')
-    expect(checkDesignMockups(root, NAME).problems).toEqual([])
-  })
-
-  it('supports an explicitly recorded copy with any extension', () => {
-    const root = workspace()
-    captured(root)
-    rmSync(join(root, '.dsh/workflows'), { recursive: true, force: true })
-    rmSync(join(root, `openspec/changes/${NAME}/mockups/review.html`))
-    write(root, '.dsh/design/review.gif', 'gif-bytes')
-    write(root, `openspec/changes/${NAME}/mockups/review.gif`, 'gif-bytes')
-    write(
-      root,
-      `openspec/changes/${NAME}/mockups/README.md`,
-      '# Checklist\n\nSource: `.dsh/design/review.gif`\nTracked copy: `mockups/review.gif`\n\n1. **Table.** Columns and groups match.\n',
-    )
-    for (const artifact of ['proposal.md', 'design.md']) {
-      write(root, `openspec/changes/${NAME}/${artifact}`, 'See mockups/review.gif.\n')
-    }
-    write(
-      root,
-      `openspec/changes/${NAME}/specs/dashboard/spec.md`,
-      [
-        '## ADDED Requirements',
-        '',
-        '### Requirement: Visual contract',
-        'The mockups/review.gif is the visual contract; compare at 430, 500, and 700 px.',
-        '',
-      ].join('\n'),
-    )
-    write(
-      root,
-      `openspec/changes/${NAME}/tasks.md`,
-      '- [ ] 1.1 Compare the live implementation with mockups/review.gif at 430, 500, and 700 px in both themes.\n',
-    )
-    expect(checkDesignMockups(root, NAME).problems).toEqual([])
-  })
-
-  it('checks only a Markdown link target, never its label', () => {
-    const root = workspace()
-    captured(root)
-    write(
-      root,
-      `openspec/changes/${NAME}/proposal.md`,
-      '[mockups/review.html](mockups/review.html.bak)\n',
-    )
-    expect(checkDesignMockups(root, NAME).problems.join('\n')).toContain(
-      `openspec/changes/${NAME}/proposal.md does not cite`,
-    )
-    write(root, `openspec/changes/${NAME}/proposal.md`, '[mockup](mockups/review.html)\n')
-    expect(checkDesignMockups(root, NAME).problems).toEqual([])
-  })
-
-  it('records a tracked copy path with spaces beside another image', () => {
-    const root = workspace()
-    captured(root)
-    rmSync(join(root, '.dsh/workflows'), { recursive: true, force: true })
-    rmSync(join(root, `openspec/changes/${NAME}/mockups/review.html`))
-    write(root, `.dsh/design/mockups.html`, 'light-theme-bytes')
-    write(root, `openspec/changes/${NAME}/mockups/Dark theme.png`, 'dark-theme-bytes')
-    write(root, `openspec/changes/${NAME}/mockups/Light theme.png`, 'light-theme-bytes')
-    write(
-      root,
-      `openspec/changes/${NAME}/mockups/README.md`,
-      '# Checklist\n\nSource: `.dsh/design/mockups.html`\nTracked copy: `mockups/Light theme.png`\n\n1. **Table.** Columns and groups match.\n',
-    )
-    write(root, `openspec/changes/${NAME}/proposal.md`, 'See mockups/README.md.\n')
-    write(root, `openspec/changes/${NAME}/design.md`, 'Reference mockups/README.md.\n')
-    write(
-      root,
-      `openspec/changes/${NAME}/specs/dashboard/spec.md`,
-      [
-        '## ADDED Requirements',
-        '',
-        '### Requirement: Visual contract',
-        'The [mockup](<../../mockups/Light theme.png>) is the visual contract; compare at 430, 500, and 700 px.',
-        '',
-      ].join('\n'),
-    )
-    write(
-      root,
-      `openspec/changes/${NAME}/tasks.md`,
-      '- [ ] 1.1 Compare the live implementation with [mockup](<mockups/Light theme.png>) at 430, 500, and 700 px in both themes.\n',
-    )
-    expect(checkDesignMockups(root, NAME).problems).toEqual([])
-  })
-
-  it('supports a recorded webp mockup', () => {
-    const root = workspace()
-    captured(root)
-    rmSync(join(root, '.dsh/workflows'), { recursive: true, force: true })
-    rmSync(join(root, `openspec/changes/${NAME}/mockups/review.html`))
-    write(root, '.dsh/design/review.webp', 'webp-bytes')
-    write(root, `openspec/changes/${NAME}/mockups/review.webp`, 'webp-bytes')
-    write(
-      root,
-      `openspec/changes/${NAME}/mockups/README.md`,
-      '# Checklist\n\nSource: `.dsh/design/review.webp`\n\n1. **Table.** Columns and groups match.\n',
-    )
-    for (const artifact of ['proposal.md', 'design.md']) {
-      write(root, `openspec/changes/${NAME}/${artifact}`, 'See mockups/review.webp.\n')
-    }
-    write(
-      root,
-      `openspec/changes/${NAME}/specs/dashboard/spec.md`,
-      [
-        '## ADDED Requirements',
-        '',
-        '### Requirement: Visual contract',
-        'The mockups/review.webp is the visual contract; compare at 430, 500, and 700 px.',
-        '',
-      ].join('\n'),
-    )
-    write(
-      root,
-      `openspec/changes/${NAME}/tasks.md`,
-      '- [ ] 1.1 Compare the live implementation with mockups/review.webp at 430, 500, and 700 px in both themes.\n',
-    )
-    expect(checkDesignMockups(root, NAME).problems).toEqual([])
-  })
-
-  it('refuses a citation with a suffix after the mockup extension', () => {
-    const root = workspace()
-    captured(root)
-    for (const reference of [
-      'mockups/review.html.bak',
-      'mockups/review.html.png',
-      '../../mockups/review.html.bak',
-    ]) {
-      write(root, `openspec/changes/${NAME}/proposal.md`, `See ${reference}.\n`)
-      expect(checkDesignMockups(root, NAME).problems.join('\n'), reference).toContain(
-        `openspec/changes/${NAME}/proposal.md does not cite`,
-      )
-    }
-  })
-
-  it('supports a recorded PNG mockup with an identical tracked copy', () => {
-    const root = workspace()
-    captured(root)
-    rmSync(join(root, '.dsh/workflows'), { recursive: true, force: true })
-    rmSync(join(root, `openspec/changes/${NAME}/mockups/review.html`))
-    write(root, `.dsh/design/review.png`, 'png-bytes')
-    write(root, `openspec/changes/${NAME}/mockups/review.png`, 'png-bytes')
-    write(
-      root,
-      `openspec/changes/${NAME}/mockups/README.md`,
-      '# Checklist\n\nSource: `.dsh/design/review.png`\n\n1. **Table.** Columns and groups match.\n',
-    )
-    for (const artifact of ['proposal.md', 'design.md']) {
-      write(root, `openspec/changes/${NAME}/${artifact}`, 'See mockups/review.png.\n')
-    }
-    write(
-      root,
-      `openspec/changes/${NAME}/specs/dashboard/spec.md`,
-      [
-        '## ADDED Requirements',
-        '',
-        '### Requirement: Visual contract',
-        'The mockups/review.png is the visual contract; compare at 430, 500, and 700 px.',
-        '',
-      ].join('\n'),
-    )
-    write(
-      root,
-      `openspec/changes/${NAME}/tasks.md`,
-      '- [ ] 1.1 Compare the implementation with mockups/review.png at 430, 500, and 700 px in both themes.\n',
-    )
-    expect(checkDesignMockups(root, NAME).problems).toEqual([])
-  })
-
-  it('refuses a missing checklist file and an empty or header-only checklist', () => {
+  it('refuses a missing copy and an empty copy', () => {
     const missing = workspace()
     captured(missing)
-    rmSync(join(missing, `openspec/changes/${NAME}/mockups/README.md`))
-    expect(checkDesignMockups(missing, NAME).problems.join('\n')).toContain('README.md')
+    rmSync(join(missing, `${CHANGE_DIR}/mockups/review.html`))
+    expect(checkDesignMockups(missing, NAME).problems.join('\n')).toContain('missing mockup copy')
 
     const empty = workspace()
     captured(empty)
-    write(empty, `openspec/changes/${NAME}/mockups/README.md`, '')
-    expect(checkDesignMockups(empty, NAME).problems.join('\n')).toContain('no checklist item')
-
-    const headerOnly = workspace()
-    captured(headerOnly)
-    write(
-      headerOnly,
-      `openspec/changes/${NAME}/mockups/README.md`,
-      '# Checklist\n\n## What is the contract\n',
-    )
-    expect(checkDesignMockups(headerOnly, NAME).problems.join('\n')).toContain('no checklist item')
+    write(empty, `${CHANGE_DIR}/mockups/review.html`, '')
+    expect(checkDesignMockups(empty, NAME).problems.join('\n')).toContain('is empty')
   })
 
-  it('refuses a citation of another mockup file and names the artifact', () => {
-    const root = workspace()
-    captured(root)
-    write(root, `openspec/changes/${NAME}/design.md`, 'Reference mockups/superseded.html.\n')
-    const problems = checkDesignMockups(root, NAME).problems.join('\n')
-    expect(problems).toContain(`openspec/changes/${NAME}/design.md does not cite`)
-    expect(problems).not.toContain('proposal.md does not cite')
+  it('compares the copy with the recorded source when it is readable', () => {
+    const differing = workspace()
+    captured(differing)
+    write(differing, '.dsh/design/review.html', 'original-bytes')
+    expect(checkDesignMockups(differing, NAME).problems.join('\n')).toContain('differs from')
+
+    const matching = workspace()
+    captured(matching)
+    write(matching, '.dsh/design/review.html', 'mockup-bytes-html')
+    expect(checkDesignMockups(matching, NAME).problems).toEqual([])
   })
 
-  it('refuses a missing Visual contract section even when another line mentions mockups/', () => {
+  it('refuses a README without the mockup machine line', () => {
     const root = workspace()
     captured(root)
     write(
       root,
-      `openspec/changes/${NAME}/specs/dashboard/spec.md`,
-      [
-        '## ADDED Requirements',
-        '',
-        '### Requirement: Other',
-        'The mockups/review.html is mentioned here outside a Visual contract.',
-        '',
-      ].join('\n'),
+      `${CHANGE_DIR}/mockups/README.md`,
+      '# Checklist\n\nsource: .dsh/design/review.html\n\n1. **Table.** Columns and groups match.\n',
     )
+    expect(checkDesignMockups(root, NAME).problems.join('\n')).toContain('has no `mockup:')
+  })
+
+  it('refuses a copy path outside mockups/ or named README.md', () => {
+    for (const machine of ['.dsh/design/review.html', 'mockups/README.md']) {
+      const root = workspace()
+      captured(root)
+      write(
+        root,
+        `${CHANGE_DIR}/mockups/README.md`,
+        `# Checklist\n\nmockup: ${machine}\n\n1. **Table.** Columns and groups match.\n`,
+      )
+      expect(checkDesignMockups(root, NAME).problems.join('\n'), machine).toContain(
+        'must name one file under mockups/',
+      )
+    }
+  })
+
+  it('accepts the machine line in inline code', () => {
+    const root = workspace()
+    captured(root)
+    write(
+      root,
+      `${CHANGE_DIR}/mockups/README.md`,
+      '# Checklist\n\nmockup: `mockups/review.html`\n\n1. **Table.** Columns and groups match.\n',
+    )
+    expect(checkDesignMockups(root, NAME).problems).toEqual([])
+  })
+
+  it('refuses a missing citation in each artifact', () => {
+    for (const artifact of ['proposal.md', 'design.md', 'tasks.md']) {
+      const root = workspace()
+      captured(root)
+      write(root, `${CHANGE_DIR}/${artifact}`, 'Nothing here.\n')
+      expect(checkDesignMockups(root, NAME).problems.join('\n'), artifact).toContain(
+        `${CHANGE_DIR}/${artifact} does not name`,
+      )
+    }
+  })
+
+  it('refuses link-only citations and fenced-code citations', () => {
+    const root = workspace()
+    captured(root)
+    write(root, `${CHANGE_DIR}/proposal.md`, '[mockup](mockups/review.html)\n')
     expect(checkDesignMockups(root, NAME).problems.join('\n')).toContain(
-      'no Visual contract requirement citing',
+      `${CHANGE_DIR}/proposal.md does not name`,
+    )
+    write(root, `${CHANGE_DIR}/proposal.md`, '```md\nmockups/review.html\n```\n')
+    expect(checkDesignMockups(root, NAME).problems.join('\n')).toContain(
+      `${CHANGE_DIR}/proposal.md does not name`,
+    )
+    write(root, `${CHANGE_DIR}/proposal.md`, '[mockup][id]\n\n[id]: mockups/review.html\n')
+    expect(checkDesignMockups(root, NAME).problems.join('\n')).toContain(
+      `${CHANGE_DIR}/proposal.md does not name`,
     )
   })
 
-  it('refuses a free note line instead of a numbered visual verification task', () => {
+  it('refuses a missing visual verification task', () => {
     const root = workspace()
     captured(root)
-    write(
-      root,
-      `openspec/changes/${NAME}/tasks.md`,
-      'Reference: mockups/README.md (430, 500, and 700 px).\n',
-    )
+    write(root, `${CHANGE_DIR}/tasks.md`, '- [ ] 1.1 Write the checklist.\n')
     expect(checkDesignMockups(root, NAME).problems.join('\n')).toContain(
       'no numbered visual verification task',
     )
   })
 
-  it('refuses a task that names widths other than the contract widths', () => {
-    const root = workspace()
-    captured(root)
-    write(
-      root,
-      `openspec/changes/${NAME}/tasks.md`,
-      '- [ ] 1.1 Compare the implementation with mockups/review.html at 390, 500, and 700 px.\n',
-    )
-    expect(checkDesignMockups(root, NAME).problems.join('\n')).toContain(
-      'no numbered visual verification task',
-    )
+  it('refuses tasks without the implementation word, however they name the copy', () => {
+    for (const task of [
+      'Compare the archived panel with mockups/review.html at 430, 500, and 700 px.',
+      'Compare running-state.png with mockups/review.html at 430, 500, and 700 px.',
+      'Compare the mockup with mockups/review.html at 430, 500, and 700 px.',
+    ]) {
+      const root = workspace()
+      captured(root)
+      write(root, `${CHANGE_DIR}/tasks.md`, `- [ ] 1.1 ${task}\n`)
+      expect(checkDesignMockups(root, NAME).problems.join('\n'), task).toContain(
+        'no numbered visual verification task',
+      )
+    }
   })
 
-  it('refuses a task without an explicit implementation comparison', () => {
+  it('requires all contract widths, including no-space, shared-unit, and four digits', () => {
     const root = workspace()
     captured(root)
     write(
       root,
-      `openspec/changes/${NAME}/tasks.md`,
-      '- [ ] 1.1 Write mockups/README.md at 430, 500, and 700 px.\n',
-    )
-    expect(checkDesignMockups(root, NAME).problems.join('\n')).toContain(
-      'no numbered visual verification task',
-    )
-  })
-
-  it('refuses a checklist with only headings and empty checkbox markers', () => {
-    const root = workspace()
-    captured(root)
-    write(
-      root,
-      `openspec/changes/${NAME}/mockups/README.md`,
-      '# Checklist\n\n## What is the contract\n\n- [ ]\n- [x]\n',
-    )
-    expect(checkDesignMockups(root, NAME).problems.join('\n')).toContain('no checklist item')
-  })
-
-  it('refuses a citation of a longer file name that only ends with the mockup name', () => {
-    const root = workspace()
-    captured(root)
-    write(
-      root,
-      `openspec/changes/${NAME}/proposal.md`,
-      'See mockups/previous-review.html for the earlier design.\n',
-    )
-    expect(checkDesignMockups(root, NAME).problems.join('\n')).toContain(
-      `openspec/changes/${NAME}/proposal.md does not cite`,
-    )
-  })
-
-  it('reads no-space, shared-unit, and four-digit widths', () => {
-    const root = workspace()
-    captured(root)
-    write(
-      root,
-      `openspec/changes/${NAME}/specs/dashboard/spec.md`,
+      `${CHANGE_DIR}/specs/dashboard/spec.md`,
       [
         '## ADDED Requirements',
         '',
@@ -580,255 +194,85 @@ describe('design mockup capture check', () => {
     )
     write(
       root,
-      `openspec/changes/${NAME}/tasks.md`,
-      '- [ ] 1.1 Compare the implementation with mockups/review.html at 430px, 500 and 1280 px in both themes.\n',
+      `${CHANGE_DIR}/tasks.md`,
+      '- [ ] 1.1 Compare the implementation with mockups/review.html at 430px, 500 and 1280 px.\n',
     )
     expect(checkDesignMockups(root, NAME).problems).toEqual([])
 
     write(
       root,
-      `openspec/changes/${NAME}/tasks.md`,
-      '- [ ] 1.1 Compare the implementation with mockups/review.html at 430px and 500 px in both themes.\n',
+      `${CHANGE_DIR}/tasks.md`,
+      '- [ ] 1.1 Compare the implementation with mockups/review.html at 430px and 500 px.\n',
     )
     expect(checkDesignMockups(root, NAME).problems.join('\n')).toContain(
       'no numbered visual verification task',
     )
   })
 
-  it('accepts an explicit "visually verify that the implementation matches the mockup" task', () => {
+  it('reads CRLF files', () => {
     const root = workspace()
     captured(root)
-    write(
-      root,
-      `openspec/changes/${NAME}/tasks.md`,
-      '- [ ] 1.1 Visually verify that the implementation matches mockups/review.html at 430, 500, and 700 px in both themes.\n',
-    )
-    expect(checkDesignMockups(root, NAME).problems).toEqual([])
-  })
-
-  it('accepts a compare-the-live-interface-with-the-mockup task', () => {
-    const root = workspace()
-    captured(root)
-    write(
-      root,
-      `openspec/changes/${NAME}/tasks.md`,
-      '- [ ] 1.1 Compare the live Dependencies tab with mockups/review.html at 430, 500, and 700 px in both themes.\n',
-    )
-    expect(checkDesignMockups(root, NAME).problems).toEqual([])
-  })
-
-  it('accepts a compare-the-live-implementation-against-the-mockup task', () => {
-    const root = workspace()
-    captured(root)
-    write(
-      root,
-      `openspec/changes/${NAME}/tasks.md`,
-      '- [ ] 1.1 Compare the live implementation against mockups/review.html at 430, 500, and 700 px in both themes.\n',
-    )
-    expect(checkDesignMockups(root, NAME).problems).toEqual([])
-  })
-
-  it('refuses a running-interface word supplied only by a mockup path', () => {
-    const root = workspace()
-    captured(root)
-    write(
-      root,
-      `openspec/changes/${NAME}/tasks.md`,
-      '- [ ] 1.1 Compare mockups/running-state.png with mockups/review.html at 430, 500, and 700 px in both themes.\n',
-    )
-    expect(checkDesignMockups(root, NAME).problems.join('\n')).toContain(
-      'no numbered visual verification task',
-    )
-  })
-
-  it('refuses a comparison of the archived panel instead of the implemented interface', () => {
-    const root = workspace()
-    captured(root)
-    write(
-      root,
-      `openspec/changes/${NAME}/tasks.md`,
-      '- [ ] 1.1 Compare the archived panel mockup with mockups/review.html at 430, 500, and 700 px to document changes between the two designs.\n',
-    )
-    expect(checkDesignMockups(root, NAME).problems.join('\n')).toContain(
-      'no numbered visual verification task',
-    )
-  })
-
-  it('refuses a task whose object is only the checklist', () => {
-    const root = workspace()
-    captured(root)
-    for (const task of [
-      '- [ ] 1.1 Verify that mockups/README.md lists 430, 500, and 700 px.\n',
-      '- [ ] 1.1 Compare the implementation with mockups/README.md at 430, 500, and 700 px.\n',
-      '- [ ] 1.1 Verify that the checklist at mockups/README.md has 430, 500, and 700 px.\n',
+    for (const path of [
+      `${CHANGE_DIR}/mockups/README.md`,
+      `${CHANGE_DIR}/proposal.md`,
+      `${CHANGE_DIR}/design.md`,
+      `${CHANGE_DIR}/specs/dashboard/spec.md`,
+      `${CHANGE_DIR}/tasks.md`,
     ]) {
-      write(root, `openspec/changes/${NAME}/tasks.md`, task)
-      expect(checkDesignMockups(root, NAME).problems.join('\n'), task).toContain(
-        'no numbered visual verification task',
+      writeFileSync(
+        join(root, path),
+        readFileSync(join(root, path), 'utf8').replaceAll('\n', '\r\n'),
       )
     }
-  })
-
-  it('reads a CRLF copy of the positive fixture', () => {
-    const root = workspace()
-    captured(root)
-    crlf(root)
     expect(checkDesignMockups(root, NAME).problems).toEqual([])
   })
 
-  it('accepts a design.md Visual contract when the change records skip_specs: true', () => {
-    const root = workspace()
-    capturedSkipSpecs(root)
-    expect(checkDesignMockups(root, NAME).problems).toEqual([])
-  })
-
-  it('accepts a skip_specs value with a trailing comment', () => {
-    const root = workspace()
-    capturedSkipSpecs(root)
-    write(root, `openspec/changes/${NAME}/.openspec.yaml`, 'skip_specs: true # visual-only\n')
-    expect(checkDesignMockups(root, NAME).problems).toEqual([])
-  })
-
-  it('does not read a skip_specs line inside a YAML text block', () => {
-    const root = workspace()
-    capturedSkipSpecs(root)
-    write(
-      root,
-      `openspec/changes/${NAME}/.openspec.yaml`,
-      'schema: spec-driven\nnotes: |\n  skip_specs: true\n',
-    )
-    expect(checkDesignMockups(root, NAME).problems.join('\n')).toContain(
-      'no Visual contract requirement citing',
-    )
-  })
-
-  it('refuses a skip_specs change whose design.md has no Visual contract', () => {
-    const root = workspace()
-    capturedSkipSpecs(root)
-    write(
-      root,
-      `openspec/changes/${NAME}/design.md`,
-      '# Design\n\nReference mockups/review.html.\n',
-    )
-    expect(checkDesignMockups(root, NAME).problems.join('\n')).toContain(
-      'design.md has no Visual contract section',
-    )
-  })
-
-  it('refuses a copy outside mockups/ or README.md as the copy', () => {
-    const external = workspace()
-    captured(external)
-    rmSync(join(external, '.dsh/workflows'), { recursive: true, force: true })
-    write(external, '.dsh/design/review.html', 'external-bytes')
-    write(
-      external,
-      `openspec/changes/${NAME}/mockups/README.md`,
-      '# Checklist\n\nSource: `.dsh/design/review.html`\nTracked copy: `.dsh/design/review.html`\n\n1. **Table.** Columns and groups match.\n',
-    )
-    expect(checkDesignMockups(external, NAME).problems.join('\n')).toContain(
-      'must be a distinct regular file inside',
-    )
-
-    const readmeCopy = workspace()
-    captured(readmeCopy)
-    rmSync(join(readmeCopy, '.dsh/workflows'), { recursive: true, force: true })
-    write(
-      readmeCopy,
-      `openspec/changes/${NAME}/mockups/README.md`,
-      '# Checklist\n\nSource: `.dsh/design/review.html`\nTracked copy: `mockups/README.md`\n\n1. **Table.** Columns and groups match.\n',
-    )
-    expect(checkDesignMockups(readmeCopy, NAME).problems.join('\n')).toContain(
-      'must be a distinct regular file inside',
-    )
-  })
-
-  it('uses a Markdown target before an inline-code label in Tracked copy', () => {
-    const root = workspace()
-    captured(root)
-    rmSync(join(root, '.dsh/workflows'), { recursive: true, force: true })
-    write(
-      root,
-      `openspec/changes/${NAME}/mockups/README.md`,
-      '# Checklist\n\nSource: `.dsh/design/review.html`\nTracked copy: [`review.html`](mockups/approved.html)\n\n1. **Table.** Columns and groups match.\n',
-    )
-    const problems = checkDesignMockups(root, NAME).problems.join('\n')
-    expect(problems).toContain('missing mockup copy')
-    expect(problems).toContain('approved.html')
-  })
-
-  it('resolves shortcut and collapsed reference links without trusting labels', () => {
-    const root = workspace()
-    captured(root)
-    const proposal = `openspec/changes/${NAME}/proposal.md`
-    for (const [usage, definition] of [
-      ['[mockups/review.html]', '[mockups/review.html]: mockups/review.html.bak'],
-      ['[mockup][]', '[mockup]: mockups/review.html.bak'],
-    ] as const) {
-      write(root, proposal, `${usage}\n\n${definition}\n`)
-      expect(checkDesignMockups(root, NAME).problems.join('\n'), usage).toContain(
-        `openspec/changes/${NAME}/proposal.md does not cite`,
-      )
-    }
-    for (const [usage, definition] of [
-      ['[mockup]', '[mockup]: mockups/review.html'],
-      ['[mockup][]', '[mockup]: mockups/review.html'],
-    ] as const) {
-      write(root, proposal, `${usage}\n\n${definition}\n`)
-      expect(checkDesignMockups(root, NAME).problems, usage).toEqual([])
+  it('accepts PNG and WebP tracked copies', () => {
+    for (const extension of ['png', 'webp']) {
+      const root = workspace()
+      captured(root, extension)
+      expect(checkDesignMockups(root, NAME).problems, extension).toEqual([])
     }
   })
 
-  it('resolves adjacent reference definitions and definitions after the tasks', () => {
+  it('accepts a fresh clone with the README machine line and copy but no draft', () => {
     const root = workspace()
     captured(root)
-    write(
-      root,
-      `openspec/changes/${NAME}/proposal.md`,
-      '[mockup][design]\n\n[design]: mockups/review.html\n[backup]: mockups/review.html.bak\n',
-    )
+    rmSync(join(root, '.dsh'), { recursive: true, force: true })
     expect(checkDesignMockups(root, NAME).problems).toEqual([])
+  })
+
+  it('accepts a design.md Visual contract under skip_specs: true', () => {
+    const root = workspace()
+    captured(root)
+    rmSync(join(root, `${CHANGE_DIR}/specs`), { recursive: true, force: true })
+    write(root, `${CHANGE_DIR}/.openspec.yaml`, 'skip_specs: true\n')
     write(
       root,
-      `openspec/changes/${NAME}/tasks.md`,
-      '- [ ] 1.1 Compare the implementation with [mockup][design] at 430, 500, and 700 px in both themes.\n\n[design]: mockups/review.html\n',
+      `${CHANGE_DIR}/design.md`,
+      [
+        '# Design',
+        '',
+        'Reference mockups/review.html.',
+        '',
+        '## Visual contract',
+        'The mockups/review.html is the contract; compare at 430, 500, and 700 px.',
+        '',
+      ].join('\n'),
     )
     expect(checkDesignMockups(root, NAME).problems).toEqual([])
   })
 
-  it('strips matching outer quotes from a recorded copy value', () => {
+  it('refuses a missing checklist item in the README', () => {
     const root = workspace()
     captured(root)
-    rmSync(join(root, '.dsh/workflows'), { recursive: true, force: true })
+    const readme = readFileSync(join(root, `${CHANGE_DIR}/mockups/README.md`), 'utf8')
     write(
       root,
-      `openspec/changes/${NAME}/mockups/README.md`,
-      '# Checklist\n\nSource: `.dsh/design/review.html`\nTracked copy: "mockups/review.html"\n\n1. **Table.** Columns and groups match.\n',
+      `${CHANGE_DIR}/mockups/README.md`,
+      readme.replace('1. **Table.** Columns and groups match.', ''),
     )
-    expect(checkDesignMockups(root, NAME).problems).toEqual([])
-  })
-
-  it('keeps a Markdown link label as the interface description', () => {
-    const root = workspace()
-    captured(root)
-    write(
-      root,
-      `openspec/changes/${NAME}/tasks.md`,
-      '- [ ] 1.1 Compare [live implementation](http://localhost:3000) with mockups/review.html at 430, 500, and 700 px in both themes.\n',
-    )
-    expect(checkDesignMockups(root, NAME).problems).toEqual([])
-  })
-
-  it('refuses a bare media filename as the interface marker', () => {
-    const root = workspace()
-    captured(root)
-    write(
-      root,
-      `openspec/changes/${NAME}/tasks.md`,
-      '- [ ] 1.1 Compare running-state.png with mockups/review.html at 430, 500, and 700 px in both themes.\n',
-    )
-    expect(checkDesignMockups(root, NAME).problems.join('\n')).toContain(
-      'no numbered visual verification task',
-    )
+    expect(checkDesignMockups(root, NAME).problems.join('\n')).toContain('no checklist item')
   })
 
   it('refuses a non-kebab-case change name', () => {
