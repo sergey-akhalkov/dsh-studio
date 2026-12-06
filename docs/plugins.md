@@ -1084,13 +1084,15 @@ decides whether a capture is required: a path must have the tracked
 `openspec/changes/<name>/mockups/README.md` machine lines `mockup: mockups/<tracked file>` (required) and
 `source: <original path>` (optional), while `mockup: none` passes without a copy. Each machine line is exactly one
 plain path or one inline-code path; a composite or link value is rejected. The check requires that copy to be a
-regular non-empty file inside the change's `mockups/` directory, never `README.md`; when the source is readable
-its SHA-256 must match. Citations are plain or inline-code paths (`mockups/<file>` or `mockups/README.md`; inline
-code may contain spaces), or an inline Markdown link whose target is exactly that copy or checklist path, one in
-`proposal.md`, `design.md`, `tasks.md`, and the Visual contract — normally the delta-spec Visual contract, and
-the `design.md` Visual contract instead when the change records `skip_specs: true`. A link label, a reference-style
-definition, and fenced code are never citations. The numbered visual task must name the exact copy path, contain
-`implementation`/`implemented` as plain prose, and use `compare … with|against` or `verify … matches`; it also
+regular non-empty file inside the change's `mockups/` directory, never `README.md`; the readable draft original or
+`source:` path supplies the SHA-256 that the copy must match. Citations are plain or inline-code paths
+(`mockups/<file>` or `mockups/README.md`; inline code may contain spaces), or an inline Markdown link whose target,
+resolved relative to the containing document, is exactly that copy or checklist path, one in `proposal.md`,
+`design.md`, `tasks.md`, and the Visual contract — normally the delta-spec Visual contract, and the `design.md`
+Visual contract instead when the change records `skip_specs: true`. Link labels, link titles, reference-style
+definitions, fenced code, HTML comments, and code spans containing link syntax are never citations. The numbered
+visual task binds the implementation and the exact copy path in one comparison
+(`compare … with|against` or `verify … matches`), counts `implementation`/`implemented` only as plain prose, and
 names all widths from the contract. A change without `mockups/README.md` passes only when no mockup is recorded.
 The spec step's evidence requires `pnpm design:mockups:check <name>` for every change. The definition keeps its
 seven steps and its review-executor-owned `spec-review` step.

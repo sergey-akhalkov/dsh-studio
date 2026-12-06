@@ -121,6 +121,43 @@ describe('strict mockup capture contract', () => {
     expect(main([NAME], orphan)).toBe(1)
   })
 
+  it('fails a malformed draft mockup value instead of reporting no mockup', () => {
+    for (const value of [
+      '.dsh/design/panel [approved].html',
+      '[approved](.dsh/design/review.html)',
+    ]) {
+      const root = workspace()
+      draft(root, value)
+      const result = checkDesignMockups(root, NAME)
+      expect(result.recorded, value).not.toBeNull()
+      expect(result.problems.join('\n'), value).toContain('is malformed')
+      expect(main([NAME], root), value).toBe(1)
+    }
+  })
+
+  it('compares the full draft path, not only the same file name', () => {
+    const root = workspace()
+    captured(root)
+    draft(root, '.dsh/design/revised/review.html')
+    write(root, '.dsh/design/review.html', 'original-bytes')
+    write(root, '.dsh/design/revised/review.html', 'mockup-bytes-html')
+    const problems = checkDesignMockups(root, NAME).problems.join('\n')
+    expect(problems).toContain('does not identify the draft-approved')
+  })
+
+  it('uses a readable draft original when source: is absent', () => {
+    const root = workspace()
+    captured(root)
+    write(
+      root,
+      `${CHANGE_DIR}/mockups/README.md`,
+      '# Checklist\n\nmockup: mockups/review.html\n\n1. **Table.** Columns and groups match.\n',
+    )
+    draft(root, '.dsh/design/review.html')
+    write(root, '.dsh/design/review.html', 'mockup-bytes-html')
+    expect(checkDesignMockups(root, NAME).problems).toEqual([])
+  })
+
   it('refuses a missing copy and an empty copy', () => {
     const missing = workspace()
     captured(missing)
@@ -298,6 +335,70 @@ describe('strict mockup capture contract', () => {
       `${CHANGE_DIR}/tasks.md`,
       `- [ ] 1.1 Compare the implementation with \`${copy}\` at 430, 500, and 700 px in both themes.\n`,
     )
+    expect(checkDesignMockups(root, NAME).problems).toEqual([])
+  })
+
+  it('refuses an opens-and-matches task that only mentions implementation later', () => {
+    const root = workspace()
+    captured(root)
+    write(
+      root,
+      `${CHANGE_DIR}/tasks.md`,
+      '- [ ] 1.1 Verify that mockups/review.html opens and matches the archived screenshot at 430, 500, and 700 px before starting implementation.\n',
+    )
+    expect(checkDesignMockups(root, NAME).problems.join('\n')).toContain(
+      'no numbered visual verification task',
+    )
+  })
+
+  it('resolves spec link targets against the spec directory', () => {
+    const root = workspace()
+    captured(root)
+    const specPath = `${CHANGE_DIR}/specs/dashboard/spec.md`
+    write(
+      root,
+      specPath,
+      [
+        '## ADDED Requirements',
+        '',
+        '### Requirement: Visual contract',
+        'The [reference](mockups/review.html) is the visual contract; compare at 430, 500, and 700 px.',
+        '',
+      ].join('\n'),
+    )
+    expect(checkDesignMockups(root, NAME).problems.join('\n')).toContain('no Visual contract')
+    write(
+      root,
+      specPath,
+      [
+        '## ADDED Requirements',
+        '',
+        '### Requirement: Visual contract',
+        'The [reference](../../mockups/review.html) is the visual contract; compare at 430, 500, and 700 px.',
+        '',
+      ].join('\n'),
+    )
+    expect(checkDesignMockups(root, NAME).problems).toEqual([])
+  })
+
+  it('ignores HTML comments and code-style link examples as citations', () => {
+    for (const citation of [
+      '<!-- TODO [mockup](mockups/review.html) -->',
+      '`[mockup](mockups/review.html)`',
+    ]) {
+      const root = workspace()
+      captured(root)
+      write(root, `${CHANGE_DIR}/proposal.md`, `${citation}\n`)
+      expect(checkDesignMockups(root, NAME).problems.join('\n'), citation).toContain(
+        `${CHANGE_DIR}/proposal.md does not name`,
+      )
+    }
+  })
+
+  it('accepts an inline link with a quoted title', () => {
+    const root = workspace()
+    captured(root)
+    write(root, `${CHANGE_DIR}/proposal.md`, '[reference](mockups/review.html "Approved")\n')
     expect(checkDesignMockups(root, NAME).problems).toEqual([])
   })
 
