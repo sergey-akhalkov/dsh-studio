@@ -49,7 +49,7 @@
 - [x] 7.2 Run `pnpm validate:repo`, `pnpm validate:composition`, `pnpm design:mockups:check redesign-dependencies-panel`, and `openspec validate redesign-dependencies-panel --strict`; verify all exit zero.
 - [x] 7.3 Run `pnpm exec vitest run packages/plugin-dependencies`, the typecheck, and lint for the touched packages; verify the plugin suite, the typecheck, and Biome pass.
 - [ ] 7.4 In the Web dev host, verify the guide card and command open the tab, the default selection, the Environment disclosure, the prompt append and Copy at 430 and 700 px, the no-session reason, and keyboard-only operation; verify the 1:1 checklist in `mockups/README.md`.
-- [ ] 7.5 Run the full `pnpm check` and `git diff --exit-code` after the build; verify the gate is green or triage every failure as a flake or an owned defect.
+- [x] 7.5 Run the full `pnpm check` and `git diff --exit-code` after the build; verify the gate is green or triage every failure as a flake or an owned defect.
 
 ## Workflow follow-up
 
