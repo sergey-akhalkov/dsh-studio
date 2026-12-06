@@ -306,6 +306,79 @@ describe('outbound queue', () => {
     expect(at).toBe(7000)
   })
 
+  it('honors a cooldown extended while a wait wakes', async () => {
+    const clock = new FakeClock()
+    const telegram = new FakeTelegram()
+    telegram.now = clock.now
+    let extended = false
+    let outbox: Outbox
+    const sleep = async (ms: number): Promise<void> => {
+      clock.time += ms
+      if (!extended) {
+        extended = true
+        outbox.deferGroup(5000)
+      }
+    }
+    outbox = new Outbox({
+      client: telegram,
+      chatId: -100,
+      minIntervalMs: 0,
+      now: clock.now,
+      sleep,
+    })
+    outbox.deferGroup(7000)
+    await outbox.send(1, 'after extension')
+    expect(telegram.sent[0]?.at).toBe(12000)
+  })
+
+  it('honors a cooldown extended while a rename waits', async () => {
+    const clock = new FakeClock()
+    const telegram = new FakeTelegram()
+    telegram.now = clock.now
+    let extended = false
+    let outbox: Outbox
+    const sleep = async (ms: number): Promise<void> => {
+      clock.time += ms
+      if (!extended) {
+        extended = true
+        outbox.deferGroup(5000)
+      }
+    }
+    outbox = new Outbox({
+      client: telegram,
+      chatId: -100,
+      minIntervalMs: 0,
+      now: clock.now,
+      sleep,
+    })
+    outbox.deferGroup(7000)
+    outbox.editTopicName(10, '💤 renamed')
+    await outbox.idle()
+    expect(telegram.trace.find((entry) => entry.kind === 'topic-edit')?.at).toBe(12000)
+  })
+
+  it('does not hold a slot for a send refused during the cooldown wait', async () => {
+    let enabled = true
+    const clock = new FakeClock()
+    const telegram = new FakeTelegram()
+    telegram.now = clock.now
+    const outbox = new Outbox({
+      client: telegram,
+      chatId: -100,
+      minIntervalMs: 3000,
+      now: clock.now,
+      sleep: async (ms) => {
+        enabled = false
+        clock.time += ms
+      },
+      isEnabled: () => enabled,
+    })
+    outbox.deferGroup(7000)
+    void outbox.send(1, 'session text').catch(() => undefined)
+    await outbox.send(1, 'suspension notice', { force: true })
+    expect(telegram.sent.map((message) => message.at)).toEqual([7000])
+  })
+
   it('refuses a retry when delivery closes during its cooldown wait', async () => {
     let enabled = true
     const clock = new FakeClock()

@@ -34,8 +34,9 @@ themselves.
 
 #### Scenario: An interactive reply jumps the queue
 
-- **WHEN** a command outcome is queued behind streamed assistant text
-- **THEN** the outcome takes the next message slot and assistant text follows
+- **WHEN** a command outcome is queued while streamed assistant text waits
+- **THEN** the outcome takes the first free message slot ahead of that text; a job already holding
+  its slot keeps it
 
 #### Scenario: Interactive replies keep their arrival order
 

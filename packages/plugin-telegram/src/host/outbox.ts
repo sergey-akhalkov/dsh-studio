@@ -232,20 +232,11 @@ export class Outbox {
    * active `retry_after` deadline. Only the request start is serialized; a slow
    * response does not block the queue, so a stalled creation cannot stall sends.
    */
-  /**
-   * Wait out an active 429, then let the caller run its permission checks in the
-   * same synchronous segment as the request it guards.
-   */
   async runCreate<T>(start: () => Promise<T>, repair = false): Promise<T> {
     let pending: Promise<T> | undefined
     const begin = async (): Promise<void> => {
       await this.gate(false)
-      const cooldown = this.cooldownWait()
-      if (cooldown !== undefined) await cooldown
-      if (!this.isEnabled()) {
-        throw new TelegramError('suspended', 'delivery is suspended')
-      }
-      pending = start()
+      pending = this.whenAllowed(start)
     }
     if (repair && this.inJob > 0) {
       await begin()
@@ -259,16 +250,19 @@ export class Outbox {
     return await request
   }
 
-  /** A pending 429 wait, or undefined when no cooldown is active. */
-  private cooldownWait(): Promise<void> | undefined {
-    return this.cooldownUntil - this.now() > 0 ? this.sleepCooldown() : undefined
-  }
-
-  private async sleepCooldown(): Promise<void> {
+  /**
+   * Run a guarded client request only when the current segment is past every
+   * `retry_after`; the guard and the request share one synchronous segment, so a
+   * deadline published by another handler cannot slip in between.
+   */
+  private async whenAllowed<T>(guarded: () => T | Promise<T>): Promise<T> {
     for (;;) {
       const wait = this.cooldownUntil - this.now()
-      if (wait <= 0) return
-      await this.sleep(wait)
+      if (wait > 0) {
+        await this.sleep(wait)
+        continue
+      }
+      return await guarded()
     }
   }
 
@@ -492,16 +486,16 @@ export class Outbox {
     const force = options.force === true
     return this.enqueue(
       async () => {
-        const cooldown = this.cooldownWait()
-        if (cooldown !== undefined) await cooldown
-        if (this.closed || generation !== this.generation) return false
-        if (options.shouldRun !== undefined && !options.shouldRun()) return false
-        if (!force && !this.isEnabled()) {
-          throw new TelegramError('suspended', 'delivery is suspended')
-        }
         try {
-          return await this.client.editMessageText(this.chatId, messageId, trimmed, {
-            ...(options.replyMarkup === undefined ? {} : { replyMarkup: options.replyMarkup }),
+          return await this.whenAllowed(() => {
+            if (this.closed || generation !== this.generation) return false
+            if (options.shouldRun !== undefined && !options.shouldRun()) return false
+            if (!force && !this.isEnabled()) {
+              throw new TelegramError('suspended', 'delivery is suspended')
+            }
+            return this.client.editMessageText(this.chatId, messageId, trimmed, {
+              ...(options.replyMarkup === undefined ? {} : { replyMarkup: options.replyMarkup }),
+            })
           })
         } catch (error) {
           this.applyFailurePolicy(error)
@@ -574,7 +568,12 @@ export class Outbox {
             }
             const name = next.name
             try {
-              await this.client.editForumTopic(this.chatId, target, name)
+              await this.whenAllowed(() => {
+                if (this.closed || generation !== this.generation || !this.isEnabled()) {
+                  throw new TelegramError('suspended', 'delivery is suspended')
+                }
+                return this.client.editForumTopic(this.chatId, target, name)
+              })
               // The callback belongs to the name that actually reached Telegram.
               next.onSuccess?.()
             } catch (error) {
@@ -748,14 +747,14 @@ export class Outbox {
     void this.enqueue(
       async () => {
         try {
-          const cooldown = this.cooldownWait()
-          if (cooldown !== undefined) await cooldown
-          // The turn may have ended, a replacement moved it, or the host unloaded.
-          if (this.closed || epoch !== this.typingEpoch || !isActive()) return
-          if (!this.isEnabled()) return
-          const target = resolveThread()
-          if (target === undefined) return
-          await this.client.sendChatAction(this.chatId, target)
+          await this.whenAllowed(() => {
+            // The turn may have ended, a replacement moved it, or the host unloaded.
+            if (this.closed || epoch !== this.typingEpoch || !isActive()) return
+            if (!this.isEnabled()) return
+            const target = resolveThread()
+            if (target === undefined) return
+            return this.client.sendChatAction(this.chatId, target)
+          })
         } catch (error) {
           this.report(error, 'typing action')
         } finally {
@@ -861,16 +860,19 @@ export class Outbox {
     }
   }
 
-  /** Wait for the shared cooldown and, for a message job, reserve its group slot. */
+  /**
+   * Wait out the group deadlines without holding a slot. The send guard reserves
+   * the slot after its permission checks, immediately before the request, so a
+   * refused send never delays the next message.
+   */
   private async gate(charged = true): Promise<void> {
     for (;;) {
       const until = Math.max(this.cooldownUntil, charged ? this.nextAllowedAt : 0)
       const wait = until - this.now()
-      if (wait <= 0) break
+      if (wait <= 0) return
       // A sleep can wake early or a retry_after can move the deadline; recompute.
       await this.sleep(wait)
     }
-    if (charged) this.nextAllowedAt = this.now() + this.minIntervalMs
   }
 
   /** Trim the visible text for a single-message send, rendering markup before the cap. */
@@ -926,38 +928,39 @@ export class Outbox {
     let parseFallback = false
     for (;;) {
       if (attempts > 0) await this.gate()
-      const cooldown = this.cooldownWait()
-      if (cooldown !== undefined) {
-        await cooldown
-        // The message starts now, so the next group slot follows its real start.
-        this.nextAllowedAt = Math.max(this.nextAllowedAt, this.now() + this.minIntervalMs)
-      }
       attempts += 1
-      // A retry that finds the mapping inactive must not mask a suspension that
-      // happened during its wait: the retained copy is refused, not replayed.
-      if (epoch !== undefined && this.deliveryEpoch?.() !== epoch) {
-        throw new TelegramError('suspended', 'delivery was suspended during the multipart delivery')
-      }
-      // The mapping can be archived or replaced while a retry waits.
-      if (revalidate !== undefined) {
-        const current = revalidate()
-        if (current === undefined) return undefined
-        threadId = current
-      }
-      if (shouldRun !== undefined && !shouldRun()) {
-        throw new TelegramError('suspended', 'the actionable copy is no longer current')
-      }
-      if (this.closed || generation !== this.generation) {
-        throw new TelegramError('suspended', 'the group binding changed; the send was dropped')
-      }
-      if (!force && !this.isEnabled()) {
-        throw new TelegramError('suspended', 'delivery is suspended')
-      }
       try {
-        return await this.client.sendMessage(this.chatId, text, {
-          ...(threadId === undefined ? {} : { threadId }),
-          ...(markup === undefined ? {} : { replyMarkup: markup }),
-          ...(htmlMode ? { parseMode: 'HTML' as const } : {}),
+        return await this.whenAllowed(() => {
+          // A retry that finds the mapping inactive must not mask a suspension that
+          // happened during its wait: the retained copy is refused, not replayed.
+          if (epoch !== undefined && this.deliveryEpoch?.() !== epoch) {
+            throw new TelegramError(
+              'suspended',
+              'delivery was suspended during the multipart delivery',
+            )
+          }
+          // The mapping can be archived or replaced while a retry waits.
+          if (revalidate !== undefined) {
+            const current = revalidate()
+            if (current === undefined) return undefined
+            threadId = current
+          }
+          if (shouldRun !== undefined && !shouldRun()) {
+            throw new TelegramError('suspended', 'the actionable copy is no longer current')
+          }
+          if (this.closed || generation !== this.generation) {
+            throw new TelegramError('suspended', 'the group binding changed; the send was dropped')
+          }
+          if (!force && !this.isEnabled()) {
+            throw new TelegramError('suspended', 'delivery is suspended')
+          }
+          // The message starts now, so the next slot follows its real start.
+          this.nextAllowedAt = Math.max(this.nextAllowedAt, this.now() + this.minIntervalMs)
+          return this.client.sendMessage(this.chatId, text, {
+            ...(threadId === undefined ? {} : { threadId }),
+            ...(markup === undefined ? {} : { replyMarkup: markup }),
+            ...(htmlMode ? { parseMode: 'HTML' as const } : {}),
+          })
         })
       } catch (error) {
         if (htmlMode && !parseFallback && isParseEntitiesError(error)) {

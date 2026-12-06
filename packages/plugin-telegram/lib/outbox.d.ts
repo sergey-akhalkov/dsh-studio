@@ -101,14 +101,13 @@ export declare class Outbox {
      * active `retry_after` deadline. Only the request start is serialized; a slow
      * response does not block the queue, so a stalled creation cannot stall sends.
      */
-    /**
-     * Wait out an active 429, then let the caller run its permission checks in the
-     * same synchronous segment as the request it guards.
-     */
     runCreate<T>(start: () => Promise<T>, repair?: boolean): Promise<T>;
-    /** A pending 429 wait, or undefined when no cooldown is active. */
-    private cooldownWait;
-    private sleepCooldown;
+    /**
+     * Run a guarded client request only when the current segment is past every
+     * `retry_after`; the guard and the request share one synchronous segment, so a
+     * deadline published by another handler cannot slip in between.
+     */
+    private whenAllowed;
     /** Send one new message, trimming it to the configured cap. */
     send(threadId: number | undefined, text: string, options?: {
         readonly replyMarkup?: InlineKeyboard | null;
@@ -196,7 +195,11 @@ export declare class Outbox {
     idle(): Promise<void>;
     private enqueue;
     private pump;
-    /** Wait for the shared cooldown and, for a message job, reserve its group slot. */
+    /**
+     * Wait out the group deadlines without holding a slot. The send guard reserves
+     * the slot after its permission checks, immediately before the request, so a
+     * refused send never delays the next message.
+     */
     private gate;
     /** Trim the visible text for a single-message send, rendering markup before the cap. */
     private prepare;
