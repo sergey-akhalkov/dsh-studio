@@ -306,6 +306,27 @@ describe('outbound queue', () => {
     expect(at).toBe(7000)
   })
 
+  it('refuses a retry when delivery closes during its cooldown wait', async () => {
+    let enabled = true
+    const clock = new FakeClock()
+    const telegram = new FakeTelegram()
+    telegram.now = clock.now
+    telegram.sendErrors.push(new TelegramError('rate-limited', 'limited', 7000))
+    const outbox = new Outbox({
+      client: telegram,
+      chatId: -100,
+      minIntervalMs: 0,
+      now: clock.now,
+      sleep: async (ms) => {
+        enabled = false
+        clock.time += ms
+      },
+      isEnabled: () => enabled,
+    })
+    await expect(outbox.send(1, 'session text')).rejects.toMatchObject({ code: 'suspended' })
+    expect(telegram.sent).toHaveLength(0)
+  })
+
   it('rechecks the cooldown just before a topic request starts', async () => {
     const { outbox, clock } = makeOutbox(0)
     const pending = outbox.runCreate(async () => clock.time)
