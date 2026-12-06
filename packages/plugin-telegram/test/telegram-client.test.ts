@@ -119,8 +119,7 @@ describe('Telegram client over a local fake server', () => {
     ]
     await expect(client.setMyCommands(commands, -100)).resolves.toBe(true)
     const call = good.calls.find((entry) => entry.method === 'setMyCommands')
-    expect(call?.body.commands).toEqual(commands)
-    expect(call?.body.scope).toEqual({ type: 'chat', chat_id: -100 })
+    expect(call?.body).toEqual({ commands, scope: { type: 'chat', chat_id: -100 } })
 
     const bad = await startServer((_method, _body, response) => {
       reply(response, 200, { ok: true, result: {} })
