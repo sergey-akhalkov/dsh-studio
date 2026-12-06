@@ -131,6 +131,29 @@ describe('design mockup capture check', () => {
     expect(result.problems.join('\n')).toContain('copy .dsh/design/review.html')
   })
 
+  it('reports a missing checklist when only the tracked file remains', () => {
+    const root = workspace()
+    captured(root)
+    rmSync(join(root, '.dsh'), { recursive: true, force: true })
+    rmSync(join(root, `openspec/changes/${NAME}/mockups/README.md`))
+    const result = checkDesignMockups(root, NAME)
+    expect(result.recorded).not.toBeNull()
+    expect(result.problems.join('\n')).toContain('README.md')
+  })
+
+  it('rejects a stale tracked copy when the draft names a newer approved mockup', () => {
+    const root = workspace()
+    captured(root)
+    write(
+      root,
+      `.dsh/workflows/drafts/${NAME}/interface.md`,
+      '# Interface\n\nmockup: .dsh/design/newer.html\n',
+    )
+    write(root, '.dsh/design/newer.html', '<html>newer approval</html>\n')
+    const problems = checkDesignMockups(root, NAME).problems.join('\n')
+    expect(problems).toContain('differs from .dsh/design/newer.html')
+  })
+
   it('finds the tracked copy the README records without an interface draft', () => {
     const root = workspace()
     captured(root)
@@ -210,6 +233,55 @@ describe('design mockup capture check', () => {
         'The [mockup](../../mockups/review.html) is the visual contract; compare at 430, 500, and 700 px.',
         '',
       ].join('\n'),
+    )
+    expect(checkDesignMockups(root, NAME).problems).toEqual([])
+  })
+
+  it('refuses a citation with a suffix after the mockup extension', () => {
+    const root = workspace()
+    captured(root)
+    for (const reference of [
+      'mockups/review.html.bak',
+      'mockups/review.html.png',
+      '../../mockups/review.html.bak',
+    ]) {
+      write(root, `openspec/changes/${NAME}/proposal.md`, `See ${reference}.\n`)
+      expect(checkDesignMockups(root, NAME).problems.join('\n'), reference).toContain(
+        `openspec/changes/${NAME}/proposal.md does not cite`,
+      )
+    }
+  })
+
+  it('supports a recorded PNG mockup with an identical tracked copy', () => {
+    const root = workspace()
+    captured(root)
+    rmSync(join(root, '.dsh/workflows'), { recursive: true, force: true })
+    rmSync(join(root, `openspec/changes/${NAME}/mockups/review.html`))
+    write(root, `.dsh/design/review.png`, 'png-bytes')
+    write(root, `openspec/changes/${NAME}/mockups/review.png`, 'png-bytes')
+    write(
+      root,
+      `openspec/changes/${NAME}/mockups/README.md`,
+      '# Checklist\n\nSource: `.dsh/design/review.png`\n\n1. **Table.** Columns and groups match.\n',
+    )
+    for (const artifact of ['proposal.md', 'design.md']) {
+      write(root, `openspec/changes/${NAME}/${artifact}`, 'See mockups/review.png.\n')
+    }
+    write(
+      root,
+      `openspec/changes/${NAME}/specs/dashboard/spec.md`,
+      [
+        '## ADDED Requirements',
+        '',
+        '### Requirement: Visual contract',
+        'The mockups/review.png is the visual contract; compare at 430, 500, and 700 px.',
+        '',
+      ].join('\n'),
+    )
+    write(
+      root,
+      `openspec/changes/${NAME}/tasks.md`,
+      '- [ ] 1.1 Compare the implementation with mockups/review.png at 430, 500, and 700 px in both themes.\n',
     )
     expect(checkDesignMockups(root, NAME).problems).toEqual([])
   })
@@ -377,6 +449,30 @@ describe('design mockup capture check', () => {
       '- [ ] 1.1 Compare the live Dependencies tab with mockups/review.html at 430, 500, and 700 px in both themes.\n',
     )
     expect(checkDesignMockups(root, NAME).problems).toEqual([])
+  })
+
+  it('accepts a compare-the-live-implementation-against-the-mockup task', () => {
+    const root = workspace()
+    captured(root)
+    write(
+      root,
+      `openspec/changes/${NAME}/tasks.md`,
+      '- [ ] 1.1 Compare the live implementation against mockups/review.html at 430, 500, and 700 px in both themes.\n',
+    )
+    expect(checkDesignMockups(root, NAME).problems).toEqual([])
+  })
+
+  it('refuses a comparison of the archived mockup instead of the implemented interface', () => {
+    const root = workspace()
+    captured(root)
+    write(
+      root,
+      `openspec/changes/${NAME}/tasks.md`,
+      '- [ ] 1.1 Compare the archived mockup with mockups/review.html at 430, 500, and 700 px to document changes between designs.\n',
+    )
+    expect(checkDesignMockups(root, NAME).problems.join('\n')).toContain(
+      'no numbered visual verification task',
+    )
   })
 
   it('refuses a task whose object is only the checklist', () => {
