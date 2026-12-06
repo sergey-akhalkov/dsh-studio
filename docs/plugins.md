@@ -1080,12 +1080,13 @@ and the plugin never writes `.dsh/workflows/`.
 
 The intake also captures an owner-approved design mockup. The interface draft records `mockup: <path>`
 or `mockup: none`; a recorded mockup is copied into `openspec/changes/<name>/mockups/`, gets a
-`mockups/README.md` 1:1 comparison checklist, is cited in the proposal, design, tasks, and the
-delta-spec Visual contract (or the `design.md` Visual contract when the change records `skip_specs:
-true`), and is checked by `pnpm design:mockups:check <name>`. The check passes a change that records no
-mockup without requiring a copy, and refuses a recorded mockup whose copy, checklist, citations, or
-visual verification task is missing. The definition keeps its seven steps and its
-review-executor-owned `spec-review` step.
+`mockups/README.md` 1:1 comparison checklist, is cited in the proposal, design, and tasks, and in a
+Visual contract: normally the delta-spec Visual contract, but the `design.md` Visual contract instead
+when the change records `skip_specs: true`. The spec step's evidence requires
+`pnpm design:mockups:check <name>` for every change; a change that records no mockup passes the check
+without a copy, and a recorded mockup whose copy, checklist, citations, or visual verification task is
+missing is refused. The definition keeps its seven steps and its review-executor-owned `spec-review`
+step.
 
 The validator is the repository script, not a tool the plugin installs, and the spec step's evidence
 still requires a `pnpm design:mockups:check <name>` result. A project that installs the plugin without

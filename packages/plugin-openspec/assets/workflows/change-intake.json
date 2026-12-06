@@ -76,7 +76,7 @@
       "id": "spec",
       "title": "Write the spec set",
       "executor": "main",
-      "prompt": "Write proposal.md, design.md, and tasks.md for the change. Either write at least one specs/<capability>/spec.md delta, or, when the change changes no specified behavior, set skip_specs: true in .openspec.yaml and write no spec files. When the interface draft records `mockup: <path>`, copy it into openspec/changes/{name}/mockups/, add a mockups/README.md 1:1 comparison checklist, cite it in proposal.md, design.md, tasks.md, and the delta spec Visual contract (or the design.md Visual contract when the change records skip_specs: true), add a visual verification task, and run `pnpm design:mockups:check {name}`. Then run openspec validate {name} --strict.",
+      "prompt": "Write proposal.md, design.md, and tasks.md for the change. Either write at least one specs/<capability>/spec.md delta, or, when the change changes no specified behavior, set skip_specs: true in .openspec.yaml and write no spec files. Run `pnpm design:mockups:check {name}` for the step evidence after writing the spec set. When the interface draft records `mockup: <path>`, copy it into openspec/changes/{name}/mockups/, add a mockups/README.md 1:1 comparison checklist, cite it in proposal.md, design.md, tasks.md, and the delta spec Visual contract (or the design.md Visual contract when the change records skip_specs: true), and add a visual verification task. Then run openspec validate {name} --strict.",
       "evidence": {
         "kind": "all",
         "items": [
