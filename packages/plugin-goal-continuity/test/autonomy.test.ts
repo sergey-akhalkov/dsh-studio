@@ -1367,7 +1367,7 @@ describe('decision outcomes in continuation', () => {
     expect(countCalls(harness, 'resume')).toBe(1)
   })
 
-  it('releases a named user decision on a direct answer but not on a status query', async () => {
+  it('does not release a named user decision on a free-text answer or a status query', async () => {
     const answered = createHarness()
     setGoal(answered, { activation: 'disarmed' })
     const answerGoal = answered.goals.goal
@@ -1385,14 +1385,15 @@ describe('decision outcomes in continuation', () => {
     turnEnd(answered, COMPLETED, 2)
     answered.emitStatus('idle')
     await answered.flush()
-    expect(countCalls(answered, 'resume')).toBe(1)
+    // A free-text direct message is not a user-question-reply: the hold stays.
+    expect(countCalls(answered, 'resume')).toBe(0)
     let answeredPresent = true
     try {
       readRecord(answered, 'withholding.json')
     } catch {
       answeredPresent = false
     }
-    expect(answeredPresent).toBe(false)
+    expect(answeredPresent).toBe(true)
 
     const asked = createHarness()
     setGoal(asked, { activation: 'disarmed' })

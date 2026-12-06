@@ -104,11 +104,19 @@ function grantFile(workspace: string): string {
   return join(workspace, '.dsh', 'goal-continuity', 'grants.json')
 }
 
-function writeGrant(workspace: string, scope = 'the stand fixture'): void {
+function writeGrant(workspace: string, resource = 'context'): void {
   mkdirSync(join(workspace, '.dsh', 'goal-continuity'), { recursive: true })
   writeFileSync(
     grantFile(workspace),
-    `${JSON.stringify([{ date: '2026-01-01', scope }])}\n`,
+    `${JSON.stringify([
+      {
+        date: '2026-01-01',
+        question: 'Which context?',
+        option: DEFAULT_LABEL,
+        resource,
+        action: 'restore the stand fixture after each test',
+      },
+    ])}\n`,
     'utf8',
   )
 }
@@ -746,7 +754,9 @@ describe('section-1 review fixes', () => {
         `${JSON.stringify([
           {
             date: '2026-01-01',
-            scope: 'the stand fixture',
+            question: 'Which context?',
+            option: DEFAULT_LABEL,
+            resource: 'context',
             action: 'restore the stand mode',
             filler: 'x'.repeat(4200),
             tail,
@@ -949,7 +959,7 @@ describe('section-1 review fixes', () => {
     }
   })
 
-  it('revalidates a grant supplied only by workspace instructions', async () => {
+  it('withholds a granted default supplied only by workspace instructions', async () => {
     const { harness, cleanup } = await BlockReviewHarness.create(
       { respond: () => operational('granted') },
       { assumptionPolicy: 'reversible' },
@@ -964,11 +974,9 @@ describe('section-1 review fixes', () => {
       const gate = await harness.question(ASK)
       harness.dispatchQuestion(gate.callId, { pending: true, callId: gate.callId })
       const result = await harness.checkpoint(CONTINUE)
-      expect(result.text).toContain('decisions: 1')
-      const record = JSON.parse(
-        readFileSync(assumptionPath(harness.workspace, harness.session.id, gate.callId), 'utf8'),
-      ) as { policyBasis?: string }
-      expect(record.policyBasis).toContain('resource: granted')
+      // Prose is reviewer context, never a structured grant.
+      expect(result.text).toContain('decisions: 0')
+      expect(exists(assumptionPath(harness.workspace, harness.session.id, gate.callId))).toBe(false)
     } finally {
       await cleanup()
     }
@@ -1040,7 +1048,7 @@ describe('section-1 review fixes', () => {
     }
   })
 
-  it('discovers a late answer after restart from its durable assumption record', async () => {
+  it('does not carry a previous turn answer across a restart; a fresh reply does', async () => {
     const created = await BlockReviewHarness.create({ respond: () => operational() })
     try {
       const { harness } = created
@@ -1070,9 +1078,34 @@ describe('section-1 review fixes', () => {
         },
       })
       turnStart(restarted, 2)
-      const checkpoint = await restarted.executeCheckpoint({
+      const stale = await restarted.executeCheckpoint({
         ...CONTINUE,
         next: 'continue',
+      })
+      // The turn-1 reply is not a fresh answer in turn 2.
+      expect(stale.text).toContain('decisions: 0')
+
+      restarted.emitSession({
+        type: 'user/message',
+        seq: 1,
+        time: Date.now(),
+        data: {
+          id: 'fresh-reply',
+          role: 'user',
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                answers: [{ id: 'stand-mode-context', selected: [OTHER_LABEL] }],
+              }),
+            },
+          ],
+          source: { kind: 'user-question-reply', callId: gate.callId, outcome: 'answered' },
+        },
+      })
+      const checkpoint = await restarted.executeCheckpoint({
+        ...CONTINUE,
+        next: 'continue after the fresh answer',
       })
       expect(checkpoint.text).toContain('decisions: 1')
       const session = createHash('sha256').update(restarted.session.id).digest('hex').slice(0, 16)

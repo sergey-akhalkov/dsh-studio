@@ -1098,6 +1098,7 @@ function reviewPayload(record) {
         // The epoch and grant ledger gate an assumption, so they are signed too.
         epoch: record.epoch ?? null,
         grantsDigest: record.grantsDigest ?? null,
+        grant: record.grant ?? null,
     });
 }
 function reviewSignature(record) {
@@ -1136,6 +1137,7 @@ function writeQuestionReview(workspace, goal, askCallId, digest, decisionDigest,
         ...(classification === undefined ? {} : { classification }),
         ...(context?.epoch === undefined ? {} : { epoch: context.epoch }),
         ...(context?.grantsDigest === undefined ? {} : { grantsDigest: context.grantsDigest }),
+        ...(context?.grant === undefined ? {} : { grant: context.grant }),
         at: new Date().toISOString(),
     };
     writeStateRecord(questionReviewPathFor(workspace, goal.id, askCallId), {
@@ -1156,7 +1158,31 @@ function readQuestionReview(workspace, goalId, askCallId) {
         return undefined;
     }
     const classification = storedQuestionClassification(value.classification);
-    return { ...value, ...(classification === undefined ? {} : { classification }) };
+    const grant = isRecord(value.grant) &&
+        typeof value.grant.question === 'string' &&
+        value.grant.question.trim() !== '' &&
+        typeof value.grant.option === 'string' &&
+        value.grant.option.trim() !== '' &&
+        typeof value.grant.resource === 'string' &&
+        value.grant.resource.trim() !== '' &&
+        typeof value.grant.entryDigest === 'string' &&
+        /^[a-f0-9]{32}$/u.test(value.grant.entryDigest) &&
+        (value.grant.description === undefined || typeof value.grant.description === 'string')
+        ? {
+            question: value.grant.question,
+            option: value.grant.option,
+            resource: value.grant.resource,
+            ...(typeof value.grant.description === 'string'
+                ? { description: value.grant.description }
+                : {}),
+            entryDigest: value.grant.entryDigest,
+        }
+        : undefined;
+    return {
+        ...value,
+        ...(classification === undefined ? {} : { classification }),
+        ...(grant === undefined ? {} : { grant }),
+    };
 }
 const MAX_DECISION_GUARD_ENTRIES = 50;
 function decisionGuardPath(workspace, goalId) {
@@ -1174,7 +1200,8 @@ function readDecisionGuard(workspace, goalId) {
             (entry.settledIds === undefined ||
                 (Array.isArray(entry.settledIds) &&
                     entry.settledIds.every((id) => typeof id === 'string'))) &&
-            (entry.answerable === undefined || typeof entry.answerable === 'boolean'))
+            (entry.answerable === undefined || typeof entry.answerable === 'boolean') &&
+            (entry.reask === undefined || typeof entry.reask === 'boolean'))
         : [];
     return { version: 1, entries };
 }
@@ -1196,16 +1223,24 @@ function decisionGuardKey(decisionDigest, bottleneckId) {
         .digest('hex');
 }
 /**
- * Reserve one provisional decision before dispatch. False means a reservation
- * or recorded outcome already covers this exact decision.
+ * Reserve one provisional decision before dispatch. False means an open
+ * reservation or pending ask already covers this exact decision. One fresh ask
+ * is allowed after the prior question settled: the new call supersedes it.
  */
 function reserveDecisionGuard(workspace, goalId, entry) {
     const record = readDecisionGuard(workspace, goalId);
-    if (record.entries.some((existing) => existing.key === entry.key))
-        return false;
+    const priorIndex = record.entries.findIndex((existing) => existing.key === entry.key);
+    if (priorIndex >= 0) {
+        const prior = record.entries[priorIndex];
+        // A second ask while the original is still open stays denied.
+        if (prior.phase !== 'outcome')
+            return false;
+        record.entries.splice(priorIndex, 1);
+    }
     record.entries.push({
         ...entry,
         phase: 'reserved',
+        ...(priorIndex >= 0 ? { reask: true } : {}),
         at: new Date().toISOString(),
     });
     return writeDecisionGuard(workspace, goalId, record);
@@ -2050,6 +2085,13 @@ function installBlockReview(ctx, config) {
                 return grantsDigest === undefined ? {} : { grantsDigest };
             })(),
         };
+        /** Bind the exact structured grant entry a `granted` classification names. */
+        const reviewContextFor = (classification) => {
+            const grant = classification?.kind === 'operational' && classification.resource === 'granted'
+                ? grantIdentityFor(workspace, exec.arguments)
+                : undefined;
+            return grant === undefined ? reviewContext : { ...reviewContext, grant };
+        };
         /** Release a provisional decision when the review or dispatch refuses it. */
         const releaseGuard = () => {
             if (guarded)
@@ -2069,7 +2111,7 @@ function installBlockReview(ctx, config) {
                     classificationFingerprint(cached?.classification));
         if (cached !== undefined && cachedTrusted) {
             if (subjectKind === 'question' && decisionDigest !== undefined) {
-                writeQuestionReview(reviewWorkspace, goal, callId, digest, decisionDigest, true, subjectComplete ? cached.classification : undefined, reviewContext);
+                writeQuestionReview(reviewWorkspace, goal, callId, digest, decisionDigest, true, subjectComplete ? cached.classification : undefined, reviewContextFor(cached.classification));
                 // A cache entry is trusted only if this process obtained the same review
                 // and the reviewer saw every decision-bearing field.
                 const trust = reviewTrustFor(ctx);
@@ -2202,7 +2244,7 @@ function installBlockReview(ctx, config) {
         if (decision !== undefined)
             releaseGuard();
         else if (subjectKind === 'question' && decisionDigest !== undefined) {
-            writeQuestionReview(reviewWorkspace, goal, callId, digest, decisionDigest, true, subjectComplete ? outcome.verdict.classification : undefined, reviewContext);
+            writeQuestionReview(reviewWorkspace, goal, callId, digest, decisionDigest, true, subjectComplete ? outcome.verdict.classification : undefined, reviewContextFor(outcome.verdict.classification));
             if (subjectComplete && outcome.verdict.classification !== undefined) {
                 const trust = reviewTrustFor(ctx);
                 trust.digests.add(digest);
@@ -2914,23 +2956,30 @@ function verifiedCheckpointReceipt(agent, workspace, callId, turn) {
         decisions,
         ...(decisionKeys === undefined ? {} : { decisionKeys }),
         ...(epoch === undefined ? {} : { epoch }),
+        turn,
     };
 }
-/** The receipt decisions that may settle a pending ask or release a plan. */
-function receiptDecisionsFor(receipt, epoch) {
+/**
+ * The receipt decisions that may settle a pending ask or release a plan in one
+ * turn. An assumed decision follows its goal epoch; an answered decision is
+ * fresh only in the turn that recorded it.
+ */
+function receiptDecisionsFor(receipt, epoch, turn) {
     if (receipt === undefined)
         return [];
     const assumedFresh = epoch !== undefined && receipt.epoch !== undefined && epochMatches(receipt.epoch, epoch);
-    return receipt.decisions.filter((decision) => decision.kind !== 'assumed' || assumedFresh);
+    const answeredFresh = turn === undefined || receipt.turn === turn;
+    return receipt.decisions.filter((decision) => decision.kind === 'assumed' ? assumedFresh : answeredFresh);
 }
 /** The full-identity hashes of the same decisions receiptDecisionsFor returns. */
-function receiptDecisionKeysFor(receipt, epoch) {
+function receiptDecisionKeysFor(receipt, epoch, turn) {
     if (receipt?.decisionKeys === undefined)
         return [];
     const assumedFresh = epoch !== undefined && receipt.epoch !== undefined && epochMatches(receipt.epoch, epoch);
+    const answeredFresh = turn === undefined || receipt.turn === turn;
     return receipt.decisionKeys.filter((_key, index) => {
         const decision = receipt.decisions[index];
-        return decision !== undefined && (decision.kind !== 'assumed' || assumedFresh);
+        return (decision !== undefined && (decision.kind === 'assumed' ? assumedFresh : answeredFresh));
     });
 }
 /** The lane states one stored record carries, when it is a readable plan. */ function recordLaneStates(record) {
@@ -3356,8 +3405,8 @@ function latestCheckpointPlan(agent, settledTurn, workspace, epoch, exactTurn = 
         if (workspace !== undefined) {
             const assumed = receipt?.decisions.some((decision) => decision.kind === 'assumed');
             const current = assumed ? (typeof epoch === 'function' ? epoch() : epoch) : undefined;
-            decisions = receiptDecisionsFor(receipt, current);
-            decisionKeys = receiptDecisionKeysFor(receipt, current);
+            decisions = receiptDecisionsFor(receipt, current, settledTurn);
+            decisionKeys = receiptDecisionKeysFor(receipt, current, settledTurn);
         }
         const recordedNext = typeof receipt?.record.next === 'string' && receipt.record.next !== ''
             ? receipt.record.next
@@ -3387,7 +3436,16 @@ function planStop(plan) {
     }
     if (plan.bottleneckAction !== 'user_decision')
         return undefined;
-    let decision = plan.decisions?.find((entry) => entry.id === plan.bottleneckId || entry.askCallId === plan.bottleneckId);
+    // A re-ask supersedes the earlier call for the same decision: the newest
+    // answered entry is current, never an older recorded answer.
+    const matches = plan.decisions?.filter((entry) => entry.id === plan.bottleneckId || entry.askCallId === plan.bottleneckId) ?? [];
+    let decision;
+    for (const entry of matches) {
+        if (entry.kind === 'answered')
+            decision = entry;
+    }
+    if (decision === undefined && matches.length > 0)
+        decision = matches[matches.length - 1];
     if (decision === undefined && plan.bottleneckId !== undefined) {
         // The stored decision id is clipped; the full-identity hash still names it.
         const bottleneckKey = decisionIdentity(plan.bottleneckId);
@@ -3860,119 +3918,6 @@ function clearStopMarkerLaterThan(workspace, sessionId, seq) {
         return;
     removeStateRecord(stopMarkerPath(workspace, sessionId));
 }
-/** Every decision identity the session's asks and checkpoint bottlenecks name. */
-function decisionIdentities(agent) {
-    const identities = [];
-    const seen = new Set();
-    const add = (identity) => {
-        const key = `${identity.askCallId}\u0000${identity.id}`;
-        if (seen.has(key))
-            return;
-        seen.add(key);
-        identities.push(identity);
-    };
-    for (const event of sessionEvents(agent)) {
-        if (event.type !== 'tool/call')
-            continue;
-        if (event.data.name === ASK_USER_QUESTION_TOOL) {
-            const questions = askedQuestions(event.data.arguments);
-            if (questions === undefined)
-                continue;
-            for (const question of questions.values()) {
-                add({
-                    id: question.id,
-                    askCallId: String(event.data.callId),
-                    labels: (question.options ?? []).map((option) => option.label),
-                });
-            }
-            continue;
-        }
-        if (event.data.name !== CHECKPOINT_TOOL)
-            continue;
-        try {
-            const input = parseCheckpointInput(JSON.parse(event.data.arguments));
-            if (input.bottleneck?.action === 'user_decision') {
-                add({ id: input.bottleneck.id, askCallId: '', labels: [] });
-            }
-        }
-        catch {
-            // An unreadable checkpoint names no decision.
-        }
-    }
-    return identities;
-}
-/** Whether the message names one value as a whole token, not inside a longer word. */
-function namesText(text, value) {
-    const escaped = value.toLowerCase().replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
-    return new RegExp(`(?:^|[^\\p{L}\\p{N}_])${escaped}(?:$|[^\\p{L}\\p{N}_])`, 'u').test(text);
-}
-/** Whether the message names one bounded display value; a clipped prefix stays usable. */
-function namesDisplay(text, display) {
-    if (!display.endsWith('…'))
-        return namesText(text, display);
-    const prefix = display.slice(0, -1);
-    return prefix !== '' && text.includes(prefix);
-}
-/** Whether the message names one decision by its id, display prefix, or option label. */
-function namesDecision(text, identity) {
-    if (namesText(text, identity.id))
-        return true;
-    const display = bound(identity.id, MAX_STATE_SUBJECT_CHARS);
-    if (display !== identity.id && namesDisplay(text, display))
-        return true;
-    return identity.labels.some((label) => text.includes(normalizedOption(label)));
-}
-/**
- * A direct answer releases only the decision it names in full and resolves
- * affirmatively: a refusal, an unrelated instruction containing the display
- * prefix, or an ambiguous clipped prefix leaves every outstanding wait held.
- */
-function releaseUserDecisionOnDirectInput(agent, workspace, sessionId, text) {
-    const withholding = readWithholding(workspace, sessionId);
-    if (withholding?.reason !== 'user_decision')
-        return;
-    const normalized = text.trim().toLowerCase();
-    const inquiry = normalized.endsWith('?') ||
-        /\bstatus\b/u.test(normalized) ||
-        /^(what|why|how|which|who|when|where|is|are|can|could|does|did|show|tell)\b/u.test(normalized);
-    const mention = /\b(still considering|considering|not sure|thinking about|mention|what about|regarding)\b/u.test(normalized);
-    const refusal = /\b(cannot|can't|can not|won't|will not|wouldn't|shouldn't|don't|do not|does not|doesn't|not yet|not now|no longer|unable|refuse|decline|hold off)\b/u.test(normalized) || /\bnot\b[^.!?]{0,40}\b(choose|pick|decide|answer|use|go with)\b/u.test(normalized);
-    const resolves = /\b(use|choose|go with|pick|approve|reject|withdraw|cancel|instead|change to|proceed with|set|answer|decide)\b/u.test(normalized);
-    // An instruction that explicitly leaves the decision pending is not its answer,
-    // even when it uses a resolution verb for unrelated work.
-    const staysPending = /\b(stays?|remains?|keeps?|is|are)\s+(still\s+)?(pending|open|unresolved|undecided)\b/u.test(normalized) || /\bleave\b[^.!?]{0,40}\b(pending|open)\b/u.test(normalized);
-    if (inquiry || mention || refusal || staysPending || !resolves)
-        return;
-    const named = decisionIdentities(agent).filter((identity) => namesDecision(normalized, identity));
-    // A clipped prefix that names several identities is ambiguous: keep every hold.
-    if (named.length > 1)
-        return;
-    const decision = named[0];
-    if (decision === undefined) {
-        // A legacy hold whose subject no session ask or checkpoint names still
-        // releases on that exact display token; a keyed hold needs its identity.
-        if (withholding.subjectKey !== undefined || withholding.subject === undefined)
-            return;
-        if (!namesDisplay(normalized, withholding.subject))
-            return;
-        clearWithholding(workspace, sessionId, ['user_decision']);
-        return;
-    }
-    const idKey = stateSubjectKey(decision.id);
-    const askKey = stateSubjectKey(decision.askCallId);
-    if (withholding.subjectKey !== undefined) {
-        if (withholding.subjectKey !== idKey && withholding.subjectKey !== askKey)
-            return;
-    }
-    else if (withholding.subject !== undefined) {
-        const display = withholding.subject;
-        if (display !== bound(decision.id, MAX_STATE_SUBJECT_CHARS) &&
-            display !== bound(decision.askCallId, MAX_STATE_SUBJECT_CHARS)) {
-            return;
-        }
-    }
-    clearWithholding(workspace, sessionId, ['user_decision'], withholding.subjectKey === askKey ? decision.askCallId : decision.id);
-}
 /** Read the durable withholding. */
 function readWithholding(workspace, sessionId) {
     const value = readStateRecord(withholdingPath(workspace, sessionId));
@@ -4377,41 +4322,141 @@ function grantSourcesDigest(workspace) {
     }
     return hash.digest('hex');
 }
-/** One date-shaped token, the only accepted form of a grant date. */
-const GRANT_DATE = /\b\d{4}-\d{2}-\d{2}\b/u;
-/** A grant word: a dated line only authorizes when it grants something. */
-const GRANT_WORD = /grant|authoriz|approv|permission|allow/iu;
+/** Compare grant text after trimming, whitespace collapsing, and case folding. */
+function normalizedGrantText(value) {
+    return value.trim().replace(/\s+/gu, ' ').toLowerCase();
+}
+/** A non-empty string grant field, or undefined. */
+function grantText(value) {
+    return typeof value === 'string' && value.trim() !== '' ? value.trim() : undefined;
+}
 /**
- * Whether the reviewed grant sources carry at least one concrete dated grant.
- * A hash over two absent files is stable evidence of nothing, so a reviewer's
- * `granted` classification needs a real dated permission in the reviewed source.
+ * The complete structured grants the owner wrote. A malformed entry is ignored:
+ * a `YYYY-MM-DD` date, a resource (or `scope`), a descriptive action, the exact
+ * question, and the exact recommended option are all required.
  */
-function datedGrantPresent(workspace) {
-    const sources = grantSourceTexts(workspace);
-    if (sources === undefined)
-        return false;
+function structuredGrants(workspace) {
+    let raw;
     try {
-        const ledger = JSON.parse(sources.grants);
-        if (Array.isArray(ledger)) {
-            for (const entry of ledger) {
-                if (!isRecord(entry))
-                    continue;
-                const date = typeof entry.date === 'string' ? entry.date.trim() : '';
-                const scope = typeof entry.scope === 'string' ? entry.scope.trim() : '';
-                const action = typeof entry.action === 'string' ? entry.action.trim() : '';
-                if (GRANT_DATE.test(date) && (scope !== '' || action !== ''))
-                    return true;
-            }
-        }
+        raw = JSON.parse(readFileSync(join(workspace, GRANTS_PATH), 'utf8'));
     }
     catch {
-        // A prose or malformed ledger carries no structured grant.
+        return [];
     }
-    for (const line of sources.instructions.split(/\r?\n/u)) {
-        if (GRANT_DATE.test(line) && GRANT_WORD.test(line))
-            return true;
+    if (!Array.isArray(raw))
+        return [];
+    const grants = [];
+    for (const entry of raw) {
+        if (!isRecord(entry))
+            continue;
+        const date = grantText(entry.date);
+        const resource = grantText(entry.resource) ?? grantText(entry.scope);
+        const action = grantText(entry.action);
+        const question = grantText(entry.question);
+        const option = grantText(entry.option);
+        const description = entry.description === undefined ? undefined : grantText(entry.description);
+        if (date === undefined ||
+            !/^\d{4}-\d{2}-\d{2}$/u.test(date) ||
+            resource === undefined ||
+            action === undefined ||
+            question === undefined ||
+            option === undefined ||
+            (entry.description !== undefined && description === undefined)) {
+            continue;
+        }
+        grants.push({
+            date,
+            resource,
+            action,
+            question,
+            option,
+            ...(description === undefined ? {} : { description }),
+        });
     }
-    return false;
+    return grants;
+}
+/** Whether the resource appears as a whole token in the normalized question. */
+function grantResourceCovers(resource, question) {
+    const escaped = resource.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
+    // A whole token: a prefix (rack-1 vs rack-10) or a suffix does not match.
+    return new RegExp(`(?:^|[^a-z0-9_-])${escaped}(?![a-z0-9_-])`, 'u').test(question);
+}
+/** The canonical identity of one complete grant entry. */
+function grantEntryDigest(entry) {
+    return createHash('sha256')
+        .update(JSON.stringify([
+        entry.date,
+        entry.question,
+        entry.option,
+        entry.resource,
+        entry.action,
+        entry.description ?? '',
+    ]))
+        .digest('hex')
+        .slice(0, 32);
+}
+/**
+ * The one complete grant entry that covers this exact question and recommended
+ * option. Two different entries for the same question are not a deterministic
+ * authorization, so an ambiguous ledger authorizes nothing.
+ */
+function coveringGrant(workspace, question, option, description) {
+    const wantedQuestion = normalizedGrantText(question);
+    const wantedOption = normalizedGrantText(option);
+    const wantedDescription = description === undefined ? undefined : normalizedGrantText(description);
+    const matches = structuredGrants(workspace).filter((entry) => {
+        if (normalizedGrantText(entry.question) !== wantedQuestion)
+            return false;
+        if (normalizedGrantText(entry.option) !== wantedOption)
+            return false;
+        if (!grantResourceCovers(normalizedGrantText(entry.resource), wantedQuestion))
+            return false;
+        // An entry that binds the option description only covers that same text.
+        if (entry.description !== undefined) {
+            if (wantedDescription === undefined)
+                return false;
+            if (normalizedGrantText(entry.description) !== wantedDescription)
+                return false;
+        }
+        return true;
+    });
+    if (matches.length !== 1)
+        return undefined;
+    const entry = matches[0];
+    return {
+        identity: {
+            question: entry.question,
+            option: entry.option,
+            resource: entry.resource,
+            ...(entry.description === undefined ? {} : { description: entry.description }),
+            entryDigest: grantEntryDigest(entry),
+        },
+    };
+}
+/** The grant identity for one dispatched single-question ask, when one covers it. */
+function grantIdentityFor(workspace, argumentsValue) {
+    if (!isRecord(argumentsValue) ||
+        !Array.isArray(argumentsValue.questions) ||
+        argumentsValue.questions.length !== 1) {
+        return undefined;
+    }
+    const question = argumentsValue.questions[0];
+    if (!isRecord(question) || typeof question.question !== 'string')
+        return undefined;
+    const options = Array.isArray(question.options) ? question.options.filter(isRecord) : [];
+    const recommended = options.find((option) => typeof option.label === 'string' && /\(\s*recommended\s*\)/iu.test(option.label));
+    if (recommended === undefined || typeof recommended.label !== 'string')
+        return undefined;
+    const label = grantText(recommended.label);
+    if (label === undefined)
+        return undefined;
+    const description = typeof recommended.description === 'string' ? grantText(recommended.description) : undefined;
+    return coveringGrant(workspace, question.question, label, description)?.identity;
+}
+/** Whether one previously matched grant entry still exists with identical content. */
+function grantStillCovers(workspace, grant) {
+    const match = coveringGrant(workspace, grant.question, grant.option);
+    return match !== undefined && match.identity.entryDigest === grant.entryDigest;
 }
 function assumptionsDirectory(workspace, sessionId) {
     return join(workspace, '.dsh', 'goal-continuity', createHash('sha256').update(sessionId).digest('hex').slice(0, 16), 'assumptions');
@@ -4428,6 +4473,8 @@ function readAssumptionRecord(workspace, sessionId, askCallId) {
         typeof value.assumedOption !== 'string' ||
         typeof value.policyBasis !== 'string' ||
         typeof value.goalId !== 'string' ||
+        typeof value.turn !== 'number' ||
+        !Number.isSafeInteger(value.turn) ||
         !isRecord(value.epoch) ||
         typeof value.epoch.goalId !== 'string' ||
         typeof value.epoch.objectiveDigest !== 'string' ||
@@ -4527,6 +4574,31 @@ function turnWasDirectUser(agent, index) {
     }
     return false;
 }
+/** Whether any direct user message follows one session event. */
+function directMessageAfter(agent, index) {
+    const events = sessionEvents(agent);
+    for (let cursor = index + 1; cursor < events.length; cursor += 1) {
+        const event = events[cursor];
+        if (event?.type !== 'user/message')
+            continue;
+        const kind = event.data.source.kind;
+        // Any direct user message revokes; a confirmation reply settles its own ask
+        // through the answered decision, so it is not a status exception either.
+        if (kind === 'user' || kind === 'user-question-reply')
+            return true;
+    }
+    return false;
+}
+/** The turn one session event belongs to, or 0 before the first turn started. */
+function turnAtEvent(agent, index) {
+    const events = sessionEvents(agent);
+    for (let cursor = index; cursor >= 0; cursor -= 1) {
+        const event = events[cursor];
+        if (event?.type === 'turn/start')
+            return event.data.turn;
+    }
+    return 0;
+}
 /** The one rule every consumer uses: which resource the effective policy admits. */
 function assumptionResourceAdmissible(classification, policy) {
     if (classification?.kind !== 'operational' || classification.reversible !== true)
@@ -4561,11 +4633,13 @@ function reviewAssumptionEligibility(ctx, goal, stateWorkspace, evidenceWorkspac
         return undefined;
     }
     if (classification.resource === 'granted') {
-        if (review.grantsDigest === undefined ||
-            review.grantsDigest !== grantSourcesDigest(evidenceWorkspace) ||
-            // A reviewer verdict alone is not a permission: the reviewed source must
-            // still carry the concrete dated grant its `granted` classification names.
-            !datedGrantPresent(evidenceWorkspace)) {
+        // The structured `grants.json` entry is the only authority: the exact
+        // question, recommended option, and resource token must still match, and
+        // the entry must be the same one the review saw. AGENTS.md prose never is.
+        if (review.grant === undefined ||
+            !grantStillCovers(evidenceWorkspace, review.grant) ||
+            review.grantsDigest === undefined ||
+            review.grantsDigest !== grantSourcesDigest(evidenceWorkspace)) {
             return undefined;
         }
     }
@@ -4602,6 +4676,14 @@ function recordPendingAssumption(ctx, agent, config, goal, askCallId, reviewWork
         return undefined;
     if (turnWasDirectUser(agent, callIndex))
         return undefined;
+    // Any direct user message after the ask revokes it: a later message is not
+    // covered by the original review, so the assumption is never restored.
+    if (directMessageAfter(agent, callIndex))
+        return undefined;
+    // A fresh re-ask that needs a human answer is never auto-assumed.
+    const guard = readDecisionGuard(reviewWorkspace, goal.id).entries.find((entry) => entry.askCallId === askCallId);
+    if (guard?.reask === true)
+        return undefined;
     const questions = askedQuestions(argumentsText);
     // One raw question with one recommended option; a batch or duplicate id takes no default.
     const question = singleQuestionOf(argumentsText, questions);
@@ -4631,6 +4713,7 @@ function recordPendingAssumption(ctx, agent, config, goal, askCallId, reviewWork
         return undefined;
     const options = (question.options ?? []).map((option) => bound(option.label, 120)).slice(0, 10);
     const epoch = currentEpoch(ctx, goal, reviewWorkspace);
+    const turn = openTurnNumber(agent) ?? 0;
     const path = assumptionPathFor(reviewWorkspace, agent.session.id, askCallId);
     const record = {
         version: 1,
@@ -4644,6 +4727,7 @@ function recordPendingAssumption(ctx, agent, config, goal, askCallId, reviewWork
         reviewDigest: review.digest,
         goalId: goal.id,
         revision: goal.revision,
+        turn,
         epoch,
         at: new Date().toISOString(),
     };
@@ -4660,6 +4744,7 @@ function recordPendingAssumption(ctx, agent, config, goal, askCallId, reviewWork
         reviewDigest: review.digest,
         classification: eligible.classification,
         epoch,
+        turn,
         path,
         at: record.at,
     };
@@ -5789,6 +5874,7 @@ function answerFor(outcome, id) {
  * pending result before the record is written.
  */
 function authenticateDecisions(ctx, agent, workspace, goal, decisions, config) {
+    const currentTurn = openTurnNumber(agent);
     return decisions.map((decision, index) => {
         const field = `decisions[${index}]`;
         // A decision may name the public question id instead of the dispatched call
@@ -5812,6 +5898,13 @@ function authenticateDecisions(ctx, agent, workspace, goal, decisions, config) {
             const answer = answerFor(outcome, decision.id);
             if (answer === undefined) {
                 throw new Error(`work_checkpoint.${field} claims an answer that ask call "${askCallId}" did not return or receive`);
+            }
+            // Only a reply (or the ask's own result) received in this turn is fresh; an
+            // answer merged in an earlier turn is never carried forward.
+            if (currentTurn === undefined ||
+                outcome?.kind !== 'answers' ||
+                turnAtEvent(agent, outcome.index) !== currentTurn) {
+                throw new Error(`work_checkpoint.${field} claims an answer from an earlier turn; only a reply received in this turn is a fresh answer`);
             }
             // A skipped item records no choice; it must not be written as an answer
             // and can never release a bottleneck.
@@ -5986,6 +6079,8 @@ function assumptionRecords(workspace, sessionId) {
             typeof value.assumedOption !== 'string' ||
             typeof value.policyBasis !== 'string' ||
             typeof value.goalId !== 'string' ||
+            typeof value.turn !== 'number' ||
+            !Number.isSafeInteger(value.turn) ||
             !isRecord(value.epoch) ||
             typeof value.epoch.goalId !== 'string' ||
             typeof value.epoch.objectiveDigest !== 'string' ||
@@ -6027,6 +6122,7 @@ function hostDecisionMerges(ctx, agent, goal, supplied, reviewWorkspace, config)
     const merged = [];
     const covered = new Set(supplied.map((decision) => decision.askCallId));
     const evidenceWorkspace = workspaceFor(ctx, agent);
+    const currentTurn = openTurnNumber(agent);
     for (const record of assumptionRecords(reviewWorkspace, agent.session.id)) {
         if (record.goalId !== goal.id || covered.has(record.askCallId))
             continue;
@@ -6069,6 +6165,10 @@ function hostDecisionMerges(ctx, agent, goal, supplied, reviewWorkspace, config)
         // The answer was already amended when the record was superseded; merging it
         // again would replay its route correction on every later checkpoint.
         if (record.supersededBy !== undefined)
+            continue;
+        // A reply received in this turn is fresh; an answer from an earlier turn is
+        // never carried into a later checkpoint.
+        if (currentTurn === undefined || turnAtEvent(agent, outcome.index) !== currentTurn)
             continue;
         const answer = outcome.answers.find((item) => item.id === record.decisionId);
         if (answer === undefined)
@@ -6256,7 +6356,7 @@ function installCheckpointTool(ctx, stateFor, config, effectiveDefaultOnPending)
             if (assumedDecisions.length > 0 && goal === undefined) {
                 throw new Error('work_checkpoint carries an assumed decision without a goal epoch; only an active goal authorizes an assumption');
             }
-            const epoch = assumedDecisions.length > 0 && goal !== undefined
+            const epoch = authenticated.length > 0 && goal !== undefined
                 ? currentEpoch(ctx, goal, workspace)
                 : undefined;
             const declared = input.bottleneck;
@@ -7241,7 +7341,7 @@ function installCheckpointGate(ctx, config, stateFor) {
             const callId = latestCheckpointCallId(agent, turn);
             const receipt = callId === undefined ? undefined : verifiedCheckpointReceipt(agent, workspace, callId, turn);
             if (receipt !== undefined) {
-                plan = { ...plan, decisions: receiptDecisionsFor(receipt, epochNow) };
+                plan = { ...plan, decisions: receiptDecisionsFor(receipt, epochNow, turn) };
             }
         }
         // A logged successful call is a checkpoint even if its arguments are
@@ -7496,6 +7596,10 @@ export function apply(ctx, config) {
     function liveAssumptionEligible(agent, goal, askCallId, reviewWorkspace = stateWorkspaceFor(ctx, agent)) {
         if (!effectiveDefaultOnPending())
             return false;
+        // A direct user message after the ask revokes the assumption for every reader.
+        const askIndex = askCallEventIndex(agent, askCallId);
+        if (askIndex < 0 || directMessageAfter(agent, askIndex))
+            return false;
         const review = readQuestionReview(reviewWorkspace, goal.id, askCallId);
         if (review === undefined)
             return false;
@@ -7523,12 +7627,18 @@ export function apply(ctx, config) {
         const classification = review.classification;
         if (!assumptionResourceAdmissible(classification, resolved.assumptionPolicy))
             return false;
+        // Any direct user message after the ask revokes the assumption, whatever the
+        // later checkpoint copied; only a fresh reply to the ask records an answer.
+        const askIndex = askCallEventIndex(agent, decision.askCallId);
+        if (askIndex < 0 || directMessageAfter(agent, askIndex))
+            return false;
         if (classification.resource !== 'granted')
             return true;
         const evidenceWorkspace = workspaceFor(ctx, agent);
-        return (review.grantsDigest !== undefined &&
-            review.grantsDigest === grantSourcesDigest(evidenceWorkspace) &&
-            datedGrantPresent(evidenceWorkspace));
+        return (review.grant !== undefined &&
+            grantStillCovers(evidenceWorkspace, review.grant) &&
+            review.grantsDigest !== undefined &&
+            review.grantsDigest === grantSourcesDigest(evidenceWorkspace));
     }
     /**
      * The plan with every assumed decision whose policy or grant basis no longer
@@ -8019,6 +8129,12 @@ export function apply(ctx, config) {
         writeQuestionReview(reviewWorkspace, goal, askCallId, digest, decisionDigest, true, subjectComplete ? classification : undefined, {
             epoch: reviewedEpoch,
             ...(reviewedGrants === undefined ? {} : { grantsDigest: reviewedGrants }),
+            ...(classification.kind === 'operational' && classification.resource === 'granted'
+                ? (() => {
+                    const grant = grantIdentityFor(workspace, argumentsValue);
+                    return grant === undefined ? {} : { grant };
+                })()
+                : {}),
         });
         if (subjectComplete) {
             const trust = reviewTrustFor(ctx);
@@ -9838,16 +9954,20 @@ export function apply(ctx, config) {
                 }
             }
         }
-        /** Whether a later authenticated receipt records this ask's decision. */
-        const covered = (index, callId, id, before = Infinity) => {
+        /**
+         * Whether a later authenticated receipt records this ask's decision. An
+         * answered decision counts only in the turn its answer event arrived; a
+         * still-pending ask is covered by any later authenticated answer.
+         */
+        const covered = (index, callId, id, before = Infinity, answeredTurn) => {
             const goal = goalOf();
             const epoch = goal === undefined ? undefined : currentEpoch(ctx, goal, workspace);
             // A review that exists is re-evaluated live; a receipt without a review is a
             // legacy fixture that the receipt digest itself has already authenticated.
             const reviewed = goal !== undefined && readQuestionReview(workspace, goal.id, callId) !== undefined;
             const covers = (checkpoint) => {
-                const decisions = receiptDecisionsFor(checkpoint.receipt, epoch);
-                const keys = receiptDecisionKeysFor(checkpoint.receipt, epoch);
+                const decisions = receiptDecisionsFor(checkpoint.receipt, epoch, answeredTurn);
+                const keys = receiptDecisionKeysFor(checkpoint.receipt, epoch, answeredTurn);
                 return decisions.some((decision, position) => {
                     const key = keys[position];
                     // The stored identity is clipped and redacted; the fixed-length key is
@@ -9892,7 +10012,7 @@ export function apply(ctx, config) {
                     ack.answerDigest === observation.digest &&
                     ack.questionKeys.includes(decisionIdentity(id)));
             };
-            const unresolvedOf = (callId, observation, before) => (questions.get(callId) ?? []).filter((id) => !covered(observation.index, callId, id, before) &&
+            const unresolvedOf = (callId, observation, before) => (questions.get(callId) ?? []).filter((id) => !covered(observation.index, callId, id, before, turnAtEvent(agent, observation.index)) &&
                 !replayCovers(callId, id, observation));
             const candidateOf = (callId, observation) => {
                 const answered = new Set(observation.answers.map((answer) => answer.id));
@@ -9912,7 +10032,8 @@ export function apply(ctx, config) {
             };
             const checkpointCoversAsk = (callId, observation, before) => {
                 const ids = questions.get(callId) ?? [];
-                return ids.length > 0 && ids.every((id) => covered(observation.index, callId, id, before));
+                return (ids.length > 0 &&
+                    ids.every((id) => covered(observation.index, callId, id, before, turnAtEvent(agent, observation.index))));
             };
             /** The decision hold one stop would persist, in the live write-priority order. */
             const firstWait = (before) => {
@@ -10129,7 +10250,8 @@ export function apply(ctx, config) {
             }
         }
         for (const [callId, answer] of answers) {
-            const unresolved = (questions.get(callId) ?? []).filter((id) => !covered(answer.index, callId, id) && !acknowledged(callId, id, answer));
+            const unresolved = (questions.get(callId) ?? []).filter((id) => !covered(answer.index, callId, id, Infinity, turnAtEvent(agent, answer.index)) &&
+                !acknowledged(callId, id, answer));
             if (unresolved.length > 0) {
                 waits.push({ kind: 'unamended', askCallId: callId, questions: unresolved });
             }
@@ -10926,20 +11048,22 @@ export function apply(ctx, config) {
                     // A question reply settles that ask; an unrelated direct message leaves
                     // every outstanding ask held.
                     refreshPendingAskHolds(agent, state);
-                    if (kind === 'user') {
-                        state.lastDirect = bound(messageText(event.data), MAX_USER_MESSAGE_CHARS);
+                    // Any direct user message revokes a recorded assumption and the review
+                    // authority that could recreate it; a matching reply records the answer.
+                    {
                         const workspace = stateWorkspaceFor(ctx, agent);
-                        // A direct message may redirect the objective; the old default is not
-                        // authorized after it, even when the ask is still pending.
                         const goal = readGoal(agent);
                         if (goal !== undefined && goal.phase === 'active') {
                             advanceGoalAuthorization(ctx, goal.id, workspace);
                             invalidateGoalAssumptions(ctx, goal.id);
                             invalidateGoalReviewAuthority(ctx, workspace, goal.id);
                         }
+                    }
+                    if (kind === 'user') {
+                        state.lastDirect = bound(messageText(event.data), MAX_USER_MESSAGE_CHARS);
+                        const workspace = stateWorkspaceFor(ctx, agent);
                         // Only a later direct user message clears the durable Stop marker.
                         clearStopMarkerLaterThan(workspace, agent.session.id, typeof event.seq === 'number' ? event.seq : Number.MAX_SAFE_INTEGER);
-                        releaseUserDecisionOnDirectInput(agent, workspace, agent.session.id, messageText(event.data));
                     }
                 }
                 return;

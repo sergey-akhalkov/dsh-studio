@@ -26,14 +26,14 @@ const io = vi.hoisted(() => ({ attemptsEio: false }))
 
 vi.mock('node:fs/promises', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs/promises')>()
-  const guarded: typeof actual.readdir = async (...args) => {
+  const guarded = (async (...args: unknown[]) => {
     if (io.attemptsEio && String(args[0]).replaceAll('\\', '/').endsWith('/attempts')) {
       const error = new Error('EIO: i/o error') as NodeJS.ErrnoException
       error.code = 'EIO'
       throw error
     }
-    return actual.readdir(...args)
-  }
+    return (actual.readdir as unknown as (...values: unknown[]) => unknown)(...args)
+  }) as unknown as typeof actual.readdir
   return { ...actual, readdir: guarded }
 })
 
@@ -93,7 +93,15 @@ function writeGrant(workspace: string): void {
   mkdirSync(join(workspace, '.dsh', 'goal-continuity'), { recursive: true })
   writeFileSync(
     grantFile(workspace),
-    `${JSON.stringify([{ date: '2026-01-01', scope: 'the stand fixture', action: 'restore the stand mode' }])}\n`,
+    `${JSON.stringify([
+      {
+        date: '2026-01-01',
+        question: 'Which context should the stand mode use?',
+        option: DEFAULT_LABEL,
+        resource: 'stand',
+        action: 'restore the stand mode',
+      },
+    ])}\n`,
     'utf8',
   )
 }
@@ -153,7 +161,9 @@ async function settle(harness: Harness): Promise<void> {
   await harness.flush()
 }
 
-function compactionFake(): { compactNow: ReturnType<typeof vi.fn> } {
+function compactionFake(): {
+  compactNow: (agent: unknown, signal: AbortSignal) => Promise<unknown>
+} {
   return { compactNow: vi.fn(async () => ({ compacted: true })) }
 }
 
