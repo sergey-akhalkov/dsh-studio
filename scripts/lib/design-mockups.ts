@@ -45,10 +45,15 @@ const PATH_TOKEN = /[A-Za-z0-9._/-]/u
 const PATH_SUFFIX = /[A-Za-z0-9_/-]/u
 // A path run keeps the whole suffix, so `review.html.bak`/`.html.png` never matches `review.html`.
 const PATH_RUN = /(?:\.{1,2}\/)?(?:[A-Za-z0-9._-]+\/)+[A-Za-z0-9._-]+/gu
-const MOCKUP_EXTENSION = /\.(?:html?|png|jpe?g|svg)$/iu
-const MOCKUP_TOKEN = /[`"']?([A-Za-z0-9._/-]+\.(?:html?|png|jpe?g|svg))[`"']?/giu
-const IMPLEMENTED_OBJECT =
-  /\b(?:live|implemented|implementation|rendered|dev host|tab|view|panel)\b/iu
+const MOCKUP_EXTENSION = /\.(?:html?|png|jpe?g|webp|svg)$/iu
+const MOCKUP_TOKEN = /[`"']?([A-Za-z0-9._/-]+\.(?:html?|png|jpe?g|webp|svg))[`"']?/giu
+const RUNNING_INTERFACE =
+  /\b(?:live|implemented|implementation|rendered|running|dev host|in the app|on screen)\b/iu
+// The explicit tracked-copy record: an inline-code span or the rest of the line.
+const COPY_LABEL = /^\s*(?:tracked\s+copy|tracked\s+file|copy)\s*:\s*(.+?)\s*$/imu
+const INLINE_CODE = /`([^`\n]+)`/gu
+// A Markdown link: only the target inside the parentheses is a citation.
+const MARKDOWN_LINK = /\[[^\]]*\]\(\s*(<[^>]+>|[^)\s]+)(?:\s+(?:"[^"]*"|'[^']*'))?\s*\)/gu
 
 function normalizePath(path: string): string {
   return posix.normalize(path.replaceAll('\\', '/')).replace(/^\.\//u, '')
@@ -82,21 +87,6 @@ function mockupCopies(root: string, name: string): string[] {
     .sort()
 }
 
-function copyPathOf(token: string, changeDir: string): string {
-  const normalized = normalizePath(token)
-  if (normalized.startsWith(`${changeDir}/`)) return normalized
-  if (normalized.startsWith('mockups/')) return `${changeDir}/${normalized}`
-  return normalized
-}
-
-function isCopyToken(token: string, changeDir: string): boolean {
-  const normalized = normalizePath(token)
-  return (
-    (normalized.startsWith(`${changeDir}/mockups/`) && MOCKUP_EXTENSION.test(normalized)) ||
-    (/^mockups\/[^/]+$/u.test(normalized) && MOCKUP_EXTENSION.test(normalized))
-  )
-}
-
 /** The tracked copy for a recorded source, preferring the same basename. */
 function inferCopy(root: string, name: string, source: string | null): string | null {
   const changeDir = `openspec/changes/${name}`
@@ -115,13 +105,49 @@ function mockupTokens(text: string): string[] {
     .filter((token) => token !== '')
 }
 
+/** The tracked copy path a value names, or null when it names some other file. */
+function copyPathValue(value: string, changeDir: string, copies: readonly string[]): string | null {
+  const cleaned = value
+    .trim()
+    .replace(/^[`'"]+/u, '')
+    .replace(/[`'"]+$/u, '')
+    .trim()
+  if (cleaned === '') return null
+  const normalized = normalizePath(cleaned)
+  if (!MOCKUP_EXTENSION.test(normalized)) return null
+  if (normalized.startsWith(`${changeDir}/mockups/`)) return normalized
+  if (normalized.startsWith('mockups/')) return `${changeDir}/${normalized}`
+  if (!normalized.includes('/') && MOCKUP_EXTENSION.test(normalized)) {
+    return copies.includes(normalized) ? `${changeDir}/mockups/${normalized}` : null
+  }
+  return null
+}
+
 function fromReadme(root: string, name: string, readme: string): RecordedMockup {
   const changeDir = `openspec/changes/${name}`
+  const copies = mockupCopies(root, name)
+  // The explicit copy record wins; it may contain spaces in the file name.
+  let copy: string | null = null
+  const label = COPY_LABEL.exec(readme)
+  if (label !== null) copy = copyPathValue(label[1] ?? '', changeDir, copies)
+  if (copy === null) {
+    for (const match of readme.matchAll(INLINE_CODE)) {
+      const candidate = copyPathValue(match[1] ?? '', changeDir, copies)
+      if (candidate !== null) {
+        copy = candidate
+        break
+      }
+    }
+  }
   const tokens = mockupTokens(readme)
-  const copyToken = tokens.find((token) => isCopyToken(token, changeDir))
-  const source = tokens.find((token) => token !== copyToken) ?? null
-  if (copyToken !== undefined) return { source, copy: copyPathOf(copyToken, changeDir) }
-  return { source, copy: inferCopy(root, name, source) }
+  const copyName = copy === null ? null : basename(copy)
+  const source =
+    tokens.find(
+      (token) =>
+        copy === null ||
+        (normalizePath(token) !== copy && (copyName === null || normalizePath(token) !== copyName)),
+    ) ?? null
+  return { source, copy: copy ?? inferCopy(root, name, source) }
 }
 
 interface DraftMockup {
@@ -184,7 +210,28 @@ function hasReference(text: string, reference: string): boolean {
   return false
 }
 
-/** Resolve the whole path tokens in one document against its own directory. */
+/** The target of every Markdown link; the visible label is never a citation. */
+function markdownTargets(text: string): string[] {
+  return [...text.matchAll(MARKDOWN_LINK)].map((match) =>
+    (match[1] ?? '').replace(/^<|>$/gu, '').trim(),
+  )
+}
+
+/** Resolve one whole path token in one document against its own directory. */
+function pathMatches(
+  token: string,
+  documentDirectory: string,
+  targets: readonly string[],
+): boolean {
+  const normalized = normalizePath(token.replace(/[.,;:!?]+$/u, ''))
+  // Keep the whole suffix: `review.html.bak`/`.html.png` stays one token.
+  if (!/[A-Za-z0-9._-]+\.[A-Za-z0-9]+$/u.test(normalized)) return false
+  if (targets.includes(normalized)) return true
+  const resolved = posix.normalize(posix.join(documentDirectory, normalized))
+  return targets.includes(resolved)
+}
+
+/** Resolve the Markdown link targets and plain path tokens against the document. */
 function cites(
   text: string | undefined,
   documentPath: string,
@@ -192,16 +239,16 @@ function cites(
 ): boolean {
   if (text === undefined) return false
   const documentDirectory = posix.dirname(normalizePath(documentPath))
-  for (const match of text.matchAll(PATH_RUN)) {
-    const raw = match[0].replace(/[.,;:!?]+$/u, '')
-    const token = normalizePath(raw)
-    // Keep the whole suffix: `review.html.bak`/`.html.png` stays one token.
-    if (!/[A-Za-z0-9._-]+\.[A-Za-z0-9]+$/u.test(token)) continue
-    if (targets.includes(token)) return true
-    const resolved = posix.normalize(posix.join(documentDirectory, token))
-    if (targets.includes(resolved)) return true
+  for (const target of markdownTargets(text)) {
+    if (pathMatches(target, documentDirectory, targets)) return true
   }
-  return targets.some((target) => hasReference(text, target))
+  // The label of a link is not a citation: only its target (above) and the
+  // paths outside links (below) count.
+  const plain = text.replace(MARKDOWN_LINK, ' ')
+  for (const match of plain.matchAll(PATH_RUN)) {
+    if (pathMatches(match[0], documentDirectory, targets)) return true
+  }
+  return targets.some((target) => hasReference(plain, target))
 }
 
 /** The delta spec's Visual contract requirement body, when declared. */
@@ -369,7 +416,7 @@ export function checkDesignMockups(root: string, name: string): DesignMockupResu
     if (task === null) return false
     const text = task[1] ?? ''
     const boundToMockup = citesMockup(text, tasksPath)
-    const implemented = IMPLEMENTED_OBJECT.test(text)
+    const implemented = RUNNING_INTERFACE.test(text)
     const comparesWith = /\bcompare\b/iu.test(text) && /\b(?:with|against)\b/iu.test(text)
     const verifiesMatch = /\bverify\b/iu.test(text) && /\bmatches?\b/iu.test(text)
     const matchesMockup = /\bmatches?\b/iu.test(text) && /\bmockups?\b/iu.test(text)
