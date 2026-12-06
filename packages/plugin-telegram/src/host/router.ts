@@ -312,18 +312,21 @@ export function classifyMessage(message: TelegramMessage, context: RoutingContex
   }
   // A command for another bot is inert after the actionable-quote path.
   if (!addresseeOk) return { kind: 'ignore' }
-  // Only registry names reach dispatch: a command without a menu entry is inert,
-  // so an alias added to dispatch without a menu entry is not served.
-  if (command !== undefined && !isServedCommand(command.command)) return { kind: 'ignore' }
-  if (command?.command === 'start') return { kind: 'start' }
-  if (command?.command === 'sessions') return { kind: 'sessions' }
-  if (command?.command === 'stop') {
+  // Handler selection is registry-driven: a name outside the served set is not
+  // a command and falls through to the ordinary prompt or panel path below.
+  const servedName =
+    command === undefined || !isServedCommand(command.command) ? undefined : command.command
+  if (servedName === 'start') return { kind: 'start' }
+  if (servedName === 'sessions') return { kind: 'sessions' }
+  if (servedName === 'stop') {
     if (threadId === undefined || topic === undefined) {
       return { kind: 'ignore', notice: 'This topic is not linked to a session.' }
     }
     return { kind: 'stop', sessionId: topic.sessionId, threadId }
   }
-  const newIdea = parseNewIdea(text)
+  // This parser is the only multi-line command form; keep it gated on the
+  // registry so a name removed from the served set becomes ordinary text.
+  const newIdea = isServedCommand('new') ? parseNewIdea(text) : undefined
   if (newIdea !== undefined) {
     if (!addresseeMatches(newIdea.addressee, context.botUsername)) return { kind: 'ignore' }
     // The General topic (no message_thread_id) is the only place `/new` is accepted.
