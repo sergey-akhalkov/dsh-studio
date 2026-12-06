@@ -902,7 +902,7 @@ export class Bridge {
       const sent = await this.options.outbox.sendResolved(
         () => this.options.topics.currentThreadId(sessionId),
         OUTCOME.newConfirmed,
-        { maxChars: this.options.config.maxTextChars, priority: true },
+        { maxChars: this.options.config.maxTextChars, priority: true, single: true },
       )
       if (sent === 0) {
         // The mapping vanished after admission: a 0 is not sent, so deliver the
@@ -2063,6 +2063,7 @@ export class Bridge {
     const sent = await this.options.outbox
       .sendResolved(() => this.options.topics.currentThreadId(sessionId), OUTCOME.selectionLinked, {
         maxChars: this.options.config.maxTextChars,
+        priority: true,
       })
       .catch(() => 0)
     if (sent === 0) {

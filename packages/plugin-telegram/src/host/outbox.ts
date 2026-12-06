@@ -236,7 +236,11 @@ export class Outbox {
 
   /** A missing-thread repair may reserve its next turn in place, not behind itself. */
   async reserveRepairSlot(): Promise<void> {
-    if (this.inJob > 0) return
+    if (this.inJob > 0) {
+      // In place still means after an active retry_after deadline.
+      await this.gate(false)
+      return
+    }
     await this.enqueue(async () => undefined, false, undefined, false)
   }
 
@@ -806,7 +810,10 @@ export class Outbox {
       }
     } finally {
       this.running = false
-      if (this.queue.length === 0) {
+      // A job enqueued between the last loop check and this point must still run.
+      if (this.queue.length > 0) {
+        void this.pump()
+      } else {
         const waiters = this.waiters
         this.waiters = []
         for (const resolve of waiters) resolve()

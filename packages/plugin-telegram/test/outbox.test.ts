@@ -711,6 +711,20 @@ describe('outbound queue', () => {
       'command outcome',
       'second text',
     ])
+    expect(telegram.sent.map((message) => message.at)).toEqual([0, 3000, 6000])
+    expect(clock.time).toBeGreaterThanOrEqual(6000)
+  })
+
+  it('adds no message slot for a rename and a typing action between sends', async () => {
+    const { outbox, telegram, clock } = makeOutbox(3000)
+    void outbox.send(1, 'first text')
+    outbox.editTopicName(10, '💤 renamed')
+    outbox.typing(10)
+    void outbox.send(2, 'second text')
+    await outbox.idle()
+    expect(telegram.trace.find((entry) => entry.kind === 'topic-edit')?.at).toBe(0)
+    expect(telegram.trace.find((entry) => entry.kind === 'action')?.at).toBe(0)
+    expect(telegram.sent.map((message) => message.at)).toEqual([0, 3000])
     expect(clock.time).toBeGreaterThanOrEqual(3000)
   })
 

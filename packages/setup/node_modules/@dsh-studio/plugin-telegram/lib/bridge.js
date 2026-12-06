@@ -780,7 +780,7 @@ export class Bridge {
             return { outcome: 'skipped', notice: 'session identity missing' };
         this.setNewArgs(entry, { confirmation: 'claimed' });
         try {
-            const sent = await this.options.outbox.sendResolved(() => this.options.topics.currentThreadId(sessionId), OUTCOME.newConfirmed, { maxChars: this.options.config.maxTextChars, priority: true });
+            const sent = await this.options.outbox.sendResolved(() => this.options.topics.currentThreadId(sessionId), OUTCOME.newConfirmed, { maxChars: this.options.config.maxTextChars, priority: true, single: true });
             if (sent === 0) {
                 // The mapping vanished after admission: a 0 is not sent, so deliver the
                 // one confirmation in General instead of claiming an unproven send.
@@ -1878,6 +1878,7 @@ export class Bridge {
         const sent = await this.options.outbox
             .sendResolved(() => this.options.topics.currentThreadId(sessionId), OUTCOME.selectionLinked, {
             maxChars: this.options.config.maxTextChars,
+            priority: true,
         })
             .catch(() => 0);
         if (sent === 0) {
