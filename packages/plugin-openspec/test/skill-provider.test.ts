@@ -44,6 +44,7 @@ interface SkillProviderShape {
 
 interface FakeContext {
   skills: { registerProvider: (create: () => SkillProviderShape) => void }
+  systemPrompt: { section: (section: { name: string }) => void }
   get: (name: string) => undefined
 }
 
@@ -67,6 +68,9 @@ function createContext(): { ctx: FakeContext; providers: SkillProviderShape[] } 
         providers.push(create())
       },
     },
+    systemPrompt: {
+      section(): void {},
+    },
     get: () => undefined,
   }
   return { ctx, providers }
@@ -80,7 +84,7 @@ describe('openspec plugin', () => {
   it('exports the package identity and the injected service', async () => {
     const plugin = await loadPlugin()
     expect(plugin.name).toBe('@dsh-studio/plugin-openspec')
-    expect(plugin.inject).toEqual(['skills'])
+    expect(plugin.inject).toEqual(['skills', 'systemPrompt'])
   })
 
   it('lists the six pinned skills with the bundled rank and description', async () => {
