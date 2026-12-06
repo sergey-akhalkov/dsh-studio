@@ -99,6 +99,8 @@ interface Job {
   readonly force: boolean
   /** Whether this job reserves a message slot in the group budget. */
   readonly charged: boolean
+  /** An interactive reply that precedes ordinary queued content. */
+  readonly priority: boolean
   /** The value a dropped job resolves with, so callers keep their contract. */
   readonly cancelled: unknown
   readonly resolve: (value: unknown) => void
@@ -225,23 +227,27 @@ export class Outbox {
   }
 
   /**
-   * Reserve one FIFO turn for topic creation. An ordinary creation waits its
-   * FIFO turn so it never overtakes queued sends; a repair already running in a
-   * job reserves its next turn in place instead of enqueueing behind itself.
-   * Topic creation sends no message, so it takes no message slot.
+   * Start one topic request inside the queue: an ordinary creation takes its
+   * FIFO turn, a repair already inside a job runs in place, and both wait an
+   * active `retry_after` deadline. Only the request start is serialized; a slow
+   * response does not block the queue, so a stalled creation cannot stall sends.
    */
-  async reserveSlot(): Promise<void> {
-    await this.enqueue(async () => undefined, false, undefined, false)
-  }
-
-  /** A missing-thread repair may reserve its next turn in place, not behind itself. */
-  async reserveRepairSlot(): Promise<void> {
-    if (this.inJob > 0) {
-      // In place still means after an active retry_after deadline.
+  async runCreate<T>(start: () => Promise<T>, repair = false): Promise<T> {
+    let pending: Promise<T> | undefined
+    const begin = async (): Promise<void> => {
       await this.gate(false)
-      return
+      pending = start()
     }
-    await this.enqueue(async () => undefined, false, undefined, false)
+    if (repair && this.inJob > 0) {
+      await begin()
+    } else {
+      await this.enqueue(begin, false, undefined, false)
+    }
+    const request = pending
+    if (request === undefined) {
+      throw new TelegramError('suspended', 'the topic request did not start')
+    }
+    return await request
   }
 
   /** Send one new message, trimming it to the configured cap. */
@@ -758,13 +764,20 @@ export class Outbox {
         generation: this.generation,
         force,
         charged,
+        priority,
         cancelled,
         resolve: (value) => resolve(value as T),
         reject,
         run,
       }
-      if (priority) this.queue.unshift(job)
-      else this.queue.push(job)
+      if (priority) {
+        // A new reply follows the replies already waiting, and precedes every
+        // ordinary job, so two interactive answers keep their arrival order.
+        const index = this.queue.findIndex((item) => !item.priority)
+        this.queue.splice(index === -1 ? this.queue.length : index, 0, job)
+      } else {
+        this.queue.push(job)
+      }
       void this.pump()
     })
   }

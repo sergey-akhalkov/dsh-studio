@@ -1044,7 +1044,10 @@ export class Bridge {
         catch (error) {
             this.publishedCommandsFor = undefined;
             if (error instanceof TelegramError && error.code === 'rate-limited') {
-                this.commandsRetryAt = this.now() + (error.retryAfterMs ?? 1000);
+                const retryAfter = error.retryAfterMs ?? 1000;
+                this.commandsRetryAt = this.now() + retryAfter;
+                // Telegram's retry_after applies to the whole bot, not just this call.
+                this.options.outbox.deferGroup(retryAfter);
             }
             this.options.logger.warn(`telegram bridge: command menu not published (${messageOf(error)})`);
         }
@@ -1359,6 +1362,8 @@ export class Bridge {
                 this.options.logger.warn(`telegram bridge: another consumer polled this bot (attempt ${String(attempt)}); backing off`);
             },
             onRateLimited: (wait) => {
+                // A bot-scoped retry_after pauses every outbound operation.
+                this.options.outbox.deferGroup(wait);
                 this.options.logger.warn(`telegram bridge: rate limited; waiting ${String(Math.ceil(wait / 1000))}s`);
             },
             onTransient: (error) => {
@@ -1879,6 +1884,7 @@ export class Bridge {
             .sendResolved(() => this.options.topics.currentThreadId(sessionId), OUTCOME.selectionLinked, {
             maxChars: this.options.config.maxTextChars,
             priority: true,
+            single: true,
         })
             .catch(() => 0);
         if (sent === 0) {

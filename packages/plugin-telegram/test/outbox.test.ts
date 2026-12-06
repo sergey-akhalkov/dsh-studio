@@ -289,10 +289,21 @@ describe('outbound queue', () => {
 
   it('queues a topic-creation turn without consuming a message slot', async () => {
     const { outbox, telegram, clock } = makeOutbox(3000)
-    await outbox.reserveSlot()
+    await outbox.runCreate(async () => undefined)
     await outbox.send(1, 'after reservation')
     expect(telegram.sent[0]?.at).toBe(0)
     expect(clock.time).toBe(0)
+  })
+
+  it('waits a published cooldown before a topic-creation request', async () => {
+    const { outbox, clock } = makeOutbox(0)
+    outbox.deferGroup(7000)
+    let at = -1
+    await outbox.runCreate(async () => {
+      at = clock.time
+      return 1
+    })
+    expect(at).toBe(7000)
   })
 
   it('reserves a group slot for the plain fallback after a parse error', async () => {
@@ -713,6 +724,19 @@ describe('outbound queue', () => {
     ])
     expect(telegram.sent.map((message) => message.at)).toEqual([0, 3000, 6000])
     expect(clock.time).toBeGreaterThanOrEqual(6000)
+  })
+
+  it('keeps interactive replies in their arrival order', async () => {
+    const { outbox, telegram } = makeOutbox(3000)
+    void outbox.send(1, 'streamed text')
+    void outbox.send(1, 'question card', { priority: true })
+    void outbox.send(1, 'approval card', { priority: true })
+    await outbox.idle()
+    expect(telegram.sent.map((message) => message.text)).toEqual([
+      'streamed text',
+      'question card',
+      'approval card',
+    ])
   })
 
   it('adds no message slot for a rename and a typing action between sends', async () => {

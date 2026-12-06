@@ -31,12 +31,14 @@ message slot does not delay it.
 
 ### D3 - Interactive replies jump the queue
 
-`send`, `sendMessage`, and `sendResolved` accept `priority`. A priority job is unshifted instead of
-pushed. The bridge uses it for command outcomes, the session panel, `/new` confirmations, and the
-suspension notice; the question and approval brokers use it for cards and notices. Streamed
-assistant text, owner echoes, and history import stay ordinary. Priority still takes one charged
-slot, so the group limit holds. A reply can now appear above assistant text that was queued before
-it; the transcript reflects the interaction order, not the event order.
+`send`, `sendMessage`, and `sendResolved` accept `priority`. A priority job is inserted after the
+priority jobs already waiting and before every ordinary job, so interactive replies keep their
+arrival order and still precede streamed text. The bridge uses it for command outcomes, the session
+panel, `/new` confirmations, and the suspension notice; the question and approval brokers use it
+for cards and notices. Streamed assistant text, owner echoes, and history import stay ordinary.
+Priority still takes one charged slot, so the group limit holds. A reply can now appear above
+assistant text that was queued before it; the transcript reflects the interaction order, not the
+event order.
 
 ## Alternatives
 

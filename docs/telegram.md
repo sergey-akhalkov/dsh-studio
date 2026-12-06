@@ -271,7 +271,7 @@ an instance. Changing the token (a new bot) or the owner resets routing and also
   topic-name edits, message edits, and topic creation send no new message and take no slot; they
   wait only for an explicit `retry_after` deadline. Command outcomes, the session panel, `/new`
   confirmations, question and approval cards, and question notices jump ahead of streamed text,
-  owner echoes, and imported history in the same queue.
+  owner echoes, and imported history in the same queue, in their own arrival order.
   Forwarding starts at the assistant event and is delivered as group slots allow, so a short turn
   can end while its text still waits; each streamed message and each split part consumes one slot,
   and a plain-text parse fallback reserves its own. A busy turn can therefore

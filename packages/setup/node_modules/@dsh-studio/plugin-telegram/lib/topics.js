@@ -498,18 +498,31 @@ export class TopicManager {
         const generation = this.options.state.deliveryEpoch();
         let updated;
         try {
-            // Topic creation spends the same group budget as every other send; an
-            // ordinary creation waits its FIFO turn, a repair reserves in place.
-            if (repair)
-                await this.options.outbox.reserveRepairSlot();
-            else
-                await this.options.outbox.reserveSlot();
-            // Re-check the live gate, archive registry, binding, and generation after
-            // the slot wait, immediately before the API call.
-            if (this.isArchived(sessionId) ||
-                this.options.canAct?.() === false ||
-                this.options.chatId() !== chatId ||
-                this.options.state.deliveryEpoch() !== generation) {
+            // The request itself runs in the queue: an ordinary creation takes its FIFO
+            // turn, a repair runs in place, and both wait an active retry_after.
+            const created = await this.options.outbox.runCreate(async () => {
+                // Re-check the live gate, archive registry, binding, and generation now,
+                // immediately before the API call.
+                if (this.isArchived(sessionId) ||
+                    this.options.canAct?.() === false ||
+                    this.options.chatId() !== chatId ||
+                    this.options.state.deliveryEpoch() !== generation) {
+                    return undefined;
+                }
+                const desiredState = this.record(sessionId)?.desiredState ?? 'working';
+                // The unissued retry is consumed only immediately before the request.
+                if (recordedRetry) {
+                    this.options.state.save((targetState) => {
+                        const target = targetState.topics[sessionId];
+                        if (target === undefined)
+                            return;
+                        target.retryConsumed = true;
+                        target.updatedAt = this.now();
+                    });
+                }
+                return await this.options.client.createForumTopic(chatId, topicName(record.title, desiredState, sessionId));
+            }, repair);
+            if (created === undefined) {
                 // Nothing reached Telegram: the one recorded retry stays available.
                 if (dedicated)
                     this.discardDedicated(sessionId);
@@ -517,18 +530,6 @@ export class TopicManager {
                     this.restoreRetryAllowance(sessionId);
                 return undefined;
             }
-            const desiredState = this.record(sessionId)?.desiredState ?? 'working';
-            // The unissued retry is consumed only immediately before the request.
-            if (recordedRetry) {
-                this.options.state.save((targetState) => {
-                    const target = targetState.topics[sessionId];
-                    if (target === undefined)
-                        return;
-                    target.retryConsumed = true;
-                    target.updatedAt = this.now();
-                });
-            }
-            const created = await this.options.client.createForumTopic(chatId, topicName(record.title, desiredState, sessionId));
             this.options.state.save((targetState) => {
                 const target = targetState.topics[sessionId];
                 if (target === undefined)

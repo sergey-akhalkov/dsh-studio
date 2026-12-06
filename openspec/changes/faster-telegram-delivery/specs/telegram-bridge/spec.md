@@ -14,7 +14,8 @@ reserve a message slot, MUST stay in the same per-group FIFO queue, and MUST sti
 explicit Telegram `retry_after` deadline. An interactive reply — a command outcome, the session
 panel, a `/new` confirmation, a question or approval card, or a question notice — SHALL take
 precedence in that queue over streamed assistant text, owner echoes, and imported history, while
-still consuming one message slot.
+still consuming one message slot. Interactive replies SHALL keep their own arrival order among
+themselves.
 
 #### Scenario: Sustained burst stays within the group limit
 
@@ -35,3 +36,8 @@ still consuming one message slot.
 
 - **WHEN** a command outcome is queued behind streamed assistant text
 - **THEN** the outcome takes the next message slot and assistant text follows
+
+#### Scenario: Interactive replies keep their arrival order
+
+- **WHEN** a question card and an approval card are queued while streamed text waits
+- **THEN** both cards precede the text and arrive in the order they were queued

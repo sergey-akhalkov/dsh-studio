@@ -132,7 +132,7 @@ retries, share one group queue at about twenty messages per minute, honor `retry
 disable link previews for session text. Typing actions, topic-name edits, message edits, and topic
 creation send no new message and take no slot; they wait only for an explicit `retry_after`
 deadline. Command outcomes, the session panel, `/new` confirmations, and question or approval cards
-jump ahead of streamed text in the same queue. Assistant text over the configured cap is split into
+jump ahead of streamed text in the same queue, in their own arrival order. Assistant text over the configured cap is split into
 ordered parts instead of trimmed, so a message of N parts costs N slots; single-message actionable
 and notice text keeps the bounded trim. Each streamed assistant message and each split part
 consumes one slot of that budget, so a busy turn can delay its own completion and error notices

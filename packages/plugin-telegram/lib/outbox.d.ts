@@ -96,14 +96,12 @@ export declare class Outbox {
     deferGroup(retryAfterMs: number): void;
     private deferCooldown;
     /**
-     * Reserve one FIFO turn for topic creation. An ordinary creation waits its
-     * FIFO turn so it never overtakes queued sends; a repair already running in a
-     * job reserves its next turn in place instead of enqueueing behind itself.
-     * Topic creation sends no message, so it takes no message slot.
+     * Start one topic request inside the queue: an ordinary creation takes its
+     * FIFO turn, a repair already inside a job runs in place, and both wait an
+     * active `retry_after` deadline. Only the request start is serialized; a slow
+     * response does not block the queue, so a stalled creation cannot stall sends.
      */
-    reserveSlot(): Promise<void>;
-    /** A missing-thread repair may reserve its next turn in place, not behind itself. */
-    reserveRepairSlot(): Promise<void>;
+    runCreate<T>(start: () => Promise<T>, repair?: boolean): Promise<T>;
     /** Send one new message, trimming it to the configured cap. */
     send(threadId: number | undefined, text: string, options?: {
         readonly replyMarkup?: InlineKeyboard | null;

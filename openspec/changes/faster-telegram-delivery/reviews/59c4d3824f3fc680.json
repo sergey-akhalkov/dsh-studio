@@ -1,0 +1,16 @@
+{
+  "rule": "task-review",
+  "change": "faster-telegram-delivery",
+  "scope": "task",
+  "taskId": "59c4d3824f3fc680",
+  "digest": "fe5f2e11589525b929c4d34d2819b3f01c293735f89d40099a8737115f40ccc1",
+  "worktreeDigest": "e8fd7e740d7f087d72ce4a0f8c84fd06a0df24e34475c7f4b37c901cc8216a6c",
+  "verdict": "PASS",
+  "findings": [],
+  "target": {
+    "provider": "spawn",
+    "model": "gpt-6.2-astra",
+    "reasoningEffort": "xhigh"
+  },
+  "time": "2026-12-06T14:37:46.989Z"
+}
