@@ -1216,12 +1216,15 @@ available**, **Up to date**, **Needs attention**, and **Could not check** in tha
 is absent, and each heading carries its row count. A row shows a checkbox only when it is selectable,
 its name and monospace package or repository, a used-by chip, the installed pin or running runtime
 (commits in their short form, with the full value on hover), the checked latest value in monospace, and
-a status word with a dot. The latest value reads `Unavailable` when the source did not answer and
+a status word with a dot at the end of the name line. There is no separate Status column: the latest
+value carries the colour — red when a newer release exists, green when the row is current, and orange
+when the row needs a decision or attention — and the status word keeps the condition readable without
+relying on that colour. The latest value reads `Unavailable` when the source did not answer and
 carries a `Pre` marker when it is the prerelease fallback. A commit row's Latest is the newest stable
 release tag in publication order, and a `Pre` marker there means the repository publishes only
 prerelease tags. The status words are `Update`, `Current`,
 `Needs decision`, `Installed`, `Not installed`, `Couldn't check`, and the shape states; a row that
-cannot be selected states the reason in words under the status. The header checkbox selects every
+cannot be selected states the reason in the row detail. The header checkbox selects every
 available update and shows a mixed state for a partial selection. The table header is sticky.
 
 **The Environment.** DeepSeek Harness, Node.js, uv, nuphus-mcp, rtk, Python, Playwright, and ffmpeg

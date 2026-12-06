@@ -448,7 +448,7 @@ describe('table anatomy', () => {
     expect(text).toContain('table.usedBy')
     expect(text).toContain('table.current')
     expect(text).toContain('table.latest')
-    expect(text).toContain('table.status')
+    expect(text).not.toContain('table.status')
     const pkg = must(
       findAll(render.tree, (element) => element.props.className === 'dsh-deps-pkg')[0],
       'package',
@@ -460,6 +460,23 @@ describe('table anatomy', () => {
     expect(text).toContain('2.2.0')
     expect(text).toContain('3.0.0')
     expect(text).toContain('state.update')
+    expect(
+      textOf(
+        must(
+          findAll(render.tree, (element) => element.props.className === 'dsh-deps-rowstate')[0],
+          'row state',
+        ),
+      ),
+    ).toContain('state.update')
+    expect(
+      must(
+        findAll(
+          render.tree,
+          (element) => element.type === 'tr' && element.props['data-id'] === 'mcp-client',
+        )[0],
+        'row',
+      ).props['data-state'],
+    ).toBe('update')
     expect(
       findAll(render.tree, (element) => element.props.className === 'dsh-deps-dot'),
     ).toHaveLength(2)
@@ -597,7 +614,7 @@ describe('table anatomy', () => {
     const render = renderView(ready([decision]))
     const tree = render.tree
     expect(findAll(tree, (element) => element.type === 'Checkbox')).toHaveLength(1)
-    expect(textOf(tree)).toContain('reason.decision')
+    expect(textOf(tree)).not.toContain('reason.decision')
     ;(disclosure(render.tree, 'dsh-deps-expand-d').props.onClick as () => void)()
     const detailReason = must(
       findAll(render.tree, (element) => element.props.className === 'dsh-deps-detailreason')[0],
@@ -1018,6 +1035,8 @@ describe('accessibility and responsive contract', () => {
     expect(PAGE_CSS).toContain('grid-row: 2')
     expect(PAGE_CSS).toContain('position: sticky')
     expect(PAGE_CSS).toContain('.dsh-deps-cell-check label > span')
+    expect(PAGE_CSS).toContain('.dsh-deps-row[data-state="update"] .dsh-deps-latest')
+    expect(PAGE_CSS).not.toContain('dsh-deps-cell-status')
     expect(PAGE_CSS).not.toMatch(/#[0-9a-f]{3,6}/iu)
 
     const release = wire({ id: 'a', shape: 'release', state: 'update', name: 'A' })

@@ -54,7 +54,6 @@ export const EN: Record<string, string> = {
   'table.usedBy': 'Used by',
   'table.current': 'Current',
   'table.latest': 'Latest',
-  'table.status': 'Status',
   'group.updatesReady': 'Updates available',
   'group.upToDate': 'Up to date',
   'group.needsAttention': 'Needs attention',
