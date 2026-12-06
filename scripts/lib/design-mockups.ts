@@ -1,21 +1,31 @@
 /**
  * The change-intake mockup check: a change that recorded an owner-approved
- * mockup must carry its copy, a README checklist with at least one item,
- * citations of that exact mockup in the planning artifacts and a Visual
+ * mockup must carry its tracked copy, a README checklist with at least one
+ * item, citations of that exact mockup in the planning artifacts and a Visual
  * contract, and a numbered visual verification task naming the contract's
- * widths. When the change records `skip_specs: true`, the Visual contract may
- * live in design.md instead of a delta spec. A change without a mockup passes
- * without a copy. Pure filesystem reading; the CLI entry point prints the
- * problems.
+ * widths. The tracked `mockups/README.md` is the authoritative record of the
+ * copy; the interface draft is only an optional fallback. When the change
+ * records a top-level `skip_specs: true`, the Visual contract may live in
+ * design.md instead of a delta spec. A change without a mockup passes without
+ * a copy. Pure filesystem reading; the CLI entry point prints the problems.
  */
 
+import { createHash } from 'node:crypto'
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
-import { basename, join } from 'node:path'
+import { basename, join, posix } from 'node:path'
+import { parse as parseYaml } from 'yaml'
 
 /** One check result: the recorded path and the named problems. */
 export interface DesignMockupResult {
   readonly recorded: string | null
   readonly problems: readonly string[]
+}
+
+interface RecordedMockup {
+  /** The original mockup path recorded by the README (or the draft fallback). */
+  readonly source: string | null
+  /** The tracked copy under the change's mockups directory, root-relative. */
+  readonly copy: string | null
 }
 
 const CHANGE_NAME = /^[a-z0-9]+(?:-[a-z0-9]+)*$/u
@@ -25,17 +35,19 @@ const VISUAL_CONTRACT_REQUIREMENT = /^###\s+Requirement:\s*Visual contract\s*$/i
 const REQUIREMENT = /^###\s+Requirement:/u
 const REQUIREMENTS_SECTION = /^##\s+(?:ADDED|MODIFIED|REMOVED)\s+Requirements/u
 const VISUAL_CONTRACT_HEADING = /^(#{1,6})\s+.*\bvisual contract\b/iu
-const SKIP_SPECS = /^\s*skip_specs:\s*true\s*$/imu
 // A plain list item or a task item with non-empty text; an empty `- [ ]` is not a checklist.
 const CHECKLIST_ITEM = /^\s*(?:(?:[-*]|\d+\.)\s+\[[ xX]\]\s+\S|(?:[-*]|\d+\.)\s+(?!\[[ xX]\])\S)/u
 // One or more 3-4 digit widths sharing a final `px`, with a plain enumeration.
 const ENUMERATED_WIDTH =
   /((?:(?:\d{3,4})\s*(?:(?:,|\band\b|\bor\b|&|to|through|–|—|-)\s*)+)*\d{3,4})\s*px/giu
-const COMPARISON_VERB =
-  /\b(?:compare|compares|verify|verifies|check|checks|match|matches|matching)\b/iu
 // A path token continues through these characters, so `previous-` never matches a suffix.
 const PATH_TOKEN = /[A-Za-z0-9._/-]/u
 const PATH_SUFFIX = /[A-Za-z0-9_/-]/u
+const PATH_LIKE = /(?:\.{1,2}\/)?(?:[A-Za-z0-9._-]+\/)+[A-Za-z0-9._-]+\.(?:html?|md)/gu
+
+function normalizePath(path: string): string {
+  return posix.normalize(path.replaceAll('\\', '/')).replace(/^\.\//u, '')
+}
 
 function readText(root: string, path: string): string | undefined {
   try {
@@ -45,32 +57,86 @@ function readText(root: string, path: string): string | undefined {
   }
 }
 
-function fileNameOf(path: string): string {
-  return basename(path.replaceAll('\\', '/'))
+function readBytes(root: string, path: string): Buffer | undefined {
+  try {
+    return readFileSync(join(root, path))
+  } catch {
+    return undefined
+  }
 }
 
-function firstMockupCopy(root: string, name: string): string | undefined {
+function digest(bytes: Buffer): string {
+  return createHash('sha256').update(bytes).digest('hex')
+}
+
+function mockupCopies(root: string, name: string): string[] {
   const directory = join(root, 'openspec', 'changes', name, 'mockups')
-  if (!existsSync(directory)) return undefined
+  if (!existsSync(directory)) return []
   return readdirSync(directory)
     .filter((entry) => entry.toLowerCase().endsWith('.html'))
-    .sort()[0]
+    .sort()
+}
+
+function copyPathOf(token: string, changeDir: string): string {
+  const normalized = normalizePath(token)
+  if (normalized.startsWith(`${changeDir}/`)) return normalized
+  if (normalized.startsWith('mockups/')) return `${changeDir}/${normalized}`
+  return normalized
+}
+
+function isCopyToken(token: string, changeDir: string): boolean {
+  const normalized = normalizePath(token)
+  return (
+    (normalized.startsWith(`${changeDir}/mockups/`) && normalized.endsWith('.html')) ||
+    /^mockups\/[^/]+\.html$/u.test(normalized)
+  )
+}
+
+/** The tracked copy for a recorded source, preferring the same basename. */
+function inferCopy(root: string, name: string, source: string | null): string | null {
+  const changeDir = `openspec/changes/${name}`
+  const copies = mockupCopies(root, name)
+  if (source !== null) {
+    const sourceName = basename(normalizePath(source))
+    if (copies.includes(sourceName)) return `${changeDir}/mockups/${sourceName}`
+  }
+  return copies.length === 1 ? `${changeDir}/mockups/${copies[0] ?? ''}` : null
+}
+
+/** `.html` paths in the README, in reading order. */
+function htmlTokens(text: string): string[] {
+  return [...text.matchAll(/[`"']?([A-Za-z0-9._/-]+\.html?)[`"']?/gu)]
+    .map((match) => match[1] ?? '')
+    .filter((token) => token !== '')
+}
+
+function fromReadme(root: string, name: string, readme: string): RecordedMockup {
+  const changeDir = `openspec/changes/${name}`
+  const tokens = htmlTokens(readme)
+  const copyToken = tokens.find((token) => isCopyToken(token, changeDir))
+  const source = tokens.find((token) => token !== copyToken) ?? null
+  if (copyToken !== undefined) return { source, copy: copyPathOf(copyToken, changeDir) }
+  return { source, copy: inferCopy(root, name, source) }
+}
+
+function fromDraft(root: string, name: string, draft: string): RecordedMockup | null {
+  const match = MOCKUP_LINE.exec(draft)
+  if (match === null) return null
+  const value = (match[1] ?? '').trim()
+  if (value === '' || value.toLowerCase() === 'none') return null
+  return { source: value, copy: inferCopy(root, name, value) }
 }
 
 /**
- * Read the recorded mockup from the interface draft, falling back to a copy
- * already present in the change directory when no draft is available.
+ * Resolve the recorded mockup. The tracked README is authoritative; the
+ * interface draft is read only when the README is absent.
  */
-function recordedMockup(root: string, name: string): string | null {
+function recordedMockup(root: string, name: string): RecordedMockup | null {
+  const changeDir = `openspec/changes/${name}`
+  const readme = readText(root, `${changeDir}/mockups/README.md`)
+  if (readme !== undefined) return fromReadme(root, name, readme)
   const draft = readText(root, `.dsh/workflows/drafts/${name}/interface.md`)
-  const match = draft === undefined ? null : MOCKUP_LINE.exec(draft)
-  if (match !== null) {
-    const value = (match[1] ?? '').trim()
-    if (value === '' || value.toLowerCase() === 'none') return null
-    return value
-  }
-  const copy = firstMockupCopy(root, name)
-  return copy === undefined ? null : `openspec/changes/${name}/mockups/${copy}`
+  return draft === undefined ? null : fromDraft(root, name, draft)
 }
 
 /**
@@ -88,6 +154,23 @@ function hasReference(text: string, reference: string): boolean {
     index = text.indexOf(reference, index + 1)
   }
   return false
+}
+
+/** Resolve the path-like tokens in one document against its own directory. */
+function cites(
+  text: string | undefined,
+  documentPath: string,
+  targets: readonly string[],
+): boolean {
+  if (text === undefined) return false
+  const documentDirectory = posix.dirname(normalizePath(documentPath))
+  for (const match of text.matchAll(PATH_LIKE)) {
+    const token = normalizePath(match[0])
+    if (targets.includes(token)) return true
+    const resolved = posix.normalize(posix.join(documentDirectory, token))
+    if (targets.includes(resolved)) return true
+  }
+  return targets.some((target) => hasReference(text, target))
 }
 
 /** The delta spec's Visual contract requirement body, when declared. */
@@ -130,6 +213,23 @@ function requiredWidths(contract: readonly string[], checklist: string): string[
   return [...widths].sort()
 }
 
+/** True only for a boolean top-level `skip_specs: true`, like the workflow engine. */
+function declaresSkipSpecs(root: string, changeDir: string): boolean {
+  const text = readText(root, `${changeDir}/.openspec.yaml`)
+  if (text === undefined) return false
+  try {
+    const document: unknown = parseYaml(text)
+    return (
+      typeof document === 'object' &&
+      document !== null &&
+      !Array.isArray(document) &&
+      (document as Record<string, unknown>).skip_specs === true
+    )
+  } catch {
+    return false
+  }
+}
+
 /**
  * Check one change's mockup capture.
  * @param root - repository root.
@@ -138,21 +238,50 @@ function requiredWidths(contract: readonly string[], checklist: string): string[
  */
 export function checkDesignMockups(root: string, name: string): DesignMockupResult {
   if (!CHANGE_NAME.test(name)) throw new Error(`change name must be kebab-case: ${name}`)
-  const recorded = recordedMockup(root, name)
-  if (recorded === null) return { recorded: null, problems: [] }
+  const record = recordedMockup(root, name)
+  if (record === null) return { recorded: null, problems: [] }
 
   const problems: string[] = []
   const changeDir = `openspec/changes/${name}`
-  const copyName = fileNameOf(recorded)
-  const copyPath = `${changeDir}/mockups/${copyName}`
   const readmePath = `${changeDir}/mockups/README.md`
-  const references = [recorded, copyPath, `mockups/${copyName}`, readmePath, 'mockups/README.md']
-  const cites = (text: string | undefined): boolean =>
-    text !== undefined && references.some((reference) => hasReference(text, reference))
-
-  if (!existsSync(join(root, copyPath))) {
-    problems.push(`missing mockup copy ${copyPath}; copy ${recorded} into ${changeDir}/mockups/`)
+  const copy = record.copy
+  const copyName = copy === null ? null : basename(copy)
+  const mockupTargets = [
+    ...(record.source === null ? [] : [normalizePath(record.source)]),
+    ...(copy === null ? [] : [normalizePath(copy)]),
+  ]
+  if (copyName !== null) {
+    mockupTargets.push(`${changeDir}/mockups/${copyName}`, `mockups/${copyName}`)
   }
+  const readmeTargets = [readmePath, 'mockups/README.md']
+  const allTargets = [...mockupTargets, ...readmeTargets]
+  const citesAll = (text: string | undefined, documentPath: string): boolean =>
+    cites(text, documentPath, allTargets)
+  const citesMockup = (text: string, documentPath: string): boolean =>
+    cites(text, documentPath, mockupTargets)
+
+  if (copy === null) {
+    problems.push(
+      `missing mockup copy in ${changeDir}/mockups/; record the tracked copy in ${readmePath} and copy ${record.source ?? 'the approved mockup'} into ${changeDir}/mockups/`,
+    )
+  } else {
+    const bytes = readBytes(root, copy)
+    if (bytes === undefined) {
+      problems.push(
+        `missing mockup copy ${copy}; copy ${record.source ?? 'the mockup'} into ${copy}`,
+      )
+    } else if (bytes.length === 0) {
+      problems.push(`mockup copy ${copy} is empty; copy the approved mockup content`)
+    } else if (record.source !== null) {
+      const original = readBytes(root, normalizePath(record.source))
+      if (original !== undefined && digest(original) !== digest(bytes)) {
+        problems.push(
+          `mockup copy ${copy} differs from ${record.source}; refresh the tracked copy and its checklist`,
+        )
+      }
+    }
+  }
+
   const readme = readText(root, readmePath)
   if (readme === undefined) {
     problems.push(`missing ${readmePath}; write the 1:1 comparison checklist for the mockup`)
@@ -163,23 +292,24 @@ export function checkDesignMockups(root: string, name: string): DesignMockupResu
   }
 
   for (const artifact of ['proposal.md', 'design.md', 'tasks.md']) {
-    if (!cites(readText(root, `${changeDir}/${artifact}`))) {
+    if (!citesAll(readText(root, `${changeDir}/${artifact}`), `${changeDir}/${artifact}`)) {
       problems.push(
-        `${changeDir}/${artifact} does not cite ${copyPath} or ${readmePath}; add the tracked mockup reference`,
+        `${changeDir}/${artifact} does not cite ${copy ?? readmePath} or ${readmePath}; add the tracked mockup reference`,
       )
     }
   }
 
-  const skipSpecs = SKIP_SPECS.test(readText(root, `${changeDir}/.openspec.yaml`) ?? '')
-  const contracts: string[] = []
+  const skipSpecs = declaresSkipSpecs(root, changeDir)
+  const contracts: Array<{ text: string; path: string }> = []
   if (skipSpecs) {
-    const designContract = visualContractSection(readText(root, `${changeDir}/design.md`) ?? '')
-    if (designContract === undefined || !cites(designContract)) {
+    const designPath = `${changeDir}/design.md`
+    const designContract = visualContractSection(readText(root, designPath) ?? '')
+    if (designContract === undefined || !citesAll(designContract, designPath)) {
       problems.push(
-        `${changeDir}/design.md has no Visual contract section citing ${copyPath} or ${readmePath}; add the cited section because the change records skip_specs: true`,
+        `${designPath} has no Visual contract section citing ${copy ?? readmePath} or ${readmePath}; add the cited section because the change records skip_specs: true`,
       )
     } else {
-      contracts.push(designContract)
+      contracts.push({ text: designContract, path: designPath })
     }
   } else {
     const specDirectory = join(root, changeDir, 'specs')
@@ -188,34 +318,40 @@ export function checkDesignMockups(root: string, name: string): DesignMockupResu
       : []
     for (const path of specFiles) {
       const contract = visualContractRequirement(readText(root, path) ?? '')
-      if (contract !== undefined) contracts.push(contract)
+      if (contract !== undefined) contracts.push({ text: contract, path })
     }
-    if (!contracts.some((contract) => cites(contract))) {
+    if (!contracts.some((contract) => citesAll(contract.text, contract.path))) {
       problems.push(
-        `${changeDir}/specs/<capability>/spec.md has no Visual contract requirement citing ${copyPath} or ${readmePath}; add the cited requirement`,
+        `${changeDir}/specs/<capability>/spec.md has no Visual contract requirement citing ${copy ?? readmePath} or ${readmePath}; add the cited requirement`,
       )
     }
   }
 
-  const tasks = readText(root, `${changeDir}/tasks.md`) ?? ''
-  const widths = requiredWidths(contracts, readme ?? '')
+  const tasksPath = `${changeDir}/tasks.md`
+  const tasks = readText(root, tasksPath) ?? ''
+  const widths = requiredWidths(
+    contracts.map((contract) => contract.text),
+    readme ?? '',
+  )
   const visualTask = tasks.split(/\r?\n/u).some((line) => {
     const task = TASK_ITEM.exec(line)
     if (task === null) return false
     const text = task[1] ?? ''
+    const boundToMockup = citesMockup(text, tasksPath)
+    const comparesWithMockup = /\bcompare\b/iu.test(text) && /\bwith\b/iu.test(text)
+    const verifiesImplementation =
+      /\bverify\b/iu.test(text) && /\bimplementation\b/iu.test(text) && /\bmatches?\b/iu.test(text)
+    const matchesMockup = /\bmatches?\b/iu.test(text) && /\bmockups?\b/iu.test(text)
     const compares =
-      COMPARISON_VERB.test(text) &&
-      /\bimplementation\b/iu.test(text) &&
-      /\bmockups?\b/iu.test(text) &&
-      cites(text)
+      boundToMockup && (comparesWithMockup || verifiesImplementation || matchesMockup)
     if (!compares) return false
     return widths.every((width) => new RegExp(`(?:^|[^0-9])${width}(?![0-9])`, 'u').test(text))
   })
   if (!visualTask) {
     const widthText = widths.length === 0 ? 'the contract widths' : `${widths.join(', ')} px`
     problems.push(
-      `${changeDir}/tasks.md has no numbered visual verification task; add one comparing the implementation with the mockup at ${widthText} against ${readmePath}`,
+      `${tasksPath} has no numbered visual verification task; add one comparing the implemented interface with ${copy ?? `the mockup at ${widthText}`} at ${widthText} against ${readmePath}`,
     )
   }
-  return { recorded, problems }
+  return { recorded: record.source ?? copy ?? readmePath, problems }
 }
