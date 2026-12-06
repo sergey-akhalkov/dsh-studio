@@ -1,0 +1,160 @@
+## ADDED Requirements
+
+### Requirement: Cached inventory reads
+
+The Host SHALL answer the Worktrees list and the workspace overview from a per-workspace cache of a
+display snapshot and a deep snapshot, each with the instant it was produced and at most one refresh in
+flight. A request SHALL answer from the newest snapshot, and SHALL start one background refresh when
+that snapshot is older than its interval or missing, without waiting for it. A failed refresh SHALL keep
+the previous snapshot and SHALL NOT become a route error.
+
+#### Scenario: Warm list answers without a read
+
+- **WHEN** the panel opens a second time for the same workspace
+- **THEN** the payload arrives from the stored snapshot and no inventory read runs
+
+#### Scenario: Cold list fills the cache
+
+- **WHEN** no snapshot exists for the workspace
+- **THEN** the request performs one display read, answers with `state: cold`, stores the snapshot, and
+  starts the first deep refresh
+
+#### Scenario: Stale snapshot refreshes in the background
+
+- **WHEN** the newest display snapshot is 30 s old and the deep snapshot is 5 min old
+- **THEN** the request answers from them at once and starts one refresh per stale snapshot
+
+#### Scenario: Background refresh fails
+
+- **WHEN** the deep refresh cannot read the repository
+- **THEN** the previous snapshot stays served, the failure is logged, and no route error is returned
+
+### Requirement: Cache state in the list payload
+
+The list payload SHALL report the cache state as `cold`, `fresh`, or `refreshing`, together with the
+instant of the display snapshot and of the deep snapshot, the latter being null before the first deep
+refresh lands.
+
+#### Scenario: Refreshing is reported
+
+- **WHEN** a request answers from a stale snapshot and starts a background refresh
+- **THEN** the payload reports `refreshing` with both snapshot instants
+
+### Requirement: Own registration read for every deep refresh
+
+Every deep refresh SHALL take its own fresh registration read and SHALL re-prove the workspace's
+repository identity before reading any checkout facts; a snapshot whose identity changed SHALL be
+discarded instead of served.
+
+#### Scenario: Moved checkout is not walked
+
+- **WHEN** a registered checkout moved before a deep refresh and an ordinary directory sits at its old
+  path
+- **THEN** the refresh reads no facts and runs no nested walk at that old path
+
+### Requirement: Inventory cache reuse
+
+`/sizes` and `/overview` SHALL take the checkout list from the cached display snapshot and SHALL NOT
+repeat an inventory read for it. `/sizes` SHALL verify each path against a fresh registration read and
+SHALL NOT walk a path that is no longer registered.
+
+#### Scenario: Sizes reuse the inventory
+
+- **WHEN** the panel requests sizes for a workspace with a cached display snapshot
+- **THEN** the checkout list comes from that snapshot and no second inventory read runs
+
+#### Scenario: Overview reuses the inventories
+
+- **WHEN** the owner opens `All workspaces`
+- **THEN** each known workspace's counts come from its cached snapshot and no workspace is read twice
+
+#### Scenario: Moved checkout is dropped
+
+- **WHEN** a cached checkout path is no longer a registered worktree of the repository
+- **THEN** the size scan does not walk that path
+
+### Requirement: One registration version per response
+
+A response SHALL merge the newest deep facts onto one registration version. A checkout the deep snapshot
+does not cover SHALL be shown with `deep: false`, and `/list` and `/overview` SHALL return the same set.
+
+#### Scenario: New registration during a refresh
+
+- **WHEN** a display snapshot published after a new registration is served while an older deep read is
+  still running
+- **THEN** the response lists the new checkout with `deep: false`, the overview counts it in the same
+  category as the list, and both keep that row after the older deep read lands
+
+### Requirement: Deferred deep inventory reads
+
+The list route SHALL perform only the display read: registration, creation time, branch commit time,
+ancestry, the commits outside the base branch, the status inventory, and changed-path activity. It MUST
+NOT read flagged files, the submodule index, or the ignored-file listing, and MUST NOT walk the
+checkout for nested checkouts. The Host SHALL perform that deep read in the background and inside every
+removal decision.
+
+#### Scenario: Display read issues no deep command
+
+- **WHEN** the list route reads a workspace with linked worktrees
+- **THEN** no `ls-files -v`, `ls-files -s`, `ls-tree -r -d`, or `ls-files --others --ignored` runs per
+  row and no nested-checkout walk runs per row
+
+#### Scenario: Deep snapshot lands
+
+- **WHEN** the background deep read finishes
+- **THEN** the next list request returns the same rows with deep facts and the exact safe, review, and
+  in-use buckets
+
+### Requirement: Advisory list, authoritative removal
+
+A row without deep facts SHALL carry a flag that distinguishes it and SHALL NOT be reported as safe,
+eligible, or confirmable; its reason SHALL name the deferred deep read. Every route that can remove a
+checkout SHALL read that checkout completely before acting. An addressed removal request SHALL reach at
+most one distinct checkout, while a sweep SHALL re-verify each candidate separately.
+
+#### Scenario: Unverified row is not safe
+
+- **WHEN** a merged and clean checkout has no deep facts yet
+- **THEN** its row is not safe, eligible, or confirmable, its reason names the deferred deep read, and
+  the row is selectable but never preselected
+
+#### Scenario: Removal reads completely
+
+- **WHEN** the owner removes a row whose facts carry no deep read, or whose deep snapshot is stale
+- **THEN** the removal route reads that checkout completely; without a valid confirmation it refuses a
+  checkout that is not clean, and a confirmed request is still refused when the fresh read makes the
+  checkout unsafe or its fingerprint moved
+
+### Requirement: Preview resolves covered rows before the action
+
+The cleanup preview SHALL read every covered row without deep facts completely before the removal action
+covers it. A row that read proves safe SHALL stay selected and SHALL be removed without a confirmation
+only through the owner's removal action.
+
+#### Scenario: Preview resolves the row first
+
+- **WHEN** the preview covers a row whose facts carry no deep read
+- **THEN** the Host reads that row completely, the row stays selected, and no removal runs before the
+  owner's action
+
+#### Scenario: Unresolved row stays unselected
+
+- **WHEN** the complete read of a covered row fails
+- **THEN** the row is deselected and is not part of the removal request
+
+#### Scenario: Proven-safe row skips the confirmation
+
+- **WHEN** the owner's removal action covers a row whose complete read reports `safe`
+- **THEN** the removal runs without a confirmation and no fingerprint, while a clean merged row outside
+  the managed scope keeps the confirmation path
+
+### Requirement: Overview classification matches the list
+
+The overview SHALL classify a row without deep facts by the same precedence as the list: a known
+permanent protection, an unknown base, or a live turn first, then the review category.
+
+#### Scenario: Overview counts match the list
+
+- **WHEN** the overview lists a workspace whose rows carry no deep facts
+- **THEN** a protected or live-blocked row is counted in use and an ordinary merged row in review, as
+  the list buckets show them

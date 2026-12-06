@@ -1,0 +1,147 @@
+# Design
+
+## Measurement that drives the change
+
+Measured on this workspace with the shipped `packages/plugin-worktrees/lib/git.js` and its real
+`defaultGitRunner`: 213 linked checkouts, `readRepository` finished in **142.9 s**, git wall time
+**338.2 s**, with 852 × `ls-files -v -z` (four per checkout), 426 × `ls-files -s -z`, 426 ×
+`ls-tree -r -d`, 426 × `ls-files --others --ignored`, 213 × `status`, 213 × `log -1`, and about 135 ×
+`merge-base --is-ancestor`. The nested-checkout walk ran twice per checkout: 0.1–0.6 s on an ordinary
+checkout, 1.5–2.9 s on one with `node_modules`, where it stops at its 2000-directory cap.
+
+Four workers cut the wall time from ~480 s to 143 s. The remaining cost is structural: every checkout
+pays the delete proof, and `/diff` and `/remove` pay it for every checkout before reading the one the
+owner asked about.
+
+## Decision 1 — Two read depths instead of one
+
+The depth travels inside the existing options object (`readDepth?: 'display' | 'full'` on `GitOptions`
+and the read entry points, default `full`). It MUST NOT become a positional argument: `readWorktree`'s
+fifth parameter is `inventorySlot`, which holds a timed-out runner's slot, and relocating it would
+change a tested safety behavior.
+
+- `display`: creation time, branch commit time, `merge-base` plus `log` for the unmerged commits,
+  `status --untracked-files=all`, and the changed-path modification times.
+- `full`: today's read, unchanged, including the flagged-file passes, the submodule listings, the
+  ignored listing, and the nested-checkout walk.
+
+`WorktreeFacts.deep: boolean` records which depth produced the facts. A display fact set reports the
+deep fields as unknown rather than as "complete and empty": `flagged: []` with `flaggedComplete: false`
+would make `unsafeReason` refuse every row, and an empty ignored list without a read would call a dirty
+row clean. The field is therefore explicit and `planWorktree` reads it.
+
+Rejected: collapsing the four `ls-files -v` passes into one. It saves roughly a quarter of one deep read
+and leaves the paint at minutes.
+
+Rejected: paginating the row list. The host would still read every checkout for the hero and overview
+counts, and a partial inventory is a worse product than a stale one.
+
+## Decision 2 — Two snapshots per workspace, stale-while-revalidate
+
+`InventoryCache` keeps, per workspace: a display snapshot and a deep snapshot, each with the instant it
+was produced, plus one in-flight refresh per kind. **A missing snapshot counts as stale.** The first
+list request of a Host lifetime therefore performs the display read inline, stores it, and starts the
+first deep refresh immediately; `deepAt` stays `null` until that refresh lands. The deep refresh takes
+its own fresh registration read and re-proves the repository identity before reading any facts, so the
+old path of a moved checkout is never walked; a snapshot whose repository identity changed is discarded
+instead of merged.
+
+A request answers from the newest snapshot. When the snapshot is older than its interval (display 30 s,
+deep 5 min, missing = stale) the request also starts one background refresh and returns at once.
+Concurrent requests share the in-flight refresh. A failed refresh keeps the previous snapshot and its
+instant, logs the cause, and changes no response code.
+
+Rejected: a disk cache. It only helps a Host restart, and it would persist checkout facts the new Host
+cannot vouch for.
+
+Rejected: a client-side cache. The first request would still pay the full read, and two tabs would
+disagree.
+
+## Decision 3 — The list is advisory, the removal is authoritative
+
+`/list` and `/overview` read the cache. The removal routes stop planning the whole repository:
+
+- `/diff`, `/detail`, and `/remove` verify the requested path against a **fresh registration read**
+  (`git worktree list --porcelain` plus the common-directory identity, about 155 ms for 213 checkouts),
+  then read **that one candidate completely** — status, flagged files, submodules, ignored files, nested
+  checkouts, fingerprint. They MUST NOT read a neighbor's facts.
+- The sweep keeps its full repository read: it plans every row and was always a background job.
+
+This is the fresh inventory the delete re-validation requirement demands: registration plus repository
+identity for membership, a complete candidate read for the decision. A cached row can therefore only be
+a wrong hint, and the confirmation, fingerprint, and protection rules are untouched.
+
+Repeated candidate reads stay: a safe removal re-reads its own candidate before each step, as today.
+The rule is one *distinct* checkout per removal, never one call per request.
+
+`/list` and `/overview` merge the newest deep facts onto **one registration version**: a checkout the
+deep snapshot does not cover is shown with `deep: false`, so both surfaces see the same set even when a
+registration changed during a refresh. Classification applies the same precedence on both surfaces — a
+known permanent protection, an unknown base, or a live turn first, then the review category for a row
+without deep facts.
+
+The panel resolves a row without deep facts through that same candidate read. When the read proves the
+row safe, the deletion proceeds without a confirmation; when it proves the row unsafe, the route returns
+the confirmation payload and the preview shows the loss.
+
+## Decision 4 — No native scanner
+
+The measured split is roughly half git process spawns and half directory walks. A Rust walker would cut
+the second half and buy nothing on the first, and it would add a per-platform binary to a portable
+bundle that forbids install-time scripts. Not worth it.
+
+## Data flow
+
+```text
+Client -> /list        -> cache hit (<= 250 ms), state cold|fresh|refreshing
+cache  -> readRepository(display)  -> first inline read, then background
+cache  -> readRepository(full)     -> background deep refresh, first one at cold
+Client -> /diff, /remove           -> registration read + full read of one candidate
+Client -> /sizes                   -> cached display paths, verified against a fresh registration list
+```
+
+## Risk posture
+
+- Deployment: one local Host per profile, single user, no network surface added. The routes keep their
+  existing session/workspace authentication.
+- Filesystem boundary: the cache stores paths and Git facts only, never file content. `/sizes` walks
+  only paths that a fresh `git worktree list` still registers for the requested repository; a stale
+  path is dropped before the walk, so a moved checkout cannot make the scanner descend into an ordinary
+  directory. `measureCheckout` keeps its own no-symlink, single-owner rules.
+- Data loss: the only loss path in this plugin is `git worktree remove`. No removal decision reads the
+  cache; every one re-reads its candidate completely and re-applies every protection. A stale snapshot
+  can show a row that is gone or dirty; the removal refuses it.
+- Leak: a cached payload is the same payload the panel returned before, narrowed (no extra files or
+  contents), so caching widens no reader.
+- Review threshold: a stale display hint is an accepted P1; acting on one is P0, and the design forbids
+  it structurally.
+
+## Risks and limits
+
+- A stale snapshot can name a checkout that is already gone; the removal refuses it and the next refresh
+  fixes the list.
+- The first open of a Host lifetime still pays one display read: about 10 s at 213 checkouts.
+- Safe counts are empty until the first deep refresh completes; a row that is actually safe is shown as
+  needing review in the meantime, never the other way round.
+- The overview counts a row without deep facts in the same review category as the list, so the two
+  surfaces agree at every cache state.
+- Memory: two fact sets per known workspace, a few KB per checkout. The cache is per Host lifetime and
+  is cleared when a workspace's repository identity changes.
+- The 2000-directory cap keeps 97 checkouts permanently unremovable; see `issues.md`.
+
+## Tests
+
+- `git.test.ts`: a display read issues no `ls-files -v`, `ls-files -s`, `ls-tree`, `ls-files --others
+  --ignored`, and no nested walk; a full read still issues each; the timed-out slot retention test stays
+  green with the depth in the options object.
+- `policy.test.ts`: a display fact set never yields `safe` or `eligible`; every protection the display
+  read can still prove still refuses.
+- `host-index.test.ts`: with a controlled clock, a warm request returns without a read, a cold request
+  starts the first deep refresh, concurrent requests share it, and a failed refresh keeps the snapshot.
+- `routes.test.ts`: the list payload carries `cache` and `deep`; two list calls run one inventory read;
+  `/diff` and `/remove` read one candidate and no neighbor; `/sizes` runs no inventory read and drops a
+  path the fresh registration no longer lists.
+- `overview.test.ts`: a row without deep facts appears in the review category on the overview and in the
+  list buckets.
+- `client.test.ts` / `pane.test.ts`: a `deep: false` row lands in the review bucket, is selectable, is
+  never preselected, and a candidate read that proves it safe removes it instead of deselecting it.
