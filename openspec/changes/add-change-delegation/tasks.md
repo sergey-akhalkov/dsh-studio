@@ -9,9 +9,9 @@
 
 ## 2. Setup defaults and docs (lane 2, owns `packages/setup/defaults.yml`, `scripts/validate-composition.ts`, `scripts/test/validate-composition-defaults.test.ts`, `scripts/test/adapter-guidance.test.ts`, `docs/plugins.md`, `docs/openspec-status.md`)
 
-- [ ] 2.1 Add the `dsh-studio-codex-subagent` owner-default entry with `model: gpt-6.2-astra` and `reasoningEffort: xhigh`, and extend the `openspec` observability row with `mounted.section: "dsh-studio:change-delegation"`. Extend `scripts/validate-composition.ts` with two cases: an empty profile patch composes the row to `gpt-6.2-astra`/`xhigh`, and a profile patch with another model wins on that same row; verify with `pnpm exec vitest run scripts/test/validate-composition-defaults.test.ts scripts/test/adapter-guidance.test.ts`.
-- [ ] 2.2 Document the two model rows in `docs/plugins.md` (the Codex subagent default and the workflows reviewer), the profile override, the rule's credential-redaction, read-only, facts-only, fallback, and retryable/terminal review contract. Verify `pnpm lint` and the documented row ids match the defaults.
-- [ ] 2.3 Record the change in `docs/openspec-status.md` with its capability, task count, and the ship surface. Verify `pnpm lint` and the entry names `add-change-delegation`.
+- [x] 2.1 Add the `dsh-studio-codex-subagent` owner-default entry with `model: gpt-6.2-astra` and `reasoningEffort: xhigh`, and extend the `openspec` observability row with `mounted.section: "dsh-studio:change-delegation"`. Extend `scripts/validate-composition.ts` with two cases: an empty profile patch composes the row to `gpt-6.2-astra`/`xhigh`, and a profile patch with another model wins on that same row; verify with `pnpm exec vitest run scripts/test/validate-composition-defaults.test.ts scripts/test/adapter-guidance.test.ts`.
+- [x] 2.2 Document the two model rows in `docs/plugins.md` (the Codex subagent default and the workflows reviewer), the profile override, the rule's credential-redaction, read-only, facts-only, fallback, and retryable/terminal review contract. Verify `pnpm lint` and the documented row ids match the defaults.
+- [x] 2.3 Record the change in `docs/openspec-status.md` with its capability, task count, and the ship surface. Verify `pnpm lint` and the entry names `add-change-delegation`.
 
 ## 3. Generated output and gate (serial, `resource:setup-generation`, owns `packages/plugin-openspec/cordis.patch.yml`, `packages/plugin-openspec/lib/**`, `packages/setup/package.json`, `packages/setup/cordis.patch.yml`, `packages/setup/node_modules/**`)
 

@@ -93,13 +93,24 @@ function rowConfig(row: string): Record<string, unknown> {
   const parsed: unknown = parse(row)
   const entry = Array.isArray(parsed) && parsed.length === 1 ? parsed[0] : undefined
   if (typeof entry !== 'object' || entry === null || Array.isArray(entry)) {
-    throw new Error('the dumped goal-continuity row is not one YAML list item')
+    throw new Error('the dumped row is not one YAML list item')
   }
   const config = (entry as { readonly config?: unknown }).config
   if (typeof config !== 'object' || config === null || Array.isArray(config)) {
-    throw new Error('the dumped goal-continuity row has no config object')
+    throw new Error('the dumped row has no config object')
   }
   return config as Record<string, unknown>
+}
+
+/** The Codex route model shared by change delegation and the shipped reviewer. */
+export function assertCodexRouteDefaults(row: string, label: string): void {
+  const config = rowConfig(row)
+  if (config.model !== 'gpt-6.2-astra') {
+    throw new Error(`${label}: config.model must be gpt-6.2-astra`)
+  }
+  if (config.reasoningEffort !== 'xhigh') {
+    throw new Error(`${label}: config.reasoningEffort must be xhigh`)
+  }
 }
 
 /** The nested recovery policy, which a row line check cannot prove. */
@@ -418,6 +429,12 @@ function main(): number {
         }
       })
 
+      step('compose the Codex route model for change delegation', () => {
+        const row = rowBlock(dump.stdout, 'dsh-studio-codex-subagent')
+        if (row === '') throw new Error('codex-subagent row is missing')
+        assertCodexRouteDefaults(row, 'dsh-studio-codex-subagent')
+      })
+
       step('ship both lazy servers with enabled guidance rows and no static adapter', () => {
         const lazy = rowBlock(dump.stdout, 'dsh-studio-mcp-lazy')
         for (const expected of [
@@ -449,6 +466,36 @@ function main(): number {
         writeFileSync(path, text, 'utf8')
         return path
       }
+      const codexModelOverride = run(
+        base,
+        [
+          '--profile',
+          'ci',
+          '--patch',
+          overlay(
+            'codex-model.yml',
+            [
+              '- id: dsh-studio-codex-subagent',
+              '  config:',
+              '    model: gpt-6.2-alt',
+              '    reasoningEffort: high',
+              '',
+            ].join('\n'),
+          ),
+          '--dump-config',
+        ],
+        env,
+      )
+      step('let a profile patch override the Codex route model', () => {
+        if (codexModelOverride.status !== 0) throw failure(codexModelOverride)
+        const row = rowBlock(codexModelOverride.stdout, 'dsh-studio-codex-subagent')
+        if (!rowHasLine(row, 'model: gpt-6.2-alt')) {
+          throw new Error('the profile model did not win on the codex-subagent row')
+        }
+        if (!rowHasLine(row, 'reasoningEffort: high')) {
+          throw new Error('the profile reasoning effort did not win on the codex-subagent row')
+        }
+      })
       const staleEnable = run(
         base,
         [

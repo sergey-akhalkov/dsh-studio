@@ -114,3 +114,22 @@ describe('setup lazy MCP configuration', () => {
     expect(patch).toContain('serverName: serena')
   })
 })
+
+describe('setup change-delegation defaults', () => {
+  const defaults = parseDefaults(
+    readFileSync(join(repoRoot, 'packages', 'setup', 'defaults.yml'), 'utf8'),
+  )
+
+  it('pins the Codex route and mounts the rule on the OpenSpec row', () => {
+    const codex = defaults.find((entry) => entry.id === 'dsh-studio-codex-subagent')
+    expect(codex?.config).toMatchObject({ model: 'gpt-6.2-astra', reasoningEffort: 'xhigh' })
+    const observability = defaults.find((entry) => entry.id === 'dsh-studio-observability')
+    const rows = observability?.config?.rows as
+      | Array<{ id: string; mounted?: Record<string, string> }>
+      | undefined
+    expect(rows?.find((row) => row.id === 'openspec')?.mounted).toEqual({
+      section: 'dsh-studio:change-delegation',
+      skill: 'openspec-propose',
+    })
+  })
+})

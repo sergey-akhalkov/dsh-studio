@@ -1122,6 +1122,22 @@ picker, panel and six skills keep working. The assets are read-only: editing the
 workspace-local copy through the engine's editor and approval flow, the plugin asset stays unchanged,
 and the plugin never writes `.dsh/workflows/`.
 
+The bundle also registers the always-on `dsh-studio:change-delegation` section (order 130, bounded at
+400 estimated tokens) for OpenSpec change work only: research, proposals, designs, delta specs, and
+tasks go to the Codex route, while implementing a change's tasks stays with the lead. The section
+requires credentials, tokens, keys, and secret values to be replaced with a synthetic marker (the
+lead names the redacted value), a facts-only pack, and the child's read-only boundary; the lead writes
+the returned text verbatim and adds no idea of its own. When the child fails, is not signed in, names
+an unknown model, hits a limit or timeout, or returns no usable answer, the lead does that stage
+itself, states the fallback, and may analyze and propose a design preserving the stated requirements
+and facts. Reviews stay on `workflows`: a retryable reviewer failure hands the round to the configured
+fallback, while a terminal ERROR such as invalid output is reported and stays unapproved. The rule
+names no model: the setup owner defaults pin `dsh-studio-codex-subagent` to `gpt-6.2-astra` at
+`xhigh`, the same model and effort as the `dsh-studio-workflows` reviewer (fallback `flash`), and a
+profile patch overrides either row. `alwaysOn: false` drops only this section and keeps the six
+skills. The registered text measures 1,594 bytes (398 estimated tokens), checked by the package
+budget test; say `stop change delegation` or `normal mode` to suspend it.
+
 The intake also captures an owner-approved design mockup. The change-intake interface draft
 (`.dsh/workflows/drafts/<name>/interface.md`) records `mockup: <path>` or `mockup: none`, and that draft
 decides whether a capture is required: a path must have the tracked

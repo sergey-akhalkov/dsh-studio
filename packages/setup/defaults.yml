@@ -24,6 +24,12 @@
   config:
     default: standard
     selectedDefault: cordis
+# The Codex route serves change-delegation authoring and the shipped review
+# executor; a profile patch still wins on either row.
+- id: dsh-studio-codex-subagent
+  config:
+    model: gpt-6.2-astra
+    reasoningEffort: xhigh
 # Both shipped MCP servers are dormant behind the lazy proxy; the setup mounts no
 # static adapter row. A profile that wants a static adapter adds its own
 # `@deepseek-ai/dsh-mcp-client` row and empties the lazy `servers` list (see
@@ -176,9 +182,10 @@
       - id: openspec
         label: OpenSpec
         kind: guidance
-        trigger: an OpenSpec skill is loaded
+        trigger: the change-delegation rules are assembled or an OpenSpec skill is loaded
         goal: a change is proposed, applied, and archived by its artifacts
         mounted:
+          section: "dsh-studio:change-delegation"
           skill: openspec-propose
       - id: rust
         label: Rust
