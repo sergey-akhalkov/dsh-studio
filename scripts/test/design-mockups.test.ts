@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -58,6 +58,41 @@ function captured(root: string): void {
     root,
     `openspec/changes/${NAME}/tasks.md`,
     '- [ ] 1.1 Compare the implementation with mockups/review.html at 430, 500, and 700 px in both themes; verify every item in mockups/README.md.\n',
+  )
+}
+
+function crlf(root: string): void {
+  for (const path of [
+    `.dsh/workflows/drafts/${NAME}/interface.md`,
+    `openspec/changes/${NAME}/mockups/README.md`,
+    `openspec/changes/${NAME}/proposal.md`,
+    `openspec/changes/${NAME}/design.md`,
+    `openspec/changes/${NAME}/specs/dashboard/spec.md`,
+    `openspec/changes/${NAME}/tasks.md`,
+  ]) {
+    writeFileSync(join(root, path), readFileSync(join(root, path), 'utf8').replaceAll('\n', '\r\n'))
+  }
+}
+
+function capturedSkipSpecs(root: string): void {
+  captured(root)
+  rmSync(join(root, `openspec/changes/${NAME}/specs`), { recursive: true, force: true })
+  write(root, `openspec/changes/${NAME}/.openspec.yaml`, 'skip_specs: true\n')
+  write(
+    root,
+    `openspec/changes/${NAME}/design.md`,
+    [
+      '# Design',
+      '',
+      'Reference mockups/review.html.',
+      '',
+      '## Visual contract',
+      'The mockups/review.html is the contract; compare at 430, 500, and 700 px in both themes.',
+      '',
+      '## Decisions',
+      'Nothing else.',
+      '',
+    ].join('\n'),
   )
 }
 
@@ -180,6 +215,98 @@ describe('design mockup capture check', () => {
     )
     expect(checkDesignMockups(root, NAME).problems.join('\n')).toContain(
       'no numbered visual verification task',
+    )
+  })
+
+  it('refuses a checklist with only headings and empty checkbox markers', () => {
+    const root = workspace()
+    captured(root)
+    write(
+      root,
+      `openspec/changes/${NAME}/mockups/README.md`,
+      '# Checklist\n\n## What is the contract\n\n- [ ]\n- [x]\n',
+    )
+    expect(checkDesignMockups(root, NAME).problems.join('\n')).toContain('no checklist item')
+  })
+
+  it('refuses a citation of a longer file name that only ends with the mockup name', () => {
+    const root = workspace()
+    captured(root)
+    write(
+      root,
+      `openspec/changes/${NAME}/proposal.md`,
+      'See mockups/previous-review.html for the earlier design.\n',
+    )
+    expect(checkDesignMockups(root, NAME).problems.join('\n')).toContain(
+      `openspec/changes/${NAME}/proposal.md does not cite`,
+    )
+  })
+
+  it('reads no-space, shared-unit, and four-digit widths', () => {
+    const root = workspace()
+    captured(root)
+    write(
+      root,
+      `openspec/changes/${NAME}/specs/dashboard/spec.md`,
+      [
+        '## ADDED Requirements',
+        '',
+        '### Requirement: Visual contract',
+        'The mockups/review.html is the contract; compare at 430px, 500 and 1280 px in both themes.',
+        '',
+      ].join('\n'),
+    )
+    write(
+      root,
+      `openspec/changes/${NAME}/tasks.md`,
+      '- [ ] 1.1 Compare the implementation with mockups/review.html at 430px, 500 and 1280 px in both themes.\n',
+    )
+    expect(checkDesignMockups(root, NAME).problems).toEqual([])
+
+    write(
+      root,
+      `openspec/changes/${NAME}/tasks.md`,
+      '- [ ] 1.1 Compare the implementation with mockups/review.html at 430px and 500 px in both themes.\n',
+    )
+    expect(checkDesignMockups(root, NAME).problems.join('\n')).toContain(
+      'no numbered visual verification task',
+    )
+  })
+
+  it('accepts an explicit "visually verify that the implementation matches" task', () => {
+    const root = workspace()
+    captured(root)
+    write(
+      root,
+      `openspec/changes/${NAME}/tasks.md`,
+      '- [ ] 1.1 Visually verify that the implementation matches mockups/README.md at 430, 500, and 700 px in both themes.\n',
+    )
+    expect(checkDesignMockups(root, NAME).problems).toEqual([])
+  })
+
+  it('reads a CRLF copy of the positive fixture', () => {
+    const root = workspace()
+    captured(root)
+    crlf(root)
+    expect(checkDesignMockups(root, NAME).problems).toEqual([])
+  })
+
+  it('accepts a design.md Visual contract when the change records skip_specs: true', () => {
+    const root = workspace()
+    capturedSkipSpecs(root)
+    expect(checkDesignMockups(root, NAME).problems).toEqual([])
+  })
+
+  it('refuses a skip_specs change whose design.md has no Visual contract', () => {
+    const root = workspace()
+    capturedSkipSpecs(root)
+    write(
+      root,
+      `openspec/changes/${NAME}/design.md`,
+      '# Design\n\nReference mockups/review.html.\n',
+    )
+    expect(checkDesignMockups(root, NAME).problems.join('\n')).toContain(
+      'design.md has no Visual contract section',
     )
   })
 
