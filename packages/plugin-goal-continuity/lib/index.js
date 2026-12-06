@@ -1,6 +1,6 @@
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { closeSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync, writeSync, } from 'node:fs';
-import { mkdir, readdir, rename, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, rename, unlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -1406,24 +1406,43 @@ function cachedVerdict(workspace, goalId, digest) {
 function attemptsDirectory(workspace, goalId) {
     return join(recordDirectory(workspace, goalId), 'attempts');
 }
-/** Count the reviews this goal has actually started; policy records do not count. */
+/**
+ * Count the reviews this goal has actually started; policy records do not count.
+ * Only an absent directory is an empty budget: an unreadable ledger is
+ * unverifiable, so the caller must withhold instead of starting a free review.
+ */
 async function countReviewAttempts(workspace, goalId) {
     try {
         return (await readdir(attemptsDirectory(workspace, goalId))).length;
     }
-    catch {
-        return 0;
+    catch (error) {
+        return error.code === 'ENOENT' ? 0 : undefined;
     }
 }
-/** Charge one started review against the goal's bounded model-call budget. */
-async function recordReviewAttempt(workspace, goalId) {
+/**
+ * Charge one review against the goal's bounded model-call budget before it
+ * starts, so a crash cannot refill the budget. The returned path is refunded
+ * when the target turns out unavailable and no model call was spent.
+ */
+async function reserveReviewAttempt(workspace, goalId) {
     const directory = attemptsDirectory(workspace, goalId);
+    const path = join(directory, `${Date.now()}-${randomUUID()}`);
     try {
         await mkdir(directory, { recursive: true });
-        await writeFile(join(directory, `${Date.now()}-${randomUUID()}`), '1', 'utf8');
+        await writeFile(path, '1', 'utf8');
+        return path;
     }
     catch {
-        // Audit state is best-effort; the tool decision is already determined.
+        return undefined;
+    }
+}
+/** Refund one reserved attempt whose review never spent a model call. */
+async function releaseReviewAttempt(path) {
+    try {
+        await unlink(path);
+    }
+    catch {
+        // A missing reservation is already refunded.
     }
 }
 /** Write one local record atomically; the gate never fails a session on an audit write. */
@@ -2072,6 +2091,12 @@ function installBlockReview(ctx, config) {
             preset: config.reviewerPreset,
         };
         const reviewed = await countReviewAttempts(reviewWorkspace, goal.id);
+        if (reviewed === undefined) {
+            // An unreadable ledger cannot prove the budget is unspent: withhold instead
+            // of granting an unbounded review.
+            releaseGuard();
+            return denyWith(`${label} could not run: the review-attempt ledger is unreadable, so the per-goal review budget (${config.maxReviewsPerGoal}) cannot be verified. The goal stays active. Fix the local review state, then retry. Record: ${record}.`, REVIEW_ERROR_CODE, denialName);
+        }
         if (reviewed >= config.maxReviewsPerGoal) {
             const detail = `the per-goal review budget (${config.maxReviewsPerGoal}) is exhausted`;
             const written = await recordPolicy(agent, workspace, goal, digest, subjectKind, 'exhausted', 'onExhausted', detail, target, false, evidence, decisionDigest);
@@ -2102,10 +2127,17 @@ function installBlockReview(ctx, config) {
             releaseGuard();
             return denyWith(`${label} could not run (${detail}) and onReviewError is "deny". The goal stays active. Fix the review target or set blockReview.onReviewError to "allow". Record: ${record}.`, REVIEW_ERROR_CODE, denialName);
         }
+        // Reserve the attempt before the review starts: a crash between the model
+        // call and its audit write must not refill the bounded budget.
+        const attempt = await reserveReviewAttempt(reviewWorkspace, goal.id);
+        if (attempt === undefined) {
+            releaseGuard();
+            return denyWith(`${label} could not reserve its review attempt, so no review was started and the proposal is not approved. The goal stays active. Fix the local review state, then retry. Record: ${record}.`, REVIEW_ERROR_CODE, denialName);
+        }
         const outcome = await runReview(ctx, agent, workspace, prompt, subjectKind, config, exec.signal);
-        // Charge a review that actually started; an unavailable target spends no model call.
-        if (outcome.kind === 'reviewed' || (outcome.kind === 'error' && outcome.started)) {
-            await recordReviewAttempt(reviewWorkspace, goal.id);
+        // An unavailable target spends no model call, so its reservation is refunded.
+        if (outcome.kind === 'unavailable' || (outcome.kind === 'error' && !outcome.started)) {
+            await releaseReviewAttempt(attempt);
         }
         if (outcome.kind === 'unavailable') {
             const detail = redact(outcome.detail, workspace);
@@ -4299,16 +4331,9 @@ function epochMatches(left, right) {
         left.objectiveDigest === right.objectiveDigest &&
         left.materialCounter === right.materialCounter);
 }
-/**
- * The exact reviewed grant evidence: the same bounded, redacted instructions and
- * grant ledger the reviewer saw. A granted default is bound to this digest, so a
- * changed source, scope, or working directory cannot revalidate a stale verdict.
- */
-function grantSourcesDigest(workspace) {
-    // Bind the canonical source identity and the whole evidence. Incremental hashing
-    // keeps large files off one string, and an unreadable source is unverifiable.
+/** The reviewed grant sources, with `(missing)` standing in for an absent file. */
+function grantSourceTexts(workspace) {
     const root = resolve(workspace);
-    const hash = createHash('sha256');
     const source = (path) => {
         try {
             return readFileSync(path, 'utf8');
@@ -4319,10 +4344,30 @@ function grantSourcesDigest(workspace) {
             return undefined;
         }
     };
-    for (const path of [join(root, 'AGENTS.md'), join(root, GRANTS_PATH)]) {
-        const content = source(path);
-        if (content === undefined)
-            return undefined;
+    const instructions = source(join(root, 'AGENTS.md'));
+    const grants = source(join(root, GRANTS_PATH));
+    if (instructions === undefined || grants === undefined)
+        return undefined;
+    return { instructions, grants };
+}
+/**
+ * The exact reviewed grant evidence: the same bounded, redacted instructions and
+ * grant ledger the reviewer saw. A granted default is bound to this digest, so a
+ * changed source, scope, or working directory cannot revalidate a stale verdict.
+ */
+function grantSourcesDigest(workspace) {
+    // Bind the canonical source identity and the whole evidence. Incremental hashing
+    // keeps large files off one string, and an unreadable source is unverifiable.
+    const sources = grantSourceTexts(workspace);
+    if (sources === undefined)
+        return undefined;
+    const root = resolve(workspace);
+    const hash = createHash('sha256');
+    const entries = [
+        [join(root, 'AGENTS.md'), sources.instructions],
+        [join(root, GRANTS_PATH), sources.grants],
+    ];
+    for (const [path, content] of entries) {
         hash.update(path);
         hash.update('\u0000');
         hash.update(String(content.length));
@@ -4331,6 +4376,42 @@ function grantSourcesDigest(workspace) {
         hash.update('\u0000');
     }
     return hash.digest('hex');
+}
+/** One date-shaped token, the only accepted form of a grant date. */
+const GRANT_DATE = /\b\d{4}-\d{2}-\d{2}\b/u;
+/** A grant word: a dated line only authorizes when it grants something. */
+const GRANT_WORD = /grant|authoriz|approv|permission|allow/iu;
+/**
+ * Whether the reviewed grant sources carry at least one concrete dated grant.
+ * A hash over two absent files is stable evidence of nothing, so a reviewer's
+ * `granted` classification needs a real dated permission in the reviewed source.
+ */
+function datedGrantPresent(workspace) {
+    const sources = grantSourceTexts(workspace);
+    if (sources === undefined)
+        return false;
+    try {
+        const ledger = JSON.parse(sources.grants);
+        if (Array.isArray(ledger)) {
+            for (const entry of ledger) {
+                if (!isRecord(entry))
+                    continue;
+                const date = typeof entry.date === 'string' ? entry.date.trim() : '';
+                const scope = typeof entry.scope === 'string' ? entry.scope.trim() : '';
+                const action = typeof entry.action === 'string' ? entry.action.trim() : '';
+                if (GRANT_DATE.test(date) && (scope !== '' || action !== ''))
+                    return true;
+            }
+        }
+    }
+    catch {
+        // A prose or malformed ledger carries no structured grant.
+    }
+    for (const line of sources.instructions.split(/\r?\n/u)) {
+        if (GRANT_DATE.test(line) && GRANT_WORD.test(line))
+            return true;
+    }
+    return false;
 }
 function assumptionsDirectory(workspace, sessionId) {
     return join(workspace, '.dsh', 'goal-continuity', createHash('sha256').update(sessionId).digest('hex').slice(0, 16), 'assumptions');
@@ -4481,7 +4562,10 @@ function reviewAssumptionEligibility(ctx, goal, stateWorkspace, evidenceWorkspac
     }
     if (classification.resource === 'granted') {
         if (review.grantsDigest === undefined ||
-            review.grantsDigest !== grantSourcesDigest(evidenceWorkspace)) {
+            review.grantsDigest !== grantSourcesDigest(evidenceWorkspace) ||
+            // A reviewer verdict alone is not a permission: the reviewed source must
+            // still carry the concrete dated grant its `granted` classification names.
+            !datedGrantPresent(evidenceWorkspace)) {
             return undefined;
         }
     }
@@ -7355,6 +7439,7 @@ export function apply(ctx, config) {
                 recovering: false,
                 recoveryPending: false,
                 recoveryCause: undefined,
+                recoveryTurnKey: null,
                 pendingLaneStarts: new Map(),
                 observedLaneChildren: new Map(),
                 laneStartResults: new Map(),
@@ -7415,6 +7500,57 @@ export function apply(ctx, config) {
         if (review === undefined)
             return false;
         return (reviewAssumptionEligibility(ctx, goal, reviewWorkspace, workspaceFor(ctx, agent), review, resolved.assumptionPolicy) !== undefined);
+    }
+    /**
+     * Whether one persisted assumed decision may still allow continuation. The
+     * master switch is live, and a grant-backed decision additionally needs its
+     * reviewed sources unchanged and a concrete dated grant still present. A
+     * receipt-only legacy fixture carries no review and no grant to revalidate, so
+     * its write-time digest stays its only authority.
+     */
+    function assumedDecisionActive(agent, goal, decision) {
+        if (decision.kind !== 'assumed')
+            return true;
+        if (!resolved.enabled || !resolved.defaultOnPending)
+            return false;
+        const workspace = stateWorkspaceFor(ctx, agent);
+        const review = readQuestionReview(workspace, goal.id, decision.askCallId);
+        if (review === undefined)
+            return true;
+        const record = readAssumptionRecord(workspace, agent.session.id, decision.askCallId);
+        if (record?.supersededBy !== undefined)
+            return false;
+        const classification = review.classification;
+        if (!assumptionResourceAdmissible(classification, resolved.assumptionPolicy))
+            return false;
+        if (classification.resource !== 'granted')
+            return true;
+        const evidenceWorkspace = workspaceFor(ctx, agent);
+        return (review.grantsDigest !== undefined &&
+            review.grantsDigest === grantSourcesDigest(evidenceWorkspace) &&
+            datedGrantPresent(evidenceWorkspace));
+    }
+    /**
+     * The plan with every assumed decision whose policy or grant basis no longer
+     * holds removed. A persisted assumption is stale evidence the moment its
+     * switch is disabled or its covering grant is withdrawn or changed.
+     */
+    function liveContinuationPlan(agent, plan) {
+        if (plan?.decisions === undefined)
+            return plan;
+        const goal = readGoal(agent);
+        if (goal === undefined)
+            return plan;
+        const keep = plan.decisions.map((decision) => decision.kind !== 'assumed' || assumedDecisionActive(agent, goal, decision));
+        if (keep.every((value) => value))
+            return plan;
+        const decisions = plan.decisions.filter((_decision, index) => keep[index]);
+        const decisionKeys = plan.decisionKeys?.filter((_key, index) => keep[index]);
+        return {
+            ...plan,
+            decisions,
+            ...(decisionKeys === undefined ? {} : { decisionKeys }),
+        };
     }
     /**
      * Load the durable counters and merge a paid journal onto them. A record that
@@ -7827,8 +7963,12 @@ export function apply(ctx, config) {
         // working directory the prior implementation used, so an upgrade cannot refill.
         const stableReviewed = await countReviewAttempts(reviewWorkspace, goal.id);
         const legacyWorkspace = workspace;
-        const reviewed = Math.max(stableReviewed, legacyWorkspace === reviewWorkspace ? 0 : await countReviewAttempts(legacyWorkspace, goal.id));
-        if (reviewed >= resolved.blockReview.maxReviewsPerGoal) {
+        const legacyReviewed = legacyWorkspace === reviewWorkspace ? 0 : await countReviewAttempts(legacyWorkspace, goal.id);
+        if (stableReviewed === undefined || legacyReviewed === undefined) {
+            appendStatus(reviewWorkspace, agent.session.id, 'restart', 'the restored ask stays withheld because the review-attempt ledger is unreadable');
+            return;
+        }
+        if (Math.max(stableReviewed, legacyReviewed) >= resolved.blockReview.maxReviewsPerGoal) {
             appendStatus(reviewWorkspace, agent.session.id, 'restart', 'the restored ask stays withheld because the review bound is spent');
             return;
         }
@@ -7844,9 +7984,15 @@ export function apply(ctx, config) {
             appendStatus(reviewWorkspace, agent.session.id, 'stop', 'a Stop cancelled the restored ask review');
             return;
         }
+        // Reserve before the review starts so a crash cannot refill the bound.
+        const attempt = await reserveReviewAttempt(reviewWorkspace, goal.id);
+        if (attempt === undefined) {
+            appendStatus(reviewWorkspace, agent.session.id, 'restart', 'the restored ask stays withheld because its review attempt could not be reserved');
+            return;
+        }
         const outcome = await runReview(ctx, agent, workspace, prompt, 'question', resolved.blockReview, new AbortController().signal);
-        if (outcome.kind === 'reviewed' || (outcome.kind === 'error' && outcome.started)) {
-            await recordReviewAttempt(reviewWorkspace, goal.id);
+        if (outcome.kind === 'unavailable' || (outcome.kind === 'error' && !outcome.started)) {
+            await releaseReviewAttempt(attempt);
         }
         if (outcome.kind !== 'reviewed') {
             appendStatus(reviewWorkspace, agent.session.id, 'restart', 'the restored ask review was unavailable; the withholding stays');
@@ -8125,7 +8271,7 @@ export function apply(ctx, config) {
         const lifetime = goalLifetimeStart(agent, goal.id);
         const durablePlan = settledTurn === undefined || !checkpointCallAfter(agent, lifetime)
             ? undefined
-            : latestCheckpointPlan(agent, settledTurn, workspace, currentEpoch(ctx, goal, workspace));
+            : liveContinuationPlan(agent, latestCheckpointPlan(agent, settledTurn, workspace, currentEpoch(ctx, goal, workspace)));
         if (durablePlan !== undefined) {
             const stop = planStop(durablePlan);
             if (stop !== undefined) {
@@ -8264,14 +8410,33 @@ export function apply(ctx, config) {
                 state.recovering = false;
         });
     }
-    /** Schedule the one claimed compaction recovery for a terminal agent stop. */
-    function scheduleRecovery(agent, state, cause) {
+    /**
+     * Whether this turn already spent its one recovery. The pair survives the
+     * recovery itself, so a duplicate signal for the same turn is a no-op.
+     */
+    function recoveryAlreadyClaimed(agent, state, turn = state.turn ?? 0) {
+        const goal = readGoal(agent);
+        return (goal !== undefined &&
+            goal.phase === 'active' &&
+            state.recoveryTurnKey === `${goal.id}\u0000${turn}`);
+    }
+    /**
+     * Schedule the one claimed compaction recovery for a terminal agent stop. The
+     * (goal id, turn) pair is kept after recovery, so the host reporting the same
+     * failure on both `turn/end` and `agent/error` spends one recovery, not two.
+     */
+    function scheduleRecovery(agent, state, cause, turn = state.turn ?? 0) {
         if (!isRootAgent(agent) || state.recovering)
             return;
+        if (recoveryAlreadyClaimed(agent, state, turn))
+            return;
+        const goal = readGoal(agent);
+        if (goal !== undefined && goal.phase === 'active') {
+            state.recoveryTurnKey = `${goal.id}\u0000${turn}`;
+        }
         state.recovering = true;
         state.recoveryPending = true;
         state.recoveryCause = cause;
-        const goal = readGoal(agent);
         const workspace = stateWorkspaceFor(ctx, agent);
         const sessionId = agent.session.id;
         if (goal !== undefined && goal.phase === 'active') {
@@ -8298,6 +8463,17 @@ export function apply(ctx, config) {
         // rejected, so wait for the idle status event and compact there.
         if (agent.status !== 'running')
             startRecovery(agent, state);
+    }
+    /**
+     * Claim the recovery and disarm the armed goal once, across `turn/end` and
+     * `agent/error`. A duplicate signal must not disarm and thereby re-admit the
+     * goal the first recovery just resumed.
+     */
+    function scheduleTerminalRecovery(agent, state, cause, turn = state.turn ?? 0) {
+        if (recoveryAlreadyClaimed(agent, state, turn))
+            return;
+        preventPause(agent);
+        scheduleRecovery(agent, state, cause, turn);
     }
     /**
      * One failed recovery: write the fault, block visibly, and release the claim
@@ -8558,7 +8734,9 @@ export function apply(ctx, config) {
             return undefined;
         if (current.id !== claim.goalId || current.revision !== claim.revision)
             return undefined;
-        if (state.turn !== claim.turn)
+        // A failure before the first observed turn claims turn 0; the absence of a
+        // turn is that same origin, not a changed one.
+        if ((state.turn ?? 0) !== claim.turn)
             return undefined;
         return current;
     }
@@ -8687,6 +8865,12 @@ export function apply(ctx, config) {
                 appendStatus(workspace, sessionId, 'stop', 'user cancelled compaction');
                 return;
             }
+            // A user Stop during compaction owns the settlement; its marker must not
+            // be followed by a blocking fault for the same failure.
+            if (readStopMarker(workspace, sessionId) !== undefined) {
+                removeStateRecord(recoveryClaimPath(workspace, sessionId));
+                return;
+            }
             // A compaction error must settle the same claim it started; a goal or turn
             // replaced while it ran is never retried under the old claim.
             const settled = recoveryClaimGoal(agent, state, claim);
@@ -8726,7 +8910,7 @@ export function apply(ctx, config) {
             appendStatus(workspace, sessionId, 'recovery', 'retired an obsolete claim from a replaced goal');
             return;
         }
-        if (current.revision !== claim.revision || state.turn !== claim.turn) {
+        if (current.revision !== claim.revision || (state.turn ?? 0) !== claim.turn) {
             recoveryFailure(agent, state, current, cause, 'the goal or turn changed during compaction, so the recovery cannot be verified');
             return;
         }
@@ -9995,7 +10179,7 @@ export function apply(ctx, config) {
         if (goal === undefined || settled === undefined)
             return undefined;
         const workspace = stateWorkspaceFor(ctx, agent);
-        const plan = latestCheckpointPlan(agent, settled, workspace, currentEpoch(ctx, goal, workspace));
+        const plan = liveContinuationPlan(agent, latestCheckpointPlan(agent, settled, workspace, currentEpoch(ctx, goal, workspace)));
         if (plan === undefined)
             return undefined;
         const stop = planStop(plan);
@@ -10311,10 +10495,10 @@ export function apply(ctx, config) {
         const stateWorkspace = stateWorkspaceFor(ctx, agent);
         const goalForWall = goalOf();
         const wallActive = goalForWall !== undefined && wallSteersFor(ctx).get(goalForWall.id) !== undefined;
-        const plan = latestCheckpointPlan(agent, turn, stateWorkspace, () => {
+        const plan = liveContinuationPlan(agent, latestCheckpointPlan(agent, turn, stateWorkspace, () => {
             const goal = goalOf();
             return goal === undefined ? undefined : currentEpoch(ctx, goal, stateWorkspace);
-        });
+        }));
         // A covered first wait must not hide a second decision that is still unanswered.
         const ask = unsettledAsks(agent, turn).find((wait) => {
             const covered = plan?.decisions?.some((decision) => decision.askCallId === wait.askCallId &&
@@ -10393,7 +10577,15 @@ export function apply(ctx, config) {
                 ctx.goals.disarm(agent);
             }
             catch {
-                // Fail open: the suppression still stops every resume.
+                // Verified below: a swallowed failure must not leave the driver a round.
+            }
+            if (readGoal(agent)?.activation === 'armed') {
+                // The same refusal startRestartAssumptionReview uses: a still-armed goal
+                // is blocked durably instead of leaving a round the driver may admit.
+                writeWithholding(workspace, sessionId, 'fault', 'the armed goal could not be disarmed after the evidence stop', { goalId: goal.id, revision: goal.revision });
+                appendStatus(workspace, sessionId, 'stop', 'the armed goal could not be disarmed after the evidence stop');
+                terminate(agent, state, goal, stop.cause, 'the armed goal could not be disarmed after the evidence stop', 'resume manually with /goal resume after fixing the goal service');
+                return true;
             }
         }
         // A notice injected inside the turn/end dispatch never reaches the inbox; the
@@ -10499,7 +10691,7 @@ export function apply(ctx, config) {
             return;
         const goal = readGoal(agent);
         const stateWorkspace = stateWorkspaceFor(ctx, agent);
-        const plan = latestCheckpointPlan(agent, turn, stateWorkspace, goal === undefined ? undefined : currentEpoch(ctx, goal, stateWorkspace), true);
+        const plan = liveContinuationPlan(agent, latestCheckpointPlan(agent, turn, stateWorkspace, goal === undefined ? undefined : currentEpoch(ctx, goal, stateWorkspace), true));
         if (plan !== undefined) {
             // A resumable checkpoint is effect; it resets the no-effect streak.
             if (planStop(plan) === undefined)
@@ -10557,8 +10749,7 @@ export function apply(ctx, config) {
                 stopForReset(agent, state);
                 return;
             }
-            preventPause(agent);
-            scheduleRecovery(agent, state, hook === 'final' ? 'final-hook' : 'unknown-hook');
+            scheduleTerminalRecovery(agent, state, hook === 'final' ? 'final-hook' : 'unknown-hook');
             return;
         }
         if (reason.kind === 'aborted') {
@@ -10628,13 +10819,11 @@ export function apply(ctx, config) {
             return;
         }
         if (reason.kind === 'max-tokens') {
-            preventPause(agent);
-            scheduleRecovery(agent, state, 'max-tokens');
+            scheduleTerminalRecovery(agent, state, 'max-tokens');
             return;
         }
         if (reason.kind === 'error') {
-            preventPause(agent);
-            scheduleRecovery(agent, state, 'agent-error');
+            scheduleTerminalRecovery(agent, state, 'agent-error');
         }
     }
     function handleSessionEvent(session, event) {
@@ -10933,15 +11122,14 @@ export function apply(ctx, config) {
             // Fail open.
         }
     });
-    ctx.on('agent/error', ({ agent }) => {
+    ctx.on('agent/error', ({ agent, turn }) => {
         try {
             if (!isRootAgent(agent))
                 return;
             const state = states.get(agent);
             if (state === undefined)
                 return;
-            preventPause(agent);
-            scheduleRecovery(agent, state, 'agent-error');
+            scheduleTerminalRecovery(agent, state, 'agent-error', turn);
         }
         catch {
             // Fail open.
