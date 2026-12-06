@@ -6,7 +6,11 @@
  */
 /** The marker that replaces a masked value. */
 export declare const REDACTED = "[redacted]";
-/** Mask the values the shapes above mark as credentials; leave the rest readable. */
+/**
+ * Mask the values the shapes above mark as credentials; leave the rest readable.
+ * JSON keys are masked first: a header-shaped value inside a secret object must
+ * not let a line-based header rule cut the object into an unmaskable fragment.
+ */
 export declare function redact(value: string): string;
 /** Bound a string to `max` characters; a truncated value ends with an ellipsis. */
 export declare function boundText(value: string, max: number): string;

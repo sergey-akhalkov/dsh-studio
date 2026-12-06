@@ -60,14 +60,37 @@ describe('redaction', () => {
     expect(text).toContain(`"clientAccessToken":"${REDACTED}"`)
   })
 
+  it('masks a secret JSON field before a header-shaped value can fragment it', () => {
+    const text = redact(
+      JSON.stringify({
+        credentials: {
+          value: 'DEMO_CREDENTIAL',
+          headers: ['Authorization: Bearer DEMO_TOKEN'],
+        },
+        path: 'notes.md',
+      }),
+    )
+    expect(text).not.toContain('DEMO_CREDENTIAL')
+    expect(text).not.toContain('DEMO_TOKEN')
+    // The object is replaced whole, so the normal field after it survives.
+    expect(text).toContain('notes.md')
+  })
+
   it('masks a secret assignment after any label, whatever its case', () => {
     expect(redact('Error: password=hunter2')).not.toContain('hunter2')
     expect(redact('failure: token=abc123')).not.toContain('abc123')
     expect(redact('clientAccessToken=abcdef123456')).not.toContain('abcdef123456')
+    // A prefixed `_key` name is a credential in text exactly as in JSON.
+    expect(redact('ssh_key=DEMO_KEY')).not.toContain('DEMO_KEY')
+    expect(redact('SSH_KEY=DEMO_KEY')).not.toContain('DEMO_KEY')
+    expect(redact('encryption_key=SYNTHETIC_KEY_MARKER')).not.toContain('SYNTHETIC_KEY_MARKER')
+    expect(redact('encryption-key=SYNTHETIC_KEY_MARKER')).not.toContain('SYNTHETIC_KEY_MARKER')
     expect(redact('BEARER abcdef123456')).not.toContain('abcdef123456')
     expect(redact('Authorization: Bearer XYZ987')).not.toContain('XYZ987')
     // A non-secret label keeps its ordinary value readable.
     expect(redact('note: keep this')).toBe('note: keep this')
+    // A word that merely ends in `key` stays readable.
+    expect(redact('monkey=banana')).toBe('monkey=banana')
   })
 
   it('leaves an ordinary path, message, and non-secret key readable', () => {

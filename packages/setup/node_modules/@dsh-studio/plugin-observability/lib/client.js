@@ -269,14 +269,14 @@ window.__ModuleLoader__.load({
         return `tool/call ${event.tool ?? ""}`.trim();
       }
       if (event.eventType === "tool/result") {
-        if (event.failed === true) {
+        if (event.outcome === "failed") {
           const identity = [event.errorName, event.errorCode].filter((value) => value !== void 0).join(" \xB7 ");
           return `tool/result ${identity === "" ? "" : identity} \u2014 ${t("trace.failed")}`.trim();
         }
         return `tool/result ${event.tool ?? ""} \u2014 ${t("trace.completed")}`.trim();
       }
       if (event.eventType === "turn/end") {
-        return event.failed === true || event.turnEnd === "error" ? `turn/end \u2014 ${t("trace.failed")}` : `turn/end \u2014 ${event.turnEnd ?? t("trace.completed")}`;
+        return event.outcome === "failed" ? `turn/end \u2014 ${t("trace.failed")}` : `turn/end \u2014 ${event.turnEnd ?? t("trace.completed")}`;
       }
       if (event.eventType === "step/start") {
         return `step/start${event.turn === void 0 ? "" : ` \xB7 ${t("detail.turn")} ${String(event.turn)}`}${event.step === void 0 ? "" : ` \xB7 ${t("detail.step")} ${String(event.step)}`}`;

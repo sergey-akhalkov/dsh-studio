@@ -1395,6 +1395,38 @@ describe('plugin and failure report fields', () => {
     expect(latest?.message).toContain('[redacted]')
   })
 
+  it('masks a credential object with header-shaped values and an ssh_key message', () => {
+    const arguments_ = JSON.stringify({
+      credentials: {
+        value: 'DEMO_CREDENTIAL',
+        headers: ['Authorization: Bearer DEMO_TOKEN'],
+      },
+      path: 'notes.md',
+    })
+    const records = extractRecords(
+      'session-1',
+      failedEdit('c1', NOW - 2 * MINUTE, {
+        text: 'ssh_key=DEMO_KEY failed',
+        arguments_,
+      }),
+    )
+    const report = buildReport({
+      range: 'session',
+      now: NOW,
+      records,
+      configured: editRow,
+      registry: new Set(['edit']),
+    })
+    const latest = report.failureGroups[0]?.latest
+    const payload = JSON.stringify(report)
+    expect(payload).not.toContain('DEMO_CREDENTIAL')
+    expect(payload).not.toContain('DEMO_TOKEN')
+    expect(payload).not.toContain('DEMO_KEY')
+    // A normal argument after the masked object is still readable.
+    expect(latest?.argumentsExcerpt).toContain('notes.md')
+    expect(latest?.message).toContain('[redacted]')
+  })
+
   it('never carries work_checkpoint verified or lane text into a record or the report', () => {
     const verified = 'VERIFIED-SECRET-LIST'
     const lane = 'LANE-SECRET-OWNER'
