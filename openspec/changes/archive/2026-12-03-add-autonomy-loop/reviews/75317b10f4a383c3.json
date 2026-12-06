@@ -1,0 +1,16 @@
+{
+  "rule": "task-review",
+  "change": "add-autonomy-loop",
+  "scope": "task",
+  "taskId": "75317b10f4a383c3",
+  "digest": "d55163134c3c777f08650f126359740fc3d296c1a9f68c962a37502e1ea37e6d",
+  "worktreeDigest": "699eb1cadc447cf30ef92b94bed1e8b10f9032d52977837f7977032cb3a78749",
+  "verdict": "PASS",
+  "findings": [],
+  "target": {
+    "provider": "spawn",
+    "model": "gpt-6.2-astra",
+    "reasoningEffort": "xhigh"
+  },
+  "time": "2026-12-06T10:42:17.914Z"
+}
