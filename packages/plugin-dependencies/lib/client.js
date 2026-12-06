@@ -1109,6 +1109,9 @@ window.__ModuleLoader__.load({
     .dsh-deps-table thead th { position: sticky; top: 0; z-index: 1; padding: 7px 8px; border-bottom: 1px solid var(--dsw-alias-border-l2); background: var(--dsw-alias-bg-layer-1); color: var(--dsw-alias-label-tertiary); font-size: 11px; font-weight: 600; letter-spacing: 0.03em; text-align: left; text-transform: uppercase; }
     .dsh-deps-cell { padding: 7px 8px; vertical-align: middle; }
     .dsh-deps-cell-check { width: 34px; text-align: center; }
+    .dsh-deps-cell-check label { position: relative; }
+    /* Checkbox renders its label as visible text; the column shows the box only, so hide the name from layout but keep it for screen readers. */
+    .dsh-deps-cell-check label > span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
     .dsh-deps-cell-name { min-width: 0; }
     .dsh-deps-cell-used { width: 112px; }
     .dsh-deps-cell-version { width: 104px; }

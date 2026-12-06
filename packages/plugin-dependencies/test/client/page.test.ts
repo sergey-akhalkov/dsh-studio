@@ -1017,6 +1017,7 @@ describe('accessibility and responsive contract', () => {
     expect(PAGE_CSS).toContain('.dsh-deps-rowmeta')
     expect(PAGE_CSS).toContain('grid-row: 2')
     expect(PAGE_CSS).toContain('position: sticky')
+    expect(PAGE_CSS).toContain('.dsh-deps-cell-check label > span')
     expect(PAGE_CSS).not.toMatch(/#[0-9a-f]{3,6}/iu)
 
     const release = wire({ id: 'a', shape: 'release', state: 'update', name: 'A' })
