@@ -715,6 +715,122 @@ describe('design mockup capture check', () => {
     )
   })
 
+  it('refuses a copy outside mockups/ or README.md as the copy', () => {
+    const external = workspace()
+    captured(external)
+    rmSync(join(external, '.dsh/workflows'), { recursive: true, force: true })
+    write(external, '.dsh/design/review.html', 'external-bytes')
+    write(
+      external,
+      `openspec/changes/${NAME}/mockups/README.md`,
+      '# Checklist\n\nSource: `.dsh/design/review.html`\nTracked copy: `.dsh/design/review.html`\n\n1. **Table.** Columns and groups match.\n',
+    )
+    expect(checkDesignMockups(external, NAME).problems.join('\n')).toContain(
+      'must be a distinct regular file inside',
+    )
+
+    const readmeCopy = workspace()
+    captured(readmeCopy)
+    rmSync(join(readmeCopy, '.dsh/workflows'), { recursive: true, force: true })
+    write(
+      readmeCopy,
+      `openspec/changes/${NAME}/mockups/README.md`,
+      '# Checklist\n\nSource: `.dsh/design/review.html`\nTracked copy: `mockups/README.md`\n\n1. **Table.** Columns and groups match.\n',
+    )
+    expect(checkDesignMockups(readmeCopy, NAME).problems.join('\n')).toContain(
+      'must be a distinct regular file inside',
+    )
+  })
+
+  it('uses a Markdown target before an inline-code label in Tracked copy', () => {
+    const root = workspace()
+    captured(root)
+    rmSync(join(root, '.dsh/workflows'), { recursive: true, force: true })
+    write(
+      root,
+      `openspec/changes/${NAME}/mockups/README.md`,
+      '# Checklist\n\nSource: `.dsh/design/review.html`\nTracked copy: [`review.html`](mockups/approved.html)\n\n1. **Table.** Columns and groups match.\n',
+    )
+    const problems = checkDesignMockups(root, NAME).problems.join('\n')
+    expect(problems).toContain('missing mockup copy')
+    expect(problems).toContain('approved.html')
+  })
+
+  it('resolves shortcut and collapsed reference links without trusting labels', () => {
+    const root = workspace()
+    captured(root)
+    const proposal = `openspec/changes/${NAME}/proposal.md`
+    for (const [usage, definition] of [
+      ['[mockups/review.html]', '[mockups/review.html]: mockups/review.html.bak'],
+      ['[mockup][]', '[mockup]: mockups/review.html.bak'],
+    ] as const) {
+      write(root, proposal, `${usage}\n\n${definition}\n`)
+      expect(checkDesignMockups(root, NAME).problems.join('\n'), usage).toContain(
+        `openspec/changes/${NAME}/proposal.md does not cite`,
+      )
+    }
+    for (const [usage, definition] of [
+      ['[mockup]', '[mockup]: mockups/review.html'],
+      ['[mockup][]', '[mockup]: mockups/review.html'],
+    ] as const) {
+      write(root, proposal, `${usage}\n\n${definition}\n`)
+      expect(checkDesignMockups(root, NAME).problems, usage).toEqual([])
+    }
+  })
+
+  it('resolves adjacent reference definitions and definitions after the tasks', () => {
+    const root = workspace()
+    captured(root)
+    write(
+      root,
+      `openspec/changes/${NAME}/proposal.md`,
+      '[mockup][design]\n\n[design]: mockups/review.html\n[backup]: mockups/review.html.bak\n',
+    )
+    expect(checkDesignMockups(root, NAME).problems).toEqual([])
+    write(
+      root,
+      `openspec/changes/${NAME}/tasks.md`,
+      '- [ ] 1.1 Compare the implementation with [mockup][design] at 430, 500, and 700 px in both themes.\n\n[design]: mockups/review.html\n',
+    )
+    expect(checkDesignMockups(root, NAME).problems).toEqual([])
+  })
+
+  it('strips matching outer quotes from a recorded copy value', () => {
+    const root = workspace()
+    captured(root)
+    rmSync(join(root, '.dsh/workflows'), { recursive: true, force: true })
+    write(
+      root,
+      `openspec/changes/${NAME}/mockups/README.md`,
+      '# Checklist\n\nSource: `.dsh/design/review.html`\nTracked copy: "mockups/review.html"\n\n1. **Table.** Columns and groups match.\n',
+    )
+    expect(checkDesignMockups(root, NAME).problems).toEqual([])
+  })
+
+  it('keeps a Markdown link label as the interface description', () => {
+    const root = workspace()
+    captured(root)
+    write(
+      root,
+      `openspec/changes/${NAME}/tasks.md`,
+      '- [ ] 1.1 Compare [live implementation](http://localhost:3000) with mockups/review.html at 430, 500, and 700 px in both themes.\n',
+    )
+    expect(checkDesignMockups(root, NAME).problems).toEqual([])
+  })
+
+  it('refuses a bare media filename as the interface marker', () => {
+    const root = workspace()
+    captured(root)
+    write(
+      root,
+      `openspec/changes/${NAME}/tasks.md`,
+      '- [ ] 1.1 Compare running-state.png with mockups/review.html at 430, 500, and 700 px in both themes.\n',
+    )
+    expect(checkDesignMockups(root, NAME).problems.join('\n')).toContain(
+      'no numbered visual verification task',
+    )
+  })
+
   it('refuses a non-kebab-case change name', () => {
     expect(() => checkDesignMockups(workspace(), '../escape')).toThrow(/kebab-case/u)
   })

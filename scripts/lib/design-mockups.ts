@@ -11,7 +11,7 @@
  */
 
 import { createHash } from 'node:crypto'
-import { existsSync, readdirSync, readFileSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { basename, join, posix } from 'node:path'
 import { parse as parseYaml } from 'yaml'
 
@@ -55,9 +55,11 @@ const SOURCE_LABEL = /^\s*source\s*:\s*(.+?)\s*$/imu
 const INLINE_CODE = /`([^`\n]+)`/gu
 // A Markdown link: only the target inside the parentheses is a citation.
 const MARKDOWN_LINK = /\[[^\]]*\]\(\s*(<[^>]+>|[^)\s]+)(?:\s+(?:"[^"]*"|'[^']*'))?\s*\)/gu
-// Reference-style links: the usage label is never a citation; the definition target is.
-const REFERENCE_USAGE = /\[[^\]]*\]\[[^\]]*\]/gu
-const REFERENCE_DEFINITION = /^\s{0,3}\[[^\]]+\]:\s*(<[^>]+>|\S+)(?:\s+.*)?$/gmu
+// Reference-style links: full and collapsed forms; a shortcut form resolves by its label.
+const REFERENCE_DEFINITION = /^\s{0,3}\[([^\]]+)\]:\s*(<[^>]+>|\S+)(?:\s+.*)?$/gmu
+const REFERENCE_FULL = /\[([^\]]*)\]\[([^\]]*)\]/gu
+const REFERENCE_SHORTCUT = /\[([^\]]+)\]/gu
+const BARE_MEDIA = /\b[A-Za-z0-9._-]+\.(?:html?|png|jpe?g|webp|gif|svg|mp4|mov|webm|pdf)\b/giu
 const GENERIC_PATH = /[A-Za-z0-9._/-]+\.[A-Za-z0-9]+/u
 
 function normalizePath(path: string): string {
@@ -77,6 +79,14 @@ function readBytes(root: string, path: string): Buffer | undefined {
     return readFileSync(join(root, path))
   } catch {
     return undefined
+  }
+}
+
+function isRegularFile(root: string, path: string): boolean {
+  try {
+    return statSync(join(root, path)).isFile()
+  } catch {
+    return false
   }
 }
 
@@ -114,13 +124,25 @@ function stripFragmentQuery(path: string): string {
   return path.split('#')[0]?.split('?')[0] ?? ''
 }
 
-/** The first inline-code span, Markdown target, or bare path a field value carries. */
+/** Strip one matching pair of outer single or double quotes. */
+function stripOuterQuotes(value: string): string {
+  const trimmed = value.trim()
+  const first = trimmed[0]
+  if ((first === '"' || first === "'") && trimmed.at(-1) === first) {
+    return trimmed.slice(1, -1).trim()
+  }
+  return trimmed
+}
+
+/** The first Markdown target, inline-code span, or bare path a field value carries. */
 function fieldPath(value: string): string | null {
-  const code = [...value.matchAll(INLINE_CODE)][0]?.[1]?.trim()
-  if (code !== undefined && code !== '') return normalizePath(stripFragmentQuery(code))
   const link = [...value.matchAll(MARKDOWN_LINK)][0]?.[1]
   if (link !== undefined) {
     return normalizePath(stripFragmentQuery(link.replace(/^<|>$/gu, '').trim()))
+  }
+  const code = [...value.matchAll(INLINE_CODE)][0]?.[1]?.trim()
+  if (code !== undefined && code !== '') {
+    return normalizePath(stripFragmentQuery(stripOuterQuotes(code)))
   }
   const token = GENERIC_PATH.exec(value)?.[0]
   return token === undefined ? null : normalizePath(token)
@@ -128,10 +150,11 @@ function fieldPath(value: string): string | null {
 
 /** An explicit tracked-copy value: any extension, spaces kept, verified by the caller. */
 function explicitCopyPath(value: string, changeDir: string): string | null {
-  const code = [...value.matchAll(INLINE_CODE)][0]?.[1]?.trim()
+  // A Markdown link's target wins over its inline-code label.
   const link = [...value.matchAll(MARKDOWN_LINK)][0]?.[1]
-  const raw = code ?? link?.replace(/^<|>$/gu, '').trim() ?? value.trim()
-  const cleaned = stripFragmentQuery(raw.trim())
+  const code = [...value.matchAll(INLINE_CODE)][0]?.[1]?.trim()
+  const raw = link?.replace(/^<|>$/gu, '').trim() ?? code ?? value.trim()
+  const cleaned = stripFragmentQuery(stripOuterQuotes(raw))
   if (cleaned === '') return null
   const normalized = normalizePath(cleaned)
   if (normalized.startsWith(`${changeDir}/mockups/`)) return normalized
@@ -258,19 +281,55 @@ function markdownTargets(text: string): string[] {
   )
 }
 
-/** The target of every reference definition; the usage label is never a citation. */
-function referenceTargets(text: string): string[] {
-  return [...text.matchAll(REFERENCE_DEFINITION)].map((match) =>
-    (match[1] ?? '').replace(/^<|>$/gu, '').trim(),
+/** Resolve the document's reference definitions by id (case-insensitive). */
+function referenceDefinitions(text: string): Map<string, string> {
+  const definitions = new Map<string, string>()
+  for (const match of text.matchAll(REFERENCE_DEFINITION)) {
+    const id = (match[1] ?? '').trim().toLowerCase()
+    const target = (match[2] ?? '').replace(/^<|>$/gu, '').trim()
+    if (id !== '' && target !== '') definitions.set(id, target)
+  }
+  return definitions
+}
+
+/** Resolve reference usages (full, collapsed, shortcut) to their definitions. */
+function referenceUsageTargets(text: string, definitions: ReadonlyMap<string, string>): string[] {
+  const targets: string[] = []
+  const body = text.replace(MARKDOWN_LINK, ' ').replace(REFERENCE_DEFINITION, ' ')
+  const afterFull = body.replace(REFERENCE_FULL, (_whole, label: string, id: string) => {
+    const key = (id.trim() === '' ? label.trim() : id.trim()).toLowerCase()
+    const target = definitions.get(key)
+    if (target !== undefined) targets.push(target)
+    return ' '
+  })
+  afterFull.replace(REFERENCE_SHORTCUT, (whole, label: string) => {
+    const target = definitions.get(label.trim().toLowerCase())
+    if (target !== undefined) targets.push(target)
+    return target === undefined ? whole : ' '
+  })
+  return targets
+}
+
+/** Drop inline links, reference usages, and definition lines before plain tokenization. */
+function withoutLinks(text: string, definitions: ReadonlyMap<string, string>): string {
+  const body = text.replace(MARKDOWN_LINK, ' ').replace(REFERENCE_DEFINITION, ' ')
+  const afterFull = body.replace(REFERENCE_FULL, ' ')
+  // A shortcut bracket is a reference only when its label has a definition.
+  return afterFull.replace(REFERENCE_SHORTCUT, (whole, label: string) =>
+    definitions.has(label.trim().toLowerCase()) ? ' ' : whole,
   )
 }
 
-/** Drop link labels, reference usages, and definition lines before plain tokenization. */
-function withoutLinks(text: string): string {
+/** Drop link targets but keep their descriptive text for interface detection. */
+function interfacePhrase(text: string): string {
   return text
-    .replace(MARKDOWN_LINK, ' ')
-    .replace(REFERENCE_USAGE, ' ')
+    .replace(/\[([^\]]*)\]\([^)]*\)/gu, '$1')
+    .replace(REFERENCE_FULL, (_whole, label: string) => label)
     .replace(REFERENCE_DEFINITION, ' ')
+    .replace(INLINE_CODE, ' ')
+    .replace(PATH_RUN, ' ')
+    .replace(BARE_MEDIA, ' ')
+    .replace(/https?:\/\/\S+/gu, ' ')
 }
 
 /** Resolve one whole path token in one document against its own directory. */
@@ -293,15 +352,17 @@ function cites(
   text: string | undefined,
   documentPath: string,
   targets: readonly string[],
+  definitions?: ReadonlyMap<string, string>,
 ): boolean {
   if (text === undefined) return false
   const documentDirectory = posix.dirname(normalizePath(documentPath))
-  for (const target of [...markdownTargets(text), ...referenceTargets(text)]) {
+  const resolved = definitions ?? referenceDefinitions(text)
+  for (const target of [...markdownTargets(text), ...referenceUsageTargets(text, resolved)]) {
     if (pathMatches(target, documentDirectory, targets)) return true
   }
   // A label or reference usage is not a citation: only targets and the paths
   // outside links count.
-  const plain = withoutLinks(text)
+  const plain = withoutLinks(text, resolved)
   for (const match of plain.matchAll(PATH_RUN)) {
     if (pathMatches(match[0], documentDirectory, targets)) return true
   }
@@ -390,17 +451,38 @@ export function checkDesignMockups(root: string, name: string): DesignMockupResu
   }
   const readmeTargets = [readmePath, 'mockups/README.md']
   const allTargets = [...mockupTargets, ...readmeTargets]
-  const citesAll = (text: string | undefined, documentPath: string): boolean =>
-    cites(text, documentPath, allTargets)
-  const citesMockup = (text: string, documentPath: string): boolean =>
-    cites(text, documentPath, mockupTargets)
+  const citesAll = (
+    text: string | undefined,
+    documentPath: string,
+    definitions?: ReadonlyMap<string, string>,
+  ): boolean => cites(text, documentPath, allTargets, definitions)
+  const citesMockup = (
+    text: string,
+    documentPath: string,
+    definitions?: ReadonlyMap<string, string>,
+  ): boolean => cites(text, documentPath, mockupTargets, definitions)
 
+  const normalizedCopy = copy === null ? null : normalizePath(copy)
+  const copyInside = normalizedCopy?.startsWith(`${changeDir}/mockups/`) === true
+  const copyIsReadme = (copyName?.toLowerCase() ?? '') === 'readme.md'
+  const copySameAsSource =
+    normalizedCopy !== null &&
+    record.source !== null &&
+    normalizePath(record.source) === normalizedCopy
   if (copy === null) {
     problems.push(
       `missing mockup copy in ${changeDir}/mockups/; record the tracked copy in ${readmePath} and copy ${record.source ?? 'the approved mockup'} into ${changeDir}/mockups/`,
     )
+  } else if (!copyInside || copyIsReadme || copySameAsSource) {
+    problems.push(
+      `mockup copy ${copy} must be a distinct regular file inside ${changeDir}/mockups/ (not README.md and not the source path)`,
+    )
+  } else if (!existsSync(join(root, normalizedCopy))) {
+    problems.push(`missing mockup copy ${copy}; copy ${record.source ?? 'the mockup'} into ${copy}`)
+  } else if (!isRegularFile(root, normalizedCopy)) {
+    problems.push(`mockup copy ${copy} is not a regular file; copy the approved mockup content`)
   } else {
-    const bytes = readBytes(root, copy)
+    const bytes = readBytes(root, normalizedCopy)
     if (bytes === undefined) {
       problems.push(
         `missing mockup copy ${copy}; copy ${record.source ?? 'the mockup'} into ${copy}`,
@@ -435,16 +517,22 @@ export function checkDesignMockups(root: string, name: string): DesignMockupResu
   }
 
   const skipSpecs = declaresSkipSpecs(root, changeDir)
-  const contracts: Array<{ text: string; path: string }> = []
+  const contracts: Array<{
+    text: string
+    path: string
+    definitions: ReadonlyMap<string, string>
+  }> = []
   if (skipSpecs) {
     const designPath = `${changeDir}/design.md`
-    const designContract = visualContractSection(readText(root, designPath) ?? '')
-    if (designContract === undefined || !citesAll(designContract, designPath)) {
+    const designText = readText(root, designPath) ?? ''
+    const designContract = visualContractSection(designText)
+    const definitions = referenceDefinitions(designText)
+    if (designContract === undefined || !citesAll(designContract, designPath, definitions)) {
       problems.push(
         `${designPath} has no Visual contract section citing ${copy ?? readmePath} or ${readmePath}; add the cited section because the change records skip_specs: true`,
       )
     } else {
-      contracts.push({ text: designContract, path: designPath })
+      contracts.push({ text: designContract, path: designPath, definitions })
     }
   } else {
     const specDirectory = join(root, changeDir, 'specs')
@@ -452,10 +540,15 @@ export function checkDesignMockups(root: string, name: string): DesignMockupResu
       ? readdirSync(specDirectory).map((entry) => `${changeDir}/specs/${entry}/spec.md`)
       : []
     for (const path of specFiles) {
-      const contract = visualContractRequirement(readText(root, path) ?? '')
-      if (contract !== undefined) contracts.push({ text: contract, path })
+      const specText = readText(root, path) ?? ''
+      const contract = visualContractRequirement(specText)
+      if (contract !== undefined) {
+        contracts.push({ text: contract, path, definitions: referenceDefinitions(specText) })
+      }
     }
-    if (!contracts.some((contract) => citesAll(contract.text, contract.path))) {
+    if (
+      !contracts.some((contract) => citesAll(contract.text, contract.path, contract.definitions))
+    ) {
       problems.push(
         `${changeDir}/specs/<capability>/spec.md has no Visual contract requirement citing ${copy ?? readmePath} or ${readmePath}; add the cited requirement`,
       )
@@ -464,6 +557,7 @@ export function checkDesignMockups(root: string, name: string): DesignMockupResu
 
   const tasksPath = `${changeDir}/tasks.md`
   const tasks = readText(root, tasksPath) ?? ''
+  const taskDefinitions = referenceDefinitions(tasks)
   const widths = requiredWidths(
     contracts.map((contract) => contract.text),
     readme ?? '',
@@ -472,12 +566,10 @@ export function checkDesignMockups(root: string, name: string): DesignMockupResu
     const task = TASK_ITEM.exec(line)
     if (task === null) return false
     const text = task[1] ?? ''
-    const boundToMockup = citesMockup(text, tasksPath)
-    // Paths, URLs, and inline-code spans are handled objects, not the running interface.
-    const phrase = withoutLinks(text)
-      .replace(INLINE_CODE, ' ')
-      .replace(PATH_RUN, ' ')
-      .replace(/https?:\/\/\S+/gu, ' ')
+    const boundToMockup = citesMockup(text, tasksPath, taskDefinitions)
+    // Paths, URLs, filenames, and inline-code spans are handled objects, not
+    // the running interface; a link's descriptive label still counts.
+    const phrase = interfacePhrase(text)
     const implemented = RUNNING_INTERFACE.test(phrase)
     const comparesWith = /\bcompare\b/iu.test(text) && /\b(?:with|against)\b/iu.test(text)
     const verifiesMatch = /\bverify\b/iu.test(text) && /\bmatches?\b/iu.test(text)
