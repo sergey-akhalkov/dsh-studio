@@ -264,13 +264,16 @@ an instance. Changing the token (a new bot) or the owner resets routing and also
   history-import watermark, per-topic history cutoff, and `/new` creation/admission/topic/confirmation
   state are durable; the General start notice, the outbound queue of assistant messages, completions,
   and notices are memory only and are not replayed after a restart.
-- **Rate limits and link previews.** Assistant-message, completion, notice, owner-echo, and
-  imported-history sends, keyboard edits, and their retries share one group queue at about twenty
-  messages per minute with `retry_after`; a 429 delays subsequent operations, and text over the cap is
-  split into cap-bounded ordered parts, so a message of N parts costs N sends. Forwarding starts at the assistant event and
-  is delivered as group slots allow, so a short turn can end while its text still waits; each
-  streamed message and each split part consumes one slot, a plain-text parse fallback reserves its
-  own, and each echo or `/new` notice takes one slot with no merging. A busy turn can therefore
+- **Rate limits and link previews.** New assistant-message, completion, notice, owner-echo, and
+  imported-history sends, and their retries, share one group queue at about twenty messages per
+  minute with `retry_after`; a 429 delays subsequent operations, and text over the cap is
+  split into cap-bounded ordered parts, so a message of N parts costs N sends. Typing actions,
+  topic-name edits, message edits, and topic creation send no new message and take no slot; they
+  wait only for an explicit `retry_after` deadline. Command outcomes, the session panel, `/new`
+  confirmations, and question or approval cards jump ahead of streamed text in the same queue.
+  Forwarding starts at the assistant event and is delivered as group slots allow, so a short turn
+  can end while its text still waits; each streamed message and each split part consumes one slot,
+  and a plain-text parse fallback reserves its own. A busy turn can therefore
   delay its own completion and error notices behind the queue; a gate close or an inactive mapping
   between parts keeps the delivered parts and cancels the rest instead of replaying them. A failed
   approval edit can leave the previous keyboard visible until a later edit succeeds. Every send and

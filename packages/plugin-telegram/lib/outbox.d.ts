@@ -66,6 +66,8 @@ export declare class Outbox {
     private inJob;
     private waiters;
     private nextAllowedAt;
+    /** Explicit `retry_after` deadline; every job waits it, messages also wait spacing. */
+    private cooldownUntil;
     private editToken;
     private editSeq;
     private readonly editJobs;
@@ -92,19 +94,23 @@ export declare class Outbox {
     get deliveryEnabled(): boolean;
     /** Publish a Telegram retry_after deadline to the shared group queue. */
     deferGroup(retryAfterMs: number): void;
+    private deferCooldown;
     /**
-     * Reserve one group slot for topic creation. An ordinary creation waits its
+     * Reserve one FIFO turn for topic creation. An ordinary creation waits its
      * FIFO turn so it never overtakes queued sends; a repair already running in a
-     * job reserves its next slot in place instead of enqueueing behind itself.
+     * job reserves its next turn in place instead of enqueueing behind itself.
+     * Topic creation sends no message, so it takes no message slot.
      */
     reserveSlot(): Promise<void>;
-    /** A missing-thread repair may reserve its next slot in place, not behind itself. */
+    /** A missing-thread repair may reserve its next turn in place, not behind itself. */
     reserveRepairSlot(): Promise<void>;
     /** Send one new message, trimming it to the configured cap. */
     send(threadId: number | undefined, text: string, options?: {
         readonly replyMarkup?: InlineKeyboard | null;
         readonly maxChars?: number;
         readonly force?: boolean;
+        /** Interactive replies take the next slot ahead of streamed text. */
+        readonly priority?: boolean;
         /** `html` renders assistant Markdown; `quote` escapes owner text into one quote. */
         readonly format?: 'html' | 'quote';
     }): Promise<void>;
@@ -113,6 +119,8 @@ export declare class Outbox {
         readonly replyMarkup?: InlineKeyboard | null;
         readonly maxChars?: number;
         readonly force?: boolean;
+        /** Interactive replies take the next slot ahead of streamed text. */
+        readonly priority?: boolean;
         /** `html` renders assistant Markdown; `quote` escapes owner text into one quote. */
         readonly format?: 'html' | 'quote';
         /** Rechecked at dispatch: a decided/retired copy must not receive the send. */
@@ -133,6 +141,8 @@ export declare class Outbox {
         readonly replyMarkup?: InlineKeyboard | null;
         readonly maxChars?: number;
         readonly force?: boolean;
+        /** Interactive replies take the next slot ahead of streamed text. */
+        readonly priority?: boolean;
         /** `html` renders assistant Markdown; `quote` escapes owner text into one quote. */
         readonly format?: 'html' | 'quote';
         readonly single?: boolean;
@@ -181,7 +191,7 @@ export declare class Outbox {
     idle(): Promise<void>;
     private enqueue;
     private pump;
-    /** Reserve one send slot for the group budget, rechecking after every wake. */
+    /** Wait for the shared cooldown and, for a message job, reserve its group slot. */
     private gate;
     /** Trim the visible text for a single-message send, rendering markup before the cap. */
     private prepare;

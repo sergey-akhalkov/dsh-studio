@@ -1,7 +1,8 @@
 /**
- * One FIFO outbound queue per group: about twenty messages per minute, the
+ * One FIFO outbound queue per group: about twenty new messages per minute, the
  * short-term per-chat spacing, `retry_after`, coalesced topic-name edits,
- * typing actions, and session-text splitting.
+ * typing actions, and session-text splitting. Only new messages take a group
+ * slot; quiet operations wait only out a 429 cooldown.
  */
 import {
   formatOwnerQuote,
@@ -96,6 +97,8 @@ export class PartialSendError extends TelegramError {
 interface Job {
   readonly generation: number
   readonly force: boolean
+  /** Whether this job reserves a message slot in the group budget. */
+  readonly charged: boolean
   /** The value a dropped job resolves with, so callers keep their contract. */
   readonly cancelled: unknown
   readonly resolve: (value: unknown) => void
@@ -128,6 +131,8 @@ export class Outbox {
   private inJob = 0
   private waiters: (() => void)[] = []
   private nextAllowedAt = 0
+  /** Explicit `retry_after` deadline; every job waits it, messages also wait spacing. */
+  private cooldownUntil = 0
   private editToken = 0
   private editSeq = 0
   private readonly editJobs = new Map<number, number>()
@@ -210,25 +215,29 @@ export class Outbox {
 
   /** Publish a Telegram retry_after deadline to the shared group queue. */
   deferGroup(retryAfterMs: number): void {
-    this.nextAllowedAt = Math.max(this.nextAllowedAt, this.now() + retryAfterMs)
+    this.deferCooldown(retryAfterMs)
+  }
+
+  private deferCooldown(retryAfterMs: number): void {
+    const at = this.now() + retryAfterMs
+    this.cooldownUntil = Math.max(this.cooldownUntil, at)
+    this.nextAllowedAt = Math.max(this.nextAllowedAt, at)
   }
 
   /**
-   * Reserve one group slot for topic creation. An ordinary creation waits its
+   * Reserve one FIFO turn for topic creation. An ordinary creation waits its
    * FIFO turn so it never overtakes queued sends; a repair already running in a
-   * job reserves its next slot in place instead of enqueueing behind itself.
+   * job reserves its next turn in place instead of enqueueing behind itself.
+   * Topic creation sends no message, so it takes no message slot.
    */
   async reserveSlot(): Promise<void> {
-    await this.enqueue(async () => undefined)
+    await this.enqueue(async () => undefined, false, undefined, false)
   }
 
-  /** A missing-thread repair may reserve its next slot in place, not behind itself. */
+  /** A missing-thread repair may reserve its next turn in place, not behind itself. */
   async reserveRepairSlot(): Promise<void> {
-    if (this.inJob > 0) {
-      await this.gate()
-      return
-    }
-    await this.enqueue(async () => undefined)
+    if (this.inJob > 0) return
+    await this.enqueue(async () => undefined, false, undefined, false)
   }
 
   /** Send one new message, trimming it to the configured cap. */
@@ -239,6 +248,8 @@ export class Outbox {
       readonly replyMarkup?: InlineKeyboard | null
       readonly maxChars?: number
       readonly force?: boolean
+      /** Interactive replies take the next slot ahead of streamed text. */
+      readonly priority?: boolean
       /** `html` renders assistant Markdown; `quote` escapes owner text into one quote. */
       readonly format?: 'html' | 'quote'
     } = {},
@@ -254,6 +265,8 @@ export class Outbox {
       readonly replyMarkup?: InlineKeyboard | null
       readonly maxChars?: number
       readonly force?: boolean
+      /** Interactive replies take the next slot ahead of streamed text. */
+      readonly priority?: boolean
       /** `html` renders assistant Markdown; `quote` escapes owner text into one quote. */
       readonly format?: 'html' | 'quote'
       /** Rechecked at dispatch: a decided/retired copy must not receive the send. */
@@ -266,30 +279,37 @@ export class Outbox {
     const prepared = this.prepare(text, options.maxChars ?? 3500, format)
     const generation = this.generation
     const force = options.force === true
-    return this.enqueue(async () => {
-      if (options.shouldRun !== undefined && !options.shouldRun()) {
-        throw new TelegramError('suspended', 'the actionable copy is no longer current')
-      }
-      const sent = await this.sendWithRetry(
-        threadId,
-        prepared,
-        options.replyMarkup,
-        generation,
-        undefined,
-        force,
-        format === 'html' || format === 'quote',
-        undefined,
-        options.shouldRun,
-        options.onRepairedThread,
-      )
-      if (sent === undefined) {
-        throw new TelegramError(
-          'suspended',
-          'the topic is no longer eligible; the send was cancelled',
+    const priority = options.priority === true
+    return this.enqueue(
+      async () => {
+        if (options.shouldRun !== undefined && !options.shouldRun()) {
+          throw new TelegramError('suspended', 'the actionable copy is no longer current')
+        }
+        const sent = await this.sendWithRetry(
+          threadId,
+          prepared,
+          options.replyMarkup,
+          generation,
+          undefined,
+          force,
+          format === 'html' || format === 'quote',
+          undefined,
+          options.shouldRun,
+          options.onRepairedThread,
         )
-      }
-      return sent
-    }, force)
+        if (sent === undefined) {
+          throw new TelegramError(
+            'suspended',
+            'the topic is no longer eligible; the send was cancelled',
+          )
+        }
+        return sent
+      },
+      force,
+      undefined,
+      true,
+      priority,
+    )
   }
 
   /**
@@ -308,6 +328,8 @@ export class Outbox {
       readonly replyMarkup?: InlineKeyboard | null
       readonly maxChars?: number
       readonly force?: boolean
+      /** Interactive replies take the next slot ahead of streamed text. */
+      readonly priority?: boolean
       /** `html` renders assistant Markdown; `quote` escapes owner text into one quote. */
       readonly format?: 'html' | 'quote'
       readonly single?: boolean
@@ -327,6 +349,7 @@ export class Outbox {
     const generation = this.generation
     const epoch = this.deliveryEpoch?.()
     const force = options.force === true
+    const priority = options.priority === true
     return this.enqueue(
       async () => {
         if (prepared.length === 0) return 0
@@ -415,6 +438,8 @@ export class Outbox {
       },
       force,
       0,
+      true,
+      priority,
     )
   }
 
@@ -451,6 +476,7 @@ export class Outbox {
       },
       force,
       false,
+      false,
     )
   }
 
@@ -484,74 +510,80 @@ export class Outbox {
     const token = ++this.editToken
     this.editJobs.set(threadId, token)
     const generation = this.generation
-    void this.enqueue(async () => {
-      let target = threadId
-      try {
-        let next = this.pendingEdits.get(target)
-        while (next !== undefined) {
-          this.pendingEdits.delete(target)
-          // Eligibility is rechecked immediately before each ordinary rename.
-          if (next.shouldRun !== undefined && !next.shouldRun()) {
-            next.onFailure?.()
-            return
-          }
-          await this.gate()
-          // A newer name may have arrived while this job waited for its slot.
-          const latest = this.pendingEdits.get(target)
-          if (latest !== undefined) {
+    void this.enqueue(
+      async () => {
+        let target = threadId
+        try {
+          let next = this.pendingEdits.get(target)
+          while (next !== undefined) {
             this.pendingEdits.delete(target)
-            next = latest
-          }
-          if (next.shouldRun !== undefined && !next.shouldRun()) {
-            next.onFailure?.()
-            return
-          }
-          if (this.closed || generation !== this.generation || !this.isEnabled()) {
-            next.onFailure?.()
-            return
-          }
-          try {
-            await this.client.editForumTopic(this.chatId, target, next.name)
-            // The callback belongs to the name that actually reached Telegram.
-            next.onSuccess?.()
-          } catch (error) {
-            if (
-              error instanceof TelegramError &&
-              error.code === 'thread-not-found' &&
-              this.onThreadMissing !== undefined
-            ) {
-              const replacement = await this.onThreadMissing(target)
-              if (replacement === undefined) {
+            // Eligibility is rechecked immediately before each ordinary rename.
+            if (next.shouldRun !== undefined && !next.shouldRun()) {
+              next.onFailure?.()
+              return
+            }
+            // Wait out a 429 cooldown; a rename sends no message, so it takes no slot.
+            await this.gate(false)
+            // A newer name may have arrived while queued behind other work.
+            const latest = this.pendingEdits.get(target)
+            if (latest !== undefined) {
+              this.pendingEdits.delete(target)
+              next = latest
+            }
+            if (next.shouldRun !== undefined && !next.shouldRun()) {
+              next.onFailure?.()
+              return
+            }
+            if (this.closed || generation !== this.generation || !this.isEnabled()) {
+              next.onFailure?.()
+              return
+            }
+            try {
+              await this.client.editForumTopic(this.chatId, target, next.name)
+              // The callback belongs to the name that actually reached Telegram.
+              next.onSuccess?.()
+            } catch (error) {
+              if (
+                error instanceof TelegramError &&
+                error.code === 'thread-not-found' &&
+                this.onThreadMissing !== undefined
+              ) {
+                const replacement = await this.onThreadMissing(target)
+                if (replacement === undefined) {
+                  next.onFailure?.()
+                  this.report(error, 'topic rename')
+                } else {
+                  // Carry only the newest queued name across the replacement: a later
+                  // edit already addressed to the new thread must win.
+                  const queued = this.pendingEdits.get(target)
+                  const carried = queued !== undefined && queued.seq > next.seq ? queued : next
+                  this.pendingEdits.delete(target)
+                  const existing = this.pendingEdits.get(replacement)
+                  target = replacement
+                  if (existing === undefined || carried.seq > existing.seq) {
+                    this.pendingEdits.set(replacement, carried)
+                  }
+                }
+              } else if (error instanceof TelegramError && error.code === 'rate-limited') {
+                // Keep the latest pending rename and honor retry_after on the next turn;
+                // never overwrite a newer name that arrived while this attempt waited.
+                this.applyFailurePolicy(error)
+                if (!this.pendingEdits.has(target)) this.pendingEdits.set(target, next)
+              } else {
                 next.onFailure?.()
                 this.report(error, 'topic rename')
-              } else {
-                // Carry only the newest queued name across the replacement: a later
-                // edit already addressed to the new thread must win.
-                const queued = this.pendingEdits.get(target)
-                const carried = queued !== undefined && queued.seq > next.seq ? queued : next
-                this.pendingEdits.delete(target)
-                const existing = this.pendingEdits.get(replacement)
-                target = replacement
-                if (existing === undefined || carried.seq > existing.seq) {
-                  this.pendingEdits.set(replacement, carried)
-                }
               }
-            } else if (error instanceof TelegramError && error.code === 'rate-limited') {
-              // Keep the latest pending rename and honor retry_after on the next turn;
-              // never overwrite a newer name that arrived while this attempt waited.
-              this.applyFailurePolicy(error)
-              if (!this.pendingEdits.has(target)) this.pendingEdits.set(target, next)
-            } else {
-              next.onFailure?.()
-              this.report(error, 'topic rename')
             }
+            next = this.pendingEdits.get(target)
           }
-          next = this.pendingEdits.get(target)
+        } finally {
+          this.finishEditJob(threadId, target, token)
         }
-      } finally {
-        this.finishEditJob(threadId, target, token)
-      }
-    })
+      },
+      false,
+      undefined,
+      false,
+    )
       .catch(() => undefined)
       .finally(() => {
         // A job rejected before it ran never reached the inner finally.
@@ -678,20 +710,25 @@ export class Outbox {
       // Only this job may clear its own slot; a newer turn keeps its pending one.
       if (this.typingPending.get(key) === token) this.typingPending.delete(key)
     }
-    void this.enqueue(async () => {
-      try {
-        // The turn may have ended, a replacement moved it, or the host unloaded.
-        if (this.closed || epoch !== this.typingEpoch || !isActive()) return
-        if (!this.isEnabled()) return
-        const target = resolveThread()
-        if (target === undefined) return
-        await this.client.sendChatAction(this.chatId, target)
-      } catch (error) {
-        this.report(error, 'typing action')
-      } finally {
-        release()
-      }
-    })
+    void this.enqueue(
+      async () => {
+        try {
+          // The turn may have ended, a replacement moved it, or the host unloaded.
+          if (this.closed || epoch !== this.typingEpoch || !isActive()) return
+          if (!this.isEnabled()) return
+          const target = resolveThread()
+          if (target === undefined) return
+          await this.client.sendChatAction(this.chatId, target)
+        } catch (error) {
+          this.report(error, 'typing action')
+        } finally {
+          release()
+        }
+      },
+      false,
+      undefined,
+      false,
+    )
       .catch(() => undefined)
       .finally(release)
   }
@@ -708,17 +745,22 @@ export class Outbox {
     run: () => Promise<T>,
     force = false,
     cancelled: unknown = undefined,
+    charged = true,
+    priority = false,
   ): Promise<T> {
     if (this.closed) return Promise.reject(new TelegramError('suspended', 'bridge disposed'))
     return new Promise<T>((resolve, reject) => {
-      this.queue.push({
+      const job: Job = {
         generation: this.generation,
         force,
+        charged,
         cancelled,
         resolve: (value) => resolve(value as T),
         reject,
         run,
-      })
+      }
+      if (priority) this.queue.unshift(job)
+      else this.queue.push(job)
       void this.pump()
     })
   }
@@ -742,7 +784,7 @@ export class Outbox {
           job.reject(new TelegramError('suspended', 'delivery is suspended'))
           continue
         }
-        await this.gate()
+        await this.gate(job.charged)
         if (job.generation !== this.generation) {
           job.resolve(job.cancelled)
           continue
@@ -772,15 +814,16 @@ export class Outbox {
     }
   }
 
-  /** Reserve one send slot for the group budget, rechecking after every wake. */
-  private async gate(): Promise<void> {
+  /** Wait for the shared cooldown and, for a message job, reserve its group slot. */
+  private async gate(charged = true): Promise<void> {
     for (;;) {
-      const wait = this.nextAllowedAt - this.now()
+      const until = Math.max(this.cooldownUntil, charged ? this.nextAllowedAt : 0)
+      const wait = until - this.now()
       if (wait <= 0) break
       // A sleep can wake early or a retry_after can move the deadline; recompute.
       await this.sleep(wait)
     }
-    this.nextAllowedAt = this.now() + this.minIntervalMs
+    if (charged) this.nextAllowedAt = this.now() + this.minIntervalMs
   }
 
   /** Trim the visible text for a single-message send, rendering markup before the cap. */
@@ -812,7 +855,7 @@ export class Outbox {
   private applyFailurePolicy(error: unknown): void {
     if (!(error instanceof TelegramError)) return
     if (error.code === 'rate-limited') {
-      this.nextAllowedAt = Math.max(this.nextAllowedAt, this.now() + (error.retryAfterMs ?? 1000))
+      this.deferCooldown(error.retryAfterMs ?? 1000)
       return
     }
     if (error.code === 'forbidden') this.onForbidden?.(error)

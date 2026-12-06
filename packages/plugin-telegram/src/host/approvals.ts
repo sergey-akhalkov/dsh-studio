@@ -544,6 +544,7 @@ export class ApprovalBroker {
             parts[index] ?? '',
             {
               maxChars: this.options.maxTextChars,
+              priority: true,
               shouldRun: () => offer.state === 'open' && this.pending.get(offer.callRef) === offer,
               onRepairedThread: (threadId) => {
                 offer.threadId = threadId

@@ -216,6 +216,7 @@ export class Bridge {
       await this.options.outbox.send(undefined, `${OUTCOME.newSession} “${title}”`, {
         maxChars: this.options.config.maxTextChars,
         replyMarkup: [[{ text: 'Open', callback_data: `sel:${sessionId}` }]],
+        priority: true,
       })
     } catch (error) {
       this.options.logger.warn(`telegram start notice failed: ${messageOf(error)}`)
@@ -901,13 +902,14 @@ export class Bridge {
       const sent = await this.options.outbox.sendResolved(
         () => this.options.topics.currentThreadId(sessionId),
         OUTCOME.newConfirmed,
-        { maxChars: this.options.config.maxTextChars },
+        { maxChars: this.options.config.maxTextChars, priority: true },
       )
       if (sent === 0) {
         // The mapping vanished after admission: a 0 is not sent, so deliver the
         // one confirmation in General instead of claiming an unproven send.
         await this.options.outbox.send(undefined, OUTCOME.newConfirmed, {
           maxChars: this.options.config.maxTextChars,
+          priority: true,
         })
       }
     } catch (error) {
@@ -2084,6 +2086,7 @@ export class Bridge {
     await this.options.outbox.send(threadId, panel.text, {
       replyMarkup: panel.keyboard,
       maxChars: this.options.config.maxTextChars,
+      priority: true,
     })
   }
 
@@ -2231,6 +2234,7 @@ export class Bridge {
       await this.options.outbox.send(threadId, text, {
         maxChars: this.options.config.maxTextChars,
         force,
+        priority: true,
       })
       return true
     } catch (error) {

@@ -111,6 +111,7 @@ export class Bridge {
             await this.options.outbox.send(undefined, `${OUTCOME.newSession} “${title}”`, {
                 maxChars: this.options.config.maxTextChars,
                 replyMarkup: [[{ text: 'Open', callback_data: `sel:${sessionId}` }]],
+                priority: true,
             });
         }
         catch (error) {
@@ -779,12 +780,13 @@ export class Bridge {
             return { outcome: 'skipped', notice: 'session identity missing' };
         this.setNewArgs(entry, { confirmation: 'claimed' });
         try {
-            const sent = await this.options.outbox.sendResolved(() => this.options.topics.currentThreadId(sessionId), OUTCOME.newConfirmed, { maxChars: this.options.config.maxTextChars });
+            const sent = await this.options.outbox.sendResolved(() => this.options.topics.currentThreadId(sessionId), OUTCOME.newConfirmed, { maxChars: this.options.config.maxTextChars, priority: true });
             if (sent === 0) {
                 // The mapping vanished after admission: a 0 is not sent, so deliver the
                 // one confirmation in General instead of claiming an unproven send.
                 await this.options.outbox.send(undefined, OUTCOME.newConfirmed, {
                     maxChars: this.options.config.maxTextChars,
+                    priority: true,
                 });
             }
         }
@@ -1899,6 +1901,7 @@ export class Bridge {
         await this.options.outbox.send(threadId, panel.text, {
             replyMarkup: panel.keyboard,
             maxChars: this.options.config.maxTextChars,
+            priority: true,
         });
     }
     async rootSessions() {
@@ -2046,6 +2049,7 @@ export class Bridge {
             await this.options.outbox.send(threadId, text, {
                 maxChars: this.options.config.maxTextChars,
                 force,
+                priority: true,
             });
             return true;
         }

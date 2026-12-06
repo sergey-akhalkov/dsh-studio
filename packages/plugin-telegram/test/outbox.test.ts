@@ -287,12 +287,12 @@ describe('outbound queue', () => {
     expect(telegram.sent[0]?.text.endsWith(TRIM_MARKER)).toBe(true)
   })
 
-  it('reserves a group slot for a caller outside the queue', async () => {
+  it('queues a topic-creation turn without consuming a message slot', async () => {
     const { outbox, telegram, clock } = makeOutbox(3000)
     await outbox.reserveSlot()
     await outbox.send(1, 'after reservation')
-    expect(telegram.sent[0]?.at).toBeGreaterThanOrEqual(3000)
-    expect(clock.time).toBeGreaterThanOrEqual(3000)
+    expect(telegram.sent[0]?.at).toBe(0)
+    expect(clock.time).toBe(0)
   })
 
   it('reserves a group slot for the plain fallback after a parse error', async () => {
@@ -678,7 +678,7 @@ describe('outbound queue', () => {
     expect(clock.time).toBeGreaterThanOrEqual(7000)
   })
 
-  it('routes edits through the group budget, trimming, and the suspension gate', async () => {
+  it('routes edits through trimming and the suspension gate without a message slot', async () => {
     let enabled = true
     const clock = new FakeClock()
     const telegram = new FakeTelegram()
@@ -694,10 +694,24 @@ describe('outbound queue', () => {
     void outbox.send(1, 'first')
     await outbox.editMessage(5, 'x'.repeat(5000), { maxChars: 100 })
     await outbox.idle()
-    expect(clock.time).toBeGreaterThanOrEqual(3000)
+    expect(clock.time).toBe(0)
     expect([...(telegram.edited.at(-1)?.text ?? '')].length).toBe(100)
     enabled = false
     await expect(outbox.editMessage(5, 'blocked')).rejects.toMatchObject({ code: 'suspended' })
+  })
+
+  it('takes the next message slot for a priority reply', async () => {
+    const { outbox, telegram, clock } = makeOutbox(3000)
+    void outbox.send(1, 'first text')
+    void outbox.send(2, 'second text')
+    void outbox.send(1, 'command outcome', { priority: true })
+    await outbox.idle()
+    expect(telegram.sent.map((message) => message.text)).toEqual([
+      'first text',
+      'command outcome',
+      'second text',
+    ])
+    expect(clock.time).toBeGreaterThanOrEqual(3000)
   })
 
   it('retains a rate-limited quiet rename until the deadline passes', async () => {

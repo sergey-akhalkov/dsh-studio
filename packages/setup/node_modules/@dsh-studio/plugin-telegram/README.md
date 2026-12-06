@@ -127,13 +127,16 @@ reuses the recorded session and verifies durable admission, and the confirmation
 its send so a crash or unknown outcome never resends it. The session uses the Host's default
 directory and agent preset, and there is no `/panel` new-session button.
 
-Assistant-message, completion, notice, owner-echo, and imported-history sends, keyboard edits, and
-their retries share one group queue at about twenty messages per minute, honor `retry_after`, and
-disable link previews for session text. Assistant text over the configured cap is split into ordered parts instead of
-trimmed, so a message of N parts costs N slots; single-message actionable and notice text keeps the
-bounded trim, and each echo or `/new` notice takes one slot with no merging. Each streamed assistant
-message and each split part consumes one slot of that budget, so a busy turn can delay its own
-completion and error notices behind the queue. A failed approval edit can leave the previous keyboard
-visible until a later edit succeeds. The security model, profile override, limits, shared-token
+New assistant-message, completion, notice, owner-echo, and imported-history sends, and their
+retries, share one group queue at about twenty messages per minute, honor `retry_after`, and
+disable link previews for session text. Typing actions, topic-name edits, message edits, and topic
+creation send no new message and take no slot; they wait only for an explicit `retry_after`
+deadline. Command outcomes, the session panel, `/new` confirmations, and question or approval cards
+jump ahead of streamed text in the same queue. Assistant text over the configured cap is split into
+ordered parts instead of trimmed, so a message of N parts costs N slots; single-message actionable
+and notice text keeps the bounded trim. Each streamed assistant message and each split part
+consumes one slot of that budget, so a busy turn can delay its own completion and error notices
+behind the queue. A failed approval edit can leave the previous keyboard visible until a later edit
+succeeds. The security model, profile override, limits, shared-token
 `409` backoff, migration, and the still-pending live transport spike are documented in the
 repository's `docs/telegram.md`.

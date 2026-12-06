@@ -1213,6 +1213,7 @@ export class QuestionBroker {
                     const message = await this.options.outbox.sendMessage(record.threadId, text, {
                         ...(part.keyboard === undefined ? {} : { replyMarkup: part.keyboard }),
                         maxChars: this.options.maxTextChars,
+                        priority: true,
                         shouldRun: () => {
                             const latest = this.options.state.state.questions[record.callRef];
                             return latest?.state === 'open' && latest.copyId === record.copyId;
@@ -1423,14 +1424,20 @@ export class QuestionBroker {
         }
     }
     async notice(threadId, text) {
-        await this.options.outbox.send(threadId, text, { maxChars: this.options.maxTextChars });
+        await this.options.outbox.send(threadId, text, {
+            maxChars: this.options.maxTextChars,
+            priority: true,
+        });
     }
     async noticeById(callRef, text) {
         const record = this.options.state.state.questions[callRef];
         if (record === undefined) {
             const chatId = this.options.chatId();
             if (chatId !== undefined)
-                await this.options.outbox.send(undefined, text, { maxChars: this.options.maxTextChars });
+                await this.options.outbox.send(undefined, text, {
+                    maxChars: this.options.maxTextChars,
+                    priority: true,
+                });
             return;
         }
         await this.notice(record.threadId, text);

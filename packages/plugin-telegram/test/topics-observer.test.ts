@@ -590,7 +590,7 @@ describe('session observation and topics', () => {
     expect(harness.telegram.createAttempts).toBe(2)
   })
 
-  it('reserves the shared group slot for a recorded retry creation', async () => {
+  it('creates a recorded retry without consuming a message slot', async () => {
     const harness = createHarness({ minIntervalMs: 3000 })
     harness.sessions.add(new FakeSession('session-a'))
     harness.telegram.createErrors.push(new TelegramError('unknown-creation', 'unknown'))
@@ -600,8 +600,8 @@ describe('session observation and topics', () => {
     await harness.topics.runRecordedRetries()
     const creates = harness.telegram.trace.filter((entry) => entry.kind === 'create')
     expect(creates).toHaveLength(1)
-    // The retry waits for the group slot the first creation reserved.
-    expect(creates[0]?.at).toBeGreaterThanOrEqual(3000)
+    // Topic creation sends no message, so it takes no group slot.
+    expect(creates[0]?.at).toBe(0)
   })
 
   it('sends an unknown replacement outcome to panel recovery without a third topic', async () => {
@@ -1930,7 +1930,7 @@ describe('assistant text streaming', () => {
     expect(idleRename).toBeGreaterThan(lastSend)
   })
 
-  it('skips a known-archived session before it consumes a group slot', async () => {
+  it('skips a known-archived session before it sends', async () => {
     const harness = createHarness({ minIntervalMs: 3000 })
     const archived = harness.sessions.add(new FakeSession('session-a'))
     const active = harness.sessions.add(new FakeSession('session-b'))
@@ -1958,9 +1958,9 @@ describe('assistant text streaming', () => {
     harness.observer.observe(active, activeMessage)
     await harness.observer.idle()
     await harness.outbox.idle()
-    // Creating the topic spent one slot; the archived event must not spend another.
+    // The archived event must not send; the live message is the first one.
     expect(harness.telegram.sent.map((sent) => sent.text)).toEqual(['active text'])
-    expect(harness.telegram.sent[0]?.at).toBe(3000)
+    expect(harness.telegram.sent[0]?.at).toBe(0)
   })
 
   it('cancels a retry through currentThreadId when the mapping fails during the wait', async () => {
