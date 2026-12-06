@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { BOT_COMMANDS } from '../src/host/bridge.js'
 import { classifyMessage, SERVED_COMMANDS } from '../src/host/router.js'
-import { TelegramError } from '../src/host/telegram-client.js'
+import { TelegramError, type TelegramUpdate } from '../src/host/telegram-client.js'
 import { createHarness, FakeSession, messageUpdate, quietLogger } from './support/fakes.js'
 
 describe('telegram command menu', () => {
@@ -22,6 +22,14 @@ describe('telegram command menu', () => {
     const foreign = createHarness({ boundChatId: -200 })
     await foreign.bridge.start()
     expect(foreign.telegram.publishedCommands).toHaveLength(0)
+  })
+
+  it('publishes nothing while the audience composition check fails', async () => {
+    const harness = createHarness()
+    harness.telegram.memberCount = 3
+    await harness.bridge.start()
+    expect(harness.telegram.publishedCommands).toHaveLength(0)
+    expect(harness.state.isDeliveryEnabled()).toBe(false)
   })
 
   it('maps every served command name to its router action', async () => {
@@ -54,22 +62,6 @@ describe('telegram command menu', () => {
     expect(action('/new Build the parser')).toBe('new')
   })
 
-  it('retries a plain publication failure on the next verification', async () => {
-    const warnings: string[] = []
-    const harness = createHarness({
-      logger: { ...quietLogger, warn: (message) => warnings.push(message) },
-    })
-    harness.telegram.setMyCommandsErrors.push(new TelegramError('server', 'setMyCommands: 500'))
-    await harness.bridge.start()
-    expect(harness.telegram.publishedCommands).toHaveLength(0)
-    expect(harness.state.isDeliveryEnabled()).toBe(true)
-    expect(warnings).toHaveLength(1)
-    expect(warnings[0]).toContain('command menu not published')
-    await harness.bridge.verifyAudience()
-    expect(harness.telegram.publishedCommands).toHaveLength(1)
-    expect(warnings).toHaveLength(1)
-  })
-
   it('waits for the retry deadline after a rate-limited publication', async () => {
     const harness = createHarness()
     harness.clock.time = 1000
@@ -86,27 +78,73 @@ describe('telegram command menu', () => {
     expect(harness.telegram.publishedCommands).toHaveLength(1)
   })
 
-  it('does not delay the first poll while the publication is held', async () => {
-    const harness = createHarness({ startPolling: true })
-    let release: ((value: boolean) => void) | undefined
-    harness.telegram.setMyCommands = () =>
-      new Promise<boolean>((resolve) => {
-        release = resolve
-      })
-    // The real getUpdates long-poll holds the loop; an instantly resolved fake poll
-    // would spin the loop in microtasks and starve this test's timers.
+  it('keeps polling while the publication is held and warns once when it is rejected', async () => {
+    const warnings: string[] = []
+    const events: string[] = []
+    const harness = createHarness({
+      startPolling: true,
+      logger: { ...quietLogger, warn: (message) => warnings.push(message) },
+    })
+    const publish = harness.telegram.setMyCommands.bind(harness.telegram)
+    let attempts = 0
+    let rejectPublication: ((error: Error) => void) | undefined
+    let resolveSecondPoll: ((updates: TelegramUpdate[]) => void) | undefined
+    harness.telegram.setMyCommands = (commands, chatId) => {
+      attempts += 1
+      events.push(`setMyCommands#${String(attempts)}`)
+      if (attempts === 1) {
+        return new Promise<boolean>((_resolve, reject) => {
+          rejectPublication = reject
+        })
+      }
+      return publish(commands, chatId)
+    }
     harness.telegram.getUpdates = () => {
       harness.telegram.pollAttempts += 1
+      events.push(`getUpdates#${String(harness.telegram.pollAttempts)}`)
+      if (harness.telegram.pollAttempts === 1) return Promise.resolve([])
+      if (harness.telegram.pollAttempts === 2) {
+        return new Promise<TelegramUpdate[]>((resolve) => {
+          resolveSecondPoll = resolve
+        })
+      }
       return new Promise<never>(() => {})
     }
+
     await harness.bridge.start()
-    const start = Date.now()
-    while (harness.telegram.pollAttempts === 0 && Date.now() - start < 2000) {
-      await new Promise((resolve) => setTimeout(resolve, 5))
-    }
-    expect(harness.telegram.pollAttempts).toBeGreaterThan(0)
+    await waitUntil(() => harness.telegram.pollAttempts >= 2)
+    // The first poll finished while the publication was still held; the second began too.
+    expect(events).toEqual(['setMyCommands#1', 'getUpdates#1', 'getUpdates#2'])
+    expect(harness.telegram.publishedCommands).toHaveLength(0)
     expect(harness.state.isDeliveryEnabled()).toBe(true)
-    release?.(true)
+
+    rejectPublication?.(new TelegramError('server', 'setMyCommands: 500'))
+    events.push('rejected')
+    await waitUntil(() => warnings.length > 0)
+    expect(warnings.filter((line) => line.includes('command menu not published'))).toHaveLength(1)
+    expect(harness.state.isDeliveryEnabled()).toBe(true)
+
+    resolveSecondPoll?.([])
+    await waitUntil(() => harness.telegram.pollAttempts >= 3)
+    await harness.bridge.verifyAudience()
+    expect(harness.telegram.publishedCommands).toHaveLength(1)
+    expect(events).toEqual([
+      'setMyCommands#1',
+      'getUpdates#1',
+      'getUpdates#2',
+      'rejected',
+      'getUpdates#3',
+      'setMyCommands#2',
+    ])
+    expect(warnings.filter((line) => line.includes('command menu not published'))).toHaveLength(1)
     harness.bridge.stop()
   })
 })
+
+/** Poll a synchronous predicate across event-loop turns. */
+async function waitUntil(predicate: () => boolean, timeoutMs = 2000): Promise<void> {
+  const start = Date.now()
+  while (!predicate() && Date.now() - start < timeoutMs) {
+    await new Promise((resolve) => setTimeout(resolve, 5))
+  }
+}
