@@ -39,6 +39,7 @@ function facts(
 ): WorktreeFacts {
   const { branch, detached, locked, ...rest } = overrides
   return {
+    deep: true,
     checkout: {
       path,
       head: 'a'.repeat(40),

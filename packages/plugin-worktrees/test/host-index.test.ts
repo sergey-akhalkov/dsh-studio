@@ -255,6 +255,7 @@ function checkout(path: string): WorktreeFacts['checkout'] {
 
 function worktree(path: string): WorktreeFacts {
   return {
+    deep: true,
     checkout: checkout(path),
     createdMs: Date.now() - 86_400_000,
     createdComplete: true,

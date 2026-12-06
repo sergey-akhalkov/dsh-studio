@@ -47,6 +47,7 @@ function facts(
   overrides: Partial<Omit<WorktreeFacts, 'checkout'>> = {},
 ): WorktreeFacts {
   return {
+    deep: true,
     checkout: checkout(path),
     createdMs: NOW - DAY,
     createdComplete: true,
