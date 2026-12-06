@@ -1425,6 +1425,24 @@ describe('parseReviewVerdict', () => {
     expect(parseReviewVerdict(bad, DIGEST).ok).toBe(false)
   })
 
+  it('accepts one bare JSON verdict without a fence', () => {
+    const bare = JSON.stringify({ digest: DIGEST, verdict: 'PASS', findings: [] })
+    expect(parseReviewVerdict(bare, DIGEST)).toMatchObject({ ok: true, verdict: 'PASS' })
+    expect(parseReviewVerdict(`Review complete.\n\n${bare}\n`, DIGEST)).toMatchObject({
+      ok: true,
+      verdict: 'PASS',
+    })
+  })
+
+  it('rejects a wrong-digest bare verdict and two bare objects', () => {
+    const wrong = JSON.stringify({ digest: 'b'.repeat(64), verdict: 'PASS', findings: [] })
+    const rejected = parseReviewVerdict(wrong, DIGEST)
+    expect(rejected.ok).toBe(false)
+    if (!rejected.ok) expect(rejected.error).toContain('digest does not match')
+    const bare = JSON.stringify({ digest: DIGEST, verdict: 'PASS', findings: [] })
+    expect(parseReviewVerdict(`${bare}\n${bare}`, DIGEST).ok).toBe(false)
+  })
+
   it('resolves a configured fallback reviewer and rejects an unknown one', () => {
     const map = resolveReviewers({
       codex: { provider: 'codex-subagent', fallback: 'flash' },

@@ -7,7 +7,8 @@ import { type WorkflowRun } from './runs.js';
 /**
  * The native review executor. It resolves a reviewer from the row's
  * `reviewers` map, renders a bundled instruction with the change, task and
- * digest context, accepts exactly one fenced JSON verdict that echoes the
+ * digest context, accepts exactly one JSON verdict (one fenced block or one
+ * bare object) that echoes the
  * prepared digest, writes the local record (and, for a task PASS, the committed
  * approval first), and settles the step from its own evidence. Every failure
  * writes an ERROR record and publishes no PASS.
@@ -241,7 +242,9 @@ export type ParsedVerdict = {
     readonly error: string;
 };
 /**
- * Accept exactly one fenced JSON verdict that echoes the requested digest. With
+ * Accept exactly one JSON verdict that echoes the requested digest. The verdict
+ * is usually one fenced block; a bare JSON object is the same verdict, so it is
+ * accepted when the reply carries exactly one verdict-shaped object. With
  * prior ids the verdict is a focused re-review: it confirms every prior finding
  * by id, and an open prior id is repeated by exactly one finding.
  */

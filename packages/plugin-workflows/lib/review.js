@@ -16,7 +16,8 @@ import { sectionSelector } from './tasks.js';
 /**
  * The native review executor. It resolves a reviewer from the row's
  * `reviewers` map, renders a bundled instruction with the change, task and
- * digest context, accepts exactly one fenced JSON verdict that echoes the
+ * digest context, accepts exactly one JSON verdict (one fenced block or one
+ * bare object) that echoes the
  * prepared digest, writes the local record (and, for a task PASS, the committed
  * approval first), and settles the step from its own evidence. Every failure
  * writes an ERROR record and publishes no PASS.
@@ -426,8 +427,70 @@ export function sanitizeReviewText(text, maximum = MAX_FIELD_CHARS) {
         .replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g, '[secret]');
     return redacted.length <= maximum ? redacted : `${redacted.slice(0, maximum - 1)}…`;
 }
+/** A bare JSON object carrying the verdict shape, when the reply has exactly one. */
+function bareVerdictPayload(text) {
+    const trimmed = text.trim();
+    if (verdictObject(trimmed) !== undefined)
+        return trimmed;
+    const found = [];
+    for (let start = 0; start < text.length; start += 1) {
+        if (text[start] !== '{')
+            continue;
+        const end = balancedObjectEnd(text, start);
+        if (end === -1)
+            continue;
+        const candidate = text.slice(start, end + 1);
+        if (verdictObject(candidate) !== undefined)
+            found.push(candidate);
+        start = end;
+    }
+    return found.length === 1 ? found[0] : undefined;
+}
+/** Parse one object and require the verdict shape; the full validation follows. */
+function verdictObject(text) {
+    let value;
+    try {
+        value = JSON.parse(text);
+    }
+    catch {
+        return undefined;
+    }
+    return isRecord(value) && typeof value.digest === 'string' && typeof value.verdict === 'string'
+        ? value
+        : undefined;
+}
+/** Index of the closing brace of the JSON object at `start`, or -1. */
+function balancedObjectEnd(text, start) {
+    let depth = 0;
+    let quoted = false;
+    let escaped = false;
+    for (let index = start; index < text.length; index += 1) {
+        const character = text[index];
+        if (quoted) {
+            if (escaped)
+                escaped = false;
+            else if (character === '\\')
+                escaped = true;
+            else if (character === '"')
+                quoted = false;
+            continue;
+        }
+        if (character === '"')
+            quoted = true;
+        else if (character === '{')
+            depth += 1;
+        else if (character === '}') {
+            depth -= 1;
+            if (depth === 0)
+                return index;
+        }
+    }
+    return -1;
+}
 /**
- * Accept exactly one fenced JSON verdict that echoes the requested digest. With
+ * Accept exactly one JSON verdict that echoes the requested digest. The verdict
+ * is usually one fenced block; a bare JSON object is the same verdict, so it is
+ * accepted when the reply carries exactly one verdict-shaped object. With
  * prior ids the verdict is a focused re-review: it confirms every prior finding
  * by id, and an open prior id is repeated by exactly one finding.
  */
@@ -437,30 +500,31 @@ export function parseReviewVerdict(text, expectedDigest, priorIds) {
     const fence = /```[^\n]*\r?\n([\s\S]*?)```/g;
     for (const match of text.matchAll(fence))
         blocks.push(match[1] ?? '');
-    if (blocks.length === 0) {
-        return {
-            ok: false,
-            error: 'the reviewer returned no fenced JSON verdict; exactly one fenced block is required',
-        };
-    }
     if (blocks.length > 1) {
         return {
             ok: false,
             error: `the reviewer returned ${String(blocks.length)} fenced blocks; exactly one JSON verdict is required`,
         };
     }
+    const payload = blocks.length === 1 ? blocks[0] : bareVerdictPayload(text);
+    if (payload === undefined) {
+        return {
+            ok: false,
+            error: 'the reviewer returned no fenced JSON verdict; exactly one fenced block is required',
+        };
+    }
     let value;
     try {
-        value = JSON.parse(blocks[0]);
+        value = JSON.parse(payload);
     }
     catch (error) {
         return {
             ok: false,
-            error: `the fenced verdict is not valid JSON: ${error instanceof Error ? error.message : String(error)}`,
+            error: `the verdict is not valid JSON: ${error instanceof Error ? error.message : String(error)}`,
         };
     }
     if (!isRecord(value))
-        return { ok: false, error: 'the fenced verdict must be a JSON object' };
+        return { ok: false, error: 'the verdict must be a JSON object' };
     if (value.digest !== expectedDigest) {
         return {
             ok: false,
