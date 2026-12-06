@@ -21,6 +21,11 @@ const MARKER = /\[#([0-9a-f]{8})\.([0-9a-f]{6})\]/g
 /** The command names the router serves; the bridge builds its menu from this set. */
 export const SERVED_COMMANDS = ['start', 'sessions', 'stop', 'new'] as const
 
+/** Whether a parsed command name is in the served set that the menu publishes. */
+function isServedCommand(name: string): boolean {
+  return (SERVED_COMMANDS as readonly string[]).includes(name)
+}
+
 /** Build the marker appended to every actionable message. */
 export function actionMarker(callRef: string, copyId: string): string {
   return `[#${callRef}.${copyId}]`
@@ -307,6 +312,9 @@ export function classifyMessage(message: TelegramMessage, context: RoutingContex
   }
   // A command for another bot is inert after the actionable-quote path.
   if (!addresseeOk) return { kind: 'ignore' }
+  // Only registry names reach dispatch: a command without a menu entry is inert,
+  // so an alias added to dispatch without a menu entry is not served.
+  if (command !== undefined && !isServedCommand(command.command)) return { kind: 'ignore' }
   if (command?.command === 'start') return { kind: 'start' }
   if (command?.command === 'sessions') return { kind: 'sessions' }
   if (command?.command === 'stop') {

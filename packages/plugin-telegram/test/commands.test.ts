@@ -60,6 +60,9 @@ describe('telegram command menu', () => {
     expect(action('/sessions')).toBe('sessions')
     expect(action('/stop', threadId)).toBe('stop')
     expect(action('/new Build the parser')).toBe('new')
+    // A command name absent from the registry is inert, even in a linked topic.
+    expect(action('/list')).toBe('ignore')
+    expect(action('/list', threadId)).toBe('ignore')
   })
 
   it('waits for the retry deadline after a rate-limited publication', async () => {

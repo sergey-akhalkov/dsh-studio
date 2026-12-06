@@ -9,6 +9,10 @@ import { OUTCOME } from './outcome.js';
 const MARKER = /\[#([0-9a-f]{8})\.([0-9a-f]{6})\]/g;
 /** The command names the router serves; the bridge builds its menu from this set. */
 export const SERVED_COMMANDS = ['start', 'sessions', 'stop', 'new'];
+/** Whether a parsed command name is in the served set that the menu publishes. */
+function isServedCommand(name) {
+    return SERVED_COMMANDS.includes(name);
+}
 /** Build the marker appended to every actionable message. */
 export function actionMarker(callRef, copyId) {
     return `[#${callRef}.${copyId}]`;
@@ -235,6 +239,10 @@ export function classifyMessage(message, context) {
     }
     // A command for another bot is inert after the actionable-quote path.
     if (!addresseeOk)
+        return { kind: 'ignore' };
+    // Only registry names reach dispatch: a command without a menu entry is inert,
+    // so an alias added to dispatch without a menu entry is not served.
+    if (command !== undefined && !isServedCommand(command.command))
         return { kind: 'ignore' };
     if (command?.command === 'start')
         return { kind: 'start' };
