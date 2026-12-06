@@ -137,8 +137,10 @@ export interface FailureTraceEvent {
   readonly tool?: string
   readonly callId?: string
   readonly command?: string
-  /** The trace marks the failed event. */
+  /** The trace marks the occurrence this group names; adjacent failures stay unmarked. */
   readonly failed?: true
+  /** The recorded outcome of the event, independent of which event is selected. */
+  readonly outcome?: 'failed' | 'completed'
   /** A successful result or completed turn near the failure. */
   readonly ok?: true
   readonly turnEnd?: string

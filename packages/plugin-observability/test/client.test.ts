@@ -369,6 +369,42 @@ function cutOnlyReport(): Report {
   })
 }
 
+/** A window holding a failed edit and then a cut turn, in one session. */
+function cutAfterFailureReport(): Report {
+  return buildReport({
+    range: 'session',
+    now: NOW,
+    records: extractRecords('session-1', [
+      event('turn/start', { turn: 1 }, NOW - 5 * MINUTE),
+      event(
+        'tool/call',
+        { turn: 1, step: 1, callId: 'e1', name: 'edit', arguments: '{}' },
+        NOW - 4 * MINUTE,
+      ),
+      event(
+        'tool/result',
+        {
+          turn: 1,
+          step: 1,
+          message: {
+            role: 'tool',
+            id: 'me',
+            content: [],
+            source: { kind: 'tool', callId: 'e1' },
+            toolCallId: 'e1',
+            isError: true,
+          },
+          error: { name: 'EditError', code: 'E_EDIT' },
+        },
+        NOW - 3 * MINUTE,
+      ),
+      event('turn/end', { turn: 1, reason: { kind: 'max-tokens' } }, NOW - 2 * MINUTE),
+    ]),
+    configured: [],
+    registry: new Set(['edit']),
+  })
+}
+
 /** A window holding one provider turn failure with its recorded message. */
 function turnFailureReport(): Report {
   return buildReport({
@@ -1341,6 +1377,26 @@ describe('Observability Client half', () => {
     const marked = nodesOf(rendered, 'li', (element) => element.props['data-fail'] === 'true')
     expect(marked).toHaveLength(1)
     expect(childText(marked[0])).toContain('turn/end')
+  })
+
+  it('keeps an adjacent failed call failed in the selected cut trace', () => {
+    const { module } = loadBundle()
+    const report = cutAfterFailureReport()
+    const cut = report.failureGroups.find((group) => group.severity === 'turn cut')
+    expect(cut).toBeDefined()
+    if (cut === undefined) return
+    const rendered = renderTree(
+      module.ErrorsDetail?.({ group: cut, t: translate, now: NOW, actions: {} }),
+    )
+    const lines = nodesOf(rendered, 'li')
+    const toolLine = lines.find((line) => childText(line).includes('EditError · E_EDIT'))
+    // The adjacent failure keeps its recorded outcome; only the cut is selected.
+    expect(childText(toolLine)).toContain('trace.failed')
+    expect(toolLine?.props['data-fail']).toBeUndefined()
+    const cutLine = lines.find((line) => childText(line).includes('turn/end'))
+    expect(childText(cutLine)).toContain('trace.failed')
+    expect(cutLine?.props['data-fail']).toBe('true')
+    expect(nodesOf(rendered, 'li', (line) => line.props['data-fail'] === 'true')).toHaveLength(1)
   })
 
   it('renders a provider turn failure card with its message and marked turn end', () => {

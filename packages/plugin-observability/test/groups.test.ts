@@ -284,9 +284,12 @@ describe('failure grouping', () => {
     const trace = cut?.latest.trace ?? []
     const cutEvent = trace.find((entry) => entry.eventType === 'turn/end')
     expect(cutEvent?.failed).toBe(true)
-    // The earlier tool failure belongs to another group and is not marked here.
+    expect(cutEvent?.outcome).toBe('failed')
+    // The earlier tool failure belongs to another group: it is not the selected
+    // marker here, but its recorded outcome stays failed.
     const toolFailure = trace.find((entry) => entry.eventType === 'tool/result')
     expect(toolFailure?.failed).toBeUndefined()
+    expect(toolFailure?.outcome).toBe('failed')
     expect(trace.filter((entry) => entry.failed === true)).toHaveLength(1)
   })
 

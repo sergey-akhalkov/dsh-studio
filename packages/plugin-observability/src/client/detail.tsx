@@ -232,7 +232,7 @@ export function traceEventText(event: FailureTraceEvent, t: Translate): string {
     return `tool/call ${event.tool ?? ''}`.trim()
   }
   if (event.eventType === 'tool/result') {
-    if (event.failed === true) {
+    if (event.outcome === 'failed') {
       const identity = [event.errorName, event.errorCode]
         .filter((value): value is string => value !== undefined)
         .join(' · ')
@@ -241,7 +241,7 @@ export function traceEventText(event: FailureTraceEvent, t: Translate): string {
     return `tool/result ${event.tool ?? ''} — ${t('trace.completed')}`.trim()
   }
   if (event.eventType === 'turn/end') {
-    return event.failed === true || event.turnEnd === 'error'
+    return event.outcome === 'failed'
       ? `turn/end — ${t('trace.failed')}`
       : `turn/end — ${event.turnEnd ?? t('trace.completed')}`
   }

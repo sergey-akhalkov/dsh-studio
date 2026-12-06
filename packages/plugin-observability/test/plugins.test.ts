@@ -314,6 +314,23 @@ describe('plugin rows', () => {
     expect(installedPlugins({ entries: () => [{ weird: true }] }).status).toBe('unavailable')
   })
 
+  it('does not read a profile row id as a package name', () => {
+    const read = installedPlugins({
+      entries: () => [{ options: { id: 'dsh-studio-workflows' } }],
+    })
+    expect(read.status).toBe('unavailable')
+  })
+
+  it('reports a mixed list with one unknown entry as unavailable', () => {
+    const read = installedPlugins({
+      entries: () => [
+        { options: { name: '@deepseek-ai/dsh-tools' } },
+        { options: { id: 'dsh-studio-workflows' } },
+      ],
+    })
+    expect(read.status).toBe('unavailable')
+  })
+
   it('observes commands and event types beside tools', () => {
     const configured = parseRows({
       rows: [

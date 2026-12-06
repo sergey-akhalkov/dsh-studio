@@ -21,10 +21,11 @@ export type InstalledPluginRead = {
 };
 /**
  * Read the installed plugin set through whatever shape the optional service
- * offers. A missing, throwing, or unreadable service is unavailable, never an
- * empty set: the view must not infer that plugins are absent. Entries whose
- * shape is recognized but which name no shipped plugin are non-matching, not
- * unknown, so an empty installed list stays available.
+ * offers. A missing, throwing, or partly unreadable service is unavailable,
+ * never an empty set: one entry whose package cannot be determined would mark
+ * a possibly installed plugin as absent. Entries whose shape is recognized but
+ * which name a foreign package are non-matching, so an intentionally empty
+ * shipped list stays available.
  */
 export declare function installedPlugins(service: unknown): InstalledPluginRead;
 /** The handles a signal row observes: tools, commands, event types, sources. */

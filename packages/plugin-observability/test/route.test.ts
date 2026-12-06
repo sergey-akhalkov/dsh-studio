@@ -1052,7 +1052,7 @@ describe('all range and installed plugin route', () => {
   })
 })
 describe('redaction at the route boundary', () => {
-  const MESSAGE_LEAK = 'password=MESSAGELEAK'
+  const MESSAGE_LEAK = 'password=MESSAGELEAK encryption_key=SYNTHETIC_KEY_MARKER'
   const ARG_LEAK = '{"credentials":{"value":"ARGLEAK"},"clientAccessToken":"CAMELLEAK"}'
   const TITLE_LEAK = 'password=TITLELEAK'
   const RAW = 'RAW-REASON-LEAK'
@@ -1123,6 +1123,7 @@ describe('redaction at the route boundary', () => {
     expect(response.headers['cache-control']).toBe('no-store')
     const text = response.body
     expect(text).not.toContain('MESSAGELEAK')
+    expect(text).not.toContain('SYNTHETIC_KEY_MARKER')
     expect(text).not.toContain('ARGLEAK')
     expect(text).not.toContain('CAMELLEAK')
     expect(text).not.toContain('TITLELEAK')

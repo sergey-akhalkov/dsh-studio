@@ -6,14 +6,16 @@
  */
 /** The marker that replaces a masked value. */
 export const REDACTED = '[redacted]';
-/** A name whose value is a credential, lower-case and snake forms. */
-const SECRET_WORD = /^(?:(?:[a-z0-9]+[_-])*(?:tokens?|secrets?|passwords?|passwd|credentials?|authorization|cookies?)|(?:api|access|private|secret|signing)[_-]?key|key|[a-z0-9]+[_-]key)$/i;
+/**
+ * The snake-form secret names. This one source feeds both the whole-name test
+ * and the assignment scan, so a name such as `ssh_key` is a credential in JSON
+ * keys and in free text alike. `(?:[a-z0-9]+[_-])+key` keeps `monkey` out.
+ */
+const WORD_NAME_SOURCE = '(?:(?:[a-z0-9]+[_-])*(?:tokens?|secrets?|passwords?|passwd|credentials?|authorization|cookies?)|(?:[a-z0-9]+[_-])+key|(?:api|access|private|secret|signing)[_-]?key|key)';
 /** camelCase credential names (`apiKey`, `clientAccessToken`); case-sensitive on purpose. */
-const SECRET_CAMEL = /^[A-Za-z0-9]+(?:Token|Secret|Password|Passwd|Credential|Authorization|Cookie|Key)s?$/;
-/** The snake-form names, as one alternation for an assignment scan. */
-const WORD_NAME_SOURCE = '(?:(?:[a-z0-9]+[_-])*(?:tokens?|secrets?|passwords?|passwd|credentials?|authorization|cookies?)|(?:api|access|private|secret|signing)[_-]?key|key)';
-/** The camelCase names, matched case-sensitively so `monkey` is not a key. */
 const CAMEL_NAME_SOURCE = '[A-Za-z0-9]+(?:Token|Secret|Password|Passwd|Credential|Authorization|Cookie|Key)s?';
+const SECRET_WORD = new RegExp(`^${WORD_NAME_SOURCE}$`, 'i');
+const SECRET_CAMEL = new RegExp(`^${CAMEL_NAME_SOURCE}$`);
 /** One unquoted value: stops at whitespace, a separator, or a closing bracket. */
 const ASSIGNED_VALUE = '("[^"]*"|\'[^\']*\'|[^\\s,;"\'}]+)';
 function isSecretName(name) {
@@ -133,12 +135,16 @@ function maskAssignments(text) {
     const words = maskAssignmentsWith(text, WORD_NAME_SOURCE, 'giu');
     return maskAssignmentsWith(words, CAMEL_NAME_SOURCE, 'gu');
 }
-/** Mask the values the shapes above mark as credentials; leave the rest readable. */
+/**
+ * Mask the values the shapes above mark as credentials; leave the rest readable.
+ * JSON keys are masked first: a header-shaped value inside a secret object must
+ * not let a line-based header rule cut the object into an unmaskable fragment.
+ */
 export function redact(value) {
-    let text = maskHeaders(value);
+    let text = maskJsonValues(value);
+    text = maskHeaders(text);
     text = maskBearer(text);
     text = maskPrefixedTokens(text);
-    text = maskJsonValues(text);
     return maskAssignments(text);
 }
 /** Bound a string to `max` characters; a truncated value ends with an ellipsis. */

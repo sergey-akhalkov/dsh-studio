@@ -10,6 +10,12 @@ function asRecord(value) {
         ? value
         : undefined;
 }
+/** Whether an `id` field can be a package name; a profile row id is not one. */
+function looksLikePackageName(value) {
+    if (value.startsWith('@'))
+        return /^@[^/]+\/[^/]+$/u.test(value);
+    return value.includes('/') || value.includes('.');
+}
 /** The package names one live profile entry may expose, read defensively. */
 function entryNames(entry) {
     const record = asRecord(entry);
@@ -18,18 +24,20 @@ function entryNames(entry) {
     const options = asRecord(record.options);
     const inner = asRecord(record.entry);
     const innerOptions = asRecord(inner?.options);
+    const ids = [options?.id, innerOptions?.id];
     const candidates = [
         record.name,
         record.packageName,
         record.package,
         options?.name,
         options?.packageName,
-        options?.id,
         inner?.name,
         inner?.packageName,
         innerOptions?.name,
         innerOptions?.packageName,
-        innerOptions?.id,
+        // A row id such as `dsh-studio-workflows` names no package; only a
+        // package-shaped id (`@scope/name`, `name.ext`) is read as one.
+        ...ids.filter((value) => typeof value === 'string' && looksLikePackageName(value)),
     ];
     return candidates.filter((value) => typeof value === 'string');
 }
@@ -51,12 +59,15 @@ function pluginLabel(entry, id) {
 function parseInstalled(entries) {
     const found = new Map();
     let recognized = 0;
+    let unknown = 0;
     for (const entry of entries) {
         const names = entryNames(entry);
         // A recognized entry is one whose shape names a package, whether or not it
         // is a shipped plugin; an entry that names nothing is an unknown shape.
         if (names.length > 0)
             recognized += 1;
+        else
+            unknown += 1;
         for (const name of names) {
             if (!name.startsWith(PACKAGE_PREFIX))
                 continue;
@@ -71,14 +82,16 @@ function parseInstalled(entries) {
     return {
         plugins: [...found.values()].sort((left, right) => left.id.localeCompare(right.id)),
         recognized,
+        unknown,
     };
 }
 /**
  * Read the installed plugin set through whatever shape the optional service
- * offers. A missing, throwing, or unreadable service is unavailable, never an
- * empty set: the view must not infer that plugins are absent. Entries whose
- * shape is recognized but which name no shipped plugin are non-matching, not
- * unknown, so an empty installed list stays available.
+ * offers. A missing, throwing, or partly unreadable service is unavailable,
+ * never an empty set: one entry whose package cannot be determined would mark
+ * a possibly installed plugin as absent. Entries whose shape is recognized but
+ * which name a foreign package are non-matching, so an intentionally empty
+ * shipped list stays available.
  */
 export function installedPlugins(service) {
     const record = asRecord(service);
@@ -93,8 +106,9 @@ export function installedPlugins(service) {
             if (!Array.isArray(returned))
                 continue;
             const parsed = parseInstalled(returned);
-            if (returned.length > 0 && parsed.recognized === 0)
+            if (returned.length > 0 && (parsed.recognized === 0 || parsed.unknown > 0)) {
                 return { status: 'unavailable' };
+            }
             return { status: 'available', plugins: parsed.plugins };
         }
         catch {

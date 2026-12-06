@@ -140,6 +140,19 @@ function excerptOf(
 
 /** One trace event: metadata only, never the message or the arguments. */
 function traceEvent(record: TraceRecord, selected: boolean): FailureTraceEvent {
+  const outcome: FailureTraceEvent['outcome'] =
+    record.eventType === 'tool/result'
+      ? record.failed === true
+        ? 'failed'
+        : 'completed'
+      : record.eventType === 'turn/end'
+        ? record.turnEnd === 'error' ||
+          (record.turnEnd !== undefined && CUT_KINDS.has(record.turnEnd))
+          ? 'failed'
+          : record.turnEnd === 'completed'
+            ? 'completed'
+            : undefined
+        : undefined
   return {
     time: record.time,
     eventType: record.eventType,
@@ -148,9 +161,10 @@ function traceEvent(record: TraceRecord, selected: boolean): FailureTraceEvent {
     ...(record.tool === undefined ? {} : { tool: record.tool }),
     ...(record.callId === undefined ? {} : { callId: record.callId }),
     ...(record.command === undefined ? {} : { command: record.command }),
-    // Only the occurrence this group names carries the failure marker: a cut or
-    // an unowned failure around a tool result must still be marked as the event.
+    // The marker selects the occurrence this group names; the outcome below
+    // keeps an adjacent failed call visibly failed in the same trace.
     ...(selected ? { failed: true as const } : {}),
+    ...(outcome === undefined ? {} : { outcome }),
     ...(record.eventType === 'tool/result' && record.failed !== true ? { ok: true as const } : {}),
     ...(record.turnEnd === undefined ? {} : { turnEnd: record.turnEnd }),
     ...(record.turnEnd === 'completed' ? { ok: true as const } : {}),
