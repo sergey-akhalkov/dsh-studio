@@ -1941,9 +1941,10 @@ function decisionGuardKey(decisionDigest: string, bottleneckId: string | undefin
 }
 
 /**
- * Reserve one provisional decision before dispatch. False means an open
+ * Reserve one provisional decision before dispatch. Undefined means an open
  * reservation or pending ask already covers this exact decision. One fresh ask
- * is allowed after the prior question settled: the new call supersedes it.
+ * is allowed after the prior question settled: the new call supersedes it, and
+ * the superseded ask call id is returned so its assumption stops authorizing.
  */
 function reserveDecisionGuard(
   workspace: string,
@@ -1954,22 +1955,32 @@ function reserveDecisionGuard(
     readonly askCallId: string
     readonly bottleneckId?: string
   },
-): boolean {
+): { readonly reaskPrior?: string } | undefined {
   const record = readDecisionGuard(workspace, goalId)
-  const priorIndex = record.entries.findIndex((existing) => existing.key === entry.key)
+  // The bottleneck id is part of the key, so the first ask (recorded before its
+  // checkpoint named the bottleneck) matches the re-ask by its question subject.
+  const priorIndex = record.entries.findIndex(
+    (existing) => existing.key === entry.key || existing.decisionDigest === entry.decisionDigest,
+  )
+  let reaskPrior: string | undefined
   if (priorIndex >= 0) {
     const prior = record.entries[priorIndex] as DecisionGuardEntry
     // A second ask while the original is still open stays denied.
-    if (prior.phase !== 'outcome') return false
+    if (prior.phase !== 'outcome') return undefined
+    reaskPrior = prior.askCallId
     record.entries.splice(priorIndex, 1)
   }
   record.entries.push({
     ...entry,
     phase: 'reserved',
-    ...(priorIndex >= 0 ? { reask: true } : {}),
+    ...(reaskPrior === undefined ? {} : { reask: true }),
     at: new Date().toISOString(),
   })
   return writeDecisionGuard(workspace, goalId, record)
+    ? reaskPrior === undefined
+      ? {}
+      : { reaskPrior }
+    : undefined
 }
 
 /** Promote a reservation after the ask returned successfully. */
@@ -2902,7 +2913,7 @@ function installBlockReview(ctx: Context, config: ResolvedBlockReviewConfig): vo
         askCallId: String(exec.callId),
         ...(bottleneckId === undefined ? {} : { bottleneckId }),
       })
-      if (!reserved) {
+      if (reserved === undefined) {
         const existing = readDecisionGuard(reviewWorkspace, goal.id).entries.find(
           (entry) => entry.key === decisionGuardKey(decisionDigest as string, bottleneckId),
         )
@@ -2913,6 +2924,10 @@ function installBlockReview(ctx: Context, config: ResolvedBlockReviewConfig): vo
         )
       }
       guarded = true
+      // The fresh ask supersedes the settled call: its assumption never authorizes.
+      if (reserved.reaskPrior !== undefined) {
+        supersedeAssumption(ctx, reviewWorkspace, agent.session.id, reserved.reaskPrior, {})
+      }
       // Duplicate protection stays active even when the reviewer is off.
       if (!config.enabled || !config.reviewQuestions) {
         return next()
@@ -4171,9 +4186,7 @@ function receiptDecisionKeysFor(
   const answeredFresh = turn === undefined || receipt.turn === turn
   return receipt.decisionKeys.filter((_key, index) => {
     const decision = receipt.decisions[index]
-    return (
-      decision !== undefined && (decision.kind === 'assumed' ? assumedFresh : answeredFresh)
-    )
+    return decision !== undefined && (decision.kind === 'assumed' ? assumedFresh : answeredFresh)
   })
 }
 
@@ -5960,10 +5973,7 @@ function coveringGrant(
 }
 
 /** The grant identity for one dispatched single-question ask, when one covers it. */
-function grantIdentityFor(
-  workspace: string,
-  argumentsValue: unknown,
-): GrantIdentity | undefined {
+function grantIdentityFor(workspace: string, argumentsValue: unknown): GrantIdentity | undefined {
   if (
     !isRecord(argumentsValue) ||
     !Array.isArray(argumentsValue.questions) ||
@@ -5975,8 +5985,7 @@ function grantIdentityFor(
   if (!isRecord(question) || typeof question.question !== 'string') return undefined
   const options = Array.isArray(question.options) ? question.options.filter(isRecord) : []
   const recommended = options.find(
-    (option) =>
-      typeof option.label === 'string' && /\(\s*recommended\s*\)/iu.test(option.label),
+    (option) => typeof option.label === 'string' && /\(\s*recommended\s*\)/iu.test(option.label),
   )
   if (recommended === undefined || typeof recommended.label !== 'string') return undefined
   const label = grantText(recommended.label)
@@ -5988,7 +5997,7 @@ function grantIdentityFor(
 
 /** Whether one previously matched grant entry still exists with identical content. */
 function grantStillCovers(workspace: string, grant: GrantIdentity): boolean {
-  const match = coveringGrant(workspace, grant.question, grant.option)
+  const match = coveringGrant(workspace, grant.question, grant.option, grant.description)
   return match !== undefined && match.identity.entryDigest === grant.entryDigest
 }
 
@@ -6323,6 +6332,15 @@ function recordPendingAssumption(
   if (declared === undefined) return undefined
   const review = readQuestionReview(reviewWorkspace, goal.id, askCallId)
   if (review === undefined || review.reviewed !== true) return undefined
+  // A fresh re-ask also keeps the settled call it superseded from re-recording
+  // its assumption, which would carry the old answer into later checkpoints.
+  if (
+    readDecisionGuard(reviewWorkspace, goal.id).entries.some(
+      (entry) => entry.reask === true && entry.decisionDigest === review.decisionDigest,
+    )
+  ) {
+    return undefined
+  }
   // The assumption binds the exact dispatched question the reviewer classified.
   let dispatchedDigest: string
   try {
@@ -8108,8 +8126,16 @@ function hostDecisionMerges(
   const covered = new Set(supplied.map((decision) => decision.askCallId))
   const evidenceWorkspace = workspaceFor(ctx, agent)
   const currentTurn = openTurnNumber(agent)
+  // A fresh re-ask supersedes the settled call it repeats: its stale decision
+  // must not carry into a checkpoint.
+  const reaskDigests = new Set(
+    readDecisionGuard(reviewWorkspace, goal.id)
+      .entries.filter((entry) => entry.reask === true)
+      .map((entry) => entry.decisionDigest),
+  )
   for (const record of assumptionRecords(reviewWorkspace, agent.session.id)) {
     if (record.goalId !== goal.id || covered.has(record.askCallId)) continue
+    if (reaskDigests.has(record.questionDigest)) continue
     const outcome = askOutcomeFor(agent, record.askCallId)
     if (outcome?.kind === 'pending') {
       // A live policy switch disables reuse of an already-confirmed default.
@@ -9887,6 +9913,12 @@ export function apply(ctx: Context, config?: Config): void {
     // A direct user message after the ask revokes the assumption for every reader.
     const askIndex = askCallEventIndex(agent, askCallId)
     if (askIndex < 0 || directMessageAfter(agent, askIndex)) return false
+    // A superseded record (a late answer or a fresh re-ask) authorizes nothing.
+    if (
+      readAssumptionRecord(reviewWorkspace, agent.session.id, askCallId)?.supersededBy !== undefined
+    ) {
+      return false
+    }
     const review = readQuestionReview(reviewWorkspace, goal.id, askCallId)
     if (review === undefined) return false
     return (
@@ -13068,8 +13100,13 @@ export function apply(ctx: Context, config?: Config): void {
       ): string[] =>
         (questions.get(callId) ?? []).filter(
           (id) =>
-            !covered(observation.index, callId, id, before, turnAtEvent(agent, observation.index)) &&
-            !replayCovers(callId, id, observation),
+            !covered(
+              observation.index,
+              callId,
+              id,
+              before,
+              turnAtEvent(agent, observation.index),
+            ) && !replayCovers(callId, id, observation),
         )
       const candidateOf = (
         callId: string,

@@ -1223,27 +1223,36 @@ function decisionGuardKey(decisionDigest, bottleneckId) {
         .digest('hex');
 }
 /**
- * Reserve one provisional decision before dispatch. False means an open
+ * Reserve one provisional decision before dispatch. Undefined means an open
  * reservation or pending ask already covers this exact decision. One fresh ask
- * is allowed after the prior question settled: the new call supersedes it.
+ * is allowed after the prior question settled: the new call supersedes it, and
+ * the superseded ask call id is returned so its assumption stops authorizing.
  */
 function reserveDecisionGuard(workspace, goalId, entry) {
     const record = readDecisionGuard(workspace, goalId);
-    const priorIndex = record.entries.findIndex((existing) => existing.key === entry.key);
+    // The bottleneck id is part of the key, so the first ask (recorded before its
+    // checkpoint named the bottleneck) matches the re-ask by its question subject.
+    const priorIndex = record.entries.findIndex((existing) => existing.key === entry.key || existing.decisionDigest === entry.decisionDigest);
+    let reaskPrior;
     if (priorIndex >= 0) {
         const prior = record.entries[priorIndex];
         // A second ask while the original is still open stays denied.
         if (prior.phase !== 'outcome')
-            return false;
+            return undefined;
+        reaskPrior = prior.askCallId;
         record.entries.splice(priorIndex, 1);
     }
     record.entries.push({
         ...entry,
         phase: 'reserved',
-        ...(priorIndex >= 0 ? { reask: true } : {}),
+        ...(reaskPrior === undefined ? {} : { reask: true }),
         at: new Date().toISOString(),
     });
-    return writeDecisionGuard(workspace, goalId, record);
+    return writeDecisionGuard(workspace, goalId, record)
+        ? reaskPrior === undefined
+            ? {}
+            : { reaskPrior }
+        : undefined;
 }
 /** Promote a reservation after the ask returned successfully. */
 function promoteDecisionGuard(workspace, goalId, askCallId, phase) {
@@ -2046,11 +2055,15 @@ function installBlockReview(ctx, config) {
                 askCallId: String(exec.callId),
                 ...(bottleneckId === undefined ? {} : { bottleneckId }),
             });
-            if (!reserved) {
+            if (reserved === undefined) {
                 const existing = readDecisionGuard(reviewWorkspace, goal.id).entries.find((entry) => entry.key === decisionGuardKey(decisionDigest, bottleneckId));
                 return denyWith(`This decision was already asked (ask call ${existing?.askCallId ?? 'unknown'}); do not ask it again. Use the recorded outcome, or continue independent work until it is answered. The goal stays active.`, DECISION_REJECTED_CODE, 'goal-question-review');
             }
             guarded = true;
+            // The fresh ask supersedes the settled call: its assumption never authorizes.
+            if (reserved.reaskPrior !== undefined) {
+                supersedeAssumption(ctx, reviewWorkspace, agent.session.id, reserved.reaskPrior, {});
+            }
             // Duplicate protection stays active even when the reviewer is off.
             if (!config.enabled || !config.reviewQuestions) {
                 return next();
@@ -2979,7 +2992,7 @@ function receiptDecisionKeysFor(receipt, epoch, turn) {
     const answeredFresh = turn === undefined || receipt.turn === turn;
     return receipt.decisionKeys.filter((_key, index) => {
         const decision = receipt.decisions[index];
-        return (decision !== undefined && (decision.kind === 'assumed' ? assumedFresh : answeredFresh));
+        return decision !== undefined && (decision.kind === 'assumed' ? assumedFresh : answeredFresh);
     });
 }
 /** The lane states one stored record carries, when it is a readable plan. */ function recordLaneStates(record) {
@@ -4455,7 +4468,7 @@ function grantIdentityFor(workspace, argumentsValue) {
 }
 /** Whether one previously matched grant entry still exists with identical content. */
 function grantStillCovers(workspace, grant) {
-    const match = coveringGrant(workspace, grant.question, grant.option);
+    const match = coveringGrant(workspace, grant.question, grant.option, grant.description);
     return match !== undefined && match.identity.entryDigest === grant.entryDigest;
 }
 function assumptionsDirectory(workspace, sessionId) {
@@ -4695,6 +4708,11 @@ function recordPendingAssumption(ctx, agent, config, goal, askCallId, reviewWork
     const review = readQuestionReview(reviewWorkspace, goal.id, askCallId);
     if (review === undefined || review.reviewed !== true)
         return undefined;
+    // A fresh re-ask also keeps the settled call it superseded from re-recording
+    // its assumption, which would carry the old answer into later checkpoints.
+    if (readDecisionGuard(reviewWorkspace, goal.id).entries.some((entry) => entry.reask === true && entry.decisionDigest === review.decisionDigest)) {
+        return undefined;
+    }
     // The assumption binds the exact dispatched question the reviewer classified.
     let dispatchedDigest;
     try {
@@ -6123,8 +6141,15 @@ function hostDecisionMerges(ctx, agent, goal, supplied, reviewWorkspace, config)
     const covered = new Set(supplied.map((decision) => decision.askCallId));
     const evidenceWorkspace = workspaceFor(ctx, agent);
     const currentTurn = openTurnNumber(agent);
+    // A fresh re-ask supersedes the settled call it repeats: its stale decision
+    // must not carry into a checkpoint.
+    const reaskDigests = new Set(readDecisionGuard(reviewWorkspace, goal.id)
+        .entries.filter((entry) => entry.reask === true)
+        .map((entry) => entry.decisionDigest));
     for (const record of assumptionRecords(reviewWorkspace, agent.session.id)) {
         if (record.goalId !== goal.id || covered.has(record.askCallId))
+            continue;
+        if (reaskDigests.has(record.questionDigest))
             continue;
         const outcome = askOutcomeFor(agent, record.askCallId);
         if (outcome?.kind === 'pending') {
@@ -7600,6 +7625,10 @@ export function apply(ctx, config) {
         const askIndex = askCallEventIndex(agent, askCallId);
         if (askIndex < 0 || directMessageAfter(agent, askIndex))
             return false;
+        // A superseded record (a late answer or a fresh re-ask) authorizes nothing.
+        if (readAssumptionRecord(reviewWorkspace, agent.session.id, askCallId)?.supersededBy !== undefined) {
+            return false;
+        }
         const review = readQuestionReview(reviewWorkspace, goal.id, askCallId);
         if (review === undefined)
             return false;
@@ -10012,8 +10041,7 @@ export function apply(ctx, config) {
                     ack.answerDigest === observation.digest &&
                     ack.questionKeys.includes(decisionIdentity(id)));
             };
-            const unresolvedOf = (callId, observation, before) => (questions.get(callId) ?? []).filter((id) => !covered(observation.index, callId, id, before, turnAtEvent(agent, observation.index)) &&
-                !replayCovers(callId, id, observation));
+            const unresolvedOf = (callId, observation, before) => (questions.get(callId) ?? []).filter((id) => !covered(observation.index, callId, id, before, turnAtEvent(agent, observation.index)) && !replayCovers(callId, id, observation));
             const candidateOf = (callId, observation) => {
                 const answered = new Set(observation.answers.map((answer) => answer.id));
                 const keys = [

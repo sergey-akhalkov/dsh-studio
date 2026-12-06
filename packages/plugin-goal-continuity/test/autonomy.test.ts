@@ -282,44 +282,6 @@ describe('local autonomy state', () => {
     expect(present).toBe(false)
   })
 
-  it('releases a new long decision through direct input', async () => {
-    const harness = createHarness()
-    setGoal(harness, { activation: 'disarmed' })
-    const goal = harness.goals.goal
-    if (goal === undefined) throw new Error('test goal missing')
-    const longId = 'd'.repeat(5000)
-    const plan = {
-      ...CONTINUE_CHECKPOINT,
-      bottleneck: { ...CONTINUE_CHECKPOINT.bottleneck, id: longId, action: 'user_decision' },
-    }
-    turnStart(harness, 1)
-    goalMessage(harness, goal, 1)
-    checkpointCall(harness, plan, { turn: 1 })
-    turnEnd(harness, COMPLETED, 1)
-    await harness.flush()
-    expect(readRecord(harness, 'withholding.json')).toMatchObject({ reason: 'user_decision' })
-    turnStart(harness, 2)
-    directMessageText(harness, `Use ${'d'.repeat(80)}.`)
-    let cleared = true
-    try {
-      readRecord(harness, 'withholding.json')
-    } catch {
-      cleared = false
-    }
-    expect(cleared).toBe(false)
-    checkpointCall(harness, CONTINUE_CHECKPOINT, { turn: 2 })
-    turnEnd(harness, COMPLETED, 2)
-    await harness.flush()
-    let present = true
-    try {
-      readRecord(harness, 'withholding.json')
-    } catch {
-      present = false
-    }
-    expect(present).toBe(false)
-    expect(countCalls(harness, 'resume')).toBe(1)
-  })
-
   it('keeps a decision held when the message says it stays pending', async () => {
     const harness = createHarness()
     setGoal(harness, { activation: 'disarmed' })
@@ -615,13 +577,8 @@ describe('local autonomy state', () => {
     turnEnd(harness, COMPLETED, 2)
     harness.emitStatus('idle')
     await harness.flush()
-    let withheld = true
-    try {
-      readRecord(harness, 'withholding.json')
-    } catch {
-      withheld = false
-    }
-    expect(withheld).toBe(false)
+    // A free-text answer is not a reply: the hold stays, read from the header directory.
+    expect(readRecord(harness, 'withholding.json')).toMatchObject({ reason: 'user_decision' })
     expect(readRecord(harness, 'status.json')).toMatchObject({ version: 1 })
   })
 

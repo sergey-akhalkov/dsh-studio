@@ -506,14 +506,14 @@ describe('session 1950ab52 replay', () => {
     expect(amendedRecord.next).toContain('Use the session context')
     expect(amendedRecord.next).not.toContain('repeat the already-restored')
     expect(noticeText(harness.injected.at(-1) as never)).toContain('new action')
-    // The corrected route reaches the resumed next round.
+    // The late reply is a direct message: it revokes the turn-1 assumptions and
+    // only the answered ask is fresh in this turn. The other four revoked asks
+    // stay pending, so the goal withholds instead of resuming on carried answers.
     turnEnd(harness, FINAL, 2)
     await settle(harness)
-    expect(countCalls(harness, 'resume')).toBe(2)
-    expect(noticeText(harness.injected.at(-1) as never)).toContain('Use the session context')
-    expect(noticeText(harness.injected.at(-1) as never)).not.toContain(
-      'repeat the already-restored standalone fixture step',
-    )
+    expect(countCalls(harness, 'resume')).toBe(1)
+    expect(withholdingReason(harness.workspace, harness.session.id)).toBe('pending-decision')
+    expect(noticeText(harness.injected.at(-1) as never)).toContain('pending')
   })
 
   it('replays the grant-backed fixture under both policies and the withdrawn grant', async () => {
@@ -663,11 +663,7 @@ describe('session 1950ab52 replay', () => {
     if (goal === undefined) throw new Error('test goal missing')
     const grants = join(harness.workspace, '.dsh', 'goal-continuity', 'grants.json')
     mkdirSync(join(harness.workspace, '.dsh', 'goal-continuity'), { recursive: true })
-    writeFileSync(
-      grants,
-      grantEntries(),
-      'utf8',
-    )
+    writeFileSync(grants, grantEntries(), 'utf8')
     turnStart(harness, 1)
     goalMessage(harness, goal, 1)
     const callId = 'call-withdrawn'

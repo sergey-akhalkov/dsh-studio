@@ -1615,6 +1615,93 @@ describe('owned checkpoint decisions', () => {
     ).toBeUndefined()
   })
 
+  it('checks the answered decision epoch and the direct-message revocation', () => {
+    const epoch = { goalId: 'goal-1', objectiveDigest: 'a'.repeat(32), materialCounter: 1 }
+    const closeAt = (
+      decisions: readonly Record<string, unknown>[],
+      options: {
+        readonly epoch?: { goalId: string; objectiveDigest: string; materialCounter: number }
+        readonly recordEpoch?: { goalId: string; objectiveDigest: string; materialCounter: number }
+        readonly lastDirectMessageSeq?: number
+      } = {},
+    ) => {
+      const recordEpoch = options.recordEpoch
+      const digest = createHash('sha256')
+        .update(
+          JSON.stringify({
+            checkpointId: 'checkpoint-1-aaaaaaaa',
+            revision: 1,
+            decisions,
+            ...(recordEpoch === undefined ? {} : { epoch: recordEpoch }),
+          }),
+        )
+        .digest('hex')
+      return checkpointCloseIssue({
+        record: {
+          version: 2,
+          checkpoint: 'checkpoint-1-aaaaaaaa',
+          revision: 1,
+          outcome: 'continue',
+          callId: 'call-cp',
+          digest,
+          lanes: [],
+          decisions,
+          ...(recordEpoch === undefined ? {} : { epoch: recordEpoch }),
+          bottleneck: {
+            id: 'guard',
+            owner: 'lead',
+            action: 'user_decision',
+            blockingLanes: [],
+          },
+        },
+        checkpointId: 'checkpoint-1-aaaaaaaa',
+        observations: [
+          {
+            toolName: 'work_checkpoint',
+            arguments: {},
+            ok: true,
+            seq: 1,
+            callId: 'call-cp',
+            detail: `Decision digest ${digest}; call call-cp.`,
+          },
+        ],
+        bottleneckAge: 2,
+        checkpointOrder: 2,
+        defaultOnPending: true,
+        ...(options.epoch === undefined ? {} : { epoch: options.epoch }),
+        ...(options.lastDirectMessageSeq === undefined
+          ? {}
+          : { lastDirectMessageSeq: options.lastDirectMessageSeq }),
+      })
+    }
+    const answered = [{ id: 'guard', askCallId: 'ask-1', kind: 'answered' }]
+    // An ordinary resume preserves the epoch; an advanced epoch refuses the close.
+    expect(closeAt(answered, { epoch, recordEpoch: epoch })).toBeUndefined()
+    expect(
+      closeAt(answered, { epoch: { ...epoch, materialCounter: 2 }, recordEpoch: epoch }),
+    ).toContain('goal epoch')
+    // A direct user message after the checkpoint revokes the answered decision.
+    expect(closeAt(answered, { epoch, recordEpoch: epoch, lastDirectMessageSeq: 3 })).toContain(
+      'revoked',
+    )
+    expect(
+      closeAt(answered, { epoch, recordEpoch: epoch, lastDirectMessageSeq: 1 }),
+    ).toBeUndefined()
+    // A pre-goal answer carries no epoch and is still refused after a later revocation.
+    expect(closeAt(answered, { lastDirectMessageSeq: 3 })).toContain('revoked')
+    expect(closeAt(answered, {})).toBeUndefined()
+    // The newest answered entry supersedes the earlier assumed call for that decision.
+    expect(
+      closeAt(
+        [
+          { id: 'guard', askCallId: 'ask-1', kind: 'assumed' },
+          { id: 'guard', askCallId: 'ask-new', kind: 'answered' },
+        ],
+        { epoch, recordEpoch: epoch },
+      ),
+    ).toBeUndefined()
+  })
+
   it('refuses the turn close while a checkpoint issue is present', () => {
     const retro = shipped('retro')
     const run = runFor(retro, true)

@@ -145,18 +145,19 @@ function committedResumeEvent(goalId: string, revision: number): unknown {
 }
 
 describe('decision release identity', () => {
-  it('keeps a user-decision hold for a refusal and an unrelated word', async () => {
+  it('keeps a user-decision hold for a refusal and a free-text answer', async () => {
     const refused = withDecisionHold('pick-colour')
     directMessageText(refused, 'I cannot choose pick-colour yet.')
     expect(readState(refused, 'withholding.json').reason).toBe('user_decision')
+    // A direct message is not a `user-question-reply`: it never releases the hold.
     directMessageText(refused, 'Use the pick-colour decision.')
-    expect(exists(refused, 'withholding.json')).toBe(false)
+    expect(readState(refused, 'withholding.json').reason).toBe('user_decision')
 
     const unrelated = withDecisionHold('region')
     directMessageText(unrelated, 'Use two spaces in the regional settings example.')
     expect(readState(unrelated, 'withholding.json').reason).toBe('user_decision')
     directMessageText(unrelated, 'Use the region decision.')
-    expect(exists(unrelated, 'withholding.json')).toBe(false)
+    expect(readState(unrelated, 'withholding.json').reason).toBe('user_decision')
   })
 
   it('does not release a hold from a decision that only shares its clipped prefix', () => {
