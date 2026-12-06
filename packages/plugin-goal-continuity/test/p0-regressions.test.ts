@@ -8,6 +8,7 @@ import {
   checkpointCall,
   countCalls,
   createHarness,
+  directMessageText,
   goalMessage,
   type Harness,
   setGoal,
@@ -26,14 +27,14 @@ const io = vi.hoisted(() => ({ attemptsEio: false }))
 
 vi.mock('node:fs/promises', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs/promises')>()
-  const guarded: typeof actual.readdir = async (...args) => {
+  const guarded = (async (...args: unknown[]) => {
     if (io.attemptsEio && String(args[0]).replaceAll('\\', '/').endsWith('/attempts')) {
       const error = new Error('EIO: i/o error') as NodeJS.ErrnoException
       error.code = 'EIO'
       throw error
     }
-    return actual.readdir(...args)
-  }
+    return (actual.readdir as unknown as (...values: unknown[]) => unknown)(...args)
+  }) as unknown as typeof actual.readdir
   return { ...actual, readdir: guarded }
 })
 
@@ -93,7 +94,15 @@ function writeGrant(workspace: string): void {
   mkdirSync(join(workspace, '.dsh', 'goal-continuity'), { recursive: true })
   writeFileSync(
     grantFile(workspace),
-    `${JSON.stringify([{ date: '2026-01-01', scope: 'the stand fixture', action: 'restore the stand mode' }])}\n`,
+    `${JSON.stringify([
+      {
+        date: '2026-01-01',
+        question: 'Which context should the stand mode use?',
+        option: DEFAULT_LABEL,
+        resource: 'stand',
+        action: 'restore the stand mode',
+      },
+    ])}\n`,
     'utf8',
   )
 }
@@ -153,7 +162,9 @@ async function settle(harness: Harness): Promise<void> {
   await harness.flush()
 }
 
-function compactionFake(): { compactNow: ReturnType<typeof vi.fn> } {
+function compactionFake(): {
+  compactNow: (agent: unknown, signal: AbortSignal) => Promise<unknown>
+} {
   return { compactNow: vi.fn(async () => ({ compacted: true })) }
 }
 
@@ -285,6 +296,49 @@ describe('P0: a withdrawn grant stops the next round', () => {
     expect(countCalls(harness, 'resume')).toBe(0)
     expect(harness.goals.goal?.activation).not.toBe('armed')
     expect(withholdingReason(harness.workspace, harness.session.id)).toBe('pending-decision')
+  })
+})
+
+describe('P0: a direct user message revokes a recorded assumption', () => {
+  it('withholds the next round after a status, a confirmation, or a mixed message', async () => {
+    for (const text of [
+      'What is the status?',
+      'Yes, continue',
+      'Status: continue, but switch the stand now.',
+    ]) {
+      const harness = createHarness({
+        reviewVerdict: operational(),
+        config: { watchdogSeconds: 0 },
+        initialGoal: {},
+      })
+      const goal = harness.goals.goal
+      if (goal === undefined) throw new Error('test goal missing')
+      turnStart(harness, 1)
+      goalMessage(harness, goal, 1)
+      const gate = await harness.questionGate(ASK, { pending: true })
+      const checkpoint = await harness.executeCheckpoint({
+        ...CONTINUE_PLAN,
+        decisions: [
+          {
+            id: DECISION_ID,
+            askCallId: gate.callId,
+            kind: 'assumed',
+            option: DEFAULT_LABEL,
+            reversible: true,
+          },
+        ],
+      })
+      expect(checkpoint.text).toContain('decisions: 1')
+      // Any direct user message after the assumption revokes it; there is no
+      // status exception and an ordinary confirmation is not a reply.
+      turnStart(harness, 2)
+      goalMessage(harness, goal, 2)
+      directMessageText(harness, text)
+      turnEnd(harness, COMPLETED, 2)
+      await settle(harness)
+      expect(countCalls(harness, 'resume')).toBe(0)
+      expect(withholdingReason(harness.workspace, harness.session.id)).toBe('pending-decision')
+    }
   })
 })
 

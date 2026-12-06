@@ -8320,6 +8320,7 @@ export function apply(ctx, config = {}) {
                 const askCalls = new Set();
                 const replies = [];
                 let checkpointOrder;
+                let lastDirectMessageSeq;
                 let start = 0;
                 for (let index = 0; index < events.length; index += 1) {
                     const event = events[index];
@@ -8378,12 +8379,19 @@ export function apply(ctx, config = {}) {
                     if (event?.type !== 'user/message')
                         continue;
                     const source = event.data?.source;
+                    // A direct user message after the checkpoint revokes an answered
+                    // decision; the close needs its event order to check that.
+                    if (source?.kind === 'user') {
+                        lastDirectMessageSeq = index;
+                        continue;
+                    }
                     if (source?.kind !== 'user-question-reply' || source.callId === undefined)
                         continue;
                     replies.push({ askCallId: source.callId, order: index, questionIds: [] });
                 }
                 return {
                     ...(checkpointOrder === undefined ? {} : { checkpointOrder }),
+                    ...(lastDirectMessageSeq === undefined ? {} : { lastDirectMessageSeq }),
                     replies,
                 };
             })();
@@ -8416,6 +8424,9 @@ export function apply(ctx, config = {}) {
                 ...(replyEvidence.checkpointOrder === undefined
                     ? {}
                     : { checkpointOrder: replyEvidence.checkpointOrder }),
+                ...(replyEvidence.lastDirectMessageSeq === undefined
+                    ? {}
+                    : { lastDirectMessageSeq: replyEvidence.lastDirectMessageSeq }),
                 defaultOnPending: effectiveDefaultOnPending,
                 ...(isGoalEpoch(goalEpoch) ? { epoch: goalEpoch } : {}),
             });

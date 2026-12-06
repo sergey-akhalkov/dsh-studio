@@ -327,6 +327,11 @@ export declare function checkpointCloseIssue(input: {
     readonly defaultOnPending?: boolean;
     /** The current goal epoch; an assumed decision with a stale epoch does not pass. */
     readonly epoch?: CheckpointGoalEpoch;
+    /**
+     * Session event order of the last direct user message. An answered decision
+     * written before that message was revoked and needs an amended checkpoint.
+     */
+    readonly lastDirectMessageSeq?: number;
 }): string | undefined;
 /** The completion branch: applies only when the task list is fully checked. */
 export declare function taskReviewCompletion(workspace: string, change: string, options?: ReviewUnitTextOptions): {
@@ -349,6 +354,7 @@ export declare function checkpointGateIssue(workspace: string, checkpointPath: s
     readonly checkpointOrder?: number;
     readonly defaultOnPending?: boolean;
     readonly epoch?: CheckpointGoalEpoch;
+    readonly lastDirectMessageSeq?: number;
 }): {
     readonly text: string;
 } | undefined;

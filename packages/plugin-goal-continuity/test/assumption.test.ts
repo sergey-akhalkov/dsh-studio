@@ -65,12 +65,15 @@ function verdict(value: Record<string, unknown>): string {
   return `\`\`\`json\n${JSON.stringify(value)}\n\`\`\``
 }
 
-function operational(resource: 'workspace' | 'granted' = 'workspace'): string {
+function operational(
+  resource: 'workspace' | 'granted' = 'workspace',
+  declared = DEFAULT_LABEL,
+): string {
   return verdict({
     verdict: 'blocker',
     classification: {
       kind: 'operational',
-      default: DEFAULT_LABEL,
+      default: declared,
       reversible: true,
       resource,
     },
@@ -151,7 +154,15 @@ function writeGrant(workspace: string): void {
   mkdirSync(join(workspace, '.dsh', 'goal-continuity'), { recursive: true })
   writeFileSync(
     grantFile(workspace),
-    `${JSON.stringify([{ date: '2026-01-01', scope: 'the stand fixture', action: 'restore the stand mode after the test' }])}\n`,
+    `${JSON.stringify([
+      {
+        date: '2026-01-01',
+        question: 'Which context should the stand mode use?',
+        option: 'Use the stand mode context (Recommended)',
+        resource: 'stand',
+        action: 'restore the stand mode after the test',
+      },
+    ])}\n`,
     'utf8',
   )
 }
@@ -511,6 +522,89 @@ describe('assumption resource eligibility', () => {
     } finally {
       await reversibleHarness.cleanup()
     }
+  })
+
+  it('authorizes only the exact question, recommended option, and whole-token resource', async () => {
+    const askFor = (question: string, label: string) => ({
+      questions: [
+        {
+          id: 'stand-mode-context',
+          question,
+          options: [{ label, description: 'keeps the fast path' }, { label: OTHER_LABEL }],
+        },
+      ],
+    })
+    const grantFor = (overrides: Record<string, unknown> = {}) => ({
+      date: '2026-01-01',
+      question: 'Which context should the stand mode use?',
+      option: DEFAULT_LABEL,
+      resource: 'stand',
+      action: 'restore the stand mode after the test',
+      ...overrides,
+    })
+    const settle = async (
+      ledger: unknown,
+      ask: Record<string, unknown>,
+      declared: string,
+      recorded: boolean,
+    ): Promise<void> => {
+      const { harness, cleanup } = await BlockReviewHarness.create(
+        { respond: () => operational('granted', declared) },
+        { assumptionPolicy: 'reversible' },
+      )
+      try {
+        mkdirSync(join(harness.workspace, '.dsh', 'goal-continuity'), { recursive: true })
+        writeFileSync(grantFile(harness.workspace), `${JSON.stringify(ledger)}\n`, 'utf8')
+        roundTurn(harness)
+        const gate = await harness.question(ask)
+        harness.dispatchQuestion(gate.callId, { pending: true, callId: gate.callId })
+        const result = await harness.checkpoint(CONTINUE_PLAN)
+        expect(result.text).toContain(recorded ? 'decisions: 1' : 'decisions: 0')
+        expect(assumptionExists(harness.workspace, harness.session.id, gate.callId)).toBe(recorded)
+      } finally {
+        await cleanup()
+      }
+    }
+
+    // A partial label never authorizes the composite recommended option.
+    await settle([grantFor({ option: 'Read stand status' })], ASK, DEFAULT_LABEL, false)
+    await settle(
+      [grantFor({ question: 'Read the stand status?', option: 'Read stand status' })],
+      askFor('Read the stand status?', 'Read stand status and switch stand mode (Recommended)'),
+      'Read stand status and switch stand mode (Recommended)',
+      false,
+    )
+    // A different option, a different question with the same label, and rack-1
+    // for rack-10 all authorize nothing.
+    await settle([grantFor({ option: OTHER_LABEL })], ASK, DEFAULT_LABEL, false)
+    await settle(
+      [grantFor({ question: 'Which context should the rack mode use?' })],
+      ASK,
+      DEFAULT_LABEL,
+      false,
+    )
+    await settle(
+      [grantFor({ question: 'Switch rack-10 to fixture mode?', resource: 'rack-1' })],
+      askFor('Switch rack-10 to fixture mode?', DEFAULT_LABEL),
+      DEFAULT_LABEL,
+      false,
+    )
+
+    // A malformed entry is ignored; a complete entry beside it still authorizes.
+    const malformed = [
+      grantFor({ date: undefined }),
+      grantFor({ date: 'January 1, 2026' }),
+      grantFor({ resource: 7 }),
+      grantFor({ action: undefined }),
+      grantFor({ question: undefined }),
+      grantFor({ option: undefined }),
+      grantFor({ description: 5 }),
+      'not an object',
+    ]
+    await settle(malformed, ASK, DEFAULT_LABEL, false)
+    await settle([...malformed, grantFor()], ASK, DEFAULT_LABEL, true)
+    // A bound option description revalidates only against the same text.
+    await settle([grantFor({ description: 'keeps the fast path' })], ASK, DEFAULT_LABEL, true)
   })
 
   it('keeps the withholding when the grant is withdrawn or changed during the wait', async () => {
@@ -1058,6 +1152,40 @@ describe('restart re-review', () => {
       expect(countCalls(harness, 'resume')).toBe(0)
       expect(harness.goals.goal?.activation).toBe('disarmed')
       const withholding = JSON.parse(readFileSync(withholdingFile, 'utf8')) as { reason?: string }
+      expect(withholding.reason).toBe('pending-decision')
+    } finally {
+      await base.cleanup()
+    }
+  })
+
+  it('does not restore trust after a direct user message revoked the assumption', async () => {
+    const base = await basePendingAsk({ direct: false })
+    try {
+      // A direct user message after the recorded assumption revokes it before
+      // the restart; a successful re-review must not restore the trust.
+      base.events.push({
+        type: 'user/message',
+        seq: 1,
+        time: Date.now(),
+        data: {
+          id: 'revoke-1',
+          role: 'user',
+          content: [{ type: 'text', text: 'What is the status?' }],
+          source: { kind: 'user' },
+        },
+      })
+      const before = attemptCount(base.workspace)
+      const harness = restartHarness(base)
+      await settle(harness)
+      expect(attemptCount(base.workspace)).toBe(before + 1)
+      expect(countCalls(harness, 'resume')).toBe(0)
+      expect(harness.goals.goal?.activation).toBe('disarmed')
+      const withholding = JSON.parse(
+        readFileSync(
+          join(goalContinuityStateDirectory(base.workspace, base.sessionId), 'withholding.json'),
+          'utf8',
+        ),
+      ) as { reason?: string }
       expect(withholding.reason).toBe('pending-decision')
     } finally {
       await base.cleanup()

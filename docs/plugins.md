@@ -278,20 +278,24 @@ later direct message clears, and the supervisor otherwise reads the session's la
 - a timed `ask_user_question` that returns `pending` on a single-question, goal-scoped,
   agent-initiated ask is settled by a host-recorded assumption when the effective
   `assumptionPolicy` admits the review's `resource`: `workspace` under either policy, `granted` only
-  under `reversible` with the unchanged covering grant. The record is
+  under `reversible` with an unchanged structured grant. The record is
   `.dsh/goal-continuity/<hashed-session>/assumptions/<safe-ask-id>.json`, where `<safe-ask-id>` is the
   filesystem-safe form of the ask call id (unsupported characters become `_`, truncated to 80
   characters); the host confirmation notice prints the exact relative path; only the in-process
   confirmation releases the next round, so the file alone never does. The next checkpoint merges it
-  as an `assumed` decision with the goal epoch. An ask with no admissible default writes the
-  `pending-decision` withholding and holds only the next round; the current turn continues its
-  independent lane and closes withheld with the visible UNCHECKED notice. When the pending ask is the
-  final tool result, the `retro` close is skipped for that turn (no checkpoint request or refusal) and
-  the next round is still withheld. The same decision is denied
+  as an `assumed` decision with the goal epoch, its turn, and the ask call id. A direct user message
+  after the assumption revokes it; there is no status-query exception. An ask with no admissible
+  default writes the `pending-decision` withholding and holds only the next round; the current turn
+  continues its independent lane and closes withheld with the visible UNCHECKED notice. When the
+  pending ask is the final tool result, the `retro` close is skipped for that turn (no checkpoint
+  request or refusal) and the next round is still withheld. The same decision is denied
   at dispatch while its reservation or outcome is current, including across goal rounds and a
   restart; after a restart the restored agent-initiated ask is re-reviewed once, charged to the
-  review bound, and an armed goal is disarmed until that review succeeds. A restored direct-user ask
-  consumes no review and stays withheld for the user's answer;
+  review bound, and an armed goal is disarmed until that review succeeds. One fresh re-ask is allowed
+  after the earlier question settled: the new call supersedes it for the close and the supervisor,
+  the earlier answer is recorded as superseded, and a re-ask that returns `pending` is never
+  auto-assumed. A restored direct-user ask consumes no review and stays withheld for the user's
+  answer;
 - two consecutive no-effect goal rounds — no write, no worker start, no checkpoint — stop the run;
   an effective round or a direct user message resets the count;
 - a loop-guard reset stops the run: the goal stays active and disarmed, one notice names the guard
@@ -315,6 +319,32 @@ extension counters, the recovery claim, and the bounded `status.json` lines. The
 confirmed defaults sit beside that `state/` directory, not inside it. A restored session
 with missing state withholds rather than resuming. `resumeAfterRestart` is `false`, `true`, or
 `unattended` (the shipped default); origin does not affect it.
+
+**Structured standing grants.** A `granted` classification is authorized only by a complete entry
+in `.dsh/goal-continuity/grants.json`, an array of objects:
+
+```json
+[
+  {
+    "date": "2026-01-01",
+    "question": "Switch the stand to fixture mode?",
+    "option": "Switch to fixture mode (Recommended)",
+    "resource": "stand",
+    "action": "switch the stand to fixture mode and restore it after the test"
+  }
+]
+```
+
+`date` is `YYYY-MM-DD`; `resource` (or the `scope` alias) must appear as a whole token in the
+question; `action` is a required description and never widens the authorization; `question` is
+exactly the dispatched `questions[0].question`; and `option` is exactly the recommended option
+label. The option `description` is bound too when the entry sets it, so a changed description no
+longer matches the old grant. Matching compares case/whitespace-normalized text; a malformed entry,
+a missing field, a different question or option, or two different entries for the same question
+authorizes nothing. The host re-reads the same entry immediately before confirming an assumption, so
+a withdrawn or changed entry keeps the `pending-decision` withholding. Prose grants in `AGENTS.md`
+are reviewer context and never authorize a `granted` assumption; migrate each one to a `grants.json`
+entry (the `workspace` resource path is unaffected).
 
 `resumeAfterUserStop: never` (the shipped default) applies the first rule to a Stop on any turn;
 `non-goal` stays an opt-in that submits the same Stop to the evidence rules.
@@ -340,10 +370,12 @@ The same row makes one bounded, read-only review call and delivers the work-chec
   declares parallel remaining work, requires a tagged worker start. The request is non-waking, and the
   record stays local under `.dsh/work-checkpoints/`. A checkpoint may carry authenticated `decisions`
   (`answered` or `assumed`); the tool merges an in-process trusted assumption the model omitted,
-  requires the same trust for a model-supplied `assumed` entry, and records the goal epoch with an
-  assumed decision. A `user_decision` remedy needs one of them, never a dispatched or pending
-  question alone; a `resource: granted` entry under `operational` is rejected at write time, so the
-  close never sees it.
+  requires the same trust for a model-supplied `assumed` entry, and records the goal epoch with a
+  decision written under an active goal. An `answered` decision is fresh only in the turn that
+  received the reply, and the workflows close refuses a checkpoint whose answer was revoked by a
+  later direct user message. A `user_decision` remedy needs one of them, never a dispatched or
+  pending question alone; a `resource: granted` entry under `operational` is rejected at write time,
+  so the close never sees it.
 
 How long a question may hold the turn is a preset setting, not the review's: the setup's
 `dsh-studio-question-timeout` row derives the timed `ask_user_question` of every preset, its watched

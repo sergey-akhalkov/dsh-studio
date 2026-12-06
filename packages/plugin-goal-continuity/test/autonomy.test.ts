@@ -282,44 +282,6 @@ describe('local autonomy state', () => {
     expect(present).toBe(false)
   })
 
-  it('releases a new long decision through direct input', async () => {
-    const harness = createHarness()
-    setGoal(harness, { activation: 'disarmed' })
-    const goal = harness.goals.goal
-    if (goal === undefined) throw new Error('test goal missing')
-    const longId = 'd'.repeat(5000)
-    const plan = {
-      ...CONTINUE_CHECKPOINT,
-      bottleneck: { ...CONTINUE_CHECKPOINT.bottleneck, id: longId, action: 'user_decision' },
-    }
-    turnStart(harness, 1)
-    goalMessage(harness, goal, 1)
-    checkpointCall(harness, plan, { turn: 1 })
-    turnEnd(harness, COMPLETED, 1)
-    await harness.flush()
-    expect(readRecord(harness, 'withholding.json')).toMatchObject({ reason: 'user_decision' })
-    turnStart(harness, 2)
-    directMessageText(harness, `Use ${'d'.repeat(80)}.`)
-    let cleared = true
-    try {
-      readRecord(harness, 'withholding.json')
-    } catch {
-      cleared = false
-    }
-    expect(cleared).toBe(false)
-    checkpointCall(harness, CONTINUE_CHECKPOINT, { turn: 2 })
-    turnEnd(harness, COMPLETED, 2)
-    await harness.flush()
-    let present = true
-    try {
-      readRecord(harness, 'withholding.json')
-    } catch {
-      present = false
-    }
-    expect(present).toBe(false)
-    expect(countCalls(harness, 'resume')).toBe(1)
-  })
-
   it('keeps a decision held when the message says it stays pending', async () => {
     const harness = createHarness()
     setGoal(harness, { activation: 'disarmed' })
@@ -615,13 +577,8 @@ describe('local autonomy state', () => {
     turnEnd(harness, COMPLETED, 2)
     harness.emitStatus('idle')
     await harness.flush()
-    let withheld = true
-    try {
-      readRecord(harness, 'withholding.json')
-    } catch {
-      withheld = false
-    }
-    expect(withheld).toBe(false)
+    // A free-text answer is not a reply: the hold stays, read from the header directory.
+    expect(readRecord(harness, 'withholding.json')).toMatchObject({ reason: 'user_decision' })
     expect(readRecord(harness, 'status.json')).toMatchObject({ version: 1 })
   })
 
@@ -1367,7 +1324,7 @@ describe('decision outcomes in continuation', () => {
     expect(countCalls(harness, 'resume')).toBe(1)
   })
 
-  it('releases a named user decision on a direct answer but not on a status query', async () => {
+  it('does not release a named user decision on a free-text answer or a status query', async () => {
     const answered = createHarness()
     setGoal(answered, { activation: 'disarmed' })
     const answerGoal = answered.goals.goal
@@ -1385,14 +1342,15 @@ describe('decision outcomes in continuation', () => {
     turnEnd(answered, COMPLETED, 2)
     answered.emitStatus('idle')
     await answered.flush()
-    expect(countCalls(answered, 'resume')).toBe(1)
+    // A free-text direct message is not a user-question-reply: the hold stays.
+    expect(countCalls(answered, 'resume')).toBe(0)
     let answeredPresent = true
     try {
       readRecord(answered, 'withholding.json')
     } catch {
       answeredPresent = false
     }
-    expect(answeredPresent).toBe(false)
+    expect(answeredPresent).toBe(true)
 
     const asked = createHarness()
     setGoal(asked, { activation: 'disarmed' })

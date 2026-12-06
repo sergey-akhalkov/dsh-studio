@@ -1283,8 +1283,11 @@ export function checkpointCloseIssue(input) {
         return 'the latest work_checkpoint failed to record; retry it before the close';
     }
     // Every assumed decision is bound to the goal epoch it was authenticated
-    // under, whatever the outcome or remedy shape of the checkpoint.
-    const assumedDecisions = persistedDecisions(record).filter((decision) => decision.kind === 'assumed');
+    // under, whatever the outcome or remedy shape of the checkpoint. An answered
+    // decision is bound to its epoch and to the direct user message that revokes it.
+    const allDecisions = persistedDecisions(record);
+    const assumedDecisions = allDecisions.filter((decision) => decision.kind === 'assumed');
+    const answeredDecisions = allDecisions.filter((decision) => decision.kind === 'answered');
     const recordedDigest = typeof record.digest === 'string' ? record.digest : undefined;
     const recomputedDigest = checkpointRecordDigest(record);
     if (assumedDecisions.length > 0 &&
@@ -1293,18 +1296,37 @@ export function checkpointCloseIssue(input) {
             recordedDigest !== recomputedDigest)) {
         return 'the checkpoint records an assumed decision whose contents do not match its write-time digest; write an amended work_checkpoint before the close';
     }
+    if (answeredDecisions.length > 0 &&
+        (recordedDigest === undefined ||
+            recomputedDigest === undefined ||
+            recordedDigest !== recomputedDigest)) {
+        return 'the checkpoint records an answered decision whose contents do not match its write-time digest; write an amended work_checkpoint before the close';
+    }
     if (recordedDigest !== undefined &&
         (recomputedDigest === undefined || recordedDigest !== recomputedDigest)) {
         return 'the checkpoint record contents do not match its write-time digest; write an amended work_checkpoint before the close';
     }
-    if (assumedDecisions.length > 0) {
-        const recordedEpoch = record.epoch;
-        if (input.epoch === undefined ||
-            recordedEpoch === undefined ||
-            recordedEpoch.goalId !== input.epoch.goalId ||
-            recordedEpoch.objectiveDigest !== input.epoch.objectiveDigest ||
-            recordedEpoch.materialCounter !== input.epoch.materialCounter) {
-            return 'the checkpoint records an assumed decision whose goal epoch no longer matches; write an amended work_checkpoint before the close';
+    const recordedEpoch = record.epoch;
+    const epochMismatch = input.epoch === undefined ||
+        recordedEpoch === undefined ||
+        recordedEpoch.goalId !== input.epoch.goalId ||
+        recordedEpoch.objectiveDigest !== input.epoch.objectiveDigest ||
+        recordedEpoch.materialCounter !== input.epoch.materialCounter;
+    if (assumedDecisions.length > 0 && epochMismatch) {
+        return 'the checkpoint records an assumed decision whose goal epoch no longer matches; write an amended work_checkpoint before the close';
+    }
+    if (answeredDecisions.length > 0) {
+        // A decided goal epoch stales the answered decision like an assumed one; a
+        // pre-goal answer carries none and is judged by the revocation below.
+        if (recordedEpoch !== undefined &&
+            (input.epoch === undefined || epochMismatch)) {
+            return 'the checkpoint records an answered decision whose goal epoch no longer matches; write an amended work_checkpoint before the close';
+        }
+        // A direct user message after the accepted checkpoint revokes the answer.
+        if (input.lastDirectMessageSeq !== undefined &&
+            (input.checkpointOrder === undefined ||
+                input.lastDirectMessageSeq > input.checkpointOrder)) {
+            return 'the checkpoint records an answered decision revoked by a later direct user message; write an amended work_checkpoint before the close';
         }
     }
     // The producer can fail to overwrite an older done record; the latest
@@ -1343,9 +1365,7 @@ export function checkpointCloseIssue(input) {
             if (answered.length === 0) {
                 return decisions.some((entry) => entry.askCallId === reply.askCallId && entry.kind === 'answered');
             }
-            return answered.every((questionId) => decisions.some((entry) => entry.askCallId === reply.askCallId &&
-                entry.id === questionId &&
-                entry.kind === 'answered'));
+            return answered.every((questionId) => allDecisions.some((entry) => entry.id === questionId && entry.kind === 'answered'));
         };
         const uncovered = (input.questionReplies ?? []).find((reply) => {
             if (!answersDecision(reply))
@@ -1420,25 +1440,34 @@ export function checkpointCloseIssue(input) {
         }
     }
     else if (action === 'user_decision') {
-        const decisions = persistedDecisions(record);
+        const remedyDecisions = persistedDecisions(record);
         const covered = (reply) => {
             const answered = reply.questionIds ?? [];
             if (answered.length === 0) {
-                return decisions.some((decision) => decision.askCallId === reply.askCallId);
+                return remedyDecisions.some((decision) => decision.askCallId === reply.askCallId);
             }
-            return answered.every((questionId) => decisions.some((decision) => decision.askCallId === reply.askCallId && decision.id === questionId));
+            // A re-ask supersedes the earlier call for the same decision: the newest
+            // authenticated answer names the question id even with a new call id.
+            return answered.every((questionId) => remedyDecisions.some((decision) => decision.id === questionId && decision.kind === 'answered'));
         };
         const uncovered = (input.questionReplies ?? []).find((reply) => !covered(reply));
         if (uncovered !== undefined) {
             return `an answer to ask ${uncovered.askCallId} has no authenticated amendment; record one before the close`;
         }
-        const decision = decisions.find((entry) => entry.id === id || entry.askCallId === id);
-        let matched = decision;
+        // The newest answered entry wins when a re-ask superseded the earlier call.
+        const matches = remedyDecisions.filter((entry) => entry.id === id || entry.askCallId === id);
+        let matched;
+        for (const entry of matches) {
+            if (entry.kind === 'answered')
+                matched = entry;
+        }
+        if (matched === undefined)
+            matched = matches[matches.length - 1];
         if (matched === undefined && Array.isArray(record.decisionKeys)) {
             const wanted = createHash('sha256').update(id).digest('hex').slice(0, 32);
             const index = record.decisionKeys.findIndex((entry) => isRecord(entry) && (entry.id === wanted || entry.askCallId === wanted));
             if (index >= 0)
-                matched = decisions[index];
+                matched = remedyDecisions[index];
         }
         if (matched === undefined) {
             return `bottleneck "${id}" needs the authenticated answer or assumption recorded in an amended work_checkpoint; a dispatched or pending question alone does not satisfy it`;

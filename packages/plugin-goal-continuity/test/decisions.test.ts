@@ -580,6 +580,56 @@ it('keeps duplicate protection when question review is disabled', async () => {
   }
 })
 
+it('allows one fresh re-ask after the question settled and never assumes it', async () => {
+  const { harness, cleanup } = await BlockReviewHarness.create({ respond: () => operational() })
+  try {
+    roundTurn(harness)
+    const first = await harness.question(ASK)
+    expect(first.decision).toEqual({ kind: 'allow' })
+    harness.dispatchQuestion(first.callId, { pending: true, callId: first.callId })
+    const settled = await harness.checkpoint(
+      planWith([
+        {
+          id: 'stand-mode-context',
+          askCallId: first.callId,
+          kind: 'assumed',
+          option: DEFAULT_LABEL,
+          reversible: true,
+        },
+      ]),
+    )
+    expect(settled.text).toContain('decisions: 1')
+    // The settled question's answer is no longer usable: one fresh ask is allowed.
+    const reask = await harness.question(ASK)
+    expect(reask.decision).toEqual({ kind: 'allow' })
+    expect(reask.callId).not.toBe(first.callId)
+    harness.dispatchQuestion(reask.callId, { pending: true, callId: reask.callId })
+    // The fresh ask needs a human answer: it is not auto-assumed, and the
+    // superseded call's assumption does not carry into the checkpoint.
+    const pendingReask = await harness.checkpoint(planWith([]))
+    expect(pendingReask.text).toContain('decisions: 0')
+    // A second re-ask while the fresh one is open stays denied.
+    const denied = await harness.question(ASK)
+    expect(JSON.stringify(denied.decision)).toContain('GOAL_DECISION_ALREADY_ASKED')
+    // A later human reply to the fresh call records the answered decision.
+    harness.lateReply(reask.callId, [{ id: 'stand-mode-context', selected: [OTHER_LABEL] }])
+    const answeredResult = await harness.checkpoint(
+      planWith([decision(reask.callId, { option: OTHER_LABEL })]),
+    )
+    expect(answeredResult.text).toContain('decisions: 1')
+    const record = await harness.readCheckpoint(1)
+    expect(record.decisions).toEqual([
+      expect.objectContaining({
+        id: 'stand-mode-context',
+        askCallId: reask.callId,
+        kind: 'answered',
+      }),
+    ])
+  } finally {
+    await cleanup()
+  }
+})
+
 it('does not treat a pending payload with a different ask identity as pending', async () => {
   const { harness, cleanup } = await BlockReviewHarness.create({ respond: () => operational() })
   try {
