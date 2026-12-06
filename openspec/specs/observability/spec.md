@@ -137,16 +137,24 @@ without a mapping MUST remain visible under its tool name.
 
 ### Requirement: Ranges and buckets are fixed
 
-The view SHALL offer the ranges `session`, `day`, `week`, and `month`. The session range SHALL be a
-time-based timeline over the session's episodes and MUST NOT use the session's turns as buckets. The day,
-week, and month ranges SHALL use 24 hourly, 7 daily, and 30 daily buckets. Events that belong to no turn
-SHALL remain in the timeline rather than being dropped. A range SHALL cover every session in the workspace
-whose events fall inside the window, including subagent child sessions.
+The view SHALL offer the ranges `session`, `day`, `week`, `month`, and `all`. The session range SHALL be
+a time-based timeline over the session's episodes and MUST NOT use the session's turns as buckets. The
+day, week, and month ranges SHALL use 24 hourly, 7 daily, and 30 daily buckets. The all range SHALL cover
+every session in scope, SHALL use 30 equal buckets for the legacy charts, and SHALL have no previous
+window baseline. Events that belong to no turn SHALL remain in the timeline rather than being dropped. A
+range SHALL cover every session in the workspace whose events fall inside the window, including subagent
+child sessions.
 
 #### Scenario: Week range
 
 - **WHEN** the week range is selected
 - **THEN** the view renders seven daily buckets
+
+#### Scenario: All sessions
+
+- **WHEN** the all range is selected
+- **THEN** every session in scope is read, the legacy charts render 30 equal buckets over the whole
+  window, and the report states that it has no baseline
 
 #### Scenario: Subagent work counted
 
@@ -263,6 +271,12 @@ memory, keyed by session identity and modification time, and MUST NOT survive a 
 - **WHEN** the same range is requested twice and no session changed
 - **THEN** the second request is answered from the in-memory aggregate
 
+#### Scenario: Excerpts are recomputed
+
+- **WHEN** a report carrying messages, arguments excerpts, or traces is produced
+- **THEN** those values are read from the existing session logs on demand and no second log or cache
+  file is written
+
 #### Scenario: Previous-window baseline
 
 - **WHEN** a comparison needs the previous equal window
@@ -272,45 +286,6 @@ memory, keyed by session identity and modification time, and MUST NOT survive a 
 
 - **WHEN** the previous window is unchanged between two requests
 - **THEN** its aggregate is reused from the in-memory cache and no persisted store appears
-
-### Requirement: The view is a dashboard, not a log browser
-
-The plugin SHALL register one Conversation view that appears beside the shipped Chat and Trajectory
-views. The dashboard SHALL present, before any trace detail, a data-sufficiency verdict, four outcome
-tiles, token mix, an activity timeline or series, plugin scorecards, a collapsed failure list, and a tool
-distribution. It SHALL offer Overview, Plugins, Tasks, and Hypotheses sub-views. Status MUST be conveyed
-as text, not by colour alone, and charts MUST use the published theme tokens without adding a client-side
-charting dependency.
-
-#### Scenario: Health at a glance
-
-- **WHEN** the view is opened
-- **THEN** the verdict, outcome tiles, token mix, activity, failure count, and scorecards are visible without reading trace lists
-
-#### Scenario: Sub-views
-
-- **WHEN** the view is opened
-- **THEN** Overview, Plugins, Tasks, and Hypotheses are selectable beside one another
-
-#### Scenario: Thin data
-
-- **WHEN** the window holds fewer episodes than the configured minimum
-- **THEN** the verdict reads insufficient data rather than healthy
-
-#### Scenario: Tab appears
-
-- **WHEN** the plugin is installed and a session is open
-- **THEN** a third view is selectable beside Chat and Trajectory
-
-#### Scenario: Status readable without colour
-
-- **WHEN** a row is in the error, silent, not-loaded, not-mounted, or guidance state
-- **THEN** the state is written in words as well as styled
-
-#### Scenario: Failure count reveals the list
-
-- **WHEN** the failure count control is activated
-- **THEN** the failure list is shown with its entries
 
 ### Requirement: Dashboard totals are computed once
 
@@ -339,36 +314,15 @@ parent episode, because rows overlap and child work belongs to the parent.
 - **WHEN** one session holds several episodes
 - **THEN** the episode total counts each episode once
 
-### Requirement: Trace detail is collapsed and metadata-only
-
-The dashboard SHALL keep per-row trace detail collapsed and SHALL show at most the five most recent
-entries per row when expanded: time, turn, row id, tool name, and error flag. The failure list is not
-trace detail: it MAY show every failure up to its bound with time, session, turn, step, tool, severity,
-and the error name and code. Neither SHALL render message text, tool arguments, or a failure's raw
-reason.
-
-#### Scenario: Large session stays scannable
-
-- **WHEN** a row has hundreds of traces in the window
-- **THEN** the dashboard stays scannable and the row offers at most five recent metadata entries
-
-#### Scenario: Secret-like event text
-
-- **WHEN** an underlying event contains secret-like text, a tool argument, or a raw failure reason
-- **THEN** none appears anywhere in the rendered dashboard or its copy output
-
-#### Scenario: Failure context without text
-
-- **WHEN** a failure entry is expanded
-- **THEN** it shows its recorded metadata and no failure reason
-
 ### Requirement: Blind spots are stated in the view
 
 The view SHALL name what it cannot observe: whether a model complied with a prompted rule, UI rendering
 effects, a plugin failure that leaves no registered tool, prompt section, or skill, whether a human
-accepted the result, and the configuration or version that was active in a past session. It SHALL state
-that comparisons are associations, not causal proof. It MUST NOT claim that prompt-only guidance is
-unobservable, because its delivery is checked; compliance is what remains unknowable.
+accepted the result, the configuration or version active in a past session, and the absence of a
+recorded JavaScript stack for a tool failure. It SHALL state that a plugin with no signal row is not
+instrumented, that a comparison is an association rather than causal proof, and that the trace is the
+recorded event sequence. It MUST NOT claim that prompt-only guidance is unobservable, because its
+delivery is checked; compliance is what remains unknowable.
 
 #### Scenario: Blind spots visible
 
@@ -379,6 +333,16 @@ unobservable, because its delivery is checked; compliance is what remains unknow
 
 - **WHEN** a guidance contribution is reported mounted
 - **THEN** the blind spots still state that compliance with its text is not observable
+
+#### Scenario: Stack not recorded
+
+- **WHEN** a tool failure is opened or a fix session is drafted
+- **THEN** the view states that no JavaScript stack was recorded and presents the event trace instead
+
+#### Scenario: Not instrumented is not healthy
+
+- **WHEN** an installed plugin has no configured signal row
+- **THEN** the view states that its work cannot be observed here and does not call it healthy
 
 #### Scenario: Association is not proof
 
@@ -397,46 +361,64 @@ unobservable, because its delivery is checked; compliance is what remains unknow
 
 ### Requirement: Failures are listed with severity and context
 
-Every failed or cut record in the window SHALL appear in one failure list that is independent of the
-configured plugin rows and of the per-row trace-detail cap. Each entry SHALL carry its severity, time,
-session, turn, step when known, the tool name when known, and the error identity the log records (`name`
-and `code`). The list SHALL be computed from the same records as the dashboard totals, and its counts
-SHALL cover the whole window even when the rendered entries are bounded.
+Every failed or cut record in the window SHALL appear in grouped exceptions, independent of the
+configured plugin rows and of the per-row trace cap. A group SHALL carry its owner, severity, error
+identity, event count, session count, recovered count, first and last seen, and the latest occurrence.
+Turn cuts and failures without an owner SHALL be distinguishable. Counts SHALL cover the whole window
+even when the rendered groups are bounded.
 
 #### Scenario: Tool failures listed
 
 - **WHEN** a window holds 22 failed tool results across `edit`, `write`, `read`, and `delegate`
-- **THEN** the list shows 22 entries, each with its tool and recorded error identity, not one aggregated number
+- **THEN** the Errors tab lists their grouped exceptions, whose event counts sum to 22, each group
+  naming its tool and recorded error identity rather than one opaque total
+
+#### Scenario: Repeated tool failure grouped
+
+- **WHEN** the same tool fails four times with the same error name and code in two sessions
+- **THEN** the Errors tab shows one group carrying four events and two sessions, with the newest
+  occurrence available
+
+#### Scenario: Distinct identities stay separate
+
+- **WHEN** two failures share a tool but carry different error codes
+- **THEN** they appear as two groups
 
 #### Scenario: Severity classes are distinct
 
 - **WHEN** a turn ended with reason `error`
-- **THEN** its entry is a turn failure, reported separately from the window's tool failures
+- **THEN** its group is a turn failure, separate from the window's tool failures
 
 #### Scenario: A cut turn is visible without an error result
 
 - **WHEN** a turn ended with `max-tokens` or `interrupted`
-- **THEN** it appears as a turn cut even though no failed tool result was recorded
+- **THEN** it appears as a turn cut group, and the error headline does not count it as an error
 
 #### Scenario: Recovered tool failure
 
-- **WHEN** a tool result failed and its turn ended `completed`
-- **THEN** the entry is marked recovered and that failure alone does not make the window need attention
+- **WHEN** every event in a tool-failure group belongs to turns that ended `completed`
+- **THEN** the group states that it is fully recovered and alone does not make the window need attention
 
 #### Scenario: Unrecovered tool failure
 
-- **WHEN** a failed tool result's turn ended otherwise, is still open, or has no closer in the session
-- **THEN** the entry is not recovered and the window needs attention for it
+- **WHEN** at least one event in a group belongs to a turn that ended otherwise, is still open, or has no
+  closer
+- **THEN** the group is not recovered and the window needs attention for it
+
+#### Scenario: Unattributed failure
+
+- **WHEN** a failed built-in tool has no configured owner
+- **THEN** the group is listed as not owned by a plugin and is never counted as a plugin failure
 
 #### Scenario: Bounded list, complete counts
 
-- **WHEN** the window holds more failures than the rendered list bound
-- **THEN** the counts still cover every failure and the list states that it shows the newest entries
+- **WHEN** the window holds more groups than the rendered bound
+- **THEN** the counts still cover every group and the list states that it shows the newest entries
 
 #### Scenario: No failure text
 
-- **WHEN** a failure's raw reason, message text, or tool arguments contain secret-like text
-- **THEN** neither the rendered list nor its copy output contains that text
+- **WHEN** a failure's raw message or arguments contain secret-like text
+- **THEN** the group and its copy output show the redacted excerpt and contain no secret value
 
 ### Requirement: Failures can be opened and turned into a fix session
 
@@ -988,40 +970,42 @@ over the full episode.
 
 ### Requirement: The view is organized around product questions
 
-The view SHALL offer Overview, Plugins, Tasks, and Hypotheses sub-views. Overview SHALL show a
-data-sufficiency verdict, four outcome tiles (quality, cost, speed, autonomy), token mix, activity, and
-plugin scorecards. The verdict MUST NOT be healthy when the sample is insufficient or a metric's coverage
-is unknown.
+The legacy analytics SHALL remain available under a More menu: Dashboard (the former Overview),
+Episodes (the former Tasks), and Hypotheses. The Dashboard SHALL keep the data-sufficiency verdict,
+four outcome tiles (quality, cost, speed, autonomy), token mix, activity, and plugin scorecards. The
+verdict MUST NOT be healthy when the sample is insufficient or a metric's coverage is unknown.
 
 #### Scenario: Sub-views
 
-- **WHEN** the view is opened
-- **THEN** Overview, Plugins, Tasks, and Hypotheses are selectable without leaving the view
+- **WHEN** the More menu is opened
+- **THEN** Dashboard, Episodes, and Hypotheses are selectable without leaving the view, and the primary
+  Plugins and Errors tabs stay available
 
 #### Scenario: Thin data
 
 - **WHEN** the window holds fewer episodes than the configured minimum
-- **THEN** the verdict reads insufficient data and does not read healthy
+- **THEN** the Dashboard verdict reads insufficient data and does not read healthy
 
 #### Scenario: Four outcome tiles
 
-- **WHEN** the overview renders
+- **WHEN** the Dashboard renders
 - **THEN** it shows quality, cost, speed, and autonomy, each with its sample size and a p50 or p90 value
 
 #### Scenario: Low activity
 
 - **WHEN** the window holds one episode and no failures
-- **THEN** the overview still renders and does not claim health
+- **THEN** the Dashboard still renders and does not claim health
 
 #### Scenario: Failure access
 
-- **WHEN** the overview is shown
-- **THEN** the failure count is reachable without opening trace detail
+- **WHEN** the Dashboard's failure count is activated
+- **THEN** the Errors tab opens; the Dashboard does not expand a flat failure list
 
 #### Scenario: Silent rows stay compact
 
 - **WHEN** several signals are silent
-- **THEN** they are shown in a compact group with their trigger and do not displace the outcome view
+- **THEN** the Plugins tab shows them in a compact group with their trigger and they do not displace the
+  observed plugins
 
 ### Requirement: Activity is rendered at the shape of its data
 
@@ -1276,3 +1260,151 @@ metric catalog, and MUST NOT store checkpoint text or add a log.
 
 - **WHEN** the plan metrics render
 - **THEN** they carry counts and shares only, never lane text, owners, or tool arguments
+
+### Requirement: The view is a plugin health board and issue inbox
+
+The plugin SHALL register one Conversation view beside Chat and Trajectory. The view SHALL open on
+Plugins: a compact table of installed plugins with status, observed activity, errors, and last activity.
+Errors SHALL be one tab away. The legacy Dashboard, Episodes, and Hypotheses views SHALL be reachable
+under a More menu. Status MUST be written as words, not colour alone, and charts MUST use published theme
+tokens without a new client dependency.
+
+#### Scenario: Default tab
+
+- **WHEN** the view is opened
+- **THEN** the Plugins table is visible and Errors is one tab away
+
+#### Scenario: Tab appears
+
+- **WHEN** the plugin is installed and a session is open
+- **THEN** the view is selectable beside Chat and Trajectory
+
+#### Scenario: Status readable without colour
+
+- **WHEN** a plugin is in the error, silent, not-loaded, not-instrumented, mounted, or not-mounted state
+- **THEN** the state is written in words as well as styled
+
+#### Scenario: Failure count opens the inbox
+
+- **WHEN** the plugin table's error count for a plugin is activated
+- **THEN** the Errors tab opens filtered to that plugin
+
+#### Scenario: No dashboard gate
+
+- **WHEN** the view is opened
+- **THEN** no data-sufficiency verdict or outcome tiles appear before the plugin table; they remain in
+  the More menu's Dashboard
+
+### Requirement: Installed plugins are listed with their observation status
+
+The Plugins table SHALL list every installed `@dsh-studio/plugin-*` entry the Host can enumerate, joined
+to configured rows, plus every configured row without a matching entry. An installed plugin with no
+signal row SHALL read `not instrumented`, never active or healthy. When the enumeration is unavailable,
+the installed-only section SHALL be hidden and the view SHALL state the limitation. Guidance rows SHALL
+show readiness and no activity counts.
+
+#### Scenario: Observed plugin
+
+- **WHEN** an installed plugin has a configured signal row
+- **THEN** its row carries the row status, observed calls, errors, error rate, last error, and last
+  activity
+
+#### Scenario: Not instrumented
+
+- **WHEN** an installed plugin has no signal row
+- **THEN** it is listed as not instrumented and is not counted as active or healthy
+
+#### Scenario: Configured row without an entry
+
+- **WHEN** a configured row has no matching installed entry
+- **THEN** it is still listed, marked as not installed, and keeps its row status
+
+#### Scenario: Enumeration unavailable
+
+- **WHEN** the Host cannot read the installed plugin list
+- **THEN** the configured rows are listed and the view states that the installed list is unavailable,
+  without inferring that plugins are absent
+
+#### Scenario: Guidance plugin
+
+- **WHEN** a configured guidance row is listed
+- **THEN** it shows its readiness and no activity counts
+
+#### Scenario: One row per plugin
+
+- **WHEN** an installed entry matches a configured row
+- **THEN** the table shows one joined row, not a duplicate
+
+### Requirement: Failure ownership follows configured signal rows
+
+A failed tool result SHALL belong to the first configured signal row whose predicate matches its tool and
+configured argument, if any. A turn failure or turn cut MUST have no plugin owner. A failure with no
+matching row SHALL be listed as not owned by a plugin and MUST NOT be attributed to a plugin by tool name
+alone.
+
+#### Scenario: Owned tool failure
+
+- **WHEN** a failed tool call's tool matches a configured signal row
+- **THEN** the failure group names that plugin as its owner
+
+#### Scenario: Argument-specific row
+
+- **WHEN** a row's predicate matches a tool and an argument value
+- **THEN** only failed calls carrying that argument are attributed to it
+
+#### Scenario: Built-in tool
+
+- **WHEN** a failed built-in tool has no configured row
+- **THEN** the failure is listed as not owned by a plugin
+
+#### Scenario: Turn failure
+
+- **WHEN** a turn ended with a provider error
+- **THEN** the failure has no plugin owner
+
+#### Scenario: Uninstrumented plugin
+
+- **WHEN** a failed tool belongs to an installed plugin with no signal row
+- **THEN** the failure is listed as unattributed and the plugin is not blamed
+
+### Requirement: Failure detail is bounded and redacted
+
+The failure detail SHALL show the newest occurrence's message, context, and recorded trace. The message
+SHALL be bounded to 2,000 characters and the arguments excerpt to 1,500, and both SHALL be redacted before
+rendering. The trace SHALL contain at most eight recorded events and MUST NOT repeat message text. The
+detail SHALL state that a JavaScript stack is not recorded. Copy output SHALL use the same redacted
+values.
+
+#### Scenario: Message and arguments shown
+
+- **WHEN** a failure group is opened
+- **THEN** the detail shows the newest message, session, turn, step, tool, call, duration, and recovered
+  state, plus the arguments excerpt when the log has one
+
+#### Scenario: Secret-like values redacted
+
+- **WHEN** the message or arguments carry a token, secret, password, key, credential, authorization, or
+  cookie value
+- **THEN** the value is masked in the rendered detail, the report payload, and the copy output
+
+#### Scenario: Bounds enforced
+
+- **WHEN** the message or arguments exceed their bound
+- **THEN** the value is truncated to the bound, ends with an ellipsis, and the detail states that the
+  excerpt is truncated
+
+#### Scenario: Trace window
+
+- **WHEN** a failure group is opened
+- **THEN** the trace shows at most eight recorded events around the failure, ordered by time, with the
+  failed event marked, and no message text
+
+#### Scenario: Stack absent
+
+- **WHEN** a tool failure is opened
+- **THEN** the detail states that no JavaScript stack was recorded and offers the recorded trace instead
+
+#### Scenario: No call record
+
+- **WHEN** a failure has no matching tool call or arguments in the log
+- **THEN** the detail omits the arguments excerpt and the duration instead of inventing them
