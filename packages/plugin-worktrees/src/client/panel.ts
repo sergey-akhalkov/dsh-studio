@@ -48,6 +48,12 @@ export interface WorktreeRow {
   readonly status: string
   readonly reason: string
   readonly permanent: boolean
+  /**
+   * The row's facts came from a full safety read. A `false` row is review-only:
+   * its reason names the deferred deep read and its removal re-reads the
+   * candidate completely before acting.
+   */
+  readonly deep: boolean
   readonly safe: boolean
   readonly eligible: boolean
   readonly detached: boolean
@@ -75,8 +81,18 @@ export interface RepoFacts {
   readonly liveAgents: number
 }
 
+/** The Host inventory cache state for one workspace. */
+export interface CacheFacts {
+  readonly state: 'cold' | 'fresh' | 'refreshing'
+  /** ISO instant of the display snapshot; null when no snapshot exists. */
+  readonly displayAt: string | null
+  /** ISO instant of the deep snapshot; null before the first deep refresh lands. */
+  readonly deepAt: string | null
+}
+
 export interface ListResponse {
   readonly repo: RepoFacts
+  readonly cache: CacheFacts
   readonly worktrees: readonly WorktreeRow[]
 }
 
@@ -289,6 +305,7 @@ function decodeRow(value: unknown): WorktreeRow | undefined {
   const created = nullableText(value.created)
   const lastActivity = nullableText(value.lastActivity)
   const permanent = flag(value.permanent)
+  const deep = flag(value.deep)
   const safe = flag(value.safe)
   const eligible = flag(value.eligible)
   const detached = flag(value.detached)
@@ -307,6 +324,7 @@ function decodeRow(value: unknown): WorktreeRow | undefined {
     created === undefined ||
     lastActivity === undefined ||
     permanent === undefined ||
+    deep === undefined ||
     safe === undefined ||
     eligible === undefined ||
     detached === undefined ||
@@ -325,6 +343,7 @@ function decodeRow(value: unknown): WorktreeRow | undefined {
     status,
     reason,
     permanent,
+    deep,
     safe,
     eligible,
     detached,
@@ -495,18 +514,33 @@ function decodeReport(value: unknown): SweepReport | undefined {
   }
 }
 
+/**
+ * Decode the cache facts. Both instants are part of the contract: a payload
+ * that omits either field is not the list shape this panel understands.
+ */
+function decodeCache(value: unknown): CacheFacts | undefined {
+  if (!isRecord(value)) return undefined
+  const state = value.state
+  if (state !== 'cold' && state !== 'fresh' && state !== 'refreshing') return undefined
+  const displayAt = nullableText(value.displayAt)
+  const deepAt = nullableText(value.deepAt)
+  if (displayAt === undefined || deepAt === undefined) return undefined
+  return { state, displayAt, deepAt }
+}
+
 /** Decode the list response. */
 export function decodeList(body: unknown): ListResponse | undefined {
   if (!isRecord(body)) return undefined
   const repo = decodeRepo(body.repo)
-  if (repo === undefined || !Array.isArray(body.worktrees)) return undefined
+  const cache = decodeCache(body.cache)
+  if (repo === undefined || cache === undefined || !Array.isArray(body.worktrees)) return undefined
   const worktrees: WorktreeRow[] = []
   for (const entry of body.worktrees) {
     const row = decodeRow(entry)
     if (row === undefined) return undefined
     worktrees.push(row)
   }
-  return { repo, worktrees }
+  return { repo, cache, worktrees }
 }
 
 /** Decode one detail response. */
