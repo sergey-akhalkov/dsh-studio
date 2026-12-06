@@ -43,7 +43,12 @@ const ENUMERATED_WIDTH =
 // A path token continues through these characters, so `previous-` never matches a suffix.
 const PATH_TOKEN = /[A-Za-z0-9._/-]/u
 const PATH_SUFFIX = /[A-Za-z0-9_/-]/u
-const PATH_LIKE = /(?:\.{1,2}\/)?(?:[A-Za-z0-9._-]+\/)+[A-Za-z0-9._-]+\.(?:html?|md)/gu
+// A path run keeps the whole suffix, so `review.html.bak`/`.html.png` never matches `review.html`.
+const PATH_RUN = /(?:\.{1,2}\/)?(?:[A-Za-z0-9._-]+\/)+[A-Za-z0-9._-]+/gu
+const MOCKUP_EXTENSION = /\.(?:html?|png|jpe?g|svg)$/iu
+const MOCKUP_TOKEN = /[`"']?([A-Za-z0-9._/-]+\.(?:html?|png|jpe?g|svg))[`"']?/giu
+const IMPLEMENTED_OBJECT =
+  /\b(?:live|implemented|implementation|rendered|dev host|tab|view|panel)\b/iu
 
 function normalizePath(path: string): string {
   return posix.normalize(path.replaceAll('\\', '/')).replace(/^\.\//u, '')
@@ -73,7 +78,7 @@ function mockupCopies(root: string, name: string): string[] {
   const directory = join(root, 'openspec', 'changes', name, 'mockups')
   if (!existsSync(directory)) return []
   return readdirSync(directory)
-    .filter((entry) => entry.toLowerCase().endsWith('.html'))
+    .filter((entry) => MOCKUP_EXTENSION.test(entry))
     .sort()
 }
 
@@ -87,8 +92,8 @@ function copyPathOf(token: string, changeDir: string): string {
 function isCopyToken(token: string, changeDir: string): boolean {
   const normalized = normalizePath(token)
   return (
-    (normalized.startsWith(`${changeDir}/mockups/`) && normalized.endsWith('.html')) ||
-    /^mockups\/[^/]+\.html$/u.test(normalized)
+    (normalized.startsWith(`${changeDir}/mockups/`) && MOCKUP_EXTENSION.test(normalized)) ||
+    (/^mockups\/[^/]+$/u.test(normalized) && MOCKUP_EXTENSION.test(normalized))
   )
 }
 
@@ -103,40 +108,63 @@ function inferCopy(root: string, name: string, source: string | null): string | 
   return copies.length === 1 ? `${changeDir}/mockups/${copies[0] ?? ''}` : null
 }
 
-/** `.html` paths in the README, in reading order. */
-function htmlTokens(text: string): string[] {
-  return [...text.matchAll(/[`"']?([A-Za-z0-9._/-]+\.html?)[`"']?/gu)]
+/** Mockup file paths in the README, in reading order. */
+function mockupTokens(text: string): string[] {
+  return [...text.matchAll(MOCKUP_TOKEN)]
     .map((match) => match[1] ?? '')
     .filter((token) => token !== '')
 }
 
 function fromReadme(root: string, name: string, readme: string): RecordedMockup {
   const changeDir = `openspec/changes/${name}`
-  const tokens = htmlTokens(readme)
+  const tokens = mockupTokens(readme)
   const copyToken = tokens.find((token) => isCopyToken(token, changeDir))
   const source = tokens.find((token) => token !== copyToken) ?? null
   if (copyToken !== undefined) return { source, copy: copyPathOf(copyToken, changeDir) }
   return { source, copy: inferCopy(root, name, source) }
 }
 
-function fromDraft(root: string, name: string, draft: string): RecordedMockup | null {
+interface DraftMockup {
+  /** True once the draft carries a `mockup:` line. */
+  readonly declared: boolean
+  /** The approved original path, or null for an explicit `mockup: none`. */
+  readonly source: string | null
+}
+
+function draftRecord(draft: string | undefined): DraftMockup | null {
+  if (draft === undefined) return null
   const match = MOCKUP_LINE.exec(draft)
-  if (match === null) return null
+  if (match === null) return { declared: false, source: null }
   const value = (match[1] ?? '').trim()
-  if (value === '' || value.toLowerCase() === 'none') return null
-  return { source: value, copy: inferCopy(root, name, value) }
+  if (value === '' || value.toLowerCase() === 'none') return { declared: true, source: null }
+  return { declared: true, source: value }
 }
 
 /**
- * Resolve the recorded mockup. The tracked README is authoritative; the
- * interface draft is read only when the README is absent.
+ * Resolve the recorded mockup. A draft `mockup:` path is the approved original
+ * and the README supplies the tracked copy; without a draft (a fresh clone) the
+ * README record stands alone. An unrecorded mockups directory still reports the
+ * missing checklist instead of silently passing.
  */
 function recordedMockup(root: string, name: string): RecordedMockup | null {
   const changeDir = `openspec/changes/${name}`
   const readme = readText(root, `${changeDir}/mockups/README.md`)
-  if (readme !== undefined) return fromReadme(root, name, readme)
-  const draft = readText(root, `.dsh/workflows/drafts/${name}/interface.md`)
-  return draft === undefined ? null : fromDraft(root, name, draft)
+  const readmeRecord = readme === undefined ? null : fromReadme(root, name, readme)
+  const draft = draftRecord(readText(root, `.dsh/workflows/drafts/${name}/interface.md`))
+  if (draft?.declared === true) {
+    // An explicit `mockup: none` retires any older copy from an earlier approval.
+    if (draft.source === null) return null
+    const copy = readmeRecord?.copy ?? inferCopy(root, name, draft.source)
+    return { source: draft.source, copy }
+  }
+  if (readmeRecord !== null) return readmeRecord
+  if (draft?.source !== null && draft?.source !== undefined) {
+    return { source: draft.source, copy: inferCopy(root, name, draft.source) }
+  }
+  const copies = mockupCopies(root, name)
+  return copies.length === 0
+    ? null
+    : { source: null, copy: `${changeDir}/mockups/${copies[0] ?? ''}` }
 }
 
 /**
@@ -156,7 +184,7 @@ function hasReference(text: string, reference: string): boolean {
   return false
 }
 
-/** Resolve the path-like tokens in one document against its own directory. */
+/** Resolve the whole path tokens in one document against its own directory. */
 function cites(
   text: string | undefined,
   documentPath: string,
@@ -164,8 +192,11 @@ function cites(
 ): boolean {
   if (text === undefined) return false
   const documentDirectory = posix.dirname(normalizePath(documentPath))
-  for (const match of text.matchAll(PATH_LIKE)) {
-    const token = normalizePath(match[0])
+  for (const match of text.matchAll(PATH_RUN)) {
+    const raw = match[0].replace(/[.,;:!?]+$/u, '')
+    const token = normalizePath(raw)
+    // Keep the whole suffix: `review.html.bak`/`.html.png` stays one token.
+    if (!/[A-Za-z0-9._-]+\.[A-Za-z0-9]+$/u.test(token)) continue
     if (targets.includes(token)) return true
     const resolved = posix.normalize(posix.join(documentDirectory, token))
     if (targets.includes(resolved)) return true
@@ -338,12 +369,12 @@ export function checkDesignMockups(root: string, name: string): DesignMockupResu
     if (task === null) return false
     const text = task[1] ?? ''
     const boundToMockup = citesMockup(text, tasksPath)
-    const comparesWithMockup = /\bcompare\b/iu.test(text) && /\bwith\b/iu.test(text)
-    const verifiesImplementation =
-      /\bverify\b/iu.test(text) && /\bimplementation\b/iu.test(text) && /\bmatches?\b/iu.test(text)
+    const implemented = IMPLEMENTED_OBJECT.test(text)
+    const comparesWith = /\bcompare\b/iu.test(text) && /\b(?:with|against)\b/iu.test(text)
+    const verifiesMatch = /\bverify\b/iu.test(text) && /\bmatches?\b/iu.test(text)
     const matchesMockup = /\bmatches?\b/iu.test(text) && /\bmockups?\b/iu.test(text)
     const compares =
-      boundToMockup && (comparesWithMockup || verifiesImplementation || matchesMockup)
+      implemented && boundToMockup && (comparesWith || verifiesMatch || matchesMockup)
     if (!compares) return false
     return widths.every((width) => new RegExp(`(?:^|[^0-9])${width}(?![0-9])`, 'u').test(text))
   })

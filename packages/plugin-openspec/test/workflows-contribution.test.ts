@@ -130,15 +130,16 @@ describe('OpenSpec workflow contribution', () => {
     expect(specStep?.prompt).toContain('skip_specs: true')
     expect(specStep?.prompt).toContain('mockups/README.md')
     expect(specStep?.prompt).toContain('pnpm design:mockups:check {name}')
-    // The command satisfies the step evidence for every change, so it precedes
-    // the recorded-mockup conditional and is not part of it.
+    // The command satisfies the step evidence for every change, so it follows
+    // the recorded-mockup conditional paragraph instead of failing before the
+    // copy/checklist step has run.
     const prompt = specStep?.prompt ?? ''
-    expect(prompt.indexOf('pnpm design:mockups:check {name}')).toBeLessThan(
-      prompt.indexOf('When the interface draft records'),
-    )
-    expect(prompt.slice(prompt.indexOf('When the interface draft records'))).not.toContain(
-      'pnpm design:mockups:check',
-    )
+    const conditionalAt = prompt.indexOf('When the interface draft records')
+    const commandAt = prompt.indexOf('pnpm design:mockups:check {name}')
+    expect(conditionalAt).toBeGreaterThan(-1)
+    expect(commandAt).toBeGreaterThan(conditionalAt)
+    expect(prompt.slice(0, conditionalAt)).not.toContain('pnpm design:mockups:check')
+    expect(prompt).toContain('required for every change')
     expect(specStep?.evidence?.items?.map((item) => item.kind)).toEqual([
       'file',
       'file',
