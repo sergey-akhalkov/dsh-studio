@@ -306,6 +306,35 @@ describe('outbound queue', () => {
     expect(at).toBe(7000)
   })
 
+  it('refuses a rename archived during its cooldown wait', async () => {
+    let allowed = true
+    let failed = 0
+    const clock = new FakeClock()
+    const telegram = new FakeTelegram()
+    telegram.now = clock.now
+    const sleep = async (ms: number): Promise<void> => {
+      clock.time += ms
+      allowed = false
+    }
+    const outbox = new Outbox({
+      client: telegram,
+      chatId: -100,
+      minIntervalMs: 0,
+      now: clock.now,
+      sleep,
+    })
+    outbox.editTopicName(10, '⏳ working', {
+      shouldRun: () => allowed,
+      onFailure: () => {
+        failed += 1
+      },
+    })
+    queueMicrotask(() => outbox.deferGroup(7000))
+    await outbox.idle()
+    expect(telegram.trace.filter((entry) => entry.kind === 'topic-edit')).toHaveLength(0)
+    expect(failed).toBe(1)
+  })
+
   it('honors a cooldown extended while a wait wakes', async () => {
     const clock = new FakeClock()
     const telegram = new FakeTelegram()

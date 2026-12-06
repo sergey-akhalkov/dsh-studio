@@ -341,37 +341,35 @@ export class Outbox {
                 let next = this.pendingEdits.get(target);
                 while (next !== undefined) {
                     this.pendingEdits.delete(target);
-                    // Eligibility is rechecked immediately before each ordinary rename.
-                    if (next.shouldRun !== undefined && !next.shouldRun()) {
-                        next.onFailure?.();
-                        return;
-                    }
                     // Wait out a 429 cooldown; a rename sends no message, so it takes no slot.
                     await this.gate(false);
-                    // A newer name may have arrived while queued behind other work.
-                    const latest = this.pendingEdits.get(target);
-                    if (latest !== undefined) {
-                        this.pendingEdits.delete(target);
-                        next = latest;
-                    }
-                    if (next.shouldRun !== undefined && !next.shouldRun()) {
-                        next.onFailure?.();
-                        return;
-                    }
-                    if (this.closed || generation !== this.generation || !this.isEnabled()) {
-                        next.onFailure?.();
-                        return;
-                    }
-                    const name = next.name;
+                    let called = false;
                     try {
                         await this.whenAllowed(() => {
-                            if (this.closed || generation !== this.generation || !this.isEnabled()) {
-                                throw new TelegramError('suspended', 'delivery is suspended');
+                            // Pick the newest name and recheck eligibility after every wait,
+                            // immediately before the request: an archive during the wait wins.
+                            const latest = this.pendingEdits.get(target);
+                            if (latest !== undefined) {
+                                this.pendingEdits.delete(target);
+                                next = latest;
                             }
-                            return this.client.editForumTopic(this.chatId, target, name);
+                            if (next === undefined)
+                                return false;
+                            const current = next;
+                            if (current.shouldRun !== undefined && !current.shouldRun()) {
+                                current.onFailure?.();
+                                return false;
+                            }
+                            if (this.closed || generation !== this.generation || !this.isEnabled()) {
+                                current.onFailure?.();
+                                return false;
+                            }
+                            called = true;
+                            return this.client.editForumTopic(this.chatId, target, current.name);
                         });
                         // The callback belongs to the name that actually reached Telegram.
-                        next.onSuccess?.();
+                        if (called)
+                            next.onSuccess?.();
                     }
                     catch (error) {
                         if (error instanceof TelegramError &&
