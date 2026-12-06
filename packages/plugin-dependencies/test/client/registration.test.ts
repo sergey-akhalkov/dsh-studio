@@ -1,13 +1,46 @@
-import { describe, expect, it, vi } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+
+const hooks = vi.hoisted(() => ({
+  values: [] as unknown[],
+  refs: [] as Array<{ current: unknown }>,
+  cursor: 0,
+  armed: false,
+  subscriptions: new Set<unknown>(),
+  render: (() => undefined) as () => void,
+}))
 
 vi.mock('react', () => ({
-  useState: (initial: unknown) => [
-    typeof initial === 'function' ? (initial as () => unknown)() : initial,
-    () => undefined,
-  ],
-  useRef: (initial: unknown) => ({ current: initial }),
+  useState(initial: unknown) {
+    const index = hooks.cursor
+    hooks.cursor += 1
+    if (hooks.values.length <= index) {
+      hooks.values[index] = typeof initial === 'function' ? (initial as () => unknown)() : initial
+    }
+    const set = (next: unknown): void => {
+      hooks.values[index] =
+        typeof next === 'function'
+          ? (next as (value: unknown) => unknown)(hooks.values[index])
+          : next
+      hooks.render()
+    }
+    return [hooks.values[index], set]
+  },
+  useRef(initial: unknown) {
+    const index = hooks.cursor
+    hooks.cursor += 1
+    if (hooks.refs.length <= index) hooks.refs[index] = { current: initial }
+    return hooks.refs[index]
+  },
   useEffect: () => undefined,
-  useSyncExternalStore: (_subscribe: unknown, getSnapshot: () => unknown) => getSnapshot(),
+  useSyncExternalStore(subscribe: unknown, getSnapshot: () => unknown) {
+    if (hooks.armed && !hooks.subscriptions.has(subscribe) && typeof subscribe === 'function') {
+      hooks.subscriptions.add(subscribe)
+      ;(subscribe as (listener: () => void) => () => void)(() => {
+        hooks.render()
+      })
+    }
+    return getSnapshot()
+  },
 }))
 vi.mock('react/jsx-runtime', () => ({
   jsx: (type: unknown, props: unknown) => ({ type, props }),
@@ -24,9 +57,18 @@ vi.mock('@deepseek-ai/dsh-client-ui-primitives', () => ({
   Pill: 'Pill',
 }))
 
-import { apply, EN, runningRuntimeVersion } from '../../src/client/index.tsx'
+import { apply, EN, PANEL_COMMAND_ID, runningRuntimeVersion } from '../../src/client/index.tsx'
 import type { Translate } from '../../src/client/page.tsx'
 import type { WireRow } from '../../src/client/wire.ts'
+
+beforeEach(() => {
+  hooks.values = []
+  hooks.refs = []
+  hooks.cursor = 0
+  hooks.armed = false
+  hooks.subscriptions.clear()
+  hooks.render = () => undefined
+})
 
 type Element = { type: unknown; props: Record<string, unknown> }
 
@@ -66,12 +108,37 @@ interface Registration {
   readonly component: (props: { t?: Translate; sessionId: string }) => unknown
 }
 
+interface PanelCommand {
+  readonly id: string
+  resolve: () => { readonly status: string; readonly run?: () => void }
+}
+
+/** The fake root context; structurally the ClientContext the registration uses. */
+interface FakeContext {
+  get(name: string): unknown
+  effect(callback: () => () => void): () => void
+  inject(deps: readonly string[], callback: (ctx: FakeContext) => void): () => void
+}
+
 function fakeContext(
-  options: { moduleRelease?: string | null; rightbar?: boolean; liveSession?: boolean } = {},
+  options: {
+    moduleRelease?: string | null
+    rightbar?: boolean
+    liveSession?: boolean
+    deferred?: boolean
+  } = {},
 ) {
   const registrations: Registration[] = []
   const injections: string[] = []
+  const serviceInjections: string[][] = []
+  const injectCallbacks: Array<(ctx: FakeContext) => void> = []
   const dictionaries: Array<{ namespace: string; dictionary: Record<string, string> }> = []
+  const commands: PanelCommand[] = []
+  const sessionListeners = new Set<() => void>()
+  const openResource = vi.fn()
+  let panelAvailable = options.rightbar !== false && options.deferred !== true
+  let live = options.liveSession !== false
+
   const slots = {
     inject(key: string, callback: () => () => void) {
       injections.push(key)
@@ -88,6 +155,13 @@ function fakeContext(
   const tabs = {
     register(definition: Record<string, unknown>) {
       registrations.push({ key: 'sidebarRightTabs', options: definition, component: () => null })
+      return () => {}
+    },
+  }
+  const sidebarRight = { openResource }
+  const shortcuts = {
+    register(command: PanelCommand) {
+      commands.push(command)
       return () => {}
     },
   }
@@ -108,29 +182,43 @@ function fakeContext(
       }
     },
   }
-  const live = options.liveSession !== false
   const actx = { id: 's1' }
-  const sessions = live
-    ? {
-        scope: () => actx,
-        binding: () => ({ sessionId: 's1' }),
-        list: {
-          getSnapshot: () => ({ byId: { s1: { retainedBy: { mainView: 1 } } } }),
-          subscribe: () => () => {},
+  const sessions = {
+    scope: () => actx,
+    binding: () => ({ sessionId: 's1' }),
+    list: {
+      getSnapshot: () => (live ? { byId: { s1: { retainedBy: { mainView: 1 } } } } : { byId: {} }),
+      subscribe(listener: () => void) {
+        sessionListeners.add(listener)
+        return () => {
+          sessionListeners.delete(listener)
+        }
+      },
+    },
+  }
+  const conversation = {
+    input: { for: () => ({ state: { getSnapshot: () => ({ draft: '' }) } }) },
+  }
+  const uiSession = {
+    adapter: {
+      current: {
+        getSnapshot: () => (live ? { key: 's1' } : {}),
+        subscribe(listener: () => void) {
+          sessionListeners.add(listener)
+          return () => {
+            sessionListeners.delete(listener)
+          }
         },
-      }
-    : undefined
-  const conversation = live
-    ? { input: { for: () => ({ state: { getSnapshot: () => ({ draft: '' }) } }) } }
-    : undefined
-  const uiSession = live
-    ? { adapter: { current: { getSnapshot: () => ({ key: 's1' }), subscribe: () => () => {} } } }
-    : undefined
-  const ctx = {
+      },
+    },
+  }
+  const ctx: FakeContext = {
     get(name: string): unknown {
-      if (name === 'slots') return slots
-      if (name === 'locale') return locale
-      if (name === 'sidebarRightTabs' && options.rightbar !== false) return tabs
+      if (name === 'sidebarRightTabs') return panelAvailable ? tabs : undefined
+      if (name === 'slots') return panelAvailable ? slots : undefined
+      if (name === 'locale') return panelAvailable ? locale : undefined
+      if (name === 'sidebarRight') return panelAvailable ? sidebarRight : undefined
+      if (name === 'shortcuts') return panelAvailable ? shortcuts : undefined
       if (name === 'sessions') return sessions
       if (name === 'conversation') return conversation
       if (name === 'uiSession') return uiSession
@@ -145,8 +233,32 @@ function fakeContext(
       callback()
       return () => {}
     },
+    inject(deps: readonly string[], callback: (ctx: FakeContext) => void) {
+      serviceInjections.push([...deps])
+      injectCallbacks.push(callback)
+      return () => {}
+    },
   }
-  return { ctx, registrations, injections, dictionaries, locale }
+  const providePanel = (): void => {
+    panelAvailable = true
+    for (const callback of injectCallbacks.splice(0)) callback(ctx)
+  }
+  const revokeSession = (): void => {
+    live = false
+    for (const listener of [...sessionListeners]) listener()
+  }
+  return {
+    ctx,
+    registrations,
+    injections,
+    serviceInjections,
+    dictionaries,
+    locale,
+    commands,
+    opened: openResource,
+    providePanel,
+    revokeSession,
+  }
 }
 
 function tabRegistration(fake: ReturnType<typeof fakeContext>): Registration {
@@ -222,9 +334,22 @@ describe('right-sidebar registration', () => {
     expect(guide).toHaveLength(1)
     const entry = guide[0]
     if (entry === undefined) throw new Error('guide entry missing')
-    expect(entry.commandId).toBe('dependencies.panel')
+    expect(entry.commandId).toBe(PANEL_COMMAND_ID)
     expect((entry.title as () => string)()).toBe('Dependencies')
     expect((entry.description as () => string)()).toContain('Environment')
+  })
+
+  it('registers the panel command that opens the tab address', () => {
+    const fake = fakeContext()
+    apply(fake.ctx, { request: async () => payload })
+    expect(fake.commands).toHaveLength(1)
+    const command = fake.commands[0]
+    if (command === undefined) throw new Error('panel command missing')
+    expect(command.id).toBe(PANEL_COMMAND_ID)
+    const result = command.resolve()
+    expect(result.status).toBe('handled')
+    result.run?.()
+    expect(fake.opened).toHaveBeenCalledWith('sidebar://dependencies')
   })
 
   it('registers the body under the same panel id and locale namespace', () => {
@@ -246,11 +371,18 @@ describe('right-sidebar registration', () => {
     expect(fake.injections).not.toContain('settings.section.icon')
   })
 
-  it('starts the check but registers nothing when the rightbar services are absent', () => {
-    const fake = fakeContext({ rightbar: false })
-    const request = vi.fn(async () => payload)
+  it('runs the check before the panel appears and registers when the services arrive', () => {
+    const fake = fakeContext({ deferred: true })
+    const request = vi.fn(async (_refresh: boolean) => payload)
     apply(fake.ctx, { request })
+    expect(request).toHaveBeenCalledTimes(1)
     expect(fake.registrations).toHaveLength(0)
+    expect(fake.serviceInjections).toEqual([
+      ['sidebarRightTabs', 'slots', 'locale', 'sidebarRight', 'shortcuts'],
+    ])
+    fake.providePanel()
+    expect(tabRegistration(fake)).toBeDefined()
+    expect(bodyRegistration(fake)).toBeDefined()
     expect(request).toHaveBeenCalledTimes(1)
   })
 
@@ -319,6 +451,39 @@ describe('tab body', () => {
       expect(request).toHaveBeenCalledTimes(2)
     })
     expect(request.mock.calls[1]?.[0]).toBe(true)
+  })
+
+  it('updates the mounted body from the store and the availability source', async () => {
+    const fake = fakeContext()
+    let settle: (value: unknown) => void = () => undefined
+    const request = vi.fn(
+      (_refresh: boolean) =>
+        new Promise<unknown>((resolve) => {
+          settle = resolve
+        }),
+    )
+    apply(fake.ctx, { request })
+    const body = bodyRegistration(fake)
+    const props = {
+      sessionId: 's1',
+      t: fake.locale.bind('dsh-studio-dependencies'),
+    }
+    hooks.armed = true
+    let tree: unknown = body.component(props)
+    hooks.render = () => {
+      hooks.cursor = 0
+      tree = body.component(props)
+    }
+    expect(textOf(tree)).toContain('Checking the declared source')
+    settle(payload)
+    await vi.waitFor(() => {
+      expect(textOf(tree)).toContain('Update')
+      expect(textOf(tree)).toContain('Hindsight')
+    })
+    fake.revokeSession()
+    await vi.waitFor(() => {
+      expect(textOf(tree)).toContain('No live session is open')
+    })
   })
 
   it('renders the no-session reason and keeps the prompt copyable', async () => {

@@ -271,6 +271,10 @@ export async function computeReport(
   })
   const named = new Set<string>([
     ...report.failures.map((failure) => failure.sessionId),
+    ...report.failureGroups.map((group) => group.latest.sessionId),
+    ...report.failureGroups.flatMap((group) =>
+      group.sessionList.map((session) => session.sessionId),
+    ),
     ...report.episodes.map((episode) => episode.sessionId),
     ...report.episodes.flatMap((episode) => episode.children.map((child) => child.sessionId)),
   ])

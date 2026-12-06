@@ -205,6 +205,25 @@ describe('stable-first latest', () => {
     expect(result.latestPrerelease).toBe(false)
   })
 
+  it('keeps current when a stable release exists below a newer prerelease', async () => {
+    const preview = row({
+      id: 'preview',
+      shape: 'release',
+      pinned: '1.0.0-rc.1',
+      source: { kind: 'npm', package: 'preview' },
+    })
+    const { outcome } = await check([preview], {
+      'https://registry.npmjs.org/preview': {
+        versions: { '0.9.0': {}, '1.0.0-rc.1': {}, '1.0.0-rc.2': {} },
+      },
+    })
+    const result = resultFor(outcome, 'preview')
+    expect(result.state).toBe('current')
+    expect(result.latest).toBe('0.9.0')
+    expect(result.latestPrerelease).toBe(false)
+    expect(result.target).toBeNull()
+  })
+
   it('keeps the fork working when upstream publishes only prereleases', async () => {
     const fork = row({
       id: 'fork',
@@ -420,6 +439,30 @@ describe('commit rows', () => {
     expect(result.tag).toBe('v1.0.0')
   })
 
+  it('skips a newer prerelease tag when a stable tag is published', async () => {
+    const prerelease = 'v2.0.0-rc.1'
+    const { outcome, calls } = await check([design], {
+      [GITHUB_RELEASES]: [
+        {
+          tag_name: prerelease,
+          html_url: `https://github.com/o/r/releases/tag/${prerelease}`,
+        },
+        { tag_name: 'v1.0.0', html_url: 'https://github.com/o/r/releases/tag/v1.0.0' },
+      ],
+      'https://api.github.com/repos/o/r/git/ref/tags/v1.0.0': {
+        object: { type: 'commit', sha: PIN },
+      },
+      [`https://api.github.com/repos/o/r/compare/${PIN}...${PIN}`]: { status: 'identical' },
+    })
+    const result = resultFor(outcome, 'design')
+    expect(result.state).toBe('current')
+    expect(result.latest).toBe('v1.0.0')
+    expect(result.latestPrerelease).toBe(false)
+    expect(calls.map((call) => call.url)).not.toContain(
+      `https://api.github.com/repos/o/r/git/ref/tags/${prerelease}`,
+    )
+  })
+
   it('resolves the newest published tag even when it contains a plus', async () => {
     const tag = 'v1.0.0+build.1'
     const { outcome, calls } = await check([design], {
@@ -584,6 +627,33 @@ describe('range rows', () => {
       { runtimes: { dsh: '0.3.0-rc.1' } },
     )
     expect(resultFor(outcome, 'engine').state).toBe('current')
+  })
+
+  it('names the stable release in the window information despite a newer prerelease', async () => {
+    const engine = row({
+      id: 'engine',
+      shape: 'range',
+      runtime: 'dsh',
+      range: '>=0.2.2-rc.2 <0.3.0',
+      includePrerelease: true,
+      source: { kind: 'github', repository: 'o/r' },
+    })
+    const { outcome } = await check(
+      [engine],
+      {
+        [GITHUB_RELEASES]: [
+          { tag_name: 'v0.2.3-rc.1', html_url: 'https://github.com/o/r/releases/tag/v0.2.3-rc.1' },
+          { tag_name: 'v0.2.2', html_url: 'https://github.com/o/r/releases/tag/v0.2.2' },
+        ],
+      },
+      { runtimes: { dsh: '0.2.2-rc.2' } },
+    )
+    const result = resultFor(outcome, 'engine')
+    expect(result.state).toBe('current')
+    expect(result.latest).toBe('0.2.2')
+    expect(result.latestPrerelease).toBe(false)
+    expect(result.detail).toContain('newest release inside the window is 0.2.2')
+    expect(result.detail).not.toContain('0.2.3-rc.1')
   })
 
   it('keeps the local state when the release source is unreachable', async () => {

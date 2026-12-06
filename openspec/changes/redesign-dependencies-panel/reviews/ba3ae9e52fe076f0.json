@@ -1,0 +1,16 @@
+{
+  "rule": "task-review",
+  "change": "redesign-dependencies-panel",
+  "scope": "task",
+  "taskId": "ba3ae9e52fe076f0",
+  "digest": "79f918324cdde4cf3825abdd47a720de7377d1470d70b7e5b58a917834fbdec4",
+  "worktreeDigest": "ac11bb13f7e8efe976281afe79111809a268dfa1fb50b8cc61dc21430b960ede",
+  "verdict": "PASS",
+  "findings": [],
+  "target": {
+    "provider": "spawn",
+    "model": "gpt-6.2-astra",
+    "reasoningEffort": "xhigh"
+  },
+  "time": "2026-12-06T00:19:03.591Z"
+}

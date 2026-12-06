@@ -7,6 +7,8 @@ export declare const FAILURE_GROUP_LIMIT = 100;
 export declare const FAILURE_TRACE_LIMIT = 8;
 /** How many sessions one group's occurrence list carries. */
 export declare const FAILURE_SESSION_LIMIT = 20;
+/** How many occurrence times the bounded strip carries, newest kept. */
+export declare const FAILURE_RECENT_LIMIT = 60;
 /** The severity a record earns by the log's own reason, if it is a failure at all. */
 export declare function failureSeverity(record: TraceRecord): FailureSeverity | undefined;
 /** The last closer per session and turn, over the full record set. */
@@ -29,6 +31,12 @@ export interface ClassifiedFailure {
 }
 /** Classify every failure the window holds; the owner is computed exactly once. */
 export declare function classifyFailures(records: readonly TraceRecord[], configured: readonly Row[], inWindow: (record: TraceRecord) => boolean): ClassifiedFailure[];
+/**
+ * The group identity: one owner, one severity, one recorded error identity.
+ * When the log recorded no identity at all, the tool name keeps different tools
+ * apart instead of merging them into one opaque unowned group.
+ */
+export declare function failureGroupKey(failure: ClassifiedFailure): string;
 export interface FailureGroupResult {
     readonly groups: readonly FailureGroup[];
     readonly totals: FailureGroupTotals;

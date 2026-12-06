@@ -51,13 +51,30 @@ function safeLatest(candidate, shape) {
         return validTagText(candidate) ? candidate : null;
     return validVersionText(candidate) ? candidate : null;
 }
+/**
+ * The update target inside the wire display contract. A too-long or malformed
+ * target becomes null while the row state stays; leaving it in would make the
+ * Client decoder reject the whole snapshot.
+ */
+function safeTarget(candidate, shape) {
+    if (candidate === null || candidate.length > 100)
+        return null;
+    if (shape === 'presence')
+        return null;
+    if (shape === 'commit') {
+        return /^[0-9a-f]{40}$/u.test(candidate) || validTagText(candidate) ? candidate : null;
+    }
+    return validVersionText(candidate) ? candidate : null;
+}
 function wireRows(inventory, outcome) {
     const results = new Map((outcome?.rows ?? []).map((row) => [row.id, row]));
     return inventory.rows.map((row) => {
         const result = results.get(row.id) ?? fallbackRow(row);
         const latest = safeLatest(result.latest, row.shape);
+        const target = safeTarget(result.target, row.shape);
         return {
             ...result,
+            target,
             latest,
             latestPrerelease: latest !== null && result.latestPrerelease,
             releaseUrl: safeLink(result.releaseUrl, row),

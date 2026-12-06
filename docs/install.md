@@ -34,8 +34,9 @@ to "fix" an install: it destroys every session;
 
 The one authoritative list of dependency pins and documented prerequisites is
 [`packages/plugin-dependencies/dependencies.yml`](../packages/plugin-dependencies/dependencies.yml).
-The **Dependencies** right-sidebar tab reports each row against upstream; this page keeps the
-per-tool prerequisite instructions below and does not restate the pins.
+The **Dependencies** right-sidebar tab reports each pin against upstream and each Environment
+prerequisite against its declared local installation locations; this page keeps the per-tool
+prerequisite instructions below and does not restate the pins.
 
 ## One command
 

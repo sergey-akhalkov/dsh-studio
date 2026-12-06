@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest'
 import { rangeWindow } from '../src/host/aggregate.ts'
 import { windowUsage } from '../src/host/metrics.ts'
 import { extractRecords } from '../src/host/records.ts'
-import { buildReport, EPISODE_LIMIT, FAILURE_LIMIT } from '../src/host/report.ts'
+import { buildReport, EPISODE_LIMIT, FAILURE_LIMIT, type Range } from '../src/host/report.ts'
 import { parseRows } from '../src/host/rows.ts'
 
 const NOW = new Date(2026, 9, 31, 12, 30).getTime()
@@ -1265,6 +1265,9 @@ describe('plugin and failure report fields', () => {
       sessions: 1,
       fullyRecovered: 0,
       unownedEvents: 0,
+      unownedUnrecoveredEvents: 0,
+      ownedSessions: 1,
+      ownedEvents: 1,
     })
     // The legacy shape is additive and unchanged.
     expect(report.failures).toHaveLength(1)
@@ -1357,6 +1360,9 @@ describe('plugin and failure report fields', () => {
     const arguments_ = JSON.stringify({
       password: 'hunter2',
       path: 'notes.md',
+      credentials: { value: 'nested-credential' },
+      tokens: [{ value: 'nested-token' }],
+      clientAccessToken: 'camel-token',
       blob: 'x'.repeat(2500),
     })
     const records = extractRecords(
@@ -1366,8 +1372,9 @@ describe('plugin and failure report fields', () => {
         arguments_,
       }),
     )
+    const range: Range = 'session'
     const report = buildReport({
-      range: 'session',
+      range,
       now: NOW,
       records,
       configured: editRow,
@@ -1382,6 +1389,41 @@ describe('plugin and failure report fields', () => {
     const payload = JSON.stringify(report)
     expect(payload).not.toContain('SUPERSECRETVALUE')
     expect(payload).not.toContain('hunter2')
+    expect(payload).not.toContain('nested-credential')
+    expect(payload).not.toContain('nested-token')
+    expect(payload).not.toContain('camel-token')
+    expect(latest?.message).toContain('[redacted]')
+  })
+
+  it('masks a credential object with header-shaped values and an ssh_key message', () => {
+    const arguments_ = JSON.stringify({
+      credentials: {
+        value: 'DEMO_CREDENTIAL',
+        headers: ['Authorization: Bearer DEMO_TOKEN'],
+      },
+      path: 'notes.md',
+    })
+    const records = extractRecords(
+      'session-1',
+      failedEdit('c1', NOW - 2 * MINUTE, {
+        text: 'ssh_key=DEMO_KEY failed',
+        arguments_,
+      }),
+    )
+    const report = buildReport({
+      range: 'session',
+      now: NOW,
+      records,
+      configured: editRow,
+      registry: new Set(['edit']),
+    })
+    const latest = report.failureGroups[0]?.latest
+    const payload = JSON.stringify(report)
+    expect(payload).not.toContain('DEMO_CREDENTIAL')
+    expect(payload).not.toContain('DEMO_TOKEN')
+    expect(payload).not.toContain('DEMO_KEY')
+    // A normal argument after the masked object is still readable.
+    expect(latest?.argumentsExcerpt).toContain('notes.md')
     expect(latest?.message).toContain('[redacted]')
   })
 

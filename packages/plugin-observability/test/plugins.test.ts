@@ -297,4 +297,114 @@ describe('plugin rows', () => {
     expect(rows[0]?.observedCalls).toBe(0)
     expect(rows[0]?.errorRate).toBeUndefined()
   })
+
+  it('treats recognized non-plugin entries as an available empty installed list', () => {
+    const read = installedPlugins({
+      entries: () => [{ options: { name: '@deepseek-ai/dsh-tools' } }],
+    })
+    expect(read.status).toBe('available')
+    expect(read.status === 'available' ? read.plugins : []).toEqual([])
+    const rows = build({ configured: workflowsRow, installed: read, records: [] })
+    expect(rows).toHaveLength(1)
+    expect(rows[0]?.installed).toBe(false)
+    expect(rows.some((row) => row.group === 'not instrumented')).toBe(false)
+  })
+
+  it('reports an unknown entry shape as unavailable rather than empty', () => {
+    expect(installedPlugins({ entries: () => [{ weird: true }] }).status).toBe('unavailable')
+  })
+
+  it('does not read a profile row id as a package name', () => {
+    const read = installedPlugins({
+      entries: () => [{ options: { id: 'dsh-studio-workflows' } }],
+    })
+    expect(read.status).toBe('unavailable')
+  })
+
+  it('reports a mixed list with one unknown entry as unavailable', () => {
+    const read = installedPlugins({
+      entries: () => [
+        { options: { name: '@deepseek-ai/dsh-tools' } },
+        { options: { id: 'dsh-studio-workflows' } },
+      ],
+    })
+    expect(read.status).toBe('unavailable')
+  })
+
+  it('observes commands and event types beside tools', () => {
+    const configured = parseRows({
+      rows: [
+        {
+          id: 'admin-indicator',
+          label: 'Administrator indicator',
+          kind: 'signal',
+          match: [{ command: 'admin-shortcut' }, { command: 'admin-restart' }],
+        },
+      ],
+    })
+    const rows = build({
+      configured,
+      installed: installed({ id: 'admin-indicator' }),
+      records: [],
+      registry: new Set(),
+    })
+    expect(rows[0]?.tools).toEqual(['admin-shortcut', 'admin-restart'])
+  })
+
+  it('counts distinct owned sessions and groups across the whole window', () => {
+    const records = recordsOf(workflowsRow, [
+      call('c1', 'workflows', NOW - 4 * MINUTE),
+      failed('c1', NOW - 3 * MINUTE),
+      call('c2', 'workflows', NOW - 2 * MINUTE),
+      event(
+        'tool/result',
+        {
+          turn: 1,
+          step: 1,
+          message: {
+            role: 'tool',
+            id: 'm-c2',
+            content: [],
+            source: { kind: 'tool', callId: 'c2' },
+            toolCallId: 'c2',
+            isError: true,
+          },
+          error: { name: 'OtherError', code: 'E_OTHER' },
+        },
+        NOW - MINUTE,
+      ),
+    ])
+    const rows = build({
+      configured: workflowsRow,
+      installed: installed({ id: 'workflows' }),
+      records,
+    })
+    // Two groups in one session: the session counts once, the groups twice.
+    expect(rows[0]).toMatchObject({ sessions: 1, groups: 2, errors: 2 })
+  })
+
+  it('keeps a not-installed guidance row in the guidance group with readiness', () => {
+    const configured = parseRows({
+      rows: [
+        {
+          id: 'ponytail',
+          label: 'Ponytail',
+          kind: 'guidance',
+          mounted: { section: 'ponytail' },
+        },
+      ],
+    })
+    const rows = build({
+      configured,
+      installed: installed({ id: 'telegram' }),
+      records: [],
+      readiness: { skillsComplete: true, sections: new Set(['ponytail']) },
+    })
+    expect(rows[0]).toMatchObject({
+      group: 'guidance',
+      status: 'guidance',
+      readiness: 'mounted',
+      installed: false,
+    })
+  })
 })

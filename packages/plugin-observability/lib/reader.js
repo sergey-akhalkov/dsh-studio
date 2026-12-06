@@ -1,5 +1,6 @@
 import { rangeWindow } from './aggregate.js';
 import { extractRecords, } from './records.js';
+import { redact } from './redact.js';
 /** Keep only the header fields the report uses, so no preset text travels. */
 function sessionMeta(header) {
     return {
@@ -27,8 +28,11 @@ export async function readSessionTitles(query, sessionIds) {
         if (observation.status !== 'fulfilled')
             continue;
         const title = observation.value?.title?.title;
-        if (title !== undefined && title !== '')
-            titles.set(String(observation.sessionId), title);
+        // A title is display text: never let a value that looks like a credential
+        // reach the report, the route payload, or a copied detail line unmasked.
+        if (title !== undefined && title !== '') {
+            titles.set(String(observation.sessionId), redact(title));
+        }
     }
     return titles;
 }

@@ -232,7 +232,7 @@ export function traceEventText(event: FailureTraceEvent, t: Translate): string {
     return `tool/call ${event.tool ?? ''}`.trim()
   }
   if (event.eventType === 'tool/result') {
-    if (event.failed === true) {
+    if (event.outcome === 'failed') {
       const identity = [event.errorName, event.errorCode]
         .filter((value): value is string => value !== undefined)
         .join(' · ')
@@ -241,7 +241,12 @@ export function traceEventText(event: FailureTraceEvent, t: Translate): string {
     return `tool/result ${event.tool ?? ''} — ${t('trace.completed')}`.trim()
   }
   if (event.eventType === 'turn/end') {
-    return event.failed === true || event.turnEnd === 'error'
+    // A cut keeps its recorded reason (max-tokens/interrupted); the selected
+    // marker and the call outcome stay separate from the reason text.
+    if (event.turnEnd === 'max-tokens' || event.turnEnd === 'interrupted') {
+      return `turn/end — ${event.turnEnd}`
+    }
+    return event.outcome === 'failed'
       ? `turn/end — ${t('trace.failed')}`
       : `turn/end — ${event.turnEnd ?? t('trace.completed')}`
   }
@@ -289,6 +294,8 @@ export function OccurrenceBlock({
   hideMessage?: boolean
 }): ReactNode {
   const latest = group.latest
+  const toolFailure = group.severity === 'tool failure'
+  const cut = group.severity === 'turn cut'
   return (
     <div className="dsh-obs-occ">
       {latest.message === undefined || hideMessage ? null : (
@@ -311,8 +318,8 @@ export function OccurrenceBlock({
           </dd>
         </div>
         <div>
-          <dt>{latest.tool === undefined ? t('detail.source') : t('detail.tool')}</dt>
-          <dd>{latest.tool === undefined ? 'turn/end' : latest.tool}</dd>
+          <dt>{toolFailure ? t('detail.tool') : t('detail.source')}</dt>
+          <dd>{toolFailure ? (latest.tool ?? t('detail.unknownTool')) : 'turn/end'}</dd>
         </div>
         <div>
           <dt>{t('detail.call')}</dt>
@@ -350,7 +357,11 @@ export function OccurrenceBlock({
         <TraceList events={latest.trace} t={t} />
       </section>
       <p className="dsh-obs-note">
-        {latest.tool === undefined ? t('detail.stackNoteProvider') : t('detail.stackNote')}
+        {toolFailure
+          ? t('detail.stackNote')
+          : cut
+            ? `${t('detail.stopNote')} ${latest.turnEnd ?? t('detail.unknownReason')}`
+            : t('detail.stackNoteProvider')}
       </p>
     </div>
   )

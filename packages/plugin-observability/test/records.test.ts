@@ -1049,13 +1049,15 @@ describe('failure detail extraction', () => {
     expect(records[0]?.tool).toBeUndefined()
   })
 
-  it('omits the arguments excerpt when the call recorded no arguments', () => {
+  it('omits both the arguments excerpt and the duration when the call recorded no arguments', () => {
     const records = extractRecords('s1', [
       event('tool/call', { turn: 1, step: 1, callId: 'c1', name: 'edit' }, NOW),
       result('c1', { isError: true }),
     ])
+    // Neither fact is invented: a call without recorded arguments reports no
+    // excerpt and no duration.
     expect(records[1]?.argumentsExcerpt).toBeUndefined()
-    expect(records[1]?.durationMs).toBe(0)
+    expect(records[1]?.durationMs).toBeUndefined()
   })
 
   it('extracts the turn failure message and duration from the call map', () => {

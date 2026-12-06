@@ -107,6 +107,9 @@ describe('failure grouping', () => {
       sessions: 2,
       fullyRecovered: 0,
       unownedEvents: 0,
+      unownedUnrecoveredEvents: 0,
+      ownedSessions: 2,
+      ownedEvents: 2,
     })
   })
 
@@ -233,6 +236,98 @@ describe('failure grouping', () => {
     // The trace repeats metadata only; the message lives on the occurrence, not in it.
     expect(longTrace?.latest.message).toBe('the failure message')
     expect(JSON.stringify(longTrace?.latest.trace)).not.toContain('the failure message')
+  })
+
+  it('keeps tools without a recorded error identity apart', () => {
+    const bare = (callId: string, time: number): SessionEvent =>
+      event(
+        'tool/result',
+        {
+          turn: 1,
+          step: 1,
+          message: {
+            role: 'tool',
+            id: `m-${callId}`,
+            content: [],
+            source: { kind: 'tool', callId },
+            toolCallId: callId,
+            isError: true,
+          },
+        },
+        time,
+      )
+    const records = recordSet(workflows, {
+      'session-a': [
+        call('r1', 'read', NOW - 6 * MINUTE),
+        bare('r1', NOW - 5 * MINUTE),
+        call('e1', 'edit', NOW - 4 * MINUTE),
+        bare('e1', NOW - 3 * MINUTE),
+      ],
+    })
+    const { groups } = groupsOf(records, workflows)
+    expect(groups).toHaveLength(2)
+    expect(groups.map((group) => group.latest.tool).sort()).toEqual(['edit', 'read'])
+    expect(groups.every((group) => group.events === 1)).toBe(true)
+  })
+
+  it('marks the selected cut event even after a tool failure', () => {
+    const records = recordSet(workflows, {
+      'session-a': [
+        call('a1', 'edit', NOW - 5 * MINUTE),
+        failed('a1', NOW - 4 * MINUTE, { text: 'the tool failed' }),
+        event('turn/end', { turn: 1, reason: { kind: 'max-tokens' } }, NOW - 3 * MINUTE),
+      ],
+    })
+    const { groups } = groupsOf(records, workflows)
+    const cut = groups.find((group) => group.severity === 'turn cut')
+    expect(cut?.latest.turnEnd).toBe('max-tokens')
+    const trace = cut?.latest.trace ?? []
+    const cutEvent = trace.find((entry) => entry.eventType === 'turn/end')
+    expect(cutEvent?.failed).toBe(true)
+    expect(cutEvent?.outcome).toBe('failed')
+    // The earlier tool failure belongs to another group: it is not the selected
+    // marker here, but its recorded outcome stays failed.
+    const toolFailure = trace.find((entry) => entry.eventType === 'tool/result')
+    expect(toolFailure?.failed).toBeUndefined()
+    expect(toolFailure?.outcome).toBe('failed')
+    expect(trace.filter((entry) => entry.failed === true)).toHaveLength(1)
+  })
+
+  it('reports whole-window unowned and owned totals with cuts kept apart', () => {
+    const records = recordSet(workflows, {
+      'session-a': [
+        call('a1', 'edit', NOW - 6 * MINUTE),
+        failed('a1', NOW - 5 * MINUTE),
+        call('w1', 'workflows', NOW - 4 * MINUTE),
+        failed('w1', NOW - 3 * MINUTE),
+        event('turn/end', { turn: 1, reason: { kind: 'max-tokens' } }, NOW - 2 * MINUTE),
+      ],
+      'session-b': [call('w2', 'workflows', NOW - MINUTE), failed('w2', NOW - 30_000)],
+    })
+    const { totals } = groupsOf(records, workflows)
+    expect(totals.groups).toBe(3)
+    // The cut is a group but never an unowned error.
+    expect(totals.unownedEvents).toBe(1)
+    expect(totals.unownedUnrecoveredEvents).toBe(1)
+    expect(totals.ownedEvents).toBe(2)
+    expect(totals.ownedSessions).toBe(2)
+  })
+
+  it('keeps the occurrence strip bounded and ordered', () => {
+    const count = 70
+    const events: SessionEvent[] = [event('turn/start', { turn: 1 }, NOW - 80 * MINUTE)]
+    for (let index = 0; index < count; index += 1) {
+      const callId = `c${String(index)}`
+      const time = NOW - (70 - index) * 1000
+      events.push(call(callId, 'workflows', time))
+      events.push(failed(callId, time + 1))
+    }
+    const records = recordSet(workflows, { 'session-a': events })
+    const { groups } = groupsOf(records, workflows)
+    const group = groups[0]
+    expect(group?.events).toBe(count)
+    expect(group?.recent).toHaveLength(60)
+    expect(group?.recent[0]).toBeLessThan(group?.recent[59] ?? 0)
   })
 })
 

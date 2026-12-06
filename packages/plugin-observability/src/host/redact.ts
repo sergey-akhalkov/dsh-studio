@@ -8,21 +8,31 @@
 /** The marker that replaces a masked value. */
 export const REDACTED = '[redacted]'
 
-/** A name whose value is a credential: token, secret, password, key, and friends. */
-const SECRET_WORD =
-  /^(?:(?:[a-z0-9]+[_-])*(?:tokens?|secrets?|passwords?|passwd|credentials?|authorization|cookies?)|(?:api|access|private|secret|signing)[_-]?key|key|[a-z0-9]+[_-]key)$/i
+/**
+ * The snake-form secret names. This one source feeds both the whole-name test
+ * and the assignment scan, so a name such as `ssh_key` is a credential in JSON
+ * keys and in free text alike. `(?:[a-z0-9]+[_-])+key` keeps `monkey` out.
+ */
+const WORD_NAME_SOURCE =
+  '(?:(?:[a-z0-9]+[_-])*(?:tokens?|secrets?|passwords?|passwd|credentials?|authorization|cookies?)|(?:[a-z0-9]+[_-])+key|(?:api|access|private|secret|signing)[_-]?key|key)'
 
-/** camelCase credential names (`apiKey`, `accessToken`); case-sensitive on purpose. */
-const SECRET_CAMEL =
-  /^[a-z0-9]+(?:Token|Secret|Password|Passwd|Credential|Authorization|Cookie|Key)$/
+/** camelCase credential names (`apiKey`, `clientAccessToken`); case-sensitive on purpose. */
+const CAMEL_NAME_SOURCE =
+  '[A-Za-z0-9]+(?:Token|Secret|Password|Passwd|Credential|Authorization|Cookie|Key)s?'
+
+const SECRET_WORD = new RegExp(`^${WORD_NAME_SOURCE}$`, 'i')
+const SECRET_CAMEL = new RegExp(`^${CAMEL_NAME_SOURCE}$`)
+
+/** One unquoted value: stops at whitespace, a separator, or a closing bracket. */
+const ASSIGNED_VALUE = '("[^"]*"|\'[^\']*\'|[^\\s,;"\'}]+)'
 
 function isSecretName(name: string): boolean {
   return SECRET_WORD.test(name) || SECRET_CAMEL.test(name)
 }
 
-/** `Authorization: Bearer <value>` and a bare bearer token. */
+/** `Authorization: Bearer <value>` and a bare bearer token, whatever its case. */
 function maskBearer(text: string): string {
-  return text.replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gu, `Bearer ${REDACTED}`)
+  return text.replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/giu, `Bearer ${REDACTED}`)
 }
 
 /** Well-known credential prefixes that need no key name beside them. */
@@ -36,21 +46,80 @@ function maskPrefixedTokens(text: string): string {
     .replace(/\bAKIA[0-9A-Z]{16}\b/gu, REDACTED)
 }
 
-/** Every value of a secret-named key in JSON-like text, nested objects included. */
+/** The end of one JSON value starting at `start`, or -1 when it is malformed. */
+function scanJsonValue(text: string, start: number): number {
+  let index = start
+  while (index < text.length && /\s/u.test(text[index] ?? '')) index += 1
+  const first = text[index]
+  if (first === '"') return scanJsonString(text, index)
+  if (first === '{' || first === '[') return scanJsonContainer(text, index, first)
+  let end = index
+  while (end < text.length && !/[,}\]\s]/u.test(text[end] ?? '')) end += 1
+  return end === index ? -1 : end
+}
+
+/** The end of one JSON string starting at its opening quote, escapes included. */
+function scanJsonString(text: string, start: number): number {
+  let index = start + 1
+  while (index < text.length) {
+    const char = text[index]
+    if (char === '\\') {
+      index += 2
+      continue
+    }
+    if (char === '"') return index + 1
+    index += 1
+  }
+  return -1
+}
+
+/** The end of one JSON object or array, strings and nesting included. */
+function scanJsonContainer(text: string, start: number, open: string): number {
+  const close = open === '{' ? '}' : ']'
+  let depth = 0
+  let index = start
+  while (index < text.length) {
+    const char = text[index]
+    if (char === '"') {
+      const end = scanJsonString(text, index)
+      if (end === -1) return -1
+      index = end
+      continue
+    }
+    if (char === open) depth += 1
+    else if (char === close) {
+      depth -= 1
+      if (depth === 0) return index + 1
+    }
+    index += 1
+  }
+  return -1
+}
+
+/**
+ * Mask the whole value of every secret-named JSON key, whatever its type: a
+ * nested object or array is replaced as one unit, so no leaf survives.
+ */
 function maskJsonValues(text: string): string {
-  return text.replace(
-    /("(?:[^"\\]|\\.)*")(\s*:\s*)("[^"\\]*(?:\\.[^"\\]*)*"|-?\d+(?:\.\d+)?|true|false|null)/gu,
-    (match, keyText: string, separator: string) => {
-      let name: unknown
-      try {
-        name = JSON.parse(keyText) as unknown
-      } catch {
-        return match
-      }
-      if (typeof name !== 'string' || !isSecretName(name)) return match
-      return `${keyText}${separator}"${REDACTED}"`
-    },
-  )
+  const key = /("(?:[^"\\]|\\.)*")\s*:\s*/gu
+  let result = ''
+  let cursor = 0
+  for (let match = key.exec(text); match !== null; match = key.exec(text)) {
+    let name: unknown
+    try {
+      name = JSON.parse(match[1] ?? '') as unknown
+    } catch {
+      continue
+    }
+    if (typeof name !== 'string' || !isSecretName(name)) continue
+    const valueStart = key.lastIndex
+    const valueEnd = scanJsonValue(text, valueStart)
+    if (valueEnd === -1) continue
+    result += `${text.slice(cursor, valueStart)}"${REDACTED}"`
+    cursor = valueEnd
+    key.lastIndex = valueEnd
+  }
+  return cursor === 0 ? text : result + text.slice(cursor)
 }
 
 /** `Authorization` and cookie headers, which a key/value rule would only partly mask. */
@@ -61,24 +130,34 @@ function maskHeaders(text: string): string {
   )
 }
 
-/** `name=value`, `name: value`, and quoted variants for a secret-named key. */
-function maskAssignments(text: string): string {
-  return text.replace(
-    /(^|[^A-Za-z0-9_.-])([A-Za-z0-9_.-]+)(\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,;"'}]+)/gu,
-    (match, lead: string, name: string, separator: string, value: string) => {
-      if (!isSecretName(name)) return match
-      const quote = value.startsWith('"') || value.startsWith("'") ? value.slice(0, 1) : ''
-      return `${lead}${name}${separator}${quote}${REDACTED}${quote}`
-    },
+/** One assignment scan: the secret name itself, never a preceding label. */
+function maskAssignmentsWith(text: string, nameSource: string, flags: string): string {
+  const pattern = new RegExp(
+    `(?<![A-Za-z0-9_.-])(${nameSource})(\\s*[:=]\\s*)${ASSIGNED_VALUE}`,
+    flags,
   )
+  return text.replace(pattern, (_match, name: string, separator: string, value: string) => {
+    const quote = value.startsWith('"') || value.startsWith("'") ? value.slice(0, 1) : ''
+    return `${name}${separator}${quote}${REDACTED}${quote}`
+  })
 }
 
-/** Mask the values the shapes above mark as credentials; leave the rest readable. */
+/** `name=value`, `name: value`, and quoted variants, anywhere in the text. */
+function maskAssignments(text: string): string {
+  const words = maskAssignmentsWith(text, WORD_NAME_SOURCE, 'giu')
+  return maskAssignmentsWith(words, CAMEL_NAME_SOURCE, 'gu')
+}
+
+/**
+ * Mask the values the shapes above mark as credentials; leave the rest readable.
+ * JSON keys are masked first: a header-shaped value inside a secret object must
+ * not let a line-based header rule cut the object into an unmaskable fragment.
+ */
 export function redact(value: string): string {
-  let text = maskHeaders(value)
+  let text = maskJsonValues(value)
+  text = maskHeaders(text)
   text = maskBearer(text)
   text = maskPrefixedTokens(text)
-  text = maskJsonValues(text)
   return maskAssignments(text)
 }
 

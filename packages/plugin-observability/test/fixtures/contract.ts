@@ -26,6 +26,7 @@ export function failureGroup(overrides: Partial<FailureGroup> = {}): FailureGrou
     lastSeen: 0,
     latest: occurrence(),
     sessionList: [{ sessionId: 'session-1', events: 1, lastSeen: 0 }],
+    recent: [],
     ...overrides,
   }
 }
@@ -44,6 +45,8 @@ export function pluginRow(overrides: Partial<PluginRow> = {}): PluginRow {
     observedCalls: 1,
     errors: 0,
     unrecoveredErrors: 0,
+    sessions: 0,
+    groups: 0,
     ...overrides,
   }
 }

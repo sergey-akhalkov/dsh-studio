@@ -155,6 +155,14 @@ function tagPrerelease(tag: string): boolean {
   return version !== undefined && isPrerelease(version)
 }
 
+/** The releases without a prerelease identifier; empty for a prerelease-only source. */
+function stableOnly(releases: readonly Release[]): Release[] {
+  return releases.filter((release) => {
+    const version = parseVersion(release.version)
+    return version !== undefined && !isPrerelease(version)
+  })
+}
+
 async function releasesFor(row: InventoryRow, budget: RowBudget): Promise<Release[]> {
   if (row.source.kind === 'npm') return npmReleases(budget, row.source.package)
   if (row.source.kind === 'pypi') return pypiReleases(budget, row.source.package)
@@ -232,7 +240,15 @@ async function evaluateRelease(
   if (newest === undefined) {
     throw new SourceError('the source answered with no usable version')
   }
-  const admissible = newestAdmissible(releases, range, row.includePrerelease ?? false)
+  // A stable release bases the target too, so a prerelease cannot offer an
+  // update while the checked latest value is a lower stable release. A
+  // prerelease-only source keeps the existing range/prerelease rules.
+  const stable = stableOnly(releases)
+  const admissible = newestAdmissible(
+    stable.length === 0 ? releases : stable,
+    range,
+    row.includePrerelease ?? false,
+  )
   const base = {
     id: row.id,
     current: row.pinned,
@@ -315,7 +331,15 @@ async function evaluateRange(
   try {
     const releases = await releasesFor(row, new RowBudget(budget, 1))
     const normalized = normalizeRange(range)
-    const inside = newestAdmissible(releases, normalized, row.includePrerelease ?? false)
+    // The informational "inside the window" value prefers a stable release;
+    // includePrerelease still decides whether the running version is supported.
+    const stable = stableOnly(releases)
+    const insideStable =
+      stable.length === 0
+        ? undefined
+        : newestAdmissible(stable, normalized, row.includePrerelease ?? false)
+    const inside =
+      insideStable ?? newestAdmissible(releases, normalized, row.includePrerelease ?? false)
     const newest = newestFrom(releases)
     if (newest === undefined) throw new SourceError('the source answered with no usable version')
     releaseAvailable = true
@@ -418,7 +442,9 @@ async function evaluateCommit(
   if (repository === undefined) throw new Error('a commit row needs a GitHub source')
   const rowBudget = new RowBudget(budget, 4)
   const tags = await githubReleaseTags(rowBudget, repository)
-  const newest = tags[0]
+  // GitHub lists tags in publication order. A stable tag wins over a newer
+  // prerelease tag; a prerelease-only repository keeps its newest tag.
+  const newest = tags.find((candidate) => !tagPrerelease(candidate.tag)) ?? tags[0]
   if (newest === undefined) throw new SourceError('the repository publishes no release tag')
   if (!validTagText(newest.tag)) {
     throw new SourceError('the newest release tag is not a display-safe Git tag')

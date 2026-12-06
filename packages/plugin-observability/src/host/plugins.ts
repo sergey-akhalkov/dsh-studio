@@ -1,11 +1,10 @@
 import type { RowAggregate } from './aggregate.js'
 import { testableRow } from './builtins.js'
-import type { ClassifiedFailure } from './groups.js'
+import { type ClassifiedFailure, failureGroupKey } from './groups.js'
 import type { TraceRecord } from './records.js'
 import type { PluginListStatus, PluginRow, PluginStatus } from './report.js'
 import type { Row } from './rows.js'
 import {
-  boundTools,
   GUIDANCE_NOTE,
   guidanceReadiness,
   type ReadinessSources,
@@ -38,6 +37,12 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
     : undefined
 }
 
+/** Whether an `id` field can be a package name; a profile row id is not one. */
+function looksLikePackageName(value: string): boolean {
+  if (value.startsWith('@')) return /^@[^/]+\/[^/]+$/u.test(value)
+  return value.includes('/') || value.includes('.')
+}
+
 /** The package names one live profile entry may expose, read defensively. */
 function entryNames(entry: unknown): string[] {
   const record = asRecord(entry)
@@ -45,18 +50,22 @@ function entryNames(entry: unknown): string[] {
   const options = asRecord(record.options)
   const inner = asRecord(record.entry)
   const innerOptions = asRecord(inner?.options)
+  const ids: unknown[] = [options?.id, innerOptions?.id]
   const candidates: unknown[] = [
     record.name,
     record.packageName,
     record.package,
     options?.name,
     options?.packageName,
-    options?.id,
     inner?.name,
     inner?.packageName,
     innerOptions?.name,
     innerOptions?.packageName,
-    innerOptions?.id,
+    // A row id such as `dsh-studio-workflows` names no package; only a
+    // package-shaped id (`@scope/name`, `name.ext`) is read as one.
+    ...ids.filter(
+      (value): value is string => typeof value === 'string' && looksLikePackageName(value),
+    ),
   ]
   return candidates.filter((value): value is string => typeof value === 'string')
 }
@@ -76,10 +85,21 @@ function pluginLabel(entry: unknown, id: string): string {
     .join(' ')
 }
 
-function parseInstalled(entries: readonly unknown[]): InstalledPlugin[] {
+function parseInstalled(entries: readonly unknown[]): {
+  plugins: InstalledPlugin[]
+  recognized: number
+  unknown: number
+} {
   const found = new Map<string, InstalledPlugin>()
+  let recognized = 0
+  let unknown = 0
   for (const entry of entries) {
-    for (const name of entryNames(entry)) {
+    const names = entryNames(entry)
+    // A recognized entry is one whose shape names a package, whether or not it
+    // is a shipped plugin; an entry that names nothing is an unknown shape.
+    if (names.length > 0) recognized += 1
+    else unknown += 1
+    for (const name of names) {
       if (!name.startsWith(PACKAGE_PREFIX)) continue
       const id = name.slice(PACKAGE_PREFIX.length)
       if (id === '' || id.includes('/') || id.includes('@') || id.includes('\\')) continue
@@ -87,13 +107,20 @@ function parseInstalled(entries: readonly unknown[]): InstalledPlugin[] {
       found.set(name, { packageName: name, id, label: pluginLabel(entry, id) })
     }
   }
-  return [...found.values()].sort((left, right) => left.id.localeCompare(right.id))
+  return {
+    plugins: [...found.values()].sort((left, right) => left.id.localeCompare(right.id)),
+    recognized,
+    unknown,
+  }
 }
 
 /**
  * Read the installed plugin set through whatever shape the optional service
- * offers. A missing, throwing, or unreadable service is unavailable, never an
- * empty set: the view must not infer that plugins are absent.
+ * offers. A missing, throwing, or partly unreadable service is unavailable,
+ * never an empty set: one entry whose package cannot be determined would mark
+ * a possibly installed plugin as absent. Entries whose shape is recognized but
+ * which name a foreign package are non-matching, so an intentionally empty
+ * shipped list stays available.
  */
 export function installedPlugins(service: unknown): InstalledPluginRead {
   const record = asRecord(service)
@@ -105,14 +132,31 @@ export function installedPlugins(service: unknown): InstalledPluginRead {
       const returned: unknown = call.call(service)
       if (!Array.isArray(returned)) continue
       const parsed = parseInstalled(returned)
-      // Entries we cannot interpret are unknown, not an empty installed set.
-      if (returned.length > 0 && parsed.length === 0) return { status: 'unavailable' }
-      return { status: 'available', plugins: parsed }
+      if (returned.length > 0 && (parsed.recognized === 0 || parsed.unknown > 0)) {
+        return { status: 'unavailable' }
+      }
+      return { status: 'available', plugins: parsed.plugins }
     } catch {
       return { status: 'unavailable' }
     }
   }
   return { status: 'unavailable' }
+}
+
+/** The handles a signal row observes: tools, commands, event types, sources. */
+export function observedHandles(row: Row): string[] {
+  const handles: string[] = []
+  for (const predicate of row.match ?? []) {
+    for (const value of [
+      predicate.tool,
+      predicate.command,
+      predicate.eventType,
+      predicate.sourceKind,
+    ]) {
+      if (value !== undefined && !handles.includes(value)) handles.push(value)
+    }
+  }
+  return handles
 }
 
 /** The plugin status word for a signal row: unrecovered errors make it an error. */
@@ -195,10 +239,12 @@ export function buildPluginRows(options: {
         note: GUIDANCE_NOTE,
         ...(row.goal === undefined ? {} : { goal: row.goal }),
         ...(row.trigger === undefined ? {} : { trigger: row.trigger }),
-        tools: boundTools(row),
+        tools: observedHandles(row),
         observedCalls: 0,
         errors: 0,
         unrecoveredErrors: 0,
+        sessions: 0,
+        groups: 0,
       }
     }
     const test = testableRow(row).test
@@ -215,6 +261,8 @@ export function buildPluginRows(options: {
     const aggregate = options.aggregates.get(row.id)
     const traces = totalTraces(aggregate)
     const unrecoveredErrors = owned.filter((failure) => !failure.recovered).length
+    const ownedSessions = new Set(owned.map((failure) => failure.record.sessionId))
+    const ownedGroups = new Set(owned.map((failure) => failureGroupKey(failure)))
     const failedCalls = owned.filter((failure) => {
       const key = callKey(failure.record)
       return key !== undefined && callKeys.has(key)
@@ -247,10 +295,12 @@ export function buildPluginRows(options: {
       note,
       ...(row.goal === undefined ? {} : { goal: row.goal }),
       ...(row.trigger === undefined ? {} : { trigger: row.trigger }),
-      tools: boundTools(row),
+      tools: observedHandles(row),
       observedCalls: calls.length,
       errors: owned.length,
       unrecoveredErrors,
+      sessions: ownedSessions.size,
+      groups: ownedGroups.size,
       ...(calls.length === 0 ? {} : { errorRate: failedCalls / calls.length }),
       ...(lastError === Number.NEGATIVE_INFINITY ? {} : { lastError }),
       ...(lastActivity === Number.NEGATIVE_INFINITY ? {} : { lastActivity }),
@@ -271,6 +321,8 @@ export function buildPluginRows(options: {
         observedCalls: 0,
         errors: 0,
         unrecoveredErrors: 0,
+        sessions: 0,
+        groups: 0,
       })
     }
   }

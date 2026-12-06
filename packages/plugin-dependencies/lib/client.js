@@ -28,6 +28,7 @@ window.__ModuleLoader__.load({
       DEPENDENCIES_ID: () => DEPENDENCIES_ID,
       DEPENDENCIES_KIND: () => DEPENDENCIES_KIND,
       EN: () => EN,
+      PANEL_COMMAND_ID: () => PANEL_COMMAND_ID,
       ROOT_ADDRESS: () => ROOT_ADDRESS,
       apply: () => apply,
       createTabBody: () => createTabBody,
@@ -625,6 +626,8 @@ window.__ModuleLoader__.load({
           /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dt", { children: t("detail.risk") }),
           /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dd", { children: row.risk })
         ] }),
+        row.latestPrerelease ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "dsh-deps-detailnote", children: t("row.preTitle") }) : null,
+        isTableRow(row) && !isSelectable(row) ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "dsh-deps-detailreason", children: nonSelectableReason(row, t) }) : null,
         row.state === "decision" && row.shape === "release" ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "dsh-deps-assess", children: [
           /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
             import_dsh_client_ui_primitives.Button,
@@ -670,6 +673,7 @@ window.__ModuleLoader__.load({
                 {
                   type: "button",
                   className: "dsh-deps-rowtoggle",
+                  title: row.sourceLabel,
                   "aria-expanded": props.expanded,
                   "aria-controls": detailsId,
                   onClick: props.onExpand,
@@ -751,6 +755,10 @@ window.__ModuleLoader__.load({
       const [handedOff, setHandedOff] = (0, import_react.useState)(null);
       const [notice, setNotice] = (0, import_react.useState)(null);
       const promptRef = (0, import_react.useRef)(null);
+      const copyRef = (0, import_react.useRef)(null);
+      (0, import_react.useEffect)(() => {
+        if (previewOpen) copyRef.current?.focus();
+      }, [previewOpen]);
       const chosen = selectionState ?? defaultSelection(rows);
       const selected = new Set(
         [...chosen].filter((id) => rows.some((row) => row.id === id && isSelectable(row)))
@@ -794,6 +802,7 @@ window.__ModuleLoader__.load({
         }
         const result = props.handoff.write(prompt.text, begun.token);
         if (!result.ok) {
+          props.handoff.cancel(begun.token);
           setNotice(result.reason);
           return;
         }
@@ -817,6 +826,7 @@ window.__ModuleLoader__.load({
         }
         const result = props.handoff.write(text, begun.token);
         if (!result.ok) {
+          props.handoff.cancel(begun.token);
           setNotice(result.reason);
           return;
         }
@@ -826,7 +836,17 @@ window.__ModuleLoader__.load({
         if (prompt === null) return;
         const clipboard = globalThis.navigator?.clipboard;
         const fallback = () => {
-          promptRef.current?.focus?.();
+          const node = promptRef.current;
+          if (node !== null && typeof document !== "undefined" && typeof getSelection === "function") {
+            const range = document.createRange();
+            range.selectNodeContents(node);
+            const selection = getSelection();
+            if (selection !== null) {
+              selection.removeAllRanges();
+              selection.addRange(range);
+            }
+          }
+          node?.focus?.();
           setNotice(t("notice.copyUnavailable"));
         };
         if (clipboard === void 0) {
@@ -875,11 +895,11 @@ window.__ModuleLoader__.load({
                   className: "dsh-deps-selectall",
                   "data-mixed": mixed,
                   ref: (node) => {
-                    if (node === null || !mixed) return;
+                    if (node === null) return;
                     const input = node.querySelector?.('input[type="checkbox"]');
                     if (input !== void 0 && input !== null) {
                       ;
-                      input.indeterminate = true;
+                      input.indeterminate = mixed;
                     }
                   },
                   children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
@@ -990,6 +1010,7 @@ window.__ModuleLoader__.load({
                 type: "button",
                 variant: "ghost",
                 size: "sm",
+                ref: copyRef,
                 disabled: prompt === null,
                 onClick: copyPrompt,
                 children: t("prompt.copy")
@@ -1124,6 +1145,7 @@ window.__ModuleLoader__.load({
     .dsh-deps-detail ul { margin: 0; padding-left: 18px; }
     .dsh-deps-detail a { color: var(--dsw-alias-link); overflow-wrap: anywhere; }
     .dsh-deps-updateclass { color: var(--dsw-alias-label-tertiary); }
+    .dsh-deps-detailnote, .dsh-deps-detailreason { margin: 6px 0 0; color: var(--dsw-alias-label-tertiary); font-size: 12px; line-height: 18px; }
     .dsh-deps-assess { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 10px; }
     .dsh-deps-assess p { margin: 0; color: var(--dsw-alias-label-tertiary); }
     .dsh-deps-env { margin: 16px 0; }
@@ -1383,46 +1405,76 @@ window.__ModuleLoader__.load({
         );
       };
     }
+    var PANEL_COMMAND_ID = "dependencies.panel";
+    var PANEL_SERVICES = ["sidebarRightTabs", "slots", "locale", "sidebarRight", "shortcuts"];
     function apply(ctx, options = {}) {
       const store = createDependenciesStore(options.request ?? defaultRequest(ctx));
       void store.load();
-      const tabs = ctx.get("sidebarRightTabs");
-      const slots = ctx.get("slots");
-      const locale = ctx.get("locale");
-      if (tabs === void 0 || slots === void 0 || locale === void 0) return;
-      ctx.effect(() => locale.register(NS, "en", EN));
-      const handoff = createHandoff(ctx);
-      const handoffSource = createHandoffSource(ctx, handoff);
-      ctx.effect(() => () => {
-        handoffSource.dispose();
-      });
-      const t = locale.bind(NS);
-      ctx.effect(
-        () => tabs.register({
-          id: DEPENDENCIES_ID,
-          kind: DEPENDENCIES_KIND,
-          patterns: [ROOT_ADDRESS],
-          priority: "extension",
-          canOpen: (address) => address === ROOT_ADDRESS,
-          title: () => t("title"),
-          guide: [
-            {
-              id: "open",
-              commandId: "dependencies.panel",
-              order: 10,
-              title: () => t("guide.title"),
-              description: () => t("guide.description")
-            }
-          ]
-        })
-      );
-      const Body = createTabBody(store, handoff, handoffSource, locale);
-      ctx.effect(
-        () => slots.inject(
-          "sidebar.right.pane.tab",
-          () => slots.register({ name: "sidebar.right.pane.tab", key: DEPENDENCIES_ID, locale: NS }, Body)
-        )
-      );
+      const registerPanel = (scope) => {
+        const tabs = scope.get("sidebarRightTabs");
+        const slots = scope.get("slots");
+        const locale = scope.get("locale");
+        const sidebarRight = scope.get("sidebarRight");
+        const shortcuts = scope.get("shortcuts");
+        if (tabs === void 0 || slots === void 0 || locale === void 0) return;
+        scope.effect(() => locale.register(NS, "en", EN));
+        const handoff = createHandoff(scope);
+        const handoffSource = createHandoffSource(scope, handoff);
+        scope.effect(() => () => {
+          handoffSource.dispose();
+        });
+        const t = locale.bind(NS);
+        if (sidebarRight !== void 0 && shortcuts !== void 0) {
+          scope.effect(
+            () => shortcuts.register({
+              id: PANEL_COMMAND_ID,
+              label: () => t("guide.title"),
+              aliases: [t("title")],
+              defaults: {},
+              regions: ["page", "editable", "terminal"],
+              modals: [],
+              resolve: () => ({
+                status: "handled",
+                run: () => {
+                  sidebarRight.openResource(ROOT_ADDRESS);
+                }
+              })
+            })
+          );
+        }
+        scope.effect(
+          () => tabs.register({
+            id: DEPENDENCIES_ID,
+            kind: DEPENDENCIES_KIND,
+            patterns: [ROOT_ADDRESS],
+            priority: "extension",
+            canOpen: (address) => address === ROOT_ADDRESS,
+            title: () => t("title"),
+            guide: [
+              {
+                id: "open",
+                commandId: PANEL_COMMAND_ID,
+                order: 10,
+                title: () => t("guide.title"),
+                description: () => t("guide.description")
+              }
+            ]
+          })
+        );
+        const Body = createTabBody(store, handoff, handoffSource, locale);
+        scope.effect(
+          () => slots.inject(
+            "sidebar.right.pane.tab",
+            () => slots.register({ name: "sidebar.right.pane.tab", key: DEPENDENCIES_ID, locale: NS }, Body)
+          )
+        );
+      };
+      const ready = PANEL_SERVICES.every((service) => ctx.get(service) !== void 0);
+      if (ready) {
+        registerPanel(ctx);
+        return;
+      }
+      if (typeof ctx.inject === "function") ctx.inject(PANEL_SERVICES, registerPanel);
     }
     return module.exports;
   },

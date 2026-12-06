@@ -21,6 +21,16 @@
     "hindsight-embed": "1.1.0",
     "uv": null
   },
+  "latestPrerelease": {
+    "openspec-assets": false,
+    "huashu-design": false,
+    "codex-fork": false,
+    "pnpm": false,
+    "serena-agent": false,
+    "node": false,
+    "hindsight-embed": false,
+    "uv": false
+  },
   "presence": {
     "files": ["home\\.local\\bin\\hindsight-embed.exe", "bin\\uv.exe"],
     "denied": []

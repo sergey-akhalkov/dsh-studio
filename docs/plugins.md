@@ -617,40 +617,51 @@ flagged and an empty window produces no finding. Findings are heuristics over co
 proof, and carry no message text. Further process rules (blocking waits, human corrections, untested
 edits) are deliberately out of scope until this one is exercised.
 
-**Views.** `Overview` shows the data-sufficiency verdict, the attention findings, four outcome tiles
+**Views.** The tab opens on **Plugins**; **Errors** is one tab away; `Dashboard` (the former
+Overview), `Episodes` (the former Tasks), and `Hypotheses` sit behind a **More** menu. The primary tabs
+render the plugin health table with its in-place expansion and the grouped-exception inbox described
+above. The Dashboard shows the data-sufficiency verdict, the attention findings, four outcome tiles
 (quality, cost, speed, autonomy) with their sample size and p50/p90, the token mix, the activity
 timeline or range series, plugin scorecards, a compact silent group with triggers, the data-quality
-strip, and failure access. `Plugins` keeps the row board and the failure list; `Tasks` lists episodes
-newest first (capped at 200 while the counts stay uncapped) with sortable, outcome- and
-plugin-filterable columns and a detail view carrying the episode timeline, full-episode cost, tokens per
-step, subagents, goals, and checkpoints; `Hypotheses` shows one card per configured hypothesis with its
-metric, baseline, current value, threshold, sample size, window, guardrail, and status. Charts render at
-the container's measured width with no stretched aspect ratio, bars are bounded, the session range is a
-time timeline rather than one bucket per turn, and the layout is two columns above 900 px and one column
-below. Status is always written in words beside colour, and the charts use the published theme tokens
-without adding a dependency.
+strip, and failure access that opens Errors. Episodes lists episodes newest first (capped at 200 while
+the counts stay uncapped) with sortable, outcome- and plugin-filterable columns and a detail view
+carrying the episode timeline, full-episode cost, tokens per step, subagents, goals, and checkpoints;
+Hypotheses shows one card per configured hypothesis with its metric, baseline, current value,
+threshold, sample size, window, guardrail, and status. Charts render at the container's measured width
+with no stretched aspect ratio, bars are bounded, the session range is a time timeline rather than one
+bucket per turn, and the layout is two columns above 900 px and one column below. Status is always
+written in words beside colour, and the charts use the published theme tokens without adding a
+dependency.
 
-**Failures are a list, not a number.** Every failed or cut record in the window is listed newest first,
-independent of the configured rows: its time, session (title, or a short id when unavailable), turn,
-step, tool, and the error identity the log records (`name`/`code`). Severity comes from the log's own
+**Failures are grouped exceptions, not a flat list.** Every failed or cut record in the window lands
+in one group per owner, severity, and recorded error identity (`name`/`code`; with neither recorded,
+the tool name keeps different tools apart). A group carries its event and session counts, its recovered
+count, first and last seen, a bounded occurrence strip, the newest occurrence with its message, context,
+duration, and up to eight recorded events around it, and its bounded session list. The list is sorted
+newest first and rendered up to 100 groups while every whole-window count (groups, events, sessions,
+recovered) stays complete and the view says the list is bounded. Severity comes from the log's own
 reasons: `turn failure` (`turn/end` with `error`), `turn cut` (`max-tokens` or `interrupted`), and
 `tool failure` (`tool/result` with an error). A tool failure is `recovered` when its turn ended
 `completed`; recovery is resolved by turn over the session's full record set, so a closer outside the
-window still counts. The rendered list is bounded to the newest 200 entries while the counts cover the
-whole window, and raw failure reasons, message text, and tool arguments never appear. An entry from the
-open session focuses the Trajectory inspector on the recorded call; an entry from another session opens
-that session; "Fix in a new session" opens a blank with a bounded draft naming the listed failures and
-instructions to read their events and fix the root causes. The draft is never submitted automatically
-and never replaces existing draft text.
+window still counts. The newest occurrence's message is bounded to 2,000 characters and its arguments
+excerpt to 1,500, both redacted; session titles are redacted before joining. No JavaScript stack is
+recorded, and the detail says so. An occurrence from the open session focuses the Trajectory inspector
+on the recorded call; one from another session opens that session; "Fix in a new session" opens a blank
+with a bounded draft naming the newest occurrence and instructions to read its events and fix the root
+cause; "Copy event" copies the same redacted values. The draft is never submitted automatically and
+never replaces existing draft text.
 
-**Status words.** `active` means traces in the period, `error` means at least one failed trace,
-`not loaded` means a tool the row names is absent from the live tool registry, and `silent` means
-configured but no traces — labelled explicitly as the absence of traces, not proof of a fault. A silent
-row is compact and states what it waits for (its `trigger`, when configured) and its eligible-episode
-count beside its zero. A guidance row has no activity status: it is `guidance only`, or its readiness
-word when it declares a contribution. Every state is written in words as well as colour, and the tool
-distribution draws each tool's failing share over the calls made inside the window, joined by call
-identity, so the share never exceeds the call count.
+**Status words.** `active` means traces in the period, `error` means at least one unrecovered failure,
+`not loaded` means a tool the row names is absent from the live tool registry, `not instrumented` means
+an installed plugin with no configured row, `not installed` means a configured row with no matching
+installed entry, and `silent` means configured but no traces — labelled explicitly as the absence of
+traces, not proof of a fault. Silent rows sit in a compact collapsed group after the observed table and
+state what they wait for (their `trigger`, when configured). A guidance row has no activity status: it
+is `guidance only`, or its readiness word when it declares a contribution. The error rate is failed
+calls over the calls started inside the window, joined by session and call identity, and reads `—` when
+no call started; the total error count stays in the column and the detail even when every failure in
+the window recovered. Every state is written in words as well as colour, and the tool distribution
+draws each tool's failing share over the calls made inside the window.
 
 **Nothing is persisted.** Aggregates are computed on demand. Any caching is in memory, keyed by session
 identity and modification time, and no report or baseline writes a file. A Host restart recomputes the
@@ -1069,11 +1080,18 @@ and the plugin never writes `.dsh/workflows/`.
 
 The intake also captures an owner-approved design mockup. The interface draft records `mockup: <path>`
 or `mockup: none`; a recorded mockup is copied into `openspec/changes/<name>/mockups/`, gets a
-`mockups/README.md` 1:1 comparison checklist, is cited in the proposal, design, delta spec Visual
-contract, and tasks, and is checked by `pnpm design:mockups:check <name>`. The check passes a change
-that records no mockup without requiring a copy, and refuses a recorded mockup whose copy, checklist,
-citations, or visual verification task is missing. The definition keeps its seven steps and its
-review-executor-owned `spec-review` step.
+`mockups/README.md` 1:1 comparison checklist, is cited in the proposal, design, and tasks, and in a
+Visual contract: normally the delta-spec Visual contract, but the `design.md` Visual contract instead
+when the change records `skip_specs: true`. The spec step's evidence requires
+`pnpm design:mockups:check <name>` for every change; a change that records no mockup passes the check
+without a copy, and a recorded mockup whose copy, checklist, citations, or visual verification task is
+missing is refused. The definition keeps its seven steps and its review-executor-owned `spec-review`
+step.
+
+The validator is the repository script, not a tool the plugin installs, and the spec step's evidence
+still requires a `pnpm design:mockups:check <name>` result. A project that installs the plugin without
+providing that repository command therefore cannot complete the step. Moving the validator into the
+plugin, or making the spec-step evidence project-conditional, is deferred to a follow-up issue.
 
 ## Worktrees panel
 
@@ -1190,7 +1208,9 @@ is absent, and each heading carries its row count. A row shows a checkbox only w
 its name and monospace package or repository, a used-by chip, the installed pin or running runtime
 (commits in their short form, with the full value on hover), the checked latest value in monospace, and
 a status word with a dot. The latest value reads `Unavailable` when the source did not answer and
-carries a `Pre` marker when it is the prerelease fallback. The status words are `Update`, `Current`,
+carries a `Pre` marker when it is the prerelease fallback. A commit row's Latest is the newest stable
+release tag in publication order, and a `Pre` marker there means the repository publishes only
+prerelease tags. The status words are `Update`, `Current`,
 `Needs decision`, `Installed`, `Not installed`, `Couldn't check`, and the shape states; a row that
 cannot be selected states the reason in words under the status. The header checkbox selects every
 available update and shows a mixed state for a partial selection. The table header is sticky.
@@ -1221,8 +1241,9 @@ without submitting it, preserving the existing text and reference chips; Copy wo
 session, and when the clipboard is unavailable the page selects the prompt and states the next action.
 After a successful append the footer states that the prompt was added and that the release still has
 to be installed before a row turns current. The page never installs a package, writes a pin, restarts
-the app, or marks a row current: the update happens in the agent turn the user sends, under the
-existing change, review, and release flow.
+the app, or marks a row current: sending the prompt starts a discussion in the agent turn the user
+sends, and the prompt itself asks the agent to discuss first, not to edit files, and not to create a
+change yet.
 
 **The check.** The first client registration starts one check, and a plain read shares it; **Check
 now** starts exactly one new check. Each check sends at most one request per release, fork, or range
@@ -1230,15 +1251,16 @@ row and at most four per commit row, at most four in flight, ten seconds per req
 seconds in total. Every request refuses redirects. The checked latest value is the highest stable
 release upstream publishes, or the highest prerelease marked `Pre` when no stable release exists; a
 newer prerelease creates neither an update nor a decision while a stable release exists, and the
-admissible target and the `includePrerelease` engine row keep their rules. A versioned row starts its
+admissible target and the `includePrerelease` engine row keep their rules. A commit row instead chooses
+the newest stable release tag in publication order, and the newest prerelease tag only when the
+repository publishes no stable tag; that tag's commit is compared with the pin, and the observed tag
+stays its checked latest value even when the tag or ancestry read fails. A versioned row starts its
 source evaluation and its presence lookup independently, so a stalled filesystem lookup does not
 discard an answered version result; the lookup alone becomes `Couldn't check` at the deadline, and no
 further probe starts while one is pending. A failed source makes the row that depends on it `Couldn't
 check`, never current; a range row keeps its locally decided state and marks its release information
 unavailable; an indeterminate presence makes the check incomplete while the fresh rows stay visible;
-and a check that is incomplete keeps the previous successful rows with their timestamp. A commit row
-keeps the observed release tag as its checked latest value even when the tag or ancestry read fails,
-and its publication order — not the highest semantic version — decides which tag is newest. An
+and a check that is incomplete keeps the previous successful rows with their timestamp. An
 all-source failure on the first check renders the degraded state with a retry; after a successful
 check it keeps that snapshot and marks the latest attempt failed.
 
