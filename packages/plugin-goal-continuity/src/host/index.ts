@@ -1665,6 +1665,9 @@ function reviewTrustFor(ctx: Context): ReviewTrust {
   return trust
 }
 
+/** Bump when the shipped question-review rules change, so a stale verdict is not reused. */
+const QUESTION_REVIEW_RULES_VERSION = '2'
+
 function questionReviewKey(
   goalId: string,
   askCallId: string,
@@ -1673,6 +1676,7 @@ function questionReviewKey(
   classification?: QuestionClassification,
 ): string {
   return [
+    QUESTION_REVIEW_RULES_VERSION,
     goalId,
     askCallId,
     digest,
@@ -5844,6 +5848,8 @@ interface StructuredGrant {
   readonly option: string
   /** The option description, when the owner bound it too. */
   readonly description?: string
+  /** The raw entry digest; any field change, including an unknown one, changes it. */
+  readonly digest: string
 }
 
 /** A grant identity: the matched entry, signed into the question review. */
@@ -5863,6 +5869,18 @@ function normalizedGrantText(value: string): string {
 /** A non-empty string grant field, or undefined. */
 function grantText(value: unknown): string | undefined {
   return typeof value === 'string' && value.trim() !== '' ? value.trim() : undefined
+}
+
+/** Whether the date is a real calendar day, not only date-shaped. */
+function validGrantDate(value: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/u.test(value)) return false
+  const [year, month, day] = value.split('-').map(Number)
+  const date = new Date(Date.UTC(year ?? 0, (month ?? 1) - 1, day ?? 0))
+  return (
+    date.getUTCFullYear() === year &&
+    date.getUTCMonth() === (month ?? 1) - 1 &&
+    date.getUTCDate() === day
+  )
 }
 
 /**
@@ -5889,7 +5907,7 @@ function structuredGrants(workspace: string): StructuredGrant[] {
     const description = entry.description === undefined ? undefined : grantText(entry.description)
     if (
       date === undefined ||
-      !/^\d{4}-\d{2}-\d{2}$/u.test(date) ||
+      !validGrantDate(date) ||
       resource === undefined ||
       action === undefined ||
       question === undefined ||
@@ -5905,6 +5923,12 @@ function structuredGrants(workspace: string): StructuredGrant[] {
       question,
       option,
       ...(description === undefined ? {} : { description }),
+      digest: createHash('sha256')
+        .update(resolve(workspace))
+        .update('\u0000')
+        .update(JSON.stringify(entry))
+        .digest('hex')
+        .slice(0, 32),
     })
   }
   return grants
@@ -5914,24 +5938,10 @@ function structuredGrants(workspace: string): StructuredGrant[] {
 function grantResourceCovers(resource: string, question: string): boolean {
   const escaped = resource.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')
   // A whole token: a prefix (rack-1 vs rack-10) or a suffix does not match.
-  return new RegExp(`(?:^|[^a-z0-9_-])${escaped}(?![a-z0-9_-])`, 'u').test(question)
-}
-
-/** The canonical identity of one complete grant entry. */
-function grantEntryDigest(entry: StructuredGrant): string {
-  return createHash('sha256')
-    .update(
-      JSON.stringify([
-        entry.date,
-        entry.question,
-        entry.option,
-        entry.resource,
-        entry.action,
-        entry.description ?? '',
-      ]),
-    )
-    .digest('hex')
-    .slice(0, 32)
+  return new RegExp(
+    `(?:^|[^\\p{L}\\p{N}\\p{M}_-])${escaped}(?![\\p{L}\\p{N}\\p{M}_-])`,
+    'u',
+  ).test(question)
 }
 
 /**
@@ -5967,7 +5977,7 @@ function coveringGrant(
       option: entry.option,
       resource: entry.resource,
       ...(entry.description === undefined ? {} : { description: entry.description }),
-      entryDigest: grantEntryDigest(entry),
+      entryDigest: entry.digest,
     },
   }
 }
@@ -6269,12 +6279,7 @@ function reviewAssumptionEligibility(
     // The structured `grants.json` entry is the only authority: the exact
     // question, recommended option, and resource token must still match, and
     // the entry must be the same one the review saw. AGENTS.md prose never is.
-    if (
-      review.grant === undefined ||
-      !grantStillCovers(evidenceWorkspace, review.grant) ||
-      review.grantsDigest === undefined ||
-      review.grantsDigest !== grantSourcesDigest(evidenceWorkspace)
-    ) {
+    if (review.grant === undefined || !grantStillCovers(evidenceWorkspace, review.grant)) {
       return undefined
     }
   }

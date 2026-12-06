@@ -340,8 +340,9 @@ question; `action` is a required description and never widens the authorization;
 exactly the dispatched `questions[0].question`; and `option` is exactly the recommended option
 label. The option `description` is bound too when the entry sets it, so a changed description no
 longer matches the old grant. Matching compares case/whitespace-normalized text; a malformed entry,
-a missing field, a different question or option, or two different entries for the same question
-authorizes nothing. The host re-reads the same entry immediately before confirming an assumption, so
+a missing field, a different question or option, or more than one entry matching the same question,
+option, and description authorizes nothing; an entry for a different option is a separate
+authorization. The host re-reads the same entry immediately before confirming an assumption, so
 a withdrawn or changed entry keeps the `pending-decision` withholding. Prose grants in `AGENTS.md`
 are reviewer context and never authorize a `granted` assumption; migrate each one to a `grants.json`
 entry (the `workspace` resource path is unaffected).

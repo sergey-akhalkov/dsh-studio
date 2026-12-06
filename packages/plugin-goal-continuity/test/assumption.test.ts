@@ -594,6 +594,7 @@ describe('assumption resource eligibility', () => {
     const malformed = [
       grantFor({ date: undefined }),
       grantFor({ date: 'January 1, 2026' }),
+      grantFor({ date: '2026-02-29' }),
       grantFor({ resource: 7 }),
       grantFor({ action: undefined }),
       grantFor({ question: undefined }),
@@ -603,8 +604,60 @@ describe('assumption resource eligibility', () => {
     ]
     await settle(malformed, ASK, DEFAULT_LABEL, false)
     await settle([...malformed, grantFor()], ASK, DEFAULT_LABEL, true)
+    // A real leap day is a valid dated grant.
+    await settle([grantFor({ date: '2024-02-29' })], ASK, DEFAULT_LABEL, true)
+    // Unicode token boundaries: a Cyrillic letter is part of the same word.
+    await settle(
+      [grantFor({ question: 'Проверить микростенд?', resource: 'стенд' })],
+      askFor('Проверить микростенд?', DEFAULT_LABEL),
+      DEFAULT_LABEL,
+      false,
+    )
+    await settle(
+      [grantFor({ question: 'Проверить стенд?', resource: 'стенд' })],
+      askFor('Проверить стенд?', DEFAULT_LABEL),
+      DEFAULT_LABEL,
+      true,
+    )
     // A bound option description revalidates only against the same text.
     await settle([grantFor({ description: 'keeps the fast path' })], ASK, DEFAULT_LABEL, true)
+  })
+
+  it('confirms an unchanged grant when an unrelated entry is added during the wait', async () => {
+    const { harness, cleanup } = await BlockReviewHarness.create(
+      { respond: () => operational('granted') },
+      { assumptionPolicy: 'reversible' },
+    )
+    try {
+      writeGrant(harness.workspace)
+      roundTurn(harness)
+      const gate = await harness.question(ASK)
+      const matching = {
+        date: '2026-01-01',
+        question: 'Which context should the stand mode use?',
+        option: 'Use the stand mode context (Recommended)',
+        resource: 'stand',
+        action: 'restore the stand mode after the test',
+      }
+      const unrelated = {
+        date: '2026-01-02',
+        question: 'Which context should the other mode use?',
+        option: 'Other (Recommended)',
+        resource: 'other',
+        action: 'other',
+      }
+      writeFileSync(
+        grantFile(harness.workspace),
+        `${JSON.stringify([matching, unrelated])}\n`,
+        'utf8',
+      )
+      harness.dispatchQuestion(gate.callId, { pending: true, callId: gate.callId })
+      const result = await harness.checkpoint(CONTINUE_PLAN)
+      expect(result.text).toContain('decisions: 1')
+      expect(assumptionExists(harness.workspace, harness.session.id, gate.callId)).toBe(true)
+    } finally {
+      await cleanup()
+    }
   })
 
   it('keeps the withholding when the grant is withdrawn or changed during the wait', async () => {
