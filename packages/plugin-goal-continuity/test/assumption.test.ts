@@ -151,7 +151,15 @@ function writeGrant(workspace: string): void {
   mkdirSync(join(workspace, '.dsh', 'goal-continuity'), { recursive: true })
   writeFileSync(
     grantFile(workspace),
-    `${JSON.stringify([{ date: '2026-01-01', scope: 'the stand fixture', action: 'restore the stand mode after the test' }])}\n`,
+    `${JSON.stringify([
+      {
+        date: '2026-01-01',
+        question: 'Which context should the stand mode use?',
+        option: 'Use the stand mode context (Recommended)',
+        resource: 'stand',
+        action: 'restore the stand mode after the test',
+      },
+    ])}\n`,
     'utf8',
   )
 }

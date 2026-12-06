@@ -114,6 +114,18 @@ const ASK = {
   ],
 }
 
+function grantEntries(resource = 'stand'): string {
+  return `${JSON.stringify([
+    {
+      date: '2026-01-01',
+      question: 'Which context should the stand mode use?',
+      option: DEFAULT_LABEL,
+      resource,
+      action: 'restore the stand mode',
+    },
+  ])}\n`
+}
+
 function continuePlan(next = 'continue'): Record<string, unknown> {
   return {
     outcome: 'continue',
@@ -514,7 +526,7 @@ describe('session 1950ab52 replay', () => {
     mkdirSync(join(operationalHarness.workspace, '.dsh', 'goal-continuity'), { recursive: true })
     writeFileSync(
       join(operationalHarness.workspace, '.dsh', 'goal-continuity', 'grants.json'),
-      `${JSON.stringify([{ date: '2026-01-01', scope: 'the stand fixture', action: 'restore the stand mode' }])}\n`,
+      grantEntries(),
       'utf8',
     )
     turnStart(operationalHarness, 1)
@@ -560,7 +572,7 @@ describe('session 1950ab52 replay', () => {
       mkdirSync(join(workspace, '.dsh', 'goal-continuity'), { recursive: true })
       writeFileSync(
         join(workspace, '.dsh', 'goal-continuity', 'grants.json'),
-        `${JSON.stringify([{ date: '2026-01-01', scope: 'the stand fixture', action: 'restore the stand mode' }])}\n`,
+        grantEntries(),
         'utf8',
       )
       reversible.harness.turnStart(1)
@@ -653,7 +665,7 @@ describe('session 1950ab52 replay', () => {
     mkdirSync(join(harness.workspace, '.dsh', 'goal-continuity'), { recursive: true })
     writeFileSync(
       grants,
-      `${JSON.stringify([{ date: '2026-01-01', scope: 'the stand fixture', action: 'restore' }])}\n`,
+      grantEntries(),
       'utf8',
     )
     turnStart(harness, 1)

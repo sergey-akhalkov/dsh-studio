@@ -9959,6 +9959,7 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
         }
         const replyEvidence = ((): {
           checkpointOrder?: number
+          lastDirectMessageSeq?: number
           replies: Array<{ askCallId: string; order: number; questionIds: readonly string[] }>
         } => {
           let events: readonly { type?: string; data?: unknown }[]
@@ -9976,6 +9977,7 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
             questionIds: readonly string[]
           }> = []
           let checkpointOrder: number | undefined
+          let lastDirectMessageSeq: number | undefined
           let start = 0
           for (let index = 0; index < events.length; index += 1) {
             const event = events[index] as {
@@ -10049,11 +10051,18 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
             }
             if (event?.type !== 'user/message') continue
             const source = event.data?.source
+            // A direct user message after the checkpoint revokes an answered
+            // decision; the close needs its event order to check that.
+            if (source?.kind === 'user') {
+              lastDirectMessageSeq = index
+              continue
+            }
             if (source?.kind !== 'user-question-reply' || source.callId === undefined) continue
             replies.push({ askCallId: source.callId, order: index, questionIds: [] })
           }
           return {
             ...(checkpointOrder === undefined ? {} : { checkpointOrder }),
+            ...(lastDirectMessageSeq === undefined ? {} : { lastDirectMessageSeq }),
             replies,
           }
         })()
@@ -10097,6 +10106,9 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
           ...(replyEvidence.checkpointOrder === undefined
             ? {}
             : { checkpointOrder: replyEvidence.checkpointOrder }),
+          ...(replyEvidence.lastDirectMessageSeq === undefined
+            ? {}
+            : { lastDirectMessageSeq: replyEvidence.lastDirectMessageSeq }),
           defaultOnPending: effectiveDefaultOnPending,
           ...(isGoalEpoch(goalEpoch) ? { epoch: goalEpoch } : {}),
         })

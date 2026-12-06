@@ -92,8 +92,25 @@ describe('checkpoint decision identity', () => {
     expect(harness.goals.goal?.activation).toBe('disarmed')
     expect(countCalls(harness, 'resume')).toBe(0)
 
-    // Answering the second decision releases the hold and continuation proceeds.
+    // Answering the second decision in a fresh reply releases the hold and
+    // continuation proceeds; the turn-1 answer is never carried.
     turnStart(harness, 2)
+    harness.emitSession({
+      type: 'user/message',
+      seq: 1,
+      time: Date.now(),
+      data: {
+        id: 'late-second',
+        role: 'user',
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify({ answers: [{ id: LONG_SECOND, selected: ['b'] }] }),
+          },
+        ],
+        source: { kind: 'user-question-reply', callId: second, outcome: 'answered' },
+      },
+    })
     await harness.executeCheckpoint({
       ...continuePlan(),
       decisions: [{ id: LONG_SECOND, askCallId: second, kind: 'answered', option: 'b' }],
