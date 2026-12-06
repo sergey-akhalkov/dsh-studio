@@ -30,7 +30,7 @@ export interface DesignMockupResult {
 const CHANGE_NAME = /^[a-z0-9]+(?:-[a-z0-9]+)*$/u
 const MOCKUP_LINE = /^\s*mockup:\s*(.+?)\s*$/imu
 const SOURCE_LINE = /^\s*source:\s*(.+?)\s*$/imu
-const INLINE_CODE = /`([^`\n]+)`/u
+const INLINE_CODE_SPAN = /`([^`\n]+)`/gu
 const TASK_ITEM = /^\s*-\s*\[[ xX]\]\s*\d+\.\d+\s+(.+)$/u
 const VISUAL_CONTRACT_REQUIREMENT = /^###\s+Requirement:\s*Visual contract\s*$/iu
 const REQUIREMENT = /^###\s+Requirement:/u
@@ -43,13 +43,29 @@ const PATH_RUN = /(?:\.{1,2}\/)?(?:[A-Za-z0-9._-]+\/)+[A-Za-z0-9._-]+/gu
 const FENCED_CODE = /^[ \t]*(?:```|~~~)[^\n]*\n[\s\S]*?^[ \t]*(?:```|~~~)[ \t]*$/gmu
 const LINK_DEFINITION = /^\s{0,3}\[[^\]]+\]:.*$/gmu
 const INLINE_LINK = /\[[^\]]*\]\([^)]*\)/gu
+const INLINE_LINK_TARGET = /\[[^\]]*\]\(\s*(<[^>]+>|[^)\s]+)\)/gu
 const REFERENCE_LINK = /\[[^\]]*\]\[[^\]]*\]/gu
 const BRACKET_LABEL = /\[[^\]]*\]/gu
-const IMPLEMENTATION = /\b(?:implementation|implemented)\b/iu
-const COMPARISON = /\b(?:compare|compares|verify|verifies|match|matches|check|checks)\b/iu
+const IMPLEMENTATION_WORD = /\b(?:implementation|implemented)\b/iu
+const MEDIA_FILENAME =
+  /(?:"[^"\n]*?\.(?:html?|png|jpe?g|webp|gif|svg|mp4|mov|webm|pdf)"|'[^'\n]*?\.(?:html?|png|jpe?g|webp|gif|svg|mp4|mov|webm|pdf)'|\b[A-Za-z0-9._-]+\.(?:html?|png|jpe?g|webp|gif|svg|mp4|mov|webm|pdf)\b)/giu
 
 function normalizePath(path: string): string {
   return posix.normalize(path.replaceAll('\\', '/')).replace(/^\.\//u, '')
+}
+
+function stripFragmentQuery(path: string): string {
+  return path.split('#')[0]?.split('?')[0] ?? ''
+}
+
+/** Strip one matching pair of outer single or double quotes. */
+function stripOuterQuotes(value: string): string {
+  const trimmed = value.trim()
+  const first = trimmed[0]
+  if ((first === '"' || first === "'") && trimmed.at(-1) === first) {
+    return trimmed.slice(1, -1).trim()
+  }
+  return trimmed
 }
 
 function readText(root: string, path: string): string | undefined {
@@ -80,18 +96,31 @@ function digest(bytes: Buffer): string {
   return createHash('sha256').update(bytes).digest('hex')
 }
 
-/** The machine-line value: plain path or one inline-code span, outer quotes stripped. */
-function machineValue(text: string, pattern: RegExp): string | null {
+interface MachineValue {
+  /** The one plain path or inline-code path, or null when the line is absent/empty. */
+  readonly value: string | null
+  /** True when the line carries a composite or link value instead of one path. */
+  readonly invalid: boolean
+}
+
+/**
+ * Read one machine line. It accepts exactly one plain path (which may contain
+ * spaces) or exactly one inline-code path; a composite such as a link with an
+ * inline-code label is refused.
+ */
+function machineValue(text: string, pattern: RegExp): MachineValue {
   const match = pattern.exec(text)
-  if (match === null) return null
-  const content = match[1] ?? ''
-  const code = INLINE_CODE.exec(content)?.[1]
-  let value = (code ?? content).trim()
-  const first = value[0]
-  if ((first === '"' || first === "'") && value.at(-1) === first) {
-    value = value.slice(1, -1).trim()
+  if (match === null) return { value: null, invalid: false }
+  const content = (match[1] ?? '').trim()
+  if (content === '') return { value: null, invalid: false }
+  const code = /^`([^`\n]+)`$/u.exec(content)
+  if (code !== null) {
+    const value = stripOuterQuotes(code[1] ?? '')
+    return { value: value === '' ? null : value, invalid: false }
   }
-  return value === '' ? null : value
+  if (content.includes('`') || /[[\]]/u.test(content)) return { value: null, invalid: true }
+  const value = stripOuterQuotes(content)
+  return { value: value === '' ? null : value, invalid: false }
 }
 
 /** The delta spec's Visual contract requirement body, when declared. */
@@ -166,40 +195,117 @@ function plainText(text: string): string {
     .replace(BRACKET_LABEL, ' ')
 }
 
-/** True when the document names one of the allowed paths as a plain path token. */
+/** Inline Markdown link targets outside fenced code and definition lines. */
+function inlineTargets(text: string): string[] {
+  const body = text.replace(FENCED_CODE, ' ').replace(LINK_DEFINITION, ' ')
+  return [...body.matchAll(INLINE_LINK_TARGET)].map((match) =>
+    normalizePath(stripFragmentQuery((match[1] ?? '').replace(/^<|>$/gu, '').trim())),
+  )
+}
+
+/**
+ * True when the document cites one of the allowed paths as a plain path, an
+ * inline-code path (which may contain spaces), or the target of an inline
+ * Markdown link. A link label and every reference-style definition are never
+ * citations.
+ */
 function namesPath(text: string, allowed: readonly string[]): boolean {
-  for (const match of plainText(text).matchAll(PATH_RUN)) {
+  const body = plainText(text)
+  for (const match of body.matchAll(INLINE_CODE_SPAN)) {
+    const value = normalizePath((match[1] ?? '').trim())
+    if (allowed.includes(value)) return true
+  }
+  if (inlineTargets(text).some((target) => allowed.includes(target))) return true
+  for (const match of body.matchAll(PATH_RUN)) {
     const token = normalizePath(match[0].replace(/[.,;:!?]+$/u, ''))
     if (allowed.includes(token)) return true
   }
   return false
 }
 
+/** Plain prose with links, inline code, and media filenames removed. */
+function implementationProse(text: string): string {
+  return plainText(text).replace(INLINE_CODE_SPAN, ' ').replace(MEDIA_FILENAME, ' ')
+}
+
+interface DraftRecord {
+  /** True once the interface draft carries a `mockup:` line. */
+  readonly declared: boolean
+  /** The approved original path, or null for an explicit `mockup: none`. */
+  readonly path: string | null
+}
+
+function draftRecord(root: string, name: string): DraftRecord {
+  const text = readText(root, `.dsh/workflows/drafts/${name}/interface.md`)
+  if (text === undefined || MOCKUP_LINE.exec(text) === null) {
+    return { declared: false, path: null }
+  }
+  const value = machineValue(text, MOCKUP_LINE).value
+  if (value === null || value.toLowerCase() === 'none') return { declared: true, path: null }
+  return { declared: true, path: normalizePath(value) }
+}
+
+/** Non-README files already present under the change's mockups directory. */
+function orphanMockupFiles(root: string, changeDir: string): string[] {
+  const directory = join(root, changeDir, 'mockups')
+  if (!existsSync(directory)) return []
+  return readdirSync(directory).filter(
+    (entry) =>
+      entry.toLowerCase() !== 'readme.md' && isRegularFile(root, `${changeDir}/mockups/${entry}`),
+  )
+}
+
+/** The README source names the same approved mockup as the draft path. */
+function sameApprovedMockup(source: string, draftPath: string): boolean {
+  const left = normalizePath(source)
+  const right = normalizePath(draftPath)
+  return left === right || basename(left) === basename(right)
+}
+
 /**
- * Check one change's mockup capture.
- * @param root - repository root.
- * @param name - change name; must be kebab-case.
- * @returns the recorded path and every named problem with its remedy.
+ * Check one recorded capture; the draft path (when present) is the approved
+ * original, and the README supplies the machine lines and tracked copy.
  */
-export function checkDesignMockups(root: string, name: string): DesignMockupResult {
-  if (!CHANGE_NAME.test(name)) throw new Error(`change name must be kebab-case: ${name}`)
+function checkCapture(
+  root: string,
+  name: string,
+  readme: string | undefined,
+  draftPath: string | null,
+): DesignMockupResult {
   const changeDir = `openspec/changes/${name}`
   const readmePath = `${changeDir}/mockups/README.md`
-  const readme = readText(root, readmePath)
-  if (readme === undefined) return { recorded: null, problems: [] }
-
   const problems: string[] = []
+
+  if (readme === undefined) {
+    problems.push(
+      `missing ${readmePath}; add the \`mockup: mockups/<tracked copy file>\` and optional \`source:\` machine lines plus the checklist`,
+    )
+    if (draftPath !== null) {
+      problems.push(
+        `missing tracked mockup copy under ${changeDir}/mockups/ for the draft-approved ${draftPath}`,
+      )
+    }
+    return { recorded: draftPath ?? readmePath, problems }
+  }
+
   const copyMachine = machineValue(readme, MOCKUP_LINE)
   const sourceMachine = machineValue(readme, SOURCE_LINE)
-  const copyRelative = copyMachine === null ? null : normalizePath(copyMachine)
+  const copyValue = copyMachine.value
+  const sourceValue = sourceMachine.value
+  const copyRelative = copyValue === null ? null : normalizePath(copyValue)
   const copyPath =
     copyRelative !== null && /^mockups\/[^/]+$/u.test(copyRelative)
       ? `${changeDir}/${copyRelative}`
       : null
   const copyName = copyPath === null ? null : basename(copyPath)
-  const source = sourceMachine === null ? null : normalizePath(sourceMachine)
+  const source = sourceValue === null ? null : normalizePath(sourceValue)
+  const approved = draftPath ?? source
 
-  if (copyMachine === null) {
+  if (copyMachine.invalid) {
+    problems.push(
+      `${readmePath} \`mockup:\` must be exactly one plain path or one inline-code path; a link or composite value is not accepted`,
+    )
+  } else if (copyValue === null) {
     problems.push(`${readmePath} has no \`mockup: mockups/<tracked copy file>\` machine line`)
   } else if (
     copyPath === null ||
@@ -207,8 +313,22 @@ export function checkDesignMockups(root: string, name: string): DesignMockupResu
     copyRelative?.includes('..')
   ) {
     problems.push(
-      `${readmePath} records ${copyMachine}; \`mockup:\` must name one file under mockups/ and not README.md`,
+      `${readmePath} records ${copyValue}; \`mockup:\` must name one file under mockups/ and not README.md`,
     )
+  }
+
+  if (sourceMachine.invalid) {
+    problems.push(
+      `${readmePath} \`source:\` must be exactly one plain path or one inline-code path; a link or composite value is not accepted`,
+    )
+  }
+
+  if (draftPath !== null) {
+    if (sourceValue === null || !sameApprovedMockup(sourceValue, draftPath)) {
+      problems.push(
+        `${readmePath} source ${sourceValue ?? '(missing)'} does not identify the draft-approved ${draftPath}; the tracked copy is stale`,
+      )
+    }
   }
 
   const copyAllowed =
@@ -230,11 +350,11 @@ export function checkDesignMockups(root: string, name: string): DesignMockupResu
         )
       } else if (bytes.length === 0) {
         problems.push(`mockup copy ${copyPath} is empty; copy the approved mockup content`)
-      } else if (source !== null) {
-        const original = readBytes(root, source)
+      } else if (approved !== null) {
+        const original = readBytes(root, approved)
         if (original !== undefined && digest(original) !== digest(bytes)) {
           problems.push(
-            `mockup copy ${copyPath} differs from ${source}; refresh the tracked copy and its checklist`,
+            `mockup copy ${copyPath} differs from ${approved}; refresh the tracked copy and its checklist`,
           )
         }
       }
@@ -251,10 +371,11 @@ export function checkDesignMockups(root: string, name: string): DesignMockupResu
   const allowed = [...copyAllowed, ...checklistAllowed]
   const cites = (text: string | undefined): boolean =>
     text !== undefined && namesPath(text, allowed)
+  const copyLabel = copyAllowed[0] ?? 'mockups/<tracked file>'
   for (const artifact of ['proposal.md', 'design.md', 'tasks.md']) {
     if (!cites(readText(root, `${changeDir}/${artifact}`))) {
       problems.push(
-        `${changeDir}/${artifact} does not name ${copyAllowed[0] ?? 'mockups/<tracked file>'} or mockups/README.md as a plain path; Markdown links do not count`,
+        `${changeDir}/${artifact} does not name ${copyLabel} or mockups/README.md as a plain path or exact inline link; link labels, reference definitions, and fenced code do not count`,
       )
     }
   }
@@ -265,7 +386,7 @@ export function checkDesignMockups(root: string, name: string): DesignMockupResu
     const designContract = visualContractSection(readText(root, designPath) ?? '')
     if (designContract === undefined || !cites(designContract)) {
       problems.push(
-        `${designPath} has no Visual contract section naming ${copyAllowed[0] ?? 'mockups/<tracked file>'} or mockups/README.md as a plain path`,
+        `${designPath} has no Visual contract section naming ${copyLabel} or mockups/README.md as a plain path or exact inline link`,
       )
     } else {
       contracts.push(designContract)
@@ -281,7 +402,7 @@ export function checkDesignMockups(root: string, name: string): DesignMockupResu
     }
     if (!contracts.some((contract) => cites(contract))) {
       problems.push(
-        `${changeDir}/specs/<capability>/spec.md has no Visual contract requirement naming ${copyAllowed[0] ?? 'mockups/<tracked file>'} or mockups/README.md as a plain path`,
+        `${changeDir}/specs/<capability>/spec.md has no Visual contract requirement naming ${copyLabel} or mockups/README.md as a plain path or exact inline link`,
       )
     }
   }
@@ -294,15 +415,45 @@ export function checkDesignMockups(root: string, name: string): DesignMockupResu
     if (task === null) return false
     const text = task[1] ?? ''
     if (!namesPath(text, copyAllowed)) return false
-    if (!IMPLEMENTATION.test(text) || !COMPARISON.test(text)) return false
+    if (!IMPLEMENTATION_WORD.test(implementationProse(text))) return false
+    const comparesWith =
+      /\bcompare\b[\s\S]*\b(?:with|against)\b/iu.test(text) ||
+      /\bverify\b[\s\S]*\bmatches?\b/iu.test(text)
+    if (!comparesWith) return false
     return widths.every((width) => new RegExp(`(?:^|[^0-9])${width}(?![0-9])`, 'u').test(text))
   })
   if (!visualTask) {
     const widthText = widths.length === 0 ? 'the contract widths' : `${widths.join(', ')} px`
     problems.push(
-      `${tasksPath} has no numbered visual verification task naming ${copyAllowed[0] ?? 'the tracked copy'} with implementation, a comparison verb, and ${widthText}`,
+      `${tasksPath} has no numbered visual verification task naming ${copyLabel} with implementation, a comparison verb, and ${widthText}`,
     )
   }
 
-  return { recorded: copyPath ?? readmePath, problems }
+  return { recorded: copyPath ?? draftPath ?? readmePath, problems }
+}
+
+/**
+ * Check one change's mockup capture.
+ * @param root - repository root.
+ * @param name - change name; must be kebab-case.
+ * @returns the recorded path and every named problem with its remedy.
+ */
+export function checkDesignMockups(root: string, name: string): DesignMockupResult {
+  if (!CHANGE_NAME.test(name)) throw new Error(`change name must be kebab-case: ${name}`)
+  const changeDir = `openspec/changes/${name}`
+  const readmePath = `${changeDir}/mockups/README.md`
+  const draft = draftRecord(root, name)
+  if (draft.declared && draft.path === null) return { recorded: null, problems: [] }
+  const readme = readText(root, readmePath)
+  if (draft.declared && draft.path !== null) return checkCapture(root, name, readme, draft.path)
+  if (readme !== undefined) return checkCapture(root, name, readme, null)
+  const orphans = orphanMockupFiles(root, changeDir)
+  if (orphans.length === 0) return { recorded: null, problems: [] }
+  return {
+    recorded: `${changeDir}/mockups/${orphans[0] ?? ''}`,
+    problems: [
+      `missing ${readmePath}; add the checklist and the \`mockup: mockups/<tracked copy file>\` machine line`,
+      `${readmePath} has no checklist item; add at least one concrete comparison item for the mockup`,
+    ],
+  }
 }

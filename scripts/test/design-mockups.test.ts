@@ -2,6 +2,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import { main } from '../check-design-mockups.ts'
 import { checkDesignMockups } from '../lib/design-mockups.ts'
 
 const NAME = 'sample-change'
@@ -23,6 +24,10 @@ function workspace(): string {
 }
 
 const CHANGE_DIR = `openspec/changes/${NAME}`
+
+function draft(root: string, value: string): void {
+  write(root, `.dsh/workflows/drafts/${NAME}/interface.md`, `# Interface\n\nmockup: ${value}\n`)
+}
 
 function captured(root: string, extension = 'html'): void {
   const copy = `mockups/review.${extension}`
@@ -63,6 +68,57 @@ describe('strict mockup capture contract', () => {
 
   it('passes without a mockup when no mockups/README.md exists', () => {
     expect(checkDesignMockups(workspace(), NAME)).toEqual({ recorded: null, problems: [] })
+  })
+
+  it('requires the README and copy when the draft records a mockup', () => {
+    const root = workspace()
+    draft(root, '.dsh/design/panel.html')
+    write(root, '.dsh/design/panel.html', 'approved')
+    const result = checkDesignMockups(root, NAME)
+    expect(result.recorded).not.toBeNull()
+    expect(result.problems.join('\n')).toContain('missing')
+    expect(result.problems.join('\n')).toContain('README.md')
+    expect(result.problems.join('\n')).toContain('mockup copy')
+    expect(main([NAME], root)).toBe(1)
+
+    const withReadme = workspace()
+    captured(withReadme)
+    draft(withReadme, '.dsh/design/review.html')
+    expect(checkDesignMockups(withReadme, NAME).problems).toEqual([])
+    expect(main([NAME], withReadme)).toBe(0)
+  })
+
+  it('fails a stale copy when the draft names a newer approved mockup', () => {
+    const root = workspace()
+    captured(root)
+    draft(root, '.dsh/design/newer.html')
+    write(root, '.dsh/design/newer.html', 'newer-bytes')
+    const problems = checkDesignMockups(root, NAME).problems.join('\n')
+    expect(problems).toContain('does not identify the draft-approved')
+    expect(main([NAME], root)).toBe(1)
+  })
+
+  it('passes an explicit mockup: none without requiring a copy', () => {
+    const root = workspace()
+    captured(root)
+    draft(root, 'none')
+    expect(checkDesignMockups(root, NAME)).toEqual({ recorded: null, problems: [] })
+    expect(main([NAME], root)).toBe(0)
+  })
+
+  it('passes a fresh clone README and fails an unrecorded orphan mockup', () => {
+    const fresh = workspace()
+    captured(fresh)
+    rmSync(join(fresh, '.dsh'), { recursive: true, force: true })
+    expect(checkDesignMockups(fresh, NAME).problems).toEqual([])
+    expect(main([NAME], fresh)).toBe(0)
+
+    const orphan = workspace()
+    captured(orphan)
+    rmSync(join(orphan, '.dsh'), { recursive: true, force: true })
+    rmSync(join(orphan, `${CHANGE_DIR}/mockups/README.md`))
+    expect(checkDesignMockups(orphan, NAME).problems.join('\n')).toContain('README.md')
+    expect(main([NAME], orphan)).toBe(1)
   })
 
   it('refuses a missing copy and an empty copy', () => {
@@ -137,13 +193,32 @@ describe('strict mockup capture contract', () => {
     }
   })
 
-  it('refuses link-only citations and fenced-code citations', () => {
+  it('accepts inline links to the exact copy and refuses wrong targets', () => {
     const root = workspace()
     captured(root)
-    write(root, `${CHANGE_DIR}/proposal.md`, '[mockup](mockups/review.html)\n')
-    expect(checkDesignMockups(root, NAME).problems.join('\n')).toContain(
-      `${CHANGE_DIR}/proposal.md does not name`,
-    )
+    for (const citation of [
+      '[mockup](mockups/review.html)',
+      '[mockup](mockups/review.html#design)',
+      '[checklist](mockups/README.md)',
+    ]) {
+      write(root, `${CHANGE_DIR}/proposal.md`, `${citation}\n`)
+      expect(checkDesignMockups(root, NAME).problems, citation).toEqual([])
+    }
+    for (const citation of [
+      '[mockups/review.html](mockups/review.html.bak)',
+      '[mockup](mockups/review.html.png)',
+      '[mockups/review.html](mockups/other.html)',
+    ]) {
+      write(root, `${CHANGE_DIR}/proposal.md`, `${citation}\n`)
+      expect(checkDesignMockups(root, NAME).problems.join('\n'), citation).toContain(
+        `${CHANGE_DIR}/proposal.md does not name`,
+      )
+    }
+  })
+
+  it('refuses reference-style and fenced-code citations', () => {
+    const root = workspace()
+    captured(root)
     write(root, `${CHANGE_DIR}/proposal.md`, '```md\nmockups/review.html\n```\n')
     expect(checkDesignMockups(root, NAME).problems.join('\n')).toContain(
       `${CHANGE_DIR}/proposal.md does not name`,
@@ -152,6 +227,78 @@ describe('strict mockup capture contract', () => {
     expect(checkDesignMockups(root, NAME).problems.join('\n')).toContain(
       `${CHANGE_DIR}/proposal.md does not name`,
     )
+  })
+
+  it('refuses a check-only task and an implementation word from a link or filename', () => {
+    for (const task of [
+      'Check that mockups/review.html opens at 430, 500, and 700 px before starting implementation.',
+      'Compare the [implementation](mockups/running-state.png) with mockups/review.html at 430, 500, and 700 px.',
+      'Compare "implementation state.png" with mockups/review.html at 430, 500, and 700 px.',
+    ]) {
+      const root = workspace()
+      captured(root)
+      write(root, `${CHANGE_DIR}/tasks.md`, `- [ ] 1.1 ${task}\n`)
+      expect(checkDesignMockups(root, NAME).problems.join('\n'), task).toContain(
+        'no numbered visual verification task',
+      )
+    }
+  })
+
+  it('requires a comparison construction, not check plus implementation separately', () => {
+    const root = workspace()
+    captured(root)
+    write(
+      root,
+      `${CHANGE_DIR}/tasks.md`,
+      '- [ ] 1.1 Check the implementation against mockups/review.html at 430, 500, and 700 px.\n',
+    )
+    expect(checkDesignMockups(root, NAME).problems.join('\n')).toContain(
+      'no numbered visual verification task',
+    )
+  })
+
+  it('refuses a composite machine-line value', () => {
+    const root = workspace()
+    captured(root)
+    write(
+      root,
+      `${CHANGE_DIR}/mockups/README.md`,
+      '# Checklist\n\nmockup: [`mockups/review.html`][selected]\n\n[selected]: mockups/approved.html\n\n1. **Table.** Columns and groups match.\n',
+    )
+    expect(checkDesignMockups(root, NAME).problems.join('\n')).toContain(
+      'must be exactly one plain path or one inline-code path',
+    )
+  })
+
+  it('accepts an inline-code copy path containing a space', () => {
+    const root = workspace()
+    const copy = 'mockups/sidebar review.html'
+    write(
+      root,
+      `${CHANGE_DIR}/mockups/README.md`,
+      `# Checklist\n\nmockup: ${copy}\n\n1. **Table.** Columns and groups match.\n`,
+    )
+    write(root, `${CHANGE_DIR}/${copy}`, 'mockup-bytes')
+    for (const artifact of ['proposal.md', 'design.md']) {
+      write(root, `${CHANGE_DIR}/${artifact}`, `See \`${copy}\`.\n`)
+    }
+    write(
+      root,
+      `${CHANGE_DIR}/specs/dashboard/spec.md`,
+      [
+        '## ADDED Requirements',
+        '',
+        '### Requirement: Visual contract',
+        `The \`${copy}\` is the visual contract; compare at 430, 500, and 700 px in both themes.`,
+        '',
+      ].join('\n'),
+    )
+    write(
+      root,
+      `${CHANGE_DIR}/tasks.md`,
+      `- [ ] 1.1 Compare the implementation with \`${copy}\` at 430, 500, and 700 px in both themes.\n`,
+    )
+    expect(checkDesignMockups(root, NAME).problems).toEqual([])
   })
 
   it('refuses a missing visual verification task', () => {
