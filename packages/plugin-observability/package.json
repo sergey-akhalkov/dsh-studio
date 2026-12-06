@@ -1,7 +1,7 @@
 {
   "name": "@dsh-studio/plugin-observability",
   "version": "4.0.0",
-  "description": "Observability view: a plugin health table and a grouped-failure inbox derived from the session event logs DeepSeek Harness already records, with an all-time range and no second log",
+  "description": "Observability view: a plugin health table and a grouped-failure inbox with bounded redacted detail, a More menu for the legacy analytics, and an all-time range, all derived from the session event logs DeepSeek Harness already records",
   "license": "MIT",
   "icon": "./icon.svg",
   "type": "module",

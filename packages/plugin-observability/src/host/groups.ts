@@ -20,6 +20,9 @@ export const FAILURE_TRACE_LIMIT = 8
 /** How many sessions one group's occurrence list carries. */
 export const FAILURE_SESSION_LIMIT = 20
 
+/** How many occurrence times the bounded strip carries, newest kept. */
+export const FAILURE_RECENT_LIMIT = 60
+
 /** The turn reasons the log records as a cut rather than a failure. */
 const CUT_KINDS: ReadonlySet<string> = new Set(['max-tokens', 'interrupted'])
 
@@ -103,12 +106,20 @@ export function classifyFailures(
   return failures
 }
 
-/** The group identity: one owner, one severity, one recorded error identity. */
-function groupKey(failure: ClassifiedFailure): string {
+/**
+ * The group identity: one owner, one severity, one recorded error identity.
+ * When the log recorded no identity at all, the tool name keeps different tools
+ * apart instead of merging them into one opaque unowned group.
+ */
+export function failureGroupKey(failure: ClassifiedFailure): string {
   const owner = failure.ownerId ?? 'unowned'
   const name = failure.record.errorName ?? ''
   const code = failure.record.errorCode ?? ''
-  return `${owner}\u0000${failure.severity}\u0000${name}\u0000${code}`
+  const fallback =
+    name === '' && code === '' && failure.severity === 'tool failure'
+      ? (failure.record.tool ?? '')
+      : ''
+  return `${owner}\u0000${failure.severity}\u0000${name}\u0000${code}\u0000${fallback}`
 }
 
 /** The timestamp order two records share. */
@@ -128,7 +139,7 @@ function excerptOf(
 }
 
 /** One trace event: metadata only, never the message or the arguments. */
-function traceEvent(record: TraceRecord): FailureTraceEvent {
+function traceEvent(record: TraceRecord, selected: boolean): FailureTraceEvent {
   return {
     time: record.time,
     eventType: record.eventType,
@@ -137,7 +148,9 @@ function traceEvent(record: TraceRecord): FailureTraceEvent {
     ...(record.tool === undefined ? {} : { tool: record.tool }),
     ...(record.callId === undefined ? {} : { callId: record.callId }),
     ...(record.command === undefined ? {} : { command: record.command }),
-    ...(record.failed === true ? { failed: true as const } : {}),
+    // Only the occurrence this group names carries the failure marker: a cut or
+    // an unowned failure around a tool result must still be marked as the event.
+    ...(selected ? { failed: true as const } : {}),
     ...(record.eventType === 'tool/result' && record.failed !== true ? { ok: true as const } : {}),
     ...(record.turnEnd === undefined ? {} : { turnEnd: record.turnEnd }),
     ...(record.turnEnd === 'completed' ? { ok: true as const } : {}),
@@ -168,7 +181,9 @@ function traceAround(
   const index = list.findIndex((record) => record.seq === failed.seq && record.time === failed.time)
   if (index === -1) return []
   const start = Math.max(0, Math.min(index - 3, list.length - FAILURE_TRACE_LIMIT))
-  return list.slice(start, start + FAILURE_TRACE_LIMIT).map(traceEvent)
+  return list
+    .slice(start, start + FAILURE_TRACE_LIMIT)
+    .map((record, offset) => traceEvent(record, start + offset === index))
 }
 
 /** One occurrence as the detail renders it, after a last redaction and bound. */
@@ -191,6 +206,7 @@ function occurrence(
     ...(record.tool === undefined ? {} : { tool: record.tool }),
     ...(record.callId === undefined ? {} : { callId: record.callId }),
     ...(record.durationMs === undefined ? {} : { durationMs: record.durationMs }),
+    ...(record.turnEnd === undefined ? {} : { turnEnd: record.turnEnd }),
     recovered: failure.recovered,
     ...(message.text === undefined ? {} : { message: message.text }),
     ...(argumentsExcerpt.text === undefined ? {} : { argumentsExcerpt: argumentsExcerpt.text }),
@@ -214,6 +230,7 @@ interface Accrual {
   lastSeen: number
   latest: ClassifiedFailure
   readonly sessions: Map<string, { events: number; lastSeen: number }>
+  readonly times: number[]
 }
 
 export interface FailureGroupResult {
@@ -237,11 +254,24 @@ export function buildFailureGroups(
   const limit = options.limit ?? FAILURE_GROUP_LIMIT
   const accruals = new Map<string, Accrual>()
   const sessions = new Set<string>()
+  const ownedSessions = new Set<string>()
+  let ownedEvents = 0
   let unownedEvents = 0
+  let unownedUnrecoveredEvents = 0
   for (const failure of failures) {
-    sessions.add(failure.record.sessionId)
-    if (failure.ownerId === undefined) unownedEvents += 1
-    const key = groupKey(failure)
+    const sessionId = failure.record.sessionId
+    sessions.add(sessionId)
+    const cut = failure.severity === 'turn cut'
+    if (failure.ownerId === undefined) {
+      if (!cut) {
+        unownedEvents += 1
+        if (!failure.recovered) unownedUnrecoveredEvents += 1
+      }
+    } else {
+      ownedEvents += 1
+      ownedSessions.add(sessionId)
+    }
+    const key = failureGroupKey(failure)
     let accrual = accruals.get(key)
     if (accrual === undefined) {
       accrual = {
@@ -253,6 +283,7 @@ export function buildFailureGroups(
         lastSeen: failure.record.time,
         latest: failure,
         sessions: new Map(),
+        times: [],
       }
       accruals.set(key, accrual)
     }
@@ -261,9 +292,10 @@ export function buildFailureGroups(
     if (failure.record.time < accrual.firstSeen) accrual.firstSeen = failure.record.time
     if (before(failure.record, accrual.latest.record) > 0) accrual.latest = failure
     if (failure.record.time > accrual.lastSeen) accrual.lastSeen = failure.record.time
-    const session = accrual.sessions.get(failure.record.sessionId)
+    accrual.times.push(failure.record.time)
+    const session = accrual.sessions.get(sessionId)
     if (session === undefined) {
-      accrual.sessions.set(failure.record.sessionId, { events: 1, lastSeen: failure.record.time })
+      accrual.sessions.set(sessionId, { events: 1, lastSeen: failure.record.time })
     } else {
       session.events += 1
       if (failure.record.time > session.lastSeen) session.lastSeen = failure.record.time
@@ -307,6 +339,7 @@ export function buildFailureGroups(
       lastSeen: accrual.lastSeen,
       latest,
       sessionList,
+      recent: [...accrual.times].sort((left, right) => left - right).slice(-FAILURE_RECENT_LIMIT),
     }
   })
   return {
@@ -316,6 +349,9 @@ export function buildFailureGroups(
       sessions: sessions.size,
       fullyRecovered: sorted.filter((accrual) => accrual.recovered === accrual.events).length,
       unownedEvents,
+      unownedUnrecoveredEvents,
+      ownedSessions: ownedSessions.size,
+      ownedEvents,
     },
   }
 }

@@ -1,5 +1,5 @@
 import type { RowAggregate } from './aggregate.js';
-import type { ClassifiedFailure } from './groups.js';
+import { type ClassifiedFailure } from './groups.js';
 import type { TraceRecord } from './records.js';
 import type { PluginListStatus, PluginRow } from './report.js';
 import type { Row } from './rows.js';
@@ -22,9 +22,13 @@ export type InstalledPluginRead = {
 /**
  * Read the installed plugin set through whatever shape the optional service
  * offers. A missing, throwing, or unreadable service is unavailable, never an
- * empty set: the view must not infer that plugins are absent.
+ * empty set: the view must not infer that plugins are absent. Entries whose
+ * shape is recognized but which name no shipped plugin are non-matching, not
+ * unknown, so an empty installed list stays available.
  */
 export declare function installedPlugins(service: unknown): InstalledPluginRead;
+/** The handles a signal row observes: tools, commands, event types, sources. */
+export declare function observedHandles(row: Row): string[];
 /**
  * Join the configured rows to the installed plugin set and to the classified
  * failures. Each failure belongs to at most one row, so overlapping rows never

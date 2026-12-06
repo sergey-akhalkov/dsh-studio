@@ -43,7 +43,11 @@ export function PluginStatusPill({ row, t }: { row: PluginRow; t: Translate }): 
   )
 }
 
-/** The Plugins tab's verdict: a union of explicit conditions, never a count alone. */
+/**
+ * The Plugins tab's verdict. It reads whole-window totals, unrecovered counts,
+ * and guidance readiness; a recovered failure or a turn cut never makes the tab
+ * look unhealthy.
+ */
 export function PluginsVerdict({
   report,
   t,
@@ -54,32 +58,33 @@ export function PluginsVerdict({
   onOpenErrors: (pluginId?: string) => void
 }): ReactNode {
   const plugins = report.plugins.filter((row) => row.group === 'plugin')
-  const errors = plugins.filter((row) => row.status === 'error')
+  const failing = plugins.filter((row) => row.unrecoveredErrors > 0)
   const notLoaded = plugins.filter((row) => row.status === 'not loaded')
-  const totalErrors = plugins.reduce((sum, row) => sum + row.errors, 0)
-  const errorSessions = report.failureGroups
-    .filter((group) => group.ownerId !== undefined)
-    .reduce((sessions, group) => sessions + group.sessions, 0)
-  const unowned = report.failureGroupTotals.unownedEvents
-  const attention = errors.length > 0 || notLoaded.length > 0 || unowned > 0
+  const notMounted = report.plugins.filter(
+    (row) => row.group === 'guidance' && row.readiness === 'not mounted',
+  )
+  const totals = report.failureGroupTotals
+  const unownedUnrecovered = totals.unownedUnrecoveredEvents
+  const attention =
+    failing.length > 0 || notLoaded.length > 0 || notMounted.length > 0 || unownedUnrecovered > 0
   return (
     <section className="dsh-obs-verdict" role="status" data-tone={attention ? 'attention' : 'ok'}>
       <span className="dsh-obs-dot" aria-hidden="true" />
       {attention ? (
         <>
           <strong>
-            {errors.length === 0
-              ? t('plugins.verdict.noPluginErrors')
-              : counted(
-                  errors.length,
+            {failing.length > 0
+              ? counted(
+                  failing.length,
                   t('plugins.verdict.pluginHasErrors'),
                   t('plugins.verdict.pluginsHaveErrors'),
-                )}
+                )
+              : t('plugins.verdict.attention')}
           </strong>
-          {totalErrors === 0 ? null : (
+          {totals.ownedEvents === 0 ? null : (
             <>
               <span className="dsh-obs-sep">·</span>
-              <span>{`${counted(totalErrors, t('plugins.verdict.error'), t('plugins.verdict.errors'))} ${t('plugins.verdict.in')} ${counted(errorSessions, t('plugins.verdict.session'))}`}</span>
+              <span>{`${counted(totals.ownedEvents, t('plugins.verdict.error'), t('plugins.verdict.errors'))} ${t('plugins.verdict.in')} ${counted(totals.ownedSessions, t('plugins.verdict.session'), t('plugins.verdict.sessions'))}`}</span>
             </>
           )}
           {notLoaded.length === 0 ? null : (
@@ -94,15 +99,27 @@ export function PluginsVerdict({
               </span>
             </>
           )}
+          {notMounted.length === 0 ? null : (
+            <>
+              <span className="dsh-obs-sep">·</span>
+              <span>
+                {counted(
+                  notMounted.length,
+                  t('plugins.verdict.notMounted'),
+                  t('plugins.verdict.notMountedPlural'),
+                )}
+              </span>
+            </>
+          )}
         </>
       ) : (
         <strong>{t('plugins.verdict.calm')}</strong>
       )}
-      {unowned === 0 ? null : (
+      {unownedUnrecovered > 0 ? (
         <button type="button" className="dsh-obs-link" onClick={() => onOpenErrors()}>
-          {`${String(unowned)} ${t('plugins.verdict.unowned')} →`}
+          {`${String(unownedUnrecovered)} ${t('plugins.verdict.unowned')} →`}
         </button>
-      )}
+      ) : null}
     </section>
   )
 }
@@ -123,12 +140,14 @@ function groupsOf(report: Report, row: PluginRow): FailureGroup[] {
 export function GroupRow({
   group,
   t,
+  now,
   expanded,
   onToggle,
   actions,
 }: {
   group: FailureGroup
   t: Translate
+  now: number
   expanded: boolean
   onToggle: () => void
   actions: GroupActionProps
@@ -160,7 +179,7 @@ export function GroupRow({
           <small>{t('plugins.group.recovered')}</small>
         </span>
         <span className="dsh-obs-c dsh-obs-hidable">
-          {formatAge(group.lastSeen, Date.now(), t)}
+          {formatAge(group.lastSeen, now, t)}
           <small>{t('plugins.group.lastSeen')}</small>
         </span>
       </button>
@@ -179,27 +198,28 @@ export function PluginDetail({
   row,
   report,
   t,
+  now,
   actions,
   onOpenErrors,
 }: {
   row: PluginRow
   report: Report
   t: Translate
+  now: number
   actions: GroupActionProps
   onOpenErrors: (pluginId?: string) => void
 }): ReactNode {
   const groups = groupsOf(report, row)
   const [selected, setSelected] = useState<string | undefined>(groups[0]?.id)
-  const errors = groups.reduce((sum, group) => sum + group.events, 0)
-  const recovered = groups.reduce((sum, group) => sum + group.recovered, 0)
-  const sessions = groups.reduce((sum, group) => sum + group.sessions, 0)
+  const totalGroups = row.groups
+  const capped = totalGroups > groups.length
   return (
     <div className="dsh-obs-detail-in">
       <div className="dsh-obs-detail-head">
         <h3>{row.label}</h3>
         <PluginStatusPill row={row} t={t} />
         <span className="dsh-obs-muted">
-          {`${counted(errors, t('plugins.group.event'), t('plugins.group.events'))} ${t('plugins.detail.in')} ${counted(sessions, t('plugins.group.session'), t('plugins.group.sessions'))} · ${String(recovered)} ${t('plugins.detail.of')} ${String(errors)} ${t('plugins.detail.recovered')}`}
+          {`${counted(row.errors, t('plugins.group.event'), t('plugins.group.events'))} ${t('plugins.detail.in')} ${counted(row.sessions, t('plugins.group.session'), t('plugins.group.sessions'))} · ${String(row.unrecoveredErrors)} ${t('plugins.detail.unrecovered')}`}
         </span>
         {row.errors === 0 ? null : (
           <button type="button" className="dsh-obs-link" onClick={() => onOpenErrors(row.id)}>
@@ -213,11 +233,17 @@ export function PluginDetail({
         {row.trigger === undefined ? '' : ` · ${t('plugins.detail.trigger')}: ${row.trigger}`}
       </p>
       <div className="dsh-obs-section-line">
-        <h4>{`${t('plugins.detail.groups')} (${String(groups.length)})`}</h4>
+        <h4>
+          {capped
+            ? `${t('plugins.detail.groups')} (${String(groups.length)} ${t('plugins.detail.of')} ${String(totalGroups)})`
+            : `${t('plugins.detail.groups')} (${String(groups.length)})`}
+        </h4>
         <span className="dsh-obs-muted">{t('plugins.detail.groupHint')}</span>
       </div>
       {groups.length === 0 ? (
-        <p className="dsh-obs-muted">{t('plugins.detail.noGroups')}</p>
+        <p className="dsh-obs-muted">
+          {row.errors > 0 ? t('plugins.detail.groupsCapped') : t('plugins.detail.noGroups')}
+        </p>
       ) : (
         <div className="dsh-obs-groups">
           {groups.map((group) => (
@@ -225,6 +251,7 @@ export function PluginDetail({
               key={group.id}
               group={group}
               t={t}
+              now={now}
               expanded={selected === group.id}
               onToggle={() => setSelected(selected === group.id ? undefined : group.id)}
               actions={actions}
@@ -401,6 +428,7 @@ function RowFragment({
               row={row}
               report={report}
               t={t}
+              now={now}
               actions={actions}
               onOpenErrors={onOpenErrors}
             />
@@ -408,6 +436,36 @@ function RowFragment({
         </tr>
       ) : null}
     </>
+  )
+}
+
+/** Silent rows stay after the observed table, collapsed, with their triggers. */
+function SilentRows({
+  rows,
+  t,
+  now,
+}: {
+  rows: readonly PluginRow[]
+  t: Translate
+  now: number
+}): ReactNode {
+  if (rows.length === 0) return null
+  return (
+    <details className="dsh-obs-silent-group">
+      <summary>{`${t('plugins.silent.title')} · ${String(rows.length)}`}</summary>
+      <ul>
+        {rows.map((row) => (
+          <li key={row.id}>
+            <span className="dsh-obs-name">{row.label}</span>
+            <PluginStatusPill row={row} t={t} />
+            <span className="dsh-obs-muted">{row.trigger ?? row.note}</span>
+            <span className="dsh-obs-muted">
+              {row.lastActivity === undefined ? '—' : formatAge(row.lastActivity, now, t)}
+            </span>
+          </li>
+        ))}
+      </ul>
+    </details>
   )
 }
 
@@ -440,12 +498,14 @@ export function PluginsView({
       left.label.localeCompare(right.label),
   )
   const text = search.trim().toLowerCase()
-  const matches = (row: PluginRow): boolean => {
-    if (filter !== 'all' && row.status !== filter) return false
-    if (text === '') return true
-    return `${row.label} ${row.tools.join(' ')} ${row.note}`.toLowerCase().includes(text)
-  }
-  const visible = sorted.filter(matches)
+  const matchesText = (row: PluginRow): boolean =>
+    text === '' || `${row.label} ${row.tools.join(' ')} ${row.note}`.toLowerCase().includes(text)
+  const matchesFilter = (row: PluginRow): boolean => filter === 'all' || row.status === filter
+  const visible = sorted.filter((row) => matchesFilter(row) && matchesText(row))
+  const silentRows = sorted.filter(
+    (row) => row.status === 'silent' && matchesText(row) && filter === 'all',
+  )
+  const tableRows = filter === 'all' ? visible.filter((row) => row.status !== 'silent') : visible
   const count = (value: StatusFilter): number =>
     sorted.filter((row) => value === 'all' || row.status === value).length
   const unownedGroups = report.failureGroups.filter((group) => group.ownerId === undefined)
@@ -474,7 +534,7 @@ export function PluginsView({
           <button
             key={value}
             type="button"
-            className="dsh-obs-chip"
+            className="dsh-obs-fchip"
             aria-pressed={filter === value}
             onClick={() => setFilter(value)}
           >
@@ -486,20 +546,23 @@ export function PluginsView({
       </div>
       {sorted.length === 0 ? (
         <p className="dsh-obs-empty">{t('plugins.empty')}</p>
-      ) : visible.length === 0 ? (
+      ) : tableRows.length === 0 && silentRows.length === 0 ? (
         <p className="dsh-obs-empty">{t('plugins.filteredEmpty')}</p>
       ) : (
-        <PluginTable
-          report={report}
-          rows={visible}
-          t={t}
-          now={now}
-          {...(expanded === undefined ? {} : { expandedId: expanded })}
-          onToggleRow={(id) => setExpanded(expanded === id ? undefined : id)}
-          onOpenErrors={onOpenErrors}
-          actions={actions}
-        />
+        tableRows.length > 0 && (
+          <PluginTable
+            report={report}
+            rows={tableRows}
+            t={t}
+            now={now}
+            {...(expanded === undefined ? {} : { expandedId: expanded })}
+            onToggleRow={(id) => setExpanded(expanded === id ? undefined : id)}
+            onOpenErrors={onOpenErrors}
+            actions={actions}
+          />
+        )
       )}
+      <SilentRows rows={silentRows} t={t} now={now} />
       {guidance.length > 0 ? (
         <section className="dsh-obs-foot-card" aria-label={t('plugins.guidance.title')}>
           <div className="dsh-obs-foot-head">
@@ -509,7 +572,7 @@ export function PluginsView({
           <div className="dsh-obs-tags">
             {guidance.map((row) => (
               <span key={row.id} className="dsh-obs-tag" data-readiness={row.readiness}>
-                {`${row.label} · ${row.readiness === undefined ? t('status.guidance') : t(READINESS_KEYS[row.readiness] ?? 'status.guidance')}`}
+                {`${row.label} · ${row.readiness === undefined ? t('status.guidance') : t(READINESS_KEYS[row.readiness] ?? 'status.guidance')}${row.installed === false ? ` · ${t('status.notInstalled')}` : ''}`}
               </span>
             ))}
           </div>
@@ -527,14 +590,14 @@ export function PluginsView({
           <div className="dsh-obs-tags">
             {notInstrumented.map((row) => (
               <span key={row.id} className="dsh-obs-tag">
-                {row.label}
+                {`${row.label} · ${t('status.notInstrumented')}`}
               </span>
             ))}
           </div>
           <p>{t('plugins.notInstrumented.note')}</p>
         </section>
       )}
-      {unownedGroups.length === 0 ? null : (
+      {report.failureGroupTotals.unownedEvents === 0 ? null : (
         <section className="dsh-obs-foot-card" aria-label={t('plugins.unowned.title')}>
           <div className="dsh-obs-foot-head">
             <h3>{`${t('plugins.unowned.title')} · ${String(report.failureGroupTotals.unownedEvents)}`}</h3>
@@ -543,10 +606,12 @@ export function PluginsView({
             </button>
           </div>
           <p>
-            {unownedGroups
-              .slice(0, 3)
-              .map((group) => `${groupTitle(group, t)} ${String(group.events)}`)
-              .join(' · ')}
+            {unownedGroups.length === 0
+              ? t('plugins.unowned.beyondCap')
+              : unownedGroups
+                  .slice(0, 3)
+                  .map((group) => `${groupTitle(group, t)} ${String(group.events)}`)
+                  .join(' · ')}
           </p>
         </section>
       )}

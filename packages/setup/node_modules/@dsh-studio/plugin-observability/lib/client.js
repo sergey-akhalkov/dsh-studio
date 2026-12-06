@@ -46,9 +46,11 @@ window.__ModuleLoader__.load({
       MAX_FIX_PROMPT_CHARS: () => MAX_FIX_PROMPT_CHARS,
       MAX_FIX_PROMPT_ENTRIES: () => MAX_FIX_PROMPT_ENTRIES,
       MIN_EPISODES: () => MIN_EPISODES,
+      OCCURRENCE_BUCKETS: () => OCCURRENCE_BUCKETS,
       ObservabilityPanel: () => ObservabilityPanel,
       ObservabilityView: () => ObservabilityView,
       OccurrenceBlock: () => OccurrenceBlock,
+      OccurrenceStrip: () => OccurrenceStrip,
       OutcomeTiles: () => OutcomeTiles,
       OverviewView: () => OverviewView,
       PLUGINS_PANEL_ID: () => PLUGINS_PANEL_ID,
@@ -306,6 +308,8 @@ window.__ModuleLoader__.load({
       hideMessage = false
     }) {
       const latest = group.latest;
+      const toolFailure = group.severity === "tool failure";
+      const cut = group.severity === "turn cut";
       return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "dsh-obs-occ", children: [
         latest.message === void 0 || hideMessage ? null : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "dsh-obs-msg", children: latest.message }),
         /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("dl", { className: "dsh-obs-facts", children: [
@@ -325,8 +329,8 @@ window.__ModuleLoader__.load({
             ] })
           ] }),
           /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { children: [
-            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dt", { children: latest.tool === void 0 ? t("detail.source") : t("detail.tool") }),
-            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dd", { children: latest.tool === void 0 ? "turn/end" : latest.tool })
+            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dt", { children: toolFailure ? t("detail.tool") : t("detail.source") }),
+            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dd", { children: toolFailure ? latest.tool ?? t("detail.unknownTool") : "turn/end" })
           ] }),
           /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { children: [
             /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dt", { children: t("detail.call") }),
@@ -361,7 +365,7 @@ window.__ModuleLoader__.load({
           ] }),
           /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TraceList, { events: latest.trace, t })
         ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "dsh-obs-note", children: latest.tool === void 0 ? t("detail.stackNoteProvider") : t("detail.stackNote") })
+        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "dsh-obs-note", children: toolFailure ? t("detail.stackNote") : cut ? `${t("detail.stopNote")} ${latest.turnEnd ?? t("detail.unknownReason")}` : t("detail.stackNoteProvider") })
       ] });
     }
     function groupCopyText(group, t) {
@@ -418,6 +422,7 @@ window.__ModuleLoader__.load({
     // packages/plugin-observability/src/client/errors.tsx
     var import_react2 = require("react");
     var import_jsx_runtime2 = require("react/jsx-runtime");
+    var OCCURRENCE_BUCKETS = 12;
     function ErrorsVerdict({
       report,
       t,
@@ -432,6 +437,39 @@ window.__ModuleLoader__.load({
         /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { className: "dsh-obs-sep", children: "\xB7" }),
         /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { children: `${String(report.failureGroupTotals.fullyRecovered)} ${t("errors.verdict.of")} ${String(groupCount)} ${t("errors.verdict.recovered")}` }),
         /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("button", { type: "button", className: "dsh-obs-link", onClick: onOpenPlugins, children: t("errors.verdict.back") })
+      ] });
+    }
+    function OccurrenceStrip({
+      group,
+      t,
+      now
+    }) {
+      if (group.recent.length === 0) return null;
+      const from = group.firstSeen;
+      const to = Math.max(group.lastSeen, from + 1);
+      const width = Math.max(1, to - from);
+      const counts = new Array(OCCURRENCE_BUCKETS).fill(0);
+      for (const time of group.recent) {
+        const index = Math.min(
+          OCCURRENCE_BUCKETS - 1,
+          Math.max(0, Math.floor((time - from) / width * OCCURRENCE_BUCKETS))
+        );
+        counts[index] = (counts[index] ?? 0) + 1;
+      }
+      const max = Math.max(1, ...counts);
+      return /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: "dsh-obs-strip", role: "img", "aria-label": t("errors.detail.strip"), children: [
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { className: "dsh-obs-strip-bars", "aria-hidden": "true", children: counts.map((count, index) => /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+          "i",
+          {
+            "data-count": count,
+            style: { height: `${String(Math.max(2, Math.round(count / max * 30)))}px` }
+          },
+          `${String(index)}:${String(count)}`
+        )) }),
+        /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("span", { className: "dsh-obs-axis", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { children: formatAge(from, now, t) }),
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { children: t("time.now") })
+        ] })
       ] });
     }
     function ExceptionRow({
@@ -472,6 +510,7 @@ window.__ModuleLoader__.load({
             ] }) }),
             /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("td", { className: "dsh-obs-num", children: group.events }),
             /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("td", { className: "dsh-obs-num", children: group.sessions }),
+            /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("td", { className: "dsh-obs-num", children: `${String(group.recovered)} / ${String(group.events)}` }),
             /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("td", { className: "dsh-obs-num dsh-obs-last", children: formatAge(group.lastSeen, now, t) })
           ]
         }
@@ -512,8 +551,10 @@ window.__ModuleLoader__.load({
               " ",
               t("errors.detail.recovered")
             ] }),
-            /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { children: `${t("errors.detail.firstSeen")} ${formatAge(group.firstSeen, now, t)}` })
+            /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { children: `${t("errors.detail.firstSeen")} ${formatAge(group.firstSeen, now, t)}` }),
+            /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { children: `${t("errors.detail.lastSeen")} ${formatAge(group.lastSeen, now, t)}` })
           ] }),
+          /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(OccurrenceStrip, { group, t, now }),
           /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("section", { className: "dsh-obs-sec", children: [
             /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("h4", { children: t("errors.detail.occurrence") }),
             /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(OccurrenceBlock, { group, t, hideMessage: true })
@@ -522,7 +563,7 @@ window.__ModuleLoader__.load({
             /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("h4", { children: t("errors.detail.sessionsHeader") }),
             /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("ul", { className: "dsh-obs-also", children: group.sessionList.map((session) => /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("li", { children: [
               /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { children: session.sessionTitle ?? session.sessionId.slice(0, 8) }),
-              /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { className: "dsh-obs-muted", children: `${counted(session.events, t("errors.detail.event"), t("errors.detail.events"))} \xB7 ${formatAge(session.lastSeen, group.lastSeen, t)}` })
+              /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { className: "dsh-obs-muted", children: `${counted(session.events, t("errors.detail.event"), t("errors.detail.events"))} \xB7 ${formatAge(session.lastSeen, now, t)}` })
             ] }, session.sessionId)) })
           ] })
         ] })
@@ -550,6 +591,9 @@ window.__ModuleLoader__.load({
         if (group.ownerId !== void 0 && group.ownerLabel !== void 0) {
           owners.set(group.ownerId, group.ownerLabel);
         }
+      }
+      for (const row of report.plugins) {
+        if (row.group === "plugin" && row.errors > 0) owners.set(row.id, row.label);
       }
       const ownerOptions = [...owners.entries()].sort(
         ([, left], [, right]) => left.localeCompare(right)
@@ -611,7 +655,7 @@ window.__ModuleLoader__.load({
             "button",
             {
               type: "button",
-              className: "dsh-obs-chip",
+              className: "dsh-obs-fchip",
               "aria-pressed": scope === value,
               onClick: () => setScope(value),
               children: [
@@ -625,7 +669,7 @@ window.__ModuleLoader__.load({
             "button",
             {
               type: "button",
-              className: "dsh-obs-chip",
+              className: "dsh-obs-fchip",
               "aria-pressed": cutsOnly,
               onClick: () => setCutsOnly(!cutsOnly),
               children: t("errors.filter.cuts")
@@ -641,6 +685,7 @@ window.__ModuleLoader__.load({
               /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("th", { scope: "col", children: t("errors.column.plugin") }),
               /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("th", { scope: "col", className: "dsh-obs-num", children: t("errors.column.events") }),
               /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("th", { scope: "col", className: "dsh-obs-num", children: t("errors.column.sessions") }),
+              /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("th", { scope: "col", className: "dsh-obs-num", children: t("errors.column.recovered") }),
               /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("th", { scope: "col", className: "dsh-obs-num", children: t("errors.column.lastSeen") })
             ] }) }),
             /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("tbody", { id: "dsh-obs-issue-rows", children: visible.map((group) => /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
@@ -2237,23 +2282,25 @@ window.__ModuleLoader__.load({
       onOpenErrors
     }) {
       const plugins = report.plugins.filter((row) => row.group === "plugin");
-      const errors = plugins.filter((row) => row.status === "error");
+      const failing = plugins.filter((row) => row.unrecoveredErrors > 0);
       const notLoaded = plugins.filter((row) => row.status === "not loaded");
-      const totalErrors = plugins.reduce((sum, row) => sum + row.errors, 0);
-      const errorSessions = report.failureGroups.filter((group) => group.ownerId !== void 0).reduce((sessions, group) => sessions + group.sessions, 0);
-      const unowned = report.failureGroupTotals.unownedEvents;
-      const attention = errors.length > 0 || notLoaded.length > 0 || unowned > 0;
+      const notMounted = report.plugins.filter(
+        (row) => row.group === "guidance" && row.readiness === "not mounted"
+      );
+      const totals = report.failureGroupTotals;
+      const unownedUnrecovered = totals.unownedUnrecoveredEvents;
+      const attention = failing.length > 0 || notLoaded.length > 0 || notMounted.length > 0 || unownedUnrecovered > 0;
       return /* @__PURE__ */ (0, import_jsx_runtime4.jsxs)("section", { className: "dsh-obs-verdict", role: "status", "data-tone": attention ? "attention" : "ok", children: [
         /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("span", { className: "dsh-obs-dot", "aria-hidden": "true" }),
         attention ? /* @__PURE__ */ (0, import_jsx_runtime4.jsxs)(import_jsx_runtime4.Fragment, { children: [
-          /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("strong", { children: errors.length === 0 ? t("plugins.verdict.noPluginErrors") : counted(
-            errors.length,
+          /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("strong", { children: failing.length > 0 ? counted(
+            failing.length,
             t("plugins.verdict.pluginHasErrors"),
             t("plugins.verdict.pluginsHaveErrors")
-          ) }),
-          totalErrors === 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime4.jsxs)(import_jsx_runtime4.Fragment, { children: [
+          ) : t("plugins.verdict.attention") }),
+          totals.ownedEvents === 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime4.jsxs)(import_jsx_runtime4.Fragment, { children: [
             /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("span", { className: "dsh-obs-sep", children: "\xB7" }),
-            /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("span", { children: `${counted(totalErrors, t("plugins.verdict.error"), t("plugins.verdict.errors"))} ${t("plugins.verdict.in")} ${counted(errorSessions, t("plugins.verdict.session"))}` })
+            /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("span", { children: `${counted(totals.ownedEvents, t("plugins.verdict.error"), t("plugins.verdict.errors"))} ${t("plugins.verdict.in")} ${counted(totals.ownedSessions, t("plugins.verdict.session"), t("plugins.verdict.sessions"))}` })
           ] }),
           notLoaded.length === 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime4.jsxs)(import_jsx_runtime4.Fragment, { children: [
             /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("span", { className: "dsh-obs-sep", children: "\xB7" }),
@@ -2262,9 +2309,17 @@ window.__ModuleLoader__.load({
               t("plugins.verdict.missingTool"),
               t("plugins.verdict.missingTools")
             ) })
+          ] }),
+          notMounted.length === 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime4.jsxs)(import_jsx_runtime4.Fragment, { children: [
+            /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("span", { className: "dsh-obs-sep", children: "\xB7" }),
+            /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("span", { children: counted(
+              notMounted.length,
+              t("plugins.verdict.notMounted"),
+              t("plugins.verdict.notMountedPlural")
+            ) })
           ] })
         ] }) : /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("strong", { children: t("plugins.verdict.calm") }),
-        unowned === 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("button", { type: "button", className: "dsh-obs-link", onClick: () => onOpenErrors(), children: `${String(unowned)} ${t("plugins.verdict.unowned")} \u2192` })
+        unownedUnrecovered > 0 ? /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("button", { type: "button", className: "dsh-obs-link", onClick: () => onOpenErrors(), children: `${String(unownedUnrecovered)} ${t("plugins.verdict.unowned")} \u2192` }) : null
       ] });
     }
     function statusRank(row) {
@@ -2279,6 +2334,7 @@ window.__ModuleLoader__.load({
     function GroupRow({
       group,
       t,
+      now,
       expanded,
       onToggle,
       actions
@@ -2311,7 +2367,7 @@ window.__ModuleLoader__.load({
                 /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("small", { children: t("plugins.group.recovered") })
               ] }),
               /* @__PURE__ */ (0, import_jsx_runtime4.jsxs)("span", { className: "dsh-obs-c dsh-obs-hidable", children: [
-                formatAge(group.lastSeen, Date.now(), t),
+                formatAge(group.lastSeen, now, t),
                 /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("small", { children: t("plugins.group.lastSeen") })
               ] })
             ]
@@ -2327,19 +2383,19 @@ window.__ModuleLoader__.load({
       row,
       report,
       t,
+      now,
       actions,
       onOpenErrors
     }) {
       const groups = groupsOf(report, row);
       const [selected, setSelected] = (0, import_react3.useState)(groups[0]?.id);
-      const errors = groups.reduce((sum, group) => sum + group.events, 0);
-      const recovered = groups.reduce((sum, group) => sum + group.recovered, 0);
-      const sessions = groups.reduce((sum, group) => sum + group.sessions, 0);
+      const totalGroups = row.groups;
+      const capped = totalGroups > groups.length;
       return /* @__PURE__ */ (0, import_jsx_runtime4.jsxs)("div", { className: "dsh-obs-detail-in", children: [
         /* @__PURE__ */ (0, import_jsx_runtime4.jsxs)("div", { className: "dsh-obs-detail-head", children: [
           /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("h3", { children: row.label }),
           /* @__PURE__ */ (0, import_jsx_runtime4.jsx)(PluginStatusPill, { row, t }),
-          /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("span", { className: "dsh-obs-muted", children: `${counted(errors, t("plugins.group.event"), t("plugins.group.events"))} ${t("plugins.detail.in")} ${counted(sessions, t("plugins.group.session"), t("plugins.group.sessions"))} \xB7 ${String(recovered)} ${t("plugins.detail.of")} ${String(errors)} ${t("plugins.detail.recovered")}` }),
+          /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("span", { className: "dsh-obs-muted", children: `${counted(row.errors, t("plugins.group.event"), t("plugins.group.events"))} ${t("plugins.detail.in")} ${counted(row.sessions, t("plugins.group.session"), t("plugins.group.sessions"))} \xB7 ${String(row.unrecoveredErrors)} ${t("plugins.detail.unrecovered")}` }),
           row.errors === 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("button", { type: "button", className: "dsh-obs-link", onClick: () => onOpenErrors(row.id), children: t("plugins.detail.viewInErrors") })
         ] }),
         row.goal === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("p", { className: "dsh-obs-detail-goal", children: row.goal }),
@@ -2348,14 +2404,15 @@ window.__ModuleLoader__.load({
           row.trigger === void 0 ? "" : ` \xB7 ${t("plugins.detail.trigger")}: ${row.trigger}`
         ] }),
         /* @__PURE__ */ (0, import_jsx_runtime4.jsxs)("div", { className: "dsh-obs-section-line", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("h4", { children: `${t("plugins.detail.groups")} (${String(groups.length)})` }),
+          /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("h4", { children: capped ? `${t("plugins.detail.groups")} (${String(groups.length)} ${t("plugins.detail.of")} ${String(totalGroups)})` : `${t("plugins.detail.groups")} (${String(groups.length)})` }),
           /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("span", { className: "dsh-obs-muted", children: t("plugins.detail.groupHint") })
         ] }),
-        groups.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("p", { className: "dsh-obs-muted", children: t("plugins.detail.noGroups") }) : /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("div", { className: "dsh-obs-groups", children: groups.map((group) => /* @__PURE__ */ (0, import_jsx_runtime4.jsx)(
+        groups.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("p", { className: "dsh-obs-muted", children: row.errors > 0 ? t("plugins.detail.groupsCapped") : t("plugins.detail.noGroups") }) : /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("div", { className: "dsh-obs-groups", children: groups.map((group) => /* @__PURE__ */ (0, import_jsx_runtime4.jsx)(
           GroupRow,
           {
             group,
             t,
+            now,
             expanded: selected === group.id,
             onToggle: () => setSelected(selected === group.id ? void 0 : group.id),
             actions
@@ -2471,10 +2528,27 @@ window.__ModuleLoader__.load({
             row,
             report,
             t,
+            now,
             actions,
             onOpenErrors
           }
         ) }) }) : null
+      ] });
+    }
+    function SilentRows2({
+      rows,
+      t,
+      now
+    }) {
+      if (rows.length === 0) return null;
+      return /* @__PURE__ */ (0, import_jsx_runtime4.jsxs)("details", { className: "dsh-obs-silent-group", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("summary", { children: `${t("plugins.silent.title")} \xB7 ${String(rows.length)}` }),
+        /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("ul", { children: rows.map((row) => /* @__PURE__ */ (0, import_jsx_runtime4.jsxs)("li", { children: [
+          /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("span", { className: "dsh-obs-name", children: row.label }),
+          /* @__PURE__ */ (0, import_jsx_runtime4.jsx)(PluginStatusPill, { row, t }),
+          /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("span", { className: "dsh-obs-muted", children: row.trigger ?? row.note }),
+          /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("span", { className: "dsh-obs-muted", children: row.lastActivity === void 0 ? "\u2014" : formatAge(row.lastActivity, now, t) })
+        ] }, row.id)) })
       ] });
     }
     function PluginsView({
@@ -2495,12 +2569,13 @@ window.__ModuleLoader__.load({
         (left, right) => statusRank(left) - statusRank(right) || right.errors - left.errors || left.label.localeCompare(right.label)
       );
       const text = search.trim().toLowerCase();
-      const matches = (row) => {
-        if (filter !== "all" && row.status !== filter) return false;
-        if (text === "") return true;
-        return `${row.label} ${row.tools.join(" ")} ${row.note}`.toLowerCase().includes(text);
-      };
-      const visible = sorted.filter(matches);
+      const matchesText = (row) => text === "" || `${row.label} ${row.tools.join(" ")} ${row.note}`.toLowerCase().includes(text);
+      const matchesFilter = (row) => filter === "all" || row.status === filter;
+      const visible = sorted.filter((row) => matchesFilter(row) && matchesText(row));
+      const silentRows = sorted.filter(
+        (row) => row.status === "silent" && matchesText(row) && filter === "all"
+      );
+      const tableRows = filter === "all" ? visible.filter((row) => row.status !== "silent") : visible;
       const count = (value) => sorted.filter((row) => value === "all" || row.status === value).length;
       const unownedGroups = report.failureGroups.filter((group) => group.ownerId === void 0);
       return /* @__PURE__ */ (0, import_jsx_runtime4.jsxs)(import_jsx_runtime4.Fragment, { children: [
@@ -2528,7 +2603,7 @@ window.__ModuleLoader__.load({
             "button",
             {
               type: "button",
-              className: "dsh-obs-chip",
+              className: "dsh-obs-fchip",
               "aria-pressed": filter === value,
               onClick: () => setFilter(value),
               children: [
@@ -2540,11 +2615,11 @@ window.__ModuleLoader__.load({
           )),
           /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("span", { className: "dsh-obs-sort", children: t("plugins.sorted") })
         ] }),
-        sorted.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("p", { className: "dsh-obs-empty", children: t("plugins.empty") }) : visible.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("p", { className: "dsh-obs-empty", children: t("plugins.filteredEmpty") }) : /* @__PURE__ */ (0, import_jsx_runtime4.jsx)(
+        sorted.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("p", { className: "dsh-obs-empty", children: t("plugins.empty") }) : tableRows.length === 0 && silentRows.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("p", { className: "dsh-obs-empty", children: t("plugins.filteredEmpty") }) : tableRows.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime4.jsx)(
           PluginTable,
           {
             report,
-            rows: visible,
+            rows: tableRows,
             t,
             now,
             ...expanded === void 0 ? {} : { expandedId: expanded },
@@ -2553,12 +2628,13 @@ window.__ModuleLoader__.load({
             actions
           }
         ),
+        /* @__PURE__ */ (0, import_jsx_runtime4.jsx)(SilentRows2, { rows: silentRows, t, now }),
         guidance.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime4.jsxs)("section", { className: "dsh-obs-foot-card", "aria-label": t("plugins.guidance.title"), children: [
           /* @__PURE__ */ (0, import_jsx_runtime4.jsxs)("div", { className: "dsh-obs-foot-head", children: [
             /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("h3", { children: `${t("plugins.guidance.title")} \xB7 ${String(guidance.length)}` }),
             /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("span", { children: t("plugins.guidance.sub") })
           ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("div", { className: "dsh-obs-tags", children: guidance.map((row) => /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("span", { className: "dsh-obs-tag", "data-readiness": row.readiness, children: `${row.label} \xB7 ${row.readiness === void 0 ? t("status.guidance") : t(READINESS_KEYS[row.readiness] ?? "status.guidance")}` }, row.id)) }),
+          /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("div", { className: "dsh-obs-tags", children: guidance.map((row) => /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("span", { className: "dsh-obs-tag", "data-readiness": row.readiness, children: `${row.label} \xB7 ${row.readiness === void 0 ? t("status.guidance") : t(READINESS_KEYS[row.readiness] ?? "status.guidance")}${row.installed === false ? ` \xB7 ${t("status.notInstalled")}` : ""}` }, row.id)) }),
           /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("p", { children: t("plugins.guidance.note") })
         ] }) : null,
         report.pluginListStatus === "unavailable" ? /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("p", { className: "dsh-obs-foot-card dsh-obs-muted", children: t("plugins.unavailable") }) : /* @__PURE__ */ (0, import_jsx_runtime4.jsxs)("section", { className: "dsh-obs-foot-card", "aria-label": t("plugins.notInstrumented.title"), children: [
@@ -2566,15 +2642,15 @@ window.__ModuleLoader__.load({
             /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("h3", { children: `${t("plugins.notInstrumented.title")} \xB7 ${String(notInstrumented.length)}` }),
             /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("span", { children: t("plugins.notInstrumented.sub") })
           ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("div", { className: "dsh-obs-tags", children: notInstrumented.map((row) => /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("span", { className: "dsh-obs-tag", children: row.label }, row.id)) }),
+          /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("div", { className: "dsh-obs-tags", children: notInstrumented.map((row) => /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("span", { className: "dsh-obs-tag", children: `${row.label} \xB7 ${t("status.notInstrumented")}` }, row.id)) }),
           /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("p", { children: t("plugins.notInstrumented.note") })
         ] }),
-        unownedGroups.length === 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime4.jsxs)("section", { className: "dsh-obs-foot-card", "aria-label": t("plugins.unowned.title"), children: [
+        report.failureGroupTotals.unownedEvents === 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime4.jsxs)("section", { className: "dsh-obs-foot-card", "aria-label": t("plugins.unowned.title"), children: [
           /* @__PURE__ */ (0, import_jsx_runtime4.jsxs)("div", { className: "dsh-obs-foot-head", children: [
             /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("h3", { children: `${t("plugins.unowned.title")} \xB7 ${String(report.failureGroupTotals.unownedEvents)}` }),
             /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("button", { type: "button", className: "dsh-obs-link", onClick: () => onOpenErrors(), children: t("plugins.viewInErrors") })
           ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("p", { children: unownedGroups.slice(0, 3).map((group) => `${groupTitle(group, t)} ${String(group.events)}`).join(" \xB7 ") })
+          /* @__PURE__ */ (0, import_jsx_runtime4.jsx)("p", { children: unownedGroups.length === 0 ? t("plugins.unowned.beyondCap") : unownedGroups.slice(0, 3).map((group) => `${groupTitle(group, t)} ${String(group.events)}`).join(" \xB7 ") })
         ] })
       ] });
     }
@@ -2662,11 +2738,10 @@ window.__ModuleLoader__.load({
       "tokens.input": "Input",
       "tokens.output": "Output",
       "tokens.empty": "No tokens recorded in this scope.",
-      "section.attention": "Needs attention",
-      "section.active": "Active",
       "section.silent": "Silent",
-      "section.guidance": "Guidance only",
       "section.absence": "No traces in this period; absence is not evidence of a fault.",
+      "health.failure": "failure",
+      "health.failures": "failures",
       "card.never": "no traces",
       "failure.of": "of",
       "severity.turnFailure": "turn failure",
@@ -2871,8 +2946,10 @@ window.__ModuleLoader__.load({
       "range.all": "All",
       "window.sessions": "sessions",
       "window.observedOf": "observed of",
+      "window.observed": "observed",
       "window.installed": "installed",
       "tab.more": "More",
+      "tab.errors": "Errors",
       "status.notInstrumented": "not instrumented",
       "status.notInstalled": "not installed",
       "owner.unowned": "Not owned by a plugin",
@@ -2905,6 +2982,10 @@ window.__ModuleLoader__.load({
       "plugins.verdict.missingTool": "configured tool is missing",
       "plugins.verdict.missingTools": "configured tools are missing",
       "plugins.verdict.calm": "No plugin has an unrecovered error in this window.",
+      "plugins.verdict.attention": "Something needs attention",
+      "plugins.verdict.notMounted": "prompt contribution is not mounted",
+      "plugins.verdict.notMountedPlural": "prompt contributions are not mounted",
+      "plugins.verdict.sessions": "sessions",
       "plugins.verdict.unowned": "errors not owned by a plugin",
       "plugins.group.event": "event",
       "plugins.group.events": "events",
@@ -2922,6 +3003,9 @@ window.__ModuleLoader__.load({
       "plugins.detail.groups": "Exception groups",
       "plugins.detail.groupHint": "click a group to see its trace",
       "plugins.detail.noGroups": "No grouped exception in this window.",
+      "plugins.detail.groupsCapped": "These groups are beyond the rendered bound; the whole-window counts stay on the row.",
+      "plugins.detail.unrecovered": "unrecovered",
+      "plugins.silent.title": "Silent",
       "plugins.guidance.title": "Guidance plugins",
       "plugins.guidance.sub": "prompt-only, no tool calls to fail",
       "plugins.guidance.note": "A guidance plugin registers prompt text or skills, so it has no error rate. \u201CNot mounted\u201D means the declared section or skill is missing from the live registries.",
@@ -2929,6 +3013,7 @@ window.__ModuleLoader__.load({
       "plugins.notInstrumented.sub": "invisible to this view until a row maps them",
       "plugins.notInstrumented.note": "Their activity exists in session logs but cannot be attributed to them. A row is declarative config \u2014 adding one costs no code.",
       "plugins.unowned.title": "Not owned by a plugin",
+      "plugins.unowned.beyondCap": "Their groups are beyond the rendered bound; open Errors for the counts.",
       "plugins.viewInErrors": "View in Errors \u2192",
       "plugins.unavailable": "The installed plugin list is unavailable; only configured rows are shown. Missing plugins are not inferred.",
       "trace.failed": "failed",
@@ -2957,6 +3042,7 @@ window.__ModuleLoader__.load({
       "errors.column.plugin": "Plugin",
       "errors.column.events": "Events",
       "errors.column.sessions": "Sessions",
+      "errors.column.recovered": "Recovered",
       "errors.column.lastSeen": "Last seen",
       "errors.empty": "No failures in this range.",
       "errors.filteredEmpty": "Nothing matches these filters.",
@@ -2966,6 +3052,8 @@ window.__ModuleLoader__.load({
       "errors.detail.sessions": "sessions",
       "errors.detail.recovered": "recovered",
       "errors.detail.firstSeen": "first seen",
+      "errors.detail.lastSeen": "last seen",
+      "errors.detail.strip": "Occurrences in this group over time",
       "errors.detail.occurrence": "Latest occurrence",
       "errors.detail.sessionsHeader": "Sessions in this group",
       "errors.detail.selected": "Selected exception",
@@ -2981,6 +3069,9 @@ window.__ModuleLoader__.load({
       "detail.recoveredNo": "no",
       "detail.owner": "Owner",
       "detail.stack": "Stack",
+      "detail.unknownTool": "unknown tool",
+      "detail.unknownReason": "unknown",
+      "detail.stopNote": "The turn stopped without completing; the recorded stop reason is",
       "detail.stackNotRecorded": "not recorded for tool failures",
       "detail.message": "Message",
       "detail.args": "Arguments \xB7 excerpt",
@@ -3029,8 +3120,8 @@ window.__ModuleLoader__.load({
       const observed = report.plugins.filter(
         (row) => row.group === "plugin" || row.group === "guidance"
       ).length;
-      const installed = report.plugins.filter((row) => row.installed !== false).length;
-      return /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("span", { className: "dsh-obs-window", children: `${report.totals.sessions} ${t("window.sessions")} \xB7 ${report.totals.records} ${t("window.events")} \xB7 ${observed} ${t("window.observedOf")} ${installed} ${t("window.installed")}` });
+      const installed = report.pluginListStatus === "available" ? `${observed} ${t("window.observedOf")} ${String(report.plugins.filter((row) => row.installed === true).length)} ${t("window.installed")}` : `${observed} ${t("window.observed")}`;
+      return /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("span", { className: "dsh-obs-window", children: `${report.totals.sessions} ${t("window.sessions")} \xB7 ${report.totals.records} ${t("window.events")} \xB7 ${installed}` });
     }
     var TAB_KEYS = { plugins: "tab.plugins", errors: "tab.errors" };
     function TabBar({
@@ -3065,7 +3156,7 @@ window.__ModuleLoader__.load({
             className: "dsh-obs-tab",
             "aria-selected": legacy === void 0 && tab === value,
             "aria-controls": value === "plugins" ? PLUGINS_PANEL_ID : ERRORS_PANEL_ID,
-            tabIndex: legacy === void 0 && tab === value ? 0 : -1,
+            tabIndex: tab === value ? 0 : -1,
             onClick: () => onTab(value),
             onKeyDown: (event) => onKeyDown(event, index),
             children: t(TAB_KEYS[value])
@@ -3120,6 +3211,7 @@ window.__ModuleLoader__.load({
       const openErrors = (pluginId) => {
         setErrorsPlugin(pluginId);
         openTab("errors");
+        if (typeof document !== "undefined") document.getElementById("dsh-obs-tab-errors")?.focus();
       };
       const sortTasks = (key) => {
         setTasksSort(
@@ -3165,7 +3257,7 @@ window.__ModuleLoader__.load({
         error !== null ? /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)("div", { className: "dsh-obs-error", role: "alert", children: [
           /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("span", { children: `${t("state.error")} ${error}` }),
           onRetry === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("button", { type: "button", className: "dsh-obs-btn", onClick: onRetry, children: t("state.retry") })
-        ] }) : report === null ? /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("p", { className: "dsh-obs-loading", children: t("state.loading") }) : report.totals.records === 0 && report.plugins.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("p", { className: "dsh-obs-empty", children: t("state.empty") }) : /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)(import_jsx_runtime5.Fragment, { children: [
+        ] }) : report === null ? /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("p", { className: "dsh-obs-loading", children: t("state.loading") }) : /* @__PURE__ */ (0, import_jsx_runtime5.jsxs)(import_jsx_runtime5.Fragment, { children: [
           legacy !== void 0 ? /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("section", { className: "dsh-obs-legacy", "aria-label": t(LEGACY_KEYS[legacy]), children: legacy === "overview" ? /* @__PURE__ */ (0, import_jsx_runtime5.jsx)(
             OverviewView,
             {
@@ -3198,7 +3290,7 @@ window.__ModuleLoader__.load({
               role: "tabpanel",
               id: tab === "plugins" ? PLUGINS_PANEL_ID : ERRORS_PANEL_ID,
               "aria-labelledby": `dsh-obs-tab-${tab}`,
-              children: tab === "plugins" ? /* @__PURE__ */ (0, import_jsx_runtime5.jsx)(
+              children: report.totals.sessions === 0 ? /* @__PURE__ */ (0, import_jsx_runtime5.jsx)("p", { className: "dsh-obs-empty", children: t("state.empty") }) : tab === "plugins" ? /* @__PURE__ */ (0, import_jsx_runtime5.jsx)(
                 PluginsView,
                 {
                   report,
@@ -3638,11 +3730,6 @@ window.__ModuleLoader__.load({
       color: var(--dsw-alias-label-secondary);
       cursor: pointer;
       font-size: 12px;
-    }
-    .dsh-obs-more ol {
-      margin: 6px 0 0;
-      padding-left: 18px;
-      color: var(--dsw-alias-label-secondary);
     }
     .dsh-obs-silent {
       display: flex;
@@ -4168,6 +4255,10 @@ window.__ModuleLoader__.load({
       font: inherit;
       font-size: 12px;
       outline: none;
+    }
+    .dsh-obs-search:focus-within {
+      border-color: var(--dsw-alias-state-business-primary);
+      box-shadow: 0 0 0 2px var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
     }
     .dsh-obs-select {
       font: inherit;
@@ -4732,6 +4823,53 @@ window.__ModuleLoader__.load({
       flex-direction: column;
       gap: 16px;
     }
+    .dsh-obs-strip {
+      margin-top: 10px;
+    }
+    .dsh-obs-strip-bars {
+      display: flex;
+      align-items: flex-end;
+      gap: 2px;
+      height: 32px;
+    }
+    .dsh-obs-strip-bars i {
+      flex: 1;
+      min-height: 2px;
+      border-radius: 1px 1px 0 0;
+      background: var(--dsw-alias-state-error-primary);
+      opacity: 0.75;
+    }
+    .dsh-obs-silent-group {
+      margin-top: 10px;
+      border: 1px solid var(--dsw-alias-border-l2);
+      border-radius: var(--dsw-radius-sm);
+      padding: 6px 10px;
+    }
+    .dsh-obs-silent-group summary {
+      color: var(--dsw-alias-label-secondary);
+      font-size: 12px;
+      cursor: pointer;
+    }
+    .dsh-obs-silent-group ul {
+      list-style: none;
+      margin: 6px 0 0;
+      padding: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .dsh-obs-silent-group li {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      gap: 8px;
+      padding: 3px 0;
+      border-bottom: 1px solid var(--dsw-alias-border-l2);
+      font-size: 12px;
+    }
+    .dsh-obs-silent-group li:last-child {
+      border-bottom: 0;
+    }
     @media (max-width: 1000px) {
       .dsh-obs-split {
         grid-template-columns: 1fr;
@@ -4754,6 +4892,21 @@ window.__ModuleLoader__.load({
       }
       .dsh-obs-sub {
         max-width: 180px;
+      }
+    }
+    @media (max-width: 600px) {
+      .dsh-obs-tabrow {
+        flex-wrap: wrap;
+      }
+      .dsh-obs-toolbar .dsh-obs-search {
+        flex-basis: 100%;
+        max-width: none;
+      }
+      .dsh-obs-row .dsh-obs-num {
+        white-space: nowrap;
+      }
+      .dsh-obs-sub {
+        max-width: 120px;
       }
     }
     `;
