@@ -4,7 +4,7 @@
 
 ### Requirement: Mockup capture in the change intake
 
-Changes that have an owner-approved design mockup SHALL record it in the intake interface draft as `mockup: <path>`, copy it into `openspec/changes/<name>/mockups/` at the spec step, add a `mockups/README.md` comparison checklist, cite it in the proposal, design, the Visual contract, and at least one task, and run `pnpm design:mockups:check <name>`. The Visual contract lives in the delta spec, or in `design.md` when the change records `skip_specs: true`. A change that records no mockup SHALL pass the check without a copy.
+Changes with an owner-approved mockup SHALL record it as `mockup: <path>` in the interface draft, copy it into `openspec/changes/<name>/mockups/`, add a `mockups/README.md` checklist, cite it in the proposal, design, the Visual contract, and a task, and run `pnpm design:mockups:check <name>`. The Visual contract is the delta spec's, or `design.md`'s under `skip_specs: true`. No recorded mockup passes without a copy.
 
 #### Scenario: Recorded mockup is captured
 
