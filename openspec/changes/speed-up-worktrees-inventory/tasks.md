@@ -23,21 +23,21 @@
 - [ ] 3.2 Render the deferred-deep reason and the existing `Updating…` state without a new locale key or control; verify the locale test reports no missing key and the pane test finds no new button.
 - [ ] 3.3 Handle a covered `deep: false` row whose candidate read reports `safe`: keep it selected, send no removal while the owner has not acted, and on the owner's removal action take the safe path without a confirmation; a clean merged row outside the managed scope stays on the confirmation path, and a refusal or read error deselects the row. Verify the pane test covers the safe answer with zero removal calls before the action, the unconfirmed removal after it, the `manual` row that still needs a confirmation, and the deselection on failure.
 
-## 4. Docs and generated tree — `docs/plugins.md`, `docs/DETAIL.md`, `packages/plugin-worktrees/lib/**`, `packages/setup/**`
+## 4. Verification
 
-- [ ] 4.1 Update `docs/plugins.md` (Worktrees panel) and `docs/DETAIL.md` (routes table, read split, cache, removal planning): the list and overview read a cached snapshot, a row carries deep facts or not, the removal routes verify the registration and read one candidate, and the size scan verifies its roots; verify neither page claims the list reads every checkout's flagged state.
-- [ ] 4.2 Run `pnpm build` and then `pnpm gen`, and commit the regenerated `packages/plugin-worktrees/lib/**` together with the refreshed vendored copy under `packages/setup/node_modules/@dsh-studio/plugin-worktrees/**`; verify `pnpm gen:check` and `git diff --exit-code` after the build show no drift.
-
-## 5. Verification
-
-- [ ] 5.1 Run `pnpm exec vitest run packages/plugin-worktrees` plus the typecheck and Biome for the touched packages; verify green.
-- [ ] 5.2 Measure the change on this workspace with the shipped runner: a cold list is at most 10 s, a warm list at most 250 ms, a candidate read for one row is at most 3 s, and the deep refresh still finishes; record the numbers in `design.md`.
-- [ ] 5.3 Run `pnpm check` and `git diff --exit-code`; verify the gate is green or every failure is triaged as a flake or an owned defect.
+- [ ] 4.1 Run `pnpm exec vitest run packages/plugin-worktrees` plus the typecheck and Biome for the touched packages; verify green.
+- [ ] 4.2 Measure the change on this workspace with the shipped runner: a cold list is at most 10 s, a warm list at most 250 ms, a candidate read for one row is at most 3 s, and the deep refresh still finishes; record the numbers in `design.md`.
+- [ ] 4.3 Run `pnpm check` and `git diff --exit-code`; verify the gate is green or every failure is triaged as a flake or an owned defect.
 
 ## Workflow follow-up
 
-- The five sections are one serial implementation lane: they share the `WorktreeFacts` shape, the route seam, and the client wire type, so a parallel writer would collide in `git.ts` and `routes.ts`.
+- Sections 1 to 3 are code lanes with disjoint files; section 5 is the tail because it documents and rebuilds what every code lane produces.
 - Keep the 2000-directory cap and the size-scan placement out of this change; both are recorded in `issues.md`.
 - Run the task reviews per section and the integration review during apply; a checked task needs a committed `reviews/<taskId>.json` PASS.
 - Sync the delta into `openspec/specs/worktree-cleanup/spec.md` and archive after the reviews; run `pnpm reviews:check --change speed-up-worktrees-inventory` before archiving.
 - Release only when the owner asks; batch the release with the other verified changes.
+
+## 5. Docs and generated tree (serial, resource:generated-tree) — `docs/plugins.md`, `docs/DETAIL.md`, `packages/plugin-worktrees/lib/**`, `packages/setup/**`
+
+- [ ] 5.1 Update `docs/plugins.md` (Worktrees panel) and `docs/DETAIL.md` (routes table, read split, cache, removal planning): the list and overview read a cached snapshot, a row carries deep facts or not, the removal routes verify the registration and read one candidate, and the size scan verifies its roots; verify neither page claims the list reads every checkout's flagged state.
+- [ ] 5.2 Run `pnpm build` and then `pnpm gen`, and commit the regenerated `packages/plugin-worktrees/lib/**` together with the refreshed vendored copy under `packages/setup/node_modules/@dsh-studio/plugin-worktrees/**`; verify `pnpm gen:check` and `git diff --exit-code` after the build show no drift.
