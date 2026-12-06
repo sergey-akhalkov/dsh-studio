@@ -123,10 +123,12 @@ changes that are reported as an explicit exception. Without the marker, or with
 keeps its archive behavior. A malformed marker, an unreadable `tasks.md`/record, or a `taskRule` that
 is missing or not a kebab-case rule id refuses the archive with the cause (fail closed).
 
-The repository's own marker sets the `v0.12.0` cutoff and grandfathers the three v0.12.0 changes;
-[openspec-status.md](openspec-status.md) records the post-hoc integration review `PASS` and the
-`review-v0-12-0` fixes evidence. `pnpm reviews:check --all` prints both the exception and the
-pre-cutoff baseline.
+The repository's own marker sets the `v4.0.0` cutoff: archives created before that tag are the
+reported historical baseline (their per-task coverage completed before the enforcement boundary),
+and every archive created after it is enforced. The `v0.12.0` grandfather entries remain as the
+explicit historical exception. [openspec-status.md](openspec-status.md) records the post-hoc
+integration review `PASS` and the `review-v0-12-0` fixes evidence. `pnpm reviews:check --all` prints
+both the exception and the pre-cutoff baseline.
 
 ## The archive gate
 
