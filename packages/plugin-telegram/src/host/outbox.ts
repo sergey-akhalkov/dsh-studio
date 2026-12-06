@@ -236,7 +236,7 @@ export class Outbox {
     let pending: Promise<T> | undefined
     const begin = async (): Promise<void> => {
       await this.gate(false)
-      pending = start()
+      pending = this.callWhenAllowed(start)
     }
     if (repair && this.inJob > 0) {
       await begin()
@@ -248,6 +248,22 @@ export class Outbox {
       throw new TelegramError('suspended', 'the topic request did not start')
     }
     return await request
+  }
+
+  /**
+   * Start a client request only when the current segment is past every
+   * `retry_after`; the recheck and the call share one synchronous segment, so a
+   * deadline published by another handler cannot slip in between.
+   */
+  private async callWhenAllowed<T>(call: () => Promise<T>): Promise<T> {
+    for (;;) {
+      const wait = this.cooldownUntil - this.now()
+      if (wait > 0) {
+        await this.sleep(wait)
+        continue
+      }
+      return await call()
+    }
   }
 
   /** Send one new message, trimming it to the configured cap. */
@@ -476,9 +492,11 @@ export class Outbox {
           throw new TelegramError('suspended', 'delivery is suspended')
         }
         try {
-          return await this.client.editMessageText(this.chatId, messageId, trimmed, {
-            ...(options.replyMarkup === undefined ? {} : { replyMarkup: options.replyMarkup }),
-          })
+          return await this.callWhenAllowed(() =>
+            this.client.editMessageText(this.chatId, messageId, trimmed, {
+              ...(options.replyMarkup === undefined ? {} : { replyMarkup: options.replyMarkup }),
+            }),
+          )
         } catch (error) {
           this.applyFailurePolicy(error)
           throw error
@@ -548,8 +566,11 @@ export class Outbox {
               next.onFailure?.()
               return
             }
+            const name = next.name
             try {
-              await this.client.editForumTopic(this.chatId, target, next.name)
+              await this.callWhenAllowed(() =>
+                this.client.editForumTopic(this.chatId, target, name),
+              )
               // The callback belongs to the name that actually reached Telegram.
               next.onSuccess?.()
             } catch (error) {
@@ -728,7 +749,7 @@ export class Outbox {
           if (!this.isEnabled()) return
           const target = resolveThread()
           if (target === undefined) return
-          await this.client.sendChatAction(this.chatId, target)
+          await this.callWhenAllowed(() => this.client.sendChatAction(this.chatId, target))
         } catch (error) {
           this.report(error, 'typing action')
         } finally {
@@ -921,11 +942,13 @@ export class Outbox {
         throw new TelegramError('suspended', 'delivery is suspended')
       }
       try {
-        return await this.client.sendMessage(this.chatId, text, {
-          ...(threadId === undefined ? {} : { threadId }),
-          ...(markup === undefined ? {} : { replyMarkup: markup }),
-          ...(htmlMode ? { parseMode: 'HTML' as const } : {}),
-        })
+        return await this.callWhenAllowed(() =>
+          this.client.sendMessage(this.chatId, text, {
+            ...(threadId === undefined ? {} : { threadId }),
+            ...(markup === undefined ? {} : { replyMarkup: markup }),
+            ...(htmlMode ? { parseMode: 'HTML' as const } : {}),
+          }),
+        )
       } catch (error) {
         if (htmlMode && !parseFallback && isParseEntitiesError(error)) {
           // Telegram rejected the entity markup: resend the visible text once,

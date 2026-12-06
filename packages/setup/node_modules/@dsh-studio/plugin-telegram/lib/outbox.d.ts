@@ -102,6 +102,12 @@ export declare class Outbox {
      * response does not block the queue, so a stalled creation cannot stall sends.
      */
     runCreate<T>(start: () => Promise<T>, repair?: boolean): Promise<T>;
+    /**
+     * Start a client request only when the current segment is past every
+     * `retry_after`; the recheck and the call share one synchronous segment, so a
+     * deadline published by another handler cannot slip in between.
+     */
+    private callWhenAllowed;
     /** Send one new message, trimming it to the configured cap. */
     send(threadId: number | undefined, text: string, options?: {
         readonly replyMarkup?: InlineKeyboard | null;

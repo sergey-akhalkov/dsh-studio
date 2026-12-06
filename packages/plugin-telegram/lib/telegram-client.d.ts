@@ -114,6 +114,8 @@ export declare class TelegramClient {
     private readonly baseUrl;
     private readonly fetchImpl;
     private readonly requestTimeoutMs;
+    /** Called with Telegram's retry_after so the shared queue pauses too. */
+    onRateLimited?: (retryAfterMs: number) => void;
     constructor(options: TelegramClientOptions);
     private call;
     /** Confirm the bot identity; the id keys the stored state. */

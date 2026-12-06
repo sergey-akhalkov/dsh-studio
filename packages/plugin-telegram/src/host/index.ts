@@ -235,6 +235,8 @@ export function apply(ctx: Context, config: Config = {}): void {
       return replacement?.threadId ?? undefined
     },
   })
+  // Any 429, including one a caller swallows, pauses the shared queue.
+  client.onRateLimited = (retryAfterMs) => outbox.deferGroup(retryAfterMs)
   const topics = new TopicManager({
     state,
     client,

@@ -56,6 +56,8 @@ export class TelegramClient {
     baseUrl;
     fetchImpl;
     requestTimeoutMs;
+    /** Called with Telegram's retry_after so the shared queue pauses too. */
+    onRateLimited;
     constructor(options) {
         this.token = options.token;
         this.baseUrl = (options.baseUrl ?? 'https://api.telegram.org').replace(/\/+$/, '');
@@ -107,7 +109,9 @@ export class TelegramClient {
             throw new TelegramError('conflict', `${method}: ${description}`, undefined, status);
         if (status === 429) {
             const seconds = typeof retryAfter === 'number' ? retryAfter : 1;
-            throw new TelegramError('rate-limited', `${method}: rate limited`, Math.max(1, seconds) * 1000, status);
+            const retryAfterMs = Math.max(1, seconds) * 1000;
+            this.onRateLimited?.(retryAfterMs);
+            throw new TelegramError('rate-limited', `${method}: rate limited`, retryAfterMs, status);
         }
         if (status >= 500)
             throw new TelegramError('server', `${method}: ${description}`, undefined, status);

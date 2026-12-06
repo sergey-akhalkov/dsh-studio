@@ -306,6 +306,13 @@ describe('outbound queue', () => {
     expect(at).toBe(7000)
   })
 
+  it('rechecks the cooldown just before a topic request starts', async () => {
+    const { outbox, clock } = makeOutbox(0)
+    const pending = outbox.runCreate(async () => clock.time)
+    queueMicrotask(() => outbox.deferGroup(7000))
+    await expect(pending).resolves.toBe(7000)
+  })
+
   it('reserves a group slot for the plain fallback after a parse error', async () => {
     const clock = new FakeClock()
     const telegram = new FakeTelegram()

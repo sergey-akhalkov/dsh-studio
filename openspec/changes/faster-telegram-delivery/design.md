@@ -25,7 +25,9 @@ removed: the pump no longer charges it.
 ### D2 - Quiet operations respect only a 429 cooldown
 
 `deferGroup` and `applyFailurePolicy` record a separate `cooldownUntil`. Every job waits out that
-deadline; only a charged job also waits and moves `nextAllowedAt`. A rename or typing action that
+deadline; only a charged job also waits and moves `nextAllowedAt`. Every client call rechecks the
+cooldown in the same synchronous segment as the request, and the client reports every 429 to the
+queue, so a handler that swallows the error still pauses delivery. A rename or typing action that
 hits a 429 therefore waits for Telegram's deadline instead of retrying immediately, but an ordinary
 message slot does not delay it.
 
