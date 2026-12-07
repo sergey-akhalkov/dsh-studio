@@ -351,8 +351,13 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
   const inventoryEntryFor = (commonDir: string, commonId: string | undefined): InventoryEntry => {
     const existing = inventories.get(commonDir)
     if (existing !== undefined && existing.commonId === commonId) return existing
-    // A different filesystem object at the same pathname is another repository.
-    if (existing !== undefined) inventories.delete(commonDir)
+    // A different filesystem object at the same pathname is another repository;
+    // only its own sizes and snapshot retire, a neighbor's stay warm.
+    if (existing !== undefined) {
+      inventories.delete(commonDir)
+      for (const facts of existing.display?.facts.worktrees ?? []) sizes.delete(facts.checkout.path)
+      for (const facts of existing.deep?.facts.worktrees ?? []) sizes.delete(facts.checkout.path)
+    }
     const created: InventoryEntry = {
       commonDir,
       ...(commonId === undefined ? {} : { commonId }),
@@ -540,13 +545,19 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
       existing.schedule?.dispose()
       existing.sweeper.dispose()
       targets.delete(identity.commonDir)
+      const predecessor = existing
       existing = undefined
       if (replaced) {
-        // The path now holds another repository; cached sizes and inventory
-        // snapshots belong to the predecessor and must not be published under
-        // the replacement's id.
-        sizes.clear()
-        inventories.clear()
+        // The path now holds another repository; only the predecessor's own
+        // snapshot and sizes retire, so a neighbor workspace stays warm.
+        const retired = inventories.get(predecessor.identity.commonDir)
+        inventories.delete(predecessor.identity.commonDir)
+        for (const facts of retired?.display?.facts.worktrees ?? []) {
+          sizes.delete(facts.checkout.path)
+        }
+        for (const facts of retired?.deep?.facts.worktrees ?? []) {
+          sizes.delete(facts.checkout.path)
+        }
       }
     }
     const primary = identity.primary

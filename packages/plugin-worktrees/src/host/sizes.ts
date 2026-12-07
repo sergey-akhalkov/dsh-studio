@@ -241,6 +241,12 @@ export class SizeCache {
     }
   }
 
+  /** Forget one path's measurement; a replacement must not inherit it. */
+  delete(path: string): void {
+    this.latest.delete(path)
+    this.complete.delete(path)
+  }
+
   /** Forget every measurement; a replaced repository must start unmeasured. */
   clear(): void {
     this.latest.clear()
