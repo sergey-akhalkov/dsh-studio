@@ -1600,6 +1600,71 @@ describe('decision outcomes in continuation', () => {
     expect(readRecord(harness, 'withholding.json')).toMatchObject({ reason: 'user_decision' })
   })
 
+  it('holds a revoked original ask until the re-ask answers, then clears it', async () => {
+    const question = 'Which context?'
+    const options = [{ label: 'stand' }, { label: 'session' }]
+    const verdict = `\`\`\`json\n${JSON.stringify({
+      verdict: 'blocker',
+      classification: {
+        kind: 'operational',
+        default: 'stand',
+        reversible: true,
+        resource: 'workspace',
+      },
+      evidence: [],
+    })}\n\`\`\``
+    const ask = { questions: [{ id: 'stand-mode-context', question, options }] }
+    const withholdingOf = (harness: Harness): unknown => {
+      try {
+        return readRecord(harness, 'withholding.json')
+      } catch {
+        return undefined
+      }
+    }
+    const setup = (): { harness: Harness; goal: ReturnType<typeof setGoal> } => {
+      const harness = createHarness({ reviewVerdict: verdict })
+      const goal = setGoal(harness)
+      turnStart(harness, 1)
+      goalMessage(harness, goal, 1)
+      return { harness, goal }
+    }
+
+    // The re-ask stays open: the revoked original call keeps the lane withheld.
+    const open = setup()
+    const openFirst = await open.harness.questionGate(ask, {
+      answers: [{ id: 'stand-mode-context', selected: ['stand'] }],
+    })
+    directMessageText(open.harness, 'Withdraw that answer.')
+    const openReask = await open.harness.questionGate(ask, { pending: true })
+    expect(openFirst.allowed).toBe(true)
+    expect(openReask.allowed).toBe(true)
+    await open.harness.executeCheckpoint(decisionPlan([]))
+    turnEnd(open.harness, COMPLETED, 1)
+    open.harness.emitStatus('idle')
+    await open.harness.flush()
+    expect(open.harness.goals.goal?.activation).toBe('disarmed')
+    expect(withholdingOf(open.harness)).toBeDefined()
+
+    // A confirmed answer to the replacement call clears the revoked original.
+    const answered = setup()
+    const answeredFirst = await answered.harness.questionGate(ask, {
+      answers: [{ id: 'stand-mode-context', selected: ['stand'] }],
+    })
+    directMessageText(answered.harness, 'Withdraw that answer.')
+    const answeredReask = await answered.harness.questionGate(ask, {
+      answers: [{ id: 'stand-mode-context', selected: ['stand'] }],
+    })
+    expect(answeredFirst.allowed).toBe(true)
+    expect(answeredReask.allowed).toBe(true)
+    const checkpoint = await answered.harness.executeCheckpoint(decisionPlan([]))
+    expect(checkpoint.text).toContain('decisions: 1')
+    turnEnd(answered.harness, COMPLETED, 1)
+    answered.harness.emitStatus('idle')
+    await answered.harness.flush()
+    expect(answered.harness.goals.goal?.activation).toBe('armed')
+    expect(withholdingOf(answered.harness)).toBeUndefined()
+  })
+
   it('does not treat a late empty selection as an answered decision at write or close', async () => {
     const questions = [
       {

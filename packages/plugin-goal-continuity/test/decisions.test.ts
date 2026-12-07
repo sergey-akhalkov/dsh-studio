@@ -1269,6 +1269,28 @@ describe('section-2 decision contract', () => {
     }
   })
 
+  it('allows one fresh ask when the unrecorded answer belongs to a previous turn', async () => {
+    const { harness, cleanup } = await BlockReviewHarness.create({ respond: () => operational() })
+    try {
+      roundTurn(harness)
+      const first = await harness.question(ASK)
+      harness.dispatchQuestion(first.callId, answered())
+      // The answer was never checkpointed and the turn advanced: it cannot cover
+      // the new turn, so exactly one fresh ask is allowed.
+      harness.turnStart(2)
+      goalRoundAt(harness, 4)
+      const fresh = await harness.question(ASK)
+      expect(fresh.decision).toEqual({ kind: 'allow' })
+      harness.dispatchQuestion(fresh.callId, { pending: true, callId: fresh.callId })
+      const repeat = await harness.question(ASK)
+      expect(repeat.decision).toMatchObject({ kind: 'deny' })
+      const pending = await harness.checkpoint(planWith([]))
+      expect(pending.text).toContain('decisions: 0')
+    } finally {
+      await cleanup()
+    }
+  })
+
   it('merges the fresh answer of a re-ask from the journal without a model decision', async () => {
     const { harness, cleanup } = await BlockReviewHarness.create({ respond: () => operational() })
     try {

@@ -1299,7 +1299,7 @@ describe('retro fresh checkpoint', () => {
 
   it('ignores an answer already settled by its own turn checkpoint', async () => {
     process.env.DSH_WORKFLOWS_HOST_KEY = KEY
-    const run = async (withOwnCheckpoint: boolean): Promise<string> => {
+    const run = async (ownCheckpoint: 'none' | 'empty' | 'matched'): Promise<string> => {
       const workspace = await tempWorkspace()
       const host = fakeHost(workspace)
       apply(host.ctx as never)
@@ -1335,8 +1335,9 @@ describe('retro fresh checkpoint', () => {
         { type: 'turn/start', data: { turn: 1 } },
         { type: 'tool/call', data: { name: 'ask_user_question', callId: 'ask-old' } },
         answer('old', 'a'),
-        ...(withOwnCheckpoint
-          ? [
+        ...(ownCheckpoint === 'none'
+          ? []
+          : [
               { type: 'tool/call', data: { name: 'work_checkpoint', callId: 'checkpoint-1' } },
               {
                 type: 'tool/result',
@@ -1348,8 +1349,7 @@ describe('retro fresh checkpoint', () => {
                   },
                 },
               },
-            ]
-          : []),
+            ]),
         { type: 'turn/start', data: { turn: 2 } },
         { type: 'tool/call', data: { name: 'ask_user_question', callId: 'ask-current' } },
         answer('current', 'b'),
@@ -1366,6 +1366,30 @@ describe('retro fresh checkpoint', () => {
         },
       ]
       ;(host.agent.session as { snapshotEvents?: () => unknown }).snapshotEvents = () => events
+      if (ownCheckpoint !== 'none') {
+        // The saved turn-1 record is what proves (or does not prove) the answer;
+        // the successful checkpoint event alone is not enough.
+        const sessionKey = createHash('sha256').update('session-1').digest('hex').slice(0, 16)
+        const checkpointPath = join(workspace, '.dsh', 'work-checkpoints', sessionKey, '1.json')
+        await mkdir(dirname(checkpointPath), { recursive: true })
+        await writeFile(
+          checkpointPath,
+          `${JSON.stringify({
+            version: 2,
+            checkpoint: 'checkpoint-1-aaaaaaaa',
+            revision: 1,
+            callId: 'checkpoint-1',
+            outcome: 'continue',
+            turn: 1,
+            lanes: [],
+            decisions:
+              ownCheckpoint === 'matched'
+                ? [{ id: 'old', askCallId: 'ask-old', kind: 'answered' }]
+                : [],
+          })}\n`,
+          'utf8',
+        )
+      }
       await host.emit(
         'agent/pre-step',
         {
@@ -1436,11 +1460,12 @@ describe('retro fresh checkpoint', () => {
       return JSON.stringify(host.steers)
     }
 
-    // Turn 1's answer was settled by its own checkpoint; only the current turn's
-    // answer needs the amendment, so the second close succeeds.
-    expect(await run(true)).not.toContain('authenticated amendment')
-    // Without that checkpoint the old answer still lacks an amendment.
-    expect(await run(false)).toContain('authenticated amendment')
+    // A checkpoint that did not record the answer does not settle it: the close
+    // still requires the amendment.
+    expect(await run('none')).toContain('authenticated amendment')
+    expect(await run('empty')).toContain('authenticated amendment')
+    // Only the saved record's matching answered decision settles the old answer.
+    expect(await run('matched')).not.toContain('authenticated amendment')
   })
 
   it('keeps the run open while the checkpoint remedy is unexecuted', async () => {

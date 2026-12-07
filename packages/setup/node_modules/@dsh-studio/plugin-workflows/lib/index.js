@@ -27,7 +27,7 @@ import { readInvolvement, readInvolvementResult, writeInvolvement } from './invo
 import { Journal, MAX_RECORD_BYTES, toolResultText, workflowsDirectory, } from './journal.js';
 import { LaneRootStoreError, laneRootOfChild, laneRootStoreRoot, linkedWorktreeRoot, markLaneRootLive, releaseLaneRoot, releaseLaneRootByChild, reserveLaneRoot, reserveLaneRootWhenFree, } from './lane-roots.js';
 import { writeProgressNote } from './notes.js';
-import { bindingAcceptsProvider, checkpointGateIssue, parityLoadIssues, portableTaskReview, readParityReport, readPortableApproval, resolveVerifySettings, retiredGateIssue, reviewerBinding, shippedFallbackForRefusedOverrides, shippedParityReportPath, taskReviewCompletion, withVerifySettings, } from './parity.js';
+import { bindingAcceptsProvider, checkpointGateIssue, parityLoadIssues, portableTaskReview, readCheckpointRecord, readParityReport, readPortableApproval, resolveVerifySettings, retiredGateIssue, reviewerBinding, shippedFallbackForRefusedOverrides, shippedParityReportPath, taskReviewCompletion, withVerifySettings, } from './parity.js';
 import { registerActiveRunsContext } from './prompt.js';
 import { issueCompletionReceipt, listReceipts } from './receipts.js';
 import { definitionsRegistry } from './registry.js';
@@ -8320,7 +8320,8 @@ export function apply(ctx, config = {}) {
                 const askCalls = new Set();
                 const replies = [];
                 /** The last successful checkpoint in each turn, so a settled reply is skipped. */
-                const lastCheckpointByTurn = new Map();
+                /** The call that wrote the last successful checkpoint in each turn. */
+                const lastCheckpointCallByTurn = new Map();
                 let turn = 0;
                 let checkpointOrder;
                 let lastDirectMessageSeq;
@@ -8388,7 +8389,7 @@ export function apply(ctx, config = {}) {
                         const callId = String(event.data?.message?.toolCallId);
                         if (event.data?.message?.isError !== true && checkpointCalls.has(callId)) {
                             checkpointOrder = index;
-                            lastCheckpointByTurn.set(turn, index);
+                            lastCheckpointCallByTurn.set(turn, callId);
                             continue;
                         }
                         if (event.data?.message?.isError === true || !askCalls.has(callId))
@@ -8421,18 +8422,57 @@ export function apply(ctx, config = {}) {
                         turn,
                     });
                 }
+                /**
+                 * The answered (ask, question) keys one saved turn checkpoint records,
+                 * bound to the call the journal observed writing that turn's checkpoint.
+                 */
+                const savedAnswersByTurn = new Map();
+                const savedAnswerKeys = (checkpointTurn) => {
+                    if (savedAnswersByTurn.has(checkpointTurn)) {
+                        return savedAnswersByTurn.get(checkpointTurn);
+                    }
+                    let keys;
+                    try {
+                        const record = readCheckpointRecord(workspace, `.dsh/work-checkpoints/${sessionHash(String(payload.agent.session.id))}/${String(checkpointTurn)}.json`);
+                        const expectedCall = lastCheckpointCallByTurn.get(checkpointTurn);
+                        if (record !== undefined &&
+                            expectedCall !== undefined &&
+                            record.callId === expectedCall &&
+                            Array.isArray(record.decisions)) {
+                            keys = new Set();
+                            for (const entry of record.decisions) {
+                                if (!isRecord(entry) || entry.kind !== 'answered')
+                                    continue;
+                                if (typeof entry.askCallId !== 'string' || typeof entry.id !== 'string')
+                                    continue;
+                                keys.add(`${entry.askCallId}\u0000${entry.id}`);
+                            }
+                        }
+                    }
+                    catch {
+                        keys = undefined;
+                    }
+                    savedAnswersByTurn.set(checkpointTurn, keys);
+                    return keys;
+                };
+                /**
+                 * Whether one earlier turn's saved checkpoint already recorded this
+                 * reply. A successful call alone is not proof: the record must answer
+                 * the same ask and question, or the amendment is still required.
+                 */
+                const alreadySettled = (reply) => {
+                    if (reply.turn === 0 || reply.turn === payload.turn)
+                        return false;
+                    const keys = savedAnswerKeys(reply.turn);
+                    if (keys === undefined || reply.questionIds.length === 0)
+                        return false;
+                    return reply.questionIds.every((id) => keys.has(`${reply.askCallId}\u0000${id}`));
+                };
                 return {
                     ...(checkpointOrder === undefined ? {} : { checkpointOrder }),
                     ...(lastDirectMessageSeq === undefined ? {} : { lastDirectMessageSeq }),
-                    // An answer from an earlier turn was checked by that turn's own
-                    // successful checkpoint; only the close turn's answers are re-checked.
-                    // An answer from an earlier turn was checked by that turn's own
-                    // successful checkpoint; only the close turn's answers are re-checked.
-                    // An unknown turn stays in the set so a missing marker fails closed.
                     replies: replies
-                        .filter((reply) => reply.turn === 0 ||
-                        reply.turn === payload.turn ||
-                        (lastCheckpointByTurn.get(reply.turn) ?? -1) <= reply.order)
+                        .filter((reply) => !alreadySettled(reply))
                         .map(({ askCallId, order, questionIds }) => ({ askCallId, order, questionIds })),
                 };
             })();

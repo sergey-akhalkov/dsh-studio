@@ -6334,12 +6334,16 @@ function answerTrustBrokenAfter(agent: Agent, index: number): boolean {
 }
 
 /**
- * Whether the journal shows the last answer to one ask was revoked after it
- * arrived, so the question is closed but no fresh answer covers it.
+ * Whether the last answer to one ask can no longer cover the current turn: it
+ * was revoked after it arrived, or it was received in an earlier turn and never
+ * recorded, so only a fresh ask can obtain a usable answer.
  */
 function answerLostForce(agent: Agent, askCallId: string): boolean {
   const outcome = askOutcomeFor(agent, askCallId)
-  return outcome?.kind === 'answers' && answerTrustBrokenAfter(agent, outcome.index)
+  if (outcome?.kind !== 'answers') return false
+  const currentTurn = openTurnNumber(agent)
+  if (currentTurn !== undefined && turnAtEvent(agent, outcome.index) !== currentTurn) return true
+  return answerTrustBrokenAfter(agent, outcome.index)
 }
 
 /** The turn one session event belongs to, or 0 before the first turn started. */
@@ -13574,16 +13578,42 @@ export function apply(ctx: Context, config?: Config): void {
         waits.push({ kind: 'pending', askCallId: callId, questions: unresolved })
       }
     }
+    // A confirmed answer to a fresh re-ask supersedes the revoked call it repeats.
+    let guardEntries: readonly DecisionGuardEntry[] | undefined
+    const reaskReplacements = (askCallId: string): readonly string[] => {
+      if (guardEntries === undefined) {
+        const goal = goalOf()
+        guardEntries = goal === undefined ? [] : readDecisionGuard(workspace, goal.id).entries
+      }
+      return guardEntries
+        .filter((entry) => entry.reask === true && entry.reaskPrior === askCallId)
+        .map((entry) => entry.askCallId)
+    }
+    const replacementAnswered = (askCallId: string, questionId: string): boolean =>
+      reaskReplacements(askCallId).some((replacement) => {
+        const outcome = askOutcomeFor(agent, replacement)
+        return (
+          outcome?.kind === 'answers' &&
+          covered(
+            outcome.index,
+            replacement,
+            questionId,
+            Infinity,
+            turnAtEvent(agent, outcome.index),
+          )
+        )
+      })
     for (const [callId, answer] of answers) {
       // A direct message after the answered checkpoint revokes it before the
       // close; the dependent lane waits for a fresh answer instead of resuming.
       const revoked = directUserMessageBeforeTurnEnd(agent, answer.index)
-      const unresolved = (questions.get(callId) ?? []).filter(
-        (id) =>
-          (revoked ||
-            !covered(answer.index, callId, id, Infinity, turnAtEvent(agent, answer.index))) &&
-          !acknowledged(callId, id, answer),
-      )
+      const unresolved = (questions.get(callId) ?? []).filter((id) => {
+        const resolved =
+          replacementAnswered(callId, id) ||
+          (!revoked &&
+            covered(answer.index, callId, id, Infinity, turnAtEvent(agent, answer.index)))
+        return !resolved && !acknowledged(callId, id, answer)
+      })
       if (unresolved.length > 0) {
         waits.push({ kind: 'unamended', askCallId: callId, questions: unresolved })
       }
