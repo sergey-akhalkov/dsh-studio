@@ -807,7 +807,14 @@ window.__ModuleLoader__.load({
         ...value.commit === void 0 ? {} : { commit: decodeCommit(value.commit) }
       };
     }
-    async function request(path, failure, notUnderstood, decode) {
+    var lastReads = /* @__PURE__ */ new Map();
+    function readKey(sessionId, view, item, archived) {
+      return `${sessionId}\0${view}\0${item}\0${archived ? "archived" : "active"}`;
+    }
+    function lastReadFor(sessionId, view, item = "", archived = false) {
+      return lastReads.get(readKey(sessionId, view, item, archived));
+    }
+    async function request(key, path, failure, notUnderstood, decode) {
       const response = await fetch(path, {
         headers: { accept: "application/json" },
         credentials: "same-origin"
@@ -821,35 +828,40 @@ window.__ModuleLoader__.load({
       const body = await response.json();
       const value = isRecord(body) ? decode(body) : void 0;
       if (value === void 0) throw new Error(notUnderstood);
+      lastReads.set(key, value);
       return value;
     }
-    async function requestChangeList(sessionId) {
+    async function requestChangeList(sessionId, fresh = false) {
       return request(
-        `${CHANGES_PATH}?session=${encodeURIComponent(sessionId)}`,
+        readKey(sessionId, "changes", "", false),
+        `${CHANGES_PATH}?session=${encodeURIComponent(sessionId)}${fresh ? "&fresh=1" : ""}`,
         "The OpenSpec change list request failed",
         "The OpenSpec change list response was not understood.",
         decodeChangeList
       );
     }
-    async function requestChange(sessionId, name, archived = false) {
+    async function requestChange(sessionId, name, archived = false, fresh = false) {
       return request(
-        `${CHANGE_PATH}?session=${encodeURIComponent(sessionId)}&name=${encodeURIComponent(name)}${archived ? "&archived=1" : ""}`,
+        readKey(sessionId, "change", name, archived),
+        `${CHANGE_PATH}?session=${encodeURIComponent(sessionId)}&name=${encodeURIComponent(name)}${archived ? "&archived=1" : ""}${fresh ? "&fresh=1" : ""}`,
         "The OpenSpec change request failed",
         "The OpenSpec change response was not understood.",
         (body) => decodeChangeDetail(body.change)
       );
     }
-    async function requestCapabilities(sessionId) {
+    async function requestCapabilities(sessionId, fresh = false) {
       return request(
-        `${SPECS_PATH}?session=${encodeURIComponent(sessionId)}`,
+        readKey(sessionId, "specs", "", false),
+        `${SPECS_PATH}?session=${encodeURIComponent(sessionId)}${fresh ? "&fresh=1" : ""}`,
         "The OpenSpec capability list request failed",
         "The OpenSpec capability list response was not understood.",
         (body) => decodeCapabilityRows(body.capabilities)
       );
     }
-    async function requestCapability(sessionId, id) {
+    async function requestCapability(sessionId, id, fresh = false) {
       return request(
-        `${SPECS_PATH}?session=${encodeURIComponent(sessionId)}&id=${encodeURIComponent(id)}`,
+        readKey(sessionId, "capability", id, false),
+        `${SPECS_PATH}?session=${encodeURIComponent(sessionId)}&id=${encodeURIComponent(id)}${fresh ? "&fresh=1" : ""}`,
         "The OpenSpec capability request failed",
         "The OpenSpec capability response was not understood.",
         (body) => decodeCapabilityDetail(body.capability)
@@ -1166,16 +1178,18 @@ window.__ModuleLoader__.load({
         body
       ] });
     }
-    function useRead(read) {
-      const [state, setState] = (0, import_react.useState)(LOADING);
-      const [refreshing, setRefreshing] = (0, import_react.useState)(false);
+    function useRead(read, seed) {
+      const [state, setState] = (0, import_react.useState)(
+        seed === void 0 ? LOADING : { phase: "ready", value: seed }
+      );
+      const [refreshing, setRefreshing] = (0, import_react.useState)(seed !== void 0);
       const sequence = (0, import_react.useRef)(0);
-      const reload = () => {
+      const reload = (fresh = false) => {
         const current = sequence.current + 1;
         sequence.current = current;
         if (state.phase === "ready") setRefreshing(true);
         else setState(LOADING);
-        read().then(
+        read(fresh).then(
           (value) => {
             if (sequence.current !== current) return;
             setState({ phase: "ready", value });
@@ -1396,9 +1410,15 @@ window.__ModuleLoader__.load({
       const [specOrder, setSpecOrder] = (0, import_react.useState)("newest");
       const [specQuery, setSpecQuery] = (0, import_react.useState)("");
       const [archiveQuery, setArchiveQuery] = (0, import_react.useState)("");
-      const changes = useRead(() => requestChangeList(sessionId));
-      const capabilities = useRead(() => requestCapabilities(sessionId));
-      const settleReload = useLiveReload(() => changes.reload());
+      const changes = useRead(
+        (fresh) => requestChangeList(sessionId, fresh),
+        lastReadFor(sessionId, "changes")
+      );
+      const capabilities = useRead(
+        (fresh) => requestCapabilities(sessionId, fresh),
+        lastReadFor(sessionId, "specs")
+      );
+      const settleReload = useLiveReload(() => changes.reload(true));
       const enginePresent = changes.state.phase === "ready" && (changes.state.value.reviewAvailable === true || changes.state.value.changes.some((row) => row.archived !== true && row.review !== void 0));
       const live = useLiveReviews(
         sessionId,
@@ -1410,9 +1430,9 @@ window.__ModuleLoader__.load({
       if (changes.state.phase === "ready") knownRows.current = changes.state.value.changes;
       const useResource = props.useResource ?? noResource;
       const started = (0, import_react.useRef)({ specs: false });
-      const loadSpecs = () => {
+      const loadSpecs = (fresh = false) => {
         started.current.specs = true;
-        capabilities.reload();
+        capabilities.reload(fresh);
       };
       (0, import_react.useEffect)(() => {
         writeSegment(storage, sessionId, start);
@@ -1420,8 +1440,8 @@ window.__ModuleLoader__.load({
         if (start === "specs") loadSpecs();
       }, []);
       useTabRefresh(tab, () => {
-        if (segment === "specs") capabilities.reload();
-        else changes.reload();
+        if (segment === "specs") capabilities.reload(true);
+        else changes.reload(true);
       });
       const choose = (next) => {
         setSegment(next);
@@ -1435,7 +1455,7 @@ window.__ModuleLoader__.load({
         archiveChange(sessionId, name, open).then(
           () => {
             setArchiveState({ busy: false });
-            changes.reload();
+            changes.reload(true);
           },
           (error) => setArchiveState({
             name,
@@ -1451,7 +1471,7 @@ window.__ModuleLoader__.load({
             sessionId,
             rows: knownRows.current,
             useResource,
-            reload: changes.reload
+            reload: () => changes.reload(true)
           }
         ) : null,
         /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
@@ -1471,8 +1491,8 @@ window.__ModuleLoader__.load({
             specOrder,
             onSpecOrder: setSpecOrder,
             onRetry: () => {
-              if (segment === "specs") loadSpecs();
-              else changes.reload();
+              if (segment === "specs") loadSpecs(true);
+              else changes.reload(true);
             },
             onOpenChange: (name, archived) => open(archived ? archivedChangeAddress(name) : changeAddress(name)),
             onOpenArtifact: (name, archived, artifact) => open(archived ? archivedChangeAddress(name, artifact) : changeAddress(name, artifact)),
@@ -1491,7 +1511,10 @@ window.__ModuleLoader__.load({
     function ChangeBody(props) {
       const { tab, name, sessionId, t, draft } = props;
       const archived = props.archived === true;
-      const read = useRead(() => requestChange(sessionId, name, archived));
+      const read = useRead(
+        (fresh) => requestChange(sessionId, name, archived, fresh),
+        lastReadFor(sessionId, "change", name, archived)
+      );
       const [artifact, setArtifact] = (0, import_react.useState)(props.initialArtifact);
       const [delta, setDelta] = (0, import_react.useState)(void 0);
       const [requirementQuery, setRequirementQuery] = (0, import_react.useState)("");
@@ -1513,8 +1536,8 @@ window.__ModuleLoader__.load({
       (0, import_react.useEffect)(() => {
         read.reload();
       }, []);
-      useTabRefresh(tab, read.reload);
-      const notify = useLiveReload(read.reload);
+      useTabRefresh(tab, () => read.reload(true));
+      const notify = useLiveReload(() => read.reload(true));
       const observation = useObservation(notify);
       const labels = useMarkdownLabels(t);
       const knownDeltas = (0, import_react.useRef)(/* @__PURE__ */ new Set());
@@ -1536,38 +1559,46 @@ window.__ModuleLoader__.load({
           },
           address
         )),
-        readContent(read.state, t, read.reload, (change) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
-          ChangeView,
-          {
-            change,
-            refreshing: read.refreshing,
-            artifact: artifact ?? initialArtifact(change),
-            delta: delta ?? capabilityList(change)[0],
-            requirementQuery,
-            t,
-            labels,
-            onArtifact: setArtifact,
-            onDelta: setDelta,
-            onRequirementQuery: setRequirementQuery,
-            onApply: () => draft(applyDraft(change.name)),
-            onArchive: archive,
-            archiving: archiveState.busy,
-            ...archiveState.reason === void 0 ? {} : { archiveReason: archiveState.reason },
-            onOpenCapability: (id) => props.open(capabilityAddress(id))
-          }
-        ))
+        readContent(
+          read.state,
+          t,
+          () => read.reload(true),
+          (change) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+            ChangeView,
+            {
+              change,
+              refreshing: read.refreshing,
+              artifact: artifact ?? initialArtifact(change),
+              delta: delta ?? capabilityList(change)[0],
+              requirementQuery,
+              t,
+              labels,
+              onArtifact: setArtifact,
+              onDelta: setDelta,
+              onRequirementQuery: setRequirementQuery,
+              onApply: () => draft(applyDraft(change.name)),
+              onArchive: archive,
+              archiving: archiveState.busy,
+              ...archiveState.reason === void 0 ? {} : { archiveReason: archiveState.reason },
+              onOpenCapability: (id) => props.open(capabilityAddress(id))
+            }
+          )
+        )
       ] });
     }
     function CapabilityBody(props) {
       const { tab, id, sessionId, t, open } = props;
-      const read = useRead(() => requestCapability(sessionId, id));
+      const read = useRead(
+        (fresh) => requestCapability(sessionId, id, fresh),
+        lastReadFor(sessionId, "capability", id)
+      );
       const [section, setSection] = (0, import_react.useState)("requirements");
       const [requirementQuery, setRequirementQuery] = (0, import_react.useState)("");
       (0, import_react.useEffect)(() => {
         read.reload();
       }, []);
-      useTabRefresh(tab, read.reload);
-      const notify = useLiveReload(read.reload);
+      useTabRefresh(tab, () => read.reload(true));
+      const notify = useLiveReload(() => read.reload(true));
       const observation = useObservation(notify);
       const labels = useMarkdownLabels(t);
       const address = fileAddress(sessionId, capabilitySpecPath(id));
@@ -1583,20 +1614,25 @@ window.__ModuleLoader__.load({
             change: observation.change
           }
         ),
-        readContent(read.state, t, read.reload, (capability) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
-          CapabilityView,
-          {
-            capability,
-            refreshing: read.refreshing,
-            requirementQuery,
-            t,
-            labels,
-            section,
-            onSection: setSection,
-            onRequirementQuery: setRequirementQuery,
-            onOpenArchived: (name) => open(archivedChangeAddress(name))
-          }
-        ))
+        readContent(
+          read.state,
+          t,
+          () => read.reload(true),
+          (capability) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
+            CapabilityView,
+            {
+              capability,
+              refreshing: read.refreshing,
+              requirementQuery,
+              t,
+              labels,
+              section,
+              onSection: setSection,
+              onRequirementQuery: setRequirementQuery,
+              onOpenArchived: (name) => open(archivedChangeAddress(name))
+            }
+          )
+        )
       ] });
     }
     function readContent(state, t, retry, ready) {
