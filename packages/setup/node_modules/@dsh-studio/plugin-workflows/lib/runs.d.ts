@@ -33,7 +33,10 @@ export interface RunStep {
     readonly state: StepState;
     readonly requestedAt?: number;
     readonly at?: number;
+    /** Dispatch refusals before start; the engine's own retry bound reads it. */
     readonly attempts?: number;
+    /** Turn-close steers for this step, the close gate's own per-turn count. */
+    readonly steers?: number;
     /** The turn in which this step was last steered, so one turn steers once. */
     readonly lastTurn?: number;
     readonly evidence?: RunEvidence;
@@ -202,8 +205,8 @@ export declare function setRunStatus(run: WorkflowRun, status: RunStatus, now?: 
  * instead of persisting a non-interrupted state.
  */
 export declare function interruptEndedRun(run: WorkflowRun, ended: boolean, now?: number): WorkflowRun | undefined;
-/** Append a visible violation; a violation is never a pass. Pure. */
-export declare function resetStepAttempts(run: WorkflowRun, stepId: string): WorkflowRun;
+/** Restore a step's close-gate steer budget; a dispatch count is never reset here. */
+export declare function resetStepSteers(run: WorkflowRun, stepId: string): WorkflowRun;
 export declare function addViolation(run: WorkflowRun, detail: string, options?: {
     readonly kind?: string;
     readonly step?: string;
@@ -278,7 +281,8 @@ export declare function activeStep(run: WorkflowRun): RunStep | undefined;
 /**
  * Request one step. A run executes one main step at a time: requesting a second
  * step while another request is still open is refused. Re-requesting the same
- * step increments its bounded attempt count instead.
+ * step increments its bounded steer count instead; a dispatch refusal count is
+ * a different fact and is only written by the tool executor.
  */
 export declare function requestStep(run: WorkflowRun, stepId: string, now?: number): WorkflowRun;
 /** A bounded copy of a run context: an oversized value keeps its keys and a marker. */

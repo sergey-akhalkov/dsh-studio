@@ -4713,13 +4713,29 @@ export function apply(ctx, config = {}) {
         }
         return undefined;
     };
+    /**
+     * Whether the host confirmed a call never reached its tool body: the batch
+     * reports `ABORTED_BEFORE_DISPATCH` with a synthetic result. An empty or lost
+     * result carries no such confirmation and stays a failure.
+     */
+    const abortedBeforeDispatch = (result) => {
+        if (typeof result !== 'object' || result === null)
+            return false;
+        const error = result.error;
+        if (typeof error !== 'object' || error === null)
+            return false;
+        const info = error.info;
+        if (typeof info !== 'object' || info === null)
+            return false;
+        return info.code === 'ABORTED_BEFORE_DISPATCH';
+    };
     const liveToolRunner = (agent) => {
         const tools = ctx.get('tools');
         if (typeof tools?.execute !== 'function')
             return undefined;
         const execute = tools.execute.bind(tools);
         return {
-            async call(request) {
+            async call(request, signal) {
                 const batch = await execute({
                     // The host executor takes model-shaped tool-call blocks: a `type` and
                     // the JSON string the model would send, not a decoded object.
@@ -4731,12 +4747,23 @@ export function apply(ctx, config = {}) {
                             arguments: JSON.stringify(request.arguments),
                         },
                     ],
-                    signal: AbortSignal.timeout(60_000),
+                    // The turn stop must cancel the dispatch; the host timeout still
+                    // bounds a call no turn owns.
+                    signal: signal === undefined
+                        ? AbortSignal.timeout(60_000)
+                        : AbortSignal.any([signal, AbortSignal.timeout(60_000)]),
                     agent,
                 });
                 const first = batch.results[0];
                 if (first === undefined) {
                     return { ok: false, error: `the ${request.name} tool call failed: no result` };
+                }
+                if (abortedBeforeDispatch(first.result)) {
+                    return {
+                        ok: false,
+                        notStarted: true,
+                        error: `the ${request.name} tool call was aborted before dispatch`,
+                    };
                 }
                 const isShellTool = request.name === 'pwsh' || request.name === 'bash' || request.name === 'terminal_send';
                 const shell = isShellTool ? shellOutcomeOf(first.result) : undefined;
@@ -5721,6 +5748,7 @@ export function apply(ctx, config = {}) {
                 ...(pending?.requestedAt === undefined ? {} : { stepStartedAt: pending.requestedAt }),
             },
             owned: ownedCalls,
+            ...(stop === undefined ? {} : { signal: stop }),
             ...(runner === undefined ? {} : { toolRunner: runner }),
             ...(subagentRunner === undefined ? {} : { subagentRunner }),
             ...(questions === undefined ? {} : { questions }),
@@ -8300,7 +8328,7 @@ export function apply(ctx, config = {}) {
                         steps: completedVerify.steps.map((step) => ({
                             ...Object.fromEntries(Object.entries(step).filter(([key]) => key !== 'evidence' && key !== 'reason')),
                             state: 'open',
-                            attempts: 0,
+                            steers: 0,
                         })),
                     };
                     const persisted = await persistRun(workspace, reopened, auth, runGenerationsAtRead.get(completedVerify.id), sessionGenerationAtRead, completedVerify.updatedAt, stopped);
@@ -10214,7 +10242,7 @@ export function apply(ctx, config = {}) {
                         // An explicit user run or resume gets a fresh bounded budget.
                         const budgeted = {
                             ...run,
-                            steps: run.steps.map((entry) => entry.id === step.id ? { ...entry, attempts: 0 } : entry),
+                            steps: run.steps.map((entry) => entry.id === step.id ? { ...entry, steers: 0 } : entry),
                         };
                         const steered = requestMainStep({
                             run: budgeted,

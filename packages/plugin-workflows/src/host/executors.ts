@@ -15,6 +15,7 @@ import {
 } from './evidence.js'
 import { validateJsonLogic } from './jsonlogic.js'
 import {
+  MAX_TOOL_STEP_ATTEMPTS,
   type RunEvidence,
   requestStep,
   setRunStatus,
@@ -158,7 +159,7 @@ export function requestMainStep(input: MainStepRequest): MainStepResult {
     return { steered: false, run: input.run, reason: `the step is already ${current.state}` }
   }
   const maxAttempts = input.maxAttempts ?? DEFAULT_MAIN_ATTEMPTS
-  if ((current.attempts ?? 0) >= maxAttempts) {
+  if ((current.steers ?? 0) >= maxAttempts) {
     return {
       steered: false,
       run: input.run,
@@ -892,6 +893,8 @@ export interface ToolDispatchRequest {
 export interface ToolDispatchResult {
   readonly ok: boolean
   readonly error?: string
+  /** The host confirmed the call never reached its command. */
+  readonly notStarted?: true
 }
 
 export interface ToolRunner {
@@ -1042,6 +1045,15 @@ export async function runToolStep(input: ToolStepInput): Promise<WorkflowRun> {
   ) {
     rawArguments.description = `workflow: ${input.step.title}`
   }
+  // The intake bound: after the bounded refusals the agent's own call is the
+  // remedy, so the engine stops dispatching and keeps the step open for it.
+  if (input.definition.settings.gate === 'intake' && previousAttempts >= MAX_TOOL_STEP_ATTEMPTS) {
+    const command = typeof rawArguments.command === 'string' ? rawArguments.command : undefined
+    return settleStep(input.run, input.step.id, 'open', {
+      at: input.now,
+      reason: `the engine dispatch was refused ${String(previousAttempts)} time(s) before start; run ${command === undefined ? 'the step command' : `\`${command}\``} yourself; the step settles from that call and its evidence`,
+    })
+  }
   // A turn that stops before the call reaches the host must not fail the run:
   // no command ran, so the step stays open and the next close retries it.
   if (stopped()) {
@@ -1058,6 +1070,9 @@ export async function runToolStep(input: ToolStepInput): Promise<WorkflowRun> {
   } catch (error) {
     const reason = `the tool call failed: ${error instanceof Error ? error.message.slice(0, 200) : String(error).slice(0, 200)}`
     return failed(reason, { kind: 'tool', callId, detail: 'the tool call failed' })
+  }
+  if (outcome.notStarted === true) {
+    return notStarted('the dispatch did not start: the host refused the call before it ran')
   }
   if (!outcome.ok) {
     const reason = `the tool call failed${outcome.error === undefined ? '' : `: ${outcome.error.slice(0, 200)}`}`

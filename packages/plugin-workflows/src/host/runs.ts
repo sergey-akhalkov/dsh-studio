@@ -62,7 +62,10 @@ export interface RunStep {
   readonly state: StepState
   readonly requestedAt?: number
   readonly at?: number
+  /** Dispatch refusals before start; the engine's own retry bound reads it. */
   readonly attempts?: number
+  /** Turn-close steers for this step, the close gate's own per-turn count. */
+  readonly steers?: number
   /** The turn in which this step was last steered, so one turn steers once. */
   readonly lastTurn?: number
   readonly evidence?: RunEvidence
@@ -699,13 +702,13 @@ export function interruptEndedRun(
   return setRunStatus(run, 'interrupted', now, 'the session ended while this run was unfinished')
 }
 
-/** Append a visible violation; a violation is never a pass. Pure. */
-export function resetStepAttempts(run: WorkflowRun, stepId: string): WorkflowRun {
+/** Restore a step's close-gate steer budget; a dispatch count is never reset here. */
+export function resetStepSteers(run: WorkflowRun, stepId: string): WorkflowRun {
   return {
     ...run,
     steps: run.steps.map((step) =>
       step.id === stepId
-        ? (({ lastTurn: _lastTurn, ...rest }) => ({ ...rest, attempts: 0 }))(step)
+        ? (({ lastTurn: _lastTurn, ...rest }) => ({ ...rest, steers: 0 }))(step)
         : step,
     ),
   }
@@ -917,7 +920,8 @@ export function activeStep(run: WorkflowRun): RunStep | undefined {
 /**
  * Request one step. A run executes one main step at a time: requesting a second
  * step while another request is still open is refused. Re-requesting the same
- * step increments its bounded attempt count instead.
+ * step increments its bounded steer count instead; a dispatch refusal count is
+ * a different fact and is only written by the tool executor.
  */
 export function requestStep(run: WorkflowRun, stepId: string, now = Date.now()): WorkflowRun {
   const target = run.steps.find((step) => step.id === stepId)
@@ -941,7 +945,7 @@ export function requestStep(run: WorkflowRun, stepId: string, now = Date.now()):
             ...step,
             state: 'open',
             requestedAt: step.requestedAt ?? now,
-            attempts: (step.attempts ?? 0) + 1,
+            steers: (step.steers ?? 0) + 1,
           }
         : step,
     ),

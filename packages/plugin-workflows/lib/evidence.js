@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { lstat, readdir, readFile, realpath, stat } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { parseDocument } from 'yaml';
-import { CHANGE_NAME } from './command-parse.js';
+import { CHANGE_NAME, parseOpenspecCommand } from './command-parse.js';
 import { globMatches } from './evaluate.js';
 import { isInside } from './fs-change.js';
 import { bindingAcceptsProvider, readPortableApproval, reviewerBinding, taskReviewCoverage, } from './parity.js';
@@ -789,7 +789,9 @@ function toolCheck(evidence, context, item) {
     }
     const call = (context.toolCalls ?? []).find((candidate) => candidate.ok &&
         toolNameMatches(evidence.name, candidate.name) &&
-        (command === undefined || candidate.arguments.command === command) &&
+        (command === undefined ||
+            (typeof candidate.arguments.command === 'string' &&
+                toolCommandMatches(command, candidate.arguments.command))) &&
         (args === undefined || deepSubset(args, candidate.arguments)));
     if (call === undefined) {
         return failure('no-call', `no completed "${evidence.name}" call matches the declared arguments`, undefined, item);
@@ -835,6 +837,21 @@ export function lastCodeWriteAt(calls, workspace) {
 export function commandMatches(configured, invocation) {
     const command = invocation.trim();
     return configured === command || configured === command.replace(/^(?:rtk|pnpm\s+exec)\s+/u, '');
+}
+/** The change name one invocation creates, parsed exactly as the gate parses it:
+ * wrappers and a quoted name normalize to the same call. */
+function createChangeName(command) {
+    const parsed = parseOpenspecCommand(command);
+    return parsed?.kind === 'create-change' ? parsed.name : undefined;
+}
+/** Whether an observed invocation satisfies a declared tool command. The gate's
+ * parser covers the bare, `rtk`, `pnpm exec`, and quoted-name creation forms;
+ * `commandMatches` alone normalizes wrappers but not quoting or spacing. */
+function toolCommandMatches(configured, observed) {
+    if (commandMatches(configured, observed))
+        return true;
+    const expected = createChangeName(configured);
+    return expected !== undefined && expected === createChangeName(observed);
 }
 function shownCommands(commands) {
     const limited = commands

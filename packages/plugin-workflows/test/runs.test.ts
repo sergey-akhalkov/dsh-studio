@@ -498,11 +498,11 @@ describe('run limits and scoping', () => {
     run = requestStep(run, 'requirements', 1_100)
     expect(run.steps.find((step) => step.id === 'requirements')).toMatchObject({
       state: 'open',
-      attempts: 1,
+      steers: 1,
     })
     expect(() => requestStep(run, 'approval', 1_200)).toThrow(/one main step runs at a time/u)
     run = requestStep(run, 'requirements', 1_300)
-    expect(run.steps.find((step) => step.id === 'requirements')?.attempts).toBe(2)
+    expect(run.steps.find((step) => step.id === 'requirements')?.steers).toBe(2)
 
     const oversized = { name: 'auth', payload: 'x'.repeat(10_000) }
     const bounded = boundContext(oversized, 200)

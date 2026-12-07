@@ -456,12 +456,12 @@ export function interruptEndedRun(run, ended, now = Date.now()) {
         return undefined;
     return setRunStatus(run, 'interrupted', now, 'the session ended while this run was unfinished');
 }
-/** Append a visible violation; a violation is never a pass. Pure. */
-export function resetStepAttempts(run, stepId) {
+/** Restore a step's close-gate steer budget; a dispatch count is never reset here. */
+export function resetStepSteers(run, stepId) {
     return {
         ...run,
         steps: run.steps.map((step) => step.id === stepId
-            ? (({ lastTurn: _lastTurn, ...rest }) => ({ ...rest, attempts: 0 }))(step)
+            ? (({ lastTurn: _lastTurn, ...rest }) => ({ ...rest, steers: 0 }))(step)
             : step),
     };
 }
@@ -634,7 +634,8 @@ export function activeStep(run) {
 /**
  * Request one step. A run executes one main step at a time: requesting a second
  * step while another request is still open is refused. Re-requesting the same
- * step increments its bounded attempt count instead.
+ * step increments its bounded steer count instead; a dispatch refusal count is
+ * a different fact and is only written by the tool executor.
  */
 export function requestStep(run, stepId, now = Date.now()) {
     const target = run.steps.find((step) => step.id === stepId);
@@ -656,7 +657,7 @@ export function requestStep(run, stepId, now = Date.now()) {
                 ...step,
                 state: 'open',
                 requestedAt: step.requestedAt ?? now,
-                attempts: (step.attempts ?? 0) + 1,
+                steers: (step.steers ?? 0) + 1,
             }
             : step),
     };

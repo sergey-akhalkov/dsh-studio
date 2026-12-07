@@ -2090,6 +2090,42 @@ describe('owned verification evidence', () => {
     expect(commandMatches('rtk pnpm check', 'pnpm check')).toBe(false)
   })
 
+  it("matches the agent's create-change call in every documented form", async () => {
+    const hostShell = process.platform === 'win32' ? 'pwsh' : 'bash'
+    const evidence = {
+      kind: 'tool' as const,
+      name: 'shell',
+      command: 'openspec new change {name}',
+    }
+    for (const command of [
+      'openspec new change auth',
+      'rtk openspec new change auth',
+      'pnpm exec openspec new change auth',
+      'openspec new change "auth"',
+      'pnpm exec openspec new change "auth"',
+    ]) {
+      const check = await verifyEvidence(evidence, {
+        workspace: '/workspace',
+        values: { name: 'auth' },
+        toolCalls: [{ callId: 'agent-call', name: hostShell, arguments: { command }, ok: true }],
+      })
+      expect(check.ok, command).toBe(true)
+    }
+    const other = await verifyEvidence(evidence, {
+      workspace: '/workspace',
+      values: { name: 'auth' },
+      toolCalls: [
+        {
+          callId: 'agent-call',
+          name: hostShell,
+          arguments: { command: 'pnpm exec openspec new change "other"' },
+          ok: true,
+        },
+      ],
+    })
+    expect(other.ok).toBe(false)
+  })
+
   it('requires a passing configured command after the last code write', async () => {
     const passing = await check({
       workspace: '/workspace',

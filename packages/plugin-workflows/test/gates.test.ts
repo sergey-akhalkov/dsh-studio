@@ -4,6 +4,7 @@ import { join, resolve } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { parseArchiveCommand } from '../src/host/command-parse.ts'
 import { type Definition, validateDefinition } from '../src/host/definitions.ts'
+import { OwnedCalls, runToolStep } from '../src/host/executors.ts'
 import {
   authorizationWriteDecision,
   evaluateArchiveGate,
@@ -15,6 +16,7 @@ import {
   selectBlockingStep,
 } from '../src/host/gates.ts'
 import { HostAuth } from '../src/host/host-auth.ts'
+import { advanceIntake } from '../src/host/intake.ts'
 import { issueAdoptionReceipt, listReceipts } from '../src/host/receipts.ts'
 import {
   createRun,
@@ -1020,6 +1022,93 @@ describe('pre-execute intake gate', () => {
     expect(started).toBe(0)
   })
 
+  it('keeps the dispatch attempt count across the close and stops at the bound', async () => {
+    const workspace = await tempWorkspace()
+    const definition = intakeDefinition()
+    const controller = new AbortController()
+    controller.abort()
+    const owned = new OwnedCalls()
+    const agent = new FakeAgent()
+    let run = createRun({
+      definition: 'change-intake',
+      trigger: 'tool.pre-execute',
+      session: 'session-1',
+      workspace,
+      context: { name: 'auth' },
+      steps: definition.steps.map((entry) => entry.id),
+      now: 1_000,
+    })
+    for (const stepId of ['requirements', 'architecture', 'interface']) {
+      run = settleStep(run, stepId, 'done', { at: 2_000 })
+    }
+    const step = definition.steps.find((entry) => entry.id === 'create-change')
+    if (step === undefined) throw new Error('the intake has no create-change step')
+    const evidenceContextFor = (): Parameters<typeof runToolStep>[0]['evidenceContext'] => ({
+      workspace,
+      values: { name: 'auth' },
+    })
+    for (let refusal = 1; refusal <= 3; refusal += 1) {
+      run = await runToolStep({
+        run,
+        definition,
+        step,
+        runner: {
+          async call() {
+            throw new Error('the turn stopped before the dispatch')
+          },
+        },
+        owned,
+        evidenceContext: evidenceContextFor(),
+        signal: controller.signal,
+      })
+      // The close gate steers the step but never rewrites the dispatch count.
+      const outcome = evaluateTurnClose({
+        run,
+        definition,
+        agent,
+        evidenceContext: evidenceContextFor(),
+        turn: 1,
+        maxBlocks: 3,
+        installedLegacy: installed,
+      })
+      expect(outcome.kind).toBe('refuse')
+      run = outcome.run
+      const current = run.steps.find((entry) => entry.id === 'create-change')
+      expect(current?.attempts).toBe(refusal)
+      expect(current?.steers).toBe(refusal)
+    }
+    // The next close stops dispatching and leaves the agent's own call as the
+    // remedy named on the step.
+    let dispatches = 0
+    const bounded = await advanceIntake({
+      run,
+      definition,
+      values: { name: 'auth' },
+      evidenceContext: evidenceContextFor(),
+      owned,
+      installedLegacy: installed,
+      now: 3_000,
+      toolRunner: {
+        async call() {
+          dispatches += 1
+          return { ok: true }
+        },
+      },
+    })
+    expect(dispatches).toBe(0)
+    const boundedStep = bounded.run.steps.find((entry) => entry.id === 'create-change')
+    expect(boundedStep?.state).toBe('open')
+    expect(boundedStep?.attempts).toBe(3)
+    expect(boundedStep?.reason).toContain('openspec new change auth')
+    expect(bounded.run.status).toBe('running')
+    // The persisted bound still allows the agent's own create-change call.
+    await writeRun(workspace, bounded.run, gateAuth())
+    const runs = await listAuthenticatedRuns(workspace, gateAuth())
+    expect(await evaluateIntakeGate(gateInput(workspace, runs, []))).toMatchObject({
+      kind: 'allow',
+    })
+  })
+
   it('resumes a resumable intake and refuses the call before redirecting to adoption', async () => {
     const workspace = await tempWorkspace()
     let run = intakeRunFor(workspace)
@@ -1529,7 +1618,7 @@ it('refuses a contract too large for the resolved steer', () => {
   expect(outcome.run.turnBlocks ?? 0).toBe(0)
   expect(outcome.run.steps[0]?.requestedAt).toBeUndefined()
 })
-it('steers on every stop in one turn and resets attempts after a violation', () => {
+it('steers on every stop in one turn and resets the steer count after a violation', () => {
   const definition = blockingDefinition()
   const agent = new FakeAgent()
   let run = runFor(definition)
@@ -1548,7 +1637,7 @@ it('steers on every stop in one turn and resets attempts after a violation', () 
     run = outcome.run
   }
   expect(agent.messages).toHaveLength(2)
-  expect(run.steps[0]?.attempts).toBe(2)
+  expect(run.steps[0]?.steers).toBe(2)
   const capped = evaluateTurnClose({
     run,
     definition,
@@ -1560,7 +1649,7 @@ it('steers on every stop in one turn and resets attempts after a violation', () 
     now: 2_100,
   })
   expect(capped.kind).toBe('violation')
-  expect(capped.run.steps[0]?.attempts).toBe(0)
+  expect(capped.run.steps[0]?.steers).toBe(0)
   const nextTurn = evaluateTurnClose({
     run: capped.run,
     definition,
