@@ -1,0 +1,16 @@
+{
+  "rule": "task-review",
+  "change": "fix-intake-dispatch-recovery",
+  "scope": "task",
+  "taskId": "feadd14ea8375588",
+  "digest": "c77537812b8891a18fb85f9dbf1668329242f8adc87635e5dae48dd8ac066074",
+  "worktreeDigest": "7fccabae3900d834ec56f69774355faa2dd17f5a1609e85c9094eb61bc896945",
+  "verdict": "PASS",
+  "findings": [],
+  "target": {
+    "provider": "spawn",
+    "model": "gpt-6.2-astra",
+    "reasoningEffort": "xhigh"
+  },
+  "time": "2026-12-07T22:56:33.358Z"
+}

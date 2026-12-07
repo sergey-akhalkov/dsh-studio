@@ -607,7 +607,12 @@ function registerRoutes(ctx: Context): void {
           const body = await snapshotRead(
             snapshots,
             resolved.workspace,
-            snapshotKey(resolved.session, id === null ? 'capabilities' : 'capability', id ?? '', false),
+            snapshotKey(
+              resolved.session,
+              id === null ? 'capabilities' : 'capability',
+              id ?? '',
+              false,
+            ),
             params.get('fresh') === '1',
             async (): Promise<Record<string, unknown>> =>
               id === null
