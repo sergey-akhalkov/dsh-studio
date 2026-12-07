@@ -221,6 +221,14 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
   const targets = new Map<string, Target>()
   const identities = new Map<string, Promise<RepositoryIdentity>>()
   const sizes = new SizeCache(now)
+  /** Paths each repository identity measured, so its sizes retire with it. */
+  const sizedByRepository = new Map<string, Set<string>>()
+  const forgetRepositorySizes = (commonDir: string, commonId: string | undefined): void => {
+    const key = `${commonDir}\u0000${commonId ?? ''}`
+    const paths = sizedByRepository.get(key)
+    if (paths !== undefined) for (const path of paths) sizes.delete(path)
+    sizedByRepository.delete(key)
+  }
   const inventories = new Map<string, InventoryEntry>()
   const gitOptions = options.runGit === undefined ? {} : { run: options.runGit }
   const readCheckouts =
@@ -355,6 +363,7 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
     // only its own sizes and snapshot retire, a neighbor's stay warm.
     if (existing !== undefined) {
       inventories.delete(commonDir)
+      forgetRepositorySizes(commonDir, existing.commonId)
       for (const facts of existing.display?.facts.worktrees ?? []) sizes.delete(facts.checkout.path)
       for (const facts of existing.deep?.facts.worktrees ?? []) sizes.delete(facts.checkout.path)
     }
@@ -555,9 +564,10 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
       existing = undefined
       if (replaced) {
         // The path now holds another repository; only the predecessor's own
-        // snapshot and sizes retire, so a neighbor workspace stays warm.
+        // snapshot, sizes and measurements retire, so a neighbor stays warm.
         const retired = inventories.get(predecessor.identity.commonDir)
         inventories.delete(predecessor.identity.commonDir)
+        forgetRepositorySizes(predecessor.identity.commonDir, predecessor.commonId)
         for (const facts of retired?.display?.facts.worktrees ?? []) {
           sizes.delete(facts.checkout.path)
         }
@@ -815,6 +825,10 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
       })
       const result = new Map<string, WireSize>()
       for (const [path, measurement] of measured) result.set(path, wireSize(measurement))
+      sizedByRepository.set(
+        `${target.identity.commonDir}\u0000${target.commonId ?? ''}`,
+        new Set(measured.keys()),
+      )
       return result
     },
     cachedSizes(paths) {

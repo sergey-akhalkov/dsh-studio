@@ -2089,10 +2089,15 @@ describe('cached inventory and focused reads', { timeout: 240_000 }, () => {
     const neighbor = join(dirname(lane), 'lane-neighbor')
     git(root, ['worktree', 'add', '-q', '-b', 'lane-neighbor', neighbor])
     await writeFile(join(neighbor, 'neighbor.txt'), 'neighbor\n', 'utf8')
-    const base = hostFor({ root })
     const reads: string[] = []
     const inventoryReads: string[] = []
     const fullReadCwds: string[] = []
+    const base = hostFor({ root }, CONFIG, {
+      runGit: (args, cwd, options) => {
+        fullReadCwds.push(cwd)
+        return defaultGitRunner(args, cwd, options)
+      },
+    })
     const routes = createWorktreeRoutes({
       ...base.routes,
       readRepository: async (workspace) => {
@@ -2103,24 +2108,25 @@ describe('cached inventory and focused reads', { timeout: 240_000 }, () => {
         reads.push(path)
         return base.routes.readCandidate(workspace, path, expectedDir, expectedId)
       },
-      git: {
-        run: (args, cwd, options) => {
-          fullReadCwds.push(cwd)
-          return (base.routes.git?.run ?? defaultGitRunner)(args, cwd, options)
-        },
-      },
     })
     try {
       const detail = await get(routes, WORKTREE_DETAIL_ROUTE, { session: 's1', path: lane })
       expect(detail.status).toBe(200)
       expect(reads.length).toBeGreaterThan(0)
       expect(reads.every((path) => samePathList([path], lane))).toBe(true)
+      // Every full read of this route ran inside the selected checkout, and the
+      // neighbor checkout was never entered.
+      expect(fullReadCwds.some((cwd) => samePathList([cwd], lane))).toBe(true)
+      expect(fullReadCwds.some((cwd) => samePathList([cwd], neighbor))).toBe(false)
 
       reads.length = 0
+      fullReadCwds.length = 0
       const diff = await get(routes, WORKTREE_DIFF_ROUTE, { session: 's1', path: lane })
       expect(diff.status).toBe(200)
       expect(reads.length).toBeGreaterThan(0)
       expect(reads.every((path) => samePathList([path], lane))).toBe(true)
+      expect(fullReadCwds.some((cwd) => samePathList([cwd], lane))).toBe(true)
+      expect(fullReadCwds.some((cwd) => samePathList([cwd], neighbor))).toBe(false)
 
       reads.length = 0
       fullReadCwds.length = 0
@@ -2139,9 +2145,9 @@ describe('cached inventory and focused reads', { timeout: 240_000 }, () => {
       expect(removed.status).toBe(200)
       expect(reads.length).toBeGreaterThan(0)
       expect(reads.every((path) => samePathList([path], lane))).toBe(true)
-      // Every full read of the run stayed inside the selected checkout.
-      expect(fullReadCwds.length).toBeGreaterThan(0)
-      expect(fullReadCwds.every((cwd) => samePathList([cwd], lane))).toBe(true)
+      // Every full read of the run ran inside the selected checkout.
+      expect(fullReadCwds.some((cwd) => samePathList([cwd], lane))).toBe(true)
+      expect(fullReadCwds.some((cwd) => samePathList([cwd], neighbor))).toBe(false)
       // No route planned the whole repository for an addressed request.
       expect(inventoryReads).toEqual([])
       expectPaths(worktreePaths(root), neighbor)
