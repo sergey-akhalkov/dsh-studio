@@ -764,6 +764,18 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
       // earlier measurements because a parent scan may have skipped a subtree
       // that is now ordinary files, or counted a checkout that moved.
       if (await refreshKnownCheckouts()) sizes.clear()
+      // The registration read is asynchronous: re-prove the identity right
+      // before the walk, so a replacement cannot be measured under the old id.
+      const current = await options.readIdentity(target.identity.primary)
+      const currentId = await filesystemId(current.commonDir)
+      if (
+        current.commonDir !== target.identity.commonDir ||
+        target.commonId === undefined ||
+        currentId === undefined ||
+        currentId !== target.commonId
+      ) {
+        throw new Error('the workspace now resolves to another repository')
+      }
       const measured = await measureWorkspace(checkouts, sizes, {
         now,
         ...(rescan ? { rescan: true } : {}),
