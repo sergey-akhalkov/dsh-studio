@@ -1,7 +1,7 @@
 {
   "name": "@dsh-studio/plugin-openspec",
   "version": "4.1.0",
-  "description": "OpenSpec spec-driven workflow: the six core OpenSpec skills packaged on demand from a pinned upstream release, plus a read-only right-sidebar panel for the workspace's active and archived changes, capability specs, specification history and git provenance, with the openspec CLI as a documented prerequisite",
+  "description": "OpenSpec spec-driven workflow: the six core OpenSpec skills packaged on demand from a pinned upstream release, an always-on change-delegation rule that sends change research and authoring to the configured Codex route, plus a read-only right-sidebar panel for the workspace's active and archived changes, capability specs, specification history and git provenance, with the openspec CLI as a documented prerequisite",
   "license": "MIT",
   "icon": "./icon.svg",
   "type": "module",
@@ -35,6 +35,7 @@
     "cordis.fragment.yml",
     "assets/openspec/LICENSE",
     "assets/guidance/task-lanes.md",
+    "assets/guidance/change-delegation.md",
     "assets/workflows/*.json",
     "assets/openspec/openspec-apply-change/SKILL.md",
     "assets/openspec/openspec-archive-change/SKILL.md",
@@ -53,7 +54,8 @@
   "devDependencies": {
     "@deepseek-ai/cordis": "4.1.0",
     "@deepseek-ai/dsh-client-ui-primitives": "0.2.2-rc.2",
-    "@deepseek-ai/dsh-skill": "0.2.2-rc.2"
+    "@deepseek-ai/dsh-skill": "0.2.2-rc.2",
+    "@deepseek-ai/dsh-system-prompt": "0.2.2-rc.2"
   },
   "dsh": {
     "bundle": {

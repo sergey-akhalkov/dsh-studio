@@ -177,6 +177,10 @@
   config:
     default: standard
     selectedDefault: cordis
+- id: dsh-studio-codex-subagent
+  config:
+    model: gpt-6.2-astra
+    reasoningEffort: xhigh
 - id: dsh-studio-mcp-lazy
   config:
     servers:
@@ -310,9 +314,10 @@
       - id: openspec
         label: OpenSpec
         kind: guidance
-        trigger: an OpenSpec skill is loaded
+        trigger: the change-delegation rules are assembled or an OpenSpec skill is loaded
         goal: a change is proposed, applied, and archived by its artifacts
         mounted:
+          section: dsh-studio:change-delegation
           skill: openspec-propose
       - id: rust
         label: Rust

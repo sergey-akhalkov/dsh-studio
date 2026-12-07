@@ -8,7 +8,9 @@ import { registerWorkflowsContribution } from './workflows.js';
 /**
  * OpenSpec plugin: registers the six generated core skills from a pinned
  * upstream release as on-demand catalog entries in the profile's global skill
- * layer. The skill bodies load from the vendored assets only when invoked.
+ * layer, plus one short always-on change-delegation rule read from a
+ * plugin-owned asset. The skill bodies load from the vendored assets only when
+ * invoked.
  *
  * The OpenSpec CLI is a machine prerequisite, not a bundle dependency: this
  * module never installs, downloads, or fetches it. The Web-only change-list
@@ -19,10 +21,17 @@ import { registerWorkflowsContribution } from './workflows.js';
  */
 /** Cordis plugin name, equal to the package name. */
 export const name = '@dsh-studio/plugin-openspec';
-/** Service the registration depends on. */
-export const inject = ['skills'];
+/** Services both registrations depend on. */
+export const inject = ['skills', 'systemPrompt'];
 /** Skill provider name unique inside the global skill layer. */
 const PROVIDER_NAME = 'dsh-studio-openspec';
+/** Namespaced prompt-section name, unique inside the system-prompt registry. */
+const SECTION_NAME = 'dsh-studio:change-delegation';
+/**
+ * Beside the Serena rule (130); equal orders sort by name, and the
+ * change-delegation name sorts first.
+ */
+const SECTION_ORDER = 130;
 /**
  * `BUNDLED_SKILL_RANK` from `@deepseek-ai/dsh-skill@0.2.1-rc.3`, hardcoded
  * because the plugin intentionally imports no DSH package at runtime.
@@ -35,6 +44,7 @@ const OPENSPEC_PACKAGE = '@fission-ai/openspec';
 const packageDirectory = fileURLToPath(new URL('..', import.meta.url));
 const assetsDirectory = join(packageDirectory, 'assets', 'openspec');
 const guidanceFile = join(packageDirectory, 'assets', 'guidance', 'task-lanes.md');
+const delegationFile = join(packageDirectory, 'assets', 'guidance', 'change-delegation.md');
 const lockFile = join(packageDirectory, 'openspec.lock.json');
 /** Skills whose loaded body carries the plugin-owned task-lane guidance. */
 const GUIDANCE_SKILLS = new Set([
@@ -81,12 +91,22 @@ function readLock() {
     }
     return { version, skills };
 }
-/** Read the plugin-owned guidance appended to the task-lifecycle skill bodies. */
-function readGuidance() {
-    const text = readFileSync(guidanceFile, 'utf8');
+/** Read one plugin-owned guidance asset. */
+function readGuidance(file) {
+    const text = readFileSync(file, 'utf8');
     if (text.trim() === '')
-        throw new Error(`${name}: guidance asset ${guidanceFile} is empty`);
+        throw new Error(`${name}: guidance asset ${file} is empty`);
     return text;
+}
+/** Register the change-delegation rule as a literal system-prompt section. */
+function registerDelegationSection(ctx) {
+    const section = {
+        name: SECTION_NAME,
+        order: SECTION_ORDER,
+        text: readGuidance(delegationFile),
+        interpolate: false,
+    };
+    ctx.systemPrompt.section(section);
 }
 /** Refuse a lock that no longer contains every skill the guidance targets. */
 export function assertGuidanceTargets(skills) {
@@ -160,12 +180,14 @@ function createSkillProvider(lock, guidance) {
         },
     };
 }
-/** Register the pinned skill set from the committed lock. */
-export function apply(ctx) {
+/** Register the pinned skill set and the change-delegation rule from the committed assets. */
+export function apply(ctx, config = {}) {
     const lock = readLock();
     assertGuidanceTargets(lock.skills);
-    const guidance = readGuidance();
+    const guidance = readGuidance(guidanceFile);
     ctx.skills.registerProvider(() => createSkillProvider(lock, guidance));
+    if (config.alwaysOn !== false)
+        registerDelegationSection(ctx);
     registerChangeRoute(ctx);
     registerWorkflowsContribution(ctx);
 }

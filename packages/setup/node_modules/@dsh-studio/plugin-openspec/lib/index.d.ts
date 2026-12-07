@@ -2,7 +2,9 @@ import type { Context } from '@deepseek-ai/cordis';
 /**
  * OpenSpec plugin: registers the six generated core skills from a pinned
  * upstream release as on-demand catalog entries in the profile's global skill
- * layer. The skill bodies load from the vendored assets only when invoked.
+ * layer, plus one short always-on change-delegation rule read from a
+ * plugin-owned asset. The skill bodies load from the vendored assets only when
+ * invoked.
  *
  * The OpenSpec CLI is a machine prerequisite, not a bundle dependency: this
  * module never installs, downloads, or fetches it. The Web-only change-list
@@ -13,14 +15,18 @@ import type { Context } from '@deepseek-ai/cordis';
  */
 /** Cordis plugin name, equal to the package name. */
 export declare const name = "@dsh-studio/plugin-openspec";
-/** Service the registration depends on. */
+/** Services both registrations depend on. */
 export declare const inject: string[];
 /** Refuse a lock that no longer contains every skill the guidance targets. */
 export declare function assertGuidanceTargets(skills: ReadonlyArray<{
     name: string;
 }>): void;
-/** Register the pinned skill set from the committed lock. */
-export declare function apply(ctx: Context): void;
+/** Row configuration; only an explicit false hides the always-on rule. */
+interface BundleConfig {
+    alwaysOn?: boolean;
+}
+/** Register the pinned skill set and the change-delegation rule from the committed assets. */
+export declare function apply(ctx: Context, config?: BundleConfig): void;
 /**
  * Read-only fetch routes the Client picker and panel ask for the session
  * workspace's OpenSpec data. They live under `/api` so the carrier-neutral
@@ -58,3 +64,4 @@ export declare const SNAPSHOT_MAX_ENTRIES = 32;
  * `connection.fetch`) keeps the six skills and registers nothing.
  */
 export declare function registerChangeRoute(ctx: Context): void;
+export {};
