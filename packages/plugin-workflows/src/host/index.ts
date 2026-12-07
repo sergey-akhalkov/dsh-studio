@@ -10028,6 +10028,16 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
               start = index + 1
             }
           }
+          // A goal created mid-turn has its turn/start before the scanned window.
+          for (let index = 0; index < start; index += 1) {
+            const event = events[index] as {
+              type?: string
+              data?: { turn?: unknown }
+            }
+            if (event?.type === 'turn/start' && typeof event.data?.turn === 'number') {
+              turn = event.data.turn
+            }
+          }
           for (let index = start; index < events.length; index += 1) {
             const event = events[index] as
               | {
@@ -10099,9 +10109,11 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
             // successful checkpoint; only the close turn's answers are re-checked.
             // An answer from an earlier turn was checked by that turn's own
             // successful checkpoint; only the close turn's answers are re-checked.
+            // An unknown turn stays in the set so a missing marker fails closed.
             replies: replies
               .filter(
                 (reply) =>
+                  reply.turn === 0 ||
                   reply.turn === payload.turn ||
                   (lastCheckpointByTurn.get(reply.turn) ?? -1) <= reply.order,
               )
