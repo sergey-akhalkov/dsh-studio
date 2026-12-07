@@ -40,4 +40,4 @@
 ## 5. Docs and generated tree (serial, resource:generated-tree) — `docs/plugins.md`, `docs/DETAIL.md`, `packages/plugin-worktrees/lib/**`, `packages/setup/**`
 
 - [x] 5.1 Update `docs/plugins.md` (Worktrees panel) and `docs/DETAIL.md` (routes table, read split, cache, removal planning): the list and overview read a cached snapshot, a row carries deep facts or not, the removal routes verify the registration and read one candidate, and the size scan verifies its roots; verify neither page claims the list reads every checkout's flagged state.
-- [ ] 5.2 Run `pnpm build` and then `pnpm gen`, and commit the regenerated `packages/plugin-worktrees/lib/**` together with the refreshed vendored copy under `packages/setup/node_modules/@dsh-studio/plugin-worktrees/**`; verify `pnpm gen:check` and `git diff --exit-code` after the build show no drift.
+- [x] 5.2 Run `pnpm build` and then `pnpm gen`, and commit the regenerated `packages/plugin-worktrees/lib/**` together with the refreshed vendored copy under `packages/setup/node_modules/@dsh-studio/plugin-worktrees/**`; verify `pnpm gen:check` and `git diff --exit-code` after the build show no drift.
