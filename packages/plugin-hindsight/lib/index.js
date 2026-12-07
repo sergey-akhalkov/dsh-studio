@@ -201,6 +201,8 @@ export function apply(ctx, config = {}) {
     const scheduler = createExportScheduler({
         config: exportConfig,
         apiUrl: resolvedApiUrl(config, readMachineConfig()) || 'http://127.0.0.1:8888',
+        minBackoffMs: exportConfig.minBackoffMs,
+        maxBackoffMs: exportConfig.maxBackoffMs,
         log: (line) => console.error(line),
     });
     ctx.effect(() => {

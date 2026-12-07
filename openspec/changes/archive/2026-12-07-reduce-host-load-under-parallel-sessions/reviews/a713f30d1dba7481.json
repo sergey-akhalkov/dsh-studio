@@ -1,0 +1,16 @@
+{
+  "rule": "task-review",
+  "change": "reduce-host-load-under-parallel-sessions",
+  "scope": "task",
+  "taskId": "a713f30d1dba7481",
+  "digest": "fd71401eaf6da72916a911c9761ecfea8765d7a6986916e3576ff42491368dfc",
+  "worktreeDigest": "99180851f86bb86fcbdc13573abd222e9a2be831f96a79ee365afa8caec47a7a",
+  "verdict": "PASS",
+  "findings": [],
+  "target": {
+    "provider": "spawn",
+    "model": "gpt-6.2-astra",
+    "reasoningEffort": "xhigh"
+  },
+  "time": "2026-12-06T22:17:02.226Z"
+}

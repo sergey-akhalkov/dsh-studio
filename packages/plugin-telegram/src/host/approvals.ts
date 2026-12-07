@@ -501,6 +501,12 @@ export class ApprovalBroker {
     }
   }
 
+  /** The live active unarchived mapping; an archived or replaced destination cancels a retry. */
+  private destinationLive(offer: ApprovalOffer): boolean {
+    if (this.options.activeThread === undefined) return true
+    return this.options.activeThread(offer.sessionId) === offer.threadId
+  }
+
   private async deliver(offer: ApprovalOffer): Promise<boolean> {
     const chatId = this.options.chatId()
     if (chatId === undefined) return false
@@ -545,10 +551,10 @@ export class ApprovalBroker {
             {
               maxChars: this.options.maxTextChars,
               priority: true,
-              shouldRun: () => offer.state === 'open' && this.pending.get(offer.callRef) === offer,
-              onRepairedThread: (threadId) => {
-                offer.threadId = threadId
-              },
+              shouldRun: () =>
+                offer.state === 'open' &&
+                this.pending.get(offer.callRef) === offer &&
+                this.destinationLive(offer),
             },
           )
           const redirected = message.message_thread_id
@@ -597,6 +603,19 @@ export class ApprovalBroker {
         await this.reconcileLateCopy(offer)
         return true
       } catch (error) {
+        if (error instanceof TelegramError && error.code === 'suspended') {
+          // The queue repaired the thread before this copy started: restart the
+          // whole card in the live thread instead of cancelling it.
+          const live = this.options.activeThread?.(offer.sessionId)
+          if (live !== undefined && live !== offer.threadId) {
+            offer.threadId = live
+            offer.copyId = this.generateId(6)
+            offer.messageId = null
+            offer.keyboardMessageId = null
+            resumeIndex = 0
+            continue
+          }
+        }
         if (
           error instanceof TelegramError &&
           (error.code === 'network' || error.code === 'server') &&
@@ -633,7 +652,12 @@ export class ApprovalBroker {
         const edited = await this.options.outbox.editMessage(messageId, text, {
           maxChars: this.options.maxTextChars,
           replyMarkup: approvalKeyboard(offer),
-          shouldRun: () => offer.state === 'open' && this.pending.get(offer.callRef) === offer,
+          // The grant buttons follow the card ahead of ordinary queued content.
+          priority: true,
+          shouldRun: () =>
+            offer.state === 'open' &&
+            this.pending.get(offer.callRef) === offer &&
+            this.destinationLive(offer),
         })
         if (edited === true) {
           offer.keyboardMessageId = messageId

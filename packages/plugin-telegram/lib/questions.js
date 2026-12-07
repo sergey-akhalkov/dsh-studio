@@ -1190,6 +1190,8 @@ export class QuestionBroker {
             let deliveredThread = null;
             const deliveredIds = [];
             let failed;
+            let restart = false;
+            let repairedThread;
             for (const part of parts) {
                 if (this.currentCopy(record.callRef, record.copyId) === undefined) {
                     await this.reconcileDelivery(record, firstId, keyboardId, deliveredThread, deliveredIds);
@@ -1216,12 +1218,25 @@ export class QuestionBroker {
                         priority: true,
                         shouldRun: () => {
                             const latest = this.options.state.state.questions[record.callRef];
-                            return latest?.state === 'open' && latest.copyId === record.copyId;
+                            if (latest?.state !== 'open' || latest.copyId !== record.copyId)
+                                return false;
+                            if (this.options.activeThread === undefined)
+                                return true;
+                            return this.options.activeThread(record.sessionId) === record.threadId;
                         },
                         onRepairedThread: (threadId) => {
-                            // Persist the repaired destination before the redirected send leaves.
-                            record.threadId = threadId;
-                            this.persistThread(record, threadId);
+                            // Persist the repaired destination, then cancel this part: the form
+                            // must restart from its first part in the new thread. A settlement
+                            // or newer copy that landed during the repair keeps the record.
+                            const current = this.options.state.state.questions[record.callRef];
+                            if (current !== undefined &&
+                                current.copyId === record.copyId &&
+                                current.state === 'open') {
+                                record.threadId = threadId;
+                                this.persistThread(record, threadId);
+                            }
+                            repairedThread = threadId;
+                            throw new TelegramError('suspended', 'the question thread was repaired');
                         },
                     });
                     if (firstId === null)
@@ -1231,6 +1246,42 @@ export class QuestionBroker {
                     }
                     deliveredIds.push(message.message_id);
                     const actualThread = message.message_thread_id ?? record.threadId;
+                    if (part.keyboard !== undefined &&
+                        deliveredThread !== null &&
+                        actualThread !== deliveredThread) {
+                        // A repaired thread must not receive only the buttons: invalidate this
+                        // copy, drop the stray keyboard, and restart the full form in the new thread.
+                        await this.options.outbox
+                            .editMessage(message.message_id, text, {
+                            maxChars: this.options.maxTextChars,
+                            replyMarkup: null,
+                            shouldRun: () => {
+                                const latest = this.options.state.state.questions[record.callRef];
+                                return latest?.state === 'open' && latest.copyId === record.copyId;
+                            },
+                        })
+                            .catch(() => undefined);
+                        const stillOpen = this.currentCopy(record.callRef, record.copyId);
+                        if (stillOpen === undefined) {
+                            await this.reconcileDelivery(record, firstId, keyboardId, deliveredThread, deliveredIds);
+                            return true;
+                        }
+                        const nextCopy = this.generateId(6);
+                        this.options.state.save((state) => {
+                            const target = state.questions[record.callRef];
+                            if (target === undefined || target.copyId !== record.copyId)
+                                return;
+                            target.copyId = nextCopy;
+                            target.threadId = actualThread;
+                            target.messageId = null;
+                            target.updatedAt = this.now();
+                        });
+                        record.copyId = nextCopy;
+                        record.threadId = actualThread;
+                        record.messageId = null;
+                        restart = true;
+                        break;
+                    }
                     if (actualThread !== record.threadId) {
                         record.threadId = actualThread;
                         this.persistThread(record, actualThread);
@@ -1238,6 +1289,35 @@ export class QuestionBroker {
                     deliveredThread = actualThread;
                 }
                 catch (error) {
+                    if (repairedThread !== undefined) {
+                        // The repair may return after the question was answered or after a
+                        // newer copy took over; that durable copy owns this record.
+                        const current = this.options.state.state.questions[record.callRef];
+                        if (current === undefined || current.copyId !== record.copyId)
+                            return true;
+                        if (current.state !== 'open') {
+                            // Keep the parts accepted under this copy and render the settlement
+                            // there instead of opening a copy no message points at.
+                            await this.reconcileDelivery(record, firstId, keyboardId, deliveredThread, deliveredIds);
+                            return true;
+                        }
+                        const destination = repairedThread;
+                        const nextCopy = this.generateId(6);
+                        this.options.state.save((state) => {
+                            const target = state.questions[record.callRef];
+                            if (target === undefined || target.copyId !== record.copyId)
+                                return;
+                            target.copyId = nextCopy;
+                            target.threadId = destination;
+                            target.messageId = null;
+                            target.updatedAt = this.now();
+                        });
+                        record.copyId = nextCopy;
+                        record.threadId = destination;
+                        record.messageId = null;
+                        restart = true;
+                        break;
+                    }
                     failed = error;
                     break;
                 }
@@ -1246,6 +1326,10 @@ export class QuestionBroker {
                     await this.reconcileDelivery(record, firstId, keyboardId, deliveredThread, deliveredIds);
                     return true;
                 }
+            }
+            if (restart) {
+                attempt -= 1;
+                continue;
             }
             if (this.currentCopy(record.callRef, record.copyId) === undefined) {
                 await this.reconcileDelivery(record, firstId, keyboardId, deliveredThread, deliveredIds);

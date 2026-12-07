@@ -222,16 +222,22 @@ async function snapshot(workspace: string, onError: (error: Error) => void): Pro
     return { files, dirs }
   }
   for (const name of rootEntries.directories) {
+    // Archived files are never hashed; one synthetic entry per archived change keeps
+    // the archive-move event the shadow trigger needs.
     if (name === 'archive') {
       const archive = join(root, name)
       if ((await canonicalInside(workspaceReal, archive)) === undefined) continue
-      dirs.add(relativePath(workspace, archive))
       for (const archived of (await listEntries(archive)).directories) {
-        await addChange(join(archive, archived))
+        const path = join(archive, archived)
+        const rel = relativePath(workspace, path)
+        files.set(rel, {
+          sig: `archive:${archived}`,
+          hash: createHash('sha256').update(rel).digest('hex').slice(0, 16),
+        })
       }
-    } else {
-      await addChange(join(root, name))
+      continue
     }
+    await addChange(join(root, name))
   }
   return { files, dirs }
 }

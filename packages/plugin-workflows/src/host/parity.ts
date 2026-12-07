@@ -1179,7 +1179,7 @@ export interface CheckpointGoalEpoch {
 }
 
 /** Recompute the write-time digest over the persisted record the close reads. */
-function checkpointRecordDigest(record: CheckpointCloseRecord): string | undefined {
+export function checkpointRecordDigest(record: CheckpointCloseRecord): string | undefined {
   if (
     typeof record.checkpoint !== 'string' ||
     typeof record.revision !== 'number' ||

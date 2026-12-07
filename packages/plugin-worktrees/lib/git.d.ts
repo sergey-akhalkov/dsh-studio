@@ -57,6 +57,11 @@ export interface GitOptions {
     readonly worktreeConcurrency?: number;
     /** Deadline for one worktree's initial inventory read; expiry keeps the row. */
     readonly worktreeTimeoutMs?: number;
+    /** Registrations Git marked prunable: their subtrees are never walked. */
+    readonly excludeWalkPaths?: readonly string[];
+    /** The repository the caller proved; a replacement is refused before any read. */
+    readonly expectCommonDir?: string;
+    readonly expectCommonId?: string;
 }
 /**
  * One read-only Git command for the panel's review and fingerprint paths.
@@ -250,7 +255,7 @@ export interface NestedDirectoryEntry {
  * included. Bounded: a scan that hits a cap or cannot read a directory proves
  * nothing about the rest, so it reports incomplete instead of clear.
  */
-export declare function readNestedCheckouts(root: string, openDirectory?: (path: string) => Promise<AsyncIterable<NestedDirectoryEntry>>, markerExists?: (path: string) => Promise<boolean>, sameEntry?: (left: string, right: string) => Promise<boolean | undefined>, signal?: AbortSignal): Promise<{
+export declare function readNestedCheckouts(root: string, openDirectory?: (path: string) => Promise<AsyncIterable<NestedDirectoryEntry>>, markerExists?: (path: string) => Promise<boolean>, sameEntry?: (left: string, right: string) => Promise<boolean | undefined>, signal?: AbortSignal, exclude?: readonly string[]): Promise<{
     checkouts: string[];
     complete: boolean;
     issue?: string;

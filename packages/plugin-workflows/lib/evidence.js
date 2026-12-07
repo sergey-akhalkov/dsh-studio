@@ -830,10 +830,11 @@ export function lastCodeWriteAt(calls, workspace) {
     return last;
 }
 /** The legacy command matcher: the invocation matches a configured command
- * directly, or after removing one leading rtk wrapper from the invocation. */
+ * directly, or after removing one leading `rtk` or `pnpm exec` wrapper — the
+ * forms the pre-execute gate normalizes to the same match. */
 export function commandMatches(configured, invocation) {
     const command = invocation.trim();
-    return configured === command || configured === command.replace(/^rtk\s+/u, '');
+    return configured === command || configured === command.replace(/^(?:rtk|pnpm\s+exec)\s+/u, '');
 }
 function shownCommands(commands) {
     const limited = commands

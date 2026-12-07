@@ -987,6 +987,39 @@ describe('pre-execute intake gate', () => {
     expect(decision).toMatchObject({ kind: 'allow' })
   })
 
+  it('allows the agent own create-change call while its run waits on that step', async () => {
+    const workspace = await tempWorkspace()
+    const run = settleStep(intakeRunFor(workspace), 'requirements', 'done', { at: 2_000 })
+    await writeRun(workspace, run, gateAuth())
+    const runs = await listAuthenticatedRuns(workspace, gateAuth())
+    const decision = await evaluateIntakeGate(gateInput(workspace, runs, []))
+    expect(decision).toMatchObject({ kind: 'allow', runId: run.id })
+  })
+
+  it('resumes a failed intake instead of starting a second run', async () => {
+    const workspace = await tempWorkspace()
+    const failed = setRunStatus(intakeRunFor(workspace), 'failed', 2_000)
+    await writeRun(workspace, failed, gateAuth())
+    const runs = await listAuthenticatedRuns(workspace, gateAuth())
+    let resumed = 0
+    let started = 0
+    const decision = await evaluateIntakeGate(
+      gateInput(workspace, runs, [], {
+        startRun: async () => {
+          started += 1
+          return { runId: 'run-new' }
+        },
+        resumeRun: async () => {
+          resumed += 1
+          return { stepId: 'create-change' }
+        },
+      }),
+    )
+    expect(decision).toMatchObject({ kind: 'deny', action: 'resumed', runId: failed.id })
+    expect(resumed).toBe(1)
+    expect(started).toBe(0)
+  })
+
   it('resumes a resumable intake and refuses the call before redirecting to adoption', async () => {
     const workspace = await tempWorkspace()
     let run = intakeRunFor(workspace)

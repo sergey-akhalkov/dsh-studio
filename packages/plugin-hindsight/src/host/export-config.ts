@@ -13,6 +13,10 @@ export interface ExportConfig {
   dir?: string
   /** Minutes between automatic exports (default 5). */
   intervalMinutes?: number
+  /** Cooldown after the first failed cycle in milliseconds (default five minutes). */
+  minBackoffMs?: number
+  /** Upper bound for the failure cooldown in milliseconds (default one hour). */
+  maxBackoffMs?: number
   /** Commit a changed snapshot (default true). */
   autoCommit?: boolean
   /** Push after a commit when a remote is configured (default true). */
@@ -40,6 +44,8 @@ export interface ResolvedExportConfig {
   readonly dir: string
   readonly remote?: string
   readonly intervalMinutes: number
+  readonly minBackoffMs: number
+  readonly maxBackoffMs: number
   readonly autoCommit: boolean
   readonly autoPush: boolean
   readonly includeHistory: boolean
@@ -51,6 +57,8 @@ export interface ResolvedExportConfig {
 export const DEFAULT_EXPORT_CONFIG = Object.freeze({
   enabled: true,
   intervalMinutes: 5,
+  minBackoffMs: 5 * 60_000,
+  maxBackoffMs: 60 * 60_000,
   autoCommit: true,
   autoPush: true,
   includeHistory: false,
@@ -94,6 +102,13 @@ function pickMinutes(value: unknown): number {
     : DEFAULT_EXPORT_CONFIG.intervalMinutes
 }
 
+function pickFirstValid(values: readonly unknown[], fallback: number): number {
+  for (const value of values) {
+    if (typeof value === 'number' && Number.isFinite(value) && value > 0) return value
+  }
+  return fallback
+}
+
 function pickText(value: unknown): string | undefined {
   return typeof value === 'string' && value.trim() !== '' ? value.trim() : undefined
 }
@@ -105,6 +120,14 @@ export function resolveExportConfig(
   home: string = homedir(),
 ): ResolvedExportConfig {
   const dir = pickText(machine.dir) ?? pickText(config.dir) ?? join(home, 'hindsight-export')
+  const maxBackoffMs = pickFirstValid(
+    [machine.maxBackoffMs, config.maxBackoffMs],
+    DEFAULT_EXPORT_CONFIG.maxBackoffMs,
+  )
+  const minBackoffMs = Math.min(
+    pickFirstValid([machine.minBackoffMs, config.minBackoffMs], DEFAULT_EXPORT_CONFIG.minBackoffMs),
+    maxBackoffMs,
+  )
   return {
     enabled: pickBoolean(
       machine.enabled,
@@ -113,6 +136,8 @@ export function resolveExportConfig(
     dir: resolve(dir),
     remote: pickText(machine.remote),
     intervalMinutes: pickMinutes(machine.intervalMinutes ?? config.intervalMinutes),
+    minBackoffMs,
+    maxBackoffMs,
     autoCommit: pickBoolean(
       machine.autoCommit,
       pickBoolean(config.autoCommit, DEFAULT_EXPORT_CONFIG.autoCommit),

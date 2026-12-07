@@ -86,6 +86,15 @@ describe('export configuration', () => {
     ).toBe(5)
   })
 
+  it('lets a valid profile bound win over an invalid local value', () => {
+    const home = tempDir()
+    const resolved = resolveExportConfig({ maxBackoffMs: 60_000 }, { maxBackoffMs: 0 }, home)
+    expect(resolved.maxBackoffMs).toBe(60_000)
+    expect(resolved.minBackoffMs).toBe(60_000)
+    expect(resolveExportConfig({}, {}, home).minBackoffMs).toBe(5 * 60_000)
+    expect(resolveExportConfig({}, {}, home).maxBackoffMs).toBe(60 * 60_000)
+  })
+
   it('reads the machine-local file and treats invalid content as no overrides', () => {
     const dir = tempDir()
     const path = join(dir, 'hindsight-export.json')

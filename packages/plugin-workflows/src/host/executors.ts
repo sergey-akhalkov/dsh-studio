@@ -997,6 +997,15 @@ export async function runToolStep(input: ToolStepInput): Promise<WorkflowRun> {
       'failed',
       input.now,
     )
+  /** The dispatch never reached the command: keep the step retryable and the run alive. */
+  const notStarted = (reason: string): WorkflowRun =>
+    settleStep(input.run, input.step.id, 'open', {
+      at: input.now,
+      reason,
+      attempts: previousAttempts + 1,
+    })
+  // A function, not a property read: the abort can land during any await below.
+  const stopped = (): boolean => input.signal?.aborted === true
   const spec = input.step.tool
   if (spec === undefined) {
     return failed('the tool step declares no tool')
@@ -1033,6 +1042,11 @@ export async function runToolStep(input: ToolStepInput): Promise<WorkflowRun> {
   ) {
     rawArguments.description = `workflow: ${input.step.title}`
   }
+  // A turn that stops before the call reaches the host must not fail the run:
+  // no command ran, so the step stays open and the next close retries it.
+  if (stopped()) {
+    return notStarted('the dispatch did not start: the turn stopped first')
+  }
   const callId = newOwnedCallId(input.run, input.step)
   input.owned.add(callId)
   let outcome: ToolDispatchResult
@@ -1046,10 +1060,8 @@ export async function runToolStep(input: ToolStepInput): Promise<WorkflowRun> {
     return failed(reason, { kind: 'tool', callId, detail: 'the tool call failed' })
   }
   if (!outcome.ok) {
-    return failed(
-      `the tool call failed${outcome.error === undefined ? '' : `: ${outcome.error.slice(0, 200)}`}`,
-      { kind: 'tool', callId, detail: 'the tool call failed' },
-    )
+    const reason = `the tool call failed${outcome.error === undefined ? '' : `: ${outcome.error.slice(0, 200)}`}`
+    return failed(reason, { kind: 'tool', callId, detail: 'the tool call failed' })
   }
   return settleStep(input.run, input.step.id, 'done', {
     at: input.now,

@@ -4,7 +4,7 @@ import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   bankFolderName,
   createExportScheduler,
@@ -61,6 +61,8 @@ function exportConfig(overrides: Partial<ResolvedExportConfig> = {}): ResolvedEx
     enabled: true,
     dir: tempDir(),
     intervalMinutes: 5,
+    minBackoffMs: 5 * 60_000,
+    maxBackoffMs: 60 * 60_000,
     autoCommit: true,
     autoPush: true,
     includeHistory: false,
@@ -238,5 +240,119 @@ describe('export scheduler', () => {
     const started = Date.now()
     await scheduler.dispose()
     expect(Date.now() - started).toBeLessThan(2_000)
+  })
+
+  it('backs off after a failed cycle, caps the growth, and runs the dispose cycle', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    try {
+      vi.setSystemTime(new Date(0))
+      const port = await closedPort()
+      const logs: string[] = []
+      let disposeSettled: () => void = () => undefined
+      const disposeCycle = new Promise<void>((resolve) => {
+        disposeSettled = resolve
+      })
+      const scheduler = createExportScheduler({
+        config: exportConfig({ dir: join(tempDir(), 'repo') }),
+        apiUrl: `http://127.0.0.1:${port}`,
+        client: FAST_CLIENT,
+        minBackoffMs: 60_000,
+        maxBackoffMs: 120_000,
+        log: (line) => {
+          logs.push(line)
+          if (logs.length === 5) disposeSettled()
+        },
+      })
+      expect((await scheduler.run('interval'))?.outcome).toBe('failed')
+      vi.setSystemTime(new Date(59_999))
+      expect(await scheduler.run('interval')).toBeUndefined()
+      vi.setSystemTime(new Date(60_001))
+      expect((await scheduler.run('interval'))?.outcome).toBe('failed')
+      vi.setSystemTime(new Date(180_000))
+      expect(await scheduler.run('interval')).toBeUndefined()
+      vi.setSystemTime(new Date(180_002))
+      expect((await scheduler.run('interval'))?.outcome).toBe('failed')
+      vi.setSystemTime(new Date(300_001))
+      expect(await scheduler.run('idle')).toBeUndefined()
+      expect(await scheduler.run('interval')).toBeUndefined()
+      vi.setSystemTime(new Date(300_002))
+      expect((await scheduler.run('interval'))?.outcome).toBe('failed')
+      vi.setSystemTime(new Date(300_003))
+      await scheduler.dispose()
+      await disposeCycle
+      expect(logs.filter((line) => line.includes('cycle failed'))).toHaveLength(5)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('resets the failure backoff after a successful cycle', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    try {
+      vi.setSystemTime(new Date(0))
+      const port = await closedPort()
+      const healthy = await fake({ banks: [] })
+      let apiUrl = `http://127.0.0.1:${port}`
+      const scheduler = createExportScheduler({
+        config: exportConfig({ dir: join(tempDir(), 'repo') }),
+        get apiUrl() {
+          return apiUrl
+        },
+        client: FAST_CLIENT,
+        minBackoffMs: 60_000,
+        maxBackoffMs: 120_000,
+      })
+      expect((await scheduler.run('interval'))?.outcome).toBe('failed')
+      vi.setSystemTime(new Date(60_001))
+      expect((await scheduler.run('interval'))?.outcome).toBe('failed')
+      vi.setSystemTime(new Date(180_002))
+      apiUrl = healthy.url
+      expect((await scheduler.run('interval'))?.outcome).toBe('unchanged')
+      vi.setSystemTime(new Date(180_003))
+      apiUrl = `http://127.0.0.1:${port}`
+      expect((await scheduler.run('interval'))?.outcome).toBe('failed')
+      vi.setSystemTime(new Date(240_002))
+      expect(await scheduler.run('interval')).toBeUndefined()
+      vi.setSystemTime(new Date(240_004))
+      expect((await scheduler.run('interval'))?.outcome).toBe('failed')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('uses the documented default backoff without options', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    try {
+      vi.setSystemTime(new Date(0))
+      const port = await closedPort()
+      const scheduler = createExportScheduler({
+        config: exportConfig({ dir: join(tempDir(), 'repo') }),
+        apiUrl: `http://127.0.0.1:${port}`,
+        client: FAST_CLIENT,
+      })
+      expect((await scheduler.run('interval'))?.outcome).toBe('failed')
+      vi.setSystemTime(new Date(299_999))
+      expect(await scheduler.run('interval')).toBeUndefined()
+      vi.setSystemTime(new Date(300_001))
+      expect((await scheduler.run('interval'))?.outcome).toBe('failed')
+      vi.setSystemTime(new Date(899_999))
+      expect(await scheduler.run('interval')).toBeUndefined()
+      vi.setSystemTime(new Date(900_001))
+      expect((await scheduler.run('interval'))?.outcome).toBe('failed')
+      vi.setSystemTime(new Date(2_099_999))
+      expect(await scheduler.run('interval')).toBeUndefined()
+      vi.setSystemTime(new Date(2_100_001))
+      expect((await scheduler.run('interval'))?.outcome).toBe('failed')
+      vi.setSystemTime(new Date(4_499_999))
+      expect(await scheduler.run('interval')).toBeUndefined()
+      vi.setSystemTime(new Date(4_500_001))
+      expect((await scheduler.run('interval'))?.outcome).toBe('failed')
+      vi.setSystemTime(new Date(8_100_000))
+      expect(await scheduler.run('interval')).toBeUndefined()
+      vi.setSystemTime(new Date(8_100_002))
+      expect((await scheduler.run('interval'))?.outcome).toBe('failed')
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })

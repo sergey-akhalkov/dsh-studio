@@ -1202,6 +1202,30 @@ it('keeps the call id on both failed dispatch paths', async () => {
   expect(retried.steps[0]?.attempts).toBe(3)
 })
 
+it('keeps a dispatch that never started retryable', async () => {
+  let dispatched = 0
+  const controller = new AbortController()
+  controller.abort()
+  const run = await runToolStep({
+    run: toolRun(),
+    definition: toolDefinition,
+    step: toolDefinition.steps[0] as (typeof toolDefinition.steps)[number],
+    runner: {
+      async call() {
+        dispatched += 1
+        return { ok: true }
+      },
+    },
+    owned: new OwnedCalls(),
+    evidenceContext,
+    signal: controller.signal,
+  })
+  expect(dispatched).toBe(0)
+  expect(run.steps[0]?.state).toBe('open')
+  expect(run.steps[0]?.attempts).toBe(1)
+  expect(run.status).toBe('running')
+})
+
 it('refuses placeholders other than {name} before dispatch', async () => {
   let dispatched = 0
   const run = await runToolStep({

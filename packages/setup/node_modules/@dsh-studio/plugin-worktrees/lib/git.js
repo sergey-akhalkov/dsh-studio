@@ -125,6 +125,9 @@ function optionsWithDefaults(options) {
         maxUnmergedCommits: options.maxUnmergedCommits ?? DEFAULT_MAX_UNMERGED_COMMITS,
         worktreeConcurrency: options.worktreeConcurrency ?? DEFAULT_WORKTREE_CONCURRENCY,
         worktreeTimeoutMs: options.worktreeTimeoutMs ?? DEFAULT_WORKTREE_TIMEOUT_MS,
+        excludeWalkPaths: options.excludeWalkPaths ?? [],
+        ...(options.expectCommonDir === undefined ? {} : { expectCommonDir: options.expectCommonDir }),
+        ...(options.expectCommonId === undefined ? {} : { expectCommonId: options.expectCommonId }),
     };
 }
 /** Run one git command with the per-command timeout; truncation is reported, not thrown. */
@@ -1113,11 +1116,12 @@ export async function readNestedCheckouts(root, openDirectory = opendir, markerE
             return false;
         throw error;
     }
-}, sameEntry = sameFilesystemEntry, signal) {
+}, sameEntry = sameFilesystemEntry, signal, exclude = []) {
     const pending = [
         { absolute: root, relative: '', depth: 0 },
     ];
     const checkouts = [];
+    const skipped = [];
     let discovered = 1;
     for (let index = 0; index < pending.length; index += 1) {
         if (signal?.aborted) {
@@ -1128,6 +1132,12 @@ export async function readNestedCheckouts(root, openDirectory = opendir, markerE
             };
         }
         const current = pending[index];
+        // A prunable registration's path may hold an unrelated directory; its
+        // subtree is never opened, and the scan cannot claim completeness.
+        if (exclude.some((path) => samePath(path, current.absolute))) {
+            skipped.push(current.relative === '' ? current.absolute : current.relative);
+            continue;
+        }
         // Probe the marker before opening the directory: a nested checkout is not
         // descended into, and its directory width is never loaded.
         if (current.relative !== '') {
@@ -1247,6 +1257,13 @@ export async function readNestedCheckouts(root, openDirectory = opendir, markerE
                 issue: `the nested-checkout scan could not read "${current.relative === '' ? '.' : current.relative}": ${errorText(error)}`,
             };
         }
+    }
+    if (skipped.length > 0) {
+        return {
+            checkouts,
+            complete: false,
+            issue: `the nested-checkout scan skipped the prunable registration "${skipped[0] ?? ''}"`,
+        };
     }
     return { checkouts, complete: true };
 }
@@ -1380,7 +1397,7 @@ export async function readWorktree(checkout, identity, options = {}, signal, inv
     }
     let [submodule, initialNested] = await Promise.all([
         readSubmodule(resolved, cwd),
-        readNestedCheckouts(cwd, undefined, undefined, undefined, signal),
+        readNestedCheckouts(cwd, undefined, undefined, undefined, signal, options.excludeWalkPaths),
     ]);
     let nested = initialNested;
     // Revalidate after the containment walk: an assume-unchanged edit made while
@@ -1403,7 +1420,7 @@ export async function readWorktree(checkout, identity, options = {}, signal, inv
     // can appear during that pass. Re-scan containment after the final hash.
     if (flagged.length > 0) {
         const [after, submoduleAfter] = await Promise.all([
-            readNestedCheckouts(cwd, undefined, undefined, undefined, signal),
+            readNestedCheckouts(cwd, undefined, undefined, undefined, signal, options.excludeWalkPaths),
             readSubmodule(resolved, cwd),
         ]);
         if (submoduleAfter.populated)
@@ -1449,7 +1466,7 @@ export async function readWorktree(checkout, identity, options = {}, signal, inv
     if (flagged.length > 0 || flaggedBeforeStatus.length > 0) {
         const [submoduleFinal, nestedFinal] = await Promise.all([
             readSubmodule(resolved, cwd),
-            readNestedCheckouts(cwd, undefined, undefined, undefined, signal),
+            readNestedCheckouts(cwd, undefined, undefined, undefined, signal, options.excludeWalkPaths),
         ]);
         if (submoduleFinal.populated)
             submodule = submoduleFinal;
@@ -1489,7 +1506,7 @@ export async function readWorktree(checkout, identity, options = {}, signal, inv
     // created during it would otherwise be absent from the removal decision.
     const [ignoredAfter, nestedAfter, submoduleAfter] = await Promise.all([
         readIgnored(resolved, cwd),
-        readNestedCheckouts(cwd, undefined, undefined, undefined, signal),
+        readNestedCheckouts(cwd, undefined, undefined, undefined, signal, options.excludeWalkPaths),
         readSubmodule(resolved, cwd),
     ]);
     ignored = {
@@ -1794,8 +1811,11 @@ function incompleteWorktreeFacts(checkout, issue, deep) {
         flagged: [],
         flaggedComplete: false,
         flaggedIssue: issue,
-        submodulePopulated: true,
-        submoduleIssue: issue,
+        // A display read proves no submodule or ignored fact; a full read that did
+        // not finish stays fail-closed.
+        ...(deep
+            ? { submodulePopulated: true, submoduleIssue: issue }
+            : { submodulePopulated: false, ignored: [], ignoredComplete: false }),
         nestedCheckouts: [],
         submoduleCheckouts: [],
         nestedComplete: false,
@@ -1810,8 +1830,23 @@ export async function readRepository(workspace, options = {}) {
     // One listing supplies both the identity and the rows: two listings can
     // straddle a base change or a detach, so the displayed ancestry would
     // describe a repository state that never existed for these rows.
-    const checkouts = await listCheckouts(workspace, options);
+    // A prunable registration names a checkout Git already considers gone; its
+    // path may now hold an unrelated directory, so it never reaches a worker. It
+    // still appears as a kept row, and its subtree is excluded from a parent walk.
+    const listed = await listCheckouts(workspace, options);
+    const checkouts = listed.filter((entry) => entry.prunable === undefined);
+    const prunable = listed.filter((entry) => entry.prunable !== undefined);
+    const excludeWalkPaths = prunable.map((entry) => entry.path);
     const identity = await resolveRepositoryIdentity(workspace, options, checkouts);
+    // The caller's proved identity gates the walk: a replacement registered
+    // between the caller's check and this listing is refused before any read.
+    if (options.expectCommonDir !== undefined && identity.commonDir !== options.expectCommonDir) {
+        throw new GitCommandError('the workspace now resolves to another repository', null);
+    }
+    if (options.expectCommonId !== undefined &&
+        (identity.commonId === undefined || identity.commonId !== options.expectCommonId)) {
+        throw new GitCommandError('the repository identity changed before the inventory read', null);
+    }
     const facts = Array.from({ length: checkouts.length });
     let next = 0;
     const worker = async () => {
@@ -1823,6 +1858,13 @@ export async function readRepository(workspace, options = {}) {
                 return;
             const controller = new AbortController();
             let expired = false;
+            // A prunable registration nested inside this checkout means its subtree
+            // may now hold an unrelated directory: no git or filesystem read may run
+            // here, and the row stays unverified.
+            if (excludeWalkPaths.some((path) => isInside(checkout.path, path))) {
+                facts[index] = incompleteWorktreeFacts(checkout, 'a prunable registration is nested inside this checkout', true);
+                continue;
+            }
             let releaseBound;
             let shutdown;
             const bound = new Promise((settle) => {
@@ -1836,7 +1878,7 @@ export async function readRepository(workspace, options = {}) {
                 shutdown = setTimeout(() => releaseBound?.(), 2_000);
             }, resolved.worktreeTimeoutMs);
             try {
-                const read = readWorktree(checkout, identity, options, controller.signal, true);
+                const read = readWorktree(checkout, identity, { ...options, excludeWalkPaths }, controller.signal, true);
                 const result = await Promise.race([read, bound]);
                 if (result === undefined) {
                     facts[index] = incompleteWorktreeFacts(checkout, `the worktree read exceeded ${String(resolved.worktreeTimeoutMs)} ms and did not stop`, deep);
@@ -1866,6 +1908,11 @@ export async function readRepository(workspace, options = {}) {
         const checkout = checkouts[index];
         return incompleteWorktreeFacts(checkout, 'no inventory slot could make progress for this checkout', deep);
     });
+    // A prunable registration is kept as an unreadable row: its checkout is gone,
+    // so no read may touch the path, and the sweep report still names it.
+    for (const entry of prunable) {
+        completeFacts.push(incompleteWorktreeFacts(entry, `the registration is prunable: ${entry.prunable ?? 'prunable'}`, true));
+    }
     let resolvedInTime = true;
     let resolutionTimer;
     const fallbackPaths = new Promise((settle) => {
@@ -2197,6 +2244,10 @@ export async function readCandidateWorktree(workspace, wantedPath, options = {},
     if (entryIndex === -1)
         return undefined;
     const entry = before[entryIndex];
+    // A prunable registration is not a working tree: its path may hold an
+    // unrelated directory, so the candidate is refused before any read.
+    if (entry.prunable !== undefined)
+        return undefined;
     const facts = await readWorktree(entry, identity, options, signal);
     // Re-list registrations *after* the facts read: a child registered during
     // that read must invalidate containment, and a changed head invalidates the
@@ -2207,6 +2258,10 @@ export async function readCandidateWorktree(workspace, wantedPath, options = {},
     if (current === -1)
         return undefined;
     const afterEntry = after[current];
+    // The registration may have become prunable during the read; the facts just
+    // collected then describe a path that is no longer a checkout.
+    if (afterEntry.prunable !== undefined)
+        return undefined;
     const own = afterPaths[current];
     const contains = afterPaths.filter((other, otherIndex) => otherIndex !== current && other !== undefined && isCanonicalInside(own, other));
     // The final registration owns the lock state: a lock that appeared during

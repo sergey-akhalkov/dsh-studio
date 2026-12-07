@@ -1,7 +1,9 @@
-import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, rename, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { evaluateEvent } from '../src/host/evaluate.ts'
 import {
   FS_CHANGE_DEBOUNCE_MS,
   type FsChangeEvent,
@@ -10,6 +12,7 @@ import {
   isInside,
   startFsChangeWatcher,
 } from '../src/host/fs-change.ts'
+import { readCatalog } from '../src/host/triggers.ts'
 
 interface FakeFs {
   readonly service: {
@@ -336,39 +339,49 @@ describe('openspec change watcher', () => {
       '- [ ] 2.1\n',
       'utf8',
     )
-    const fs = fakeFs()
-    const events: FsChangeEvent[] = []
-    await startFsChangeWatcher({
-      workspace,
-      fs: fs.service,
-      onChange: (event) => events.push(event),
-      onError: vi.fn(),
-      debounceMs: 250,
-    })
-    await writeFile(
-      join(workspace, 'openspec', 'changes', 'add-one', 'tasks.md'),
-      '- [x] 1.1\n',
-      'utf8',
-    )
-    fs.firePath('add-one')
-    await new Promise((resolve) => setTimeout(resolve, 200))
-    await writeFile(
-      join(workspace, 'openspec', 'changes', 'add-two', 'tasks.md'),
-      '- [x] 2.1\n',
-      'utf8',
-    )
-    fs.firePath('add-two')
-    await new Promise((resolve) => setTimeout(resolve, 100))
-    expect(events.some((event) => event.path.includes('add-two/tasks.md'))).toBe(false)
-    await writeFile(
-      join(workspace, 'openspec', 'changes', 'add-two', 'tasks.md'),
-      '- [x] 2.2\n',
-      'utf8',
-    )
-    fs.firePath('add-two')
-    await new Promise((resolve) => setTimeout(resolve, 300))
-    const addTwo = events.filter((event) => event.path.includes('add-two/tasks.md'))
-    expect(addTwo).toHaveLength(1)
+    vi.useFakeTimers()
+    try {
+      const fs = fakeFs()
+      const events: FsChangeEvent[] = []
+      const watcher = await startFsChangeWatcher({
+        workspace,
+        fs: fs.service,
+        onChange: (event) => events.push(event),
+        onError: vi.fn(),
+        debounceMs: 250,
+      })
+      await writeFile(
+        join(workspace, 'openspec', 'changes', 'add-one', 'tasks.md'),
+        '- [x] 1.1\n',
+        'utf8',
+      )
+      fs.firePath('add-one')
+      await vi.advanceTimersByTimeAsync(200)
+      await writeFile(
+        join(workspace, 'openspec', 'changes', 'add-two', 'tasks.md'),
+        '- [x] 2.1\n',
+        'utf8',
+      )
+      fs.firePath('add-two')
+      await vi.advanceTimersByTimeAsync(100)
+      await watcher.start()
+      expect(events.some((event) => event.path.includes('add-one/tasks.md'))).toBe(true)
+      expect(events.some((event) => event.path.includes('add-two/tasks.md'))).toBe(false)
+      await writeFile(
+        join(workspace, 'openspec', 'changes', 'add-two', 'tasks.md'),
+        '- [x] 2.2\n',
+        'utf8',
+      )
+      fs.firePath('add-two')
+      await vi.advanceTimersByTimeAsync(300)
+      await watcher.start()
+      vi.useRealTimers()
+      await waitFor(() => events.some((event) => event.path.includes('add-two/tasks.md')))
+      const addTwo = events.filter((event) => event.path.includes('add-two/tasks.md'))
+      expect(addTwo).toHaveLength(1)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('rescans after a newly discovered directory attaches', async () => {
@@ -505,6 +518,94 @@ describe('openspec change watcher', () => {
     )
     fs.firePath('add-one')
     await waitFor(() => events.some((event) => event.path.endsWith('specs/auth/spec.md')))
+  })
+
+  it('does not scan archived changes', async () => {
+    const workspace = await tempWorkspace()
+    await mkdir(join(workspace, 'openspec', 'changes', 'archive', '2026-01-01-old'), {
+      recursive: true,
+    })
+    await writeFile(
+      join(workspace, 'openspec', 'changes', 'archive', '2026-01-01-old', 'tasks.md'),
+      '- [x] 1.1\n',
+      'utf8',
+    )
+    const fs = fakeFs()
+    const events: FsChangeEvent[] = []
+    const watcher = await startFsChangeWatcher({
+      workspace,
+      fs: fs.service,
+      onChange: (event) => events.push(event),
+      onError: vi.fn(),
+      debounceMs: 5,
+    })
+    await watcher.start()
+    expect([...fs.watches.keys()].some((target) => target.includes('archive'))).toBe(false)
+    await writeFile(
+      join(workspace, 'openspec', 'changes', 'archive', '2026-01-01-old', 'tasks.md'),
+      '- [x] 2.2\n',
+      'utf8',
+    )
+    fs.fire()
+    await new Promise((resolve) => setTimeout(resolve, 40))
+    expect(events.some((event) => event.path.includes('archive'))).toBe(false)
+    await watcher.dispose()
+  })
+
+  it('emits one archive event when a change moves into the archive', async () => {
+    const workspace = await tempWorkspace()
+    await mkdir(join(workspace, 'openspec', 'changes', 'move-me'), { recursive: true })
+    await writeFile(
+      join(workspace, 'openspec', 'changes', 'move-me', 'tasks.md'),
+      '- [ ] 1.1\n',
+      'utf8',
+    )
+    await mkdir(join(workspace, 'openspec', 'changes', 'archive'), { recursive: true })
+    const fs = fakeFs()
+    const events: FsChangeEvent[] = []
+    const watcher = await startFsChangeWatcher({
+      workspace,
+      fs: fs.service,
+      onChange: (event) => events.push(event),
+      onError: vi.fn(),
+      debounceMs: 5,
+    })
+    await watcher.start()
+    await rename(
+      join(workspace, 'openspec', 'changes', 'move-me'),
+      join(workspace, 'openspec', 'changes', 'archive', '2026-01-01-move-me'),
+    )
+    fs.fire()
+    await waitFor(() =>
+      events.some((event) => event.path === 'openspec/changes/archive/2026-01-01-move-me'),
+    )
+    const archiveEvents = events.filter((event) =>
+      event.path.startsWith('openspec/changes/archive/'),
+    )
+    expect(archiveEvents).toHaveLength(1)
+    expect(archiveEvents[0]?.change).toBe('created')
+    expect(events.some((event) => event.path.endsWith('archive/2026-01-01-move-me/tasks.md'))).toBe(
+      false,
+    )
+    const archivedEvent = archiveEvents[0]
+    if (archivedEvent === undefined) throw new Error('the archive event is missing')
+    const shippedTriggers = readCatalog(
+      fileURLToPath(
+        new URL('../../plugin-openspec/assets/workflows/triggers.json', import.meta.url),
+      ),
+    )
+    const observed = {
+      kind: 'fs.change' as const,
+      subject: archivedEvent.path,
+      change: archivedEvent.change,
+      ...(archivedEvent.hash === undefined ? {} : { hash: archivedEvent.hash }),
+      ...(archivedEvent.batch === undefined ? {} : { batch: archivedEvent.batch }),
+    }
+    const rows = evaluateEvent(shippedTriggers, observed, new Map(), true, 1)
+    const archivedRow = rows.find((row) => row.id === 'openspec-change-archived')
+    expect(archivedRow?.matched).toBe(true)
+    expect(archivedRow?.reason).toBe('would-fire')
+    await watcher.dispose()
   })
 
   it('closes every watched directory on dispose and stops emitting', async () => {

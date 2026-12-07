@@ -2085,6 +2085,7 @@ describe('owned verification evidence', () => {
   it('matches the legacy rtk wrapper contract', () => {
     expect(commandMatches('pnpm check', 'pnpm check')).toBe(true)
     expect(commandMatches('pnpm check', 'rtk pnpm check')).toBe(true)
+    expect(commandMatches('pnpm check', 'pnpm exec pnpm check')).toBe(true)
     expect(commandMatches('rtk pnpm check', 'rtk rtk pnpm check')).toBe(true)
     expect(commandMatches('rtk pnpm check', 'pnpm check')).toBe(false)
   })

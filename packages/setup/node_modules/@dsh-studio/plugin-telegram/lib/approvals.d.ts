@@ -55,6 +55,8 @@ export declare class ApprovalBroker {
     handleCallback(callbackQueryId: string, callRef: string, copyId: string, decision: 'allow' | 'reject', sourceMessageId?: number): Promise<void>;
     private finish;
     private settleWithoutMessage;
+    /** The live active unarchived mapping; an archived or replaced destination cancels a retry. */
+    private destinationLive;
     private deliver;
     /** Attach the grant buttons after the complete scope is visible in one thread. */
     private enableKeyboard;

@@ -1,0 +1,16 @@
+{
+  "rule": "task-review",
+  "change": "speed-up-workflow-admission",
+  "scope": "task",
+  "taskId": "46d404a3809280b0",
+  "digest": "1c94f672ec62ddf4e2cbc9279c847590caf32600792c7514036642ee6e842cd8",
+  "worktreeDigest": "a3217cf0d43bd4a8891592f5d0b7e1367144b4fc8a82a057c4079de3afec07de",
+  "verdict": "PASS",
+  "findings": [],
+  "target": {
+    "provider": "spawn",
+    "model": "gpt-6.2-astra",
+    "reasoningEffort": "xhigh"
+  },
+  "time": "2026-12-07T20:06:41.838Z"
+}

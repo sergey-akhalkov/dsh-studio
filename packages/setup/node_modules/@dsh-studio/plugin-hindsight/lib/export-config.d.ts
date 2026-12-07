@@ -9,6 +9,10 @@ export interface ExportConfig {
     dir?: string;
     /** Minutes between automatic exports (default 5). */
     intervalMinutes?: number;
+    /** Cooldown after the first failed cycle in milliseconds (default five minutes). */
+    minBackoffMs?: number;
+    /** Upper bound for the failure cooldown in milliseconds (default one hour). */
+    maxBackoffMs?: number;
     /** Commit a changed snapshot (default true). */
     autoCommit?: boolean;
     /** Push after a commit when a remote is configured (default true). */
@@ -34,6 +38,8 @@ export interface ResolvedExportConfig {
     readonly dir: string;
     readonly remote?: string;
     readonly intervalMinutes: number;
+    readonly minBackoffMs: number;
+    readonly maxBackoffMs: number;
     readonly autoCommit: boolean;
     readonly autoPush: boolean;
     readonly includeHistory: boolean;
@@ -44,6 +50,8 @@ export interface ResolvedExportConfig {
 export declare const DEFAULT_EXPORT_CONFIG: Readonly<{
     enabled: true;
     intervalMinutes: 5;
+    minBackoffMs: number;
+    maxBackoffMs: number;
     autoCommit: true;
     autoPush: true;
     includeHistory: false;

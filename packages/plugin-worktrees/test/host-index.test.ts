@@ -1085,4 +1085,37 @@ describe('cached inventory', () => {
       host.dispose()
     }
   })
+
+  it('reuses the repository facts within the cache ttl and re-reads after it', async () => {
+    const primary = await newDirectory()
+    const identity = identityOf(primary)
+    const lane = join(primary, '..', 'lane-cache-ttl')
+    const clock = new FakeClock(Date.UTC(2026, 10, 26, 0, 0))
+    let fullReads = 0
+    const host = repositoryHost(
+      identity,
+      repository(primary, identity.commonDir, [worktree(lane)]),
+      {
+        now: () => clock.now(),
+        readRepository: async (_workspace, depth) => {
+          if (depth === 'full') fullReads += 1
+          return repository(primary, identity.commonDir, [
+            depth === 'display' ? displayWorktree(lane) : worktree(lane),
+          ])
+        },
+      },
+    )
+    try {
+      await host.routes.readRepository(primary)
+      await host.routes.readRepository(primary)
+      // Two read-only facts reads inside the ttl share one full-facts read.
+      expect(fullReads).toBe(1)
+      await clock.advance(30_000)
+      await host.routes.readRepository(primary)
+      // The ttl expiry forces a fresh read.
+      expect(fullReads).toBe(2)
+    } finally {
+      host.dispose()
+    }
+  })
 })

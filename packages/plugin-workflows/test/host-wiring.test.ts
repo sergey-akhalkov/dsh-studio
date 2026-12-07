@@ -1158,6 +1158,125 @@ describe('retro fresh checkpoint', () => {
     expect(settled?.status).toBe('running')
   })
 
+  it('refuses an answered close revoked before a mid-turn goal create', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await tempWorkspace()
+    const host = fakeHost(workspace)
+    apply(host.ctx as never)
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    const decisions = [{ id: 'q', askCallId: 'ask-1', kind: 'answered' }]
+    const digest = (await import('node:crypto'))
+      .createHash('sha256')
+      .update(JSON.stringify({ checkpointId: 'checkpoint-1-bbbbbbbb', revision: 1, decisions }))
+      .digest('hex')
+    // The answer, its checkpoint, the revoking direct message, and the goal
+    // create/clear all precede the close; the create must not hide the order.
+    const events: Array<Record<string, unknown>> = [
+      { type: 'turn/start', data: { turn: 1 } },
+      { type: 'tool/call', data: { name: 'ask_user_question', callId: 'ask-1', arguments: '{}' } },
+      {
+        type: 'tool/result',
+        data: {
+          message: {
+            toolCallId: 'ask-1',
+            isError: false,
+            content: [
+              { type: 'text', text: JSON.stringify({ answers: [{ id: 'q', selected: ['a'] }] }) },
+            ],
+          },
+        },
+      },
+      { type: 'tool/call', data: { name: 'work_checkpoint', callId: 'checkpoint-call' } },
+      {
+        type: 'tool/result',
+        data: {
+          message: {
+            toolCallId: 'checkpoint-call',
+            isError: false,
+            content: [{ type: 'text', text: `Decision digest ${digest}; call checkpoint-call.` }],
+          },
+        },
+      },
+      {
+        type: 'user/message',
+        data: {
+          source: { kind: 'user' },
+          content: [{ type: 'text', text: 'Withdraw that answer.' }],
+        },
+      },
+      { type: 'goal/change', data: { operation: 'create', goal: { id: 'goal-1' } } },
+      { type: 'goal/change', data: { operation: 'clear', goal: { id: 'goal-1' } } },
+    ]
+    ;(host.agent.session as { snapshotEvents?: () => unknown }).snapshotEvents = () => events
+    await host.emit(
+      'agent/pre-step',
+      {
+        agent: host.agent,
+        turn: 1,
+        step: 1,
+        messages: [],
+        signal: new AbortController().signal,
+        modelSelection: { provider: 'p', model: 'm' },
+      },
+      async () => ({ kind: 'continue' }),
+    )
+    for (const [index, name] of ['read', 'read', 'read', 'read', 'write'].entries()) {
+      await host.emit(
+        'tools/result',
+        {
+          agent: host.agent,
+          callId: `call-${String(index)}`,
+          name,
+          arguments: name === 'write' ? { file_path: 'src/app.ts' } : {},
+        },
+        { isError: false, content: [{ type: 'text', text: 'ok' }] },
+      )
+    }
+    await host.emit(
+      'tools/result',
+      {
+        agent: host.agent,
+        callId: 'checkpoint-call',
+        name: 'work_checkpoint',
+        arguments: {},
+      },
+      {
+        isError: false,
+        content: [{ type: 'text', text: `Decision digest ${digest}; call checkpoint-call.` }],
+      },
+    )
+    await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
+    const runs = await import('../src/host/runs.ts')
+    const { HostAuth } = await import('../src/host/host-auth.ts')
+    const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+    let retro: { id: string; context: Record<string, unknown> } | undefined
+    await waitFor(async () => {
+      retro = (await runs.listAuthenticatedRuns(workspace, auth)).find(
+        (entry) => entry.definition.id === 'retro',
+      ) as typeof retro
+      return retro !== undefined
+    })
+    const checkpointPath = String(retro?.context.checkpoint ?? '')
+    await mkdir(dirname(join(workspace, checkpointPath)), { recursive: true })
+    await writeFile(
+      join(workspace, checkpointPath),
+      `${JSON.stringify({
+        version: 2,
+        checkpoint: 'checkpoint-1-bbbbbbbb',
+        revision: 1,
+        callId: 'checkpoint-call',
+        digest,
+        outcome: 'done',
+        turn: 1,
+        lanes: [],
+        decisions,
+      })}\n`,
+      'utf8',
+    )
+    await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
+    expect(JSON.stringify(host.steers)).toContain('revoked by a later direct user message')
+  })
+
   it('closes over two late answers when the confirmed re-ask supersedes the old call', async () => {
     process.env.DSH_WORKFLOWS_HOST_KEY = KEY
     // q1 (layout) and q2 (font size) share the public question id; only the
@@ -1299,7 +1418,9 @@ describe('retro fresh checkpoint', () => {
 
   it('ignores an answer already settled by its own turn checkpoint', async () => {
     process.env.DSH_WORKFLOWS_HOST_KEY = KEY
-    const run = async (ownCheckpoint: 'none' | 'empty' | 'matched'): Promise<string> => {
+    const run = async (
+      ownCheckpoint: 'none' | 'empty' | 'unsigned' | 'stale-digest' | 'matched',
+    ): Promise<string> => {
       const workspace = await tempWorkspace()
       const host = fakeHost(workspace)
       apply(host.ctx as never)
@@ -1313,6 +1434,21 @@ describe('retro fresh checkpoint', () => {
             revision: 1,
             decisions,
             next: 'done',
+          }),
+        )
+        .digest('hex')
+      // The saved turn-1 record must carry the digest its own call returned.
+      const savedDecisions =
+        ownCheckpoint === 'none' || ownCheckpoint === 'empty'
+          ? []
+          : [{ id: 'old', askCallId: 'ask-old', kind: 'answered' }]
+      const savedDigest = (await import('node:crypto'))
+        .createHash('sha256')
+        .update(
+          JSON.stringify({
+            checkpointId: 'checkpoint-1-aaaaaaaa',
+            revision: 1,
+            decisions: savedDecisions,
           }),
         )
         .digest('hex')
@@ -1345,10 +1481,38 @@ describe('retro fresh checkpoint', () => {
                   message: {
                     toolCallId: 'checkpoint-1',
                     isError: false,
-                    content: [{ type: 'text', text: 'checkpoint recorded' }],
+                    content: [
+                      {
+                        type: 'text',
+                        text:
+                          ownCheckpoint === 'matched' || ownCheckpoint === 'stale-digest'
+                            ? `Decision digest ${savedDigest}; call checkpoint-1.`
+                            : 'checkpoint recorded',
+                      },
+                    ],
                   },
                 },
               },
+              // A second same-turn call whose result carries no digest must replace
+              // the first call's entry, never inherit its digest.
+              ...(ownCheckpoint === 'stale-digest'
+                ? [
+                    {
+                      type: 'tool/call',
+                      data: { name: 'work_checkpoint', callId: 'checkpoint-2' },
+                    },
+                    {
+                      type: 'tool/result',
+                      data: {
+                        message: {
+                          toolCallId: 'checkpoint-2',
+                          isError: false,
+                          content: [{ type: 'text', text: 'checkpoint recorded' }],
+                        },
+                      },
+                    },
+                  ]
+                : []),
             ]),
         { type: 'turn/start', data: { turn: 2 } },
         { type: 'tool/call', data: { name: 'ask_user_question', callId: 'ask-current' } },
@@ -1378,14 +1542,14 @@ describe('retro fresh checkpoint', () => {
             version: 2,
             checkpoint: 'checkpoint-1-aaaaaaaa',
             revision: 1,
-            callId: 'checkpoint-1',
+            callId: ownCheckpoint === 'stale-digest' ? 'checkpoint-2' : 'checkpoint-1',
             outcome: 'continue',
             turn: 1,
             lanes: [],
-            decisions:
-              ownCheckpoint === 'matched'
-                ? [{ id: 'old', askCallId: 'ask-old', kind: 'answered' }]
-                : [],
+            ...(ownCheckpoint === 'matched' || ownCheckpoint === 'stale-digest'
+              ? { digest: savedDigest }
+              : {}),
+            decisions: savedDecisions,
           })}\n`,
           'utf8',
         )
@@ -1464,7 +1628,13 @@ describe('retro fresh checkpoint', () => {
     // still requires the amendment.
     expect(await run('none')).toContain('authenticated amendment')
     expect(await run('empty')).toContain('authenticated amendment')
-    // Only the saved record's matching answered decision settles the old answer.
+    // A saved decision without the write-time digest the journal returned is not
+    // proof: an edited previous-turn record cannot settle the old answer.
+    expect(await run('unsigned')).toContain('authenticated amendment')
+    // A later same-turn call without a digest must not borrow the earlier call's
+    // digest to authenticate the saved record.
+    expect(await run('stale-digest')).toContain('authenticated amendment')
+    // Only the saved record's matching answered decision and digest settle it.
     expect(await run('matched')).not.toContain('authenticated amendment')
   })
 
@@ -4158,8 +4328,9 @@ describe('turn-close lane dispatch', () => {
     await waitFor(async () =>
       (await readFile(journalFile, 'utf8').catch(() => '')).includes('"callId":"write-2"'),
     )
-    // The reopen's persistRun re-read is the third read of the completed run:
-    // the stop-attempt record's snapshot, the close's snapshot, then the write.
+    // The close's snapshot is served from the run-store cache the preceding
+    // observation warmed, so the reopen's persistRun re-read is the first read
+    // of the completed run after this point.
     let runReads = 0
     let pausedPath: string | undefined
     let releaseRead: () => void = () => undefined
@@ -4175,7 +4346,7 @@ describe('turn-close lane dispatch', () => {
     runStoreFaults.pauseReadFor = (path) => {
       if (!path.endsWith(`/runs/${runId}.json`)) return false
       runReads += 1
-      if (runReads !== 3) return false
+      if (runReads !== 1) return false
       pausedPath = path
       return true
     }
@@ -4186,7 +4357,7 @@ describe('turn-close lane dispatch', () => {
       signal: controller.signal,
     })
     await pausedGate
-    expect(runReads).toBe(3)
+    expect(runReads).toBe(1)
     expect(pausedPath).toContain('/.dsh/workflows/runs/')
     // The stop lands after the reopen's persistRun entered the run lock and
     // issued its read.
@@ -16110,12 +16281,6 @@ describe('public review start through the workflows tool', { timeout: 120_000 },
     const seeded = await seedStrandedReview(dir)
     await journalOpenTurn(dir, 7)
     ;(host.agent as { status?: string }).status = 'running'
-    // Warm the session caches so the holding evaluation pauses on its own run read.
-    await host.emit(
-      'tools/pre-execute',
-      { agent: host.agent, callId: 'warm', name: 'read', arguments: {} },
-      async () => ({ kind: 'continue' }),
-    )
     const tool = host.toolDefinitions.find((entry) => entry.name === 'workflows') as
       | {
           execute: (
@@ -16136,23 +16301,17 @@ describe('public review start through the workflows tool', { timeout: 120_000 },
       paused = true
     }
     try {
-      const holding = host.emit(
-        'tools/pre-execute',
-        { agent: host.agent, callId: 'hold', name: 'read', arguments: {} },
-        async () => ({ kind: 'continue' }),
-      )
-      await waitFor(() => paused)
-      // The start captures its session generation at tool entry, then waits
-      // for admission while the holding evaluation keeps it.
+      // The start captures its session generation at tool entry, then pauses on its
+      // own authenticated run read; a disposal during that wait must refuse it.
       const pending = tool.execute(
         { action: 'start', definitionId: 'task-review', change: 'auth', section: '1' },
         { agent: host.agent },
       )
+      await waitFor(() => paused)
       await new Promise((resolve) => setTimeout(resolve, 100))
       await host.emit('agent/disposed', { agent: host.agent })
       await host.emit('agent/created', { agent: host.agent })
       releaseRead()
-      await holding
       await expect(pending).rejects.toThrow(/stopped/u)
       expect(stub.prompts).toHaveLength(0)
       const kept = await runs.readAuthenticatedRun(dir, seeded.id, auth)

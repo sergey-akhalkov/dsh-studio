@@ -118,6 +118,10 @@ Edit `packages/setup/defaults.yml`, then `pnpm gen`, commit the regenerated
 object, so restate every option; machine-local values belong in the profile patch, never in this
 repo. Detail: [docs/contributing.md](docs/contributing.md#change-owner-defaults).
 
+**Scope default.** A change or idea the owner raises is setup-wide: implement it in the repository so
+every machine that installs the setup receives it. A machine-local-only change is allowed only when
+the owner explicitly asks for local scope.
+
 ## 7. Change DSH support
 
 Bump `enginesDsh` in `dsh.json`, `install.ps1`'s `$DshEngineRange`, every plugin's `engines.dsh`, and
@@ -206,10 +210,7 @@ local reproduction: [docs/contributing.md](docs/contributing.md#ci-gate-what-blo
 - **Develop in the Web dev host** (`pnpm dev`): plugin edits apply live and the dev profile mirrors the
   Desktop one, so verify there; never restart or reload that host from a session.
 - **UI follows the house palette**: copy the nearest shipped control's tokens, sizes, and fonts; invent none.
-- **Re-check before asking**: inspect the live state (goal, inbox, pending asks) first; never ask for an action the state already shows.
 - **Do not combine** the setup bundle with an individual plugin bundle for the same plugin.
-- On Windows the DSH CLI is usually a `.cmd` shim; `DSH_CLI` is a command line, and child stdin is not
-  interactive.
 
 ## 12. Where to look
 

@@ -39,6 +39,10 @@ export class PartialSendError extends TelegramError {
         this.remaining = remaining;
     }
 }
+/** A 429ed ordinary send returned to the queue so a waiting reply takes the slot. */
+class RequeueSend extends Error {
+    name = 'RequeueSend';
+}
 const DEFAULT_MIN_INTERVAL_MS = 3000;
 const DEFAULT_TYPING_INTERVAL_MS = 5000;
 /** Per-group outbound queue. */
@@ -191,7 +195,7 @@ export class Outbox {
             if (options.shouldRun !== undefined && !options.shouldRun()) {
                 throw new TelegramError('suspended', 'the actionable copy is no longer current');
             }
-            const sent = await this.sendWithRetry(threadId, prepared, options.replyMarkup, generation, undefined, force, format === 'html' || format === 'quote', undefined, options.shouldRun, options.onRepairedThread);
+            const sent = await this.sendWithRetry(threadId, prepared, options.replyMarkup, generation, undefined, force, format === 'html' || format === 'quote', undefined, options.shouldRun, options.onRepairedThread, priority);
             if (sent === undefined) {
                 throw new TelegramError('suspended', 'the topic is no longer eligible; the send was cancelled');
             }
@@ -256,7 +260,7 @@ export class Outbox {
                 const last = index === prepared.length - 1;
                 let sent;
                 try {
-                    sent = await this.sendWithRetry(threadId, part, last ? options.replyMarkup : undefined, generation, epoch, force, format === 'html' || format === 'quote', resolveThread, options.shouldRun, options.onRepairedThread);
+                    sent = await this.sendWithRetry(threadId, part, last ? options.replyMarkup : undefined, generation, epoch, force, format === 'html' || format === 'quote', resolveThread, options.shouldRun, options.onRepairedThread, options.priority === true, delivered === 0);
                 }
                 catch (error) {
                     // An accepted prefix stands: never resend it from a later recovery.
@@ -311,7 +315,7 @@ export class Outbox {
                 this.applyFailurePolicy(error);
                 throw error;
             }
-        }, force, false, false);
+        }, force, false, false, options.priority === true);
     }
     /**
      * Queue a quiet topic-name edit; only the latest name per topic is sent.
@@ -610,7 +614,7 @@ export class Outbox {
                     job.reject(new TelegramError('suspended', 'delivery is suspended'));
                     continue;
                 }
-                await this.gate(job.charged);
+                const waited = await this.gate(job.charged);
                 if (job.generation !== this.generation) {
                     job.resolve(job.cancelled);
                     continue;
@@ -620,12 +624,24 @@ export class Outbox {
                     job.reject(new TelegramError('suspended', 'delivery is suspended'));
                     continue;
                 }
+                // A priority reply that arrived during the wait owns the first free slot:
+                // queue this job again behind the priority jobs and select again.
+                if (waited && !job.priority && this.queue[0]?.priority === true) {
+                    const index = this.queue.findIndex((item) => !item.priority);
+                    this.queue.splice(index === -1 ? this.queue.length : index, 0, job);
+                    continue;
+                }
                 this.inJob += 1;
                 try {
                     const value = await job.run();
                     job.resolve(value);
                 }
                 catch (error) {
+                    if (error instanceof RequeueSend) {
+                        const index = this.queue.findIndex((item) => !item.priority);
+                        this.queue.splice(index === -1 ? this.queue.length : index, 0, job);
+                        continue;
+                    }
                     job.reject(error);
                 }
                 finally {
@@ -653,12 +669,14 @@ export class Outbox {
      * refused send never delays the next message.
      */
     async gate(charged = true) {
+        let waited = false;
         for (;;) {
             const until = Math.max(this.cooldownUntil, charged ? this.nextAllowedAt : 0);
             const wait = until - this.now();
             if (wait <= 0)
-                return;
+                return waited;
             // A sleep can wake early or a retry_after can move the deadline; recompute.
+            waited = true;
             await this.sleep(wait);
         }
     }
@@ -696,7 +714,7 @@ export class Outbox {
         if (error.code === 'forbidden')
             this.onForbidden?.(error);
     }
-    async sendWithRetry(requestedThreadId, text, markup, generation, epoch, force, htmlMode = false, revalidate, shouldRun, onRepairedThread) {
+    async sendWithRetry(requestedThreadId, text, markup, generation, epoch, force, htmlMode = false, revalidate, shouldRun, onRepairedThread, priority = false, canRequeue = true) {
         let threadId = requestedThreadId;
         let replaced = false;
         let attempts = 0;
@@ -727,6 +745,11 @@ export class Outbox {
                     }
                     if (!force && !this.isEnabled()) {
                         throw new TelegramError('suspended', 'delivery is suspended');
+                    }
+                    // Only a retried send (a 429 or a mapping wait) yields the slot a
+                    // waiting reply owns; an already dispatched job keeps its slot (D3).
+                    if (!priority && canRequeue && attempts > 1 && this.queue.some((item) => item.priority)) {
+                        throw new RequeueSend();
                     }
                     // The message starts now, so the next slot follows its real start.
                     this.nextAllowedAt = Math.max(this.nextAllowedAt, this.now() + this.minIntervalMs);

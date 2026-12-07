@@ -412,7 +412,7 @@ function isCompletedIntake(run, name, definitionId) {
 }
 function isResumableIntake(run, name, session, definitionId) {
     return (run.definition.id === definitionId &&
-        (run.status === 'interrupted' || run.status === 'blocked') &&
+        (run.status === 'interrupted' || run.status === 'blocked' || run.status === 'failed') &&
         intakeName(run) === name &&
         run.session === session);
 }
@@ -450,6 +450,15 @@ export async function evaluateIntakeGate(input) {
     if (running !== undefined) {
         const pending = running.steps.find((step) => step.state === 'open' || step.state === 'blocked');
         const stepId = pending?.id ?? 'requirements';
+        // Creating the change is this step's own action: letting the agent run the
+        // command in a live turn avoids dispatching it while the turn stops.
+        if (stepId === 'create-change') {
+            return {
+                kind: 'allow',
+                runId: running.id,
+                reason: `the call is the create-change step of its intake run "${running.id}"`,
+            };
+        }
         return {
             kind: 'deny',
             action: 'resumed',

@@ -245,6 +245,8 @@ export interface CheckpointGoalEpoch {
     readonly objectiveDigest: string;
     readonly materialCounter: number;
 }
+/** Recompute the write-time digest over the persisted record the close reads. */
+export declare function checkpointRecordDigest(record: CheckpointCloseRecord): string | undefined;
 export interface CheckpointObservation {
     readonly toolName: string;
     readonly arguments: Readonly<Record<string, unknown>>;

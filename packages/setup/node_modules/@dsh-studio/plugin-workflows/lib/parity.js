@@ -829,7 +829,7 @@ function persistedDecisions(record) {
     });
 }
 /** Recompute the write-time digest over the persisted record the close reads. */
-function checkpointRecordDigest(record) {
+export function checkpointRecordDigest(record) {
     if (typeof record.checkpoint !== 'string' ||
         typeof record.revision !== 'number' ||
         !Array.isArray(record.decisions)) {

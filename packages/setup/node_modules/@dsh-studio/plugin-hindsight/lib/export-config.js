@@ -5,6 +5,8 @@ import { join, resolve, sep } from 'node:path';
 export const DEFAULT_EXPORT_CONFIG = Object.freeze({
     enabled: true,
     intervalMinutes: 5,
+    minBackoffMs: 5 * 60_000,
+    maxBackoffMs: 60 * 60_000,
     autoCommit: true,
     autoPush: true,
     includeHistory: false,
@@ -41,17 +43,28 @@ function pickMinutes(value) {
         ? value
         : DEFAULT_EXPORT_CONFIG.intervalMinutes;
 }
+function pickFirstValid(values, fallback) {
+    for (const value of values) {
+        if (typeof value === 'number' && Number.isFinite(value) && value > 0)
+            return value;
+    }
+    return fallback;
+}
 function pickText(value) {
     return typeof value === 'string' && value.trim() !== '' ? value.trim() : undefined;
 }
 /** The machine-local file outranks the row, which outranks the defaults. */
 export function resolveExportConfig(config = {}, machine = readMachineExportConfig(), home = homedir()) {
     const dir = pickText(machine.dir) ?? pickText(config.dir) ?? join(home, 'hindsight-export');
+    const maxBackoffMs = pickFirstValid([machine.maxBackoffMs, config.maxBackoffMs], DEFAULT_EXPORT_CONFIG.maxBackoffMs);
+    const minBackoffMs = Math.min(pickFirstValid([machine.minBackoffMs, config.minBackoffMs], DEFAULT_EXPORT_CONFIG.minBackoffMs), maxBackoffMs);
     return {
         enabled: pickBoolean(machine.enabled, pickBoolean(config.enabled, DEFAULT_EXPORT_CONFIG.enabled)),
         dir: resolve(dir),
         remote: pickText(machine.remote),
         intervalMinutes: pickMinutes(machine.intervalMinutes ?? config.intervalMinutes),
+        minBackoffMs,
+        maxBackoffMs,
         autoCommit: pickBoolean(machine.autoCommit, pickBoolean(config.autoCommit, DEFAULT_EXPORT_CONFIG.autoCommit)),
         autoPush: pickBoolean(machine.autoPush, pickBoolean(config.autoPush, DEFAULT_EXPORT_CONFIG.autoPush)),
         includeHistory: pickBoolean(machine.includeHistory, pickBoolean(config.includeHistory, DEFAULT_EXPORT_CONFIG.includeHistory)),

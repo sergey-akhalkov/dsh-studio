@@ -1190,6 +1190,43 @@ describe('duplicate decision guard', () => {
 })
 
 describe('section-2 decision contract', () => {
+  it('keeps two independent answers received in one turn', async () => {
+    const { harness, cleanup } = await BlockReviewHarness.create({ respond: () => operational() })
+    try {
+      roundTurn(harness)
+      const first = await harness.question(ASK)
+      const second = await harness.question({
+        questions: [
+          {
+            id: 'other-context',
+            question: 'Which other context?',
+            options: [{ label: DEFAULT_LABEL }, { label: OTHER_LABEL }],
+          },
+        ],
+      })
+      harness.dispatchQuestion(first.callId, { pending: true, callId: first.callId })
+      harness.dispatchQuestion(second.callId, { pending: true, callId: second.callId })
+      harness.lateReply(first.callId, [{ id: 'stand-mode-context', selected: [DEFAULT_LABEL] }])
+      harness.lateReply(second.callId, [{ id: 'other-context', selected: [OTHER_LABEL] }])
+      // The second structured reply answers its own ask; it must not revoke the
+      // first answer.
+      const result = await harness.checkpoint(
+        planWith([
+          {
+            id: 'stand-mode-context',
+            askCallId: first.callId,
+            kind: 'answered',
+            option: DEFAULT_LABEL,
+          },
+          { id: 'other-context', askCallId: second.callId, kind: 'answered', option: OTHER_LABEL },
+        ]),
+      )
+      expect(result.text).toContain('decisions: 2')
+    } finally {
+      await cleanup()
+    }
+  })
+
   it('rejects a model-supplied answer revoked by a direct message before the checkpoint', async () => {
     const { harness, cleanup } = await BlockReviewHarness.create({ respond: () => operational() })
     try {

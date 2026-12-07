@@ -843,7 +843,8 @@ describe('outbound queue', () => {
 
   it('takes the next message slot for a priority reply', async () => {
     const { outbox, telegram, clock } = makeOutbox(3000)
-    void outbox.send(1, 'first text')
+    const first = outbox.send(1, 'first text')
+    await first
     void outbox.send(2, 'second text')
     void outbox.send(1, 'command outcome', { priority: true })
     await outbox.idle()
@@ -856,9 +857,40 @@ describe('outbound queue', () => {
     expect(clock.time).toBeGreaterThanOrEqual(6000)
   })
 
+  it('selects a priority reply that arrived during the slot wait', async () => {
+    const clock = new FakeClock()
+    const telegram = new FakeTelegram()
+    telegram.now = clock.now
+    let outbox: Outbox
+    let injected = false
+    const sleep = async (ms: number): Promise<void> => {
+      clock.time += ms
+      if (injected) return
+      injected = true
+      void outbox.send(3, 'priority reply', { priority: true })
+    }
+    outbox = new Outbox({
+      client: telegram,
+      chatId: -100,
+      minIntervalMs: 3000,
+      now: clock.now,
+      sleep,
+    })
+    void outbox.send(1, 'streamed text')
+    void outbox.send(2, 'queued second')
+    await outbox.idle()
+    expect(telegram.sent.map((message) => message.text)).toEqual([
+      'streamed text',
+      'priority reply',
+      'queued second',
+    ])
+    expect(telegram.sent.map((message) => message.at)).toEqual([0, 3000, 6000])
+  })
+
   it('keeps interactive replies in their arrival order', async () => {
     const { outbox, telegram } = makeOutbox(3000)
-    void outbox.send(1, 'streamed text')
+    const first = outbox.send(1, 'streamed text')
+    await first
     void outbox.send(1, 'question card', { priority: true })
     void outbox.send(1, 'approval card', { priority: true })
     await outbox.idle()

@@ -230,6 +230,9 @@ The exporter is part of `@dsh-studio/plugin-hindsight` and deliberately small:
 
 - it runs every `export.intervalMinutes` minutes (default 5), after a session goes idle, and once
   best-effort when the Host disposes the plugin;
+- after a failed cycle it waits `export.minBackoffMs` (default 5 minutes) before the next interval
+  or idle trigger, doubles the wait on consecutive failures up to `export.maxBackoffMs` (default
+  1 hour), resets after a successful cycle, and still runs one final best-effort cycle on dispose;
 - it asks the local Hindsight API for the native bank transfer archive, unpacks it, and stores the
   entries verbatim under one folder per bank;
 - it never blocks or fails a session: a missing server, a failed export, or a failed push is logged
@@ -411,16 +414,18 @@ exporter rebuilds the archive from memory on its next cycle):
 
 ### Configuration
 
-| Key                  | Default | Meaning                                                                                              |
-| -------------------- | ------- | ---------------------------------------------------------------------------------------------------- |
-| `enabled`            | `true`  | Export at all; `false` stops every write and Git command.                                            |
-| `dir`                | -       | Target directory; machine-local file and profile patch only.                                         |
-| `intervalMinutes`    | `5`     | Minutes between automatic cycles.                                                                    |
-| `autoCommit`         | `true`  | Commit a changed snapshot.                                                                           |
-| `autoPush`           | `true`  | Push after a commit when a remote is configured.                                                     |
-| `includeHistory`     | `false` | Also carry the audit log, the LLM request log, the per-model refresh history, and the operation log. |
-| `includeAttachments` | `false` | Also carry attachment rows and bytes.                                                                |
-| `importOnEmpty`      | `false` | Log a restore hint when the server lists no banks; never imports.                                    |
+| Key                  | Default   | Meaning                                                                                              |
+| -------------------- | --------- | ---------------------------------------------------------------------------------------------------- |
+| `enabled`            | `true`    | Export at all; `false` stops every write and Git command.                                            |
+| `dir`                | -         | Target directory; machine-local file and profile patch only.                                         |
+| `intervalMinutes`    | `5`       | Minutes between automatic cycles.                                                                    |
+| `minBackoffMs`       | `300000`  | Cooldown after the first failed cycle; doubles on consecutive failures.                              |
+| `maxBackoffMs`       | `3600000` | Upper bound for the failure cooldown.                                                                |
+| `autoCommit`         | `true`    | Commit a changed snapshot.                                                                           |
+| `autoPush`           | `true`    | Push after a commit when a remote is configured.                                                     |
+| `includeHistory`     | `false`   | Also carry the audit log, the LLM request log, the per-model refresh history, and the operation log. |
+| `includeAttachments` | `false`   | Also carry attachment rows and bytes.                                                                |
+| `importOnEmpty`      | `false`   | Log a restore hint when the server lists no banks; never imports.                                    |
 
 The row configuration is a complete object, so a profile override restates every key it keeps:
 

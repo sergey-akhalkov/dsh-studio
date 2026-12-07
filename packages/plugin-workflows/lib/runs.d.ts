@@ -135,7 +135,12 @@ export interface CreateRunInput {
 export declare function definitionRefOf(definition: unknown, legacyName?: unknown, legacyVersion?: unknown): RunDefinitionRef;
 /** Build a new running run with every step open. */
 export declare function createRun(input: CreateRunInput): WorkflowRun;
-/** Persist one run atomically and sign its authoritative state. */
+/**
+ * The workspace's run-store revision. A snapshot read at one revision stays
+ * exact until the next write there, so a caller may reuse it across events
+ * instead of re-reading and re-verifying every stored run.
+ */
+export declare function runStoreRevision(workspace: string): number;
 /** Persist one run atomically and sign its authoritative state. */
 export interface WriteRunOptions {
     readonly renameSync?: typeof renameSync;
@@ -153,6 +158,8 @@ export declare function writeRun(workspace: string, run: WorkflowRun, auth: Host
  * Read and authenticate one run. An unsigned, modified, or forged file reads as
  * absent: no caller may resume, admit, or issue a receipt from it.
  */
+/** The one key two spellings of one workspace share. */
+export declare function workspaceStoreKey(value: string): string;
 /** Compare the run's bound workspace with the workspace asking for it. */
 export declare function sameWorkspace(left: string, right: string): boolean;
 export declare function readAuthenticatedRun(workspace: string, id: string, auth: HostAuth): Promise<WorkflowRun | undefined>;
@@ -171,6 +178,11 @@ export interface StoredRunEntry {
 export declare function storedRuns(workspace: string): Promise<StoredRunEntry[]>;
 /** Every readable run in one workspace, oldest first (display only). */
 export declare function listRuns(workspace: string): Promise<WorkflowRun[]>;
+/** Every run that authenticates against the host key, with its read completeness. */
+export declare function listAuthenticatedRunsReporting(workspace: string, auth: HostAuth): Promise<{
+    readonly runs: WorkflowRun[];
+    readonly complete: boolean;
+}>;
 /** Every run that authenticates against the host key. */
 export declare function listAuthenticatedRuns(workspace: string, auth: HostAuth): Promise<WorkflowRun[]>;
 /** Replace one step's state and stamp the run. Pure. */

@@ -54,6 +54,8 @@ function exportConfig(overrides: Partial<ResolvedExportConfig> = {}): ResolvedEx
     enabled: true,
     dir: tempDir(),
     intervalMinutes: 5,
+    minBackoffMs: 5 * 60_000,
+    maxBackoffMs: 60 * 60_000,
     autoCommit: true,
     autoPush: true,
     includeHistory: false,

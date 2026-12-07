@@ -40,6 +40,7 @@ import {
   hasTamperedRuns,
   interruptEndedRun,
   listAuthenticatedRuns,
+  listAuthenticatedRunsReporting,
   listRuns,
   liveSlotCount,
   openRunCount,
@@ -49,6 +50,7 @@ import {
   reviewContextWithinBound,
   runLimitExceeded,
   runPath,
+  runStoreRevision,
   runsDirectory,
   sessionRunsFor,
   setRunStatus,
@@ -793,3 +795,29 @@ it('reports a tampered run file', async () => {
   await writeFile(file, `${JSON.stringify(parsed, null, 2)}\n`, 'utf8')
   expect(await hasTamperedRuns(workspace, auth())).toBe(true)
 })
+
+it('reports an unreadable stored run as an incomplete listing, never as absence', async () => {
+  const workspace = await tempWorkspace()
+  const run = intakeRun(workspace, 'unreadable', 1_000)
+  await writeRun(workspace, run, auth())
+  // A directory at a run path makes the file read fail with a non-ENOENT code.
+  await mkdir(runPath(workspace, 'run-broken'), { recursive: true })
+  const listing = await listAuthenticatedRunsReporting(workspace, auth())
+  expect(listing.runs.map((entry) => entry.id)).toEqual([run.id])
+  expect(listing.complete).toBe(false)
+  await rm(runPath(workspace, 'run-broken'), { recursive: true })
+  expect((await listAuthenticatedRunsReporting(workspace, auth())).complete).toBe(true)
+})
+
+it.runIf(process.platform === 'win32')(
+  'keys one workspace under either drive-letter case',
+  async () => {
+    const workspace = await tempWorkspace()
+    const before = runStoreRevision(workspace)
+    await writeRun(workspace, intakeRun(workspace, 'case', 1_000), auth())
+    const flipped = workspace.replace(/^[A-Za-z]:/u, (drive) =>
+      drive === drive.toUpperCase() ? drive.toLowerCase() : drive.toUpperCase(),
+    )
+    expect(runStoreRevision(flipped)).toBe(before + 1)
+  },
+)

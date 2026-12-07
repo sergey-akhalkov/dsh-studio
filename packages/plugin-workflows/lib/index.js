@@ -27,7 +27,7 @@ import { readInvolvement, readInvolvementResult, writeInvolvement } from './invo
 import { Journal, MAX_RECORD_BYTES, toolResultText, workflowsDirectory, } from './journal.js';
 import { LaneRootStoreError, laneRootOfChild, laneRootStoreRoot, linkedWorktreeRoot, markLaneRootLive, releaseLaneRoot, releaseLaneRootByChild, reserveLaneRoot, reserveLaneRootWhenFree, } from './lane-roots.js';
 import { writeProgressNote } from './notes.js';
-import { bindingAcceptsProvider, checkpointGateIssue, parityLoadIssues, portableTaskReview, readCheckpointRecord, readParityReport, readPortableApproval, resolveVerifySettings, retiredGateIssue, reviewerBinding, shippedFallbackForRefusedOverrides, shippedParityReportPath, taskReviewCompletion, withVerifySettings, } from './parity.js';
+import { bindingAcceptsProvider, checkpointGateIssue, checkpointRecordDigest, parityLoadIssues, portableTaskReview, readCheckpointRecord, readParityReport, readPortableApproval, resolveVerifySettings, retiredGateIssue, reviewerBinding, shippedFallbackForRefusedOverrides, shippedParityReportPath, taskReviewCompletion, withVerifySettings, } from './parity.js';
 import { registerActiveRunsContext } from './prompt.js';
 import { issueCompletionReceipt, listReceipts } from './receipts.js';
 import { definitionsRegistry } from './registry.js';
@@ -39,7 +39,7 @@ import { publishedReviewRunId, publishedReviewState, readUnitReviewRecord, recor
 import { ReviewScheduler, } from './review-scheduler.js';
 import { changedInputPaths, createReviewSnapshot, discardReviewSnapshot, mergeReviewThread, readReviewThreadSequenceStrict, reviewedInputs, reviewInputTree, scopedReviewTree, signatureHash, specInputs, } from './review-snapshot.js';
 import { createSettledReviewCache, discardSettledReview, MAX_RETAINED_REVIEWS, mergeSettledReviews, reconcileDueReviews, retainDueReview, retainSettledReview, reviewStartCommand, live as reviewStatusLive, settled as reviewStatusSettled, summaries as reviewStatusSummaries, settledFromRecords, settledReviewCovers, uncoveredDueReviews, } from './review-status.js';
-import { addViolation, completeNotApplicable, createRun, DEFAULT_MAX_RUNS, incrementTurnBlocks, interruptEndedRun, isOpenRun, listAuthenticatedRuns, liveSlotCount, MAX_CONTEXT_BYTES, pruneRuns, readAuthenticatedRun, reviewContextWithinBound, runFailure, setRunStatus, settleStep, storedRuns, writeRun, writeRunSync, } from './runs.js';
+import { addViolation, completeNotApplicable, createRun, DEFAULT_MAX_RUNS, incrementTurnBlocks, interruptEndedRun, isOpenRun, listAuthenticatedRuns, listAuthenticatedRunsReporting, liveSlotCount, MAX_CONTEXT_BYTES, pruneRuns, readAuthenticatedRun, reviewContextWithinBound, runFailure, runStoreRevision, setRunStatus, settleStep, storedRuns, workspaceStoreKey, writeRun, writeRunSync, } from './runs.js';
 import { hostSubagentRunner as buildSubagentRunner } from './subagent-adapter.js';
 import { checkedTaskIds, findTaskOf, isTaskChecked, numberedTasks, resolveTaskSection, reviewOwnedPaths, sectionCoverage, sectionRecordId, sectionSelector, taskLanes, taskOf, taskSections, } from './tasks.js';
 import { executeWorkflowsTool } from './tools.js';
@@ -1754,7 +1754,6 @@ export function apply(ctx, config = {}) {
             writeRunSync(workspace, fenced
                 ? setRunStatus(run, 'interrupted', journal.time(), 'the session ended before the run started')
                 : run, auth, cancelled === undefined ? {} : { cancelled });
-            storeRevision += 1;
             _lifecycleEpoch += 1;
             void refreshPromptRuns(workspace);
             return { ok: true, runId: run.id };
@@ -2566,8 +2565,6 @@ export function apply(ctx, config = {}) {
     const disposalFenced = new Set();
     /** Global lifecycle epoch, bumped by every generation bump. */
     let _lifecycleEpoch = 0;
-    /** The run-store revision: every committed write bumps it. */
-    let storeRevision = 0;
     /** Per-session lifecycle generations; a disposal invalidates in-flight advances. */
     const sessionGenerations = new Map();
     const sessionGeneration = (session) => sessionGenerations.get(session) ?? 0;
@@ -2595,15 +2592,48 @@ export function apply(ctx, config = {}) {
                 stable,
             };
         };
-        for (let attempt = 0; attempt < 3; attempt += 1) {
-            const epoch = storeRevision;
-            const runs = await listAuthenticatedRuns(workspace, auth);
-            if (storeRevision === epoch)
-                return snapshot(runs, true);
+        // Every attempt is checked the same way, the last one included: a read that
+        // finally succeeds must still decide the close, and a listing that missed a
+        // file must never pass as stable.
+        let last;
+        for (let attempt = 0; attempt < 4; attempt += 1) {
+            const epoch = runStoreRevision(workspace);
+            let listing;
+            try {
+                listing = await listAuthenticatedRunsReporting(workspace, auth);
+            }
+            catch {
+                // A failed listing or stat is an incomplete read, not an empty store.
+                continue;
+            }
+            last = listing;
+            if (listing.complete && runStoreRevision(workspace) === epoch) {
+                return snapshot(listing.runs, true);
+            }
         }
         // Never act on an unchecked snapshot: a run created, resumed or cancelled
         // during the last read is not bound to the generations captured here.
-        return snapshot(await listAuthenticatedRuns(workspace, auth), false);
+        return snapshot(last?.runs ?? [], false);
+    };
+    /**
+     * The last authenticated snapshot per workspace. Every event used to re-read
+     * and verify the whole run history under the admission lock; the snapshot is
+     * exact until the store revision moves.
+     * shortcut: a write by another process is invisible until this one writes.
+     */
+    const stableSnapshots = new Map();
+    const stableRunsCached = async (workspace, auth) => {
+        const revision = runStoreRevision(workspace);
+        const key = workspaceStoreKey(workspace);
+        const cached = stableSnapshots.get(key);
+        if (cached !== undefined && cached.revision === revision)
+            return cached.value;
+        const value = await stableRuns(workspace, auth);
+        // A store write during the read makes this pairing stale: never memoize it.
+        if (value.stable && runStoreRevision(workspace) === revision) {
+            stableSnapshots.set(key, { revision, value });
+        }
+        return value;
     };
     /** The last turn whose user message was classified, one classification per turn. */
     const intentTurns = new Map();
@@ -2725,16 +2755,17 @@ export function apply(ctx, config = {}) {
         }
         const releaseAdmission = await acquireAdmission(workspace);
         try {
-            const stableKnown = storedAuth === undefined
-                ? {
-                    runs: [],
-                    generations: new Map(),
-                    stable: true,
-                }
-                : await stableRuns(workspace, storedAuth);
-            const knownRuns = stableKnown.runs;
-            const knownRunGenerations = stableKnown.generations;
-            const runLimitReached = storedAuth !== undefined && atRunLimit(workspace, knownRuns);
+            // The run history is read only when a trigger actually starts or resumes a
+            // run: reading every stored run before each step dominated the step start.
+            let stableKnownCache;
+            const stableKnownNow = async () => (stableKnownCache ??=
+                storedAuth === undefined
+                    ? {
+                        runs: [],
+                        generations: new Map(),
+                        stable: true,
+                    }
+                    : await stableRunsCached(workspace, storedAuth));
             let startedThisEvent = 0;
             const records = evaluateEvent(installedTriggers(), event, sessionSeen, true, input.at);
             const metrics = input.turn === undefined ? undefined : turnMetrics.get(input.session);
@@ -2927,6 +2958,12 @@ export function apply(ctx, config = {}) {
                             ? `${key}\0${currentChange}`
                             : key, input.at),
                         startRun: async (definition, matched, capture) => {
+                            const stableKnown = await stableKnownNow();
+                            const knownRuns = stableKnown.runs;
+                            const runLimitReached = storedAuth !== undefined && atRunLimit(workspace, knownRuns);
+                            // A suppressed start would drop the turn's obligation, so an
+                            // unverified listing still admits; capacity overshoot is the
+                            // lesser cost and stays filed as hardening.
                             const limited = () => storedAuth !== undefined &&
                                 (runLimitReached || liveSlotCount(knownRuns) + startedThisEvent >= maxRuns);
                             // The router checks and marks a conditional definition's key with
@@ -3368,17 +3405,18 @@ export function apply(ctx, config = {}) {
             // A stopped turn must not change durable run state either.
             if (stopped())
                 return;
-            if (storedAuth !== undefined && stableKnown.stable) {
+            const stableKnown = storedAuth === undefined ? undefined : await stableKnownNow();
+            if (storedAuth !== undefined && stableKnown?.stable === true) {
                 for (const row of definitionRows) {
                     if (row.reason !== 'not-applicable')
                         continue;
                     const definitionId = row.id.slice('definition:'.length);
-                    const existing = knownRuns.find((run) => run.definition.id === definitionId &&
+                    const existing = stableKnown.runs.find((run) => run.definition.id === definitionId &&
                         run.session === input.session &&
                         (run.status === 'running' || run.status === 'blocked'));
                     if (existing === undefined)
                         continue;
-                    await persistRun(workspace, completeNotApplicable(existing, input.at), storedAuth, knownRunGenerations.get(existing.id), entrySessionGeneration, existing.updatedAt, stopped);
+                    await persistRun(workspace, completeNotApplicable(existing, input.at), storedAuth, stableKnown.generations.get(existing.id), entrySessionGeneration, existing.updatedAt, stopped);
                 }
             }
             const { record: bounded } = journal.record({
@@ -3664,7 +3702,6 @@ export function apply(ctx, config = {}) {
                                         writeRunSync(activeWorkspace, fenced
                                             ? setRunStatus(run, 'interrupted', journal.time(), 'the session ended before the run started')
                                             : run, auth);
-                                        storeRevision += 1;
                                         _lifecycleEpoch += 1;
                                         intentStarted += 1;
                                         return { ok: true, runId: run.id };
@@ -4779,7 +4816,6 @@ export function apply(ctx, config = {}) {
     /** Write one run without a lock/expected check; commits use the guards below. */
     const writeCommit = async (workspace, run, auth, cancelled) => {
         const published = await writeRun(workspace, run, auth, cancelled === undefined ? {} : { cancelled });
-        storeRevision += 1;
         _lifecycleEpoch += 1;
         return published;
     };
@@ -7454,7 +7490,11 @@ export function apply(ctx, config = {}) {
             await seedTriggerIdentities(workspace, sessionId).catch(() => undefined);
             const releaseAdmission = await acquireAdmission(workspace);
             try {
-                const knownRuns = auth === undefined ? [] : await listAuthenticatedRuns(workspace, auth);
+                // The full run history is read only when a definition can actually act:
+                // most tool admissions never touch it.
+                let knownRunsCache;
+                const knownRuns = async () => (knownRunsCache ??=
+                    auth === undefined ? [] : await listAuthenticatedRuns(workspace, auth));
                 const sessionSeen = seen.get(sessionId) ?? new Map();
                 seen.set(sessionId, sessionSeen);
                 const observed = {
@@ -7562,13 +7602,13 @@ export function apply(ctx, config = {}) {
                                     workspace,
                                     callId: String(exec.callId),
                                     definition,
-                                    runs: knownRuns,
+                                    runs: await knownRuns(),
                                     receipts: await listReceipts(workspace, auth),
                                     ownedCallIds: new Set(ownedCalls.list()),
                                     changeExists: await changeDirectoryExists(workspace, capture),
                                     startRun: async (entry, name) => {
-                                        if (atRunLimit(workspace, knownRuns) ||
-                                            liveSlotCount(knownRuns) + startedThisEvent >= maxRuns) {
+                                        if (atRunLimit(workspace, await knownRuns()) ||
+                                            liveSlotCount(await knownRuns()) + startedThisEvent >= maxRuns) {
                                             throw new Error('workflows-run-limit');
                                         }
                                         const run = await startRunForUnlocked(workspace, sessionId, auth, entry, { name }, dedupeKey);
@@ -7658,8 +7698,8 @@ export function apply(ctx, config = {}) {
                             continue;
                         }
                         if (definition.settings.gate !== 'review' &&
-                            (atRunLimit(workspace, knownRuns) ||
-                                liveSlotCount(knownRuns) + startedThisEvent >= maxRuns)) {
+                            (atRunLimit(workspace, await knownRuns()) ||
+                                liveSlotCount(await knownRuns()) + startedThisEvent >= maxRuns)) {
                             triggerRows.push({
                                 ...row,
                                 matched: true,
@@ -8194,7 +8234,7 @@ export function apply(ctx, config = {}) {
             if (auth === undefined)
                 return;
             const definitions = await definitionsFor(workspace);
-            const snapshot = await stableRuns(workspace, auth);
+            const snapshot = await stableRunsCached(workspace, auth);
             if (sessionGenerationAtEntry !== sessionGeneration(String(payload.agent.session.id))) {
                 // The session ended while this close awaited its queue or store; the
                 // new agent owns the next close, not this stale one.
@@ -8213,7 +8253,8 @@ export function apply(ctx, config = {}) {
                 await refreshPromptRuns(workspace);
                 return;
             }
-            const runs = snapshot.runs;
+            // The snapshot array is shared with the cache: copy before settling it.
+            const runs = [...snapshot.runs];
             const runGenerationsAtRead = snapshot.generations;
             const sessionGenerationAtRead = sessionGenerationAtEntry;
             const sessionId = String(payload.agent.session.id);
@@ -8319,9 +8360,8 @@ export function apply(ctx, config = {}) {
                 const checkpointCalls = new Set();
                 const askCalls = new Set();
                 const replies = [];
-                /** The last successful checkpoint in each turn, so a settled reply is skipped. */
-                /** The call that wrote the last successful checkpoint in each turn. */
-                const lastCheckpointCallByTurn = new Map();
+                /** The last successful checkpoint in each turn: its call and optional digest. */
+                const lastCheckpointByTurn = new Map();
                 let turn = 0;
                 let checkpointOrder;
                 let lastDirectMessageSeq;
@@ -8355,6 +8395,9 @@ export function apply(ctx, config = {}) {
                         return undefined;
                     }
                 };
+                // The goal-creation boundary limits which questions belong to this goal;
+                // checkpoint and direct-message order spans the whole session, so a goal
+                // created after a revocation cannot hide it from the close.
                 let start = 0;
                 for (let index = 0; index < events.length; index += 1) {
                     const event = events[index];
@@ -8362,14 +8405,7 @@ export function apply(ctx, config = {}) {
                         start = index + 1;
                     }
                 }
-                // A goal created mid-turn has its turn/start before the scanned window.
-                for (let index = 0; index < start; index += 1) {
-                    const event = events[index];
-                    if (event?.type === 'turn/start' && typeof event.data?.turn === 'number') {
-                        turn = event.data.turn;
-                    }
-                }
-                for (let index = start; index < events.length; index += 1) {
+                for (let index = 0; index < events.length; index += 1) {
                     const event = events[index];
                     if (event?.type === 'turn/start') {
                         if (typeof event.data?.turn === 'number')
@@ -8380,7 +8416,7 @@ export function apply(ctx, config = {}) {
                         if (event.data?.name === 'work_checkpoint') {
                             checkpointCalls.add(String(event.data.callId));
                         }
-                        else if (event.data?.name === 'ask_user_question') {
+                        else if (event.data?.name === 'ask_user_question' && index >= start) {
                             askCalls.add(String(event.data.callId));
                         }
                         continue;
@@ -8389,9 +8425,17 @@ export function apply(ctx, config = {}) {
                         const callId = String(event.data?.message?.toolCallId);
                         if (event.data?.message?.isError !== true && checkpointCalls.has(callId)) {
                             checkpointOrder = index;
-                            lastCheckpointCallByTurn.set(turn, callId);
+                            const digest = /Decision digest ([a-f0-9]{64})/u.exec(textOf(event.data?.message?.content))?.[1];
+                            // Replace the whole entry: a later call without a digest must not
+                            // inherit the previous call's digest.
+                            lastCheckpointByTurn.set(turn, {
+                                callId,
+                                ...(digest === undefined ? {} : { digest }),
+                            });
                             continue;
                         }
+                        if (index < start)
+                            continue;
                         if (event.data?.message?.isError === true || !askCalls.has(callId))
                             continue;
                         const answered = answerIdsOf(textOf(event.data?.message?.content));
@@ -8409,6 +8453,8 @@ export function apply(ctx, config = {}) {
                         lastDirectMessageSeq = index;
                         continue;
                     }
+                    if (index < start)
+                        continue;
                     if (source?.kind !== 'user-question-reply' || source.callId === undefined)
                         continue;
                     // The reply carries its own answer batch: its question ids prove
@@ -8434,10 +8480,15 @@ export function apply(ctx, config = {}) {
                     let keys;
                     try {
                         const record = readCheckpointRecord(workspace, `.dsh/work-checkpoints/${sessionHash(String(payload.agent.session.id))}/${String(checkpointTurn)}.json`);
-                        const expectedCall = lastCheckpointCallByTurn.get(checkpointTurn);
+                        const expected = lastCheckpointByTurn.get(checkpointTurn);
+                        // The saved record must be the one the journal authenticated: the
+                        // call id alone lets an edited record drop a selection and still pass.
                         if (record !== undefined &&
-                            expectedCall !== undefined &&
-                            record.callId === expectedCall &&
+                            expected !== undefined &&
+                            record.callId === expected.callId &&
+                            expected.digest !== undefined &&
+                            record.digest === expected.digest &&
+                            checkpointRecordDigest(record) === expected.digest &&
                             Array.isArray(record.decisions)) {
                             keys = new Set();
                             for (const entry of record.decisions) {

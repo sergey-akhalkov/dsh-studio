@@ -268,7 +268,23 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
-/** Persist one run atomically and sign its authoritative state. */
+/** Bumped by every durable write or removal, per workspace store root. */
+const storeWrites = new Map<string, number>()
+
+/**
+ * The workspace's run-store revision. A snapshot read at one revision stays
+ * exact until the next write there, so a caller may reuse it across events
+ * instead of re-reading and re-verifying every stored run.
+ */
+export function runStoreRevision(workspace: string): number {
+  return storeWrites.get(workspaceStoreKey(workspace)) ?? 0
+}
+
+function noteStoreWrite(workspace: string): void {
+  const key = workspaceStoreKey(workspace)
+  storeWrites.set(key, (storeWrites.get(key) ?? 0) + 1)
+}
+
 /** Persist one run atomically and sign its authoritative state. */
 export interface WriteRunOptions {
   readonly renameSync?: typeof renameSync
@@ -298,6 +314,7 @@ export function writeRunSync(
   }
   try {
     ;(options.renameSync ?? renameSync)(temporary, target)
+    noteStoreWrite(workspace)
   } catch (error) {
     try {
       unlinkSync(temporary)
@@ -388,6 +405,7 @@ export async function writeRun(
       await unlink(temporary).catch(() => undefined)
       return false
     }
+    noteStoreWrite(workspace)
     return true
   } catch (error) {
     await unlink(temporary).catch(() => undefined)
@@ -445,12 +463,15 @@ function parseStored(value: unknown): ParsedRun | undefined {
  * Read and authenticate one run. An unsigned, modified, or forged file reads as
  * absent: no caller may resume, admit, or issue a receipt from it.
  */
+/** The one key two spellings of one workspace share. */
+export function workspaceStoreKey(value: string): string {
+  const normalized = value.replaceAll('\\', '/').replace(/\/+$/u, '')
+  return process.platform === 'win32' ? normalized.toLowerCase() : normalized
+}
+
 /** Compare the run's bound workspace with the workspace asking for it. */
 export function sameWorkspace(left: string, right: string): boolean {
-  const normalize = (value: string): string => value.replaceAll('\\', '/').replace(/\/+$/u, '')
-  const a = normalize(left)
-  const b = normalize(right)
-  return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b
+  return workspaceStoreKey(left) === workspaceStoreKey(right)
 }
 
 export async function readAuthenticatedRun(
@@ -476,17 +497,35 @@ export async function readRunUnverified(
   return (await readStored(workspace, id))?.run
 }
 
-async function readStored(workspace: string, id: string): Promise<ParsedRun | undefined> {
+/** Read one stored run, telling a transient read error from absent history. */
+async function readStoredReporting(
+  workspace: string,
+  id: string,
+): Promise<{ readonly parsed?: ParsedRun; readonly complete: boolean }> {
+  let raw: string
   try {
     const root = await realpath(workspace)
     const target = await realpath(runPath(workspace, id))
-    if (!isInside(root, target)) return undefined
-    const parsed = parseStored(JSON.parse(await readFile(target, 'utf8')))
-    if (parsed === undefined || parsed.run.id !== id) return undefined
-    return parsed
-  } catch {
-    return undefined
+    // A path outside the store is not ours; that is not a transient failure.
+    if (!isInside(root, target)) return { complete: true }
+    raw = await readFile(target, 'utf8')
+  } catch (error) {
+    // Only a missing file means absent history; anything else leaves the
+    // listing incomplete, and an incomplete listing must never gate a close.
+    return { complete: (error as NodeJS.ErrnoException).code === 'ENOENT' }
   }
+  try {
+    const parsed = parseStored(JSON.parse(raw))
+    if (parsed === undefined || parsed.run.id !== id) return { complete: true }
+    return { parsed, complete: true }
+  } catch {
+    // A readable file with invalid content is a permanent skip, not a fault.
+    return { complete: true }
+  }
+}
+
+async function readStored(workspace: string, id: string): Promise<ParsedRun | undefined> {
+  return (await readStoredReporting(workspace, id)).parsed
 }
 
 export interface StoredRunEntry {
@@ -537,19 +576,40 @@ export async function listRuns(workspace: string): Promise<WorkflowRun[]> {
   )
 }
 
+/** Every run that authenticates against the host key, with its read completeness. */
+export async function listAuthenticatedRunsReporting(
+  workspace: string,
+  auth: HostAuth,
+): Promise<{ readonly runs: WorkflowRun[]; readonly complete: boolean }> {
+  const runs: WorkflowRun[] = []
+  let complete = true
+  for (const entry of await storedRuns(workspace)) {
+    const read = await readStoredReporting(workspace, entry.id)
+    if (!read.complete) complete = false
+    const parsed = read.parsed
+    if (parsed === undefined) continue
+    // Verify the bytes as written: a legacy string record's signature covers its
+    // legacy shape, then the normalized run is safe to use.
+    if (!auth.verify(RUN_DOMAIN, parsed.raw, parsed.signature)) continue
+    // The host key is shared by every workspace, so a signed run copied into
+    // another workspace must not authorize anything there.
+    if (!sameWorkspace(parsed.run.workspaceKey, workspace)) continue
+    runs.push(parsed.run)
+  }
+  return {
+    runs: runs.sort(
+      (left, right) => left.createdAt - right.createdAt || left.id.localeCompare(right.id),
+    ),
+    complete,
+  }
+}
+
 /** Every run that authenticates against the host key. */
 export async function listAuthenticatedRuns(
   workspace: string,
   auth: HostAuth,
 ): Promise<WorkflowRun[]> {
-  const runs: WorkflowRun[] = []
-  for (const entry of await storedRuns(workspace)) {
-    const run = await readAuthenticatedRun(workspace, entry.id, auth)
-    if (run !== undefined) runs.push(run)
-  }
-  return runs.sort(
-    (left, right) => left.createdAt - right.createdAt || left.id.localeCompare(right.id),
-  )
+  return (await listAuthenticatedRunsReporting(workspace, auth)).runs
 }
 
 /** The structured evidence shape persisted on a step: kind plus a reference. */
@@ -755,6 +815,7 @@ export async function pruneRuns(workspace: string, options: PruneOptions): Promi
   const remove = async (id: string): Promise<boolean> => {
     try {
       await removal(runPath(workspace, id))
+      noteStoreWrite(workspace)
       return true
     } catch (error) {
       return (error as NodeJS.ErrnoException).code === 'ENOENT'

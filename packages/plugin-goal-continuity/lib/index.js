@@ -1170,13 +1170,18 @@ function readQuestionReview(workspace, goalId, askCallId) {
         value.grant.resource.trim() !== '' &&
         typeof value.grant.entryDigest === 'string' &&
         /^[a-f0-9]{32}$/u.test(value.grant.entryDigest) &&
-        (value.grant.description === undefined || typeof value.grant.description === 'string')
+        (value.grant.description === undefined || typeof value.grant.description === 'string') &&
+        (value.grant.offeredDescription === undefined ||
+            typeof value.grant.offeredDescription === 'string')
         ? {
             question: value.grant.question,
             option: value.grant.option,
             resource: value.grant.resource,
             ...(typeof value.grant.description === 'string'
                 ? { description: value.grant.description }
+                : {}),
+            ...(typeof value.grant.offeredDescription === 'string'
+                ? { offeredDescription: value.grant.offeredDescription }
                 : {}),
             entryDigest: value.grant.entryDigest,
         }
@@ -2136,9 +2141,10 @@ function installBlockReview(ctx, config) {
             })(),
         };
         /** Bind the exact structured grant entry a `granted` classification names. */
+        const grantCandidate = grantIdentityFor(workspace, exec.arguments);
         const reviewContextFor = (classification) => {
             const grant = classification?.kind === 'operational' && classification.resource === 'granted'
-                ? grantIdentityFor(workspace, exec.arguments)
+                ? grantCandidate
                 : undefined;
             return grant === undefined ? reviewContext : { ...reviewContext, grant };
         };
@@ -4500,6 +4506,7 @@ function coveringGrant(workspace, question, option, description) {
             option: entry.option,
             resource: entry.resource,
             ...(entry.description === undefined ? {} : { description: entry.description }),
+            ...(description === undefined ? {} : { offeredDescription: description }),
             entryDigest: entry.digest,
         },
     };
@@ -4526,7 +4533,7 @@ function grantIdentityFor(workspace, argumentsValue) {
 }
 /** Whether one previously matched grant entry still exists with identical content. */
 function grantStillCovers(workspace, grant) {
-    const match = coveringGrant(workspace, grant.question, grant.option, grant.description);
+    const match = coveringGrant(workspace, grant.question, grant.option, grant.offeredDescription);
     return match !== undefined && match.identity.entryDigest === grant.entryDigest;
 }
 function assumptionsDirectory(workspace, sessionId) {
@@ -4685,7 +4692,7 @@ function directUserMessageBeforeTurnEnd(agent, index) {
  * edit advances the epoch it was given under. The close check cannot catch this
  * by order because the checkpoint records the already-advanced epoch.
  */
-function answerTrustBrokenAfter(agent, index) {
+function answerTrustBrokenAfter(agent, index, askCallId) {
     const events = sessionEvents(agent);
     let objective;
     for (let cursor = 0; cursor <= index && cursor < events.length; cursor += 1) {
@@ -4701,9 +4708,15 @@ function answerTrustBrokenAfter(agent, index) {
         if (event === undefined)
             continue;
         if (event.type === 'user/message') {
-            const kind = event.data.source.kind;
-            if (kind === 'user' || kind === 'user-question-reply')
+            const source = event.data.source;
+            // A direct message revokes every answer; a structured reply revokes only the
+            // answer to its own ask, so two independent answers coexist in one turn.
+            if (source.kind === 'user')
                 return true;
+            if (source.kind === 'user-question-reply' &&
+                (source.callId === undefined || source.callId === askCallId)) {
+                return true;
+            }
             continue;
         }
         if (event.type !== 'goal/change')
@@ -4733,7 +4746,7 @@ function answerLostForce(agent, askCallId) {
     const currentTurn = openTurnNumber(agent);
     if (currentTurn !== undefined && turnAtEvent(agent, outcome.index) !== currentTurn)
         return true;
-    return answerTrustBrokenAfter(agent, outcome.index);
+    return answerTrustBrokenAfter(agent, outcome.index, askCallId);
 }
 /** The turn one session event belongs to, or 0 before the first turn started. */
 function turnAtEvent(agent, index) {
@@ -6064,7 +6077,7 @@ function authenticateDecisions(ctx, agent, workspace, goal, decisions, config) {
             }
             // The answer must still be current at the write: a direct message or a
             // material goal change after it revokes the choice.
-            if (answerTrustBrokenAfter(agent, outcome.index)) {
+            if (answerTrustBrokenAfter(agent, outcome.index, askCallId)) {
                 throw new Error(`work_checkpoint.${field} claims an answer revoked by a later direct user message or goal change; record a fresh answer`);
             }
             // A skipped item records no choice; it must not be written as an answer
@@ -6329,15 +6342,11 @@ function hostDecisionMerges(ctx, agent, goal, supplied, reviewWorkspace, config)
         }
         if (outcome?.kind !== 'answers')
             continue;
-        // The answer was already amended when the record was superseded; merging it
-        // again would replay its route correction on every later checkpoint.
-        if (record.supersededBy !== undefined)
-            continue;
         // A reply received in this turn is fresh; an answer from an earlier turn is
         // never carried into a later checkpoint.
         if (currentTurn === undefined || turnAtEvent(agent, outcome.index) !== currentTurn)
             continue;
-        if (answerTrustBrokenAfter(agent, outcome.index))
+        if (answerTrustBrokenAfter(agent, outcome.index, record.askCallId))
             continue;
         const answer = outcome.answers.find((item) => item.id === record.decisionId);
         if (answer === undefined)
@@ -6358,7 +6367,7 @@ function hostDecisionMerges(ctx, agent, goal, supplied, reviewWorkspace, config)
             continue;
         if (currentTurn === undefined || turnAtEvent(agent, outcome.index) !== currentTurn)
             continue;
-        if (answerTrustBrokenAfter(agent, outcome.index))
+        if (answerTrustBrokenAfter(agent, outcome.index, entry.askCallId))
             continue;
         for (const answer of outcome.answers) {
             if (answer.selected.length === 0 && (answer.custom ?? '').trim() === '')
@@ -6613,9 +6622,11 @@ function installCheckpointTool(ctx, stateFor, config, effectiveDefaultOnPending)
                 const prior = readAssumptionRecord(workspace, agent.session.id, item.askCallId);
                 if (prior === undefined)
                     continue;
-                priorAnswers.set(item.askCallId, prior);
+                // Only the first answer to this assumption replaces it; a repeated
+                // same-turn checkpoint must not repeat the one-time replacement writes.
                 if (prior.supersededBy !== undefined)
                     continue;
+                priorAnswers.set(item.askCallId, prior);
                 const chosen = item.option ?? item.answer ?? (item.selected ?? []).join(', ');
                 if (chosen.trim() !== '' &&
                     normalizedOption(chosen) !== normalizedOption(prior.assumedOption)) {
@@ -6732,13 +6743,13 @@ function installCheckpointTool(ctx, stateFor, config, effectiveDefaultOnPending)
                     if (item.kind !== 'answered')
                         continue;
                     const prior = priorAnswers.get(item.askCallId);
+                    if (prior === undefined)
+                        continue;
                     supersedeAssumption(ctx, workspace, agent.session.id, item.askCallId, {
                         ...(item.option === undefined ? {} : { option: item.option }),
                         ...(item.answer === undefined ? {} : { answer: item.answer }),
                         ...(item.selected === undefined ? {} : { selected: item.selected }),
                     });
-                    if (prior === undefined)
-                        continue;
                     const chosen = item.option ?? item.answer ?? (item.selected ?? []).join(', ');
                     const contradiction = chosen.trim() !== '' &&
                         normalizedOption(chosen) !== normalizedOption(prior.assumedOption);
@@ -10478,11 +10489,21 @@ export function apply(ctx, config) {
                 .filter((entry) => entry.reask === true && entry.reaskPrior === askCallId)
                 .map((entry) => entry.askCallId);
         };
-        const replacementAnswered = (askCallId, questionId) => reaskReplacements(askCallId).some((replacement) => {
-            const outcome = askOutcomeFor(agent, replacement);
-            return (outcome?.kind === 'answers' &&
-                covered(outcome.index, replacement, questionId, Infinity, turnAtEvent(agent, outcome.index)));
-        });
+        // A newer confirmed re-ask supersedes the revoked call; walk the whole
+        // confirmed chain, like the close, so C in A -> B -> C clears A and B.
+        const replacementAnswered = (askCallId, questionId, seen = new Set()) => {
+            if (seen.has(askCallId))
+                return false;
+            seen.add(askCallId);
+            return reaskReplacements(askCallId).some((replacement) => {
+                const outcome = askOutcomeFor(agent, replacement);
+                if (outcome?.kind === 'answers' &&
+                    covered(outcome.index, replacement, questionId, Infinity, turnAtEvent(agent, outcome.index))) {
+                    return true;
+                }
+                return replacementAnswered(replacement, questionId, seen);
+            });
+        };
         for (const [callId, answer] of answers) {
             // A direct message after the answered checkpoint revokes it before the
             // close; the dependent lane waits for a fresh answer instead of resuming.

@@ -94,6 +94,11 @@ export class PartialSendError extends TelegramError {
   }
 }
 
+/** A 429ed ordinary send returned to the queue so a waiting reply takes the slot. */
+class RequeueSend extends Error {
+  override readonly name = 'RequeueSend'
+}
+
 interface Job {
   readonly generation: number
   readonly force: boolean
@@ -322,6 +327,7 @@ export class Outbox {
           undefined,
           options.shouldRun,
           options.onRepairedThread,
+          priority,
         )
         if (sent === undefined) {
           throw new TelegramError(
@@ -425,6 +431,8 @@ export class Outbox {
               resolveThread,
               options.shouldRun,
               options.onRepairedThread,
+              options.priority === true,
+              delivered === 0,
             )
           } catch (error) {
             // An accepted prefix stands: never resend it from a later recovery.
@@ -479,6 +487,8 @@ export class Outbox {
       readonly force?: boolean
       /** Rechecked at dispatch so a queued render cannot follow a terminal edit. */
       readonly shouldRun?: () => boolean
+      /** An interactive activation (grant buttons) precedes ordinary queued content. */
+      readonly priority?: boolean
     } = {},
   ): Promise<boolean> {
     const trimmed = trimText(text, options.maxChars ?? 3500)
@@ -505,6 +515,7 @@ export class Outbox {
       force,
       false,
       false,
+      options.priority === true,
     )
   }
 
@@ -823,7 +834,7 @@ export class Outbox {
           job.reject(new TelegramError('suspended', 'delivery is suspended'))
           continue
         }
-        await this.gate(job.charged)
+        const waited = await this.gate(job.charged)
         if (job.generation !== this.generation) {
           job.resolve(job.cancelled)
           continue
@@ -833,11 +844,23 @@ export class Outbox {
           job.reject(new TelegramError('suspended', 'delivery is suspended'))
           continue
         }
+        // A priority reply that arrived during the wait owns the first free slot:
+        // queue this job again behind the priority jobs and select again.
+        if (waited && !job.priority && this.queue[0]?.priority === true) {
+          const index = this.queue.findIndex((item) => !item.priority)
+          this.queue.splice(index === -1 ? this.queue.length : index, 0, job)
+          continue
+        }
         this.inJob += 1
         try {
           const value = await job.run()
           job.resolve(value)
         } catch (error) {
+          if (error instanceof RequeueSend) {
+            const index = this.queue.findIndex((item) => !item.priority)
+            this.queue.splice(index === -1 ? this.queue.length : index, 0, job)
+            continue
+          }
           job.reject(error)
         } finally {
           this.inJob -= 1
@@ -861,12 +884,14 @@ export class Outbox {
    * the slot after its permission checks, immediately before the request, so a
    * refused send never delays the next message.
    */
-  private async gate(charged = true): Promise<void> {
+  private async gate(charged = true): Promise<boolean> {
+    let waited = false
     for (;;) {
       const until = Math.max(this.cooldownUntil, charged ? this.nextAllowedAt : 0)
       const wait = until - this.now()
-      if (wait <= 0) return
+      if (wait <= 0) return waited
       // A sleep can wake early or a retry_after can move the deadline; recompute.
+      waited = true
       await this.sleep(wait)
     }
   }
@@ -917,6 +942,8 @@ export class Outbox {
     revalidate?: () => number | undefined,
     shouldRun?: () => boolean,
     onRepairedThread?: (threadId: number) => void,
+    priority = false,
+    canRequeue = true,
   ): Promise<TelegramMessage | undefined> {
     let threadId = requestedThreadId
     let replaced = false
@@ -949,6 +976,11 @@ export class Outbox {
           }
           if (!force && !this.isEnabled()) {
             throw new TelegramError('suspended', 'delivery is suspended')
+          }
+          // Only a retried send (a 429 or a mapping wait) yields the slot a
+          // waiting reply owns; an already dispatched job keeps its slot (D3).
+          if (!priority && canRequeue && attempts > 1 && this.queue.some((item) => item.priority)) {
+            throw new RequeueSend()
           }
           // The message starts now, so the next slot follows its real start.
           this.nextAllowedAt = Math.max(this.nextAllowedAt, this.now() + this.minIntervalMs)

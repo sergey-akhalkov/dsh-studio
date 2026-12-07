@@ -219,6 +219,14 @@ export interface WorktreeHost {
 /** Build the routes and the per-repository targets over injected Host seams. */
 export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
   const now = options.now ?? Date.now
+  // The full facts read walks every checkout (the nested-checkout scans dominate
+  // a tool admission). The read-only guard and views reuse one read briefly;
+  // every destructive path reads fresh on its own.
+  const repositoryFactsTtlMs = 30_000
+  const repositoryFactsCache = new Map<string, { facts: RepositoryFacts; at: number }>()
+  const invalidateRepositoryFacts = (): void => {
+    repositoryFactsCache.clear()
+  }
   const targets = new Map<string, Target>()
   const identities = new Map<string, Promise<RepositoryIdentity>>()
   const sizes = new SizeCache(now)
@@ -274,8 +282,12 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
   // another known repository is counted once by the workspace that owns it.
   const knownCheckouts = new Set<string>()
   const trackedRepository = async (workspace: string): Promise<RepositoryFacts> => {
+    const at = now()
+    const cached = repositoryFactsCache.get(workspace)
+    if (cached !== undefined && at - cached.at < repositoryFactsTtlMs) return cached.facts
     const facts = await options.readRepository(workspace, 'full')
     for (const worktree of facts.worktrees) knownCheckouts.add(worktree.checkout.path)
+    repositoryFactsCache.set(workspace, { facts, at: now() })
     return facts
   }
   /**
@@ -303,6 +315,7 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
     }
     knownCheckouts.clear()
     for (const path of next) knownCheckouts.add(path)
+    if (changed) invalidateRepositoryFacts()
     return changed
   }
   // Provider availability: an identify that finishes after its provider left
@@ -497,9 +510,7 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
       (displayFacts.checkout.locked ?? '') === (deepFacts.checkout.locked ?? '') &&
       (displayFacts.checkout.prunable ?? '') === (deepFacts.checkout.prunable ?? '') &&
       displayFacts.contains.length === deepFacts.contains.length &&
-      displayFacts.contains.every((path, index) =>
-        samePath(path, deepFacts.contains[index] ?? ''),
-      )
+      displayFacts.contains.every((path, index) => samePath(path, deepFacts.contains[index] ?? ''))
     )
   }
 
@@ -602,7 +613,11 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
         ) {
           throw new Error('the primary checkout no longer resolves to this repository')
         }
-        return trackedRepository(primary)
+        // The sweep plans removal candidates: a cached listing could keep a
+        // removed or just-cleaned checkout, so this path always reads fresh.
+        const facts = await options.readRepository(primary, 'full')
+        for (const worktree of facts.worktrees) knownCheckouts.add(worktree.checkout.path)
+        return facts
       },
       liveAgentCount: () => options.liveAgentCount(primary),
       ...(liveAgentsNow === undefined ? {} : { liveAgentCountNow: () => liveAgentsNow(primary) }),
@@ -860,15 +875,19 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
     now,
     workspaceOf: options.workspaceOf,
     readRepository: trackedRepository,
-    readCandidate: (workspace, path, expectedCommonDir, expectedCommonId) =>
-      readCandidateWorktree(
+    readCandidate: async (workspace, path, expectedCommonDir, expectedCommonId) => {
+      const candidate = await readCandidateWorktree(
         workspace,
         path,
         gitOptions,
         undefined,
         expectedCommonDir,
         expectedCommonId,
-      ),
+      )
+      // A fresh destructive read also proves the topology changed or not.
+      invalidateRepositoryFacts()
+      return candidate
+    },
     readStatus: (path) => readStatusSnapshot(path, gitOptions),
     liveAgentCount: options.liveAgentCount,
     ...(options.runGit === undefined ? {} : { git: gitOptions }),

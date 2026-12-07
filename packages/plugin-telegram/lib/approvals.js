@@ -386,6 +386,12 @@ export class ApprovalBroker {
                 clearInterval(interval);
         }
     }
+    /** The live active unarchived mapping; an archived or replaced destination cancels a retry. */
+    destinationLive(offer) {
+        if (this.options.activeThread === undefined)
+            return true;
+        return this.options.activeThread(offer.sessionId) === offer.threadId;
+    }
     async deliver(offer) {
         const chatId = this.options.chatId();
         if (chatId === undefined)
@@ -430,10 +436,9 @@ export class ApprovalBroker {
                     const message = await this.options.outbox.sendMessage(offer.threadId, parts[index] ?? '', {
                         maxChars: this.options.maxTextChars,
                         priority: true,
-                        shouldRun: () => offer.state === 'open' && this.pending.get(offer.callRef) === offer,
-                        onRepairedThread: (threadId) => {
-                            offer.threadId = threadId;
-                        },
+                        shouldRun: () => offer.state === 'open' &&
+                            this.pending.get(offer.callRef) === offer &&
+                            this.destinationLive(offer),
                     });
                     const redirected = message.message_thread_id;
                     if (typeof redirected === 'number' && redirected !== offer.threadId) {
@@ -485,6 +490,19 @@ export class ApprovalBroker {
                 return true;
             }
             catch (error) {
+                if (error instanceof TelegramError && error.code === 'suspended') {
+                    // The queue repaired the thread before this copy started: restart the
+                    // whole card in the live thread instead of cancelling it.
+                    const live = this.options.activeThread?.(offer.sessionId);
+                    if (live !== undefined && live !== offer.threadId) {
+                        offer.threadId = live;
+                        offer.copyId = this.generateId(6);
+                        offer.messageId = null;
+                        offer.keyboardMessageId = null;
+                        resumeIndex = 0;
+                        continue;
+                    }
+                }
                 if (error instanceof TelegramError &&
                     (error.code === 'network' || error.code === 'server') &&
                     attempt === 0) {
@@ -514,7 +532,11 @@ export class ApprovalBroker {
                 const edited = await this.options.outbox.editMessage(messageId, text, {
                     maxChars: this.options.maxTextChars,
                     replyMarkup: approvalKeyboard(offer),
-                    shouldRun: () => offer.state === 'open' && this.pending.get(offer.callRef) === offer,
+                    // The grant buttons follow the card ahead of ordinary queued content.
+                    priority: true,
+                    shouldRun: () => offer.state === 'open' &&
+                        this.pending.get(offer.callRef) === offer &&
+                        this.destinationLive(offer),
                 });
                 if (edited === true) {
                     offer.keyboardMessageId = messageId;

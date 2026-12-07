@@ -1857,6 +1857,27 @@ describe('section 4 rework regressions', () => {
     expect(harness.approvals.decisionOf(marker.callRef)).toBe('unavailable')
   })
 
+  it('cancels a delayed approval copy when the topic is archived', async () => {
+    const harness = createHarness()
+    const original = harness.telegram.sendMessage.bind(harness.telegram)
+    let sends = 0
+    harness.telegram.sendMessage = (chatId, text, options = {}) => {
+      sends += 1
+      if (sends === 1) {
+        harness.topics.archive('session-a')
+        return Promise.reject(new TelegramError('rate-limited', 'sendMessage: rate limited', 5))
+      }
+      return original(chatId, text, options)
+    }
+    const pending = harness.approvals.onRequest(
+      approvalRequest(harness),
+      () => new Promise(() => undefined),
+    )
+    await expect(pending).resolves.toBe('unavailable')
+    expect(sends).toBe(1)
+    expect(harness.telegram.sent).toHaveLength(0)
+  })
+
   it('lets a GUI answer claimed first own the render over a later press', async () => {
     const harness = createHarness()
     const downstream = deferred<AskUserQuestionAnswerLike>()
@@ -2240,6 +2261,60 @@ describe('section 4 rework regressions', () => {
     })
   })
 
+  it('keeps the accepted parts of an answered question across a thread repair', async () => {
+    const harness = createHarness({ maxTextChars: 90 })
+    const request = questionRequest(harness, [
+      { id: 'q1', question: 'Long question', detail: 'detail '.repeat(40) },
+    ])
+    const originalSend = harness.telegram.sendMessage.bind(harness.telegram)
+    let sends = 0
+    harness.telegram.sendMessage = (chatId, text, options = {}) => {
+      sends += 1
+      if (sends === 2) return Promise.reject(threadMissingError())
+      return originalSend(chatId, text, options)
+    }
+    const repairStarted = deferred<void>()
+    let releaseRepair: (() => void) | undefined
+    const repairGate = new Promise<void>((resolve) => {
+      releaseRepair = resolve
+    })
+    const originalReplace = harness.topics.replaceMissingThread.bind(harness.topics)
+    harness.topics.replaceMissingThread = async (sessionId) => {
+      repairStarted.resolve()
+      await repairGate
+      return originalReplace(sessionId)
+    }
+    const downstream = deferred<AskUserQuestionAnswerLike>()
+    const pending = harness.questions.onRequest(request, () => downstream.promise)
+    await repairStarted.promise
+    const marker = firstMarker(harness)
+    const originalThread = harness.state.state.questions[marker.callRef]?.threadId
+    expect(originalThread).toBeDefined()
+    // The owner answers the accepted first part while the repair is still pending.
+    await harness.questions.handleReply(marker.callRef, marker.copyId, 'answered mid-repair')
+    await expect(pending).resolves.toEqual({
+      answers: [{ id: 'q1', selected: [], custom: 'answered mid-repair' }],
+    })
+    releaseRepair?.()
+    await waitFor(
+      () => harness.state.state.questions[marker.callRef]?.messageId === marker.messageId,
+    )
+    const repairedThread = harness.state.state.topics['session-a']?.threadId
+    expect(repairedThread).not.toBe(originalThread)
+    const kept = harness.state.state.questions[marker.callRef]
+    expect(kept?.state).toBe('settled')
+    expect(kept?.copyId).toBe(marker.copyId)
+    expect(kept?.messageId).toBe(marker.messageId)
+    expect(kept?.messageIds).toContain(marker.messageId)
+    expect(kept?.threadId).toBe(originalThread)
+    expect(harness.telegram.sent.some((message) => message.threadId === repairedThread)).toBe(false)
+    await waitFor(() =>
+      harness.telegram.edited.some(
+        (edit) => edit.messageId === marker.messageId && edit.text.includes('Answered:'),
+      ),
+    )
+  })
+
   it('releases a declined question at its timeout while the same lookup persists the offer', async () => {
     const harness = createHarness()
     const session = harness.sessions.add(new FakeSession('session-a'))
@@ -2387,6 +2462,46 @@ describe('section 4 rework regressions', () => {
     await expect(pending).resolves.toEqual({
       answers: [{ id: 'q1', selected: [], custom: 'answer' }],
     })
+  })
+
+  it('enables the approval keyboard ahead of a non-empty ordinary queue', async () => {
+    const harness = createHarness({ minIntervalMs: 3000 })
+    const originalSend = harness.telegram.sendMessage.bind(harness.telegram)
+    let cardHeld = false
+    let releaseCard: (() => void) | undefined
+    const cardGate = new Promise<void>((resolve) => {
+      releaseCard = resolve
+    })
+    harness.telegram.sendMessage = (chatId, text, options = {}) => {
+      if (cardHeld) return originalSend(chatId, text, options)
+      cardHeld = true
+      return cardGate.then(() => originalSend(chatId, text, options))
+    }
+    const pending = harness.approvals.onRequest(
+      approvalRequest(harness),
+      () => new Promise(() => undefined),
+    )
+    await waitFor(() => cardHeld)
+    for (const text of ['ordinary one', 'ordinary two', 'ordinary three']) {
+      void harness.outbox.send(1, text)
+    }
+    releaseCard?.()
+    await waitFor(() => harness.telegram.edited.some((edit) => edit.keyboard !== undefined))
+    await harness.outbox.idle()
+    const trace = harness.telegram.trace
+    const activation = trace.findIndex((entry) => entry.kind === 'edit')
+    expect(activation).toBeGreaterThanOrEqual(0)
+    expect(trace[activation]?.at).toBe(3000)
+    for (const text of ['ordinary one', 'ordinary two', 'ordinary three']) {
+      const sent = trace.findIndex((entry) => entry.kind === 'send' && entry.text === text)
+      expect(sent).toBeGreaterThan(activation)
+    }
+    const card = trace.findIndex(
+      (entry) => entry.kind === 'send' && entry.text?.includes('run the deployment command'),
+    )
+    expect(card).toBeGreaterThanOrEqual(0)
+    expect(card).toBeLessThan(activation)
+    void pending
   })
 
   it('cancels an approval restart when the repaired mapping is archived', async () => {

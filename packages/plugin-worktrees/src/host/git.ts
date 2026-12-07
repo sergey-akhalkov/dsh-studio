@@ -2685,6 +2685,9 @@ export async function readCandidateWorktree(
   const entryIndex = matchPathIndex(beforePaths, wanted)
   if (entryIndex === -1) return undefined
   const entry = before[entryIndex] as CheckoutEntry
+  // A prunable registration is not a working tree: its path may hold an
+  // unrelated directory, so the candidate is refused before any read.
+  if (entry.prunable !== undefined) return undefined
   const facts = await readWorktree(entry, identity, options, signal)
   // Re-list registrations *after* the facts read: a child registered during
   // that read must invalidate containment, and a changed head invalidates the
@@ -2694,6 +2697,9 @@ export async function readCandidateWorktree(
   const current = matchPathIndex(afterPaths, wanted)
   if (current === -1) return undefined
   const afterEntry = after[current] as CheckoutEntry
+  // The registration may have become prunable during the read; the facts just
+  // collected then describe a path that is no longer a checkout.
+  if (afterEntry.prunable !== undefined) return undefined
   const own = afterPaths[current] as string
   const contains = afterPaths.filter(
     (other, otherIndex) =>

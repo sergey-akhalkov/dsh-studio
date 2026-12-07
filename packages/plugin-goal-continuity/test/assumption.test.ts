@@ -1040,6 +1040,55 @@ describe('assumption merge and supersession', () => {
       const assumption = readAssumption(harness.workspace, harness.session.id, gate.callId)
       expect(assumption.supersededBy).toMatchObject({ kind: 'answered', selected: [OTHER_LABEL] })
       expect(noticeText(harness)).toContain('new action')
+      const firstReplacement = assumption.supersededBy
+      const statusPath = join(
+        goalContinuityStateDirectory(harness.workspace, harness.session.id),
+        'status.json',
+      )
+      const replacementStatuses = (): number => {
+        try {
+          const record = JSON.parse(readFileSync(statusPath, 'utf8')) as {
+            entries?: Array<{ text?: unknown }>
+          }
+          return (record.entries ?? []).filter(
+            (entry) =>
+              typeof entry.text === 'string' &&
+              entry.text.includes('superseded by the late answer'),
+          ).length
+        } catch {
+          return 0
+        }
+      }
+      const routeNotices = (): number =>
+        harness.injected.filter((message) =>
+          message.content.some(
+            (block) => block.type === 'text' && block.text.includes('new action'),
+          ),
+        ).length
+      expect(replacementStatuses()).toBe(1)
+      expect(routeNotices()).toBe(1)
+      // Leave room so a repeated replacement would visibly move the timestamp.
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      // A second checkpoint in the same turn without a model decision keeps the
+      // confirmed answer; the one-time route correction already ran.
+      const repeated = await harness.checkpoint({
+        ...CONTINUE_PLAN,
+        next: 'apply the selected session context',
+      })
+      expect(repeated.text).toContain('decisions: 1')
+      expect((await harness.readCheckpoint(1)).decisions).toContainEqual(
+        expect.objectContaining({
+          kind: 'answered',
+          askCallId: gate.callId,
+          selected: [OTHER_LABEL],
+        }),
+      )
+      // The replacement is one-time: no second status, notice, or timestamp.
+      expect(replacementStatuses()).toBe(1)
+      expect(routeNotices()).toBe(1)
+      expect(
+        readAssumption(harness.workspace, harness.session.id, gate.callId).supersededBy,
+      ).toEqual(firstReplacement)
     } finally {
       await cleanup()
     }
@@ -1183,9 +1232,22 @@ describe('restart re-review', () => {
     const gate = await harness.question(ASK)
     harness.dispatchQuestion(gate.callId, { pending: true, callId: gate.callId })
     if (options.assume === true) {
-      // The host records the assumption with its trust; only this durable
-      // assumption can be revoked by the later direct message.
-      await harness.checkpoint(CONTINUE_PLAN)
+      // Drive the timed-pending result through the host's normal result hook so
+      // the assumption is recorded without a checkpoint.
+      harness.ctx.emit(
+        'tools/result',
+        {
+          agent: harness.agent,
+          name: 'ask_user_question',
+          callId: gate.callId,
+          rootCallId: gate.callId,
+          arguments: {},
+        } as never,
+        {
+          isError: false,
+          content: [{ type: 'text', text: JSON.stringify({ pending: true, callId: gate.callId }) }],
+        } as never,
+      )
     }
     return {
       workspace: harness.workspace,
@@ -1333,6 +1395,14 @@ describe('restart re-review', () => {
     try {
       // The assumption was durably recorded by the allowed operational ask.
       expect(assumptionExists(base.workspace, base.sessionId, base.callId)).toBe(true)
+      // The pending result alone wrote it: no checkpoint preceded the revoke.
+      const sessionHash = createHash('sha256')
+        .update(String(base.sessionId))
+        .digest('hex')
+        .slice(0, 16)
+      expect(
+        existsSync(join(base.workspace, '.dsh', 'work-checkpoints', sessionHash, '1.json')),
+      ).toBe(false)
       // A direct user message after the recorded assumption revokes it before
       // the restart; a successful re-review must not restore the trust.
       base.events.push({

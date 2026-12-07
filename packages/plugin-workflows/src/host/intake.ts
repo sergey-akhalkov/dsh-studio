@@ -442,6 +442,18 @@ export async function advanceIntake(input: IntakeAdvanceInput): Promise<IntakeAd
           }
         }
       }
+      // An intake step's command may already have run in the live turn: settle
+      // from the step's own evidence instead of dispatching a duplicate.
+      if (input.definition.settings.gate === 'intake') {
+        const satisfied = await verifyEvidence(
+          step.evidence ?? { kind: 'declaration' },
+          input.evidenceContext,
+        )
+        if (satisfied.ok) {
+          run = settleStep(run, step.id, 'done', { at, evidence: satisfied.evidence })
+          continue
+        }
+      }
       // A dispatch already happened when the step still carries its tool
       // evidence; the missing file is rechecked without dispatching again.
       const alreadyDispatched = current?.state === 'done' || current?.evidence?.kind === 'tool'

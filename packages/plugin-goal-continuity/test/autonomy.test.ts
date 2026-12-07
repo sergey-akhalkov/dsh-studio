@@ -1663,6 +1663,30 @@ describe('decision outcomes in continuation', () => {
     await answered.harness.flush()
     expect(answered.harness.goals.goal?.activation).toBe('armed')
     expect(withholdingOf(answered.harness)).toBeUndefined()
+
+    // A second revoked re-ask chains: the confirmed C answer clears A and B.
+    const chained = setup()
+    const chainedFirst = await chained.harness.questionGate(ask, {
+      answers: [{ id: 'stand-mode-context', selected: ['stand'] }],
+    })
+    directMessageText(chained.harness, 'Withdraw that answer.')
+    const chainedSecond = await chained.harness.questionGate(ask, {
+      answers: [{ id: 'stand-mode-context', selected: ['stand'] }],
+    })
+    directMessageText(chained.harness, 'Withdraw that one too.')
+    const chainedThird = await chained.harness.questionGate(ask, {
+      answers: [{ id: 'stand-mode-context', selected: ['stand'] }],
+    })
+    expect(chainedFirst.allowed).toBe(true)
+    expect(chainedSecond.allowed).toBe(true)
+    expect(chainedThird.allowed).toBe(true)
+    const chainedCheckpoint = await chained.harness.executeCheckpoint(decisionPlan([]))
+    expect(chainedCheckpoint.text).toContain('decisions: 1')
+    turnEnd(chained.harness, COMPLETED, 1)
+    chained.harness.emitStatus('idle')
+    await chained.harness.flush()
+    expect(chained.harness.goals.goal?.activation).toBe('armed')
+    expect(withholdingOf(chained.harness)).toBeUndefined()
   })
 
   it('does not treat a late empty selection as an answered decision at write or close', async () => {
