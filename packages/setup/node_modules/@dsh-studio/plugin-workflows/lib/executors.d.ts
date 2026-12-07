@@ -152,6 +152,8 @@ export interface ToolDispatchRequest {
 export interface ToolDispatchResult {
     readonly ok: boolean;
     readonly error?: string;
+    /** The host confirmed the call never reached its command. */
+    readonly notStarted?: true;
 }
 export interface ToolRunner {
     call(request: ToolDispatchRequest, signal?: AbortSignal): Promise<ToolDispatchResult>;

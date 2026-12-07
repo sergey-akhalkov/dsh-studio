@@ -157,9 +157,11 @@ export interface IntakeGateInput {
 }
 /**
  * The pre-execute intake gate, in the required order: an authenticated
- * completed run or receipt allows; an owned create-change call allows; a
- * resumable intake resumes and is refused; an existing change directory is
- * redirected to adoption; otherwise the run starts and the call is refused.
+ * completed run or receipt allows; an owned call allows; the agent's own
+ * matching call while its run waits on `create-change` allows; a resumable
+ * intake (interrupted, blocked, or failed) resumes and is refused; an existing
+ * change directory is redirected to adoption; otherwise the run starts and the
+ * call is refused.
  */
 export declare function evaluateIntakeGate(input: IntakeGateInput): Promise<IntakeGateDecision>;
 export interface DeferredStepInput {

@@ -163,7 +163,8 @@ export declare function ignoredWrite(path: string): boolean;
 /** When the turn last wrote a non-documentation file, from its tool calls. */
 export declare function lastCodeWriteAt(calls: readonly ToolCallObservation[], workspace?: string): number | undefined;
 /** The legacy command matcher: the invocation matches a configured command
- * directly, or after removing one leading rtk wrapper from the invocation. */
+ * directly, or after removing one leading `rtk` or `pnpm exec` wrapper — the
+ * forms the pre-execute gate normalizes to the same match. */
 export declare function commandMatches(configured: string, invocation: string): boolean;
 /** Resolve every workspace-relative path an evidence contract will check. */
 export declare function collectEvidencePaths(value: Evidence, context: EvidenceContext, item?: string): string[];
