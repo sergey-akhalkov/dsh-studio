@@ -2092,6 +2092,7 @@ describe('cached inventory and focused reads', { timeout: 240_000 }, () => {
     const base = hostFor({ root })
     const reads: string[] = []
     const inventoryReads: string[] = []
+    const fullReadCwds: string[] = []
     const routes = createWorktreeRoutes({
       ...base.routes,
       readRepository: async (workspace) => {
@@ -2101,6 +2102,12 @@ describe('cached inventory and focused reads', { timeout: 240_000 }, () => {
       readCandidate: async (workspace, path, expectedDir, expectedId) => {
         reads.push(path)
         return base.routes.readCandidate(workspace, path, expectedDir, expectedId)
+      },
+      git: {
+        run: (args, cwd, options) => {
+          fullReadCwds.push(cwd)
+          return (base.routes.git?.run ?? defaultGitRunner)(args, cwd, options)
+        },
       },
     })
     try {
@@ -2116,10 +2123,25 @@ describe('cached inventory and focused reads', { timeout: 240_000 }, () => {
       expect(reads.every((path) => samePathList([path], lane))).toBe(true)
 
       reads.length = 0
-      const removed = await post(routes, WORKTREE_REMOVE_ROUTE, { session: 's1', path: lane })
-      expect(removed.status).toBe(409)
+      fullReadCwds.length = 0
+      const refused = await post(routes, WORKTREE_REMOVE_ROUTE, { session: 's1', path: lane })
+      expect(refused.status).toBe(409)
+      const refusal = (await refused.json()) as { confirmation?: { fingerprint?: string } }
+      const fingerprint = refusal.confirmation?.fingerprint
+      expect(typeof fingerprint).toBe('string')
+      // The confirmed request runs every guard read to the successful removal.
+      const removed = await post(routes, WORKTREE_REMOVE_ROUTE, {
+        session: 's1',
+        path: lane,
+        confirm: true,
+        fingerprint,
+      })
+      expect(removed.status).toBe(200)
       expect(reads.length).toBeGreaterThan(0)
       expect(reads.every((path) => samePathList([path], lane))).toBe(true)
+      // Every full read of the run stayed inside the selected checkout.
+      expect(fullReadCwds.length).toBeGreaterThan(0)
+      expect(fullReadCwds.every((cwd) => samePathList([cwd], lane))).toBe(true)
       // No route planned the whole repository for an addressed request.
       expect(inventoryReads).toEqual([])
       expectPaths(worktreePaths(root), neighbor)
