@@ -617,27 +617,39 @@ export async function readWorkspaceChange(
   if (containedArtifact(root, directory, artifactReadMessage) === null) {
     throw new Error(artifactReadMessage(directory, 'the change directory is missing'))
   }
-  const [proposal, design, tasks] = await Promise.all([
+  // The membership and containment checks above gate every named CLI call.
+  // The remaining reads are independent of one another, so they start together
+  // instead of waiting for the previous one: the artifacts and delta specs, the
+  // active `show` read (once the proposal proves it is needed), the `status`
+  // read inside the task files, and the git log.
+  const artifacts = Promise.all([
     readOptionalArtifact(root, join(directory, 'proposal.md')),
     readOptionalArtifact(root, join(directory, 'design.md')),
     readOptionalArtifact(root, join(directory, 'tasks.md')),
   ])
   const specFiles = deltaSpecFiles(root, directory)
-  const specs = await Promise.all(
+  const specReads = Promise.all(
     specFiles.map(async ({ capability, file }) => ({
       capability,
       ...(await readRequiredArtifact(root, file)),
     })),
   )
-  const specBodies = new Map(specs.map((spec) => [spec.capability, spec.body]))
-  const deltas = archived
-    ? archivedDeltas(specFiles, specBodies)
-    : proposal === null
-      ? []
-      : await activeDeltas(workspace, name)
-  const taskFiles = await readTaskFiles(workspace, root, directory, name, archived)
+  const deltaReads = archived
+    ? specReads.then((loaded) =>
+        archivedDeltas(specFiles, new Map(loaded.map((spec) => [spec.capability, spec.body]))),
+      )
+    : artifacts.then(([proposal]) => (proposal === null ? [] : activeDeltas(workspace, name)))
+  const taskFileReads = readTaskFiles(workspace, root, directory, name, archived)
   const path = archived ? `openspec/changes/archive/${name}` : `openspec/changes/${name}`
-  const git = await readGitLog(workspace, [path])
+  const gitRead = readGitLog(workspace, [path])
+  const [artifactValues, specs, deltas, taskFiles, git] = await Promise.all([
+    artifacts,
+    specReads,
+    deltaReads,
+    taskFileReads,
+    gitRead,
+  ])
+  const [proposal, design, tasks] = artifactValues
   return {
     name: row.name,
     status: row.status,
@@ -754,22 +766,32 @@ export async function readWorkspaceCapability(
   requireSafeCliName(id, 'capability')
   const root = canonicalRoot(workspace)
   const file = join(containedItem(specsRoot(workspace), id), 'spec.md')
+  // The containment check inside this read must pass before any named CLI
+  // call; the remaining reads then start together.
   const artifact = await readRequiredCapability(root, file)
-  const parsed = await runOpenSpecJson(
+  const showRead = runOpenSpecJson(
     workspace,
     ['show', id, '--json', '--type', 'spec'],
     'show --type spec',
   )
+  const changesRead = readWorkspaceChangeRows(workspace)
+  const producersRead = Promise.resolve().then(() => scanArchiveProducers(workspace).get(id) ?? [])
+  const specFile = `openspec/specs/${id}/spec.md`
+  const gitRead = producersRead.then((producers) =>
+    readGitLog(workspace, [
+      specFile,
+      ...producers.map((producer) => `openspec/changes/archive/${producer.name}`),
+    ]),
+  )
+  const [parsed, changes, producers, git] = await Promise.all([
+    showRead,
+    changesRead,
+    producersRead,
+    gitRead,
+  ])
   const requirements = parseRequirementList(parsed.requirements)
   const overview = typeof parsed.overview === 'string' ? parsed.overview : null
-  const changes = await readWorkspaceChangeRows(workspace)
   const archivedRows = new Map(changes.archived.map((row) => [row.name, row]))
-  const producers = scanArchiveProducers(workspace).get(id) ?? []
-  const specFile = `openspec/specs/${id}/spec.md`
-  const git = await readGitLog(workspace, [
-    specFile,
-    ...producers.map((producer) => `openspec/changes/archive/${producer.name}`),
-  ])
   const history = historyEntries(producers, archivedRows, git)
   return {
     id: capability.id,

@@ -12,7 +12,7 @@ vi.mock('../src/host/change-list.ts', async (importOriginal) => {
   return { ...actual, listWorkspaceChanges: listMock, archiveWorkspaceChange: archiveMock }
 })
 
-import { ARCHIVE_ROUTE, registerChangeRoute } from '../src/host/index.ts'
+import { ARCHIVE_ROUTE, CHANGES_ROUTE, registerChangeRoute } from '../src/host/index.ts'
 
 interface FetchRoute {
   readonly path: string
@@ -34,6 +34,7 @@ interface Gate {
 
 interface Harness {
   readonly route: FetchRoute
+  readonly routes: Map<string, FetchRoute>
   readonly gateCalls: Array<{ workspace: string; change: string }>
 }
 
@@ -76,14 +77,16 @@ function listOf(
 }
 
 function harness(workspaces: ReadonlyMap<string, string>, gate?: Gate): Harness {
-  let route: FetchRoute | undefined
+  const routes = new Map<string, FetchRoute>()
   const gateCalls: Array<{ workspace: string; change: string }> = []
   const services: Record<string, unknown> = {
     connection: {
       fetch: {
         register(value: FetchRoute) {
-          if (value.path === ARCHIVE_ROUTE) route = value
-          return () => {}
+          routes.set(value.path, value)
+          return () => {
+            routes.delete(value.path)
+          }
         },
       },
     },
@@ -116,8 +119,16 @@ function harness(workspaces: ReadonlyMap<string, string>, gate?: Gate): Harness 
     },
   }
   registerChangeRoute(ctx as never)
+  const route = routes.get(ARCHIVE_ROUTE)
   if (route === undefined) throw new Error('archive route not registered')
-  return { route, gateCalls }
+  return { route, routes, gateCalls }
+}
+
+/** One GET request through the registered route. */
+function getRoute(target: Harness, path: string, query: string): Promise<Response> {
+  const route = target.routes.get(path)
+  if (route === undefined) throw new Error(`route ${path} not registered`)
+  return route.fetch(new Request(`http://localhost${path}${query}`, { method: 'GET' }))
 }
 
 function archiveRequest(body: unknown): Request {
@@ -175,6 +186,40 @@ describe('openspec archive route', () => {
     const response = await target.route.fetch(archiveRequest({ session: 's1', name: 'add-auth' }))
     expect(response.status).toBe(200)
     expect(await bodyOf(response)).toEqual({ ok: true, name: '2026-11-11-add-auth' })
+  })
+
+  it('drops the workspace snapshot after a completed archive', async () => {
+    listMock
+      .mockResolvedValueOnce(listOf([{ name: 'add-auth', completedTasks: 2, totalTasks: 2 }]))
+      .mockResolvedValueOnce(listOf([{ name: 'add-auth', completedTasks: 2, totalTasks: 2 }]))
+      .mockResolvedValueOnce(listOf([], []))
+      .mockResolvedValueOnce(listOf([], [{ name: '2026-11-11-add-auth' }]))
+      .mockResolvedValueOnce(listOf([], [{ name: '2026-11-11-add-auth' }]))
+    archiveMock.mockResolvedValue(undefined)
+    const target = harness(new Map([['s1', '/workspace']]))
+
+    const warm = await getRoute(target, CHANGES_ROUTE, '?session=s1')
+    expect(warm.status).toBe(200)
+    await warm.json()
+    const stored = await getRoute(target, CHANGES_ROUTE, '?session=s1')
+    expect(stored.status).toBe(200)
+    await stored.json()
+    expect(listMock).toHaveBeenCalledTimes(1)
+
+    const archived = await target.route.fetch(archiveRequest({ session: 's1', name: 'add-auth' }))
+    expect(archived.status).toBe(200)
+    expect(await bodyOf(archived)).toEqual({ ok: true, name: '2026-11-11-add-auth' })
+
+    // The completed archive dropped the stored list, so this read is fresh.
+    const after = await getRoute(target, CHANGES_ROUTE, '?session=s1')
+    expect(after.status).toBe(200)
+    const body = (await after.json()) as {
+      changes: unknown[]
+      archived: Array<{ name: string }>
+    }
+    expect(body.changes).toEqual([])
+    expect(body.archived.map((row) => row.name)).toEqual(['2026-11-11-add-auth'])
+    expect(listMock).toHaveBeenCalledTimes(5)
   })
 
   it('reports success without an address when the confirmation read fails', async () => {
