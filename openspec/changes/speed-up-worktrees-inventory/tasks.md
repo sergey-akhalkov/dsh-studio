@@ -25,7 +25,7 @@
 
 ## 4. Verification
 
-- [ ] 4.1 Run `pnpm exec vitest run packages/plugin-worktrees` plus the typecheck and Biome for the touched packages; verify green.
+- [x] 4.1 Run `pnpm exec vitest run packages/plugin-worktrees` plus the typecheck and Biome for the touched packages; verify green.
 - [ ] 4.2 Measure the change on this workspace with the shipped runner: a cold list is at most 10 s, a warm list at most 250 ms, a candidate read for one row is at most 3 s, and the deep refresh still finishes; record the numbers in `design.md`.
 - [ ] 4.3 Run `pnpm check` and `git diff --exit-code`; verify the gate is green or every failure is triaged as a flake or an owned defect.
 
@@ -39,5 +39,5 @@
 
 ## 5. Docs and generated tree (serial, resource:generated-tree) — `docs/plugins.md`, `docs/DETAIL.md`, `packages/plugin-worktrees/lib/**`, `packages/setup/**`
 
-- [ ] 5.1 Update `docs/plugins.md` (Worktrees panel) and `docs/DETAIL.md` (routes table, read split, cache, removal planning): the list and overview read a cached snapshot, a row carries deep facts or not, the removal routes verify the registration and read one candidate, and the size scan verifies its roots; verify neither page claims the list reads every checkout's flagged state.
+- [x] 5.1 Update `docs/plugins.md` (Worktrees panel) and `docs/DETAIL.md` (routes table, read split, cache, removal planning): the list and overview read a cached snapshot, a row carries deep facts or not, the removal routes verify the registration and read one candidate, and the size scan verifies its roots; verify neither page claims the list reads every checkout's flagged state.
 - [ ] 5.2 Run `pnpm build` and then `pnpm gen`, and commit the regenerated `packages/plugin-worktrees/lib/**` together with the refreshed vendored copy under `packages/setup/node_modules/@dsh-studio/plugin-worktrees/**`; verify `pnpm gen:check` and `git diff --exit-code` after the build show no drift.
