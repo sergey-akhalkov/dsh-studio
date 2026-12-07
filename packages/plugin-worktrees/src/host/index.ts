@@ -219,6 +219,24 @@ export interface WorktreeHost {
 /** Build the routes and the per-repository targets over injected Host seams. */
 export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
   const now = options.now ?? Date.now
+  // The full facts read walks every checkout (the nested-checkout scans dominate
+  // a tool admission). The read-only guard and views reuse one read briefly;
+  // every destructive path reads fresh on its own.
+  const repositoryFactsTtlMs = 30_000
+  const repositoryFactsCache = new Map<string, { facts: RepositoryFacts; at: number }>()
+  const invalidateRepositoryFacts = (): void => {
+    repositoryFactsCache.clear()
+  }
+  /** Remove one checkout; a checkout this plugin removed is never served cached. */
+  const removeTrackedCheckout = async (
+    primary: string,
+    path: string,
+    force: boolean,
+    signal?: AbortSignal,
+  ): Promise<void> => {
+    await options.remove(primary, path, force, signal)
+    invalidateRepositoryFacts()
+  }
   const targets = new Map<string, Target>()
   const identities = new Map<string, Promise<RepositoryIdentity>>()
   const sizes = new SizeCache(now)
@@ -274,8 +292,12 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
   // another known repository is counted once by the workspace that owns it.
   const knownCheckouts = new Set<string>()
   const trackedRepository = async (workspace: string): Promise<RepositoryFacts> => {
+    const at = now()
+    const cached = repositoryFactsCache.get(workspace)
+    if (cached !== undefined && at - cached.at < repositoryFactsTtlMs) return cached.facts
     const facts = await options.readRepository(workspace, 'full')
     for (const worktree of facts.worktrees) knownCheckouts.add(worktree.checkout.path)
+    repositoryFactsCache.set(workspace, { facts, at: now() })
     return facts
   }
   /**
@@ -303,6 +325,7 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
     }
     knownCheckouts.clear()
     for (const path of next) knownCheckouts.add(path)
+    if (changed) invalidateRepositoryFacts()
     return changed
   }
   // Provider availability: an identify that finishes after its provider left
@@ -497,9 +520,7 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
       (displayFacts.checkout.locked ?? '') === (deepFacts.checkout.locked ?? '') &&
       (displayFacts.checkout.prunable ?? '') === (deepFacts.checkout.prunable ?? '') &&
       displayFacts.contains.length === deepFacts.contains.length &&
-      displayFacts.contains.every((path, index) =>
-        samePath(path, deepFacts.contains[index] ?? ''),
-      )
+      displayFacts.contains.every((path, index) => samePath(path, deepFacts.contains[index] ?? ''))
     )
   }
 
@@ -602,7 +623,11 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
         ) {
           throw new Error('the primary checkout no longer resolves to this repository')
         }
-        return trackedRepository(primary)
+        // The sweep plans removal candidates: a cached listing could keep a
+        // removed or just-cleaned checkout, so this path always reads fresh.
+        const facts = await options.readRepository(primary, 'full')
+        for (const worktree of facts.worktrees) knownCheckouts.add(worktree.checkout.path)
+        return facts
       },
       liveAgentCount: () => options.liveAgentCount(primary),
       ...(liveAgentsNow === undefined ? {} : { liveAgentCountNow: () => liveAgentsNow(primary) }),
@@ -644,7 +669,8 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
           facts: refreshed.facts,
         }
       },
-      remove: (pathPrimary, path, signal) => options.remove(pathPrimary, path, false, signal),
+      remove: (pathPrimary, path, signal) =>
+        removeTrackedCheckout(pathPrimary, path, false, signal),
       writeReport: async (report) => {
         const written = await reports.write(report)
         if (!written) {
@@ -944,7 +970,7 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
         ...(target.reports.failure === undefined ? {} : { failure: target.reports.failure }),
       }
     },
-    remove: options.remove,
+    remove: removeTrackedCheckout,
   }
 
   const trackEnrollment = <T>(task: Promise<T>): Promise<T> => {
@@ -1026,6 +1052,8 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
     // A pause or a newer resume that landed during the verification wins.
     if (disposed || token !== generation) return
     paused = false
+    // A provider restore may follow external topology changes; resume on fresh facts.
+    invalidateRepositoryFacts()
     for (const target of targets.values()) {
       if (!target.discovered) continue
       // A retained target arms only after its identity verified; a target a
