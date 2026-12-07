@@ -7,7 +7,7 @@ import type { WorkflowReceipt } from './receipts.js'
 import {
   addViolation,
   incrementTurnBlocks,
-  resetStepAttempts,
+  resetStepSteers,
   setRunStatus,
   settleStep,
   type WorkflowRun,
@@ -448,7 +448,7 @@ export function evaluateTurnClose(input: TurnCloseInput): TurnCloseOutcome {
       const soft = step.nonCritical === true
       const detail = `turn close was refused ${String(blocks)} time(s) with step "${step.id}" open; the close is allowed once as a VIOLATION, never as a pass${soft ? `; the optional step settles ${SOFT_SETTLEMENT} and the run keeps no open required step` : ''}`
       let run = markTurn(
-        resetStepAttempts(addViolation(input.run, detail, { step: step.id, at }), step.id),
+        resetStepSteers(addViolation(input.run, detail, { step: step.id, at }), step.id),
       )
       if (soft) run = releaseSoft(run, step.id, at)
       return { kind: 'violation', run, detail }
@@ -474,7 +474,7 @@ export function evaluateTurnClose(input: TurnCloseInput): TurnCloseOutcome {
     const steeringRun =
       input.run.turnBlocksTurn === input.turn
         ? input.run
-        : resetStepAttempts(budgetRun(input.run), step.id)
+        : resetStepSteers(budgetRun(input.run), step.id)
     const steered = requestMainStep({
       run: steeringRun,
       definition: input.definition,
@@ -505,7 +505,7 @@ export function evaluateTurnClose(input: TurnCloseInput): TurnCloseOutcome {
         const soft = step.nonCritical === true
         const detail = `step "${step.id}" reached its request bound; the close is allowed once as a VIOLATION, never as a pass${soft ? `; the optional step settles ${SOFT_SETTLEMENT}` : ''}`
         const recorded = addViolation(input.run, detail, { step: step.id, at })
-        let run = markTurn(resetStepAttempts(recorded, step.id))
+        let run = markTurn(resetStepSteers(recorded, step.id))
         if (soft) run = releaseSoft(run, step.id, at)
         return { kind: 'violation', run, detail }
       }
@@ -600,7 +600,7 @@ function isResumableIntake(
 ): boolean {
   return (
     run.definition.id === definitionId &&
-    (run.status === 'interrupted' || run.status === 'blocked') &&
+    (run.status === 'interrupted' || run.status === 'blocked' || run.status === 'failed') &&
     intakeName(run) === name &&
     run.session === session
   )
@@ -608,9 +608,11 @@ function isResumableIntake(
 
 /**
  * The pre-execute intake gate, in the required order: an authenticated
- * completed run or receipt allows; an owned create-change call allows; a
- * resumable intake resumes and is refused; an existing change directory is
- * redirected to adoption; otherwise the run starts and the call is refused.
+ * completed run or receipt allows; an owned call allows; the agent's own
+ * matching call while its run waits on `create-change` allows; a resumable
+ * intake (interrupted, blocked, or failed) resumes and is refused; an existing
+ * change directory is redirected to adoption; otherwise the run starts and the
+ * call is refused.
  */
 export async function evaluateIntakeGate(input: IntakeGateInput): Promise<IntakeGateDecision> {
   const name = input.name
@@ -643,6 +645,15 @@ export async function evaluateIntakeGate(input: IntakeGateInput): Promise<Intake
   if (running !== undefined) {
     const pending = running.steps.find((step) => step.state === 'open' || step.state === 'blocked')
     const stepId = pending?.id ?? 'requirements'
+    // Creating the change is this step's own action: the agent's live call is
+    // allowed, and the next advance settles the step from that call's evidence.
+    if (stepId === 'create-change') {
+      return {
+        kind: 'allow',
+        runId: running.id,
+        reason: `the call is the create-change step of its intake run "${running.id}"`,
+      }
+    }
     return {
       kind: 'deny',
       action: 'resumed',

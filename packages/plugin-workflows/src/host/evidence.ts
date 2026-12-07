@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs'
 import { lstat, readdir, readFile, realpath, stat } from 'node:fs/promises'
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { parseDocument } from 'yaml'
-import { CHANGE_NAME } from './command-parse.js'
+import { CHANGE_NAME, parseOpenspecCommand } from './command-parse.js'
 import type {
   AllEvidence,
   CheckEvidence,
@@ -1046,7 +1046,9 @@ function toolCheck(
     (candidate) =>
       candidate.ok &&
       toolNameMatches(evidence.name, candidate.name) &&
-      (command === undefined || candidate.arguments.command === command) &&
+      (command === undefined ||
+        (typeof candidate.arguments.command === 'string' &&
+          toolCommandMatches(command, candidate.arguments.command))) &&
       (args === undefined || deepSubset(args, candidate.arguments)),
   )
   if (call === undefined) {
@@ -1094,10 +1096,27 @@ export function lastCodeWriteAt(
 }
 
 /** The legacy command matcher: the invocation matches a configured command
- * directly, or after removing one leading rtk wrapper from the invocation. */
+ * directly, or after removing one leading `rtk` or `pnpm exec` wrapper — the
+ * forms the pre-execute gate normalizes to the same match. */
 export function commandMatches(configured: string, invocation: string): boolean {
   const command = invocation.trim()
-  return configured === command || configured === command.replace(/^rtk\s+/u, '')
+  return configured === command || configured === command.replace(/^(?:rtk|pnpm\s+exec)\s+/u, '')
+}
+
+/** The change name one invocation creates, parsed exactly as the gate parses it:
+ * wrappers and a quoted name normalize to the same call. */
+function createChangeName(command: string): string | undefined {
+  const parsed = parseOpenspecCommand(command)
+  return parsed?.kind === 'create-change' ? parsed.name : undefined
+}
+
+/** Whether an observed invocation satisfies a declared tool command. The gate's
+ * parser covers the bare, `rtk`, `pnpm exec`, and quoted-name creation forms;
+ * `commandMatches` alone normalizes wrappers but not quoting or spacing. */
+function toolCommandMatches(configured: string, observed: string): boolean {
+  if (commandMatches(configured, observed)) return true
+  const expected = createChangeName(configured)
+  return expected !== undefined && expected === createChangeName(observed)
 }
 
 function shownCommands(commands: readonly string[]): string {

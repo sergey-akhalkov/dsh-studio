@@ -5739,6 +5739,19 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
     }
     return undefined
   }
+  /**
+   * Whether the host confirmed a call never reached its tool body: the batch
+   * reports `ABORTED_BEFORE_DISPATCH` with a synthetic result. An empty or lost
+   * result carries no such confirmation and stays a failure.
+   */
+  const abortedBeforeDispatch = (result: unknown): boolean => {
+    if (typeof result !== 'object' || result === null) return false
+    const error = (result as { error?: unknown }).error
+    if (typeof error !== 'object' || error === null) return false
+    const info = (error as { info?: unknown }).info
+    if (typeof info !== 'object' || info === null) return false
+    return (info as { code?: unknown }).code === 'ABORTED_BEFORE_DISPATCH'
+  }
   const liveToolRunner = (agent: Agent): ToolRunner | undefined => {
     const tools = ctx.get('tools') as
       | {
@@ -5759,7 +5772,7 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
     if (typeof tools?.execute !== 'function') return undefined
     const execute = tools.execute.bind(tools)
     return {
-      async call(request) {
+      async call(request, signal) {
         const batch = await execute({
           // The host executor takes model-shaped tool-call blocks: a `type` and
           // the JSON string the model would send, not a decoded object.
@@ -5771,12 +5784,24 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
               arguments: JSON.stringify(request.arguments),
             },
           ],
-          signal: AbortSignal.timeout(60_000),
+          // The turn stop must cancel the dispatch; the host timeout still
+          // bounds a call no turn owns.
+          signal:
+            signal === undefined
+              ? AbortSignal.timeout(60_000)
+              : AbortSignal.any([signal, AbortSignal.timeout(60_000)]),
           agent,
         })
         const first = batch.results[0]
         if (first === undefined) {
           return { ok: false, error: `the ${request.name} tool call failed: no result` }
+        }
+        if (abortedBeforeDispatch(first.result)) {
+          return {
+            ok: false,
+            notStarted: true,
+            error: `the ${request.name} tool call was aborted before dispatch`,
+          }
         }
         const isShellTool =
           request.name === 'pwsh' || request.name === 'bash' || request.name === 'terminal_send'
@@ -6941,6 +6966,7 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
         ...(pending?.requestedAt === undefined ? {} : { stepStartedAt: pending.requestedAt }),
       },
       owned: ownedCalls,
+      ...(stop === undefined ? {} : { signal: stop }),
       ...(runner === undefined ? {} : { toolRunner: runner }),
       ...(subagentRunner === undefined ? {} : { subagentRunner }),
       ...(questions === undefined ? {} : { questions }),
@@ -9890,7 +9916,7 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
                   Object.entries(step).filter(([key]) => key !== 'evidence' && key !== 'reason'),
                 ) as typeof step),
                 state: 'open' as const,
-                attempts: 0,
+                steers: 0,
               })),
             }
             const persisted = await persistRun(
@@ -12208,7 +12234,7 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
                 const budgeted: WorkflowRun = {
                   ...run,
                   steps: run.steps.map((entry) =>
-                    entry.id === step.id ? { ...entry, attempts: 0 } : entry,
+                    entry.id === step.id ? { ...entry, steers: 0 } : entry,
                   ),
                 }
                 const steered = requestMainStep({
