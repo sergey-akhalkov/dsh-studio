@@ -154,6 +154,10 @@ export interface ToolDispatchResult {
     readonly error?: string;
     /** The host confirmed the call never reached its command. */
     readonly notStarted?: true;
+    /** The host cancelled the started call; there is no command outcome. */
+    readonly aborted?: true;
+    /** The plain shell exit code the host confirmed, when the result carries one. */
+    readonly exitCode?: number;
 }
 export interface ToolRunner {
     call(request: ToolDispatchRequest, signal?: AbortSignal): Promise<ToolDispatchResult>;

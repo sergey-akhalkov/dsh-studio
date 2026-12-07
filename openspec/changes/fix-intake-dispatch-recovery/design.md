@@ -44,9 +44,10 @@ passes.
 - Host refusal before start on a live turn (the adapter reports that the call never dispatched):
   persist the step open with `attempts + 1`; the next close retries.
 - User stop: persist nothing and steer nothing; the run keeps its last persisted state, per the
-  existing turn-close contract. The next turn owns the obligation. A non-zero result the command
-  already produced is the exception: it is a fact the stop cannot undo and is persisted (D5), so
-  the next turn cannot turn the settled failure back into a retry.
+  existing turn-close contract. The next turn owns the obligation. A plain non-zero result the
+  command already produced is the exception: it is a fact the stop cannot undo and is persisted
+  (D5), so the next turn cannot turn the settled failure back into a retry. An `ABORTED` result
+  from a started call carries no command outcome and stays in the persist-nothing branch.
 
 The adapter must carry an explicit `not-started` outcome. An empty or lost result without that
 confirmation is not a refusal: it is recovered as a failure of the advance, without an automatic
@@ -57,7 +58,9 @@ redispatch.
 The close handler passes the turn signal into `advanceIntake` and the adapter, so the classification
 in D4 is possible. A stop that arrives after the result never reclassifies a confirmed non-zero exit,
 and the confirmed failure is persisted without the turn-stop fence so the next close cannot
-re-dispatch the command.
+re-dispatch the command. Only a plain numeric non-zero exit is confirmed: the registry replaces a
+cancelled call's result with `ABORTED`, so an abort or a lost result is never read as a command
+failure.
 
 ## Alternatives rejected
 

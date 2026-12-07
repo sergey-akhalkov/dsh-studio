@@ -25,6 +25,8 @@ export interface RunEvidence {
     readonly callId?: string;
     readonly bytes?: number;
     readonly at?: number;
+    /** The plain non-zero shell exit the host confirmed for a failed dispatch. */
+    readonly exitCode?: number;
     /** The schema-validated child result a subagent step settled on. */
     readonly result?: unknown;
 }

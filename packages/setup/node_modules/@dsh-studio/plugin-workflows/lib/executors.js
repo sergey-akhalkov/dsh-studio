@@ -827,9 +827,19 @@ export async function runToolStep(input) {
     if (outcome.notStarted === true) {
         return notStarted('the dispatch did not start: the host refused the call before it ran');
     }
+    if (outcome.aborted === true) {
+        // A cancelled call has no command outcome: settle nothing so the stored run
+        // keeps its open step and the next close retries the command.
+        return input.run;
+    }
     if (!outcome.ok) {
         const reason = `the tool call failed${outcome.error === undefined ? '' : `: ${outcome.error.slice(0, 200)}`}`;
-        return failed(reason, { kind: 'tool', callId, detail: 'the tool call failed' });
+        return failed(reason, {
+            kind: 'tool',
+            callId,
+            detail: 'the tool call failed',
+            ...(outcome.exitCode === undefined ? {} : { exitCode: outcome.exitCode }),
+        });
     }
     return settleStep(input.run, input.step.id, 'done', {
         at: input.now,

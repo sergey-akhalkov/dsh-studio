@@ -4,13 +4,22 @@
 
 A workflow step that dispatches a tool call SHALL keep the step open and the run alive when the turn
 stop signal is already aborted before the dispatch, because no command ran. The step MUST record the
-bounded reason and its attempt count, and MUST NOT carry tool evidence.
+bounded reason and its attempt count, and MUST NOT carry tool evidence. The same retryable state
+applies when the host cancels a started call and returns its `ABORTED` result without a command
+outcome; only a confirmed plain non-zero exit is terminal.
 
 #### Scenario: The turn stops before the dispatch
 
 - **WHEN** a tool step advances while the turn stop signal is already aborted
 - **THEN** no tool call is dispatched, the step stays open with one more attempt, and the run keeps
   its status so the next turn close retries it
+
+#### Scenario: The stop cancels the started call
+
+- **WHEN** the turn stops after a tool call started and the host returns its `ABORTED` result with
+  no exit code
+- **THEN** the step stays open with no attempt bump, the run keeps its status, and the next close
+  retries the command once
 
 #### Scenario: A command that ran fails
 
