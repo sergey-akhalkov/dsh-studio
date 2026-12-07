@@ -1,8 +1,9 @@
 # Worktree cleanup details
 
 The reference for `@dsh-studio/plugin-worktrees`. The short version is in
-[plugins.md](plugins.md#worktrees-panel); this page holds the exact configuration, the protection
-matrix, the size and review limits, the report format, and the delete contract.
+[plugins.md](plugins.md#worktrees-panel); this page holds the exact configuration, the inventory cache
+and read depths, the protection matrix, the size and review limits, the report format, and the delete
+contract.
 
 ## Configuration
 
@@ -21,7 +22,8 @@ An unknown `autoRemove` value is refused at mount (`resolveConfig` in
 
 ## Derived status
 
-Every read recomputes the row from Git; nothing but sweep reports is persisted.
+The Host recomputes every row from Git; nothing but sweep reports is persisted. Display and deep
+inventory snapshots are kept in memory for the Host lifetime.
 
 | Status         | Meaning                                                                                                    |
 | -------------- | ---------------------------------------------------------------------------------------------------------- |
@@ -37,6 +39,35 @@ Every read recomputes the row from Git; nothing but sweep reports is persisted.
 | `unknown-base` | Neither `main` nor the primary checkout's branch resolves, or ancestry failed                              |
 | `manual`       | Outside the managed scope, or automatic removal is off                                                     |
 | `primary`      | The primary checkout                                                                                       |
+
+## Inventory cache and read depths
+
+The `list` and `overview` routes answer from a per-workspace in-memory cache: a **display** snapshot
+and a **deep** snapshot, each with the instant it was produced, and at most one refresh in flight per
+kind. A request returns the newest snapshot; a missing snapshot is stale, so the first request of a
+Host lifetime performs one display read inline and starts the deep refresh. A display snapshot older
+than 30 s or a deep snapshot older than 5 min starts one background refresh; a request never waits
+for it. A failed refresh keeps the previous snapshot and its instant, logs the cause, and is not a
+route error. The list payload reports `cold`, `fresh`, or `refreshing` with `displayAt` and `deepAt`
+(null until the first deep refresh lands). A deep refresh takes its own fresh registration read and
+re-proves the repository identity before reading any facts; a changed identity discards the
+snapshots instead of merging them.
+
+The display read covers registration, creation time, the branch commit time, ancestry and the
+unmerged commits, `status --untracked-files=all`, and changed-path activity. It issues no
+`ls-files -v`, no `ls-files -s`, no `ls-tree -r -d`, no ignored-file listing, and no
+nested-checkout walk. The deep read is the full safety read — the flagged-file passes, the
+submodule listings, the ignored-file listing, and the nested-checkout walk — and it runs in the
+background and inside every removal decision.
+
+A row whose facts lack the deep read carries `deep: false`; it is placed in the review bucket,
+selectable, never preselected, never `safe`, `eligible`, or `confirmable`, and its reason names the
+deferred deep read. That hint is all the list provides: `detail`, `diff`, and `remove` verify the
+path against a fresh `git worktree list --porcelain` plus the repository identity and read that one
+candidate completely, so one addressed removal reaches at most one distinct checkout. The cleanup
+preview resolves a selected review row through the same complete candidate read; a row it proves
+safe is removed without a confirmation, and a failed read deselects it. The automatic sweep keeps
+its full repository read and re-reads each candidate before removal.
 
 ## Protection matrix
 
@@ -57,7 +88,9 @@ only the automatic sweep and leave the explicit manual path.
 
 ## Disk usage and the overview
 
-The `sizes` route measures each checkout of one Host-issued workspace scope. The walk does not follow
+The `sizes` route measures each checkout of one Host-issued workspace scope. Its checkout list comes
+from the workspace's cached display snapshot, verified against a fresh registration read; a path the
+registration no longer lists is dropped before the walk. The walk does not follow
 symlinks or junctions; it stops descending into another registered checkout root (that subtree belongs
 to its own workspace) and continues with the remaining files, and it stops at 20,000 files, 5 seconds,
 or an unreadable directory. A limit or read failure marks the measurement `partial` with the reason
@@ -152,7 +185,9 @@ decision.
   confirmation passes `--force`, and the branch remains.
 - **Bulk cleanup**: the preview preselects safe rows, leaves review rows explicit, disables in-use and
   permanently protected rows, and removes each selected row through its own re-validation. Selecting a
-  review row loads its confirmation and shows the exact loss before a force run; the force action stays
+  review row loads its confirmation and shows the exact loss before a force run; a row whose cached
+  facts carry no deep read is resolved by that same complete candidate read, and one it proves safe is
+  removed without a confirmation while a failed read deselects it. The force action stays
   disabled until every selected confirmation is loaded and the owner acknowledges them, and it submits
   those stored fingerprints rather than a fresh one. A refused fingerprint closes that row to a new
   review, and the UI reports per-row removed, failed, skipped, and protected outcomes, so one refusal
@@ -168,17 +203,19 @@ decision.
 
 ## Routes
 
-| Route                                        | Method | Purpose                                               |
-| -------------------------------------------- | ------ | ----------------------------------------------------- |
-| `/api/plugins/dsh-studio-worktrees/list`     | GET    | Inventory and plan for the session workspace          |
-| `/api/plugins/dsh-studio-worktrees/detail`   | GET    | Commits, files, and confirmation for one row          |
-| `/api/plugins/dsh-studio-worktrees/overview` | GET    | Every retained workspace with cached sizes and counts |
-| `/api/plugins/dsh-studio-worktrees/sizes`    | POST   | Measure (or rescan) one workspace's checkouts         |
-| `/api/plugins/dsh-studio-worktrees/diff`     | GET    | Bounded read-only commits and working-tree review     |
-| `/api/plugins/dsh-studio-worktrees/reports`  | GET    | Stored sweeps and the latest write failure            |
-| `/api/plugins/dsh-studio-worktrees/sweep`    | POST   | Run one sweep (`Sweep now`)                           |
-| `/api/plugins/dsh-studio-worktrees/remove`   | POST   | Safe or confirmed delete                              |
+| Route                                        | Method | Purpose                                                           |
+| -------------------------------------------- | ------ | ----------------------------------------------------------------- |
+| `/api/plugins/dsh-studio-worktrees/list`     | GET    | Cached display inventory and plan for the session workspace       |
+| `/api/plugins/dsh-studio-worktrees/detail`   | GET    | One candidate's complete read, commits, files, and confirmation   |
+| `/api/plugins/dsh-studio-worktrees/overview` | GET    | Retained workspaces from their cached inventories and sizes       |
+| `/api/plugins/dsh-studio-worktrees/sizes`    | POST   | Measure one workspace's cached checkouts after registration proof |
+| `/api/plugins/dsh-studio-worktrees/diff`     | GET    | Fresh registration plus one candidate's bounded review            |
+| `/api/plugins/dsh-studio-worktrees/reports`  | GET    | Stored sweeps and the latest write failure                        |
+| `/api/plugins/dsh-studio-worktrees/sweep`    | POST   | Run one sweep (`Sweep now`)                                       |
+| `/api/plugins/dsh-studio-worktrees/remove`   | POST   | Fresh registration, one complete candidate read, then safe delete |
 
 Every route accepts the current live session id; `detail`, `diff`, `reports`, `sweep`, `remove`, and
 the three new routes also accept a Host-issued workspace identifier for a retained workspace. A path
-supplied by the Client is matched against a freshly read inventory before any Git command runs.
+supplied by the Client is matched against a freshly read inventory before any Git command runs. An
+addressed `detail`, `diff`, or `remove` request reads exactly one candidate completely; `list` and
+`overview` answer from the cache and read no checkout facts inline.

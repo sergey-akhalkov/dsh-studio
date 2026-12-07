@@ -1155,10 +1155,15 @@ selectable rows, and a bulk bar. `All workspaces` opens a vertical overview with
 and counts; `History` holds the sweep log and `Sweep now`; there is no peer `Report` segment and no
 horizontal workspace tab strip. `View changes` opens a read-only review of the commits outside the
 base branch and the working-tree changes, capped at 256 KiB / 2000 lines / 50 files across the
-response. The
-Host reads `git worktree list --porcelain` plus each checkout's status, merge-base, log, birth time,
-and `git ls-files -v`; no plugin-owned registry is authoritative, so a checkout changed outside DSH
-is reflected on the next read. It never modifies the existing workflow or OpenSpec plugins.
+response. The Host reads `git worktree list --porcelain` plus each checkout's status, merge-base,
+log, and birth time for the panel; the flagged-file, submodule, ignored-file, and nested-checkout
+proof is the deferred deep read. A per-workspace cache answers `list` and `overview` from a display
+snapshot, refreshed in the background after 30 s, and a deep snapshot, refreshed after 5 min, so a
+row carries `deep: false` until the deep facts land; such a row is review-only and never safe,
+eligible, or confirmable. Every removal route verifies the path against a fresh registration read
+and reads its one candidate completely, so the cached list is only a hint. No plugin-owned registry
+is authoritative, so a checkout changed outside DSH is reflected on the next read. It never modifies
+the existing workflow or OpenSpec plugins.
 
 The short version is here; the exact configuration, protection matrix, report format, delete
 contract, size cache, and routes are in [DETAIL.md](DETAIL.md).
@@ -1170,10 +1175,12 @@ contract, size cache, and routes are in [DETAIL.md](DETAIL.md).
 | `autoRemove`     | `managed` | `managed` (lane worktrees), `all`, or `off`                    |
 | `minIdleMinutes` | `15`      | Coupling window after creation or last activity                |
 
-**Disk usage.** The Host measures each checkout without following symlinks or junctions. It stops
-descending into another registered checkout root (that subtree belongs to its own workspace) and
-continues with the remaining files; a file count, elapsed-time limit, or unreadable directory marks
-the scan partial with its reason and never reports it as zero. Nested ownership alone does not. The
+**Disk usage.** The scan takes its checkout list from the workspace's cached display snapshot,
+verifies each path against a fresh registration read, and drops a moved path before the walk. The
+Host measures each checkout without following symlinks or junctions. It stops descending into
+another registered checkout root (that subtree belongs to its own workspace) and continues with the
+remaining files; a file count, elapsed-time limit, or unreadable directory marks the scan partial
+with its reason and never reports it as zero. Nested ownership alone does not. The
 last value stays visible until `Rescan sizes` replaces it. Per-workspace totals sum linked checkouts
 only — the primary checkout has its own size and is never part of a reclaimable total.
 
@@ -1216,7 +1223,9 @@ output, and names files it cannot review (a binary, a submodule, or a path that 
 through a symlink or junction). The review never writes to the checkout and stays readable when the
 loss set cannot be fingerprinted (unknown base, over-limit content, or an unverifiable file); force
 delete is then unavailable. A safe row — merged, clean, and outside every advisory protection — is
-preselected in the cleanup preview and removed by its final Remove action. Any other removable row
+preselected in the cleanup preview and removed by its final Remove action. A review row whose cached
+facts carry no deep read is resolved by the same complete candidate read; when it proves safe, the
+preview leads to the unconfirmed removal. Any other removable row
 opens the preview too: selecting it loads its review loss, the owner acknowledges the named loss, and
 the final action is the fingerprint-bound force delete. A row with no changed files or unmerged
 commits (for example a clean manual checkout) has no `View changes` control; select it in the preview
