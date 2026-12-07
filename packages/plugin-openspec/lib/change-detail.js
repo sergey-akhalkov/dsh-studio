@@ -455,19 +455,22 @@ export async function readWorkspaceChange(workspace, name, archived = false) {
     // instead of waiting for the previous one: the artifacts and delta specs, the
     // active `show` read (once the proposal proves it is needed), the `status`
     // read inside the task files, and the git log.
+    // The synchronous scan can throw; run it before any read promise exists so a
+    // sibling rejection cannot become an unhandled rejection.
+    const specFiles = deltaSpecFiles(root, directory);
+    const proposalRead = readOptionalArtifact(root, join(directory, 'proposal.md'));
     const artifacts = Promise.all([
-        readOptionalArtifact(root, join(directory, 'proposal.md')),
+        proposalRead,
         readOptionalArtifact(root, join(directory, 'design.md')),
         readOptionalArtifact(root, join(directory, 'tasks.md')),
     ]);
-    const specFiles = deltaSpecFiles(root, directory);
     const specReads = Promise.all(specFiles.map(async ({ capability, file }) => ({
         capability,
         ...(await readRequiredArtifact(root, file)),
     })));
     const deltaReads = archived
         ? specReads.then((loaded) => archivedDeltas(specFiles, new Map(loaded.map((spec) => [spec.capability, spec.body]))))
-        : artifacts.then(([proposal]) => (proposal === null ? [] : activeDeltas(workspace, name)));
+        : proposalRead.then((proposal) => (proposal === null ? [] : activeDeltas(workspace, name)));
     const taskFileReads = readTaskFiles(workspace, root, directory, name, archived);
     const path = archived ? `openspec/changes/archive/${name}` : `openspec/changes/${name}`;
     const gitRead = readGitLog(workspace, [path]);
