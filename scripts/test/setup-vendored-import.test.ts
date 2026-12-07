@@ -84,7 +84,7 @@ describe('vendored setup imports', () => {
       inject: string[]
     }
     expect(module.name).toBe('@dsh-studio/plugin-openspec')
-    expect(module.inject).toEqual(['skills'])
+    expect(module.inject).toEqual(['skills', 'systemPrompt'])
   })
 
   it('ships the updated Nuphus guidance in the vendored setup', () => {
