@@ -4,6 +4,7 @@ import { resolveConfig, type WorktreesConfig } from './config.js'
 import {
   type GitRunner,
   listCheckouts,
+  matchPathIndex,
   type RepositoryFacts,
   type RepositoryIdentity,
   readCandidateWorktree,
@@ -11,6 +12,8 @@ import {
   readStatusSnapshot,
   removeCheckout,
   resolveRepositoryIdentity,
+  samePath,
+  type WorktreeFacts,
 } from './git.js'
 import { overviewPayload, workspaceId } from './overview.js'
 import { planRepository } from './policy.js'
@@ -18,6 +21,9 @@ import { ReportStore, reportStoreId } from './report.js'
 import {
   createWorktreeRoutes,
   type FetchRoute,
+  type InventoryAnswer,
+  type InventoryCacheState,
+  type InventoryTarget,
   type ReportsPayload,
   rowConfirmable,
   type WireSize,
@@ -99,6 +105,40 @@ function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
+/** A display snapshot answers the list for this long before one background refresh. */
+const DISPLAY_INVENTORY_MS = 30_000
+
+/** Deep facts are re-read in the background this often. */
+const DEEP_INVENTORY_MS = 300_000
+
+/** One inventory read kept with the instant it finished. */
+interface InventorySnapshot {
+  readonly facts: RepositoryFacts
+  readonly at: number
+}
+
+/** One workspace's two snapshots and at most one in-flight refresh per kind. */
+interface InventoryEntry {
+  readonly commonDir: string
+  readonly commonId?: string
+  display?: InventorySnapshot
+  deep?: InventorySnapshot
+  displayRefresh?: Promise<void>
+  deepRefresh?: Promise<void>
+}
+
+/** One fresh registration entry; a `prunable` checkout is not registered. */
+interface RegistrationEntry {
+  readonly path: string
+  readonly prunable?: string
+}
+
+/** A prunable registration owns no working tree, so its facts are never published. */
+function withoutPrunable(facts: RepositoryFacts): RepositoryFacts {
+  const worktrees = facts.worktrees.filter((entry) => entry.checkout.prunable === undefined)
+  return worktrees.length === facts.worktrees.length ? facts : { ...facts, worktrees }
+}
+
 /** Everything one Host wiring needs; tests inject fakes. */
 export interface WorktreeHostOptions {
   readonly config: WorktreesConfig
@@ -106,7 +146,11 @@ export interface WorktreeHostOptions {
   /** The workspace of a live session, or undefined when the session is not live. */
   readonly workspaceOf: (sessionId: string) => string | undefined
   readonly readIdentity: (workspace: string) => Promise<RepositoryIdentity>
-  readonly readRepository: (workspace: string) => Promise<RepositoryFacts>
+  /** One inventory read; `display` skips every deep safety read. */
+  readonly readRepository: (
+    workspace: string,
+    depth: 'display' | 'full',
+  ) => Promise<RepositoryFacts>
   /** The repository's checkout paths; tests inject the fake repository's list. */
   readonly readCheckouts?: (primary: string) => Promise<readonly string[]>
   /** Agents executing a turn in the workspace right now. */
@@ -178,11 +222,25 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
   const targets = new Map<string, Target>()
   const identities = new Map<string, Promise<RepositoryIdentity>>()
   const sizes = new SizeCache(now)
+  const inventories = new Map<string, InventoryEntry>()
   const gitOptions = options.runGit === undefined ? {} : { run: options.runGit }
   const readCheckouts =
     options.readCheckouts ??
     (async (primary: string): Promise<readonly string[]> =>
       (await listCheckouts(primary)).map((checkout) => checkout.path))
+  /**
+   * A fresh registration read: the paths Git still registers for the
+   * repository, with a `prunable` entry never counted as registered.
+   */
+  const readRegistration = async (primary: string): Promise<readonly RegistrationEntry[]> => {
+    if (options.readCheckouts !== undefined) {
+      return (await options.readCheckouts(primary)).map((path) => ({ path }))
+    }
+    return (await listCheckouts(primary, gitOptions)).map((checkout) => ({
+      path: checkout.path,
+      ...(checkout.prunable === undefined ? {} : { prunable: checkout.prunable }),
+    }))
+  }
   const wireSize = (measurement: SizeMeasurement): WireSize => ({
     bytes: measurement.bytes,
     measuredAt: new Date(measurement.measuredAt).toISOString(),
@@ -208,7 +266,7 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
   // another known repository is counted once by the workspace that owns it.
   const knownCheckouts = new Set<string>()
   const trackedRepository = async (workspace: string): Promise<RepositoryFacts> => {
-    const facts = await options.readRepository(workspace)
+    const facts = await options.readRepository(workspace, 'full')
     for (const worktree of facts.worktrees) knownCheckouts.add(worktree.checkout.path)
     return facts
   }
@@ -290,6 +348,163 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
     return pending
   }
 
+  /** The cache entry for one repository; a provable replacement starts empty. */
+  const inventoryEntryFor = (commonDir: string, commonId: string | undefined): InventoryEntry => {
+    const existing = inventories.get(commonDir)
+    if (existing !== undefined && existing.commonId === commonId) return existing
+    // A different filesystem object at the same pathname is another repository.
+    if (existing !== undefined) inventories.delete(commonDir)
+    const created: InventoryEntry = {
+      commonDir,
+      ...(commonId === undefined ? {} : { commonId }),
+    }
+    inventories.set(commonDir, created)
+    return created
+  }
+
+  /**
+   * Resolve the cache entry of a workspace. A retained id carries the enrollment
+   * it was just verified against; a session workspace is resolved here.
+   */
+  const inventoryCacheFor = async (
+    workspace: string,
+    expected: InventoryTarget,
+  ): Promise<InventoryEntry> => {
+    let commonDir: string
+    let commonId: string | undefined
+    if (expected.commonDir !== undefined && expected.commonId !== undefined) {
+      commonDir = expected.commonDir
+      commonId = expected.commonId
+    } else {
+      const identity = await identityFor(workspace)
+      if (expected.commonDir !== undefined && identity.commonDir !== expected.commonDir) {
+        throw new Error('the workspace no longer resolves to its enrolled repository')
+      }
+      commonDir = identity.commonDir
+      commonId = await filesystemId(commonDir)
+      if (
+        expected.commonId !== undefined &&
+        (commonId === undefined || commonId !== expected.commonId)
+      ) {
+        throw new Error('the workspace no longer resolves to its enrolled repository')
+      }
+    }
+    return inventoryEntryFor(commonDir, commonId)
+  }
+
+  /** One inventory read, verified against the identity the cache is bound to. */
+  const readSnapshot = async (
+    workspace: string,
+    entry: InventoryEntry,
+    depth: 'display' | 'full',
+  ): Promise<RepositoryFacts> => {
+    const facts = await options.readRepository(workspace, depth)
+    if (facts.commonDir !== entry.commonDir) {
+      throw new Error('the workspace now resolves to another repository')
+    }
+    if (
+      entry.commonId !== undefined &&
+      facts.commonId !== undefined &&
+      facts.commonId !== entry.commonId
+    ) {
+      throw new Error('the repository identity changed during the inventory read')
+    }
+    return facts
+  }
+
+  /** Load (or join) the display snapshot; a failure is the caller's to report. */
+  const loadDisplay = (workspace: string, entry: InventoryEntry): Promise<void> => {
+    if (entry.displayRefresh !== undefined) return entry.displayRefresh
+    const refresh = (async () => {
+      try {
+        const facts = await readSnapshot(workspace, entry, 'display')
+        if (inventories.get(entry.commonDir) === entry) entry.display = { facts, at: now() }
+      } finally {
+        entry.displayRefresh = undefined
+      }
+    })()
+    entry.displayRefresh = refresh
+    return refresh
+  }
+
+  const refreshDisplay = (workspace: string, entry: InventoryEntry): void => {
+    void loadDisplay(workspace, entry).catch((error: unknown) => {
+      console.error(`[${name}] the display inventory refresh failed: ${errorText(error)}`)
+    })
+  }
+
+  const refreshDeep = (workspace: string, entry: InventoryEntry): void => {
+    if (entry.deepRefresh !== undefined) return
+    const refresh = (async () => {
+      try {
+        // The deep read proves its own registration and identity before it
+        // reads any checkout's facts, so a moved checkout is never walked.
+        const identity = await options.readIdentity(workspace)
+        const commonId = await filesystemId(identity.commonDir)
+        if (
+          identity.commonDir !== entry.commonDir ||
+          (entry.commonId !== undefined && (commonId === undefined || commonId !== entry.commonId))
+        ) {
+          throw new Error('the repository identity changed during the deep inventory refresh')
+        }
+        const facts = await readSnapshot(workspace, entry, 'full')
+        if (inventories.get(entry.commonDir) === entry) {
+          entry.deep = { facts: withoutPrunable(facts), at: now() }
+        }
+      } finally {
+        entry.deepRefresh = undefined
+      }
+    })()
+    entry.deepRefresh = refresh
+    refresh.catch((error: unknown) => {
+      console.error(`[${name}] the deep inventory refresh failed: ${errorText(error)}`)
+    })
+  }
+
+  /** The display snapshot; a missing one is stale, so the first read is inline. */
+  const displaySnapshot = async (
+    workspace: string,
+    entry: InventoryEntry,
+  ): Promise<InventorySnapshot> => {
+    if (entry.display === undefined) await loadDisplay(workspace, entry)
+    return entry.display as InventorySnapshot
+  }
+
+  /** The display registration version with the newest deep facts merged onto it. */
+  const mergedInventory = (entry: InventoryEntry): RepositoryFacts => {
+    const display = entry.display as InventorySnapshot
+    const deep = entry.deep
+    if (deep === undefined) return display.facts
+    const deepPaths = deep.facts.worktrees.map((facts) => facts.checkout.path)
+    const worktrees = display.facts.worktrees.map((facts) => {
+      const index = matchPathIndex(deepPaths, facts.checkout.path)
+      return index === -1 ? facts : (deep.facts.worktrees[index] as WorktreeFacts)
+    })
+    return { ...display.facts, worktrees }
+  }
+
+  const inventoryFor = async (
+    workspace: string,
+    expected: InventoryTarget = {},
+  ): Promise<InventoryAnswer> => {
+    const entry = await inventoryCacheFor(workspace, expected)
+    const cold = entry.display === undefined
+    const display = await displaySnapshot(workspace, entry)
+    if (!cold && now() - display.at >= DISPLAY_INVENTORY_MS) refreshDisplay(workspace, entry)
+    if (entry.deep === undefined || now() - entry.deep.at >= DEEP_INVENTORY_MS) {
+      refreshDeep(workspace, entry)
+    }
+    const refreshing = entry.displayRefresh !== undefined || entry.deepRefresh !== undefined
+    return {
+      facts: mergedInventory(entry),
+      cache: {
+        state: cold ? 'cold' : refreshing ? 'refreshing' : 'fresh',
+        displayAt: display.at,
+        deepAt: entry.deep?.at ?? null,
+      } satisfies InventoryCacheState,
+    }
+  }
+
   const targetFor = async (workspace: string): Promise<Target> => {
     const identity = await identityFor(workspace)
     if (disposed) throw new Error('the worktree host is disposed')
@@ -312,9 +527,11 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
       targets.delete(identity.commonDir)
       existing = undefined
       if (replaced) {
-        // The path now holds another repository; cached sizes belong to the
-        // predecessor and must not be published under the replacement's id.
+        // The path now holds another repository; cached sizes and inventory
+        // snapshots belong to the predecessor and must not be published under
+        // the replacement's id.
         sizes.clear()
+        inventories.clear()
       }
     }
     const primary = identity.primary
@@ -446,6 +663,13 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
         commonId: target.commonId,
       }
     },
+    async inventory(workspace, expected) {
+      return inventoryFor(workspace, expected)
+    },
+    invalidateDisplay(commonDir) {
+      const entry = inventories.get(commonDir)
+      if (entry !== undefined) entry.display = undefined
+    },
     async overview(currentWorkspace) {
       // A delayed enrollment from the session catalog must land before the
       // enumeration; otherwise the first overview omits a known workspace.
@@ -471,16 +695,14 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
           ) {
             continue
           }
-          const facts = await trackedRepository(target.identity.primary)
-          // The facts read is asynchronous too: a replacement present when it
-          // started must not be published under the enrolled id.
-          if (
-            facts.commonDir !== target.identity.commonDir ||
-            target.commonId === undefined ||
-            facts.commonId !== target.commonId
-          ) {
-            continue
-          }
+          // The counts come from the workspace's cached snapshots, never from a
+          // second inventory read.
+          const facts = (
+            await inventoryFor(target.identity.primary, {
+              commonDir: target.identity.commonDir,
+              commonId: target.commonId,
+            })
+          ).facts
           const plan = planRepository(
             facts,
             options.config,
@@ -491,7 +713,10 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
             id: target.id,
             plan,
             sizeOf: (path) => sizes.get(path),
+            // A row without deep facts is reviewable, exactly as the list places
+            // it: the removal route re-reads the checkout before it acts.
             isConfirmable: (row) =>
+              !row.deep ||
               rowConfirmable(
                 row,
                 facts.worktrees.find((entry) => entry.checkout.path === row.path),
@@ -510,20 +735,35 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
       if (expectedCommonDir !== undefined && target.identity.commonDir !== expectedCommonDir) {
         throw new Error('the workspace no longer resolves to its enrolled repository')
       }
-      const facts = await trackedRepository(target.identity.primary)
+      // The checkout list comes from the cached display snapshot; a missing one
+      // is read inline. The deep snapshot keeps refreshing on its own.
+      const entry = await inventoryCacheFor(target.identity.primary, {
+        commonDir: target.identity.commonDir,
+        ...(target.commonId === undefined ? {} : { commonId: target.commonId }),
+      })
+      if (entry.commonDir !== target.identity.commonDir) {
+        throw new Error('the workspace no longer resolves to its enrolled repository')
+      }
+      const display = await displaySnapshot(target.identity.primary, entry)
+      // A fresh registration read owns membership: a moved checkout is dropped
+      // before any walk, and a prunable entry owns no working tree.
+      const registered = (await readRegistration(target.identity.primary)).filter(
+        (checkout) => checkout.prunable === undefined,
+      )
+      const checkouts = display.facts.worktrees
+        .filter((facts) =>
+          registered.some((checkout) => samePath(checkout.path, facts.checkout.path)),
+        )
+        .map((facts) => ({ path: facts.checkout.path }))
       // Current registrations own the exclusions. A changed set invalidates the
       // earlier measurements because a parent scan may have skipped a subtree
       // that is now ordinary files, or counted a checkout that moved.
       if (await refreshKnownCheckouts()) sizes.clear()
-      const measured = await measureWorkspace(
-        facts.worktrees.map((entry) => ({ path: entry.checkout.path })),
-        sizes,
-        {
-          now,
-          ...(rescan ? { rescan: true } : {}),
-          extraRoots: [...knownCheckouts],
-        },
-      )
+      const measured = await measureWorkspace(checkouts, sizes, {
+        now,
+        ...(rescan ? { rescan: true } : {}),
+        extraRoots: [...knownCheckouts],
+      })
       const result = new Map<string, WireSize>()
       for (const [path, measurement] of measured) result.set(path, wireSize(measurement))
       return result
@@ -584,6 +824,11 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
         throw new Error('the workspace no longer resolves to its enrolled repository')
       }
       const outcome = await target.sweeper.sweep(trigger)
+      // A sweep may have removed rows: the cached registration is now a hint.
+      if (outcome.status === 'ran') {
+        const entry = inventories.get(target.identity.commonDir)
+        if (entry !== undefined) entry.display = undefined
+      }
       // A manual sweep is not owned by the timer, so recompute its next time —
       // but only after it actually ran; a refused trigger changes nothing.
       if (trigger === 'manual' && outcome.status === 'ran') target.schedule?.rearm()
@@ -685,6 +930,7 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
             if (targets.get(target.identity.commonDir) === target) {
               target.schedule?.dispose()
               targets.delete(target.identity.commonDir)
+              inventories.delete(target.identity.commonDir)
             }
             return
           }
@@ -757,6 +1003,7 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
       }
       targets.clear()
       identities.clear()
+      inventories.clear()
     },
     targetCount() {
       return targets.size
@@ -917,7 +1164,7 @@ export function apply(ctx: Context, rawConfig?: unknown): void {
     config,
     workspaceOf: (sessionId) => sessionWorkspace(services, sessionId),
     readIdentity: (workspace) => resolveRepositoryIdentity(workspace),
-    readRepository: (workspace) => readRepository(workspace),
+    readRepository: (workspace, depth) => readRepository(workspace, { readDepth: depth }),
     liveAgentCount: (workspace) => liveAgents.resolve(workspace),
     liveAgentCountNow: (workspace) => liveAgents.now(workspace),
     ...(process.env.DSH_SETUP_WORKTREE_REPORT_ROOT === undefined

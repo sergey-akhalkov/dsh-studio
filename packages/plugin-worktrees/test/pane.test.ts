@@ -199,7 +199,7 @@ async function createRepository(): Promise<Fixture> {
   return { root, merged, unmerged, locked }
 }
 
-function hostFor(root: string): WorktreeHost {
+function hostFor(root: string, now?: () => number): WorktreeHost {
   return createWorktreeHost({
     config: { staleDays: 7, sweepAt: '04:00', autoRemove: 'managed', minIdleMinutes: 0 },
     workspaceOf: (sessionId) => (sessionId === 'session-1' ? root : undefined),
@@ -210,6 +210,7 @@ function hostFor(root: string): WorktreeHost {
     remove: (primary, path, force, signal) => removeCheckout(primary, path, force, {}, signal),
     reportRoot: join(root, '..', basename(root) + '-reports'),
     startSchedules: false,
+    ...(now === undefined ? {} : { now }),
   })
 }
 
@@ -737,7 +738,8 @@ describe('registered pane', { timeout: 300_000 }, () => {
 
   it('drops an automatically selected safe row once a refresh makes it dirty', async () => {
     const fixture = await createRepository()
-    const host = hostFor(fixture.root)
+    let instant = Date.now()
+    const host = hostFor(fixture.root, () => instant)
     activeHost = host
     const routes = createWorktreeRoutes(host.routes)
     const root = mountPanel(routes)
@@ -745,21 +747,33 @@ describe('registered pane', { timeout: 300_000 }, () => {
     expect(inputByLabel(initial.elements, 'lane-real')?.props.checked).toBe(true)
     expect(inputByLabel(initial.elements, 'lane-kept')?.props.checked).toBe(false)
 
-    // The checkout becomes dirty after the safe row was auto-selected. A
-    // refresh must drop the stale selection instead of confirming it.
+    const clickRefresh = async (): Promise<void> => {
+      await render(root, {
+        clicks: [
+          (elements) => {
+            const refresh = elements.find(
+              (element) =>
+                element.type === 'button' && element.props['aria-label'] === 'actions.refresh',
+            )
+            if (refresh === undefined) throw new Error('no refresh button')
+            ;(refresh.props.onClick as () => void)()
+          },
+        ],
+      })
+    }
+
+    // The checkout becomes dirty after the safe row was auto-selected. A list
+    // read inside the display interval answers from the cached snapshot, so the
+    // refresh must cross that interval and then take the refreshed snapshot.
     await writeFile(join(fixture.merged, 'dirty.txt'), 'dirty\n', 'utf8')
-    await render(root, {
-      clicks: [
-        (elements) => {
-          const refresh = elements.find(
-            (element) =>
-              element.type === 'button' && element.props['aria-label'] === 'actions.refresh',
-          )
-          if (refresh === undefined) throw new Error('no refresh button')
-          ;(refresh.props.onClick as () => void)()
-        },
-      ],
-    })
+    instant += 31_000
+    await clickRefresh()
+    for (;;) {
+      const answer = await host.routes.views.inventory(fixture.root)
+      if (answer.cache.displayAt >= instant) break
+      await new Promise((resolve) => setTimeout(resolve, 20))
+    }
+    await clickRefresh()
     const refreshed = await settle(
       root,
       (rendered) => inputByLabel(rendered.elements, 'lane-real')?.props.checked === false,

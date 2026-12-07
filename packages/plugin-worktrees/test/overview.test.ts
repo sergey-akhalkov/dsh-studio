@@ -479,3 +479,152 @@ describe('workspaces overview', { timeout: 120_000 }, () => {
     }
   })
 })
+
+/** The list's bucket for one row, with the same precedence as the cleanup sheet. */
+function listBucket(
+  row: ListPayload['worktrees'][number],
+  liveAgents: number,
+): 'safe' | 'review' | 'inUse' {
+  if (liveAgents > 0 || row.permanent) return 'inUse'
+  if (row.status === 'unknown-base') return 'inUse'
+  if (row.deep === false) return 'review'
+  if (row.safe) return 'safe'
+  return row.confirmable ? 'review' : 'inUse'
+}
+
+/** The linked-row counts of a list payload. */
+function listCounts(payload: ListPayload): { safe: number; review: number; inUse: number } {
+  const counts = { safe: 0, review: 0, inUse: 0 }
+  for (const row of payload.worktrees) {
+    if (row.primary) continue
+    counts[listBucket(row, payload.repo.liveAgents)] += 1
+  }
+  return counts
+}
+
+async function listOf(routes: readonly FetchRoute[]): Promise<ListPayload> {
+  return (await (await get(routes, WORKTREES_ROUTE, { session: 's1' })).json()) as ListPayload
+}
+
+async function overviewOf(routes: readonly FetchRoute[]): Promise<OverviewPayload> {
+  return (await (
+    await get(routes, WORKTREE_OVERVIEW_ROUTE, { session: 's1' })
+  ).json()) as OverviewPayload
+}
+
+describe('cached overview', () => {
+  it('matches the list buckets before and after the first deep refresh', async () => {
+    const paths = await fixture()
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const host = hostFor(paths, {
+      readRepository: async (workspace, depth) => {
+        if (depth === 'display') return readRepository(workspace, { readDepth: 'display' })
+        await gate
+        return readRepository(workspace)
+      },
+    })
+    try {
+      await host.identify(paths.root)
+      const routes = createWorktreeRoutes(host.routes)
+      // The first list fills the cache; the overview answers from it.
+      const cold = await listOf(routes)
+      expect(cold.cache.state).toBe('cold')
+      expect(cold.worktrees.find((row) => sameCanonicalPath(row.path, paths.lane))?.deep).toBe(
+        false,
+      )
+      const reviewCounts = listCounts(cold)
+      expect(reviewCounts).toEqual({ safe: 0, review: 1, inUse: 0 })
+      const review = (await overviewOf(routes)).workspaces[0]
+      expect({
+        safe: review?.safe.count,
+        review: review?.review.count,
+        inUse: review?.inUse.count,
+      }).toEqual(reviewCounts)
+
+      release()
+      for (;;) {
+        const polled = await listOf(routes)
+        if (polled.cache.deepAt !== null) break
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      }
+      const deep = await listOf(routes)
+      expect(deep.cache.state).toBe('fresh')
+      expect(deep.worktrees.find((row) => sameCanonicalPath(row.path, paths.lane))?.deep).toBe(true)
+      const safeCounts = listCounts(deep)
+      expect(safeCounts).toEqual({ safe: 1, review: 0, inUse: 0 })
+      const safe = (await overviewOf(routes)).workspaces[0]
+      expect({
+        safe: safe?.safe.count,
+        review: safe?.review.count,
+        inUse: safe?.inUse.count,
+      }).toEqual(safeCounts)
+    } finally {
+      host.dispose()
+    }
+  })
+
+  it('keeps a new registration in review while an older deep read lands', async () => {
+    const paths = await fixture()
+    // The deep read lists before the second registration, so its snapshot
+    // never covers that checkout.
+    const staleDeep = await readRepository(paths.root)
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    let instant = Date.now()
+    const host = hostFor(paths, {
+      now: () => instant,
+      readRepository: async (workspace, depth) => {
+        if (depth === 'display') return readRepository(workspace, { readDepth: 'display' })
+        await gate
+        return staleDeep
+      },
+    })
+    try {
+      await host.identify(paths.root)
+      const routes = createWorktreeRoutes(host.routes)
+      await listOf(routes)
+      const secondLane = join(paths.container, 'lane-second')
+      git(paths.root, ['worktree', 'add', '-q', '-b', 'lane-second', secondLane])
+      // Only the display snapshot is stale now; the older deep read is held.
+      instant += 31_000
+      for (;;) {
+        const polled = await listOf(routes)
+        if (polled.worktrees.some((row) => sameCanonicalPath(row.path, secondLane))) {
+          expect(
+            polled.worktrees.find((row) => sameCanonicalPath(row.path, secondLane))?.deep,
+          ).toBe(false)
+          break
+        }
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      }
+      release()
+      for (;;) {
+        const polled = await listOf(routes)
+        if (polled.cache.deepAt !== null) break
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      }
+      const landed = await listOf(routes)
+      const newRow = landed.worktrees.find((row) => sameCanonicalPath(row.path, secondLane))
+      expect(newRow?.deep).toBe(false)
+      expect(landed.worktrees.find((row) => sameCanonicalPath(row.path, paths.lane))?.deep).toBe(
+        true,
+      )
+      const counts = listCounts(landed)
+      const overview = (await overviewOf(routes)).workspaces[0]
+      expect({
+        safe: overview?.safe.count,
+        review: overview?.review.count,
+        inUse: overview?.inUse.count,
+      }).toEqual(counts)
+      // The older deep read keeps the new checkout out of the safe bucket.
+      expect(counts).toEqual({ safe: 1, review: 1, inUse: 0 })
+    } finally {
+      host.dispose()
+    }
+  })
+})
