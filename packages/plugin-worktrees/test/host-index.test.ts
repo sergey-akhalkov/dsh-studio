@@ -3,7 +3,7 @@ import { mkdirSync, realpathSync, statSync } from 'node:fs'
 import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
-import { afterAll, describe, expect, it } from 'vitest'
+import { afterAll, describe, expect, it, vi } from 'vitest'
 import type { RepositoryFacts, RepositoryIdentity, WorktreeFacts } from '../src/host/git.ts'
 import {
   defaultGitRunner,
@@ -18,6 +18,7 @@ import type { SweepReport } from '../src/host/report.ts'
 import {
   createWorktreeRoutes,
   type FetchRoute,
+  type ListPayload,
   type ReportsPayload,
   WORKTREE_REPORTS_ROUTE,
   WORKTREE_SWEEP_ROUTE,
@@ -243,6 +244,17 @@ function routeOf(routes: readonly FetchRoute[], path: string): FetchRoute {
   return route
 }
 
+/** Fetch the list payload of the fake live session. */
+async function listOf(routes: readonly FetchRoute[]): Promise<ListPayload> {
+  const response = await routeOf(routes, WORKTREES_ROUTE).fetch(
+    new Request(`http://host${WORKTREES_ROUTE}?session=s1`),
+  )
+  if (response.status !== 200) {
+    throw new Error(`the list route answered ${String(response.status)}: ${await response.text()}`)
+  }
+  return (await response.json()) as ListPayload
+}
+
 function checkout(path: string): WorktreeFacts['checkout'] {
   return {
     path,
@@ -273,6 +285,21 @@ function worktree(path: string): WorktreeFacts {
     nestedCheckouts: [],
     submoduleCheckouts: [],
     nestedComplete: true,
+  }
+}
+
+/** The same row from a display read: no deep safety fact is known. */
+function displayWorktree(path: string): WorktreeFacts {
+  return {
+    ...worktree(path),
+    deep: false,
+    flagged: [],
+    flaggedComplete: false,
+    ignored: [],
+    ignoredComplete: false,
+    nestedCheckouts: [],
+    submoduleCheckouts: [],
+    nestedComplete: false,
   }
 }
 
@@ -887,6 +914,173 @@ describe('retained target', () => {
       )
       expect(swept.status).toBe(500)
       expect(removed).toEqual([])
+    } finally {
+      host.dispose()
+    }
+  })
+})
+
+describe('cached inventory', () => {
+  it('answers a cold list from one display read and keeps one deep refresh in flight', async () => {
+    const primary = await newDirectory()
+    const identity = identityOf(primary)
+    const lane = join(primary, '..', 'lane-cached')
+    // The builders date their rows from the wall clock, so the test clock must
+    // not sit before them or every row falls inside the idle window.
+    const clock = new FakeClock(Date.now() + 60_000)
+    let displayReads = 0
+    let fullReads = 0
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const host = repositoryHost(
+      identity,
+      repository(primary, identity.commonDir, [worktree(lane)]),
+      {
+        now: () => clock.now(),
+        readRepository: async (_workspace, depth) => {
+          if (depth === 'display') {
+            displayReads += 1
+            return repository(primary, identity.commonDir, [displayWorktree(lane)])
+          }
+          fullReads += 1
+          await gate
+          return repository(primary, identity.commonDir, [worktree(lane)])
+        },
+      },
+    )
+    const routes = createWorktreeRoutes(host.routes)
+    try {
+      const first = await listOf(routes)
+      expect(first.cache.state).toBe('cold')
+      expect(first.cache.displayAt).not.toBeNull()
+      expect(first.cache.deepAt).toBeNull()
+      const display = first.worktrees.find((row) => row.path === lane)
+      expect(display?.deep).toBe(false)
+      expect(display?.safe).toBe(false)
+      expect(display?.eligible).toBe(false)
+      expect(display?.confirmable).toBe(false)
+
+      await waitFor(() => fullReads === 1, 'the first deep refresh')
+      const pending = await listOf(routes)
+      expect(pending.cache.state).toBe('refreshing')
+      expect(pending.cache.deepAt).toBeNull()
+      expect(displayReads).toBe(1)
+      expect(fullReads).toBe(1)
+
+      release()
+      await waitFor(async () => (await listOf(routes)).cache.state === 'fresh', 'the deep snapshot')
+      const deep = await listOf(routes)
+      expect(deep.cache.deepAt).not.toBeNull()
+      expect(deep.worktrees.find((row) => row.path === lane)?.deep).toBe(true)
+      expect(deep.worktrees.find((row) => row.path === lane)?.safe).toBe(true)
+      expect(displayReads).toBe(1)
+      expect(fullReads).toBe(1)
+
+      // The reverse holds too: a stale display snapshot starts its own refresh
+      // even while the deep snapshot is fresh.
+      await clock.advance(31_000)
+      const staleDisplay = await listOf(routes)
+      expect(staleDisplay.cache.state).toBe('refreshing')
+      expect(staleDisplay.cache.deepAt).toBe(deep.cache.deepAt)
+    } finally {
+      host.dispose()
+    }
+  })
+
+  it('keeps the previous deep snapshot when a background refresh fails and logs it', async () => {
+    const primary = await newDirectory()
+    const identity = identityOf(primary)
+    const lane = join(primary, '..', 'lane-failed')
+    const clock = new FakeClock(Date.UTC(2026, 10, 26, 0, 0))
+    let fail = false
+    const errors: string[] = []
+    const spy = vi.spyOn(console, 'error').mockImplementation((...args: unknown[]) => {
+      errors.push(args.map((arg) => String(arg)).join(' '))
+    })
+    const host = repositoryHost(
+      identity,
+      repository(primary, identity.commonDir, [worktree(lane)]),
+      {
+        now: () => clock.now(),
+        readRepository: async (_workspace, depth) => {
+          if (depth === 'full' && fail) throw new Error('the inventory was refused')
+          return repository(primary, identity.commonDir, [
+            depth === 'display' ? displayWorktree(lane) : worktree(lane),
+          ])
+        },
+      },
+    )
+    const routes = createWorktreeRoutes(host.routes)
+    try {
+      await listOf(routes)
+      await waitFor(
+        async () => (await listOf(routes)).cache.deepAt !== null,
+        'the first deep snapshot',
+      )
+      const warmed = await listOf(routes)
+      const before = warmed.cache.deepAt
+      const beforeDisplay = warmed.cache.displayAt
+      expect(before).not.toBeNull()
+
+      await clock.advance(300_000)
+      fail = true
+      const stale = await listOf(routes)
+      expect(stale.cache.state).toBe('refreshing')
+      expect(stale.cache.deepAt).toBe(before)
+      expect(stale.worktrees.find((row) => row.path === lane)?.deep).toBe(true)
+
+      await waitFor(
+        () => errors.some((line) => line.includes('deep inventory refresh failed')),
+        'the failed refresh log',
+      )
+      const afterwards = await listOf(routes)
+      expect(afterwards.cache.displayAt).not.toBe(beforeDisplay)
+      expect(afterwards.cache.deepAt).toBe(before)
+      // A fresh display snapshot does not suppress the stale deep refresh.
+      expect(afterwards.cache.state).toBe('refreshing')
+      expect(afterwards.worktrees.find((row) => row.path === lane)?.deep).toBe(true)
+    } finally {
+      spy.mockRestore()
+      host.dispose()
+    }
+  })
+
+  it('clears the display and deep snapshots when the repository identity changes', async () => {
+    const primary = await newDirectory()
+    const identity = identityOf(primary)
+    const lane = join(primary, '..', 'lane-replaced')
+    const clock = new FakeClock(Date.UTC(2026, 10, 26, 0, 0))
+    const base = repository(primary, identity.commonDir, [worktree(lane)])
+    let currentId = base.commonId ?? 'first'
+    const host = repositoryHost(identity, base, {
+      now: () => clock.now(),
+      filesystemId: async () => currentId,
+      readRepository: async (_workspace, depth) => ({
+        ...repository(primary, identity.commonDir, [
+          depth === 'display' ? displayWorktree(lane) : worktree(lane),
+        ]),
+        commonId: currentId,
+      }),
+    })
+    const routes = createWorktreeRoutes(host.routes)
+    try {
+      await listOf(routes)
+      await waitFor(async () => (await listOf(routes)).cache.deepAt !== null, 'the deep snapshot')
+      await host.identify(primary)
+      await host.routes.views.measure(primary, true)
+      expect(host.routes.views.cachedSizes([lane]).size).toBe(1)
+
+      // The same pathname now resolves to another repository object: the
+      // retained target is replaced and every cache of it is dropped.
+      currentId = 'replacement'
+      await host.identify(primary)
+      expect(host.routes.views.cachedSizes([lane]).size).toBe(0)
+      const cold = await listOf(routes)
+      expect(cold.cache.state).toBe('cold')
+      expect(cold.cache.deepAt).toBeNull()
+      expect(cold.worktrees.find((row) => row.path === lane)?.deep).toBe(false)
     } finally {
       host.dispose()
     }

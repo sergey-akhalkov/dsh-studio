@@ -166,7 +166,10 @@ const CONFIG: WorktreesConfig = {
 interface HostForOptions {
   readonly runGit?: GitRunner
   readonly routeGit?: GitRunner
-  readonly readRepository?: (workspace: string) => Promise<RepositoryFacts>
+  readonly readRepository?: (
+    workspace: string,
+    depth: 'display' | 'full',
+  ) => Promise<RepositoryFacts>
   readonly liveAgentCount?: () => Promise<number>
   readonly liveAgentCountNow?: () => number
   readonly omitLiveAgentNow?: boolean
@@ -571,18 +574,27 @@ describe('worktree routes', { retry: 0 }, () => {
     await initRepo(root)
     const lane = join(container, 'lane-no-identity')
     git(root, ['worktree', 'add', '-q', '-b', 'lane-no-identity', lane])
-    // The identity read is deliberately unprovable: the inventory still lists
-    // the checkout, but no destructive path may run without the file ID.
-    const host = hostFor({ root }, CONFIG, {
-      readRepository: async (workspace) => {
-        const facts = await readRepository(workspace)
-        return { ...facts, commonId: undefined }
-      },
-    })
+    // The inventory still lists the checkout, but no destructive path may run
+    // without the common directory's filesystem identity.
+    const host = hostFor({ root })
     try {
-      const routes = createWorktreeRoutes(host.routes)
-      const listed = await get(routes, WORKTREES_ROUTE, { session: 's1' })
+      const base = createWorktreeRoutes(host.routes)
+      const listed = await get(base, WORKTREES_ROUTE, { session: 's1' })
       expect(listed.status).toBe(200)
+      const routes = createWorktreeRoutes({
+        ...host.routes,
+        readCandidate: async (workspace, path, expectedDir, expectedId) => {
+          const candidate = await host.routes.readCandidate(
+            workspace,
+            path,
+            expectedDir,
+            expectedId,
+          )
+          return candidate === undefined
+            ? undefined
+            : { ...candidate, identity: { ...candidate.identity, commonId: undefined } }
+        },
+      })
       const response = await post(routes, WORKTREE_REMOVE_ROUTE, {
         session: 's1',
         path: lane,
@@ -648,7 +660,7 @@ describe('worktree routes', { retry: 0 }, () => {
     const baseHost = hostFor({ root }, CONFIG, { runGit: recording })
     const reason = 'the worktree registration changed while it was read: HEAD changed'
     let reads = 0
-    let changeOn = 1
+    let changeOn = 0
     const wrappedRoutes = createWorktreeRoutes({
       ...baseHost.routes,
       readCandidate: async (workspace: string, path: string) => {
@@ -661,6 +673,9 @@ describe('worktree routes', { retry: 0 }, () => {
       const detail = await get(wrappedRoutes, WORKTREE_DETAIL_ROUTE, { session: 's1', path: lane })
       const payload = (await detail.json()) as DetailPayload
       expect(payload.confirmation?.fingerprint).toBeDefined()
+      // The first read of the removal request reports the change.
+      reads = 0
+      changeOn = 1
       const first = await post(wrappedRoutes, WORKTREE_REMOVE_ROUTE, {
         session: 's1',
         path: lane,
@@ -779,9 +794,9 @@ describe('worktree routes', { retry: 0 }, () => {
       runGit: recording,
       liveAgentCount: async () => {
         lookups += 1
-        // The detail route used the first lookup, the removal's repository scan
-        // the second; the third is the one the removal decision reads.
-        if (lookups === 3) await writeFile(join(lane, 'late.txt'), 'late\n', 'utf8')
+        // The detail route used the first lookup; the removal's own count is
+        // the second, before its pre-removal re-read.
+        if (lookups === 2) await writeFile(join(lane, 'late.txt'), 'late\n', 'utf8')
         return 0
       },
     })
@@ -822,13 +837,15 @@ describe('worktree routes', { retry: 0 }, () => {
     }
     const baseHost = hostFor({ root }, CONFIG, { runGit: recording })
     let reads = 0
+    let armed = false
     const lateRoutes = createWorktreeRoutes({
       ...baseHost.routes,
       readCandidate: async (workspace: string, path: string) => {
         const read = await baseHost.routes.readCandidate(workspace, path)
+        if (!armed) return read
         reads += 1
-        // The file appears only after the first focused read, so only the
-        // pre-removal re-read can see it.
+        // The file appears only after the first focused removal read, so only
+        // the pre-removal re-read can see it.
         if (reads === 1) await writeFile(join(lane, 'late.txt'), 'late\n', 'utf8')
         return read
       },
@@ -837,6 +854,8 @@ describe('worktree routes', { retry: 0 }, () => {
       const detail = await get(lateRoutes, WORKTREE_DETAIL_ROUTE, { session: 's1', path: lane })
       const payload = (await detail.json()) as DetailPayload
       expect(payload.confirmation?.fingerprint).toBeDefined()
+      // The detail read is over; only the removal's reads mutate the checkout.
+      armed = true
       const stale = await post(lateRoutes, WORKTREE_REMOVE_ROUTE, {
         session: 's1',
         path: lane,
@@ -873,10 +892,12 @@ describe('worktree routes', { retry: 0 }, () => {
     }
     const baseHost = hostFor({ root }, CONFIG, { runGit: recording })
     let reads = 0
+    let armed = false
     const lateRoutes = createWorktreeRoutes({
       ...baseHost.routes,
       readCandidate: async (workspace: string, path: string) => {
         const read = await baseHost.routes.readCandidate(workspace, path)
+        if (!armed) return read
         reads += 1
         // The file appears after the final-verification read, while the
         // fingerprint taken from that read is being hashed.
@@ -888,6 +909,8 @@ describe('worktree routes', { retry: 0 }, () => {
       const detail = await get(lateRoutes, WORKTREE_DETAIL_ROUTE, { session: 's1', path: lane })
       const payload = (await detail.json()) as DetailPayload
       expect(payload.confirmation?.fingerprint).toBeDefined()
+      // The detail read is over; only the removal's reads mutate the checkout.
+      armed = true
       const stale = await post(lateRoutes, WORKTREE_REMOVE_ROUTE, {
         session: 's1',
         path: lane,
@@ -934,10 +957,12 @@ describe('worktree routes', { retry: 0 }, () => {
     }
     const baseHost = hostFor({ root }, CONFIG, { runGit: recording })
     let reads = 0
+    let armed = false
     const lateRoutes = createWorktreeRoutes({
       ...baseHost.routes,
       readCandidate: async (workspace: string, path: string) => {
         const read = await baseHost.routes.readCandidate(workspace, path)
+        if (!armed) return read
         reads += 1
         // The flagged edit appears after the first focused read, so only the
         // final re-read can see it.
@@ -951,6 +976,8 @@ describe('worktree routes', { retry: 0 }, () => {
       const detail = await get(lateRoutes, WORKTREE_DETAIL_ROUTE, { session: 's1', path: lane })
       const payload = (await detail.json()) as DetailPayload
       expect(payload.confirmation?.fingerprint).toBeDefined()
+      // The detail read is over; only the removal's reads mutate the checkout.
+      armed = true
       const stale = await post(lateRoutes, WORKTREE_REMOVE_ROUTE, {
         session: 's1',
         path: lane,
@@ -1693,6 +1720,11 @@ describe('review and removal binding', { timeout: 240_000 }, () => {
     const host = hostFor({ root })
     const seen: Array<string | undefined> = []
     try {
+      const detail = await get(createWorktreeRoutes(host.routes), WORKTREE_DETAIL_ROUTE, {
+        session: 's1',
+        path: lane,
+      })
+      const shown = (await detail.json()) as DetailPayload
       const routes = createWorktreeRoutes({
         ...host.routes,
         readCandidate: (workspace, path, expectedDir, expectedId) => {
@@ -1700,8 +1732,6 @@ describe('review and removal binding', { timeout: 240_000 }, () => {
           return host.routes.readCandidate(workspace, path, expectedDir, expectedId)
         },
       })
-      const detail = await get(routes, WORKTREE_DETAIL_ROUTE, { session: 's1', path: lane })
-      const shown = (await detail.json()) as DetailPayload
       // A merged and clean checkout with an open idle window is safe.
       if (shown.confirmation === undefined) {
         const removed = await post(routes, WORKTREE_REMOVE_ROUTE, { session: 's1', path: lane })
@@ -1715,8 +1745,11 @@ describe('review and removal binding', { timeout: 240_000 }, () => {
         })
         expect(removed.status).toBe(200)
       }
-      expect(seen.length).toBeGreaterThan(0)
-      for (const id of seen) expect(id === undefined ? '' : id).toMatch(/^\d+:\d+$/u)
+      // The first read establishes the session's identity; every later read of
+      // the same removal is bound to it.
+      expect(seen.length).toBeGreaterThan(1)
+      expect(seen[0]).toBeUndefined()
+      for (const id of seen.slice(1)) expect(id ?? '').toMatch(/^\d+:\d+$/u)
     } finally {
       host.dispose()
     }
@@ -1853,6 +1886,243 @@ describe('review and removal binding', { timeout: 240_000 }, () => {
       expect(body.confirmation).toBeUndefined()
       expect(body.detail?.confirmation).toBeUndefined()
       expect(body.detail?.refusal).toContain('running a turn')
+    } finally {
+      base.dispose()
+    }
+  })
+})
+
+describe('cached inventory and focused reads', { timeout: 240_000 }, () => {
+  it('answers the list from one display read and merges the deep facts in the background', async () => {
+    const { root, lane } = await mergedLane('worktrees-cached-list-')
+    let displayReads = 0
+    let fullReads = 0
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const host = hostFor({ root }, CONFIG, {
+      readRepository: async (workspace, depth) => {
+        if (depth === 'display') {
+          displayReads += 1
+          return readRepository(workspace, { readDepth: 'display' })
+        }
+        fullReads += 1
+        await gate
+        return readRepository(workspace)
+      },
+    })
+    try {
+      const routes = createWorktreeRoutes(host.routes)
+      const first = (await (
+        await get(routes, WORKTREES_ROUTE, { session: 's1' })
+      ).json()) as ListPayload
+      expect(first.cache.state).toBe('cold')
+      expect(first.cache.displayAt).not.toBeNull()
+      expect(first.cache.deepAt).toBeNull()
+      const display = first.worktrees.find((row) => samePathList([row.path], lane))
+      expect(display?.deep).toBe(false)
+      expect(display?.safe).toBe(false)
+      expect(display?.eligible).toBe(false)
+      expect(display?.confirmable).toBe(false)
+
+      await waitFor(() => fullReads === 1, 'the background deep read')
+      const pending = (await (
+        await get(routes, WORKTREES_ROUTE, { session: 's1' })
+      ).json()) as ListPayload
+      expect(pending.cache.state).toBe('refreshing')
+      expect(pending.cache.deepAt).toBeNull()
+      expect(displayReads).toBe(1)
+      expect(fullReads).toBe(1)
+
+      release()
+      for (;;) {
+        const polled = (await (
+          await get(routes, WORKTREES_ROUTE, { session: 's1' })
+        ).json()) as ListPayload
+        if (polled.cache.state === 'fresh') break
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      }
+      const deep = (await (
+        await get(routes, WORKTREES_ROUTE, { session: 's1' })
+      ).json()) as ListPayload
+      expect(deep.cache.deepAt).not.toBeNull()
+      const deepRow = deep.worktrees.find((row) => samePathList([row.path], lane))
+      expect(deepRow?.deep).toBe(true)
+      expect(deepRow?.safe).toBe(true)
+      expect(displayReads).toBe(1)
+      expect(fullReads).toBe(1)
+    } finally {
+      host.dispose()
+    }
+  })
+
+  it('drops a moved checkout before the size walk and the deep refresh never reads it', async () => {
+    const container = await mkdtemp(join(tmpdir(), 'worktrees-sizes-moved-'))
+    temporary.push(container)
+    const root = join(container, 'repo')
+    await initRepo(root)
+    const oldPath = join(container, 'lane-moved')
+    git(root, ['worktree', 'add', '-q', '-b', 'lane-moved', oldPath])
+    await writeFile(join(oldPath, 'keep.txt'), 'keep\n', 'utf8')
+    const newPath = join(container, 'lane-moved-now')
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const calls: Array<{ readonly cwd: string; readonly args: readonly string[] }> = []
+    const recording: GitRunner = async (args, cwd, options) => {
+      calls.push({ cwd, args: [...args] })
+      return defaultGitRunner(args, cwd, options)
+    }
+    let deepFinished = false
+    const host = hostFor({ root }, CONFIG, {
+      readRepository: async (workspace, depth) => {
+        if (depth === 'display') {
+          return readRepository(workspace, { run: recording, readDepth: 'display' })
+        }
+        await gate
+        const facts = await readRepository(workspace, { run: recording })
+        deepFinished = true
+        return facts
+      },
+    })
+    try {
+      const routes = createWorktreeRoutes(host.routes)
+      const listed = (await (
+        await get(routes, WORKTREES_ROUTE, { session: 's1' })
+      ).json()) as ListPayload
+      expect(listed.worktrees.some((row) => samePathList([row.path], oldPath))).toBe(true)
+
+      // The registration moved; an ordinary directory now sits at the old path.
+      git(root, ['worktree', 'move', oldPath, newPath])
+      await mkdir(oldPath, { recursive: true })
+      await writeFile(join(oldPath, 'ordinary.txt'), 'x'.repeat(1024), 'utf8')
+
+      const sized = await post(routes, WORKTREE_SIZES_ROUTE, { session: 's1', rescan: true })
+      expect(sized.status).toBe(200)
+      const sizes = (await sized.json()) as {
+        sizes: ReadonlyArray<{ readonly path: string }>
+      }
+      expect(sizes.sizes.some((entry) => samePathList([entry.path], oldPath))).toBe(false)
+      // The scan never measured the unregistered path.
+      expect(host.routes.views.cachedSizes([oldPath]).size).toBe(0)
+
+      const beforeDeep = calls.length
+      release()
+      await waitFor(() => deepFinished, 'the deep refresh')
+      for (;;) {
+        const polled = (await (
+          await get(routes, WORKTREES_ROUTE, { session: 's1' })
+        ).json()) as ListPayload
+        if (polled.cache.deepAt !== null) break
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      }
+      // The deep read listed and read the current registration only.
+      expect(calls.slice(beforeDeep).some((call) => samePathList([call.cwd], oldPath))).toBe(false)
+      expect(await readFile(join(oldPath, 'ordinary.txt'), 'utf8')).toBe('x'.repeat(1024))
+    } finally {
+      host.dispose()
+    }
+  })
+
+  it('never publishes deep facts for a prunable registration', async () => {
+    const container = await mkdtemp(join(tmpdir(), 'worktrees-sizes-prunable-'))
+    temporary.push(container)
+    const root = join(container, 'repo')
+    await initRepo(root)
+    const lane = join(container, 'lane-prunable')
+    git(root, ['worktree', 'add', '-q', '-b', 'lane-prunable', lane])
+    await writeFile(join(lane, 'lane.txt'), 'lane\n', 'utf8')
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    let deepFinished = false
+    const host = hostFor({ root }, CONFIG, {
+      readRepository: async (workspace, depth) => {
+        if (depth === 'display') return readRepository(workspace, { readDepth: 'display' })
+        await gate
+        const facts = await readRepository(workspace)
+        deepFinished = true
+        return facts
+      },
+    })
+    try {
+      const routes = createWorktreeRoutes(host.routes)
+      const listed = (await (
+        await get(routes, WORKTREES_ROUTE, { session: 's1' })
+      ).json()) as ListPayload
+      expect(listed.worktrees.some((row) => samePathList([row.path], lane))).toBe(true)
+
+      // The working tree vanishes: Git now reports the registration prunable.
+      await rm(lane, { recursive: true, force: true })
+      const sized = await post(routes, WORKTREE_SIZES_ROUTE, { session: 's1', rescan: true })
+      expect(sized.status).toBe(200)
+      const sizes = (await sized.json()) as {
+        sizes: ReadonlyArray<{ readonly path: string }>
+      }
+      expect(sizes.sizes.some((entry) => samePathList([entry.path], lane))).toBe(false)
+      expect(host.routes.views.cachedSizes([lane]).size).toBe(0)
+
+      release()
+      await waitFor(() => deepFinished, 'the deep refresh')
+      for (;;) {
+        const polled = (await (
+          await get(routes, WORKTREES_ROUTE, { session: 's1' })
+        ).json()) as ListPayload
+        if (polled.cache.deepAt !== null) break
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      }
+      const after = (await (
+        await get(routes, WORKTREES_ROUTE, { session: 's1' })
+      ).json()) as ListPayload
+      // The row is still a display hint, but no deep snapshot ever covers it.
+      expect(after.worktrees.find((row) => samePathList([row.path], lane))?.deep).toBe(false)
+    } finally {
+      host.dispose()
+    }
+  })
+
+  it('reads only the requested checkout on the review and removal routes', async () => {
+    const { root, lane } = await confirmableLane('worktrees-focused-reads-')
+    const neighbor = join(dirname(lane), 'lane-neighbor')
+    git(root, ['worktree', 'add', '-q', '-b', 'lane-neighbor', neighbor])
+    await writeFile(join(neighbor, 'neighbor.txt'), 'neighbor\n', 'utf8')
+    const base = hostFor({ root })
+    const reads: string[] = []
+    const inventoryReads: string[] = []
+    const routes = createWorktreeRoutes({
+      ...base.routes,
+      readRepository: async (workspace) => {
+        inventoryReads.push(workspace)
+        return base.routes.readRepository(workspace)
+      },
+      readCandidate: async (workspace, path, expectedDir, expectedId) => {
+        reads.push(path)
+        return base.routes.readCandidate(workspace, path, expectedDir, expectedId)
+      },
+    })
+    try {
+      const detail = await get(routes, WORKTREE_DETAIL_ROUTE, { session: 's1', path: lane })
+      expect(detail.status).toBe(200)
+      expect(reads.length).toBeGreaterThan(0)
+      expect(reads.every((path) => samePathList([path], lane))).toBe(true)
+
+      reads.length = 0
+      const diff = await get(routes, WORKTREE_DIFF_ROUTE, { session: 's1', path: lane })
+      expect(diff.status).toBe(200)
+      expect(reads.length).toBeGreaterThan(0)
+      expect(reads.every((path) => samePathList([path], lane))).toBe(true)
+
+      reads.length = 0
+      const removed = await post(routes, WORKTREE_REMOVE_ROUTE, { session: 's1', path: lane })
+      expect(removed.status).toBe(409)
+      expect(reads.length).toBeGreaterThan(0)
+      expect(reads.every((path) => samePathList([path], lane))).toBe(true)
+      // No route planned the whole repository for an addressed request.
+      expect(inventoryReads).toEqual([])
+      expectPaths(worktreePaths(root), neighbor)
     } finally {
       base.dispose()
     }

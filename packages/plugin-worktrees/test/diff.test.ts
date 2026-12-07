@@ -96,6 +96,19 @@ async function diff(
   return { status: response.status, payload: (await response.json()) as DiffPayload }
 }
 
+/**
+ * The wire row without `deep`: the Client row gains that flag with the panel's
+ * deferred-deep handling, so the decoder check compares the remaining shape.
+ */
+function panelWire(payload: DiffPayload): unknown {
+  const wire = JSON.parse(JSON.stringify(payload)) as {
+    worktree: { deep?: boolean }
+    [key: string]: unknown
+  }
+  delete wire.worktree.deep
+  return wire
+}
+
 describe('bounded change review', { timeout: 240_000 }, () => {
   it('lists the commits outside the base branch, their files, stats, and unified diff', async () => {
     const { container, root } = await fixture()
@@ -110,7 +123,8 @@ describe('bounded change review', { timeout: 240_000 }, () => {
       const reviewed = await diff(routes, lane)
       expect(reviewed.status).toBe(200)
       // The Client decoder accepts the exact Host wire shape.
-      expect(decodeDiff(reviewed.payload)).toEqual(reviewed.payload)
+      const wire = panelWire(reviewed.payload)
+      expect(decodeDiff(wire)).toEqual(wire)
       expect(reviewed.payload.detached).toBe(false)
       expect(reviewed.payload.base).toBe('main')
       expect(reviewed.payload.commits).toHaveLength(1)
