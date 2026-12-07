@@ -175,6 +175,9 @@ export interface GitOptions {
   readonly worktreeTimeoutMs?: number
   /** Registrations Git marked prunable: their subtrees are never walked. */
   readonly excludeWalkPaths?: readonly string[]
+  /** The repository the caller proved; a replacement is refused before any read. */
+  readonly expectCommonDir?: string
+  readonly expectCommonId?: string
 }
 
 const DEFAULT_TIMEOUT_MS = 20_000
@@ -185,8 +188,12 @@ const DEFAULT_MAX_UNMERGED_COMMITS = 500
 const DEFAULT_WORKTREE_CONCURRENCY = 4
 const DEFAULT_WORKTREE_TIMEOUT_MS = 60_000
 
-function optionsWithDefaults(options: GitOptions): Required<Omit<GitOptions, 'run'>> & {
+function optionsWithDefaults(options: GitOptions): Required<
+  Omit<GitOptions, 'run' | 'expectCommonDir' | 'expectCommonId'>
+> & {
   readonly run: GitRunner
+  readonly expectCommonDir?: string
+  readonly expectCommonId?: string
 } {
   return {
     run: options.run ?? defaultGitRunner,
@@ -199,6 +206,8 @@ function optionsWithDefaults(options: GitOptions): Required<Omit<GitOptions, 'ru
     worktreeConcurrency: options.worktreeConcurrency ?? DEFAULT_WORKTREE_CONCURRENCY,
     worktreeTimeoutMs: options.worktreeTimeoutMs ?? DEFAULT_WORKTREE_TIMEOUT_MS,
     excludeWalkPaths: options.excludeWalkPaths ?? [],
+    ...(options.expectCommonDir === undefined ? {} : { expectCommonDir: options.expectCommonDir }),
+    ...(options.expectCommonId === undefined ? {} : { expectCommonId: options.expectCommonId }),
   }
 }
 
@@ -2174,6 +2183,17 @@ export async function readRepository(
   const prunable = listed.filter((entry) => entry.prunable !== undefined)
   const excludeWalkPaths = prunable.map((entry) => entry.path)
   const identity = await resolveRepositoryIdentity(workspace, options, checkouts)
+  // The caller's proved identity gates the walk: a replacement registered
+  // between the caller's check and this listing is refused before any read.
+  if (options.expectCommonDir !== undefined && identity.commonDir !== options.expectCommonDir) {
+    throw new GitCommandError('the workspace now resolves to another repository', null)
+  }
+  if (
+    options.expectCommonId !== undefined &&
+    (identity.commonId === undefined || identity.commonId !== options.expectCommonId)
+  ) {
+    throw new GitCommandError('the repository identity changed before the inventory read', null)
+  }
   const facts: Array<WorktreeFacts | undefined> = Array.from({ length: checkouts.length })
   let next = 0
   const worker = async (): Promise<void> => {

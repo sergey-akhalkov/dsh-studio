@@ -149,6 +149,7 @@ export interface WorktreeHostOptions {
   readonly readRepository: (
     workspace: string,
     depth: 'display' | 'full',
+    expected?: { readonly commonDir: string; readonly commonId?: string },
   ) => Promise<RepositoryFacts>
   /** The repository's checkout paths; tests inject the fake repository's list. */
   readonly readCheckouts?: (primary: string) => Promise<readonly string[]>
@@ -411,7 +412,12 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
     entry: InventoryEntry,
     depth: 'display' | 'full',
   ): Promise<RepositoryFacts> => {
-    const facts = await options.readRepository(workspace, depth)
+    // The expected identity travels with the read, so a replacement is refused
+    // before any checkout of it is read.
+    const facts = await options.readRepository(workspace, depth, {
+      commonDir: entry.commonDir,
+      ...(entry.commonId === undefined ? {} : { commonId: entry.commonId }),
+    })
     if (facts.commonDir !== entry.commonDir) {
       throw new Error('the workspace now resolves to another repository')
     }
@@ -1227,7 +1233,16 @@ export function apply(ctx: Context, rawConfig?: unknown): void {
     config,
     workspaceOf: (sessionId) => sessionWorkspace(services, sessionId),
     readIdentity: (workspace) => resolveRepositoryIdentity(workspace),
-    readRepository: (workspace, depth) => readRepository(workspace, { readDepth: depth }),
+    readRepository: (workspace, depth, expected) =>
+      readRepository(workspace, {
+        readDepth: depth,
+        ...(expected === undefined
+          ? {}
+          : {
+              expectCommonDir: expected.commonDir,
+              ...(expected.commonId === undefined ? {} : { expectCommonId: expected.commonId }),
+            }),
+      }),
     liveAgentCount: (workspace) => liveAgents.resolve(workspace),
     liveAgentCountNow: (workspace) => liveAgents.now(workspace),
     ...(process.env.DSH_SETUP_WORKTREE_REPORT_ROOT === undefined
