@@ -283,6 +283,10 @@ function fakeHost(
     readonly subagents?: unknown
     /** Return the host's `ABORTED_BEFORE_DISPATCH` result instead of running the tool. */
     readonly toolAbortBeforeDispatch?: boolean
+    /** The dispatched shell result's exit code; a non-zero value models a failed command. */
+    readonly shellExitCode?: number
+    /** Runs after a dispatched command produced its result, before the host settles it. */
+    readonly onShellResult?: () => void
     /** The current goal epoch the goal-continuity status exposes to the close. */
     readonly goalEpoch?: unknown
     /** Confirmed re-ask links the goal-continuity status exposes to the close. */
@@ -427,12 +431,17 @@ function fakeHost(
           await options.delegateBarrier
         }
         const command = typeof args.command === 'string' ? args.command : ''
-        if (!denied && command.startsWith('openspec new change ')) {
+        if (
+          !denied &&
+          (options.shellExitCode ?? 0) === 0 &&
+          command.startsWith('openspec new change ')
+        ) {
           const name = command.slice('openspec new change '.length)
           const change = join(workspace, 'openspec', 'changes', name)
           await mkdir(change, { recursive: true })
           await writeFile(join(change, '.openspec.yaml'), 'version: 1\n', 'utf8')
         }
+        if (!denied && call.name !== 'delegate') options.onShellResult?.()
         results.push({
           callId: call.id,
           result: denied
@@ -447,7 +456,7 @@ function fakeHost(
                   value: {
                     kind: 'foreground',
                     cwd: workspace,
-                    exitCode: 0,
+                    exitCode: options.shellExitCode ?? 0,
                     signal: null,
                     timedOut: false,
                     aborted: false,
@@ -8595,6 +8604,42 @@ describe('intake dispatch recovery', () => {
     expect(step?.attempts).toBeUndefined()
     // No dispatch, no attempt, no state write.
     expect(host.toolExecutions).toHaveLength(0)
+  })
+
+  it('persists a confirmed non-zero dispatch when the stop lands before its write', async () => {
+    const { workspace, runs, auth, run } = await preparedIntake({ id: 'create-change' })
+    const controller = new AbortController()
+    // The command exits 1, then the turn stops before the advance persists it.
+    const host = fakeHost(workspace, {
+      toolExecute: true,
+      shellExitCode: 1,
+      onShellResult: () => controller.abort(),
+    })
+    apply(host.ctx as never)
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    await runs.writeRun(workspace, run, auth)
+    const runId = run.id
+    const createChange = async () =>
+      (await runs.readAuthenticatedRun(workspace, runId, auth))?.steps.find(
+        (step) => step.id === 'create-change',
+      )
+    await host.emit('agent/turn-stopping', {
+      agent: host.agent,
+      turn: 1,
+      signal: controller.signal,
+    })
+    // The stopped close records the failure the command already produced: the
+    // next live close must not turn it back into a retryable open step.
+    const first = await runs.readAuthenticatedRun(workspace, runId, auth)
+    expect(first?.status).toBe('failed')
+    expect((await createChange())?.state).toBe('failed')
+    expect(host.toolExecutions).toHaveLength(1)
+    await host.emit('agent/turn-stopping', { agent: host.agent, turn: 2 })
+    const second = await runs.readAuthenticatedRun(workspace, runId, auth)
+    expect(second?.status).toBe('failed')
+    expect((await createChange())?.state).toBe('failed')
+    // One dispatch across both closes: the command never ran twice.
+    expect(host.toolExecutions).toHaveLength(1)
   })
 
   async function recoverFromOwnCall(command: string, callId: string): Promise<void> {

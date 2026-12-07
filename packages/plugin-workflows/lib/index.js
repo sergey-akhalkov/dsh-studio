@@ -6598,8 +6598,20 @@ export function apply(ctx, config = {}) {
             },
             now: journal.time(),
         });
-        if (result.run !== run && !aborted()) {
-            return await persistRun(workspace, result.run, auth, generation, sessionGenerationAtStart, run.updatedAt, aborted);
+        // A confirmed dispatch failure is a fact the turn stop cannot undo: a stop
+        // that lands after the non-zero result must not leave the stored run
+        // retryable, or the next close would dispatch the same command again.
+        // Persist that result without the turn-stop fence; a stop before any result
+        // still persists nothing (design D4/D5).
+        const confirmedDispatchFailure = result.run.steps.some((step) => {
+            const stored = run.steps.find((entry) => entry.id === step.id)?.evidence;
+            const previousCallId = stored?.kind === 'tool' ? stored.callId : undefined;
+            return (step.state === 'failed' &&
+                step.evidence?.kind === 'tool' &&
+                step.evidence.callId !== previousCallId);
+        });
+        if (result.run !== run && (!aborted() || confirmedDispatchFailure)) {
+            return await persistRun(workspace, result.run, auth, generation, sessionGenerationAtStart, run.updatedAt, confirmedDispatchFailure ? undefined : aborted);
         }
         return result.run;
     };
