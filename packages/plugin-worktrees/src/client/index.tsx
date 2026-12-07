@@ -903,6 +903,16 @@ export function RootBody(props: RootBodyProps): ReactNode {
       requestDiff(item.target, item.row.path).then(
         (data) => {
           if (generation !== cleanupGeneration.current) return
+          // A refusal outranks a stale safe hint from the same answer.
+          if (data.refusal !== undefined) {
+            setCleanupReviews((previous) => ({
+              ...previous,
+              [item.key]: { refusal: data.refusal },
+            }))
+            setCleanupSelected((previous) => previous.filter((key) => key !== item.key))
+            setNotice(data.refusal)
+            return
+          }
           // The candidate read is authoritative: a row whose deep facts were
           // pending stays selected and takes the safe path once it proves safe.
           if (data.worktree.safe) {
@@ -1188,7 +1198,8 @@ export function RootBody(props: RootBodyProps): ReactNode {
   function currentContent(): ReactNode {
     return listContent(
       list.state,
-      list.refreshing,
+      list.refreshing ||
+        (list.state.phase === 'ready' && list.state.value.cache.state === 'refreshing'),
       t,
       () => list.reload(),
       (value) => (
@@ -1368,6 +1379,13 @@ export function RootBody(props: RootBodyProps): ReactNode {
           {...(outcomes === undefined ? {} : { outcomes })}
           onToggle={(key) => {
             setCleanupAck(undefined)
+            // A row selected again is read again: its stored failure is stale.
+            setCleanupReviews((previous) => {
+              if (previous[key]?.refusal === undefined) return previous
+              const next = { ...previous }
+              delete next[key]
+              return next
+            })
             setCleanupSelected((previous) =>
               previous.includes(key)
                 ? previous.filter((entry) => entry !== key)
@@ -1377,6 +1395,11 @@ export function RootBody(props: RootBodyProps): ReactNode {
           onAcknowledge={(value) => setCleanupAck(value ? cleanupSignature : undefined)}
           onSelectAll={() => {
             setCleanupAck(undefined)
+            setCleanupReviews((previous) =>
+              Object.fromEntries(
+                Object.entries(previous).filter(([, state]) => state.refusal === undefined),
+              ),
+            )
             setCleanupSelected(removableKeys(cleanup))
           }}
           onRemove={removeSelected}
@@ -1762,7 +1785,7 @@ export function WorktreeRowView(props: WorktreeRowViewProps): ReactNode {
         {plural(row.changedFiles, t('row.changedFile'), t('row.changedFiles'))}
       </span>,
     )
-  } else if (row.merged === true && row.unmergedCommits === 0) {
+  } else if (row.deep !== false && row.merged === true && row.unmergedCommits === 0) {
     facts.push(
       <span key="clean" className="dsh-worktrees-fact is-safe">
         <i className="dsh-worktrees-dot is-safe" />
@@ -2686,7 +2709,9 @@ export function CleanupDialog(props: CleanupDialogProps): ReactNode {
                               )}
                             </span>
                           ) : null}
-                          {item.row.merged === true && item.row.changedFiles === 0 ? (
+                          {item.row.deep !== false &&
+                          item.row.merged === true &&
+                          item.row.changedFiles === 0 ? (
                             <span className="dsh-worktrees-fact is-safe">
                               <i className="dsh-worktrees-dot is-safe" />
                               {t('row.clean')}
