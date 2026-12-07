@@ -251,7 +251,7 @@ function liveWorkspace(services, sessionId) {
     if (agent === undefined) {
         return { response: jsonResponse(400, { error: 'The session is not live in this host.' }) };
     }
-    return { workspace: services.workingDirectory.get(agent.session) };
+    return { workspace: services.workingDirectory.get(agent.session), session: sessionId };
 }
 function sessionWorkspace(services, request) {
     return liveWorkspace(services, new URL(request.url).searchParams.get('session'));
@@ -311,9 +311,9 @@ function boundedReason(text) {
 export const SNAPSHOT_TTL_MS = 5_000;
 /** Most stored responses kept per workspace; the oldest read is dropped first. */
 export const SNAPSHOT_MAX_ENTRIES = 32;
-/** The request identity the route already uses: workspace, view, item, family. */
-function snapshotKey(view, item, archived) {
-    return `${view}\u0000${item}\u0000${archived ? 'archived' : 'active'}`;
+/** The request identity the route already uses: session, view, item, family. */
+function snapshotKey(session, view, item, archived) {
+    return `${session}\u0000${view}\u0000${item}\u0000${archived ? 'archived' : 'active'}`;
 }
 /** Drop every entry past the window and every workspace store left empty. */
 function pruneSnapshots(stores, now) {
@@ -404,7 +404,7 @@ function registerRoutes(ctx) {
                     return resolved.response;
                 const fresh = new URL(request.url).searchParams.get('fresh') === '1';
                 try {
-                    const list = await snapshotRead(snapshots, resolved.workspace, snapshotKey('changes', '', false), fresh, async () => withReviewFacts(await listWorkspaceChanges(resolved.workspace), resolved.workspace, reviewStatusOf(ctx)));
+                    const list = await snapshotRead(snapshots, resolved.workspace, snapshotKey(resolved.session, 'changes', '', false), fresh, async () => withReviewFacts(await listWorkspaceChanges(resolved.workspace), resolved.workspace, reviewStatusOf(ctx)));
                     return jsonResponse(200, list);
                 }
                 catch (error) {
@@ -427,7 +427,7 @@ function registerRoutes(ctx) {
                 }
                 const archived = params.get('archived') === '1';
                 try {
-                    const body = await snapshotRead(snapshots, resolved.workspace, snapshotKey('change', name, archived), params.get('fresh') === '1', async () => ({ change: await readWorkspaceChange(resolved.workspace, name, archived) }));
+                    const body = await snapshotRead(snapshots, resolved.workspace, snapshotKey(resolved.session, 'change', name, archived), params.get('fresh') === '1', async () => ({ change: await readWorkspaceChange(resolved.workspace, name, archived) }));
                     return jsonResponse(200, body);
                 }
                 catch (error) {
@@ -449,7 +449,7 @@ function registerRoutes(ctx) {
                     return jsonResponse(400, { error: 'A capability id is required.' });
                 }
                 try {
-                    const body = await snapshotRead(snapshots, resolved.workspace, snapshotKey(id === null ? 'capabilities' : 'capability', id ?? '', false), params.get('fresh') === '1', async () => id === null
+                    const body = await snapshotRead(snapshots, resolved.workspace, snapshotKey(resolved.session, id === null ? 'capabilities' : 'capability', id ?? '', false), params.get('fresh') === '1', async () => id === null
                         ? { capabilities: await listWorkspaceCapabilityRows(resolved.workspace) }
                         : { capability: await readWorkspaceCapability(resolved.workspace, id) });
                     return jsonResponse(200, body);

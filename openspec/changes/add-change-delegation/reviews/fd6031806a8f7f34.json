@@ -1,0 +1,16 @@
+{
+  "rule": "task-review",
+  "change": "add-change-delegation",
+  "scope": "task",
+  "taskId": "fd6031806a8f7f34",
+  "digest": "da3d439c40b50231f4027b8c78a20cc3ef45d6953424b6650c4c32c31019da65",
+  "worktreeDigest": "81cce0ad7553a76fde9e36a717ebcd998ff87bf51fe46b5900fb03fa251c35b8",
+  "verdict": "PASS",
+  "findings": [],
+  "target": {
+    "provider": "spawn",
+    "model": "gpt-6.2-astra",
+    "reasoningEffort": "xhigh"
+  },
+  "time": "2026-12-07T22:16:36.949Z"
+}

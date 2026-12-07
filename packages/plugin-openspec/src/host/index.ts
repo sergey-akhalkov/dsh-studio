@@ -328,7 +328,9 @@ function readErrorResponse(error: unknown, fallback: string): Response {
   return errorResponse(error, fallback)
 }
 
-type ResolvedWorkspace = { readonly workspace: string } | { readonly response: Response }
+type ResolvedWorkspace =
+  | { readonly workspace: string; readonly session: string }
+  | { readonly response: Response }
 
 /**
  * Resolve one live session id to its workspace. A returned `Response` is the
@@ -343,7 +345,7 @@ function liveWorkspace(services: ChangeRouteServices, sessionId: string | null):
   if (agent === undefined) {
     return { response: jsonResponse(400, { error: 'The session is not live in this host.' }) }
   }
-  return { workspace: services.workingDirectory.get(agent.session) }
+  return { workspace: services.workingDirectory.get(agent.session), session: sessionId }
 }
 
 function sessionWorkspace(services: ChangeRouteServices, request: Request): ResolvedWorkspace {
@@ -447,9 +449,9 @@ interface SnapshotStore {
 /** The snapshot state of one route registration, keyed by workspace. */
 type SnapshotStores = Map<string, SnapshotStore>
 
-/** The request identity the route already uses: workspace, view, item, family. */
-function snapshotKey(view: string, item: string, archived: boolean): string {
-  return `${view}\u0000${item}\u0000${archived ? 'archived' : 'active'}`
+/** The request identity the route already uses: session, view, item, family. */
+function snapshotKey(session: string, view: string, item: string, archived: boolean): string {
+  return `${session}\u0000${view}\u0000${item}\u0000${archived ? 'archived' : 'active'}`
 }
 
 /** Drop every entry past the window and every workspace store left empty. */
@@ -547,7 +549,7 @@ function registerRoutes(ctx: Context): void {
           const list = await snapshotRead(
             snapshots,
             resolved.workspace,
-            snapshotKey('changes', '', false),
+            snapshotKey(resolved.session, 'changes', '', false),
             fresh,
             async () =>
               withReviewFacts(
@@ -579,7 +581,7 @@ function registerRoutes(ctx: Context): void {
           const body = await snapshotRead(
             snapshots,
             resolved.workspace,
-            snapshotKey('change', name, archived),
+            snapshotKey(resolved.session, 'change', name, archived),
             params.get('fresh') === '1',
             async () => ({ change: await readWorkspaceChange(resolved.workspace, name, archived) }),
           )
@@ -605,7 +607,7 @@ function registerRoutes(ctx: Context): void {
           const body = await snapshotRead(
             snapshots,
             resolved.workspace,
-            snapshotKey(id === null ? 'capabilities' : 'capability', id ?? '', false),
+            snapshotKey(resolved.session, id === null ? 'capabilities' : 'capability', id ?? '', false),
             params.get('fresh') === '1',
             async (): Promise<Record<string, unknown>> =>
               id === null

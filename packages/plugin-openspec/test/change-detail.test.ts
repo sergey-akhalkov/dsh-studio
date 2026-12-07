@@ -1958,6 +1958,34 @@ describe('openspec read routes', () => {
     expect(spawnedCommands()).toHaveLength(4)
   })
 
+  it('never serves one session the snapshot of another in the same workspace', async () => {
+    const cwd = workspace()
+    const harness = routeHarness(
+      new Map([
+        ['s1', cwd],
+        ['s2', cwd],
+      ]),
+    )
+    serveDetail(cwd, { rows: [] })
+
+    const first = await harness.request(CHANGES_ROUTE, '?session=s1')
+    expect(first.status).toBe(200)
+    await first.json()
+    expect(spawnedCommands()).toHaveLength(2)
+
+    const warm = await harness.request(CHANGES_ROUTE, '?session=s1')
+    expect(warm.status).toBe(200)
+    await warm.json()
+    // The first session's second read is served from its own snapshot.
+    expect(spawnedCommands()).toHaveLength(2)
+
+    const other = await harness.request(CHANGES_ROUTE, '?session=s2')
+    expect(other.status).toBe(200)
+    await other.json()
+    // The second session has no snapshot yet, so it reads instead of reusing s1's body.
+    expect(spawnedCommands()).toHaveLength(4)
+  })
+
   it('does not store a failed read', async () => {
     const cwd = workspace()
     const harness = routeHarness(new Map([['s1', cwd]]))
