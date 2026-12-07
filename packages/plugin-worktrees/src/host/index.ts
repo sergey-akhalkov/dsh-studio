@@ -4,7 +4,6 @@ import { resolveConfig, type WorktreesConfig } from './config.js'
 import {
   type GitRunner,
   listCheckouts,
-  matchPathIndex,
   type RepositoryFacts,
   type RepositoryIdentity,
   readCandidateWorktree,
@@ -470,15 +469,31 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
     return entry.display as InventorySnapshot
   }
 
+  /** Whether a deep row still describes the registration the display row holds. */
+  function sameRegistration(displayFacts: WorktreeFacts, deepFacts: WorktreeFacts): boolean {
+    return (
+      displayFacts.checkout.head === deepFacts.checkout.head &&
+      (displayFacts.checkout.branch ?? '') === (deepFacts.checkout.branch ?? '') &&
+      (displayFacts.checkout.locked ?? '') === (deepFacts.checkout.locked ?? '') &&
+      displayFacts.contains.length === deepFacts.contains.length &&
+      displayFacts.contains.every((path, index) =>
+        samePath(path, deepFacts.contains[index] ?? ''),
+      )
+    )
+  }
+
   /** The display registration version with the newest deep facts merged onto it. */
   const mergedInventory = (entry: InventoryEntry): RepositoryFacts => {
     const display = entry.display as InventorySnapshot
     const deep = entry.deep
     if (deep === undefined) return display.facts
-    const deepPaths = deep.facts.worktrees.map((facts) => facts.checkout.path)
+    const deepByPath = new Map(deep.facts.worktrees.map((facts) => [facts.checkout.path, facts]))
     const worktrees = display.facts.worktrees.map((facts) => {
-      const index = matchPathIndex(deepPaths, facts.checkout.path)
-      return index === -1 ? facts : (deep.facts.worktrees[index] as WorktreeFacts)
+      const candidate = deepByPath.get(facts.checkout.path)
+      // A registration that changed after the deep read makes its facts stale:
+      // the current row is served deferred until a matching full read lands.
+      if (candidate === undefined || !sameRegistration(facts, candidate)) return facts
+      return candidate
     })
     return { ...display.facts, worktrees }
   }

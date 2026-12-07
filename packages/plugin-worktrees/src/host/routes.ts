@@ -1039,6 +1039,9 @@ export function createWorktreeRoutes(host: WorktreeRoutesHost): FetchRoute[] {
           // the fresh registration plus the common directory's identity proof;
           // every repeat below re-reads that same path, so no neighbor's facts
           // are read and a stale cache row can only be a hint.
+          // Resolve agent ownership before the first refusal: the synchronous
+          // count treats an unclassified agent as local to this workspace.
+          const liveAgents = await host.liveAgentCount(workspace)
           const initialLiveRefusal = currentLiveRefusal(host, workspace)
           if (initialLiveRefusal !== undefined) return errorResponse(409, initialLiveRefusal)
           const fresh = await host.readCandidate(
@@ -1061,7 +1064,6 @@ export function createWorktreeRoutes(host: WorktreeRoutesHost): FetchRoute[] {
           if (fresh.changedReason !== undefined) {
             return changedCandidateResponse(fresh, host, workspace)
           }
-          const liveAgents = await host.liveAgentCount(workspace)
           const row = planCandidate(fresh.facts, fresh.identity, host, liveAgents)
           const worktree = fresh.facts
           const candidatePath = worktree.checkout.path
