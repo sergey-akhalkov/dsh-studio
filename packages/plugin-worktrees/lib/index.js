@@ -67,6 +67,11 @@ export function createWorktreeHost(options) {
     const invalidateRepositoryFacts = () => {
         repositoryFactsCache.clear();
     };
+    /** Remove one checkout; a checkout this plugin removed is never served cached. */
+    const removeTrackedCheckout = async (primary, path, force, signal) => {
+        await options.remove(primary, path, force, signal);
+        invalidateRepositoryFacts();
+    };
     const targets = new Map();
     const identities = new Map();
     const sizes = new SizeCache(now);
@@ -478,7 +483,7 @@ export function createWorktreeHost(options) {
                     facts: refreshed.facts,
                 };
             },
-            remove: (pathPrimary, path, signal) => options.remove(pathPrimary, path, false, signal),
+            remove: (pathPrimary, path, signal) => removeTrackedCheckout(pathPrimary, path, false, signal),
             writeReport: async (report) => {
                 const written = await reports.write(report);
                 if (!written) {
@@ -734,7 +739,7 @@ export function createWorktreeHost(options) {
                 ...(target.reports.failure === undefined ? {} : { failure: target.reports.failure }),
             };
         },
-        remove: options.remove,
+        remove: removeTrackedCheckout,
     };
     const trackEnrollment = (task) => {
         pendingEnrollments.add(task);
@@ -816,6 +821,8 @@ export function createWorktreeHost(options) {
         if (disposed || token !== generation)
             return;
         paused = false;
+        // A provider restore may follow external topology changes; resume on fresh facts.
+        invalidateRepositoryFacts();
         for (const target of targets.values()) {
             if (!target.discovered)
                 continue;

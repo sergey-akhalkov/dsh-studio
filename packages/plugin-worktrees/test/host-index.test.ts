@@ -608,6 +608,36 @@ describe('candidate refresh', () => {
     expect(outcome.status).toBe('ran')
     expect(removals).toEqual([])
   })
+
+  it('never serves a destructive candidate read from the cached facts', {
+    timeout: 120_000,
+  }, async () => {
+    const { root, lane } = await newRepositoryWithLane()
+    let fullReads = 0
+    const host = createWorktreeHost({
+      config: { staleDays: 7, sweepAt: '04:00', autoRemove: 'managed', minIdleMinutes: 0 },
+      workspaceOf: () => root,
+      readIdentity: (workspace) => resolveRepositoryIdentity(workspace),
+      readRepository: async (workspace, depth) => {
+        fullReads += 1
+        return readRepository(workspace, { readDepth: depth })
+      },
+      liveAgentCount: async () => 0,
+      remove: async () => undefined,
+      reportRoot: join(root, '..', basename(root) + '-reports'),
+      startSchedules: false,
+    })
+    try {
+      await host.routes.readRepository(root)
+      await host.routes.readRepository(root)
+      expect(fullReads).toBe(1)
+      // The cached facts still list the checkout; the destructive read does not.
+      git(root, ['worktree', 'remove', '--force', lane])
+      await expect(host.routes.readCandidate(root, lane)).resolves.toBeUndefined()
+    } finally {
+      host.dispose()
+    }
+  })
 })
 
 describe('live-agent revalidation', () => {
@@ -1113,6 +1143,39 @@ describe('cached inventory', () => {
       await clock.advance(30_000)
       await host.routes.readRepository(primary)
       // The ttl expiry forces a fresh read.
+      expect(fullReads).toBe(2)
+    } finally {
+      host.dispose()
+    }
+  })
+
+  it('clears the cached facts when the plugin removes a checkout', async () => {
+    const primary = await newDirectory()
+    const identity = identityOf(primary)
+    const lane = join(primary, '..', 'lane-cache-removed')
+    let fullReads = 0
+    const removed: string[] = []
+    const host = repositoryHost(
+      identity,
+      repository(primary, identity.commonDir, [worktree(lane)]),
+      {
+        readRepository: async () => {
+          fullReads += 1
+          return repository(primary, identity.commonDir, [worktree(lane)])
+        },
+        remove: async (_primary, path) => {
+          removed.push(path)
+        },
+      },
+    )
+    try {
+      await host.routes.readRepository(primary)
+      await host.routes.readRepository(primary)
+      expect(fullReads).toBe(1)
+      await host.routes.remove(primary, lane, false)
+      expect(removed).toEqual([lane])
+      await host.routes.readRepository(primary)
+      // The removal cleared the entry: the read after it is never served stale.
       expect(fullReads).toBe(2)
     } finally {
       host.dispose()

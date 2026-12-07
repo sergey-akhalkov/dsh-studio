@@ -72,15 +72,3 @@ bounded by the workspaces the Host serves; a small TTL keeps memory flat.
   takes the clock from the options.
 - The memory of a cached `RepositoryFacts` per workspace -> a few MB bounded by the workspace count
   and the TTL.
-
-## Measured finding (live dev host, 2026-12-07)
-
-This cache is not on the tool-admission path. `trackedRepository` is wired to the HTTP routes
-(`index.ts:879` -> `routes.ts:578`), and `agent/pre-step` only fires an un-awaited `identify()`
-(`index.ts:1298`). The measured per-tool stall came from `plugin-workflows`, which read and
-HMAC-verified the whole run store on every journal event while holding the workspace admission lock:
-`agent/pre-step` journal append lag was 84.3 s before that fix and 22-508 ms after it, and
-`tools/result` went from 12-41 s to 84-618 ms. The fix is `speed-up-workflow-admission`.
-
-The worktrees cache stays as a display/route optimization. It must not be credited with a tool-latency
-win, and the after value for task 2.2 has to be measured on the list route this cache serves.
