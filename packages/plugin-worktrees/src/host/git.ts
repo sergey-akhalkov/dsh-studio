@@ -2148,7 +2148,11 @@ export async function readRepository(
   // One listing supplies both the identity and the rows: two listings can
   // straddle a base change or a detach, so the displayed ancestry would
   // describe a repository state that never existed for these rows.
-  const checkouts = await listCheckouts(workspace, options)
+  // A prunable registration names a checkout Git already considers gone; its
+  // path may now hold an unrelated directory, so it never reaches a worker.
+  const checkouts = (await listCheckouts(workspace, options)).filter(
+    (entry) => entry.prunable === undefined,
+  )
   const identity = await resolveRepositoryIdentity(workspace, options, checkouts)
   const facts: Array<WorktreeFacts | undefined> = Array.from({ length: checkouts.length })
   let next = 0

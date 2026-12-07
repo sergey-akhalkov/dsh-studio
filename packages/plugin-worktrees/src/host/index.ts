@@ -730,10 +730,15 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
       }
       return overviewPayload(rows, currentTarget?.id ?? null)
     },
-    async measure(workspace, rescan, expectedCommonDir) {
+    async measure(workspace, rescan, expectedCommonDir, expectedCommonId) {
       const target = await targetFor(workspace)
       if (expectedCommonDir !== undefined && target.identity.commonDir !== expectedCommonDir) {
         throw new Error('the workspace no longer resolves to its enrolled repository')
+      }
+      // The id proved at request resolution must still describe this repository;
+      // a replacement at the same path must not answer for it.
+      if (expectedCommonId !== undefined && target.commonId !== expectedCommonId) {
+        throw new Error('the workspace now resolves to another repository')
       }
       // The checkout list comes from the cached display snapshot; a missing one
       // is read inline. The deep snapshot keeps refreshing on its own.

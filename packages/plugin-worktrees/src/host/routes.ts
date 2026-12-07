@@ -311,6 +311,7 @@ export interface WorktreeViews {
     workspace: string,
     rescan: boolean,
     expectedCommonDir?: string,
+    expectedCommonId?: string,
   ): Promise<Map<string, WireSize>>
   /** The cached sizes of the given paths; never scans. */
   cachedSizes(paths: readonly string[]): ReadonlyMap<string, WireSize>
@@ -1550,6 +1551,7 @@ export function createWorktreeRoutes(host: WorktreeRoutesHost): FetchRoute[] {
             resolved.workspace,
             body?.rescan === true,
             resolved.commonDir,
+            resolved.commonId,
           )
           const sizes = [...measured]
             .map(([path, size]) => ({ path, size }))
