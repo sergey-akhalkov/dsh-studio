@@ -2962,10 +2962,11 @@ function installBlockReview(ctx: Context, config: ResolvedBlockReviewConfig): vo
       })(),
     }
     /** Bind the exact structured grant entry a `granted` classification names. */
+    const grantCandidate = grantIdentityFor(workspace, exec.arguments)
     const reviewContextFor = (classification: QuestionClassification | undefined) => {
       const grant =
         classification?.kind === 'operational' && classification.resource === 'granted'
-          ? grantIdentityFor(workspace, exec.arguments)
+          ? grantCandidate
           : undefined
       return grant === undefined ? reviewContext : { ...reviewContext, grant }
     }
@@ -5857,7 +5858,10 @@ interface GrantIdentity {
   readonly question: string
   readonly option: string
   readonly resource: string
+  /** The entry's bound description, when it set one. */
   readonly description?: string
+  /** The description offered with the recommended option, bound or not. */
+  readonly offeredDescription?: string
   readonly entryDigest: string
 }
 
@@ -5977,6 +5981,7 @@ function coveringGrant(
       option: entry.option,
       resource: entry.resource,
       ...(entry.description === undefined ? {} : { description: entry.description }),
+      ...(description === undefined ? {} : { offeredDescription: description }),
       entryDigest: entry.digest,
     },
   }
@@ -6007,7 +6012,7 @@ function grantIdentityFor(workspace: string, argumentsValue: unknown): GrantIden
 
 /** Whether one previously matched grant entry still exists with identical content. */
 function grantStillCovers(workspace: string, grant: GrantIdentity): boolean {
-  const match = coveringGrant(workspace, grant.question, grant.option, grant.description)
+  const match = coveringGrant(workspace, grant.question, grant.option, grant.offeredDescription)
   return match !== undefined && match.identity.entryDigest === grant.entryDigest
 }
 

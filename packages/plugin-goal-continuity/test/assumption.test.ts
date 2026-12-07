@@ -660,6 +660,91 @@ describe('assumption resource eligibility', () => {
     }
   })
 
+  it('withholds when a second entry matching the offered description appears during the wait', async () => {
+    const { harness, cleanup } = await BlockReviewHarness.create(
+      { respond: () => operational('granted') },
+      { assumptionPolicy: 'reversible' },
+    )
+    try {
+      writeGrant(harness.workspace)
+      roundTurn(harness)
+      const gate = await harness.question(ASK)
+      const original = {
+        date: '2026-01-01',
+        question: 'Which context should the stand mode use?',
+        option: 'Use the stand mode context (Recommended)',
+        resource: 'stand',
+        action: 'restore the stand mode after the test',
+      }
+      const second = { ...original, date: '2026-01-02', description: 'keeps the fast path' }
+      writeFileSync(grantFile(harness.workspace), `${JSON.stringify([original, second])}\n`, 'utf8')
+      harness.dispatchQuestion(gate.callId, { pending: true, callId: gate.callId })
+      await expect(
+        harness.checkpoint({
+          ...CONTINUE_PLAN,
+          decisions: [
+            {
+              id: 'stand-mode-context',
+              askCallId: gate.callId,
+              kind: 'assumed',
+              option: DEFAULT_LABEL,
+              reversible: true,
+            },
+          ],
+        }),
+      ).rejects.toThrow(/no matching trusted host assumption|no longer authenticated|ambiguous/u)
+      expect(assumptionExists(harness.workspace, harness.session.id, gate.callId)).toBe(false)
+    } finally {
+      await cleanup()
+    }
+  })
+
+  it('withholds when the grant changes while the reviewer is deciding', async () => {
+    let workspace = ''
+    const { harness, cleanup } = await BlockReviewHarness.create(
+      {
+        respond: () => {
+          if (workspace !== '') {
+            const original = {
+              date: '2026-02-01',
+              question: 'Which context should the stand mode use?',
+              option: 'Use the stand mode context (Recommended)',
+              resource: 'stand',
+              action: 'restore the stand mode after the test',
+            }
+            writeFileSync(grantFile(workspace), `${JSON.stringify([original])}\n`, 'utf8')
+          }
+          return operational('granted')
+        },
+      },
+      { assumptionPolicy: 'reversible' },
+    )
+    try {
+      workspace = harness.workspace
+      writeGrant(harness.workspace)
+      roundTurn(harness)
+      const gate = await harness.question(ASK)
+      harness.dispatchQuestion(gate.callId, { pending: true, callId: gate.callId })
+      await expect(
+        harness.checkpoint({
+          ...CONTINUE_PLAN,
+          decisions: [
+            {
+              id: 'stand-mode-context',
+              askCallId: gate.callId,
+              kind: 'assumed',
+              option: DEFAULT_LABEL,
+              reversible: true,
+            },
+          ],
+        }),
+      ).rejects.toThrow(/no matching trusted host assumption|no longer authenticated|ambiguous/u)
+      expect(assumptionExists(harness.workspace, harness.session.id, gate.callId)).toBe(false)
+    } finally {
+      await cleanup()
+    }
+  })
+
   it('keeps the withholding when the grant is withdrawn or changed during the wait', async () => {
     const { harness, cleanup } = await BlockReviewHarness.create(
       { respond: () => operational('granted') },
