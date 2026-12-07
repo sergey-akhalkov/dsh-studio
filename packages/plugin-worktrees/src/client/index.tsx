@@ -459,17 +459,14 @@ export type CleanupBucket = 'safe' | 'review' | 'inUse'
 /**
  * Client classification mirrors the Host: a live turn, a permanent protection,
  * or a row the Host cannot verify locks the row and selects nothing. A row
- * without ancestry or without a Host-issued confirmation is unselectable.
+ * without deep facts is review-only: selectable, never safe, never preselected.
  */
 export function cleanupBucket(row: WorktreeRow, liveAgents: number): CleanupBucket {
-  if (
-    liveAgents > 0 ||
-    row.permanent ||
-    row.status === 'unknown-base' ||
-    (!row.safe && !row.confirmable)
-  ) {
-    return 'inUse'
-  }
+  if (liveAgents > 0 || row.permanent || row.status === 'unknown-base') return 'inUse'
+  // A display row proves no deep safety fact. Its removal re-reads the
+  // candidate completely, so it always needs the owner's explicit selection.
+  if (row.deep === false) return 'review'
+  if (!row.safe && !row.confirmable) return 'inUse'
   if (row.safe) return 'safe'
   return 'review'
 }
@@ -643,9 +640,10 @@ export function cleanupSelectionSignature(
     .filter((item) => selected.includes(item.key))
     .map((item) => {
       const state = reviews[item.key]
-      const fingerprint = item.row.safe
-        ? 'safe'
-        : (state?.confirmation?.fingerprint ?? state?.refusal ?? 'pending')
+      const fingerprint =
+        item.row.safe || state?.safe === true
+          ? 'safe'
+          : (state?.confirmation?.fingerprint ?? state?.refusal ?? 'pending')
       return `${item.key}:${fingerprint}`
     })
     .sort()
@@ -686,7 +684,9 @@ export async function runCleanupBatch(
       continue
     }
     try {
-      if (item.row.safe) {
+      // A candidate read that proved the checkout safe takes the one-click
+      // path even when the list row carried no deep facts.
+      if (item.row.safe || reviews[item.key]?.safe === true) {
         await remove(item.target, item.row.path)
         outcomes.push({ ...base, status: 'removed' })
         continue
@@ -756,6 +756,8 @@ export interface CleanupReview {
   readonly detached?: boolean
   readonly refusal?: string
   readonly loading?: boolean
+  /** The candidate read proved the checkout safe: remove it without a confirmation. */
+  readonly safe?: boolean
 }
 
 /** Root container: the list and reports read, and every panel action. */
@@ -765,6 +767,9 @@ export function RootBody(props: RootBodyProps): ReactNode {
   const [view, setView] = useState<View>('current')
   const [selection, setSelection] = useState<string[] | undefined>(undefined)
   const [explicitSelection, setExplicitSelection] = useState<string[]>([])
+  // Rows the owner unchecked (or cleared): a row that later becomes safe joins
+  // the default selection unless it is named here.
+  const [deselectedDefaults, setDeselectedDefaults] = useState<string[]>([])
   const [filter, setFilter] = useState('')
   const [review, setReview] = useState<{ readonly data: DiffResponse } | undefined>(undefined)
   const [reviewRetry, setReviewRetry] = useState<
@@ -857,28 +862,26 @@ export function RootBody(props: RootBodyProps): ReactNode {
 
   // Safe rows are selected automatically; an explicit review selection is
   // tracked separately so a refresh that makes a safe row dirty drops it back
-  // to review instead of confirming it silently.
+  // to review instead of confirming it silently. A row proven safe by the deep
+  // snapshot joins the default selection unless the owner deselected it.
   useEffect(() => {
     if (list.state.phase !== 'ready') return
     const value = list.state.value
     const rows = linkedRows(value.worktrees)
+    const live = value.repo.liveAgents
     const explicit = new Set(explicitSelection)
-    setSelection((previous) => {
-      if (previous === undefined) {
-        return rows
-          .filter((row) => cleanupBucket(row, value.repo.liveAgents) === 'safe')
-          .map((row) => row.path)
-      }
-      return rows
-        .filter((row) => !rowLocked(row, value.repo.liveAgents))
+    const deselected = new Set(deselectedDefaults)
+    setSelection(
+      rows
+        .filter((row) => !rowLocked(row, live))
         .filter(
           (row) =>
             explicit.has(row.path) ||
-            (cleanupBucket(row, value.repo.liveAgents) === 'safe' && previous.includes(row.path)),
+            (cleanupBucket(row, live) === 'safe' && !deselected.has(row.path)),
         )
-        .map((row) => row.path)
-    })
-  }, [list.state])
+        .map((row) => row.path),
+    )
+  }, [list.state, explicitSelection, deselectedDefaults])
 
   // Load the loss set for every selected review row before the preview can
   // enable a force action. The confirmation is stored, not refetched on click.
@@ -900,6 +903,19 @@ export function RootBody(props: RootBodyProps): ReactNode {
       requestDiff(item.target, item.row.path).then(
         (data) => {
           if (generation !== cleanupGeneration.current) return
+          // The candidate read is authoritative: a row whose deep facts were
+          // pending stays selected and takes the safe path once it proves safe.
+          if (data.worktree.safe) {
+            setCleanupReviews((previous) => ({
+              ...previous,
+              [item.key]: {
+                safe: true,
+                branch: data.worktree.branch,
+                detached: data.worktree.detached,
+              },
+            }))
+            return
+          }
           setCleanupReviews((previous) => ({
             ...previous,
             [item.key]:
@@ -920,10 +936,14 @@ export function RootBody(props: RootBodyProps): ReactNode {
         },
         (error: unknown) => {
           if (generation !== cleanupGeneration.current) return
+          // An unreadable candidate leaves nothing to act on: drop the row from
+          // the removal request instead of keeping an unresolved selection.
           setCleanupReviews((previous) => ({
             ...previous,
             [item.key]: { refusal: messageOf(error) },
           }))
+          setCleanupSelected((previous) => previous.filter((key) => key !== item.key))
+          setNotice(messageOf(error))
         },
       )
     }
@@ -943,6 +963,7 @@ export function RootBody(props: RootBodyProps): ReactNode {
     setCleanupFailures([])
     setOutcomes(undefined)
     setExplicitSelection([])
+    setDeselectedDefaults([])
   }
 
   const openReviewPath = (path: string): void => {
@@ -1192,10 +1213,17 @@ export function RootBody(props: RootBodyProps): ReactNode {
                 ? [...previous, path]
                 : previous
             })
+            setDeselectedDefaults((previous) => {
+              if (currentlySelected) {
+                return previous.includes(path) ? previous : [...previous, path]
+              }
+              return previous.filter((entry) => entry !== path)
+            })
           }}
           onClear={() => {
             setSelection([])
             setExplicitSelection([])
+            setDeselectedDefaults(value.worktrees.map((row) => row.path))
           }}
           onReview={(row) => openReviewPath(row.path)}
           onOpenCleanup={openCurrentCleanup}
@@ -1739,6 +1767,16 @@ export function WorktreeRowView(props: WorktreeRowViewProps): ReactNode {
       <span key="clean" className="dsh-worktrees-fact is-safe">
         <i className="dsh-worktrees-dot is-safe" />
         {t('row.clean')}
+      </span>,
+    )
+  }
+  if (row.deep === false) {
+    // The Host's reason names the deferred deep read; render it as a fact so
+    // the review bucket is explained without a new locale key or control.
+    facts.push(
+      <span key="deferred" className="dsh-worktrees-fact is-review">
+        <i className="dsh-worktrees-dot is-review" />
+        {row.reason}
       </span>,
     )
   }
@@ -2515,14 +2553,16 @@ export function CleanupDialog(props: CleanupDialogProps): ReactNode {
   const selectedReview = selected.filter(
     (item) => cleanupBucket(item.row, item.list.repo.liveAgents) === 'review',
   )
+  // A review row whose candidate read proved it safe needs no confirmation.
+  const pendingReview = selectedReview.filter((item) => props.reviews[item.key]?.safe !== true)
   const selectedTotals = measuredTotal(selected.map((item) => item.row))
   const selectedBytes = selectedTotals.bytes
   const selectedPartial = selectedTotals.partial
-  const includesReview = selectedReview.length > 0
-  const includesDetached = selectedReview.some(
+  const includesReview = pendingReview.length > 0
+  const includesDetached = pendingReview.some(
     (item) => props.reviews[item.key]?.detached ?? item.row.detached,
   )
-  const reviewStates = selectedReview.map((item) => props.reviews[item.key])
+  const reviewStates = pendingReview.map((item) => props.reviews[item.key])
   const reviewsLoading = reviewStates.some((state) => state === undefined || state.loading === true)
   const reviewsRefused = reviewStates.some((state) => state?.refusal !== undefined)
   const reviewsReady =
@@ -2652,6 +2692,12 @@ export function CleanupDialog(props: CleanupDialogProps): ReactNode {
                               {t('row.clean')}
                             </span>
                           ) : null}
+                          {item.row.deep === false ? (
+                            <span className="dsh-worktrees-fact is-review">
+                              <i className="dsh-worktrees-dot is-review" />
+                              {item.row.reason}
+                            </span>
+                          ) : null}
                           {locked ? (
                             <span className="dsh-worktrees-fact is-inUse">
                               <i className="dsh-worktrees-dot is-inUse" />
@@ -2673,10 +2719,10 @@ export function CleanupDialog(props: CleanupDialogProps): ReactNode {
             ),
           )}
           {items.length === 0 ? <p className="dsh-worktrees-meta">{t('cleanup.empty')}</p> : null}
-          {selectedReview.length === 0 ? null : (
+          {pendingReview.length === 0 ? null : (
             <div className="dsh-worktrees-sheet-group">
               <div className="dsh-worktrees-group-label">{t('cleanup.lossInventory')}</div>
-              {selectedReview.map((item) => {
+              {pendingReview.map((item) => {
                 const state = props.reviews[item.key]
                 const reviewedBranch = state?.branch ?? item.row.branch
                 const reviewedDetached = state?.detached ?? item.row.detached
@@ -2684,7 +2730,11 @@ export function CleanupDialog(props: CleanupDialogProps): ReactNode {
                   <div key={item.key} className="dsh-worktrees-loss-item">
                     <b>{`${item.workspaceName} · ${reviewedDetached ? t('row.detached') : (reviewedBranch ?? item.row.path)}`}</b>
                     {state === undefined || state.loading === true ? (
-                      <p className="dsh-worktrees-meta">{t('cleanup.reviewLoading')}</p>
+                      <p className="dsh-worktrees-meta">
+                        {item.row.deep === false
+                          ? t('state.refreshing')
+                          : t('cleanup.reviewLoading')}
+                      </p>
                     ) : state.refusal !== undefined ? (
                       <p className="dsh-worktrees-error-text">{state.refusal}</p>
                     ) : (

@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 const hoisted = vi.hoisted(() => ({
@@ -108,6 +109,7 @@ function worktree(overrides: Partial<WorktreeRow> = {}): WorktreeRow {
     status: 'merged',
     reason: 'merged into the base branch and clean; the branch is kept',
     permanent: false,
+    deep: true,
     safe: true,
     eligible: true,
     detached: false,
@@ -181,9 +183,14 @@ function repo(overrides: Partial<ListResponse['repo']> = {}): ListResponse['repo
   }
 }
 
+function cache(overrides: Partial<ListResponse['cache']> = {}): ListResponse['cache'] {
+  return { state: 'fresh', displayAt: NOW, deepAt: NOW, ...overrides }
+}
+
 function listFixture(): ListResponse {
   return {
     repo: repo(),
+    cache: cache(),
     worktrees: [primaryRow(), worktree(), reviewRow(), lockedRow()],
   }
 }
@@ -476,6 +483,14 @@ describe('panel registration', () => {
     expect(dictionaries[0]?.['nav.history']).toBe('History')
     expect(dictionaries[0]?.['segment.report']).toBeUndefined()
     expect(dictionaries[0]?.['actions.viewChanges']).toBe('View changes')
+    // Every literal key the panel renders exists in the registered dictionary.
+    const source = readFileSync(new URL('../src/client/index.tsx', import.meta.url), 'utf8')
+    const literalKeys = [...source.matchAll(/\bt\('([^']+)'\)/g)]
+      .map((match) => match[1])
+      .filter((key): key is string => key !== undefined)
+    expect(literalKeys.length).toBeGreaterThan(50)
+    const missing = literalKeys.filter((key) => dictionaries[0]?.[key] === undefined)
+    expect(missing).toEqual([])
     expect(body).toBeTypeOf('function')
   })
 })
@@ -803,6 +818,102 @@ describe('cleanup preview', () => {
   })
 })
 
+describe('deferred deep facts', () => {
+  function deferredRow(): WorktreeRow {
+    return worktree({
+      path: '/repo/dsh-studio/../wt-deferred',
+      branch: 'lane-deferred',
+      status: 'modified',
+      reason: 'the deep safety read runs when the removal starts',
+      deep: false,
+      safe: false,
+      eligible: false,
+      confirmable: false,
+      merged: true,
+      changedFiles: 0,
+    })
+  }
+
+  function deferredSources(): CleanupSource[] {
+    return [
+      {
+        target: { session: 's' },
+        list: {
+          repo: repo(),
+          cache: cache({ state: 'cold', deepAt: null }),
+          worktrees: [primaryRow(), deferredRow()],
+        },
+      },
+    ]
+  }
+
+  it('classifies a row without deep facts as review, selectable and never preselected', () => {
+    const row = deferredRow()
+    expect(cleanupBucket(row, 0)).toBe('review')
+    expect(rowLocked(row, 0)).toBe(false)
+    const sources = deferredSources()
+    expect(safeKeys(sources)).toEqual([])
+    expect(removableKeys(sources)).toEqual([cleanupKey({ session: 's' }, row.path)])
+    const view = CurrentView({ ...viewProps, list: sources[0]?.list as ListResponse })
+    expect(textOf(view)).toContain('the deep safety read runs when the removal starts')
+    // The locked verdict still wins over the deferred flag.
+    expect(cleanupBucket({ ...row, permanent: true }, 0)).toBe('inUse')
+    expect(cleanupBucket(row, 1)).toBe('inUse')
+    // Deep facts that prove nothing remain locked, as before.
+    expect(cleanupBucket(worktree({ safe: false, confirmable: false }), 0)).toBe('inUse')
+  })
+
+  it('renders Updating… while the candidate read runs and removes the proven-safe row without a confirmation', () => {
+    const sources = deferredSources()
+    const key = cleanupKey({ session: 's' }, deferredRow().path)
+    const base = {
+      sources,
+      t: identity,
+      busy: false,
+      acknowledged: false,
+      onToggle: () => undefined,
+      onAcknowledge: () => undefined,
+      onSelectAll: () => undefined,
+      onRemove: () => undefined,
+      onCancel: () => undefined,
+    }
+    const loading = CleanupDialog({
+      ...base,
+      selected: [key],
+      reviews: { [key]: { loading: true } },
+    })
+    expect(textOf(loading)).toContain('state.refreshing')
+    expect(inputByLabel('cleanup.force', loading)?.props.disabled).toBe(true)
+    const safe = CleanupDialog({
+      ...base,
+      selected: [key],
+      reviews: { [key]: { safe: true } },
+    })
+    const text = textOf(safe)
+    expect(text).not.toContain('cleanup.loss')
+    expect(text).not.toContain('cleanup.lossInventory')
+    expect(text).toContain('cleanup.remove')
+    expect(buttonContaining('cleanup.remove', safe)?.props.disabled).toBe(false)
+    expect(buttonContaining('cleanup.force', safe)).toBeUndefined()
+    expect(inputByLabel('cleanup.force', safe)).toBeUndefined()
+  })
+
+  it('takes the safe path without a confirmation only after the owner acted', async () => {
+    const key = cleanupKey({ session: 's' }, deferredRow().path)
+    const items = cleanupItems(deferredSources())
+    const calls: Array<{ path: string; confirmation: Confirmation | undefined }> = []
+    const batch = await runCleanupBatch(
+      items,
+      { [key]: { safe: true } },
+      async (_target, path, confirmation) => {
+        calls.push({ path, confirmation })
+      },
+    )
+    expect(calls).toEqual([{ path: deferredRow().path, confirmation: undefined }])
+    expect(batch.outcomes.map((outcome) => outcome.status)).toEqual(['removed'])
+  })
+})
+
 it('binds the cleanup acknowledgement to selected keys and fingerprints', () => {
   const sources: CleanupSource[] = [{ target: { session: 's' }, list: listFixture() }]
   const items = cleanupItems(sources)
@@ -973,7 +1084,7 @@ describe('review-bound cleanup', () => {
     const text = textOf(
       CurrentView({
         ...viewProps,
-        list: { repo: repo(), worktrees: [primaryRow(), ...rows] },
+        list: { repo: repo(), cache: cache(), worktrees: [primaryRow(), ...rows] },
         selection: ['/repo/a', '/repo/b', '/repo/c'],
       }),
     )

@@ -93,7 +93,13 @@ vi.mock('@deepseek-ai/dsh-client-ui-primitives', () => ({
 import { apply } from '../src/client/index.tsx'
 import { readRepository, removeCheckout, resolveRepositoryIdentity } from '../src/host/git.ts'
 import { createWorktreeHost, type WorktreeHost } from '../src/host/index.ts'
-import { createWorktreeRoutes, type FetchRoute, WORKTREE_SWEEP_ROUTE } from '../src/host/routes.ts'
+import {
+  createWorktreeRoutes,
+  type FetchRoute,
+  WORKTREE_DIFF_ROUTE,
+  WORKTREE_SWEEP_ROUTE,
+  WORKTREES_ROUTE,
+} from '../src/host/routes.ts'
 
 interface Element {
   type: unknown
@@ -207,8 +213,84 @@ function hostFor(root: string): WorktreeHost {
   })
 }
 
+/** The fixed instants the wire fixture reports for the cache snapshots. */
+const WIRE_NOW = '2026-11-26T00:00:00.000Z'
+
+/** Test-only wire facts the Host routes do not emit yet: cache state and deep flags. */
+interface WireFixture {
+  /** A checkout whose deep facts are still deferred: deep:false and review-only. */
+  readonly deferred?: (path: string) => boolean
+  /** A candidate read that fails, as an unreadable checkout. */
+  readonly failDiff?: (path: string) => boolean
+}
+
+function worktreeShaped(value: unknown): value is Record<string, unknown> {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    !Array.isArray(value) &&
+    typeof (value as Record<string, unknown>).path === 'string' &&
+    typeof (value as Record<string, unknown>).head === 'string' &&
+    typeof (value as Record<string, unknown>).status === 'string'
+  )
+}
+
+/** Add the contract's `deep` flag to every worktree row, and deferred facts on a list. */
+function withDeep(value: unknown, fixture: WireFixture, list: boolean): unknown {
+  if (Array.isArray(value)) {
+    return value.map((entry) => withDeep(entry, fixture, list))
+  }
+  if (typeof value !== 'object' || value === null) return value
+  if (worktreeShaped(value)) {
+    if ('deep' in value) return value
+    const path = String(value.path)
+    if (list && fixture.deferred?.(path) === true) {
+      return {
+        ...value,
+        deep: false,
+        safe: false,
+        eligible: false,
+        confirmable: false,
+        reason: 'the deep safety read runs when the removal starts',
+      }
+    }
+    return { ...value, deep: true }
+  }
+  return Object.fromEntries(
+    Object.entries(value).map(([key, entry]) => [key, withDeep(entry, fixture, list)]),
+  )
+}
+
+/** Rebuild one route response with the contract's cache and deep fields. */
+async function withContractFacts(
+  path: string,
+  response: Response,
+  fixture: WireFixture,
+): Promise<Response> {
+  const body: unknown = await response
+    .clone()
+    .json()
+    .catch(() => undefined)
+  if (typeof body !== 'object' || body === null || Array.isArray(body)) return response
+  const list = path === WORKTREES_ROUTE
+  const enriched = withDeep(body, fixture, list) as Record<string, unknown>
+  if (list && !('cache' in enriched)) {
+    const pending =
+      Array.isArray(enriched.worktrees) &&
+      enriched.worktrees.some((row) => worktreeShaped(row) && row.deep === false)
+    enriched.cache = pending
+      ? { state: 'cold', displayAt: WIRE_NOW, deepAt: null }
+      : { state: 'fresh', displayAt: WIRE_NOW, deepAt: WIRE_NOW }
+  }
+  return new Response(JSON.stringify(enriched), {
+    status: response.status,
+    statusText: response.statusText,
+    headers: { 'content-type': 'application/json' },
+  })
+}
+
 /** Dispatch the pane's relative URLs to the real Host routes. */
-function stubRoutes(routes: readonly FetchRoute[]): void {
+function stubRoutes(routes: readonly FetchRoute[], fixture: WireFixture = {}): void {
   vi.stubGlobal(
     'fetch',
     vi.fn(async (url: string, init?: RequestInit) => {
@@ -217,16 +299,26 @@ function stubRoutes(routes: readonly FetchRoute[]): void {
         requestBodies.push(JSON.parse(init.body) as Record<string, unknown>)
       }
       const parsed = new URL(String(url), 'http://host')
+      if (
+        parsed.pathname === WORKTREE_DIFF_ROUTE &&
+        fixture.failDiff?.(parsed.searchParams.get('path') ?? '') === true
+      ) {
+        return new Response(JSON.stringify({ error: 'the candidate could not be read' }), {
+          status: 500,
+          headers: { 'content-type': 'application/json' },
+        })
+      }
       const route = routes.find((entry) => entry.path === parsed.pathname)
       if (route === undefined) return new Response('{}', { status: 404 })
-      return route.fetch(new Request(parsed.href, init))
+      const response = await route.fetch(new Request(parsed.href, init))
+      return withContractFacts(parsed.pathname, response, fixture)
     }),
   )
 }
 
 /** Mount the registered pane over the real routes; returns its root renderer. */
-function mountPanel(routes: readonly FetchRoute[]): () => unknown {
-  stubRoutes(routes)
+function mountPanel(routes: readonly FetchRoute[], fixture: WireFixture = {}): () => unknown {
+  stubRoutes(routes, fixture)
   let body: ((props: Record<string, unknown>) => unknown) | undefined
   const translate = (key: string): string => key
   const clientCtx = {
@@ -774,5 +866,264 @@ describe('registered pane', { timeout: 300_000 }, () => {
     expect(overview.text).toContain('workspaces.open')
     expect(overview.text).toContain('actions.reviewAll')
     expect(overview.text).toContain('hero.linkedSpace')
+  })
+
+  it('treats a deferred-deep row as review and removes it only on the owner action', async () => {
+    const fixture = await createRepository()
+    const host = hostFor(fixture.root)
+    activeHost = host
+    const routes = createWorktreeRoutes(host.routes)
+    const root = mountPanel(routes, {
+      deferred: (path) => basename(path) === 'lane-real',
+    })
+
+    const shown = await settle(root, (rendered) => rendered.text.includes('lane-kept'))
+    // Review bucket, explained by the Host's deferred-deep reason, not preselected.
+    expect(inputByLabel(shown.elements, 'lane-real')?.props.checked).toBe(false)
+    expect(shown.text).toContain('the deep safety read runs when the removal starts')
+
+    // The owner selects it; the preview reads the candidate before any action.
+    await render(root, {
+      clicks: [
+        (elements) => {
+          const box = inputByLabel(elements, 'lane-real')
+          if (box === undefined) throw new Error('no deferred row checkbox')
+          ;(box.props.onChange as () => void)()
+        },
+      ],
+    })
+    await render(root, {
+      clicks: [
+        (elements) => {
+          click(buttonContaining(elements, 'actions.remove'), 'actions.remove')
+        },
+      ],
+    })
+    const preview = await settle(root, (rendered) => {
+      const action = buttonContaining(rendered.elements, 'cleanup.remove 1')
+      return action !== undefined && action.props.disabled === false
+    })
+    expect(inputByLabel(preview.elements, 'lane-real')?.props.checked).toBe(true)
+    // The existing controls only: no new button, no acknowledgement gate.
+    const cleanupButtons = preview.elements.filter(
+      (element) => element.type === 'button' && textOf(element).includes('cleanup.'),
+    )
+    expect(cleanupButtons).toHaveLength(2)
+    expect(textOf(cleanupButtons[0] as Element)).toContain('cleanup.selectAll')
+    expect(textOf(cleanupButtons[1] as Element)).toContain('cleanup.remove')
+    expect(inputByLabel(preview.elements, 'cleanup.force')).toBeUndefined()
+    expect(requestBodies.filter((body) => typeof body.path === 'string')).toHaveLength(0)
+    expect(worktreeListed(fixture.root, fixture.merged)).toBe(true)
+
+    await render(root, {
+      clicks: [
+        (elements) => {
+          click(buttonContaining(elements, 'cleanup.remove'), 'cleanup.remove')
+        },
+      ],
+    })
+    const removed = await settle(root, (rendered) => rendered.text.includes('cleanup.removed'))
+    expect(removed.text).toContain('cleanup.removed')
+    expect(worktreeListed(fixture.root, fixture.merged)).toBe(false)
+    expect(branchExists(fixture.root, 'lane-real')).toBe(true)
+    const removals = requestBodies.filter((body) => typeof body.path === 'string')
+    expect(removals).toHaveLength(1)
+    expect(removals[0]?.confirm).toBeUndefined()
+  })
+
+  it('adds a row that becomes safe to the default selection unless the owner deselected it', async () => {
+    const fixture = await createRepository()
+    const host = hostFor(fixture.root)
+    activeHost = host
+    const routes = createWorktreeRoutes(host.routes)
+    let pending = true
+    const root = mountPanel(routes, {
+      deferred: (path) => pending && basename(path) === 'lane-real',
+    })
+    const listCalls = (): number =>
+      fetchCalls.filter((url) => url.includes('worktrees/list')).length
+    const pressRefresh = async (): Promise<void> => {
+      await render(root, {
+        clicks: [
+          (elements) => {
+            const refresh = elements.find(
+              (element) =>
+                element.type === 'button' && element.props['aria-label'] === 'actions.refresh',
+            )
+            if (refresh === undefined) throw new Error('no refresh button')
+            ;(refresh.props.onClick as () => void)()
+          },
+        ],
+      })
+    }
+
+    const cold = await settle(root, (rendered) => rendered.text.includes('lane-kept'))
+    expect(inputByLabel(cold.elements, 'lane-real')?.props.checked).toBe(false)
+
+    // The deep snapshot lands: the proven-safe row joins the default selection.
+    const before = listCalls()
+    pending = false
+    await pressRefresh()
+    await settle(root, () => listCalls() > before)
+    const warmed = await settle(
+      root,
+      (rendered) => inputByLabel(rendered.elements, 'lane-real')?.props.checked === true,
+    )
+    expect(inputByLabel(warmed.elements, 'lane-real')?.props.checked).toBe(true)
+
+    // The same selection the owner sees in the preview: cold list, refresh, preview.
+    await render(root, {
+      clicks: [
+        (elements) => {
+          click(buttonContaining(elements, 'actions.remove'), 'actions.remove')
+        },
+      ],
+    })
+    const preview = await settle(
+      root,
+      (rendered) =>
+        rendered.elements.some(
+          (element) => element.type === 'section' && element.props.role === 'dialog',
+        ) && inputByLabel(rendered.elements, 'lane-real')?.props.checked === true,
+    )
+    expect(inputByLabel(preview.elements, 'lane-real')?.props.checked).toBe(true)
+    await render(root, {
+      clicks: [
+        (elements) => {
+          const close = elements.find(
+            (element) =>
+              element.type === 'button' && element.props['aria-label'] === 'actions.close',
+          )
+          if (close === undefined) throw new Error('no cleanup close button')
+          ;(close.props.onClick as () => void)()
+        },
+      ],
+    })
+
+    // An explicit uncheck survives the next refresh.
+    await render(root, {
+      clicks: [
+        (elements) => {
+          const box = inputByLabel(elements, 'lane-real')
+          if (box === undefined) throw new Error('no safe row checkbox')
+          ;(box.props.onChange as () => void)()
+        },
+      ],
+    })
+    const cleared = await settle(root, (rendered) => !rendered.text.includes('bulk.selected'))
+    expect(inputByLabel(cleared.elements, 'lane-real')?.props.checked).toBe(false)
+    const second = listCalls()
+    await pressRefresh()
+    await settle(root, () => listCalls() > second)
+    for (let pass = 0; pass < 6; pass += 1) await render(root)
+    const kept = await render(root)
+    expect(inputByLabel(kept.rendered.elements, 'lane-real')?.props.checked).toBe(false)
+  })
+
+  it('keeps a clean merged manual row on the confirmation path', async () => {
+    const fixture = await createRepository()
+    const manual = join(dirname(fixture.root), 'feature-manual')
+    git(fixture.root, ['worktree', 'add', '-q', '-b', 'feature-manual', manual])
+    await writeFile(join(manual, 'feature.txt'), 'feature\n', 'utf8')
+    git(manual, ['add', '.'])
+    git(manual, ['commit', '-qm', 'feature work'])
+    git(fixture.root, ['merge', '-q', '--ff-only', 'feature-manual'])
+    const host = hostFor(fixture.root)
+    activeHost = host
+    const routes = createWorktreeRoutes(host.routes)
+    const root = mountPanel(routes, {
+      deferred: (path) => basename(path) === 'lane-real' || basename(path) === 'lane-kept',
+    })
+
+    const shown = await settle(root, (rendered) => rendered.text.includes('feature-manual'))
+    expect(inputByLabel(shown.elements, 'feature-manual')?.props.checked).toBe(false)
+    await render(root, {
+      clicks: [
+        (elements) => {
+          const box = inputByLabel(elements, 'feature-manual')
+          if (box === undefined) throw new Error('no manual row checkbox')
+          ;(box.props.onChange as () => void)()
+        },
+      ],
+    })
+    await render(root, {
+      clicks: [
+        (elements) => {
+          click(buttonContaining(elements, 'actions.remove'), 'actions.remove')
+        },
+      ],
+    })
+    const preview = await settle(root, (rendered) => {
+      const ack = inputByLabel(rendered.elements, 'cleanup.force')
+      return ack !== undefined && ack.props.disabled === false
+    })
+    expect(inputByLabel(preview.elements, 'feature-manual')?.props.checked).toBe(true)
+    // The loss inventory and the acknowledgement still gate the force action.
+    expect(preview.text).toContain('cleanup.lossInventory')
+    const gated = buttonContaining(preview.elements, 'cleanup.force')
+    expect(gated?.props.disabled).toBe(true)
+    expect(requestBodies.filter((body) => typeof body.path === 'string')).toHaveLength(0)
+
+    await render(root, {
+      clicks: [
+        (elements) => {
+          const ack = inputByLabel(elements, 'cleanup.force')
+          if (ack === undefined) throw new Error('no cleanup acknowledgement')
+          ;(ack.props.onChange as (event: unknown) => void)({ target: { checked: true } })
+        },
+      ],
+    })
+    await render(root, {
+      clicks: [
+        (elements) => {
+          click(buttonContaining(elements, 'cleanup.force'), 'cleanup.force')
+        },
+      ],
+    })
+    const removed = await settle(root, (rendered) => rendered.text.includes('cleanup.removed'))
+    expect(removed.text).toContain('cleanup.removed')
+    expect(worktreeListed(fixture.root, manual)).toBe(false)
+    const removals = requestBodies.filter((body) => typeof body.path === 'string')
+    expect(removals).toHaveLength(1)
+    expect(removals[0]?.confirm).toBe(true)
+    expect(removals[0]?.fingerprint).toBeTypeOf('string')
+  })
+
+  it('deselects a deferred-deep row whose candidate read fails', async () => {
+    const fixture = await createRepository()
+    const host = hostFor(fixture.root)
+    activeHost = host
+    const routes = createWorktreeRoutes(host.routes)
+    const root = mountPanel(routes, {
+      deferred: (path) => basename(path) === 'lane-real',
+      failDiff: (path) => basename(path) === 'lane-real',
+    })
+    await settle(root, (rendered) => rendered.text.includes('lane-kept'))
+    await render(root, {
+      clicks: [
+        (elements) => {
+          const box = inputByLabel(elements, 'lane-real')
+          if (box === undefined) throw new Error('no deferred row checkbox')
+          ;(box.props.onChange as () => void)()
+        },
+      ],
+    })
+    await render(root, {
+      clicks: [
+        (elements) => {
+          click(buttonContaining(elements, 'actions.remove'), 'actions.remove')
+        },
+      ],
+    })
+    const failed = await settle(
+      root,
+      (rendered) =>
+        rendered.text.includes('the candidate could not be read') &&
+        inputByLabel(rendered.elements, 'lane-real')?.props.checked === false,
+    )
+    expect(failed.text).toContain('the candidate could not be read')
+    expect(inputByLabel(failed.elements, 'lane-real')?.props.checked).toBe(false)
+    expect(requestBodies.filter((body) => typeof body.path === 'string')).toHaveLength(0)
+    expect(worktreeListed(fixture.root, fixture.merged)).toBe(true)
   })
 })
