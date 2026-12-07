@@ -392,19 +392,118 @@ function boundedReason(text: string): string {
 }
 
 /**
+ * How long a stored route response answers a repeated read before the readers
+ * run again. Every read triggered by a file change, a refresh, or a retry
+ * passes `fresh=1`, so the window only covers a panel reopen or a segment
+ * return.
+ */
+export const SNAPSHOT_TTL_MS = 5_000
+
+/** Most stored responses kept per workspace; the oldest read is dropped first. */
+export const SNAPSHOT_MAX_ENTRIES = 32
+
+/** One stored successful route response and when it was read. */
+interface SnapshotEntry {
+  readonly at: number
+  readonly value: unknown
+}
+
+/** One workspace's stored responses and its in-flight reads, keyed per view. */
+interface SnapshotStore {
+  readonly entries: Map<string, SnapshotEntry>
+  readonly reads: Map<string, Promise<unknown>>
+}
+
+/** The snapshot state of one route registration, keyed by workspace. */
+type SnapshotStores = Map<string, SnapshotStore>
+
+/** The request identity the route already uses: workspace, view, item, family. */
+function snapshotKey(view: string, item: string, archived: boolean): string {
+  return `${view}\u0000${item}\u0000${archived ? 'archived' : 'active'}`
+}
+
+/** Drop every entry past the window and every workspace store left empty. */
+function pruneSnapshots(stores: SnapshotStores, now: number): void {
+  for (const [workspace, store] of stores) {
+    for (const [key, entry] of store.entries) {
+      if (now - entry.at >= SNAPSHOT_TTL_MS) store.entries.delete(key)
+    }
+    if (store.entries.size === 0 && store.reads.size === 0) stores.delete(workspace)
+  }
+}
+
+/**
+ * Serve one repeated read from the workspace snapshot, or run and store it.
+ *
+ * A stored value inside the window wins unless the request passes `fresh=1`;
+ * a concurrent request joins the in-flight read for the same key. Only a
+ * successful read is stored, and a newer read always replaces an older one
+ * that started before it.
+ */
+async function snapshotRead<T>(
+  stores: SnapshotStores,
+  workspace: string,
+  key: string,
+  fresh: boolean,
+  read: () => Promise<T>,
+): Promise<T> {
+  pruneSnapshots(stores, Date.now())
+  let store = stores.get(workspace)
+  if (store === undefined) {
+    store = { entries: new Map(), reads: new Map() }
+    stores.set(workspace, store)
+  }
+  if (!fresh) {
+    const stored = store.entries.get(key)
+    if (stored !== undefined) return stored.value as T
+    const running = store.reads.get(key)
+    if (running !== undefined) return running as Promise<T>
+  }
+  const run: Promise<T> = read().then(
+    (value) => {
+      // A newer read for this key owns the entry; an older one never publishes.
+      if (store.reads.get(key) !== run) return value
+      store.reads.delete(key)
+      store.entries.delete(key)
+      store.entries.set(key, { at: Date.now(), value })
+      while (store.entries.size > SNAPSHOT_MAX_ENTRIES) {
+        const oldest = store.entries.keys().next().value
+        if (oldest === undefined) break
+        store.entries.delete(oldest)
+      }
+      return value
+    },
+    (error: unknown) => {
+      if (store.reads.get(key) === run) store.reads.delete(key)
+      throw error
+    },
+  )
+  store.reads.set(key, run)
+  return run
+}
+
+/** A completed archive drops every stored response of that workspace. */
+function clearWorkspaceSnapshots(stores: SnapshotStores, workspace: string): void {
+  stores.delete(workspace)
+}
+
+/**
  * Register the workspace-scoped OpenSpec routes on the Host's fetch registry:
  * the picker's change list (now carrying artifact presence), one change's
  * artifacts, the capability inventory or one spec body, and the one authorized
  * write — archiving a completed change after its user-clicked authorization.
  * Every request carries a session id and at most an item name; the workspace
  * comes from that live session, never from the request. The carrier admits each
- * request (origin/cookie fence) before dispatching to these handlers. Each
+ * request (origin/cookie fence) before dispatching to these handlers. A
+ * repeated read inside the snapshot window is answered from the last successful
+ * response; `fresh=1` bypasses it, and a completed archive drops it. Each
  * registration is an effect, so disposal removes the routes with the context
  * that owns them.
  */
 function registerRoutes(ctx: Context): void {
   const services = changeRouteServices(ctx)
   if (services === undefined) return
+  const snapshots: SnapshotStores = new Map()
   const routes: readonly FetchRoute[] = [
     {
       path: CHANGES_ROUTE,
@@ -413,12 +512,21 @@ function registerRoutes(ctx: Context): void {
       async fetch(request) {
         const resolved = sessionWorkspace(services, request)
         if ('response' in resolved) return resolved.response
+        const fresh = new URL(request.url).searchParams.get('fresh') === '1'
         try {
-          const listed = await listWorkspaceChanges(resolved.workspace)
-          return jsonResponse(
-            200,
-            await withReviewFacts(listed, resolved.workspace, reviewStatusOf(ctx)),
+          const list = await snapshotRead(
+            snapshots,
+            resolved.workspace,
+            snapshotKey('changes', '', false),
+            fresh,
+            async () =>
+              withReviewFacts(
+                await listWorkspaceChanges(resolved.workspace),
+                resolved.workspace,
+                reviewStatusOf(ctx),
+              ),
           )
+          return jsonResponse(200, list)
         } catch (error) {
           return errorResponse(error, 'The change list could not be read.')
         }
@@ -431,14 +539,21 @@ function registerRoutes(ctx: Context): void {
       async fetch(request) {
         const resolved = sessionWorkspace(services, request)
         if ('response' in resolved) return resolved.response
-        const name = new URL(request.url).searchParams.get('name')
+        const params = new URL(request.url).searchParams
+        const name = params.get('name')
         if (name === null || name === '') {
           return jsonResponse(400, { error: 'A change name is required.' })
         }
-        const archived = new URL(request.url).searchParams.get('archived') === '1'
+        const archived = params.get('archived') === '1'
         try {
-          const change = await readWorkspaceChange(resolved.workspace, name, archived)
-          return jsonResponse(200, { change })
+          const body = await snapshotRead(
+            snapshots,
+            resolved.workspace,
+            snapshotKey('change', name, archived),
+            params.get('fresh') === '1',
+            async () => ({ change: await readWorkspaceChange(resolved.workspace, name, archived) }),
+          )
+          return jsonResponse(200, body)
         } catch (error) {
           return readErrorResponse(error, 'The change could not be read.')
         }
@@ -451,17 +566,23 @@ function registerRoutes(ctx: Context): void {
       async fetch(request) {
         const resolved = sessionWorkspace(services, request)
         if ('response' in resolved) return resolved.response
-        const id = new URL(request.url).searchParams.get('id')
+        const params = new URL(request.url).searchParams
+        const id = params.get('id')
         if (id === '') {
           return jsonResponse(400, { error: 'A capability id is required.' })
         }
         try {
-          if (id === null) {
-            const capabilities = await listWorkspaceCapabilityRows(resolved.workspace)
-            return jsonResponse(200, { capabilities })
-          }
-          const capability = await readWorkspaceCapability(resolved.workspace, id)
-          return jsonResponse(200, { capability })
+          const body = await snapshotRead(
+            snapshots,
+            resolved.workspace,
+            snapshotKey(id === null ? 'capabilities' : 'capability', id ?? '', false),
+            params.get('fresh') === '1',
+            async (): Promise<Record<string, unknown>> =>
+              id === null
+                ? { capabilities: await listWorkspaceCapabilityRows(resolved.workspace) }
+                : { capability: await readWorkspaceCapability(resolved.workspace, id) },
+          )
+          return jsonResponse(200, body)
         } catch (error) {
           return readErrorResponse(error, 'The capability could not be read.')
         }
@@ -531,6 +652,8 @@ function registerRoutes(ctx: Context): void {
             error: boundedReason(error instanceof Error ? error.message : String(error)),
           })
         }
+        // The change must never show in both segments: the next read is fresh.
+        clearWorkspaceSnapshots(snapshots, resolved.workspace)
         // The CLI renames the directory `<date>-<name>`; report the newly added
         // row so the client can open the real archived tab. A failed confirmation
         // read, or no identifiable new row, succeeds without an address: a

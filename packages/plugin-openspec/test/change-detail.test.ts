@@ -25,6 +25,8 @@ import {
   CHANGE_DETAIL_ROUTE,
   CHANGES_ROUTE,
   registerChangeRoute,
+  SNAPSHOT_MAX_ENTRIES,
+  SNAPSHOT_TTL_MS,
   SPECS_ROUTE,
 } from '../src/host/index.ts'
 
@@ -732,6 +734,55 @@ describe('active change detail', () => {
     expect(archived.archived).toBe(true)
     expect(archived.summary).toBe('Archived work.')
     expect(archived.deltas[0]?.requirements[0]?.name).toBe('Archived')
+  })
+
+  it('falls back to tasks.md when the status read fails', async () => {
+    const cwd = workspace()
+    writeChange(cwd, 'add-auth', {
+      proposal: '# Why\n\nActive.\n',
+      tasks: '- [x] one\n- [ ] two\n',
+    })
+    autoCli((args) => {
+      const command = commandOf(args)
+      if (command[0] === 'list' && command[1] === '--all') {
+        return {
+          stdout: listOutput(cwd, [
+            { name: 'add-auth', completedTasks: 1, totalTasks: 2, status: 'in-progress' },
+          ]),
+        }
+      }
+      if (command[0] === 'status') {
+        return { stdout: '', code: 1, stderr: 'status unavailable' }
+      }
+      if (command[0] === 'show') return { stdout: changeShowOutput(cwd, []) }
+      return undefined
+    })
+    const change = await readWorkspaceChange(cwd, 'add-auth')
+    expect(change.taskFiles.map((file) => file.path)).toEqual([
+      'openspec/changes/add-auth/tasks.md',
+    ])
+    expect(change.taskFiles[0]?.body).toContain('- [ ] two')
+  })
+
+  it('fails the read when the structured show command fails', async () => {
+    const cwd = workspace()
+    writeChange(cwd, 'add-auth', { proposal: '# Why\n\nActive.\n' })
+    autoCli((args) => {
+      const command = commandOf(args)
+      if (command[0] === 'list' && command[1] === '--all') {
+        return {
+          stdout: listOutput(cwd, [
+            { name: 'add-auth', completedTasks: 0, totalTasks: 0, status: 'no-tasks' },
+          ]),
+        }
+      }
+      if (command[0] === 'status') return { stdout: statusOutput(cwd, 'add-auth', []) }
+      if (command[0] === 'show') return { stdout: '', code: 1, stderr: 'show unavailable' }
+      return undefined
+    })
+    await expect(readWorkspaceChange(cwd, 'add-auth')).rejects.toThrow(
+      '`openspec show --type change` failed: show unavailable',
+    )
   })
 })
 
@@ -1690,6 +1741,22 @@ function serveDetail(
   })
 }
 
+/** Every spawned CLI command, in spawn order. */
+function spawnedCommands(): string[][] {
+  return spawnMock.mock.calls.map((call) => commandOf(call[1] as readonly string[]))
+}
+
+/** Collect one fresh child per `spawn` call, so concurrent calls stay separate. */
+function spawnQueue(): FakeChild[] {
+  const children: FakeChild[] = []
+  spawnMock.mockImplementation(() => {
+    const child = new FakeChild()
+    children.push(child)
+    return child
+  })
+  return children
+}
+
 describe('openspec read routes', () => {
   it('registers the three exact GET routes and the archive POST on the desktop shell carrier', () => {
     const harness = routeHarness(new Map())
@@ -1850,6 +1917,146 @@ describe('openspec read routes', () => {
       change: { archived: boolean; summary: string }
     }
     expect(archivedBody.change).toMatchObject({ archived: true, summary: 'Archived content.' })
+
+    // A warm read keeps the family in the key: the archived body never answers
+    // the active view and vice versa.
+    const activeWarm = await harness.request(CHANGE_DETAIL_ROUTE, '?session=s1&name=add-auth')
+    expect(activeWarm.status).toBe(200)
+    expect(await activeWarm.json()).toEqual(activeBody)
+    const archivedWarm = await harness.request(
+      CHANGE_DETAIL_ROUTE,
+      '?session=s1&archived=1&name=add-auth',
+    )
+    expect(archivedWarm.status).toBe(200)
+    expect(await archivedWarm.json()).toEqual(archivedBody)
+  })
+
+  it('answers a warm read from the snapshot and a forced fresh read from the readers', async () => {
+    const cwd = workspace()
+    writeChange(cwd, 'add-auth', { proposal: '# Why\n\nActive.\n' })
+    const harness = routeHarness(new Map([['s1', cwd]]))
+    serveDetail(cwd, {
+      rows: [{ name: 'add-auth', completedTasks: 0, totalTasks: 1, status: 'in-progress' }],
+    })
+    const first = await harness.request(CHANGES_ROUTE, '?session=s1')
+    expect(first.status).toBe(200)
+    const firstBody = await first.json()
+    expect(spawnedCommands()).toEqual([
+      ['list', '--all', '--json'],
+      ['list', '--specs', '--json'],
+    ])
+
+    const warm = await harness.request(CHANGES_ROUTE, '?session=s1')
+    expect(warm.status).toBe(200)
+    expect(await warm.json()).toEqual(firstBody)
+    // The stored value answered again without running a reader.
+    expect(spawnedCommands()).toHaveLength(2)
+
+    const forced = await harness.request(CHANGES_ROUTE, '?session=s1&fresh=1')
+    expect(forced.status).toBe(200)
+    expect(await forced.json()).toEqual(firstBody)
+    expect(spawnedCommands()).toHaveLength(4)
+  })
+
+  it('does not store a failed read', async () => {
+    const cwd = workspace()
+    const harness = routeHarness(new Map([['s1', cwd]]))
+    let failing = true
+    autoCli((args) => {
+      if (failing) return { stdout: '', code: 1, stderr: 'the CLI is unavailable' }
+      const command = commandOf(args)
+      if (command[0] === 'list' && command[1] === '--all') return { stdout: listOutput(cwd, []) }
+      if (command[0] === 'list' && command[1] === '--specs') return { stdout: specsOutput(cwd, []) }
+      return undefined
+    })
+    const failed = await harness.request(CHANGES_ROUTE, '?session=s1')
+    expect(failed.status).toBe(500)
+    await expect(failed.json()).resolves.toEqual({
+      error: '`openspec list --all` failed: the CLI is unavailable',
+    })
+
+    failing = false
+    const read = await harness.request(CHANGES_ROUTE, '?session=s1')
+    expect(read.status).toBe(200)
+    expect(spawnMock).toHaveBeenCalledTimes(4)
+  })
+
+  it('expires a stored read after the snapshot window', async () => {
+    vi.useFakeTimers()
+    try {
+      const cwd = workspace()
+      const harness = routeHarness(new Map([['s1', cwd]]))
+      serveDetail(cwd, { rows: [] })
+      const first = await harness.request(CHANGES_ROUTE, '?session=s1')
+      expect(first.status).toBe(200)
+      await first.json()
+      expect(spawnMock).toHaveBeenCalledTimes(2)
+
+      vi.advanceTimersByTime(SNAPSHOT_TTL_MS)
+      const expired = await harness.request(CHANGES_ROUTE, '?session=s1')
+      expect(expired.status).toBe(200)
+      await expired.json()
+      expect(spawnMock).toHaveBeenCalledTimes(4)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('joins a concurrent read instead of starting a second one', async () => {
+    const cwd = workspace()
+    writeChange(cwd, 'add-auth', { proposal: '# Why\n\nActive.\n' })
+    const harness = routeHarness(new Map([['s1', cwd]]))
+    const children = spawnQueue()
+    const first = harness.request(CHANGES_ROUTE, '?session=s1')
+    const second = harness.request(CHANGES_ROUTE, '?session=s1')
+    expect(children).toHaveLength(2)
+    const list = children[0]
+    const specs = children[1]
+    if (list === undefined || specs === undefined) throw new Error('the CLI was not spawned twice')
+
+    complete(
+      list,
+      0,
+      listOutput(cwd, [
+        { name: 'add-auth', completedTasks: 0, totalTasks: 1, status: 'in-progress' },
+      ]),
+    )
+    complete(specs, 0, specsOutput(cwd, []))
+    const [firstResponse, secondResponse] = await Promise.all([first, second])
+    expect(firstResponse.status).toBe(200)
+    expect(secondResponse.status).toBe(200)
+    expect(await firstResponse.json()).toEqual(await secondResponse.json())
+  })
+
+  it('evicts the oldest stored read past the per-workspace entry limit', async () => {
+    const cwd = workspace()
+    const ids = Array.from(
+      { length: SNAPSHOT_MAX_ENTRIES + 1 },
+      (_, index) => `cap-${String(index)}`,
+    )
+    for (const id of ids) writeSpec(cwd, id, `# ${id}\n`)
+    const harness = routeHarness(new Map([['s1', cwd]]))
+    serveDetail(cwd, {
+      rows: [],
+      capabilities: ids.map((id) => ({ id, requirementCount: 1 })),
+      spec: { overview: 'Overview.', requirements: [] },
+    })
+    for (const id of ids) {
+      const response = await harness.request(SPECS_ROUTE, `?session=s1&id=${id}`)
+      expect(response.status).toBe(200)
+      await response.json()
+    }
+    const reads = spawnMock.mock.calls.length
+
+    const newest = await harness.request(SPECS_ROUTE, `?session=s1&id=${ids.at(-1) ?? ''}`)
+    expect(newest.status).toBe(200)
+    await newest.json()
+    expect(spawnMock.mock.calls.length).toBe(reads)
+
+    const oldest = await harness.request(SPECS_ROUTE, `?session=s1&id=${ids[0] ?? ''}`)
+    expect(oldest.status).toBe(200)
+    await oldest.json()
+    expect(spawnMock.mock.calls.length).toBe(reads + 3)
   })
 
   it('serves the capability inventory with purpose and provenance', async () => {
@@ -1928,12 +2135,18 @@ describe('openspec read routes', () => {
     const change = await harness.request(CHANGE_DETAIL_ROUTE, '?session=s1&name=add-auth')
     expect(change.status).toBe(400)
     await expect(change.json()).resolves.toEqual({ error: unreportedChangeMessage('add-auth') })
+    // Only the family list ran; no named show or status call reached the CLI.
+    expect(spawnedCommands()).toEqual([['list', '--all', '--json']])
 
     const capability = await harness.request(SPECS_ROUTE, '?session=s1&id=missing')
     expect(capability.status).toBe(400)
     await expect(capability.json()).resolves.toEqual({
       error: unreportedCapabilityMessage('missing'),
     })
+    expect(spawnedCommands()).toEqual([
+      ['list', '--all', '--json'],
+      ['list', '--specs', '--json'],
+    ])
   })
 
   it('returns the CLI failure as a readable 500 cause', async () => {

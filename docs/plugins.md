@@ -1076,6 +1076,17 @@ unavailable, rows and details render without commit facts and no error is shown.
 library is consumed as a host-provided external module, and a host without the right-sidebar services
 registers no panel and keeps the picker and the six skills.
 
+A repeated read of the same view is answered from a short-lived per-workspace snapshot: a successful
+response younger than five seconds, at most 32 entries per workspace, is served without running the
+CLI, a concurrent read joins the in-flight read, and only a successful response is stored. The client
+paints the rows it last read for a view before the new read lands, marked with the existing refreshing
+indicator; the new read always follows and replaces the paint, including with the Host's error state
+when it fails, and a view with no successful read yet shows the loading line as before. The mount read
+and a segment return reuse the snapshot; the first file observation, a later watched change, the
+native refresh, the hidden-to-visible read, the post-archive read, the review-settled read, and `Retry`
+pass `fresh=1`, so a file change is never hidden by the window, and a completed archive drops the
+workspace's stored responses.
+
 The `Changes` segment also follows its rows while it is open: for every active row it watches the
 proposal, design, tasks and delta spec files through the same host file observation, and a version
 bump schedules exactly one list re-read 300 ms after the last change, so task counts, artifact kinds

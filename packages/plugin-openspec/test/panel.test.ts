@@ -134,6 +134,7 @@ import {
   changeAddress,
   changeListWatchAddresses,
   changeProgress,
+  clearReads,
   type Delta,
   decodeLiveReviewEntries,
   decodeReview,
@@ -1040,6 +1041,8 @@ function capabilityViewProps(overrides: Partial<CapabilityViewProps> = {}): Capa
 }
 
 afterEach(() => {
+  // One shared seed map per page load; a test starts with nothing to paint.
+  clearReads()
   vi.useRealTimers()
   vi.unstubAllGlobals()
   vi.restoreAllMocks()
@@ -2713,6 +2716,224 @@ describe('OpenSpec root view', () => {
     body.render()
     expect(viewProps(body.tree, RootView).segment).toBe('specs')
     body.destroy()
+  })
+})
+
+describe('OpenSpec panel snapshot paint', () => {
+  interface Deferred<T> {
+    readonly promise: Promise<T>
+    resolve(value: T): void
+  }
+
+  function deferred<T>(): Deferred<T> {
+    let resolve: (value: T) => void = () => {}
+    const promise = new Promise<T>((done) => {
+      resolve = done
+    })
+    return {
+      promise,
+      resolve(value) {
+        resolve(value)
+      },
+    }
+  }
+
+  it('paints the last successful read before the new read lands and replaces it after', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => response({ change: FULL })),
+    )
+    await requestChange('s1', 'add-auth')
+    const pending = deferred<Response>()
+    let calls = 0
+    const fetchMock = vi.fn((_url: string) => {
+      calls += 1
+      return calls === 1 ? pending.promise : Promise.resolve(response({ change: LATER }))
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const tab = fakeTab(changeAddress('add-auth'))
+    const body = mount(ChangeBody as never, changeProps({ tab: tab.tab }) as never)
+    body.render()
+
+    // The seed paints the previous rows with the refreshing flag while the read runs.
+    const painted = viewProps(body.tree, ChangeView)
+    expect(painted.refreshing).toBe(true)
+    expect((painted.change as ChangeDetail).completedTasks).toBe(4)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+
+    pending.resolve(response({ change: COMPLETE }))
+    await settle()
+    body.render()
+    const replaced = viewProps(body.tree, ChangeView)
+    expect(replaced.refreshing).toBe(false)
+    expect((replaced.change as ChangeDetail).completedTasks).toBe(12)
+
+    // The native refresh bypasses the Host snapshot and replaces the shown row.
+    tab.commands[0]?.refresh?.()
+    expect(String(fetchMock.mock.calls.at(-1)?.[0])).toContain('fresh=1')
+    await settle()
+    body.render()
+    expect((viewProps(body.tree, ChangeView).change as ChangeDetail).completedTasks).toBe(5)
+    body.destroy()
+  })
+
+  it('shows the loading line when the page load has no successful read yet', async () => {
+    const pending = deferred<Response>()
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(() => pending.promise),
+    )
+    const body = mount(ChangeBody as never, changeProps() as never)
+    body.render()
+    expect(textOf(body.tree)).toContain('Loading…')
+    expect(nodes(body.tree).some((node) => node.type === ChangeView)).toBe(false)
+
+    pending.resolve(response({ change: FULL }))
+    await settle()
+    body.render()
+    expect(textOf(body.tree)).not.toContain('Loading…')
+    expect(viewProps(body.tree, ChangeView).change).toMatchObject({ completedTasks: 4 })
+    body.destroy()
+  })
+
+  it('replaces the paint with the error state when the read fails', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => response({ change: FULL })),
+    )
+    await requestChange('s1', 'add-auth')
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => response({ error: MISSING_CLI_MESSAGE }, false)),
+    )
+    const body = mount(ChangeBody as never, changeProps() as never)
+    body.render()
+    await settle()
+    body.render()
+    expect(textOf(body.tree)).toContain(MISSING_CLI_MESSAGE)
+    expect(nodes(body.tree).some((node) => node.type === ChangeView)).toBe(false)
+    expect(buttonByText(body.tree, 'Retry')).toBeDefined()
+    body.destroy()
+  })
+
+  it('sends fresh=1 for the first reconcile and a later file change', async () => {
+    vi.useFakeTimers()
+    try {
+      const activeRow = row('add-auth', 'in-progress', 1, 2, EMPTY_PRESENCE, {
+        deltaCapabilities: ['auth'],
+      })
+      const fetchMock = vi.fn(async (_url: string) => response(listOf([activeRow])))
+      vi.stubGlobal('fetch', fetchMock)
+      const listUrls = (): string[] =>
+        fetchMock.mock.calls.map(([url]) => String(url)).filter((url) => url.includes(CHANGES_PATH))
+      const body = mount(RootBody as never, rootBodyProps() as never)
+      body.render()
+      await settle()
+      body.render()
+
+      const observation = nodes(body.tree).find((node) => node.type === ChangeListObservation)
+      if (observation === undefined) throw new Error('change-list observation missing')
+      const mounted = mount(ChangeListObservation as never, observation.props as never)
+      mounted.render()
+      const versions: Record<string, string> = {}
+      const useResource = (address: string): ResourceFacts => ({
+        status: 'live',
+        value: { version: versions[address] ?? 'v1' },
+      })
+      const watches = new Map<string, Mounted<never>>()
+      const sync = (): void => {
+        for (const element of nodes(mounted.tree).filter((node) => node.type === FileWatch)) {
+          const address = element.props.address as string
+          const props = { ...element.props, useResource }
+          const existing = watches.get(address)
+          if (existing === undefined) {
+            const created = mount(FileWatch as never, props as never)
+            created.render()
+            watches.set(address, created)
+          } else {
+            existing.render(props as never)
+          }
+        }
+      }
+      sync()
+      // The mount read is snapshot-allowed; the first observation reconcile is not.
+      expect(listUrls()).toHaveLength(1)
+      expect(listUrls()[0]).not.toContain('fresh=1')
+      vi.advanceTimersByTime(300)
+      await settle()
+      body.render()
+      expect(listUrls()).toHaveLength(2)
+      expect(listUrls()[1]).toContain('fresh=1')
+
+      // One later version bump schedules one fresh read.
+      const tasksAddress = fileAddress('s1', 'openspec/changes/add-auth/tasks.md')
+      versions[tasksAddress] = 'v2'
+      const current = nodes(body.tree).find((node) => node.type === ChangeListObservation)
+      if (current === undefined) throw new Error('change-list observation missing')
+      mounted.render(current.props as never)
+      sync()
+      vi.advanceTimersByTime(300)
+      await settle()
+      body.render()
+      expect(listUrls()).toHaveLength(3)
+      expect(listUrls()[2]).toContain('fresh=1')
+      for (const watch of watches.values()) watch.destroy()
+      mounted.destroy()
+      body.destroy()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('sends fresh=1 for the review-settled re-read', async () => {
+    vi.useFakeTimers()
+    try {
+      const liveEntry = {
+        session: 's1',
+        runId: 'run-settle',
+        change: 'add-auth',
+        definition: 'spec-review',
+        unit: 'spec',
+        state: 'live',
+        attempt: 1,
+        since: '2026-11-19T10:00:00.000Z',
+      }
+      const activeRow = row('add-auth', 'in-progress', 1, 2, EMPTY_PRESENCE)
+      let live: unknown[] = [liveEntry]
+      const fetchMock = vi.fn(async (url: string) =>
+        String(url).includes('reviews/live')
+          ? response({ live })
+          : response({
+              changes: [activeRow],
+              archived: [],
+              counts: { active: 1, archived: 0, capabilities: 0 },
+              reviewAvailable: true,
+            }),
+      )
+      vi.stubGlobal('fetch', fetchMock)
+      const listUrls = (): string[] =>
+        fetchMock.mock.calls.map(([url]) => String(url)).filter((url) => url.includes(CHANGES_PATH))
+      const body = mount(RootBody as never, rootBodyProps() as never)
+      body.render()
+      await settle()
+      body.render()
+      await settle()
+      body.render()
+      expect(listUrls()).toHaveLength(1)
+
+      live = []
+      vi.advanceTimersByTime(4000)
+      await settle()
+      expect(listUrls()).toHaveLength(1)
+      vi.advanceTimersByTime(300)
+      await settle()
+      body.render()
+      expect(listUrls()).toHaveLength(2)
+      expect(listUrls()[1]).toContain('fresh=1')
+      body.destroy()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })
 
