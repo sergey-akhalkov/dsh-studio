@@ -497,9 +497,7 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
       (displayFacts.checkout.locked ?? '') === (deepFacts.checkout.locked ?? '') &&
       (displayFacts.checkout.prunable ?? '') === (deepFacts.checkout.prunable ?? '') &&
       displayFacts.contains.length === deepFacts.contains.length &&
-      displayFacts.contains.every((path, index) =>
-        samePath(path, deepFacts.contains[index] ?? ''),
-      )
+      displayFacts.contains.every((path, index) => samePath(path, deepFacts.contains[index] ?? ''))
     )
   }
 
