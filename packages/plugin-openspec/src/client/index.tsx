@@ -62,6 +62,7 @@ import {
   isComplete,
   isoDate,
   LOADING,
+  lastReadFor,
   matchesQuery,
   OPENSPEC_ID,
   OPENSPEC_KIND,
@@ -587,25 +588,33 @@ export function OpenSpecTab(props: TabBodyProps): ReactNode {
 /**
  * A panel read that keeps its latest request when refresh runs repeatedly.
  *
- * A re-read leaves the last ready value on screen and flags `refreshing`, so a
- * file-watch or tab refresh updates the shown content instead of replacing it
- * with the loading line; only a read with nothing to show renders that line.
+ * A seeded read paints the value this page load last read for the same view and
+ * starts with `refreshing` set while its own read runs. A re-read leaves the
+ * last ready value on screen and flags `refreshing` too, so a file-watch or tab
+ * refresh updates the shown content instead of replacing it with the loading
+ * line; only a read with nothing to show renders that line. A `fresh` reload
+ * asks the Host to bypass its snapshot.
  */
-function useRead<T>(read: () => Promise<T>): {
+function useRead<T>(
+  read: (fresh: boolean) => Promise<T>,
+  seed?: T,
+): {
   state: ReadState<T>
   refreshing: boolean
-  reload: () => void
+  reload: (fresh?: boolean) => void
 } {
-  const [state, setState] = useState<ReadState<T>>(LOADING)
-  const [refreshing, setRefreshing] = useState(false)
+  const [state, setState] = useState<ReadState<T>>(
+    seed === undefined ? LOADING : { phase: 'ready', value: seed },
+  )
+  const [refreshing, setRefreshing] = useState(seed !== undefined)
   const sequence = useRef(0)
-  const reload = (): void => {
+  const reload = (fresh = false): void => {
     const current = sequence.current + 1
     sequence.current = current
     // Nothing shown yet (or a failure to retry): show the loading line again.
     if (state.phase === 'ready') setRefreshing(true)
     else setState(LOADING)
-    read().then(
+    read(fresh).then(
       (value) => {
         if (sequence.current !== current) return
         setState({ phase: 'ready', value })
@@ -925,14 +934,20 @@ export function RootBody(props: RootBodyProps): ReactNode {
   const [specOrder, setSpecOrder] = useState<SpecOrder>('newest')
   const [specQuery, setSpecQuery] = useState('')
   const [archiveQuery, setArchiveQuery] = useState('')
-  const changes = useRead<ChangeListResponse>(() => requestChangeList(sessionId))
-  const capabilities = useRead<CapabilitySummary[]>(() => requestCapabilities(sessionId))
+  const changes = useRead<ChangeListResponse>(
+    (fresh) => requestChangeList(sessionId, fresh),
+    lastReadFor<ChangeListResponse>(sessionId, 'changes'),
+  )
+  const capabilities = useRead<CapabilitySummary[]>(
+    (fresh) => requestCapabilities(sessionId, fresh),
+    lastReadFor<CapabilitySummary[]>(sessionId, 'specs'),
+  )
   // The live reviews ride a separate route so the CLI-backed list is never
   // polled; a settled verdict triggers one debounced list re-read below. The
   // host's `reviewAvailable` flag enables the poll independently of the static
   // summaries (a failed summary still leaves the live route usable); an older
   // host is recognized by any active row carrying the review field.
-  const settleReload = useLiveReload(() => changes.reload())
+  const settleReload = useLiveReload(() => changes.reload(true))
   const enginePresent =
     changes.state.phase === 'ready' &&
     (changes.state.value.reviewAvailable === true ||
@@ -951,9 +966,9 @@ export function RootBody(props: RootBodyProps): ReactNode {
   if (changes.state.phase === 'ready') knownRows.current = changes.state.value.changes
   const useResource = props.useResource ?? noResource
   const started = useRef({ specs: false })
-  const loadSpecs = (): void => {
+  const loadSpecs = (fresh = false): void => {
     started.current.specs = true
-    capabilities.reload()
+    capabilities.reload(fresh)
   }
   useEffect(() => {
     // Remember the resolved segment too, so an explicit Specs address survives
@@ -965,8 +980,8 @@ export function RootBody(props: RootBodyProps): ReactNode {
     // The initial segment is fixed for the tab's lifetime.
   }, [])
   useTabRefresh(tab, () => {
-    if (segment === 'specs') capabilities.reload()
-    else changes.reload()
+    if (segment === 'specs') capabilities.reload(true)
+    else changes.reload(true)
   })
   const choose = (next: RootSegment): void => {
     setSegment(next)
@@ -986,10 +1001,10 @@ export function RootBody(props: RootBodyProps): ReactNode {
     setArchiveState({ name, busy: true })
     archiveChange(sessionId, name, open).then(
       () => {
-        // Clear busy so the next card's action is not blocked; the re-read moves
-        // the row into Archive.
+        // Clear busy so the next card's action is not blocked; the fresh
+        // re-read moves the row into Archive.
         setArchiveState({ busy: false })
-        changes.reload()
+        changes.reload(true)
       },
       (error: unknown) =>
         setArchiveState({
@@ -1006,7 +1021,7 @@ export function RootBody(props: RootBodyProps): ReactNode {
           sessionId={sessionId}
           rows={knownRows.current}
           useResource={useResource}
-          reload={changes.reload}
+          reload={() => changes.reload(true)}
         />
       ) : null}
       <RootView
@@ -1024,8 +1039,8 @@ export function RootBody(props: RootBodyProps): ReactNode {
         specOrder={specOrder}
         onSpecOrder={setSpecOrder}
         onRetry={() => {
-          if (segment === 'specs') loadSpecs()
-          else changes.reload()
+          if (segment === 'specs') loadSpecs(true)
+          else changes.reload(true)
         }}
         onOpenChange={(name, archived) =>
           open(archived ? archivedChangeAddress(name) : changeAddress(name))
@@ -1058,7 +1073,10 @@ interface ChangeBodyProps extends DraftAndOpen {
 export function ChangeBody(props: ChangeBodyProps): ReactNode {
   const { tab, name, sessionId, t, draft } = props
   const archived = props.archived === true
-  const read = useRead<ChangeDetail>(() => requestChange(sessionId, name, archived))
+  const read = useRead<ChangeDetail>(
+    (fresh) => requestChange(sessionId, name, archived, fresh),
+    lastReadFor<ChangeDetail>(sessionId, 'change', name, archived),
+  )
   const [artifact, setArtifact] = useState<ArtifactKind | undefined>(props.initialArtifact)
   const [delta, setDelta] = useState<string | undefined>(undefined)
   const [requirementQuery, setRequirementQuery] = useState('')
@@ -1084,8 +1102,8 @@ export function ChangeBody(props: ChangeBodyProps): ReactNode {
     read.reload()
     // The change name and family are fixed for the tab's lifetime.
   }, [])
-  useTabRefresh(tab, read.reload)
-  const notify = useLiveReload(read.reload)
+  useTabRefresh(tab, () => read.reload(true))
+  const notify = useLiveReload(() => read.reload(true))
   const observation = useObservation(notify)
   const labels = useMarkdownLabels(t)
   // Keep every delta ever reported for this body's lifetime: a response that
@@ -1112,25 +1130,30 @@ export function ChangeBody(props: ChangeBodyProps): ReactNode {
           change={observation.change}
         />
       ))}
-      {readContent(read.state, t, read.reload, (change) => (
-        <ChangeView
-          change={change}
-          refreshing={read.refreshing}
-          artifact={artifact ?? initialArtifact(change)}
-          delta={delta ?? capabilityList(change)[0]}
-          requirementQuery={requirementQuery}
-          t={t}
-          labels={labels}
-          onArtifact={setArtifact}
-          onDelta={setDelta}
-          onRequirementQuery={setRequirementQuery}
-          onApply={() => draft(applyDraft(change.name))}
-          onArchive={archive}
-          archiving={archiveState.busy}
-          {...(archiveState.reason === undefined ? {} : { archiveReason: archiveState.reason })}
-          onOpenCapability={(id) => props.open(capabilityAddress(id))}
-        />
-      ))}
+      {readContent(
+        read.state,
+        t,
+        () => read.reload(true),
+        (change) => (
+          <ChangeView
+            change={change}
+            refreshing={read.refreshing}
+            artifact={artifact ?? initialArtifact(change)}
+            delta={delta ?? capabilityList(change)[0]}
+            requirementQuery={requirementQuery}
+            t={t}
+            labels={labels}
+            onArtifact={setArtifact}
+            onDelta={setDelta}
+            onRequirementQuery={setRequirementQuery}
+            onApply={() => draft(applyDraft(change.name))}
+            onArchive={archive}
+            archiving={archiveState.busy}
+            {...(archiveState.reason === undefined ? {} : { archiveReason: archiveState.reason })}
+            onOpenCapability={(id) => props.open(capabilityAddress(id))}
+          />
+        ),
+      )}
     </>
   )
 }
@@ -1147,15 +1170,18 @@ interface CapabilityBodyProps {
 /** Capability container: one read of the accepted spec and its history. */
 export function CapabilityBody(props: CapabilityBodyProps): ReactNode {
   const { tab, id, sessionId, t, open } = props
-  const read = useRead<CapabilityDetail>(() => requestCapability(sessionId, id))
+  const read = useRead<CapabilityDetail>(
+    (fresh) => requestCapability(sessionId, id, fresh),
+    lastReadFor<CapabilityDetail>(sessionId, 'capability', id),
+  )
   const [section, setSection] = useState<'requirements' | 'history'>('requirements')
   const [requirementQuery, setRequirementQuery] = useState('')
   useEffect(() => {
     read.reload()
     // The capability id is fixed for the tab's lifetime.
   }, [])
-  useTabRefresh(tab, read.reload)
-  const notify = useLiveReload(read.reload)
+  useTabRefresh(tab, () => read.reload(true))
+  const notify = useLiveReload(() => read.reload(true))
   const observation = useObservation(notify)
   const labels = useMarkdownLabels(t)
   const address = fileAddress(sessionId, capabilitySpecPath(id))
@@ -1169,19 +1195,24 @@ export function CapabilityBody(props: CapabilityBodyProps): ReactNode {
         settle={observation.settle}
         change={observation.change}
       />
-      {readContent(read.state, t, read.reload, (capability) => (
-        <CapabilityView
-          capability={capability}
-          refreshing={read.refreshing}
-          requirementQuery={requirementQuery}
-          t={t}
-          labels={labels}
-          section={section}
-          onSection={setSection}
-          onRequirementQuery={setRequirementQuery}
-          onOpenArchived={(name) => open(archivedChangeAddress(name))}
-        />
-      ))}
+      {readContent(
+        read.state,
+        t,
+        () => read.reload(true),
+        (capability) => (
+          <CapabilityView
+            capability={capability}
+            refreshing={read.refreshing}
+            requirementQuery={requirementQuery}
+            t={t}
+            labels={labels}
+            section={section}
+            onSection={setSection}
+            onRequirementQuery={setRequirementQuery}
+            onOpenArchived={(name) => open(archivedChangeAddress(name))}
+          />
+        ),
+      )}
     </>
   )
 }

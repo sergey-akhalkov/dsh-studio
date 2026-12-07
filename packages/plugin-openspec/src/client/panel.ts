@@ -1311,11 +1311,43 @@ function decodeCapabilityDetail(value: unknown): CapabilityDetail | undefined {
   }
 }
 
+/** The view kinds a stored read is kept per. */
+export type ReadView = 'changes' | 'specs' | 'change' | 'capability'
+
+/**
+ * The last successful value this page load read, keyed by request identity. It
+ * paints a reopening panel before its new read lands; every open, refresh, and
+ * observed change still runs that read.
+ */
+const lastReads = new Map<string, unknown>()
+
+/** One request identity without the freshness parameter: session, view, item, family. */
+function readKey(sessionId: string, view: ReadView, item: string, archived: boolean): string {
+  return `${sessionId}\u0000${view}\u0000${item}\u0000${archived ? 'archived' : 'active'}`
+}
+
+/** The last successful value for a view in this page load, if any. */
+export function lastReadFor<T>(
+  sessionId: string,
+  view: ReadView,
+  item = '',
+  archived = false,
+): T | undefined {
+  return lastReads.get(readKey(sessionId, view, item, archived)) as T | undefined
+}
+
+/** Forget every painted value; one page load shares one seed map. */
+export function clearReads(): void {
+  lastReads.clear()
+}
+
 /**
  * One panel read. The Host returns `{ error }` for every failure, exactly like
  * the picker's change-list route, so the message reaches the panel unchanged.
+ * A successful value is remembered under its identity for the next paint.
  */
 async function request<T>(
+  key: string,
   path: string,
   failure: string,
   notUnderstood: string,
@@ -1334,13 +1366,18 @@ async function request<T>(
   const body: unknown = await response.json()
   const value = isRecord(body) ? decode(body) : undefined
   if (value === undefined) throw new Error(notUnderstood)
+  lastReads.set(key, value)
   return value
 }
 
 /** Read the workspace's active changes, archived changes, and header totals. */
-export async function requestChangeList(sessionId: string): Promise<ChangeListResponse> {
+export async function requestChangeList(
+  sessionId: string,
+  fresh = false,
+): Promise<ChangeListResponse> {
   return request(
-    `${CHANGES_PATH}?session=${encodeURIComponent(sessionId)}`,
+    readKey(sessionId, 'changes', '', false),
+    `${CHANGES_PATH}?session=${encodeURIComponent(sessionId)}${fresh ? '&fresh=1' : ''}`,
     'The OpenSpec change list request failed',
     'The OpenSpec change list response was not understood.',
     decodeChangeList,
@@ -1355,11 +1392,13 @@ export async function requestChange(
   sessionId: string,
   name: string,
   archived = false,
+  fresh = false,
 ): Promise<ChangeDetail> {
   return request(
+    readKey(sessionId, 'change', name, archived),
     `${CHANGE_PATH}?session=${encodeURIComponent(sessionId)}&name=${encodeURIComponent(name)}${
       archived ? '&archived=1' : ''
-    }`,
+    }${fresh ? '&fresh=1' : ''}`,
     'The OpenSpec change request failed',
     'The OpenSpec change response was not understood.',
     (body) => decodeChangeDetail(body.change),
@@ -1367,9 +1406,13 @@ export async function requestChange(
 }
 
 /** Read the workspace's capability inventory. */
-export async function requestCapabilities(sessionId: string): Promise<CapabilitySummary[]> {
+export async function requestCapabilities(
+  sessionId: string,
+  fresh = false,
+): Promise<CapabilitySummary[]> {
   return request(
-    `${SPECS_PATH}?session=${encodeURIComponent(sessionId)}`,
+    readKey(sessionId, 'specs', '', false),
+    `${SPECS_PATH}?session=${encodeURIComponent(sessionId)}${fresh ? '&fresh=1' : ''}`,
     'The OpenSpec capability list request failed',
     'The OpenSpec capability list response was not understood.',
     (body) => decodeCapabilityRows(body.capabilities),
@@ -1377,9 +1420,16 @@ export async function requestCapabilities(sessionId: string): Promise<Capability
 }
 
 /** Read one accepted capability spec. */
-export async function requestCapability(sessionId: string, id: string): Promise<CapabilityDetail> {
+export async function requestCapability(
+  sessionId: string,
+  id: string,
+  fresh = false,
+): Promise<CapabilityDetail> {
   return request(
-    `${SPECS_PATH}?session=${encodeURIComponent(sessionId)}&id=${encodeURIComponent(id)}`,
+    readKey(sessionId, 'capability', id, false),
+    `${SPECS_PATH}?session=${encodeURIComponent(sessionId)}&id=${encodeURIComponent(id)}${
+      fresh ? '&fresh=1' : ''
+    }`,
     'The OpenSpec capability request failed',
     'The OpenSpec capability response was not understood.',
     (body) => decodeCapabilityDetail(body.capability),

@@ -26,13 +26,13 @@
 
 ## 3. Client paint — `packages/plugin-openspec/src/client/panel.ts`, `src/client/index.tsx`
 
-- [ ] 3.1 Keep the last successful response per request identity without any freshness parameter
+- [x] 3.1 Keep the last successful response per request identity without any freshness parameter
       (session, view, item, archived) and seed `useRead`; a seeded read renders ready rows with the
       refreshing flag. The loading line still shows when no snapshot exists for the view.
-- [ ] 3.2 Send `fresh=1` for the first observation reconcile, a later watched file change, the native
+- [x] 3.2 Send `fresh=1` for the first observation reconcile, a later watched file change, the native
       refresh, the hidden-to-visible read, the post-archive read, the review-settled read, and
       Retry; the mount read and a segment return stay snapshot-allowed.
-- [ ] 3.3 Test in `packages/plugin-openspec/test/panel.test.ts`: a seeded paint renders before the
+- [x] 3.3 Test in `packages/plugin-openspec/test/panel.test.ts`: a seeded paint renders before the
       read resolves, the first reconcile and a file change force a fresh read, a review settlement
       forces a fresh read, a forced read replaces the painted row, and a failed read replaces the
       paint with the error state.
