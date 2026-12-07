@@ -38,6 +38,11 @@ export declare function defaultGitRunner(args: readonly string[], cwd: string, o
 /** Tuning for one repository read. */
 export interface GitOptions {
     readonly run?: GitRunner;
+    /**
+     * `display` skips the deep safety reads (flagged files, the submodule index,
+     * the ignored listing, the nested-checkout walk); `full` is the default.
+     */
+    readonly readDepth?: 'display' | 'full';
     /** Per-command timeout. A timeout is an incomplete read, never a clean one. */
     readonly timeoutMs?: number;
     /** Byte cap for one status read; reaching it marks the read truncated. */
@@ -88,6 +93,11 @@ export interface FlaggedFile {
 /** Everything one read learns about one linked checkout. */
 export interface WorktreeFacts {
     readonly checkout: CheckoutEntry;
+    /**
+     * The facts came from a full read. Only a full read proves removal safety; a
+     * display read leaves every deep fact unknown and is never planned as safe.
+     */
+    readonly deep: boolean;
     /**
      * Creation time in epoch milliseconds: a linked checkout's Git registration
      * time, else the checkout directory's birth time.

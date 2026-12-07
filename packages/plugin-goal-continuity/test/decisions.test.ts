@@ -6,6 +6,11 @@ import { BlockReviewHarness, noticeText } from './block-review-harness.js'
 /** One answer/assumption decision flow through the real review gate and tool. */
 function roundTurn(harness: BlockReviewHarness, round = 3): void {
   harness.turnStart()
+  goalRoundAt(harness, round)
+}
+
+/** Append one goal-round opener to the already open turn. */
+function goalRoundAt(harness: BlockReviewHarness, round: number): void {
   const goal = harness.goal
   if (goal === undefined) throw new Error('test goal missing')
   goal.roundsStarted = round
@@ -580,32 +585,28 @@ it('keeps duplicate protection when question review is disabled', async () => {
   }
 })
 
-it('allows one fresh re-ask after the question settled and never assumes it', async () => {
+it('allows one fresh re-ask only after the settled answer is no longer usable', async () => {
   const { harness, cleanup } = await BlockReviewHarness.create({ respond: () => operational() })
   try {
     roundTurn(harness)
     const first = await harness.question(ASK)
     expect(first.decision).toEqual({ kind: 'allow' })
-    harness.dispatchQuestion(first.callId, { pending: true, callId: first.callId })
-    const settled = await harness.checkpoint(
-      planWith([
-        {
-          id: 'stand-mode-context',
-          askCallId: first.callId,
-          kind: 'assumed',
-          option: DEFAULT_LABEL,
-          reversible: true,
-        },
-      ]),
-    )
+    harness.dispatchQuestion(first.callId, answered())
+    const settled = await harness.checkpoint(planWith([decision(first.callId)]))
     expect(settled.text).toContain('decisions: 1')
-    // The settled question's answer is no longer usable: one fresh ask is allowed.
+    // The answer settled in this turn is still usable: a same-turn re-ask is denied.
+    const current = await harness.question(ASK)
+    expect(current.decision).toMatchObject({ kind: 'deny' })
+    expect(JSON.stringify(current.decision)).toContain('GOAL_DECISION_ALREADY_ASKED')
+
+    // In the next turn the recorded answer is no longer usable: one fresh ask is allowed.
+    harness.turnStart(2)
     const reask = await harness.question(ASK)
     expect(reask.decision).toEqual({ kind: 'allow' })
     expect(reask.callId).not.toBe(first.callId)
     harness.dispatchQuestion(reask.callId, { pending: true, callId: reask.callId })
     // The fresh ask needs a human answer: it is not auto-assumed, and the
-    // superseded call's assumption does not carry into the checkpoint.
+    // superseded call's decision does not carry into the checkpoint.
     const pendingReask = await harness.checkpoint(planWith([]))
     expect(pendingReask.text).toContain('decisions: 0')
     // A second re-ask while the fresh one is open stays denied.
@@ -617,7 +618,7 @@ it('allows one fresh re-ask after the question settled and never assumes it', as
       planWith([decision(reask.callId, { option: OTHER_LABEL })]),
     )
     expect(answeredResult.text).toContain('decisions: 1')
-    const record = await harness.readCheckpoint(1)
+    const record = await harness.readCheckpoint(2)
     expect(record.decisions).toEqual([
       expect.objectContaining({
         id: 'stand-mode-context',
@@ -625,6 +626,35 @@ it('allows one fresh re-ask after the question settled and never assumes it', as
         kind: 'answered',
       }),
     ])
+  } finally {
+    await cleanup()
+  }
+})
+
+it('denies a re-ask while the original question stays answerable under an assumption', async () => {
+  const { harness, cleanup } = await BlockReviewHarness.create({ respond: () => operational() })
+  try {
+    roundTurn(harness)
+    const first = await harness.question(ASK)
+    harness.dispatchQuestion(first.callId, { pending: true, callId: first.callId })
+    const assumed = await harness.checkpoint(
+      planWith([
+        {
+          id: 'stand-mode-context',
+          askCallId: first.callId,
+          kind: 'assumed',
+          option: DEFAULT_LABEL,
+          reversible: true,
+        },
+      ]),
+    )
+    expect(assumed.text).toContain('decisions: 1')
+    // The pending question stays answerable late, so a fresh call would hide it.
+    harness.turnStart(2)
+    for (const reask of [await harness.question(ASK), await harness.question(ASK)]) {
+      expect(reask.decision).toMatchObject({ kind: 'deny' })
+      expect(JSON.stringify(reask.decision)).toContain('GOAL_DECISION_ALREADY_ASKED')
+    }
   } finally {
     await cleanup()
   }
@@ -1153,6 +1183,108 @@ describe('duplicate decision guard', () => {
       expect(second.decision).toMatchObject({ kind: 'deny' })
       // The identical evidence reuses the cached denial; the reservation was still released.
       expect(harness.startCalls).toHaveLength(1)
+    } finally {
+      await cleanup()
+    }
+  })
+})
+
+describe('section-2 decision contract', () => {
+  it('rejects a model-supplied answer revoked by a direct message before the checkpoint', async () => {
+    const { harness, cleanup } = await BlockReviewHarness.create({ respond: () => operational() })
+    try {
+      roundTurn(harness)
+      const call = await harness.question(ASK)
+      harness.dispatchQuestion(call.callId, answered())
+      // The answer arrived in this turn, then the user withdrew it: the close
+      // cannot catch this by order because the checkpoint records the new epoch.
+      harness.directMessage('Withdraw that choice; use the session context instead.')
+      await expect(harness.checkpoint(planWith([decision(call.callId)]))).rejects.toThrow(
+        /revoked/u,
+      )
+    } finally {
+      await cleanup()
+    }
+  })
+
+  it('keeps the re-ask marker after a refused fresh ask so its result is not assumed', async () => {
+    let reviews = 0
+    const { harness, cleanup } = await BlockReviewHarness.create(
+      {
+        respond: () => {
+          reviews += 1
+          if (reviews === 2) throw new Error('the reviewer is unavailable')
+          return operational()
+        },
+      },
+      { blockReview: { onReviewError: 'deny' } },
+    )
+    try {
+      roundTurn(harness)
+      const first = await harness.question(ASK)
+      harness.dispatchQuestion(first.callId, answered())
+      await harness.checkpoint(planWith([decision(first.callId)]))
+
+      // The settled answer is stale, so this fresh call is allowed; its review
+      // fails and the reservation is released.
+      harness.turnStart(2)
+      goalRoundAt(harness, 4)
+      const refused = await harness.question(ASK)
+      expect(refused.decision).toMatchObject({ kind: 'deny' })
+      expect(JSON.stringify(refused.decision)).toContain('review failed')
+
+      // The next call is still a re-ask: its pending result must wait for the human.
+      const reask = await harness.question(ASK)
+      expect(reask.decision).toEqual({ kind: 'allow' })
+      harness.dispatchQuestion(reask.callId, { pending: true, callId: reask.callId })
+      const pending = await harness.checkpoint(planWith([]))
+      expect(pending.text).toContain('decisions: 0')
+    } finally {
+      await cleanup()
+    }
+  })
+
+  it('merges the fresh answer of a re-ask from the journal without a model decision', async () => {
+    const { harness, cleanup } = await BlockReviewHarness.create({ respond: () => operational() })
+    try {
+      roundTurn(harness)
+      const first = await harness.question(ASK)
+      harness.dispatchQuestion(first.callId, answered())
+      await harness.checkpoint(planWith([decision(first.callId)]))
+
+      // An immediate answer on the fresh call.
+      harness.turnStart(2)
+      const immediate = await harness.question(ASK)
+      expect(immediate.decision).toEqual({ kind: 'allow' })
+      harness.dispatchQuestion(immediate.callId, answered())
+      const mergedImmediate = await harness.checkpoint(planWith([]))
+      expect(mergedImmediate.text).toContain('decisions: 1')
+
+      // A late reply to the next fresh call, with no model argument, merges once.
+      harness.turnStart(3)
+      const late = await harness.question(ASK)
+      expect(late.decision).toEqual({ kind: 'allow' })
+      harness.dispatchQuestion(late.callId, { pending: true, callId: late.callId })
+      harness.lateReply(late.callId, [{ id: 'stand-mode-context', selected: [OTHER_LABEL] }])
+      const mergedLate = await harness.checkpoint(planWith([]))
+      expect(mergedLate.text).toContain('decisions: 1')
+      expect((await harness.readCheckpoint(3)).decisions).toEqual([
+        expect.objectContaining({ askCallId: late.callId, kind: 'answered' }),
+      ])
+
+      // A model-supplied decision for the newest fresh call stays one entry.
+      harness.turnStart(4)
+      const supplied = await harness.question(ASK)
+      expect(supplied.decision).toEqual({ kind: 'allow' })
+      harness.dispatchQuestion(supplied.callId, { pending: true, callId: supplied.callId })
+      harness.lateReply(supplied.callId, [{ id: 'stand-mode-context', selected: [OTHER_LABEL] }])
+      const mergedSupplied = await harness.checkpoint(
+        planWith([decision(supplied.callId, { option: OTHER_LABEL })]),
+      )
+      expect(mergedSupplied.text).toContain('decisions: 1')
+      expect((await harness.readCheckpoint(4)).decisions).toEqual([
+        expect.objectContaining({ askCallId: supplied.callId, kind: 'answered' }),
+      ])
     } finally {
       await cleanup()
     }

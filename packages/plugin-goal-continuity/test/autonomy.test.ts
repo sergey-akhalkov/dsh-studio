@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -1377,6 +1378,203 @@ describe('decision outcomes in continuation', () => {
     await asked.flush()
     expect(countCalls(asked, 'resume')).toBe(0)
     expect(readRecord(asked, 'withholding.json')).toMatchObject({ reason: 'user_decision' })
+  })
+
+  it('does not read an answered decision written before a same-turn objective edit', async () => {
+    const readWithholding = (harness: Harness): unknown => {
+      try {
+        return readRecord(harness, 'withholding.json')
+      } catch {
+        return undefined
+      }
+    }
+    const answeredDecision = (askCallId: string): Record<string, unknown> => ({
+      id: 'stand-mode-context',
+      askCallId,
+      kind: 'answered',
+      option: 'stand',
+    })
+    const plan = decisionPlan([])
+    const setup = (): { harness: Harness; callId: string; goal: ReturnType<typeof setGoal> } => {
+      const harness = createHarness()
+      const goal = setGoal(harness, { activation: 'disarmed' })
+      turnStart(harness)
+      goalMessage(harness, goal, 1)
+      const callId = askCall(
+        harness,
+        {
+          questions: [
+            {
+              id: 'stand-mode-context',
+              question: 'Which context?',
+              options: [{ label: 'stand' }, { label: 'session' }],
+            },
+          ],
+        },
+        { answers: [{ id: 'stand-mode-context', selected: ['stand'] }] },
+      )
+      return { harness, callId, goal }
+    }
+
+    // Control: without the edit the answered decision releases the lane.
+    const control = setup()
+    await control.harness.executeCheckpoint({
+      ...plan,
+      decisions: [answeredDecision(control.callId)],
+    })
+    turnEnd(control.harness, COMPLETED, 1)
+    control.harness.emitStatus('idle')
+    await control.harness.flush()
+    expect(countCalls(control.harness, 'resume')).toBe(1)
+    expect(readWithholding(control.harness)).toBeUndefined()
+
+    // A same-turn objective edit advances the epoch after the write: the plan
+    // read must not accept the old choice even though the turn still matches.
+    const edited = setup()
+    await edited.harness.executeCheckpoint({
+      ...plan,
+      decisions: [answeredDecision(edited.callId)],
+    })
+    edited.harness.ctx.emit('goal/changed', {
+      agent: edited.harness.agent,
+      change: {
+        operation: 'edit',
+        ref: { id: edited.goal.id, revision: edited.goal.revision + 1 },
+        goal: { ...edited.goal, objective: 'A different objective.' },
+      },
+    } as never)
+    turnEnd(edited.harness, COMPLETED, 1)
+    edited.harness.emitStatus('idle')
+    await edited.harness.flush()
+    expect(countCalls(edited.harness, 'resume')).toBe(0)
+    expect(edited.harness.goals.goal?.activation).not.toBe('armed')
+    expect(readWithholding(edited.harness)).toMatchObject({ reason: 'user_decision' })
+  })
+
+  it('accepts a pre-goal answered decision only while no goal exists', async () => {
+    const answeredDecision = (askCallId: string): Record<string, unknown> => ({
+      id: 'stand-mode-context',
+      askCallId,
+      kind: 'answered',
+      option: 'stand',
+    })
+    const preGoal = async (): Promise<{ harness: Harness; callId: string }> => {
+      const harness = createHarness({ knownClear: true })
+      turnStart(harness, 1)
+      const callId = askCall(
+        harness,
+        {
+          questions: [
+            {
+              id: 'stand-mode-context',
+              question: 'Which context?',
+              options: [{ label: 'stand' }, { label: 'session' }],
+            },
+          ],
+        },
+        { answers: [{ id: 'stand-mode-context', selected: ['stand'] }] },
+      )
+      await harness.executeCheckpoint({
+        ...decisionPlan([]),
+        decisions: [answeredDecision(callId)],
+      })
+      const session = createHash('sha256')
+        .update(harness.agent.session.id)
+        .digest('hex')
+        .slice(0, 16)
+      const record = JSON.parse(
+        readFileSync(
+          join(harness.workspace, '.dsh', 'work-checkpoints', session, '1.json'),
+          'utf8',
+        ),
+      ) as Record<string, unknown>
+      expect(record.epoch).toBeUndefined()
+      return { harness, callId }
+    }
+
+    // Before the first goal the adoption read has no epoch and accepts it: no
+    // user_decision withholding is written for the pre-goal answer.
+    const before = await preGoal()
+    turnEnd(before.harness, COMPLETED, 1)
+    before.harness.emitStatus('idle')
+    await before.harness.flush()
+    let preGoalWithholding = true
+    try {
+      readRecord(before.harness, 'withholding.json')
+    } catch {
+      preGoalWithholding = false
+    }
+    expect(preGoalWithholding).toBe(false)
+
+    // Once a goal exists, the same epoch-less answer is not carried into it.
+    const after = await preGoal()
+    after.harness.goals.create(after.harness.agent, { objective: 'Adopted work.' })
+    turnEnd(after.harness, COMPLETED, 1)
+    after.harness.emitStatus('idle')
+    await after.harness.flush()
+    expect(countCalls(after.harness, 'resume')).toBe(0)
+    expect(readRecord(after.harness, 'withholding.json')).toMatchObject({ reason: 'user_decision' })
+  })
+
+  it('does not treat a late empty selection as an answered decision at write or close', async () => {
+    const questions = [
+      {
+        id: 'stand-mode-context',
+        question: 'Which context should the stand mode use?',
+        options: [
+          { label: 'Use the stand mode context (Recommended)' },
+          { label: 'Use the session context' },
+        ],
+      },
+    ]
+    const verdict = `\`\`\`json\n${JSON.stringify({
+      verdict: 'blocker',
+      classification: {
+        kind: 'operational',
+        default: 'Use the stand mode context (Recommended)',
+        reversible: true,
+        resource: 'workspace',
+      },
+      evidence: [],
+    })}\n\`\`\``
+    const harness = createHarness({ reviewVerdict: verdict, initialGoal: {} })
+    const goal = harness.goals.goal
+    if (goal === undefined) throw new Error('test goal missing')
+    turnStart(harness, 1)
+    goalMessage(harness, goal, 1)
+    const gate = await harness.questionGate({ questions }, { pending: true })
+    const assumed = await harness.executeCheckpoint({
+      ...decisionPlan([
+        {
+          id: 'stand-mode-context',
+          askCallId: gate.callId,
+          kind: 'assumed',
+          option: 'Use the stand mode context (Recommended)',
+          reversible: true,
+        },
+      ]),
+    })
+    expect(assumed.text).toContain('decisions: 1')
+    // The human skips every option: the empty selection is not a human answer.
+    lateAnswer(
+      harness,
+      gate.callId,
+      JSON.stringify({
+        answers: [
+          {
+            id: 'stand-mode-context',
+            selected: [],
+          },
+        ],
+      }),
+    )
+    const amended = await harness.executeCheckpoint(decisionPlan([]))
+    expect(amended.text).toContain('decisions: 0')
+    turnEnd(harness, COMPLETED, 1)
+    harness.emitStatus('idle')
+    await harness.flush()
+    expect(countCalls(harness, 'resume')).toBe(0)
+    expect(readRecord(harness, 'withholding.json')).toMatchObject({ reason: 'user_decision' })
   })
 
   it('does not release a user decision on an acknowledgement or unrelated instruction', async () => {

@@ -1690,6 +1690,8 @@ describe('owned checkpoint decisions', () => {
     // A pre-goal answer carries no epoch and is still refused after a later revocation.
     expect(closeAt(answered, { lastDirectMessageSeq: 3 })).toContain('revoked')
     expect(closeAt(answered, {})).toBeUndefined()
+    // Once a goal epoch is current, the epoch-less answer is not carried into it.
+    expect(closeAt(answered, { epoch })).toContain('goal epoch')
     // The newest answered entry supersedes the earlier assumed call for that decision.
     expect(
       closeAt(
@@ -1700,6 +1702,85 @@ describe('owned checkpoint decisions', () => {
         { epoch, recordEpoch: epoch },
       ),
     ).toBeUndefined()
+  })
+
+  it('covers a late answer only through its own call or a confirmed re-ask', () => {
+    const closeWith = (input: {
+      readonly decisions: readonly Record<string, unknown>[]
+      readonly outcome?: string
+      readonly replies: readonly {
+        readonly askCallId: string
+        readonly order: number
+        readonly questionIds?: readonly string[]
+      }[]
+      readonly reaskLinks?: readonly { priorAskCallId: string; askCallId: string }[]
+    }): string | undefined => {
+      const decisions = input.decisions
+      const digest = createHash('sha256')
+        .update(
+          JSON.stringify({
+            checkpointId: 'checkpoint-1-aaaaaaaa',
+            revision: 1,
+            decisions,
+            bottleneckAge: 2,
+          }),
+        )
+        .digest('hex')
+      return checkpointCloseIssue({
+        record: {
+          version: 2,
+          checkpoint: 'checkpoint-1-aaaaaaaa',
+          revision: 1,
+          outcome: input.outcome ?? 'continue',
+          callId: 'call-cp',
+          digest,
+          lanes: [],
+          decisions,
+          bottleneckAge: 2,
+          bottleneck: {
+            id: 'layout',
+            owner: 'lead',
+            action: 'user_decision',
+            blockingLanes: [],
+          },
+        },
+        checkpointId: 'checkpoint-1-aaaaaaaa',
+        observations: [
+          {
+            toolName: 'work_checkpoint',
+            arguments: {},
+            ok: true,
+            seq: 1,
+            callId: 'call-cp',
+            detail: `Decision digest ${digest}; call call-cp.`,
+          },
+        ],
+        bottleneckAge: 2,
+        fresh: true,
+        workerVisible: true,
+        enforceParallel: true,
+        checkpointOrder: 3,
+        questionReplies: input.replies,
+        defaultOnPending: true,
+        ...(input.reaskLinks === undefined ? {} : { reaskLinks: input.reaskLinks }),
+      })
+    }
+    // q1 asks about layout and q2 about font size, both using the public id "layout".
+    // The q2 answer must not cover the q1 reply: only the confirmed link does.
+    const decided = [{ id: 'layout', askCallId: 'ask-font', kind: 'answered' }]
+    const replies = [
+      { askCallId: 'ask-layout', order: 1, questionIds: ['layout'] },
+      { askCallId: 'ask-font', order: 2, questionIds: ['layout'] },
+    ]
+    const link = [{ priorAskCallId: 'ask-layout', askCallId: 'ask-font' }]
+    for (const outcome of ['continue', 'done'] as const) {
+      // Without the confirmed supersession the old reply blocks the close.
+      expect(closeWith({ decisions: decided, outcome, replies })).toContain(
+        'no authenticated amendment',
+      )
+      // With it, both late answers are accounted by the second close.
+      expect(closeWith({ decisions: decided, outcome, replies, reaskLinks: link })).toBeUndefined()
+    }
   })
 
   it('refuses the turn close while a checkpoint issue is present', () => {

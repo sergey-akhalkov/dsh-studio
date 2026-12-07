@@ -9978,6 +9978,42 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
           }> = []
           let checkpointOrder: number | undefined
           let lastDirectMessageSeq: number | undefined
+          /** The text blocks of one message content array. */
+          const textOf = (content: unknown): string =>
+            Array.isArray(content)
+              ? content
+                  .map((block) =>
+                    typeof block === 'object' &&
+                    block !== null &&
+                    (block as { type?: string }).type === 'text' &&
+                    typeof (block as { text?: unknown }).text === 'string'
+                      ? (block as { text: string }).text
+                      : '',
+                  )
+                  .join('')
+              : ''
+          /** The question ids one answer batch names; a non-JSON text names none. */
+          const answerIdsOf = (text: string): string[] | undefined => {
+            try {
+              const value: unknown = JSON.parse(text)
+              if (
+                typeof value !== 'object' ||
+                value === null ||
+                !Array.isArray((value as { answers?: unknown }).answers)
+              ) {
+                return undefined
+              }
+              return ((value as { answers: unknown[] }).answers ?? [])
+                .map((entry) =>
+                  typeof entry === 'object' && entry !== null
+                    ? (entry as { id?: unknown }).id
+                    : undefined,
+                )
+                .filter((entry): entry is string => typeof entry === 'string')
+            } catch {
+              return undefined
+            }
+          }
           let start = 0
           for (let index = 0; index < events.length; index += 1) {
             const event = events[index] as {
@@ -9995,6 +10031,8 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
                   data?: {
                     name?: string
                     callId?: unknown
+                    text?: unknown
+                    content?: unknown
                     message?: { toolCallId?: unknown; isError?: boolean; content?: unknown }
                     source?: { kind?: string; callId?: string }
                   }
@@ -10015,37 +10053,9 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
                 continue
               }
               if (event.data?.message?.isError === true || !askCalls.has(callId)) continue
-              const content = event.data?.message?.content
-              const text = Array.isArray(content)
-                ? content
-                    .map((block) =>
-                      typeof block === 'object' &&
-                      block !== null &&
-                      (block as { type?: string }).type === 'text' &&
-                      typeof (block as { text?: unknown }).text === 'string'
-                        ? (block as { text: string }).text
-                        : '',
-                    )
-                    .join('')
-                : ''
-              try {
-                const value: unknown = JSON.parse(text)
-                if (
-                  typeof value === 'object' &&
-                  value !== null &&
-                  Array.isArray((value as { answers?: unknown }).answers)
-                ) {
-                  const answered = ((value as { answers: unknown[] }).answers ?? [])
-                    .map((entry) =>
-                      typeof entry === 'object' && entry !== null
-                        ? (entry as { id?: unknown }).id
-                        : undefined,
-                    )
-                    .filter((entry): entry is string => typeof entry === 'string')
-                  replies.push({ askCallId: callId, order: index, questionIds: answered })
-                }
-              } catch {
-                // A non-JSON tool result is not an answer batch.
+              const answered = answerIdsOf(textOf(event.data?.message?.content))
+              if (answered !== undefined) {
+                replies.push({ askCallId: callId, order: index, questionIds: answered })
               }
               continue
             }
@@ -10058,7 +10068,18 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
               continue
             }
             if (source?.kind !== 'user-question-reply' || source.callId === undefined) continue
-            replies.push({ askCallId: source.callId, order: index, questionIds: [] })
+            // The reply carries its own answer batch: its question ids prove
+            // which questions it actually answered.
+            replies.push({
+              askCallId: source.callId,
+              order: index,
+              questionIds:
+                answerIdsOf(
+                  typeof event.data?.text === 'string'
+                    ? event.data.text
+                    : textOf(event.data?.content),
+                ) ?? [],
+            })
           }
           return {
             ...(checkpointOrder === undefined ? {} : { checkpointOrder }),
@@ -10069,6 +10090,7 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
         const goalContinuity = optionalService<{
           defaultOnPending?: boolean
           epochFor?: (agent: unknown) => unknown
+          reaskLinksFor?: (agent: unknown) => unknown
         }>('goalContinuityStatus')
         const effectiveDefaultOnPending = goalContinuity?.defaultOnPending === true
         const isGoalEpoch = (
@@ -10093,6 +10115,24 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
             return undefined
           }
         })()
+        const isReaskLinks = (
+          value: unknown,
+        ): value is readonly { priorAskCallId: string; askCallId: string }[] =>
+          Array.isArray(value) &&
+          value.every(
+            (entry) =>
+              typeof entry === 'object' &&
+              entry !== null &&
+              typeof (entry as { priorAskCallId?: unknown }).priorAskCallId === 'string' &&
+              typeof (entry as { askCallId?: unknown }).askCallId === 'string',
+          )
+        const reaskLinks = ((): unknown => {
+          try {
+            return goalContinuity?.reaskLinksFor?.(payload.agent)
+          } catch {
+            return undefined
+          }
+        })()
         const checkpointOptions = (turn: number) => ({
           ...checkpointFreshness(sessionId, turn),
           workerVisible: workerToolVisible(payload.agent),
@@ -10111,6 +10151,7 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
             : { lastDirectMessageSeq: replyEvidence.lastDirectMessageSeq }),
           defaultOnPending: effectiveDefaultOnPending,
           ...(isGoalEpoch(goalEpoch) ? { epoch: goalEpoch } : {}),
+          ...(isReaskLinks(reaskLinks) ? { reaskLinks } : {}),
         })
         const checkpointTurnOf = (path: string): number | undefined => {
           const name = path.replaceAll('\\', '/').split('/').at(-1) ?? ''

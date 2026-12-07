@@ -283,6 +283,8 @@ function fakeHost(
     readonly subagents?: unknown
     /** The current goal epoch the goal-continuity status exposes to the close. */
     readonly goalEpoch?: unknown
+    /** Confirmed re-ask links the goal-continuity status exposes to the close. */
+    readonly reaskLinks?: unknown
   } = {},
 ): {
   readonly ctx: Record<string, unknown>
@@ -495,6 +497,7 @@ function fakeHost(
           automation: options.automation ?? false,
           defaultOnPending: true,
           epochFor: () => options.goalEpoch,
+          reaskLinksFor: () => options.reaskLinks,
         }
       }
       if (name === 'userQuestions' && options.userQuestions === true) {
@@ -1153,6 +1156,144 @@ describe('retro fresh checkpoint', () => {
     expect(steerText).toContain('authenticated amendment')
     const settled = await runs.readAuthenticatedRun(workspace, retro?.id ?? '', auth)
     expect(settled?.status).toBe('running')
+  })
+
+  it('closes over two late answers when the confirmed re-ask supersedes the old call', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    // q1 (layout) and q2 (font size) share the public question id; only the
+    // host-confirmed re-ask link lets q2's answer account for q1's reply.
+    const run = async (reaskLinks?: unknown, answerId = 'layout'): Promise<string> => {
+      const workspace = await tempWorkspace()
+      const host = fakeHost(workspace, {
+        ...(reaskLinks === undefined ? {} : { reaskLinks }),
+      })
+      apply(host.ctx as never)
+      await new Promise((resolve) => setTimeout(resolve, 100))
+      const events: Array<Record<string, unknown>> = []
+      ;(host.agent.session as { snapshotEvents?: () => unknown }).snapshotEvents = () => events
+      await host.emit(
+        'agent/pre-step',
+        {
+          agent: host.agent,
+          turn: 2,
+          step: 1,
+          messages: [],
+          signal: new AbortController().signal,
+          modelSelection: { provider: 'p', model: 'm' },
+        },
+        async () => ({ kind: 'continue' }),
+      )
+      for (const [index, name] of ['read', 'read', 'read', 'read', 'write'].entries()) {
+        await host.emit(
+          'tools/result',
+          {
+            agent: host.agent,
+            callId: `call-${String(index)}`,
+            name,
+            arguments: name === 'write' ? { file_path: 'src/app.ts' } : {},
+          },
+          { isError: false, content: [{ type: 'text', text: 'ok' }] },
+        )
+      }
+      const decisions = [{ id: 'layout', askCallId: 'ask-font', kind: 'answered' }]
+      const digest = (await import('node:crypto'))
+        .createHash('sha256')
+        .update(
+          JSON.stringify({
+            checkpointId: 'checkpoint-2-aaaaaaaa',
+            revision: 1,
+            decisions,
+            next: 'done',
+          }),
+        )
+        .digest('hex')
+      await host.emit(
+        'tools/result',
+        {
+          agent: host.agent,
+          callId: 'checkpoint-call',
+          name: 'work_checkpoint',
+          arguments: {},
+        },
+        {
+          isError: false,
+          content: [{ type: 'text', text: `Decision digest ${digest}; call checkpoint-call.` }],
+        },
+      )
+      await host.emit('agent/turn-stopping', { agent: host.agent, turn: 2 })
+      const runs = await import('../src/host/runs.ts')
+      const { HostAuth } = await import('../src/host/host-auth.ts')
+      const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+      let retro: { id: string; context: Record<string, unknown> } | undefined
+      await waitFor(async () => {
+        retro = (await runs.listAuthenticatedRuns(workspace, auth)).find(
+          (entry) => entry.definition.id === 'retro',
+        ) as typeof retro
+        return retro !== undefined
+      })
+      const checkpointPath = String(retro?.context.checkpoint ?? '')
+      await mkdir(dirname(join(workspace, checkpointPath)), { recursive: true })
+      await writeFile(
+        join(workspace, checkpointPath),
+        `${JSON.stringify({
+          version: 2,
+          checkpoint: 'checkpoint-2-aaaaaaaa',
+          revision: 1,
+          outcome: 'done',
+          turn: 2,
+          callId: 'checkpoint-call',
+          digest,
+          lanes: [],
+          decisions,
+          next: 'done',
+        })}\n`,
+        'utf8',
+      )
+      // Both replies precede the checkpoint result in the journal.
+      const reply = (callId: string, order: number): Record<string, unknown> => ({
+        type: 'user/message',
+        seq: order,
+        time: Date.now(),
+        data: {
+          source: { kind: 'user-question-reply', callId },
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({ answers: [{ id: answerId, selected: ['a'] }] }),
+            },
+          ],
+        },
+      })
+      events.push(
+        reply('ask-layout', 1),
+        reply('ask-font', 2),
+        { type: 'tool/call', data: { name: 'work_checkpoint', callId: 'checkpoint-call' } },
+        {
+          type: 'tool/result',
+          data: {
+            message: {
+              toolCallId: 'checkpoint-call',
+              isError: false,
+              content: [{ type: 'text', text: `Decision digest ${digest}; call checkpoint-call.` }],
+            },
+          },
+        },
+      )
+      await host.emit('agent/turn-stopping', { agent: host.agent, turn: 2 })
+      return JSON.stringify(host.steers)
+    }
+
+    // Without the confirmed supersession the old reply has no amendment.
+    expect(await run()).toContain('authenticated amendment')
+    // The confirmed link accounts for the old answer: the second close succeeds.
+    expect(await run([{ priorAskCallId: 'ask-layout', askCallId: 'ask-font' }])).not.toContain(
+      'authenticated amendment',
+    )
+    // The reply's own question ids reach the close: a different question of the
+    // decided call does not cover it.
+    expect(
+      await run([{ priorAskCallId: 'ask-layout', askCallId: 'ask-font' }], 'font-size'),
+    ).toContain('authenticated amendment')
   })
 
   it('keeps the run open while the checkpoint remedy is unexecuted', async () => {

@@ -1714,7 +1714,11 @@ export function checkpointCloseIssue(input: {
    */
   readonly assignments?: readonly LaneAssignment[]
   /** Ordered late replies to pending questions, by event order. */
-  readonly questionReplies?: readonly { readonly askCallId: string; readonly order: number }[]
+  readonly questionReplies?: readonly {
+    readonly askCallId: string
+    readonly order: number
+    readonly questionIds?: readonly string[]
+  }[]
   /** Event order of the latest successful checkpoint result, for reply ordering. */
   readonly checkpointOrder?: number
   /** The effective assumption policy; absent means unknown, so an assumption is not eligible. */
@@ -1726,6 +1730,15 @@ export function checkpointCloseIssue(input: {
    * written before that message was revoked and needs an amended checkpoint.
    */
   readonly lastDirectMessageSeq?: number
+  /**
+   * Confirmed ask supersessions: a fresh re-ask the host authorized after its
+   * settled call. A reply to the prior call is covered only by the decision of
+   * the call it names here, never by another call that repeats the same id.
+   */
+  readonly reaskLinks?: readonly {
+    readonly priorAskCallId: string
+    readonly askCallId: string
+  }[]
 }): string | undefined {
   const workspace = input.workspace ?? process.cwd()
   const record = input.record
@@ -1776,6 +1789,40 @@ export function checkpointCloseIssue(input: {
   const allDecisions = persistedDecisions(record)
   const assumedDecisions = allDecisions.filter((decision) => decision.kind === 'assumed')
   const answeredDecisions = allDecisions.filter((decision) => decision.kind === 'answered')
+  const reaskLinks = input.reaskLinks ?? []
+  /** The calls a reply's decision may legally land in: its own and its confirmed re-asks. */
+  const answerCallsOf = (askCallId: string): readonly string[] => {
+    const calls = [askCallId]
+    let current = askCallId
+    for (let step = 0; step < 8; step += 1) {
+      const link = reaskLinks.find((entry) => entry.priorAskCallId === current)
+      if (link === undefined) break
+      calls.push(link.askCallId)
+      current = link.askCallId
+    }
+    return calls
+  }
+  /**
+   * Whether a reply is answered by a decision for its own ask call or a
+   * confirmed re-ask of it. Another call that repeats the same public question
+   * id never covers it: only the host's supersession link does.
+   */
+  const answeredBy = (
+    entries: readonly CheckpointDecisionRecord[],
+    reply: { readonly askCallId: string; readonly questionIds?: readonly string[] },
+  ): boolean => {
+    const ids = reply.questionIds ?? []
+    return answerCallsOf(reply.askCallId).some((call) =>
+      ids.length === 0
+        ? entries.some((entry) => entry.askCallId === call && entry.kind === 'answered')
+        : ids.every((questionId) =>
+            entries.some(
+              (entry) =>
+                entry.askCallId === call && entry.id === questionId && entry.kind === 'answered',
+            ),
+          ),
+    )
+  }
   const recordedDigest = typeof record.digest === 'string' ? record.digest : undefined
   const recomputedDigest = checkpointRecordDigest(record)
   if (
@@ -1811,19 +1858,16 @@ export function checkpointCloseIssue(input: {
     return 'the checkpoint records an assumed decision whose goal epoch no longer matches; write an amended work_checkpoint before the close'
   }
   if (answeredDecisions.length > 0) {
-    // A decided goal epoch stales the answered decision like an assumed one; a
-    // pre-goal answer carries none and is judged by the revocation below.
-    if (
-      recordedEpoch !== undefined &&
-      (input.epoch === undefined || epochMismatch)
-    ) {
+    // An answered decision is bound to its goal epoch like an assumed one. A
+    // pre-goal answer carries none and is accepted only while no goal exists;
+    // the adopted goal's epoch never revives it.
+    if (epochMismatch && !(recordedEpoch === undefined && input.epoch === undefined)) {
       return 'the checkpoint records an answered decision whose goal epoch no longer matches; write an amended work_checkpoint before the close'
     }
     // A direct user message after the accepted checkpoint revokes the answer.
     if (
       input.lastDirectMessageSeq !== undefined &&
-      (input.checkpointOrder === undefined ||
-        input.lastDirectMessageSeq > input.checkpointOrder)
+      (input.checkpointOrder === undefined || input.lastDirectMessageSeq > input.checkpointOrder)
     ) {
       return 'the checkpoint records an answered decision revoked by a later direct user message; write an amended work_checkpoint before the close'
     }
@@ -1863,25 +1907,8 @@ export function checkpointCloseIssue(input: {
   if (outcome !== 'continue') {
     // A done or satisfied plan is stale while any human answer lacks an
     // authenticated amendment written after that reply.
-    const decisions = persistedDecisions(record)
-    // One recorded answer covers only the questions it actually answered: an
-    // `answered` entry for the ask call does not settle its siblings.
-    const answersDecision = (reply: {
-      askCallId: string
-      questionIds?: readonly string[]
-    }): boolean => {
-      const answered = reply.questionIds ?? []
-      if (answered.length === 0) {
-        return decisions.some(
-          (entry) => entry.askCallId === reply.askCallId && entry.kind === 'answered',
-        )
-      }
-      return answered.every((questionId) =>
-        allDecisions.some((entry) => entry.id === questionId && entry.kind === 'answered'),
-      )
-    }
     const uncovered = (input.questionReplies ?? []).find((reply) => {
-      if (!answersDecision(reply)) return true
+      if (!answeredBy(allDecisions, reply)) return true
       return input.checkpointOrder === undefined || reply.order > input.checkpointOrder
     })
     if (!stale && uncovered !== undefined) {
@@ -1966,17 +1993,21 @@ export function checkpointCloseIssue(input: {
     }
   } else if (action === 'user_decision') {
     const remedyDecisions = persistedDecisions(record)
+    // A reply's own call, or a confirmed re-ask of it, covers the answer; any
+    // later decision for that call satisfies the bottleneck.
     const covered = (reply: { askCallId: string; questionIds?: readonly string[] }): boolean => {
-      const answered = reply.questionIds ?? []
-      if (answered.length === 0) {
-        return remedyDecisions.some((decision) => decision.askCallId === reply.askCallId)
-      }
-      // A re-ask supersedes the earlier call for the same decision: the newest
-      // authenticated answer names the question id even with a new call id.
-      return answered.every((questionId) =>
-        remedyDecisions.some(
-          (decision) => decision.id === questionId && decision.kind === 'answered',
-        ),
+      const ids = reply.questionIds ?? []
+      return answerCallsOf(reply.askCallId).some((call) =>
+        ids.length === 0
+          ? remedyDecisions.some((decision) => decision.askCallId === call)
+          : ids.every((questionId) =>
+              remedyDecisions.some(
+                (decision) =>
+                  decision.askCallId === call &&
+                  decision.id === questionId &&
+                  decision.kind === 'answered',
+              ),
+            ),
       )
     }
     const uncovered = (input.questionReplies ?? []).find((reply) => !covered(reply))
@@ -1984,9 +2015,7 @@ export function checkpointCloseIssue(input: {
       return `an answer to ask ${uncovered.askCallId} has no authenticated amendment; record one before the close`
     }
     // The newest answered entry wins when a re-ask superseded the earlier call.
-    const matches = remedyDecisions.filter(
-      (entry) => entry.id === id || entry.askCallId === id,
-    )
+    const matches = remedyDecisions.filter((entry) => entry.id === id || entry.askCallId === id)
     let matched: CheckpointDecisionRecord | undefined
     for (const entry of matches) {
       if (entry.kind === 'answered') matched = entry
@@ -2155,11 +2184,19 @@ export function checkpointGateIssue(
     readonly workerVisible?: boolean
     readonly enforceParallel?: boolean
     readonly assignments?: readonly LaneAssignment[]
-    readonly questionReplies?: readonly { readonly askCallId: string; readonly order: number }[]
+    readonly questionReplies?: readonly {
+      readonly askCallId: string
+      readonly order: number
+      readonly questionIds?: readonly string[]
+    }[]
     readonly checkpointOrder?: number
     readonly defaultOnPending?: boolean
     readonly epoch?: CheckpointGoalEpoch
     readonly lastDirectMessageSeq?: number
+    readonly reaskLinks?: readonly {
+      readonly priorAskCallId: string
+      readonly askCallId: string
+    }[]
   } = {},
 ): { readonly text: string } | undefined {
   const record = readCheckpointRecord(workspace, checkpointPath)

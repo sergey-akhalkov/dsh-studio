@@ -1288,6 +1288,31 @@ export function checkpointCloseIssue(input) {
     const allDecisions = persistedDecisions(record);
     const assumedDecisions = allDecisions.filter((decision) => decision.kind === 'assumed');
     const answeredDecisions = allDecisions.filter((decision) => decision.kind === 'answered');
+    const reaskLinks = input.reaskLinks ?? [];
+    /** The calls a reply's decision may legally land in: its own and its confirmed re-asks. */
+    const answerCallsOf = (askCallId) => {
+        const calls = [askCallId];
+        let current = askCallId;
+        for (let step = 0; step < 8; step += 1) {
+            const link = reaskLinks.find((entry) => entry.priorAskCallId === current);
+            if (link === undefined)
+                break;
+            calls.push(link.askCallId);
+            current = link.askCallId;
+        }
+        return calls;
+    };
+    /**
+     * Whether a reply is answered by a decision for its own ask call or a
+     * confirmed re-ask of it. Another call that repeats the same public question
+     * id never covers it: only the host's supersession link does.
+     */
+    const answeredBy = (entries, reply) => {
+        const ids = reply.questionIds ?? [];
+        return answerCallsOf(reply.askCallId).some((call) => ids.length === 0
+            ? entries.some((entry) => entry.askCallId === call && entry.kind === 'answered')
+            : ids.every((questionId) => entries.some((entry) => entry.askCallId === call && entry.id === questionId && entry.kind === 'answered')));
+    };
     const recordedDigest = typeof record.digest === 'string' ? record.digest : undefined;
     const recomputedDigest = checkpointRecordDigest(record);
     if (assumedDecisions.length > 0 &&
@@ -1316,16 +1341,15 @@ export function checkpointCloseIssue(input) {
         return 'the checkpoint records an assumed decision whose goal epoch no longer matches; write an amended work_checkpoint before the close';
     }
     if (answeredDecisions.length > 0) {
-        // A decided goal epoch stales the answered decision like an assumed one; a
-        // pre-goal answer carries none and is judged by the revocation below.
-        if (recordedEpoch !== undefined &&
-            (input.epoch === undefined || epochMismatch)) {
+        // An answered decision is bound to its goal epoch like an assumed one. A
+        // pre-goal answer carries none and is accepted only while no goal exists;
+        // the adopted goal's epoch never revives it.
+        if (epochMismatch && !(recordedEpoch === undefined && input.epoch === undefined)) {
             return 'the checkpoint records an answered decision whose goal epoch no longer matches; write an amended work_checkpoint before the close';
         }
         // A direct user message after the accepted checkpoint revokes the answer.
         if (input.lastDirectMessageSeq !== undefined &&
-            (input.checkpointOrder === undefined ||
-                input.lastDirectMessageSeq > input.checkpointOrder)) {
+            (input.checkpointOrder === undefined || input.lastDirectMessageSeq > input.checkpointOrder)) {
             return 'the checkpoint records an answered decision revoked by a later direct user message; write an amended work_checkpoint before the close';
         }
     }
@@ -1357,18 +1381,8 @@ export function checkpointCloseIssue(input) {
     if (outcome !== 'continue') {
         // A done or satisfied plan is stale while any human answer lacks an
         // authenticated amendment written after that reply.
-        const decisions = persistedDecisions(record);
-        // One recorded answer covers only the questions it actually answered: an
-        // `answered` entry for the ask call does not settle its siblings.
-        const answersDecision = (reply) => {
-            const answered = reply.questionIds ?? [];
-            if (answered.length === 0) {
-                return decisions.some((entry) => entry.askCallId === reply.askCallId && entry.kind === 'answered');
-            }
-            return answered.every((questionId) => allDecisions.some((entry) => entry.id === questionId && entry.kind === 'answered'));
-        };
         const uncovered = (input.questionReplies ?? []).find((reply) => {
-            if (!answersDecision(reply))
+            if (!answeredBy(allDecisions, reply))
                 return true;
             return input.checkpointOrder === undefined || reply.order > input.checkpointOrder;
         });
@@ -1441,14 +1455,15 @@ export function checkpointCloseIssue(input) {
     }
     else if (action === 'user_decision') {
         const remedyDecisions = persistedDecisions(record);
+        // A reply's own call, or a confirmed re-ask of it, covers the answer; any
+        // later decision for that call satisfies the bottleneck.
         const covered = (reply) => {
-            const answered = reply.questionIds ?? [];
-            if (answered.length === 0) {
-                return remedyDecisions.some((decision) => decision.askCallId === reply.askCallId);
-            }
-            // A re-ask supersedes the earlier call for the same decision: the newest
-            // authenticated answer names the question id even with a new call id.
-            return answered.every((questionId) => remedyDecisions.some((decision) => decision.id === questionId && decision.kind === 'answered'));
+            const ids = reply.questionIds ?? [];
+            return answerCallsOf(reply.askCallId).some((call) => ids.length === 0
+                ? remedyDecisions.some((decision) => decision.askCallId === call)
+                : ids.every((questionId) => remedyDecisions.some((decision) => decision.askCallId === call &&
+                    decision.id === questionId &&
+                    decision.kind === 'answered')));
         };
         const uncovered = (input.questionReplies ?? []).find((reply) => !covered(reply));
         if (uncovered !== undefined) {

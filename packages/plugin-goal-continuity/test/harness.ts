@@ -810,23 +810,22 @@ export function checkpointCall(
   if (options.isError !== true && typeof args === 'object' && args !== null) {
     try {
       const decisions = Array.isArray(args.decisions) ? args.decisions : []
-      const assumed = decisions.some(
-        (decision) =>
-          typeof decision === 'object' &&
-          decision !== null &&
-          (decision as { kind?: unknown }).kind === 'assumed',
-      )
       const goal = harness.goals.goal
+      // The real writer records the current goal epoch with every decision; only
+      // a goal-less adoption checkpoint carries none.
+      const status = (harness.ctx as unknown as { get(name: string): unknown }).get(
+        'goalContinuityStatus',
+      ) as { epochFor?: (agent: unknown) => unknown } | undefined
+      const current = status?.epochFor?.(harness.agent)
       const epoch =
-        assumed && goal !== undefined
-          ? {
-              goalId: goal.id,
-              objectiveDigest: createHash('sha256')
-                .update(goal.objective)
-                .digest('hex')
-                .slice(0, 32),
-              materialCounter: 0,
-            }
+        decisions.length > 0 &&
+        goal !== undefined &&
+        typeof current === 'object' &&
+        current !== null &&
+        typeof (current as { goalId?: unknown }).goalId === 'string' &&
+        typeof (current as { objectiveDigest?: unknown }).objectiveDigest === 'string' &&
+        typeof (current as { materialCounter?: unknown }).materialCounter === 'number'
+          ? (current as { goalId: string; objectiveDigest: string; materialCounter: number })
           : undefined
       const checkpoint = `checkpoint-${turn}-${callId}`
       const digest = createHash('sha256')

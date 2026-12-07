@@ -99,6 +99,7 @@ export function planWorktree(facts, repository, config, now, liveAgents) {
         head: facts.checkout.head,
         ...(branch === undefined ? {} : { branch }),
         primary: samePath(repository.primary, path),
+        deep: facts.deep !== false,
         status,
         reason,
         permanent: options.permanent === true,
@@ -147,9 +148,10 @@ export function planWorktree(facts, repository, config, now, liveAgents) {
             reason: `contains the nested Git checkout ${first}${more}`,
         };
     }
-    else if (!facts.submodulePopulated && !facts.nestedComplete) {
+    else if (facts.deep !== false && !facts.submodulePopulated && !facts.nestedComplete) {
         // A populated submodule already refuses removal with its own reason; the
-        // independent-nested protection above does not depend on it.
+        // independent-nested protection above does not depend on it. A display read
+        // proves nothing about the nested scan, so its row is review-only below.
         permanent = {
             status: 'in use',
             reason: facts.nestedIssue ?? 'the nested-checkout scan is incomplete',
@@ -185,6 +187,11 @@ export function planWorktree(facts, repository, config, now, liveAgents) {
     }
     if (permanent !== undefined) {
         return row(permanent.status, permanent.reason, { permanent: true });
+    }
+    if (facts.deep === false) {
+        // A display row proves no deep safety fact. It is never safe or eligible;
+        // every removal re-reads the candidate completely before it acts.
+        return row('modified', 'the deep safety read runs when the removal starts');
     }
     if (facts.checkout.detached) {
         return row('detached', 'a detached checkout has no branch that keeps its commits');

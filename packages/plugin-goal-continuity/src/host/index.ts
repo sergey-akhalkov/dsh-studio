@@ -1887,6 +1887,10 @@ interface DecisionGuardEntry {
   answerable?: boolean
   /** A fresh ask after the earlier question settled; never auto-assumed. */
   reask?: boolean
+  /** The settled call this fresh ask supersedes, kept while the fresh ask lives. */
+  reaskPrior?: string
+  /** The turn the question settled in; its answer is current only in that turn. */
+  settledTurn?: number
   readonly at: string
 }
 
@@ -1917,7 +1921,10 @@ function readDecisionGuard(workspace: string, goalId: string): DecisionGuardReco
             (Array.isArray(entry.settledIds) &&
               entry.settledIds.every((id) => typeof id === 'string'))) &&
           (entry.answerable === undefined || typeof entry.answerable === 'boolean') &&
-          (entry.reask === undefined || typeof entry.reask === 'boolean'),
+          (entry.reask === undefined || typeof entry.reask === 'boolean') &&
+          (entry.reaskPrior === undefined || typeof entry.reaskPrior === 'string') &&
+          (entry.settledTurn === undefined ||
+            (typeof entry.settledTurn === 'number' && Number.isSafeInteger(entry.settledTurn))),
       )
     : []
   return { version: 1, entries }
@@ -1952,8 +1959,11 @@ function decisionGuardKey(decisionDigest: string, bottleneckId: string | undefin
 /**
  * Reserve one provisional decision before dispatch. Undefined means an open
  * reservation or pending ask already covers this exact decision. One fresh ask
- * is allowed after the prior question settled: the new call supersedes it, and
- * the superseded ask call id is returned so its assumption stops authorizing.
+ * is allowed after the prior question settled and its answer can no longer be
+ * used (it settled in an earlier turn): the new call supersedes it, and the
+ * superseded ask call id is returned so its assumption stops authorizing. The
+ * closed prior entry stays in the ledger, so a refused fresh ask still links
+ * the next one to the original and it is never auto-assumed.
  */
 function reserveDecisionGuard(
   workspace: string,
@@ -1963,26 +1973,36 @@ function reserveDecisionGuard(
     readonly decisionDigest: string
     readonly askCallId: string
     readonly bottleneckId?: string
+    readonly turn?: number
   },
 ): { readonly reaskPrior?: string } | undefined {
   const record = readDecisionGuard(workspace, goalId)
   // The bottleneck id is part of the key, so the first ask (recorded before its
   // checkpoint named the bottleneck) matches the re-ask by its question subject.
-  const priorIndex = record.entries.findIndex(
-    (existing) => existing.key === entry.key || existing.decisionDigest === entry.decisionDigest,
-  )
+  // The newest matching entry is the current question for this decision.
+  let prior: DecisionGuardEntry | undefined
+  for (let index = record.entries.length - 1; index >= 0; index -= 1) {
+    const existing = record.entries[index] as DecisionGuardEntry
+    if (existing.key === entry.key || existing.decisionDigest === entry.decisionDigest) {
+      prior = existing
+      break
+    }
+  }
   let reaskPrior: string | undefined
-  if (priorIndex >= 0) {
-    const prior = record.entries[priorIndex] as DecisionGuardEntry
-    // A second ask while the original is still open stays denied.
-    if (prior.phase !== 'outcome') return undefined
+  if (prior !== undefined) {
+    // A second ask while the original is still open or still answerable stays
+    // denied, and so does one whose answer settled in the current turn.
+    if (prior.phase !== 'outcome' || prior.answerable === true) return undefined
+    if (prior.settledTurn !== undefined && prior.settledTurn === entry.turn) return undefined
     reaskPrior = prior.askCallId
-    record.entries.splice(priorIndex, 1)
   }
   record.entries.push({
-    ...entry,
+    key: entry.key,
+    decisionDigest: entry.decisionDigest,
+    askCallId: entry.askCallId,
+    ...(entry.bottleneckId === undefined ? {} : { bottleneckId: entry.bottleneckId }),
     phase: 'reserved',
-    ...(reaskPrior === undefined ? {} : { reask: true }),
+    ...(reaskPrior === undefined ? {} : { reask: true, reaskPrior }),
     at: new Date().toISOString(),
   })
   return writeDecisionGuard(workspace, goalId, record)
@@ -2019,6 +2039,7 @@ function settleDecisionGuardOutcome(
   covered: readonly string[],
   asked: readonly string[],
   answerable: boolean,
+  turn: number,
 ): void {
   const record = readDecisionGuard(workspace, goalId)
   let changed = false
@@ -2034,17 +2055,20 @@ function settleDecisionGuardOutcome(
     if (
       asked.length > 0 &&
       asked.every((id) => settled.has(id)) &&
-      (entry.phase !== 'outcome' || entry.answerable !== answerable)
+      (entry.phase !== 'outcome' || entry.answerable !== answerable || entry.settledTurn !== turn)
     ) {
       entry.phase = 'outcome'
       entry.answerable = answerable
+      entry.settledTurn = turn
       changed = true
     }
   }
   if (changed) writeDecisionGuard(workspace, goalId, record)
 }
 
-/** Release a reservation after a denial, cancellation, or failure. */
+/** Release a reservation after a denial, cancellation, or failure. The closed
+ * original a re-ask superseded stays in the ledger, so the next ask keeps the
+ * re-ask link and its pending result is not auto-assumed. */
 function releaseDecisionGuard(workspace: string, goalId: string, askCallId: string): void {
   const record = readDecisionGuard(workspace, goalId)
   const entries = record.entries.filter(
@@ -2916,11 +2940,13 @@ function installBlockReview(ctx: Context, config: ResolvedBlockReviewConfig): vo
           'goal-question-review',
         )
       }
+      const askTurn = openTurnNumber(agent)
       const reserved = reserveDecisionGuard(reviewWorkspace, goal.id, {
         key,
         decisionDigest,
         askCallId: String(exec.callId),
         ...(bottleneckId === undefined ? {} : { bottleneckId }),
+        ...(askTurn === undefined ? {} : { turn: askTurn }),
       })
       if (reserved === undefined) {
         const existing = readDecisionGuard(reviewWorkspace, goal.id).entries.find(
@@ -4168,20 +4194,40 @@ function verifiedCheckpointReceipt(
 /**
  * The receipt decisions that may settle a pending ask or release a plan in one
  * turn. An assumed decision follows its goal epoch; an answered decision is
- * fresh only in the turn that recorded it.
+ * fresh in the turn that recorded it. A plan read also requires the answered
+ * decision's epoch to be current, and an answer with no epoch is accepted only
+ * while no goal exists (the pre-goal adoption turn). A historical coverage read
+ * keeps the turn-only rule: the answer was amended in its own turn.
  */
 function receiptDecisionsFor(
   receipt: CheckpointReceipt | undefined,
   epoch: GoalEpoch | undefined,
   turn?: number,
+  requireAnswerEpoch = false,
 ): readonly CheckpointDecision[] {
   if (receipt === undefined) return []
-  const assumedFresh =
-    epoch !== undefined && receipt.epoch !== undefined && epochMatches(receipt.epoch, epoch)
-  const answeredFresh = turn === undefined || receipt.turn === turn
   return receipt.decisions.filter((decision) =>
-    decision.kind === 'assumed' ? assumedFresh : answeredFresh,
+    receiptDecisionFresh(decision.kind, receipt, epoch, turn, requireAnswerEpoch),
   )
+}
+
+/** Whether one receipt decision is current for the read that asks. */
+function receiptDecisionFresh(
+  kind: 'answered' | 'assumed',
+  receipt: CheckpointReceipt,
+  epoch: GoalEpoch | undefined,
+  turn: number | undefined,
+  requireAnswerEpoch: boolean,
+): boolean {
+  if (kind === 'assumed') {
+    return epoch !== undefined && receipt.epoch !== undefined && epochMatches(receipt.epoch, epoch)
+  }
+  if (turn !== undefined && receipt.turn !== turn) return false
+  if (!requireAnswerEpoch) return true
+  // A pre-goal answer carries no epoch and is accepted only while no goal exists.
+  return receipt.epoch === undefined
+    ? epoch === undefined
+    : epoch !== undefined && epochMatches(receipt.epoch, epoch)
 }
 
 /** The full-identity hashes of the same decisions receiptDecisionsFor returns. */
@@ -4189,14 +4235,15 @@ function receiptDecisionKeysFor(
   receipt: CheckpointReceipt | undefined,
   epoch: GoalEpoch | undefined,
   turn?: number,
+  requireAnswerEpoch = false,
 ): readonly CheckpointDecisionKey[] {
   if (receipt?.decisionKeys === undefined) return []
-  const assumedFresh =
-    epoch !== undefined && receipt.epoch !== undefined && epochMatches(receipt.epoch, epoch)
-  const answeredFresh = turn === undefined || receipt.turn === turn
   return receipt.decisionKeys.filter((_key, index) => {
     const decision = receipt.decisions[index]
-    return decision !== undefined && (decision.kind === 'assumed' ? assumedFresh : answeredFresh)
+    return (
+      decision !== undefined &&
+      receiptDecisionFresh(decision.kind, receipt, epoch, turn, requireAnswerEpoch)
+    )
   })
 }
 
@@ -4710,10 +4757,16 @@ function latestCheckpointPlan(
     let decisions = input.decisions
     let decisionKeys: readonly CheckpointDecisionKey[] = []
     if (workspace !== undefined) {
-      const assumed = receipt?.decisions.some((decision) => decision.kind === 'assumed')
-      const current = assumed ? (typeof epoch === 'function' ? epoch() : epoch) : undefined
-      decisions = receiptDecisionsFor(receipt, current, settledTurn)
-      decisionKeys = receiptDecisionKeysFor(receipt, current, settledTurn)
+      // Both an assumed and an answered decision are bound to the epoch they
+      // were written under; only the goal-less adoption read carries none.
+      const current =
+        receipt === undefined || receipt.decisions.length === 0
+          ? undefined
+          : typeof epoch === 'function'
+            ? epoch()
+            : epoch
+      decisions = receiptDecisionsFor(receipt, current, settledTurn, true)
+      decisionKeys = receiptDecisionKeysFor(receipt, current, settledTurn, true)
     }
     const recordedNext =
       typeof receipt?.record.next === 'string' && receipt.record.next !== ''
@@ -5947,10 +6000,9 @@ function structuredGrants(workspace: string): StructuredGrant[] {
 function grantResourceCovers(resource: string, question: string): boolean {
   const escaped = resource.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')
   // A whole token: a prefix (rack-1 vs rack-10) or a suffix does not match.
-  return new RegExp(
-    `(?:^|[^\\p{L}\\p{N}\\p{M}_-])${escaped}(?![\\p{L}\\p{N}\\p{M}_-])`,
-    'u',
-  ).test(question)
+  return new RegExp(`(?:^|[^\\p{L}\\p{N}\\p{M}_-])${escaped}(?![\\p{L}\\p{N}\\p{M}_-])`, 'u').test(
+    question,
+  )
 }
 
 /**
@@ -6210,6 +6262,46 @@ function directMessageAfter(agent: Agent, index: number): boolean {
     // Any direct user message revokes; a confirmation reply settles its own ask
     // through the answered decision, so it is not a status exception either.
     if (kind === 'user' || kind === 'user-question-reply') return true
+  }
+  return false
+}
+
+/**
+ * Whether an answer's trust broke between its event and the checkpoint: a later
+ * direct message revokes it, and a pause, clear, completion, or material goal
+ * edit advances the epoch it was given under. The close check cannot catch this
+ * by order because the checkpoint records the already-advanced epoch.
+ */
+function answerTrustBrokenAfter(agent: Agent, index: number): boolean {
+  const events = sessionEvents(agent)
+  let objective: string | undefined
+  for (let cursor = 0; cursor <= index && cursor < events.length; cursor += 1) {
+    const event = events[cursor]
+    if (event?.type !== 'goal/change') continue
+    const data = event.data as unknown as { readonly goal?: { readonly objective?: unknown } }
+    if (typeof data.goal?.objective === 'string') objective = data.goal.objective
+  }
+  for (let cursor = index + 1; cursor < events.length; cursor += 1) {
+    const event = events[cursor]
+    if (event === undefined) continue
+    if (event.type === 'user/message') {
+      const kind: string = event.data.source.kind
+      if (kind === 'user' || kind === 'user-question-reply') return true
+      continue
+    }
+    if (event.type !== 'goal/change') continue
+    const data = event.data as unknown as {
+      readonly operation?: unknown
+      readonly goal?: { readonly objective?: unknown }
+    }
+    if (data.operation === 'pause' || data.operation === 'clear' || data.operation === 'complete') {
+      return true
+    }
+    const next = typeof data.goal?.objective === 'string' ? data.goal.objective : undefined
+    if (data.operation === 'edit' && next !== undefined && next !== objective) return true
+    if ((data.operation === 'create' || data.operation === 'edit') && next !== undefined) {
+      objective = next
+    }
   }
   return false
 }
@@ -7876,6 +7968,13 @@ function authenticateDecisions(
           `work_checkpoint.${field} claims an answer from an earlier turn; only a reply received in this turn is a fresh answer`,
         )
       }
+      // The answer must still be current at the write: a direct message or a
+      // material goal change after it revokes the choice.
+      if (answerTrustBrokenAfter(agent, outcome.index)) {
+        throw new Error(
+          `work_checkpoint.${field} claims an answer revoked by a later direct user message or goal change; record a fresh answer`,
+        )
+      }
       // A skipped item records no choice; it must not be written as an answer
       // and can never release a bottleneck.
       if (answer.selected.length === 0 && (answer.custom ?? '').trim() === '') {
@@ -8141,12 +8240,11 @@ function hostDecisionMerges(
   const covered = new Set(supplied.map((decision) => decision.askCallId))
   const evidenceWorkspace = workspaceFor(ctx, agent)
   const currentTurn = openTurnNumber(agent)
+  const guardEntries = readDecisionGuard(reviewWorkspace, goal.id).entries
   // A fresh re-ask supersedes the settled call it repeats: its stale decision
   // must not carry into a checkpoint.
   const reaskDigests = new Set(
-    readDecisionGuard(reviewWorkspace, goal.id)
-      .entries.filter((entry) => entry.reask === true)
-      .map((entry) => entry.decisionDigest),
+    guardEntries.filter((entry) => entry.reask === true).map((entry) => entry.decisionDigest),
   )
   for (const record of assumptionRecords(reviewWorkspace, agent.session.id)) {
     if (record.goalId !== goal.id || covered.has(record.askCallId)) continue
@@ -8202,10 +8300,27 @@ function hostDecisionMerges(
     // A reply received in this turn is fresh; an answer from an earlier turn is
     // never carried into a later checkpoint.
     if (currentTurn === undefined || turnAtEvent(agent, outcome.index) !== currentTurn) continue
+    if (answerTrustBrokenAfter(agent, outcome.index)) continue
     const answer = outcome.answers.find((item) => item.id === record.decisionId)
     if (answer === undefined) continue
+    // A skipped item records no choice; it must never release the lane.
+    if (answer.selected.length === 0 && (answer.custom ?? '').trim() === '') continue
     merged.push(decisionForAnswer(record.askCallId, answer))
     covered.add(record.askCallId)
+  }
+  // A re-ask has no assumption record: merge its fresh answer from the journal
+  // by its ask call id. Its reply is the supported way to answer a settled ask.
+  for (const entry of guardEntries) {
+    if (entry.reask !== true || covered.has(entry.askCallId)) continue
+    const outcome = askOutcomeFor(agent, entry.askCallId)
+    if (outcome?.kind !== 'answers') continue
+    if (currentTurn === undefined || turnAtEvent(agent, outcome.index) !== currentTurn) continue
+    if (answerTrustBrokenAfter(agent, outcome.index)) continue
+    for (const answer of outcome.answers) {
+      if (answer.selected.length === 0 && (answer.custom ?? '').trim() === '') continue
+      merged.push(decisionForAnswer(entry.askCallId, answer))
+    }
+    covered.add(entry.askCallId)
   }
   return merged
 }
@@ -8633,7 +8748,15 @@ function installCheckpointTool(
             (item) => item.askCallId === askCallId && item.kind === 'assumed',
           )
           // Amendments accumulate by question id; the reservation settles once.
-          settleDecisionGuardOutcome(workspace, goal.id, askCallId, [...ids], asked, answerable)
+          settleDecisionGuardOutcome(
+            workspace,
+            goal.id,
+            askCallId,
+            [...ids],
+            asked,
+            answerable,
+            turn,
+          )
         }
       }
       const assumed = assumedDecisions
@@ -9794,6 +9917,28 @@ export function apply(ctx: Context, config?: Config): void {
           : currentEpoch(ctx, goal, stateWorkspaceFor(ctx, agent as Agent))
       } catch {
         return undefined
+      }
+    },
+    /**
+     * The confirmed re-ask links, read by the workflows close. A reply to the
+     * settled call is covered only by the fresh call this ledger authenticated.
+     */
+    reaskLinksFor: (
+      agent: unknown,
+    ): readonly { readonly priorAskCallId: string; readonly askCallId: string }[] => {
+      if (!resolved.enabled) return []
+      try {
+        const goal = ctx.goals.get(agent as Agent)
+        if (goal === undefined) return []
+        const links: { priorAskCallId: string; askCallId: string }[] = []
+        for (const entry of readDecisionGuard(stateWorkspaceFor(ctx, agent as Agent), goal.id)
+          .entries) {
+          if (entry.reask !== true || entry.reaskPrior === undefined) continue
+          links.push({ priorAskCallId: entry.reaskPrior, askCallId: entry.askCallId })
+        }
+        return links
+      } catch {
+        return []
       }
     },
   })

@@ -320,6 +320,7 @@ export declare function checkpointCloseIssue(input: {
     readonly questionReplies?: readonly {
         readonly askCallId: string;
         readonly order: number;
+        readonly questionIds?: readonly string[];
     }[];
     /** Event order of the latest successful checkpoint result, for reply ordering. */
     readonly checkpointOrder?: number;
@@ -332,6 +333,15 @@ export declare function checkpointCloseIssue(input: {
      * written before that message was revoked and needs an amended checkpoint.
      */
     readonly lastDirectMessageSeq?: number;
+    /**
+     * Confirmed ask supersessions: a fresh re-ask the host authorized after its
+     * settled call. A reply to the prior call is covered only by the decision of
+     * the call it names here, never by another call that repeats the same id.
+     */
+    readonly reaskLinks?: readonly {
+        readonly priorAskCallId: string;
+        readonly askCallId: string;
+    }[];
 }): string | undefined;
 /** The completion branch: applies only when the task list is fully checked. */
 export declare function taskReviewCompletion(workspace: string, change: string, options?: ReviewUnitTextOptions): {
@@ -350,11 +360,16 @@ export declare function checkpointGateIssue(workspace: string, checkpointPath: s
     readonly questionReplies?: readonly {
         readonly askCallId: string;
         readonly order: number;
+        readonly questionIds?: readonly string[];
     }[];
     readonly checkpointOrder?: number;
     readonly defaultOnPending?: boolean;
     readonly epoch?: CheckpointGoalEpoch;
     readonly lastDirectMessageSeq?: number;
+    readonly reaskLinks?: readonly {
+        readonly priorAskCallId: string;
+        readonly askCallId: string;
+    }[];
 }): {
     readonly text: string;
 } | undefined;

@@ -25,6 +25,8 @@ export interface PlannedWorktree {
     readonly branch?: string;
     /** This row is the repository's primary checkout (never removable). */
     readonly primary: boolean;
+    /** The row's facts came from a full read; a display row is review-only. */
+    readonly deep: boolean;
     readonly status: WorktreeStatus;
     readonly reason: string;
     /** The owner's confirmed delete is refused too, not only the automatic sweep. */

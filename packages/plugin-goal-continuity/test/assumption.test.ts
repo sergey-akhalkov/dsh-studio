@@ -1044,6 +1044,28 @@ describe('assumption merge and supersession', () => {
       await cleanup()
     }
   })
+
+  it('does not merge a late answer revoked by a direct message before the checkpoint', async () => {
+    const { harness, cleanup } = await BlockReviewHarness.create({ respond: () => operational() })
+    try {
+      roundTurn(harness)
+      const gate = await harness.question(ASK)
+      harness.dispatchQuestion(gate.callId, { pending: true, callId: gate.callId })
+      // The assumed default is persisted first, then the human answers late.
+      const assumed = await harness.checkpoint(CONTINUE_PLAN)
+      expect(assumed.text).toContain('decisions: 1')
+      harness.lateReply(gate.callId, [{ id: 'stand-mode-context', selected: [OTHER_LABEL] }])
+      // The user withdraws the choice before the checkpoint: the answer is dead,
+      // and the checkpoint records the already-advanced epoch, so the close
+      // cannot catch it by order.
+      harness.directMessage('Withdraw that answer; keep the previous context.')
+      const revoked = await harness.checkpoint({ ...CONTINUE_PLAN, next: 'keep the context' })
+      expect(revoked.text).toContain('decisions: 0')
+      expect((await harness.readCheckpoint(1)).decisions).toEqual([])
+    } finally {
+      await cleanup()
+    }
+  })
 })
 
 describe('goal epoch', () => {
@@ -1144,6 +1166,7 @@ describe('restart re-review', () => {
   async function basePendingAsk(options: {
     readonly direct: boolean
     readonly verdict?: (run: ReviewRun) => string
+    readonly assume?: boolean
   }): Promise<BaseReview> {
     const created = await BlockReviewHarness.create({
       ...(options.verdict === undefined ? {} : { respond: options.verdict }),
@@ -1159,6 +1182,11 @@ describe('restart re-review', () => {
     }
     const gate = await harness.question(ASK)
     harness.dispatchQuestion(gate.callId, { pending: true, callId: gate.callId })
+    if (options.assume === true) {
+      // The host records the assumption with its trust; only this durable
+      // assumption can be revoked by the later direct message.
+      await harness.checkpoint(CONTINUE_PLAN)
+    }
     return {
       workspace: harness.workspace,
       sessionId: harness.session.id,
@@ -1297,8 +1325,14 @@ describe('restart re-review', () => {
   })
 
   it('does not restore trust after a direct user message revoked the assumption', async () => {
-    const base = await basePendingAsk({ direct: false })
+    const base = await basePendingAsk({
+      direct: false,
+      verdict: () => operational(),
+      assume: true,
+    })
     try {
+      // The assumption was durably recorded by the allowed operational ask.
+      expect(assumptionExists(base.workspace, base.sessionId, base.callId)).toBe(true)
       // A direct user message after the recorded assumption revokes it before
       // the restart; a successful re-review must not restore the trust.
       base.events.push({
@@ -1315,6 +1349,7 @@ describe('restart re-review', () => {
       const before = attemptCount(base.workspace)
       const harness = restartHarness(base)
       await settle(harness)
+      // The re-review runs and charges its bound, but the branch stays blocked.
       expect(attemptCount(base.workspace)).toBe(before + 1)
       expect(countCalls(harness, 'resume')).toBe(0)
       expect(harness.goals.goal?.activation).toBe('disarmed')

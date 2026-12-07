@@ -8321,6 +8321,36 @@ export function apply(ctx, config = {}) {
                 const replies = [];
                 let checkpointOrder;
                 let lastDirectMessageSeq;
+                /** The text blocks of one message content array. */
+                const textOf = (content) => Array.isArray(content)
+                    ? content
+                        .map((block) => typeof block === 'object' &&
+                        block !== null &&
+                        block.type === 'text' &&
+                        typeof block.text === 'string'
+                        ? block.text
+                        : '')
+                        .join('')
+                    : '';
+                /** The question ids one answer batch names; a non-JSON text names none. */
+                const answerIdsOf = (text) => {
+                    try {
+                        const value = JSON.parse(text);
+                        if (typeof value !== 'object' ||
+                            value === null ||
+                            !Array.isArray(value.answers)) {
+                            return undefined;
+                        }
+                        return (value.answers ?? [])
+                            .map((entry) => typeof entry === 'object' && entry !== null
+                            ? entry.id
+                            : undefined)
+                            .filter((entry) => typeof entry === 'string');
+                    }
+                    catch {
+                        return undefined;
+                    }
+                };
                 let start = 0;
                 for (let index = 0; index < events.length; index += 1) {
                     const event = events[index];
@@ -8347,32 +8377,9 @@ export function apply(ctx, config = {}) {
                         }
                         if (event.data?.message?.isError === true || !askCalls.has(callId))
                             continue;
-                        const content = event.data?.message?.content;
-                        const text = Array.isArray(content)
-                            ? content
-                                .map((block) => typeof block === 'object' &&
-                                block !== null &&
-                                block.type === 'text' &&
-                                typeof block.text === 'string'
-                                ? block.text
-                                : '')
-                                .join('')
-                            : '';
-                        try {
-                            const value = JSON.parse(text);
-                            if (typeof value === 'object' &&
-                                value !== null &&
-                                Array.isArray(value.answers)) {
-                                const answered = (value.answers ?? [])
-                                    .map((entry) => typeof entry === 'object' && entry !== null
-                                    ? entry.id
-                                    : undefined)
-                                    .filter((entry) => typeof entry === 'string');
-                                replies.push({ askCallId: callId, order: index, questionIds: answered });
-                            }
-                        }
-                        catch {
-                            // A non-JSON tool result is not an answer batch.
+                        const answered = answerIdsOf(textOf(event.data?.message?.content));
+                        if (answered !== undefined) {
+                            replies.push({ askCallId: callId, order: index, questionIds: answered });
                         }
                         continue;
                     }
@@ -8387,7 +8394,15 @@ export function apply(ctx, config = {}) {
                     }
                     if (source?.kind !== 'user-question-reply' || source.callId === undefined)
                         continue;
-                    replies.push({ askCallId: source.callId, order: index, questionIds: [] });
+                    // The reply carries its own answer batch: its question ids prove
+                    // which questions it actually answered.
+                    replies.push({
+                        askCallId: source.callId,
+                        order: index,
+                        questionIds: answerIdsOf(typeof event.data?.text === 'string'
+                            ? event.data.text
+                            : textOf(event.data?.content)) ?? [],
+                    });
                 }
                 return {
                     ...(checkpointOrder === undefined ? {} : { checkpointOrder }),
@@ -8413,6 +8428,19 @@ export function apply(ctx, config = {}) {
                     return undefined;
                 }
             })();
+            const isReaskLinks = (value) => Array.isArray(value) &&
+                value.every((entry) => typeof entry === 'object' &&
+                    entry !== null &&
+                    typeof entry.priorAskCallId === 'string' &&
+                    typeof entry.askCallId === 'string');
+            const reaskLinks = (() => {
+                try {
+                    return goalContinuity?.reaskLinksFor?.(payload.agent);
+                }
+                catch {
+                    return undefined;
+                }
+            })();
             const checkpointOptions = (turn) => ({
                 ...checkpointFreshness(sessionId, turn),
                 workerVisible: workerToolVisible(payload.agent),
@@ -8429,6 +8457,7 @@ export function apply(ctx, config = {}) {
                     : { lastDirectMessageSeq: replyEvidence.lastDirectMessageSeq }),
                 defaultOnPending: effectiveDefaultOnPending,
                 ...(isGoalEpoch(goalEpoch) ? { epoch: goalEpoch } : {}),
+                ...(isReaskLinks(reaskLinks) ? { reaskLinks } : {}),
             });
             const checkpointTurnOf = (path) => {
                 const name = path.replaceAll('\\', '/').split('/').at(-1) ?? '';
