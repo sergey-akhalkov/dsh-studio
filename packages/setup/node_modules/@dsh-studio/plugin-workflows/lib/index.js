@@ -4642,6 +4642,7 @@ export function apply(ctx, config = {}) {
             readable: false,
             ok: false,
             exitCode: 1,
+            exitCodeConfirmed: false,
         };
         if (record === undefined || value === undefined)
             return unreadable;
@@ -4680,7 +4681,9 @@ export function apply(ctx, config = {}) {
             readable: true,
             ok,
             exitCode: typeof exitCode === 'number' ? exitCode : 1,
+            exitCodeConfirmed: typeof exitCode === 'number',
             ...(value.timedOut === true ? { timedOut: true } : {}),
+            ...(value.aborted === true ? { aborted: true } : {}),
             ...(typeof signal === 'string' ? { signal } : {}),
             ...(denied ? { sandboxDenied: true } : {}),
             ...(typeof value.cwd === 'string' && value.cwd !== '' ? { cwd: value.cwd } : {}),
@@ -4729,6 +4732,22 @@ export function apply(ctx, config = {}) {
             return false;
         return info.code === 'ABORTED_BEFORE_DISPATCH';
     };
+    /**
+     * Whether the host cancelled a call after it started: the registry reports
+     * `ABORTED` and replaces the result, so no command outcome or exit code is
+     * left. Only a plain exit code is a confirmed command result.
+     */
+    const abortedAfterDispatch = (result) => {
+        if (typeof result !== 'object' || result === null)
+            return false;
+        const error = result.error;
+        if (typeof error !== 'object' || error === null)
+            return false;
+        const info = error.info;
+        if (typeof info !== 'object' || info === null)
+            return false;
+        return info.code === 'ABORTED';
+    };
     const liveToolRunner = (agent) => {
         const tools = ctx.get('tools');
         if (typeof tools?.execute !== 'function')
@@ -4768,12 +4787,27 @@ export function apply(ctx, config = {}) {
                 const isShellTool = request.name === 'pwsh' || request.name === 'bash' || request.name === 'terminal_send';
                 const shell = isShellTool ? shellOutcomeOf(first.result) : undefined;
                 const failure = toolFailureDetail(first.result);
-                const failed = (detail) => ({
+                const failed = (detail, exitCode) => ({
                     ok: false,
                     error: `the ${request.name} tool call failed${detail === undefined ? '' : `: ${detail}`}`,
+                    ...(exitCode === undefined ? {} : { exitCode }),
                 });
+                if (abortedAfterDispatch(first.result) || shell?.aborted === true) {
+                    return {
+                        ok: false,
+                        aborted: true,
+                        error: `the ${request.name} tool call was aborted`,
+                    };
+                }
                 if (shell !== undefined && (shell.background === true || !shell.ok)) {
-                    return failed(failure ?? `exit code ${String(shell.exitCode)}`);
+                    // Only a plain non-zero exit is a confirmed command result; a timeout,
+                    // signal, sandbox denial, or unreadable result leaves no exit code.
+                    const confirmedExit = shell.exitCodeConfirmed &&
+                        shell.exitCode !== 0 &&
+                        shell.timedOut !== true &&
+                        shell.signal === undefined &&
+                        shell.sandboxDenied !== true;
+                    return failed(failure ?? `exit code ${String(shell.exitCode)}`, confirmedExit ? shell.exitCode : undefined);
                 }
                 if (shell === undefined &&
                     first.result?.isError === true) {
@@ -6598,17 +6632,19 @@ export function apply(ctx, config = {}) {
             },
             now: journal.time(),
         });
-        // A confirmed dispatch failure is a fact the turn stop cannot undo: a stop
-        // that lands after the non-zero result must not leave the stored run
-        // retryable, or the next close would dispatch the same command again.
-        // Persist that result without the turn-stop fence; a stop before any result
-        // still persists nothing (design D4/D5).
+        // A confirmed non-zero exit is a fact the turn stop cannot undo: a stop
+        // that lands after the result must not leave the stored run retryable, or
+        // the next close would dispatch the same command again. A cancelled or
+        // unknown result carries no confirmed exit and still persists nothing
+        // (design D4/D5).
         const confirmedDispatchFailure = result.run.steps.some((step) => {
             const stored = run.steps.find((entry) => entry.id === step.id)?.evidence;
             const previousCallId = stored?.kind === 'tool' ? stored.callId : undefined;
             return (step.state === 'failed' &&
                 step.evidence?.kind === 'tool' &&
-                step.evidence.callId !== previousCallId);
+                step.evidence.callId !== previousCallId &&
+                step.evidence.exitCode !== undefined &&
+                step.evidence.exitCode !== 0);
         });
         if (result.run !== run && (!aborted() || confirmedDispatchFailure)) {
             return await persistRun(workspace, result.run, auth, generation, sessionGenerationAtStart, run.updatedAt, confirmedDispatchFailure ? undefined : aborted);

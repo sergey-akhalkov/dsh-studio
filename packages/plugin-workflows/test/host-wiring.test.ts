@@ -287,6 +287,10 @@ function fakeHost(
     readonly shellExitCode?: number
     /** Runs after a dispatched command produced its result, before the host settles it. */
     readonly onShellResult?: () => void
+    /** Return the host's post-dispatch `ABORTED` result (no exit code) once, then run normally. */
+    readonly toolAbortDuringExecute?: boolean
+    /** Runs when that aborted result is produced, so a test can stop the turn there. */
+    readonly onToolAborted?: () => void
     /** The current goal epoch the goal-continuity status exposes to the close. */
     readonly goalEpoch?: unknown
     /** Confirmed re-ask links the goal-continuity status exposes to the close. */
@@ -390,6 +394,7 @@ function fakeHost(
     },
   }
   if (options.toolExecute === true) {
+    let abortedDuringExecute = false
     tools.execute = async (input: {
       calls: ReadonlyArray<{ type: 'tool-call'; id: string; name: string; arguments: string }>
     }) => {
@@ -422,6 +427,24 @@ function fakeHost(
               error: {
                 message: 'tool call aborted before dispatch',
                 info: { name: 'AbortError', code: 'ABORTED_BEFORE_DISPATCH' },
+              },
+            },
+          })
+          continue
+        }
+        if (!denied && options.toolAbortDuringExecute === true && !abortedDuringExecute) {
+          // The host cancels the started call: the result carries the ABORTED
+          // code and no shell outcome, exactly like the live registry.
+          abortedDuringExecute = true
+          options.onToolAborted?.()
+          results.push({
+            callId: call.id,
+            result: {
+              isError: true,
+              content: [{ type: 'text', text: 'Error: the tool call was aborted' }],
+              error: {
+                message: 'the tool call was aborted',
+                info: { name: 'AbortError', code: 'ABORTED' },
               },
             },
           })
@@ -8640,6 +8663,44 @@ describe('intake dispatch recovery', () => {
     expect((await createChange())?.state).toBe('failed')
     // One dispatch across both closes: the command never ran twice.
     expect(host.toolExecutions).toHaveLength(1)
+  })
+
+  it('leaves the run open when the stop aborts the dispatched command before its result', async () => {
+    const { workspace, runs, auth, run } = await preparedIntake({ id: 'create-change' })
+    const controller = new AbortController()
+    const host = fakeHost(workspace, {
+      toolExecute: true,
+      toolAbortDuringExecute: true,
+      onToolAborted: () => controller.abort(),
+    })
+    apply(host.ctx as never)
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    await runs.writeRun(workspace, run, auth)
+    const runId = run.id
+    const createChange = async () =>
+      (await runs.readAuthenticatedRun(workspace, runId, auth))?.steps.find(
+        (step) => step.id === 'create-change',
+      )
+    await host.emit('agent/turn-stopping', {
+      agent: host.agent,
+      turn: 1,
+      signal: controller.signal,
+    })
+    // An ABORTED result carries no command outcome: the stopped close must
+    // leave the stored run retryable, with no failed step and no attempt bump.
+    const first = await runs.readAuthenticatedRun(workspace, runId, auth)
+    expect(first?.status).toBe('running')
+    expect((await createChange())?.state).toBe('open')
+    expect((await createChange())?.attempts).toBeUndefined()
+    expect(host.toolExecutions).toHaveLength(1)
+    // The next live close retries the aborted call exactly once.
+    await host.emit('agent/turn-stopping', { agent: host.agent, turn: 2 })
+    await waitFor(async () => (await createChange())?.state === 'done')
+    expect(host.toolExecutions).toHaveLength(2)
+    // The completed call is never dispatched a second time.
+    await host.emit('agent/turn-stopping', { agent: host.agent, turn: 3 })
+    expect(host.toolExecutions).toHaveLength(2)
+    expect((await createChange())?.state).toBe('done')
   })
 
   async function recoverFromOwnCall(command: string, callId: string): Promise<void> {

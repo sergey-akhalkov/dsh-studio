@@ -1260,6 +1260,24 @@ it('keeps a host-confirmed not-started dispatch retryable and a lost result term
   })
   expect(lost.steps[0]?.state).toBe('failed')
   expect(lost.status).toBe('failed')
+  // A cancelled call has no command outcome: settle nothing so the next close
+  // can retry it.
+  const cancelled = await runToolStep({
+    run: toolRun(),
+    definition: toolDefinition,
+    step: toolDefinition.steps[0] as (typeof toolDefinition.steps)[number],
+    runner: {
+      async call() {
+        return { ok: false, aborted: true, error: 'the tool call was aborted' }
+      },
+    },
+    owned: new OwnedCalls(),
+    evidenceContext,
+  })
+  expect(cancelled.steps[0]?.state).toBe('open')
+  expect(cancelled.steps[0]?.attempts).toBeUndefined()
+  expect(cancelled.steps[0]?.evidence).toBeUndefined()
+  expect(cancelled.status).toBe('running')
 })
 
 it('keeps a command that ran and failed terminal when a cancel lands after its start', async () => {
@@ -1271,7 +1289,7 @@ it('keeps a command that ran and failed terminal when a cancel lands after its s
     runner: {
       async call() {
         controller.abort()
-        return { ok: false, error: 'exit code 1' }
+        return { ok: false, exitCode: 1, error: 'exit code 1' }
       },
     },
     owned: new OwnedCalls(),
@@ -1279,7 +1297,7 @@ it('keeps a command that ran and failed terminal when a cancel lands after its s
     signal: controller.signal,
   })
   expect(run.steps[0]?.state).toBe('failed')
-  expect(run.steps[0]?.evidence).toMatchObject({ kind: 'tool' })
+  expect(run.steps[0]?.evidence).toMatchObject({ kind: 'tool', exitCode: 1 })
   expect(run.status).toBe('failed')
 })
 

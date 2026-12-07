@@ -895,6 +895,10 @@ export interface ToolDispatchResult {
   readonly error?: string
   /** The host confirmed the call never reached its command. */
   readonly notStarted?: true
+  /** The host cancelled the started call; there is no command outcome. */
+  readonly aborted?: true
+  /** The plain shell exit code the host confirmed, when the result carries one. */
+  readonly exitCode?: number
 }
 
 export interface ToolRunner {
@@ -1074,9 +1078,19 @@ export async function runToolStep(input: ToolStepInput): Promise<WorkflowRun> {
   if (outcome.notStarted === true) {
     return notStarted('the dispatch did not start: the host refused the call before it ran')
   }
+  if (outcome.aborted === true) {
+    // A cancelled call has no command outcome: settle nothing so the stored run
+    // keeps its open step and the next close retries the command.
+    return input.run
+  }
   if (!outcome.ok) {
     const reason = `the tool call failed${outcome.error === undefined ? '' : `: ${outcome.error.slice(0, 200)}`}`
-    return failed(reason, { kind: 'tool', callId, detail: 'the tool call failed' })
+    return failed(reason, {
+      kind: 'tool',
+      callId,
+      detail: 'the tool call failed',
+      ...(outcome.exitCode === undefined ? {} : { exitCode: outcome.exitCode }),
+    })
   }
   return settleStep(input.run, input.step.id, 'done', {
     at: input.now,

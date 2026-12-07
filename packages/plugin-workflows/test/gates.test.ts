@@ -23,6 +23,7 @@ import {
   DAY_MS,
   listAuthenticatedRuns,
   pruneRuns,
+  readAuthenticatedRun,
   runPath,
   runsDirectory,
   setRunStatus,
@@ -1077,11 +1078,37 @@ describe('pre-execute intake gate', () => {
       expect(current?.attempts).toBe(refusal)
       expect(current?.steers).toBe(refusal)
     }
+    // The third refusal's count survives the store: the close gate never
+    // rewrites the engine's own dispatch attempts.
+    await writeRun(workspace, run, gateAuth())
+    const stored = await readAuthenticatedRun(workspace, run.id, gateAuth())
+    if (stored === undefined) throw new Error('the stored intake run is missing')
+    expect(stored.steps.find((entry) => entry.id === 'create-change')?.attempts).toBe(3)
+    // The fourth close goes through the handler on the re-read run. It steers
+    // the bounded step but keeps the counter and the agent's own call as the
+    // remedy.
+    const fourth = evaluateTurnClose({
+      run: stored,
+      definition,
+      agent,
+      evidenceContext: evidenceContextFor(),
+      turn: 2,
+      maxBlocks: 3,
+      installedLegacy: installed,
+    })
+    await writeRun(workspace, fourth.run, gateAuth())
+    const afterFourth = await readAuthenticatedRun(workspace, run.id, gateAuth())
+    if (afterFourth === undefined) throw new Error('the stored intake run disappeared')
+    expect(afterFourth.steps.find((entry) => entry.id === 'create-change')?.attempts).toBe(3)
+    const storedRuns = await listAuthenticatedRuns(workspace, gateAuth())
+    expect(await evaluateIntakeGate(gateInput(workspace, storedRuns, []))).toMatchObject({
+      kind: 'allow',
+    })
     // The next close stops dispatching and leaves the agent's own call as the
     // remedy named on the step.
     let dispatches = 0
     const bounded = await advanceIntake({
-      run,
+      run: afterFourth,
       definition,
       values: { name: 'auth' },
       evidenceContext: evidenceContextFor(),
