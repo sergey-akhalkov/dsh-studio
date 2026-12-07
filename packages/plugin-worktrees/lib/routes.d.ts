@@ -50,6 +50,8 @@ export interface WireWorktree {
     readonly branch: string | null;
     readonly head: string;
     readonly primary: boolean;
+    /** The facts came from a full read; a display row is review-only. */
+    readonly deep: boolean;
     readonly status: WorktreeStatus;
     readonly reason: string;
     readonly permanent: boolean;
@@ -66,6 +68,15 @@ export interface WireWorktree {
     /** The last measured disk usage; null until a scan ran. */
     readonly size: WireSize | null;
 }
+/** The cache state and snapshot instants of the list response. */
+export interface ListCache {
+    /** A cold request filled the display snapshot; otherwise the snapshot age decides. */
+    readonly state: 'cold' | 'fresh' | 'refreshing';
+    /** ISO instant of the display snapshot; null only before any read succeeded. */
+    readonly displayAt: string | null;
+    /** ISO instant of the deep snapshot; null before the first deep refresh lands. */
+    readonly deepAt: string | null;
+}
 /** The list response. */
 export interface ListPayload {
     readonly repo: {
@@ -78,7 +89,26 @@ export interface ListPayload {
         /** Agents running a turn in this workspace right now. */
         readonly liveAgents: number;
     };
+    readonly cache: ListCache;
     readonly worktrees: readonly WireWorktree[];
+}
+/** The repository a cached inventory must still belong to. */
+export interface InventoryTarget {
+    readonly commonDir?: string;
+    readonly commonId?: string;
+}
+/** The Host-side cache state and instants of one workspace's inventory. */
+export interface InventoryCacheState {
+    readonly state: ListCache['state'];
+    /** When the display snapshot finished, epoch milliseconds. */
+    readonly displayAt: number;
+    /** When the deep snapshot finished, or null before the first one. */
+    readonly deepAt: number | null;
+}
+/** The cached inventory of one workspace with the state it was served at. */
+export interface InventoryAnswer {
+    readonly facts: RepositoryFacts;
+    readonly cache: InventoryCacheState;
 }
 /** One uncommitted or untracked file as the panel receives it. */
 export interface WireFile {
@@ -207,10 +237,21 @@ export interface WorktreeViews {
         commonDir: string;
         commonId: string;
     } | undefined>;
+    /**
+     * The workspace's cached inventory: the display snapshot's registration
+     * version with the newest deep facts merged onto it. A missing snapshot is
+     * stale, so the first request pays one display read and starts the deep one.
+     */
+    inventory(workspace: string, expected?: InventoryTarget): Promise<InventoryAnswer>;
+    /**
+     * Drop the display snapshot of a repository a removal just changed, so the
+     * next list shows the new registration instead of the removed row.
+     */
+    invalidateDisplay?(commonDir: string): void;
     /** Every retained workspace with its cached sizes and category counts. */
     overview(currentWorkspace: string | undefined): Promise<OverviewPayload>;
     /** Measure one workspace's checkouts; a rescan bypasses a fresh cache. */
-    measure(workspace: string, rescan: boolean, expectedCommonDir?: string): Promise<Map<string, WireSize>>;
+    measure(workspace: string, rescan: boolean, expectedCommonDir?: string, expectedCommonId?: string): Promise<Map<string, WireSize>>;
     /** The cached sizes of the given paths; never scans. */
     cachedSizes(paths: readonly string[]): ReadonlyMap<string, WireSize>;
     /**

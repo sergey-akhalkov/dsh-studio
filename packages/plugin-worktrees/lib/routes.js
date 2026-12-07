@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { lstat } from 'node:fs/promises';
 import { FINGERPRINT_MAX_INPUT_BYTES, readDiffReview, } from './diff.js';
-import { canonicalPath, commitsOutsideBase, containedLeaf, DigestBudget, digestInside, mapLimit, matchPathIndex, readIndexLines, } from './git.js';
+import { commitsOutsideBase, containedLeaf, DigestBudget, digestInside, mapLimit, readIndexLines, } from './git.js';
 import { planRepository, planWorktree, } from './policy.js';
 /**
  * The five Host routes behind the Worktrees panel. Every request carries a live
@@ -47,6 +47,7 @@ function wireRow(row, size = null, confirmable = false) {
         branch: row.branch ?? null,
         head: row.head,
         primary: row.primary,
+        deep: row.deep,
         status: row.status,
         reason: row.reason,
         permanent: row.permanent,
@@ -95,11 +96,6 @@ function statusKey(changed) {
         .sort()
         .join('\u0001');
 }
-/** Match a caller's path against the fresh inventory without folding distinct checkouts. */
-function matchRow(items, pathOf, wanted) {
-    const index = matchPathIndex(items.map(pathOf), wanted);
-    return index === -1 ? undefined : items[index];
-}
 /** A changed candidate refusal that still names the refreshed inventory. */
 async function changedCandidateResponse(candidate, host, workspace) {
     // The refreshed details are built after asynchronous reads; sample the
@@ -122,6 +118,7 @@ async function refreshedDetail(candidate, host, workspace) {
 /** Whether the Host can review and confirm a force delete for this row. */
 export function rowConfirmable(row, facts, baseCommit, liveAgents) {
     if (facts === undefined ||
+        !facts.deep ||
         row.permanent ||
         row.safe ||
         row.status === 'unknown-base' ||
@@ -131,7 +128,15 @@ export function rowConfirmable(row, facts, baseCommit, liveAgents) {
     }
     return confirmationRefusal(row, facts, baseCommit) === undefined;
 }
-function listPayload(plan, facts, config, cached) {
+/** The list's cache state as the panel receives it. */
+function wireCache(cache) {
+    return {
+        state: cache.state,
+        displayAt: iso(cache.displayAt),
+        deepAt: cache.deepAt === null ? null : iso(cache.deepAt),
+    };
+}
+function listPayload(plan, facts, config, cached, cache) {
     const worktrees = new Map(facts.worktrees.map((entry) => [entry.checkout.path, entry]));
     return {
         repo: {
@@ -143,6 +148,7 @@ function listPayload(plan, facts, config, cached) {
             minIdleMinutes: config.minIdleMinutes,
             liveAgents: plan.liveAgents,
         },
+        cache: wireCache(cache),
         worktrees: plan.worktrees.map((row) => wireRow(row, cached.get(row.path) ?? null, rowConfirmable(row, worktrees.get(row.path), facts.baseCommit, plan.liveAgents))),
     };
 }
@@ -395,9 +401,27 @@ export function createWorktreeRoutes(host) {
                 if ('response' in resolved)
                     return resolved.response;
                 try {
-                    const { plan, facts } = await planWorkspace(host, resolved.workspace, resolved.commonDir);
+                    const inventory = host.views?.inventory === undefined
+                        ? undefined
+                        : await host.views.inventory(resolved.workspace, {
+                            ...(resolved.commonDir === undefined ? {} : { commonDir: resolved.commonDir }),
+                            ...(resolved.commonId === undefined ? {} : { commonId: resolved.commonId }),
+                        });
+                    if (inventory === undefined) {
+                        // A Host without the workspace registry still lists from one full
+                        // read; there is no cache to report.
+                        const { plan, facts } = await planWorkspace(host, resolved.workspace, resolved.commonDir);
+                        const cached = host.views?.cachedSizes(plan.worktrees.map((row) => row.path)) ?? new Map();
+                        const at = host.now();
+                        return jsonResponse(200, listPayload(plan, facts, host.config, cached, {
+                            state: 'fresh',
+                            displayAt: at,
+                            deepAt: at,
+                        }));
+                    }
+                    const plan = planRepository(inventory.facts, host.config, host.now(), await host.liveAgentCount(resolved.workspace));
                     const cached = host.views?.cachedSizes(plan.worktrees.map((row) => row.path)) ?? new Map();
-                    return jsonResponse(200, listPayload(plan, facts, host.config, cached));
+                    return jsonResponse(200, listPayload(plan, inventory.facts, host.config, cached, inventory.cache));
                 }
                 catch (error) {
                     return errorResponse(500, errorText(error));
@@ -415,18 +439,17 @@ export function createWorktreeRoutes(host) {
                 const wantedRaw = new URL(request.url).searchParams.get('path') ?? '';
                 if (wantedRaw === '')
                     return errorResponse(400, 'A worktree path is required.');
-                const wanted = await canonicalPath(wantedRaw);
                 try {
-                    const { facts, plan } = await planWorkspace(host, resolved.workspace, resolved.commonDir);
-                    const row = matchRow(plan.worktrees, (entry) => entry.path, wanted);
-                    const worktree = row === undefined
-                        ? undefined
-                        : matchRow(facts.worktrees, (entry) => entry.checkout.path, row.path);
-                    if (row === undefined || worktree === undefined) {
+                    // The review reads only the addressed checkout: the candidate read is
+                    // its fresh registration plus identity proof and a complete read.
+                    const fresh = await host.readCandidate(resolved.workspace, wantedRaw, resolved.commonDir, resolved.commonId);
+                    if (fresh === undefined) {
                         return errorResponse(400, 'That path is not a linked worktree in this workspace.');
                     }
+                    const liveAgents = await host.liveAgentCount(resolved.workspace);
+                    const row = planCandidate(fresh.facts, fresh.identity, host, liveAgents);
                     const size = host.views?.cachedSizes([row.path]).get(row.path) ?? null;
-                    return jsonResponse(200, await detailOf(row, worktree, facts.baseCommit, size, liveTurnRefusal(plan.liveAgents)));
+                    return jsonResponse(200, await detailOf(row, fresh.facts, fresh.identity.baseCommit, size, fresh.changedReason ?? liveTurnRefusal(liveAgents)));
                 }
                 catch (error) {
                     return errorResponse(500, errorText(error));
@@ -501,47 +524,45 @@ export function createWorktreeRoutes(host) {
                 const fingerprint = typeof body?.fingerprint === 'string' ? body.fingerprint : '';
                 if (wantedRaw === '')
                     return errorResponse(400, 'A worktree path is required.');
-                const wanted = await canonicalPath(wantedRaw);
                 const resolved = await workspaceFor(host, bodyTarget(body));
                 if ('response' in resolved)
                     return resolved.response;
                 const workspace = resolved.workspace;
                 try {
-                    // Bind the request to the repository the first inventory resolved:
-                    // every destructive read below re-proves that common directory and
-                    // its filesystem identity, so a replacement repository cannot take
-                    // over the request between listing and removal.
-                    const { plan, facts } = await planWorkspace(host, workspace, resolved.commonDir);
-                    const enrolledDir = resolved.commonDir ?? facts.commonDir;
-                    const enrolledId = resolved.commonId ?? facts.commonId;
-                    if (enrolledId === undefined) {
-                        return errorResponse(409, 'The repository identity could not be established, so removal is refused');
-                    }
-                    if (facts.commonDir !== enrolledDir) {
-                        return errorResponse(409, 'The workspace now resolves to another repository.');
-                    }
-                    const planned = matchRow(plan.worktrees, (entry) => entry.path, wanted);
-                    if (planned === undefined) {
-                        return errorResponse(400, 'That path is not a linked worktree in this workspace.');
-                    }
-                    if (planned.permanent)
-                        return errorResponse(409, planned.reason);
-                    // A live turn is a permanent refusal independent of the displayed
-                    // status, so evaluate the current synchronous count before the dirty,
-                    // unmerged, detached, or manual classification below.
+                    // A removal reads only the addressed checkout. The candidate read is
+                    // the fresh registration plus the common directory's identity proof;
+                    // every repeat below re-reads that same path, so no neighbor's facts
+                    // are read and a stale cache row can only be a hint.
+                    // Resolve agent ownership before the first refusal: the synchronous
+                    // count treats an unclassified agent as local to this workspace.
+                    const liveAgents = await host.liveAgentCount(workspace);
                     const initialLiveRefusal = currentLiveRefusal(host, workspace);
                     if (initialLiveRefusal !== undefined)
                         return errorResponse(409, initialLiveRefusal);
-                    const liveAgents = await host.liveAgentCount(workspace);
-                    const fresh = await host.readCandidate(workspace, planned.path, enrolledDir, enrolledId);
+                    const fresh = await host.readCandidate(workspace, wantedRaw, resolved.commonDir, resolved.commonId);
                     if (fresh === undefined) {
-                        return errorResponse(409, 'That worktree is no longer registered.');
+                        return errorResponse(400, 'That path is not a linked worktree in this workspace.');
+                    }
+                    // An agent that started during the candidate read refuses the request
+                    // before any confirmation is offered, with the refreshed detail.
+                    const startedAgents = host.liveAgentCountNow?.(workspace);
+                    if (startedAgents !== undefined && startedAgents > 0) {
+                        const refusal = liveTurnRefusal(startedAgents) ?? 'A turn started';
+                        return errorResponse(409, refusal, {
+                            detail: await detailOf(planCandidate(fresh.facts, fresh.identity, host, startedAgents), fresh.facts, fresh.identity.baseCommit, null, refusal),
+                        });
+                    }
+                    const enrolledDir = resolved.commonDir ?? fresh.identity.commonDir;
+                    const enrolledId = resolved.commonId ?? fresh.identity.commonId;
+                    if (enrolledId === undefined) {
+                        return errorResponse(409, 'The repository identity could not be established, so removal is refused');
                     }
                     if (fresh.changedReason !== undefined) {
                         return changedCandidateResponse(fresh, host, workspace);
                     }
                     const row = planCandidate(fresh.facts, fresh.identity, host, liveAgents);
                     const worktree = fresh.facts;
+                    const candidatePath = worktree.checkout.path;
                     if (row.permanent)
                         return errorResponse(409, row.reason);
                     if (row.safe) {
@@ -553,7 +574,7 @@ export function createWorktreeRoutes(host) {
                         // No state read before this asynchronous lookup may authorize the
                         // removal: re-read the candidate, then take the synchronous live
                         // count without another await.
-                        const current = await host.readCandidate(workspace, planned.path, enrolledDir, enrolledId);
+                        const current = await host.readCandidate(workspace, candidatePath, enrolledDir, enrolledId);
                         if (current === undefined) {
                             return errorResponse(409, 'That worktree is no longer registered.');
                         }
@@ -586,6 +607,7 @@ export function createWorktreeRoutes(host) {
                         catch (error) {
                             return errorResponse(409, errorText(error));
                         }
+                        host.views?.invalidateDisplay?.(current.identity.commonDir);
                         return jsonResponse(200, {
                             ok: true,
                             path: currentRow.path,
@@ -608,7 +630,7 @@ export function createWorktreeRoutes(host) {
                     if (fingerprint === '' || fingerprint !== confirmation.fingerprint) {
                         return errorResponse(409, 'The worktree changed after the confirmation; review the refreshed details.', { confirmation });
                     }
-                    const latest = await host.readCandidate(workspace, planned.path, enrolledDir, enrolledId);
+                    const latest = await host.readCandidate(workspace, candidatePath, enrolledDir, enrolledId);
                     if (latest === undefined) {
                         return errorResponse(409, 'That worktree is no longer registered.');
                     }
@@ -637,7 +659,7 @@ export function createWorktreeRoutes(host) {
                     // Hashing is the last long read. Re-read the candidate after it so a
                     // same-path edit, a new path, or a new commit made during the hash is
                     // judged against the submitted fingerprint.
-                    const recheck = await host.readCandidate(workspace, planned.path, enrolledDir, enrolledId);
+                    const recheck = await host.readCandidate(workspace, candidatePath, enrolledDir, enrolledId);
                     if (recheck === undefined) {
                         return errorResponse(409, 'That worktree is no longer registered.');
                     }
@@ -666,7 +688,7 @@ export function createWorktreeRoutes(host) {
                     const afterHash = await host.readStatus(recheck.facts.checkout.path);
                     if (!afterHash.complete ||
                         statusKey(afterHash.changed) !== statusKey(recheck.facts.changed)) {
-                        const refreshed = await host.readCandidate(workspace, planned.path, enrolledDir, enrolledId);
+                        const refreshed = await host.readCandidate(workspace, candidatePath, enrolledDir, enrolledId);
                         return errorResponse(409, 'The worktree changed after the confirmation; review the refreshed details.', {
                             ...(refreshed === undefined
                                 ? {}
@@ -676,7 +698,7 @@ export function createWorktreeRoutes(host) {
                     // The last full read is authoritative: an empty commit on a detached
                     // HEAD, a same-path edit after its digest, or a staged-blob change
                     // during the status read must invalidate the submitted confirmation.
-                    const settled = await host.readCandidate(workspace, planned.path, enrolledDir, enrolledId);
+                    const settled = await host.readCandidate(workspace, candidatePath, enrolledDir, enrolledId);
                     if (settled === undefined) {
                         return errorResponse(409, 'That worktree is no longer registered.');
                     }
@@ -700,7 +722,7 @@ export function createWorktreeRoutes(host) {
                     // catches a path created during that hash and a registration change
                     // made after it (a detach at the same commit included); its result is
                     // the one the removal is bound to.
-                    const guard = await host.readCandidate(workspace, planned.path, enrolledDir, enrolledId);
+                    const guard = await host.readCandidate(workspace, candidatePath, enrolledDir, enrolledId);
                     if (guard === undefined) {
                         return errorResponse(409, 'That worktree is no longer registered.');
                     }
@@ -736,7 +758,7 @@ export function createWorktreeRoutes(host) {
                     // A path created while the final fingerprint was hashed is not in that
                     // fingerprint: one more complete inventory that must match it closes
                     // the window before the removal.
-                    const finalRead = await host.readCandidate(workspace, planned.path, enrolledDir, enrolledId);
+                    const finalRead = await host.readCandidate(workspace, candidatePath, enrolledDir, enrolledId);
                     if (finalRead === undefined ||
                         finalRead.changedReason !== undefined ||
                         finalRead.facts.checkout.head !== guard.facts.checkout.head ||
@@ -764,7 +786,7 @@ export function createWorktreeRoutes(host) {
                     // One final complete read after the fingerprint proves both the path
                     // inventory and the containment set; a child checkout registered under
                     // an ignored directory is invisible to a status-only read.
-                    const lastRead = await host.readCandidate(workspace, planned.path, enrolledDir, enrolledId);
+                    const lastRead = await host.readCandidate(workspace, candidatePath, enrolledDir, enrolledId);
                     if (lastRead === undefined ||
                         lastRead.changedReason !== undefined ||
                         !lastRead.facts.statusComplete ||
@@ -798,10 +820,11 @@ export function createWorktreeRoutes(host) {
                     const afterHashRefusal = liveTurnRefusal(afterHashAgents);
                     if (afterHashRefusal !== undefined)
                         return errorResponse(409, afterHashRefusal);
-                    await host.remove(guard.identity.primary, planned.path, true);
+                    await host.remove(guard.identity.primary, candidatePath, true);
+                    host.views?.invalidateDisplay?.(guard.identity.commonDir);
                     return jsonResponse(200, {
                         ok: true,
-                        path: planned.path,
+                        path: candidatePath,
                         forced: true,
                     });
                 }
@@ -854,7 +877,7 @@ export function createWorktreeRoutes(host) {
                     return errorResponse(501, 'Size measurement is not available in this host.');
                 }
                 try {
-                    const measured = await host.views.measure(resolved.workspace, body?.rescan === true, resolved.commonDir);
+                    const measured = await host.views.measure(resolved.workspace, body?.rescan === true, resolved.commonDir, resolved.commonId);
                     const sizes = [...measured]
                         .map(([path, size]) => ({ path, size }))
                         .sort((left, right) => left.path.localeCompare(right.path));
@@ -876,28 +899,29 @@ export function createWorktreeRoutes(host) {
                 const wantedRaw = new URL(request.url).searchParams.get('path') ?? '';
                 if (wantedRaw === '')
                     return errorResponse(400, 'A worktree path is required.');
-                const wanted = await canonicalPath(wantedRaw);
                 try {
-                    const { facts, plan } = await planWorkspace(host, resolved.workspace, resolved.commonDir);
-                    const row = matchRow(plan.worktrees, (entry) => entry.path, wanted);
-                    const worktree = row === undefined
-                        ? undefined
-                        : matchRow(facts.worktrees, (entry) => entry.checkout.path, row.path);
-                    if (row === undefined || worktree === undefined) {
+                    // The review reads only the addressed checkout: the candidate read is
+                    // its fresh registration plus identity proof and a complete read.
+                    const fresh = await host.readCandidate(resolved.workspace, wantedRaw, resolved.commonDir, resolved.commonId);
+                    if (fresh === undefined) {
                         return errorResponse(400, 'That path is not a linked worktree in this workspace.');
                     }
-                    const liveRefusal = liveTurnRefusal(plan.liveAgents);
+                    const liveAgents = await host.liveAgentCount(resolved.workspace);
+                    const row = planCandidate(fresh.facts, fresh.identity, host, liveAgents);
+                    const worktree = fresh.facts;
+                    const baseCommit = fresh.identity.baseCommit;
+                    const liveRefusal = fresh.changedReason ?? liveTurnRefusal(liveAgents);
                     // The review and the confirmation must describe the same content.
                     // Fingerprint before and after rendering: a change during the read
                     // invalidates the pair, so the owner never sees old bytes under a new
                     // fingerprint.
                     const fingerprintable = liveRefusal === undefined && !row.safe;
                     const before = fingerprintable
-                        ? await confirmationAttempt(row, worktree, facts.baseCommit, host.git ?? {})
+                        ? await confirmationAttempt(row, worktree, baseCommit, host.git ?? {})
                         : {};
-                    const review = await readDiffReview(worktree, facts.baseCommit, host.git ?? {});
+                    const review = await readDiffReview(worktree, baseCommit, host.git ?? {});
                     const after = fingerprintable
-                        ? await confirmationAttempt(row, worktree, facts.baseCommit, host.git ?? {})
+                        ? await confirmationAttempt(row, worktree, baseCommit, host.git ?? {})
                         : {};
                     let confirmation;
                     let refusal = liveRefusal;
@@ -920,7 +944,7 @@ export function createWorktreeRoutes(host) {
                     const size = host.views?.cachedSizes([row.path]).get(row.path) ?? null;
                     const payload = {
                         worktree: wireRow(row, size, confirmation !== undefined),
-                        base: facts.base ?? null,
+                        base: fresh.identity.base ?? null,
                         detached: row.detached,
                         commits: review.commits,
                         commitsComplete: review.commitsComplete,

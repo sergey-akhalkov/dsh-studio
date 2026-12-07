@@ -21,7 +21,11 @@ export interface WorktreeHostOptions {
     /** The workspace of a live session, or undefined when the session is not live. */
     readonly workspaceOf: (sessionId: string) => string | undefined;
     readonly readIdentity: (workspace: string) => Promise<RepositoryIdentity>;
-    readonly readRepository: (workspace: string) => Promise<RepositoryFacts>;
+    /** One inventory read; `display` skips every deep safety read. */
+    readonly readRepository: (workspace: string, depth: 'display' | 'full', expected?: {
+        readonly commonDir: string;
+        readonly commonId?: string;
+    }) => Promise<RepositoryFacts>;
     /** The repository's checkout paths; tests inject the fake repository's list. */
     readonly readCheckouts?: (primary: string) => Promise<readonly string[]>;
     /** Agents executing a turn in the workspace right now. */
