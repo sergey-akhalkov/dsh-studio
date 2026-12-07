@@ -1851,13 +1851,18 @@ function readQuestionReview(
     value.grant.resource.trim() !== '' &&
     typeof value.grant.entryDigest === 'string' &&
     /^[a-f0-9]{32}$/u.test(value.grant.entryDigest) &&
-    (value.grant.description === undefined || typeof value.grant.description === 'string')
+    (value.grant.description === undefined || typeof value.grant.description === 'string') &&
+    (value.grant.offeredDescription === undefined ||
+      typeof value.grant.offeredDescription === 'string')
       ? {
           question: value.grant.question,
           option: value.grant.option,
           resource: value.grant.resource,
           ...(typeof value.grant.description === 'string'
             ? { description: value.grant.description }
+            : {}),
+          ...(typeof value.grant.offeredDescription === 'string'
+            ? { offeredDescription: value.grant.offeredDescription }
             : {}),
           entryDigest: value.grant.entryDigest,
         }

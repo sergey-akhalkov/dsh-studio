@@ -1033,8 +1033,11 @@ function reviewTrustFor(ctx) {
     }
     return trust;
 }
+/** Bump when the shipped question-review rules change, so a stale verdict is not reused. */
+const QUESTION_REVIEW_RULES_VERSION = '2';
 function questionReviewKey(goalId, askCallId, digest, decisionDigest, classification) {
     return [
+        QUESTION_REVIEW_RULES_VERSION,
         goalId,
         askCallId,
         digest,
@@ -1167,13 +1170,18 @@ function readQuestionReview(workspace, goalId, askCallId) {
         value.grant.resource.trim() !== '' &&
         typeof value.grant.entryDigest === 'string' &&
         /^[a-f0-9]{32}$/u.test(value.grant.entryDigest) &&
-        (value.grant.description === undefined || typeof value.grant.description === 'string')
+        (value.grant.description === undefined || typeof value.grant.description === 'string') &&
+        (value.grant.offeredDescription === undefined ||
+            typeof value.grant.offeredDescription === 'string')
         ? {
             question: value.grant.question,
             option: value.grant.option,
             resource: value.grant.resource,
             ...(typeof value.grant.description === 'string'
                 ? { description: value.grant.description }
+                : {}),
+            ...(typeof value.grant.offeredDescription === 'string'
+                ? { offeredDescription: value.grant.offeredDescription }
                 : {}),
             entryDigest: value.grant.entryDigest,
         }
@@ -2099,9 +2107,10 @@ function installBlockReview(ctx, config) {
             })(),
         };
         /** Bind the exact structured grant entry a `granted` classification names. */
+        const grantCandidate = grantIdentityFor(workspace, exec.arguments);
         const reviewContextFor = (classification) => {
             const grant = classification?.kind === 'operational' && classification.resource === 'granted'
-                ? grantIdentityFor(workspace, exec.arguments)
+                ? grantCandidate
                 : undefined;
             return grant === undefined ? reviewContext : { ...reviewContext, grant };
         };
@@ -4343,6 +4352,16 @@ function normalizedGrantText(value) {
 function grantText(value) {
     return typeof value === 'string' && value.trim() !== '' ? value.trim() : undefined;
 }
+/** Whether the date is a real calendar day, not only date-shaped. */
+function validGrantDate(value) {
+    if (!/^\d{4}-\d{2}-\d{2}$/u.test(value))
+        return false;
+    const [year, month, day] = value.split('-').map(Number);
+    const date = new Date(Date.UTC(year ?? 0, (month ?? 1) - 1, day ?? 0));
+    return (date.getUTCFullYear() === year &&
+        date.getUTCMonth() === (month ?? 1) - 1 &&
+        date.getUTCDate() === day);
+}
 /**
  * The complete structured grants the owner wrote. A malformed entry is ignored:
  * a `YYYY-MM-DD` date, a resource (or `scope`), a descriptive action, the exact
@@ -4369,7 +4388,7 @@ function structuredGrants(workspace) {
         const option = grantText(entry.option);
         const description = entry.description === undefined ? undefined : grantText(entry.description);
         if (date === undefined ||
-            !/^\d{4}-\d{2}-\d{2}$/u.test(date) ||
+            !validGrantDate(date) ||
             resource === undefined ||
             action === undefined ||
             question === undefined ||
@@ -4384,6 +4403,12 @@ function structuredGrants(workspace) {
             question,
             option,
             ...(description === undefined ? {} : { description }),
+            digest: createHash('sha256')
+                .update(resolve(workspace))
+                .update('\u0000')
+                .update(JSON.stringify(entry))
+                .digest('hex')
+                .slice(0, 32),
         });
     }
     return grants;
@@ -4392,21 +4417,7 @@ function structuredGrants(workspace) {
 function grantResourceCovers(resource, question) {
     const escaped = resource.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
     // A whole token: a prefix (rack-1 vs rack-10) or a suffix does not match.
-    return new RegExp(`(?:^|[^a-z0-9_-])${escaped}(?![a-z0-9_-])`, 'u').test(question);
-}
-/** The canonical identity of one complete grant entry. */
-function grantEntryDigest(entry) {
-    return createHash('sha256')
-        .update(JSON.stringify([
-        entry.date,
-        entry.question,
-        entry.option,
-        entry.resource,
-        entry.action,
-        entry.description ?? '',
-    ]))
-        .digest('hex')
-        .slice(0, 32);
+    return new RegExp(`(?:^|[^\\p{L}\\p{N}\\p{M}_-])${escaped}(?![\\p{L}\\p{N}\\p{M}_-])`, 'u').test(question);
 }
 /**
  * The one complete grant entry that covers this exact question and recommended
@@ -4442,7 +4453,8 @@ function coveringGrant(workspace, question, option, description) {
             option: entry.option,
             resource: entry.resource,
             ...(entry.description === undefined ? {} : { description: entry.description }),
-            entryDigest: grantEntryDigest(entry),
+            ...(description === undefined ? {} : { offeredDescription: description }),
+            entryDigest: entry.digest,
         },
     };
 }
@@ -4468,7 +4480,7 @@ function grantIdentityFor(workspace, argumentsValue) {
 }
 /** Whether one previously matched grant entry still exists with identical content. */
 function grantStillCovers(workspace, grant) {
-    const match = coveringGrant(workspace, grant.question, grant.option, grant.description);
+    const match = coveringGrant(workspace, grant.question, grant.option, grant.offeredDescription);
     return match !== undefined && match.identity.entryDigest === grant.entryDigest;
 }
 function assumptionsDirectory(workspace, sessionId) {
@@ -4649,10 +4661,7 @@ function reviewAssumptionEligibility(ctx, goal, stateWorkspace, evidenceWorkspac
         // The structured `grants.json` entry is the only authority: the exact
         // question, recommended option, and resource token must still match, and
         // the entry must be the same one the review saw. AGENTS.md prose never is.
-        if (review.grant === undefined ||
-            !grantStillCovers(evidenceWorkspace, review.grant) ||
-            review.grantsDigest === undefined ||
-            review.grantsDigest !== grantSourcesDigest(evidenceWorkspace)) {
+        if (review.grant === undefined || !grantStillCovers(evidenceWorkspace, review.grant)) {
             return undefined;
         }
     }
