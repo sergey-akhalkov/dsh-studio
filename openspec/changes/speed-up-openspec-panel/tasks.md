@@ -42,4 +42,4 @@
 - [ ] 4.1 Measure the same four views on this workspace and record the change-tab result against the
       1.1 s budget.
 - [ ] 4.2 Run `pnpm exec vitest run packages/plugin-openspec/test/` and the repository typecheck.
-- [ ] 4.3 Update the panel documentation if it describes the loading behaviour.
+- [x] 4.3 Update the panel documentation if it describes the loading behaviour.
