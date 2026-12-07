@@ -1063,6 +1063,63 @@ describe('change-intake engine', () => {
     expect(review?.at).toBe(1_500)
   })
 
+  it("settles create-change from the agent's own call in every documented form", async () => {
+    const hostShell = process.platform === 'win32' ? 'pwsh' : 'bash'
+    for (const [index, command] of [
+      'openspec new change auth',
+      'rtk openspec new change auth',
+      'pnpm exec openspec new change auth',
+      'openspec new change "auth"',
+      'pnpm exec openspec new change "auth"',
+    ].entries()) {
+      const workspace = await tempWorkspace()
+      const definition = intakeDefinition()
+      let run = newRun(definition, workspace)
+      for (const step of ['requirements', 'architecture', 'interface']) {
+        run = settleStep(run, step, 'done', { at: 1_500 })
+      }
+      await mkdir(join(workspace, 'openspec', 'changes', 'auth'), { recursive: true })
+      await writeFile(
+        join(workspace, 'openspec', 'changes', 'auth', '.openspec.yaml'),
+        'version: 1\n',
+        'utf8',
+      )
+      let dispatches = 0
+      const result = await advanceIntake({
+        run,
+        definition,
+        values: { name: 'auth' },
+        evidenceContext: {
+          workspace,
+          values: { name: 'auth' },
+          toolCalls: [
+            {
+              callId: `agent-call-${String(index)}`,
+              name: hostShell,
+              arguments: { command },
+              ok: true,
+            },
+          ],
+        },
+        owned: new OwnedCalls(),
+        installedLegacy: new Set(['delegation-rules', 'goal-continuity']),
+        now: 2_000,
+        toolRunner: {
+          async call() {
+            dispatches += 1
+            return { ok: true }
+          },
+        },
+      })
+      expect(dispatches, command).toBe(0)
+      expect(result.run.steps.find((step) => step.id === 'create-change')?.state, command).toBe(
+        'done',
+      )
+      expect(result.run.status, command).not.toBe('failed')
+      expect(result.waiting?.stepId, command).toBe('spec')
+    }
+  })
+
   it('keeps create-change open until .openspec.yaml exists without re-dispatching', async () => {
     const workspace = await tempWorkspace()
     const definition = intakeDefinition()
@@ -1671,6 +1728,43 @@ describe('task-review dispatch lifecycle', () => {
     const terminal = await advance(current)
     expect(terminal.run.status).toBe('failed')
     expect(terminal.run.steps.find((step) => step.id === 'start-review')?.state).toBe('failed')
+  })
+
+  it('keeps a not-started task-review dispatch retryable until its own bound', async () => {
+    const { workspace, definition, taskId, run } = await taskWorkspace('Task')
+    let dispatches = 0
+    const advance = (current: WorkflowRun): ReturnType<typeof advanceIntake> =>
+      advanceIntake({
+        run: current,
+        definition,
+        values: { name: 'auth', taskId },
+        evidenceContext: { workspace, values: { name: 'auth', taskId } },
+        owned: new OwnedCalls(),
+        installedLegacy: new Set(['delegation-rules']),
+        enabledLegacy: new Set(['delegation-rules/task-review']),
+        now: 2_000,
+        toolRunner: {
+          async call() {
+            dispatches += 1
+            return { ok: false, notStarted: true, error: 'aborted before dispatch' }
+          },
+        },
+      })
+    let current = run
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      const result = await advance(current)
+      current = result.run
+      expect(result.completed).toBe(false)
+      expect(current.status).toBe(attempt < 3 ? 'blocked' : 'failed')
+      const step = current.steps.find((entry) => entry.id === 'start-review')
+      expect(step?.state).toBe(attempt < 3 ? 'open' : 'failed')
+      expect(step?.attempts).toBe(attempt)
+    }
+    expect(dispatches).toBe(3)
+    // The task-review policy stays terminal at its own bound.
+    const terminal = await advance(current)
+    expect(terminal.run.status).toBe('failed')
+    expect(dispatches).toBe(3)
   })
 
   it('settles start-review from a matching ERROR record without dispatching', async () => {

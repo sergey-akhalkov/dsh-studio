@@ -110,7 +110,7 @@ describe('main executor', () => {
     expect(agent.messages).toEqual([result.text])
   })
 
-  it('steers on every stop and respects the attempt bound', () => {
+  it('steers on every stop and respects the steer bound', () => {
     const agent = new FakeAgent()
     const step = definition.steps[0] as (typeof definition.steps)[number]
     let run = freshRun()
@@ -136,7 +136,7 @@ describe('main executor', () => {
     })
     expect(sameTurn.steered).toBe(true)
     run = sameTurn.run
-    expect(sameTurn.run.steps[0]?.attempts).toBe(2)
+    expect(sameTurn.run.steps[0]?.steers).toBe(2)
     const next = requestMainStep({
       run,
       definition,
@@ -160,7 +160,7 @@ describe('main executor', () => {
     expect(bound.steered).toBe(false)
     if (!bound.steered) expect(bound.reason).toContain('3-request bound')
     expect(agent.messages).toHaveLength(3)
-    expect(run.steps[0]?.attempts).toBe(3)
+    expect(run.steps[0]?.steers).toBe(3)
     expect(run.steps[0]?.state).toBe('open')
   })
 
@@ -1200,6 +1200,181 @@ it('keeps the call id on both failed dispatch paths', async () => {
     evidenceContext,
   })
   expect(retried.steps[0]?.attempts).toBe(3)
+})
+
+it('keeps a dispatch that never started retryable', async () => {
+  let dispatched = 0
+  const controller = new AbortController()
+  controller.abort()
+  const run = await runToolStep({
+    run: toolRun(),
+    definition: toolDefinition,
+    step: toolDefinition.steps[0] as (typeof toolDefinition.steps)[number],
+    runner: {
+      async call() {
+        dispatched += 1
+        return { ok: true }
+      },
+    },
+    owned: new OwnedCalls(),
+    evidenceContext,
+    signal: controller.signal,
+  })
+  expect(dispatched).toBe(0)
+  expect(run.steps[0]?.state).toBe('open')
+  expect(run.steps[0]?.attempts).toBe(1)
+  expect(run.steps[0]?.evidence).toBeUndefined()
+  expect(run.status).toBe('running')
+})
+
+it('keeps a host-confirmed not-started dispatch retryable and a lost result terminal', async () => {
+  const retryable = await runToolStep({
+    run: toolRun(),
+    definition: toolDefinition,
+    step: toolDefinition.steps[0] as (typeof toolDefinition.steps)[number],
+    runner: {
+      async call() {
+        return { ok: false, notStarted: true, error: 'aborted before dispatch' }
+      },
+    },
+    owned: new OwnedCalls(),
+    evidenceContext,
+  })
+  expect(retryable.steps[0]?.state).toBe('open')
+  expect(retryable.steps[0]?.attempts).toBe(1)
+  expect(retryable.steps[0]?.evidence).toBeUndefined()
+  expect(retryable.status).toBe('running')
+  // An empty or lost result carries no not-started confirmation: it stays a
+  // command failure and never redispatch automatically.
+  const lost = await runToolStep({
+    run: toolRun(),
+    definition: toolDefinition,
+    step: toolDefinition.steps[0] as (typeof toolDefinition.steps)[number],
+    runner: {
+      async call() {
+        return { ok: false, error: 'the tool call failed: no result' }
+      },
+    },
+    owned: new OwnedCalls(),
+    evidenceContext,
+  })
+  expect(lost.steps[0]?.state).toBe('failed')
+  expect(lost.status).toBe('failed')
+})
+
+it('keeps a command that ran and failed terminal when a cancel lands after its start', async () => {
+  const controller = new AbortController()
+  const run = await runToolStep({
+    run: toolRun(),
+    definition: toolDefinition,
+    step: toolDefinition.steps[0] as (typeof toolDefinition.steps)[number],
+    runner: {
+      async call() {
+        controller.abort()
+        return { ok: false, error: 'exit code 1' }
+      },
+    },
+    owned: new OwnedCalls(),
+    evidenceContext,
+    signal: controller.signal,
+  })
+  expect(run.steps[0]?.state).toBe('failed')
+  expect(run.steps[0]?.evidence).toMatchObject({ kind: 'tool' })
+  expect(run.status).toBe('failed')
+})
+
+it('stops an intake dispatch at the attempt bound and names the agent call', async () => {
+  const intakeTool = validateDefinition({
+    v: 1,
+    id: 'intake-tool-demo',
+    name: 'Intake tool demo',
+    version: 1,
+    trigger: {
+      kind: 'tool.pre-execute',
+      match: { tool: 'shell', command: 'openspec new change {name}' },
+      mode: 'active',
+      dedupe: 'name',
+    },
+    settings: {
+      allowModelStart: false,
+      risk: 'low',
+      gateOwnership: 'own',
+      maxBlocks: 3,
+      allowIntent: false,
+      gate: 'intake',
+      allowTools: ['shell'],
+    },
+    steps: [
+      {
+        id: 'create-change',
+        title: 'Create the change',
+        executor: 'tool',
+        tool: { name: 'shell', command: 'openspec new change {name}' },
+        evidence: {
+          kind: 'all',
+          items: [
+            { kind: 'tool', name: 'shell', command: 'openspec new change {name}' },
+            { kind: 'file', path: 'openspec/changes/{name}/.openspec.yaml' },
+          ],
+        },
+        next: 'end',
+        blockTurnClose: true,
+      },
+    ],
+  })
+  const step = intakeTool.steps[0] as (typeof intakeTool.steps)[number]
+  const boundedRun = createRun({
+    definition: intakeTool.id,
+    trigger: 'tool.pre-execute',
+    session: 'session-1',
+    workspace: '/workspace',
+    context: { name: 'auth' },
+    steps: ['create-change'],
+    now: 1_000,
+  })
+  const atBound = {
+    ...boundedRun,
+    steps: boundedRun.steps.map((entry) => ({ ...entry, attempts: 3 })),
+  }
+  let dispatched = 0
+  const bounded = await runToolStep({
+    run: atBound,
+    definition: intakeTool,
+    step,
+    runner: {
+      async call() {
+        dispatched += 1
+        return { ok: true }
+      },
+    },
+    owned: new OwnedCalls(),
+    evidenceContext,
+  })
+  expect(dispatched).toBe(0)
+  expect(bounded.steps[0]?.state).toBe('open')
+  expect(bounded.steps[0]?.attempts).toBe(3)
+  expect(bounded.steps[0]?.reason).toContain('openspec new change auth')
+  expect(bounded.status).toBe('running')
+  // The bound is intake-only: every other definition keeps dispatching.
+  let otherDispatches = 0
+  const other = await runToolStep({
+    run: {
+      ...toolRun(),
+      steps: toolRun().steps.map((entry) => ({ ...entry, attempts: 3 })),
+    },
+    definition: toolDefinition,
+    step: toolDefinition.steps[0] as (typeof toolDefinition.steps)[number],
+    runner: {
+      async call() {
+        otherDispatches += 1
+        return { ok: true }
+      },
+    },
+    owned: new OwnedCalls(),
+    evidenceContext,
+  })
+  expect(otherDispatches).toBe(1)
+  expect(other.steps[0]?.state).toBe('done')
 })
 
 it('refuses placeholders other than {name} before dispatch', async () => {

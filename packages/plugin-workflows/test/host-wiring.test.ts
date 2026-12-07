@@ -281,6 +281,8 @@ function fakeHost(
     readonly workflowOwned?: boolean
     readonly delegateBarrier?: Promise<void>
     readonly subagents?: unknown
+    /** Return the host's `ABORTED_BEFORE_DISPATCH` result instead of running the tool. */
+    readonly toolAbortBeforeDispatch?: boolean
     /** The current goal epoch the goal-continuity status exposes to the close. */
     readonly goalEpoch?: unknown
     /** Confirmed re-ask links the goal-continuity status exposes to the close. */
@@ -407,6 +409,20 @@ function fakeHost(
         }
         decision = (await nextDecision()) as { kind?: string; reason?: string } | undefined
         const denied = decision?.kind === 'deny'
+        if (!denied && options.toolAbortBeforeDispatch === true) {
+          results.push({
+            callId: call.id,
+            result: {
+              isError: true,
+              content: [{ type: 'text', text: 'Error: tool call aborted before dispatch' }],
+              error: {
+                message: 'tool call aborted before dispatch',
+                info: { name: 'AbortError', code: 'ABORTED_BEFORE_DISPATCH' },
+              },
+            },
+          })
+          continue
+        }
         if (!denied && call.name === 'delegate' && options.delegateBarrier !== undefined) {
           await options.delegateBarrier
         }
@@ -8318,6 +8334,157 @@ describe('intake runtime', () => {
     })
     const all = await runs.listAuthenticatedRuns(workspace, auth)
     expect(all.filter((entry) => entry.definition.id === 'change-intake')).toHaveLength(1)
+  })
+})
+
+describe('intake dispatch recovery', () => {
+  async function preparedIntake(step: { readonly id: string; readonly state?: 'failed' }): Promise<{
+    readonly workspace: string
+    readonly runs: typeof import('../src/host/runs.ts')
+    readonly auth: import('../src/host/host-auth.ts').HostAuth
+    readonly intake: { readonly id: string; readonly steps: readonly { readonly id: string }[] }
+    readonly run: import('../src/host/runs.ts').WorkflowRun
+  }> {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await tempWorkspace()
+    const runs = await import('../src/host/runs.ts')
+    const { HostAuth } = await import('../src/host/host-auth.ts')
+    const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+    const intake = definitionsRegistry.installed('change-intake')?.definition
+    expect(intake).toBeDefined()
+    if (intake === undefined) throw new Error('the intake definition is not installed')
+    let run = runs.createRun({
+      definition: 'change-intake',
+      trigger: 'tool.pre-execute',
+      session: 'session-1',
+      workspace,
+      context: { name: 'auth' },
+      steps: intake.steps.map((entry) => entry.id),
+      now: 1_000,
+    })
+    for (const stepId of ['requirements', 'architecture', 'interface']) {
+      run = runs.settleStep(run, stepId, 'done', { at: 1_100 })
+    }
+    if (step.state === 'failed') {
+      run = runs.settleStep(run, step.id, 'failed', {
+        at: 1_200,
+        reason: 'the tool call failed: exit code 1',
+        attempts: 1,
+      })
+      run = runs.setRunStatus(run, 'failed', 1_300)
+    }
+    return { workspace, runs, auth, intake, run }
+  }
+
+  it('persists a host refusal before start and retries it on the next close', async () => {
+    const { workspace, runs, auth, run } = await preparedIntake({ id: 'create-change' })
+    const host = fakeHost(workspace, { toolExecute: true, toolAbortBeforeDispatch: true })
+    apply(host.ctx as never)
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    await runs.writeRun(workspace, run, auth)
+    const runId = run.id
+    const createChange = async () => {
+      const run = await runs.readAuthenticatedRun(workspace, runId, auth)
+      return run?.steps.find((step) => step.id === 'create-change')
+    }
+    await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
+    await waitFor(async () => (await createChange())?.attempts === 1)
+    const first = await runs.readAuthenticatedRun(workspace, runId, auth)
+    expect(first?.status).toBe('running')
+    const step = first?.steps.find((entry) => entry.id === 'create-change')
+    expect(step?.state).toBe('open')
+    expect(step?.attempts).toBe(1)
+    expect(step?.evidence).toBeUndefined()
+    expect(host.toolExecutions).toHaveLength(1)
+    // The close gate steered the step but did not rewrite the dispatch count.
+    expect(step?.steers).toBe(1)
+    // The next close retries the refused dispatch.
+    await host.emit('agent/turn-stopping', { agent: host.agent, turn: 2 })
+    await waitFor(async () => (await createChange())?.attempts === 2)
+  })
+
+  it('persists nothing when a user stop aborts the turn', async () => {
+    const { workspace, runs, auth, run } = await preparedIntake({ id: 'create-change' })
+    const host = fakeHost(workspace, { toolExecute: true })
+    apply(host.ctx as never)
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    await runs.writeRun(workspace, run, auth)
+    const runId = run.id
+    const controller = new AbortController()
+    controller.abort()
+    await host.emit('agent/turn-stopping', {
+      agent: host.agent,
+      turn: 1,
+      signal: controller.signal,
+    })
+    const stored = await runs.readAuthenticatedRun(workspace, runId, auth)
+    expect(stored?.status).toBe('running')
+    const step = stored?.steps.find((entry) => entry.id === 'create-change')
+    expect(step?.state).toBe('open')
+    expect(step?.attempts).toBeUndefined()
+    // No dispatch, no attempt, no state write.
+    expect(host.toolExecutions).toHaveLength(0)
+  })
+
+  async function recoverFromOwnCall(command: string, callId: string): Promise<void> {
+    const { workspace, runs, auth, run } = await preparedIntake({
+      id: 'create-change',
+      state: 'failed',
+    })
+    const host = fakeHost(workspace, { toolExecute: true })
+    apply(host.ctx as never)
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    await runs.writeRun(workspace, run, auth)
+    const runId = run.id
+    const hostShell = process.platform === 'win32' ? 'pwsh' : 'bash'
+    const decision = (await host.emit(
+      'tools/pre-execute',
+      { agent: host.agent, callId, name: hostShell, arguments: { command } },
+      async () => ({ kind: 'continue' }),
+    )) as { kind?: string; action?: string; reason?: string } | undefined
+    expect(decision).toMatchObject({
+      kind: 'deny',
+      reason: expect.stringContaining('resumed'),
+    })
+    const resumed = await runs.readAuthenticatedRun(workspace, runId, auth)
+    expect(resumed?.status).toBe('running')
+    expect(resumed?.steps.find((entry) => entry.id === 'create-change')?.state).toBe('open')
+    // The agent runs the command; the host records its result.
+    await host.emit(
+      'tools/result',
+      { agent: host.agent, callId, name: hostShell, arguments: { command } },
+      {
+        isError: false,
+        content: [{ type: 'text', text: 'created the change' }],
+        value: {
+          kind: 'foreground',
+          cwd: workspace,
+          exitCode: 0,
+          signal: null,
+          timedOut: false,
+          aborted: false,
+          timeoutMs: 120_000,
+          stdout: { text: '', truncated: false },
+          stderr: { text: '', truncated: false },
+        },
+      },
+    )
+    const change = join(workspace, 'openspec', 'changes', 'auth')
+    await mkdir(change, { recursive: true })
+    await writeFile(join(change, '.openspec.yaml'), 'version: 1\n', 'utf8')
+    await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
+    const completed = await runs.readAuthenticatedRun(workspace, runId, auth)
+    expect(completed?.steps.find((entry) => entry.id === 'create-change')?.state).toBe('done')
+    // The step settled from the agent's call, not a second engine dispatch.
+    expect(host.toolExecutions).toHaveLength(0)
+  }
+
+  it('resumes a failed intake and creates the change from the bare own call', async () => {
+    await recoverFromOwnCall('openspec new change auth', 'agent-create-bare')
+  })
+
+  it('resumes a failed intake and creates the change from the pnpm exec own call', async () => {
+    await recoverFromOwnCall('pnpm exec openspec new change auth', 'agent-create-pnpm')
   })
 })
 
