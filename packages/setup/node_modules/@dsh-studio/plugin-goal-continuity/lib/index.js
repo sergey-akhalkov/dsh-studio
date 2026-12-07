@@ -1232,12 +1232,13 @@ function decisionGuardKey(decisionDigest, bottleneckId) {
  * Reserve one provisional decision before dispatch. Undefined means an open
  * reservation or pending ask already covers this exact decision. One fresh ask
  * is allowed after the prior question settled and its answer can no longer be
- * used (it settled in an earlier turn): the new call supersedes it, and the
+ * used (it settled in an earlier turn), or when the journal shows its answer
+ * was revoked before a checkpoint: the new call supersedes it, and the
  * superseded ask call id is returned so its assumption stops authorizing. The
  * closed prior entry stays in the ledger, so a refused fresh ask still links
  * the next one to the original and it is never auto-assumed.
  */
-function reserveDecisionGuard(workspace, goalId, entry) {
+function reserveDecisionGuard(agent, workspace, goalId, entry) {
     const record = readDecisionGuard(workspace, goalId);
     // The bottleneck id is part of the key, so the first ask (recorded before its
     // checkpoint named the bottleneck) matches the re-ask by its question subject.
@@ -1252,13 +1253,23 @@ function reserveDecisionGuard(workspace, goalId, entry) {
     }
     let reaskPrior;
     if (prior !== undefined) {
-        // A second ask while the original is still open or still answerable stays
-        // denied, and so does one whose answer settled in the current turn.
-        if (prior.phase !== 'outcome' || prior.answerable === true)
-            return undefined;
-        if (prior.settledTurn !== undefined && prior.settledTurn === entry.turn)
-            return undefined;
-        reaskPrior = prior.askCallId;
+        // An answer the journal shows as revoked before it was recorded no longer
+        // closes the decision: one fresh ask may replace it.
+        if (answerLostForce(agent, prior.askCallId)) {
+            // The closed, revoked call stops being an open reservation.
+            prior.phase = 'outcome';
+            prior.answerable = false;
+            reaskPrior = prior.askCallId;
+        }
+        else {
+            // A second ask while the original is still open or still answerable stays
+            // denied, and so does one whose answer settled in the current turn.
+            if (prior.phase !== 'outcome' || prior.answerable === true)
+                return undefined;
+            if (prior.settledTurn !== undefined && prior.settledTurn === entry.turn)
+                return undefined;
+            reaskPrior = prior.askCallId;
+        }
     }
     record.entries.push({
         key: entry.key,
@@ -2074,7 +2085,7 @@ function installBlockReview(ctx, config) {
                 return denyWith('The decision ledger is full of outstanding decisions; no reservation was evicted. Resolve or abandon an outstanding decision before asking another.', 'GOAL_DECISION_LEDGER_FULL', 'goal-question-review');
             }
             const askTurn = openTurnNumber(agent);
-            const reserved = reserveDecisionGuard(reviewWorkspace, goal.id, {
+            const reserved = reserveDecisionGuard(agent, reviewWorkspace, goal.id, {
                 key,
                 decisionDigest,
                 askCallId: String(exec.callId),
@@ -4650,6 +4661,25 @@ function directMessageAfter(agent, index) {
     return false;
 }
 /**
+ * Whether a direct user message follows one event before its turn ends, so an
+ * answered checkpoint in that turn was revoked at the next close.
+ */
+function directUserMessageBeforeTurnEnd(agent, index) {
+    const events = sessionEvents(agent);
+    for (let cursor = index + 1; cursor < events.length; cursor += 1) {
+        const event = events[cursor];
+        if (event === undefined)
+            continue;
+        if (event.type === 'turn/start')
+            return false;
+        if (event.type !== 'user/message')
+            continue;
+        if (event.data.source.kind === 'user')
+            return true;
+    }
+    return false;
+}
+/**
  * Whether an answer's trust broke between its event and the checkpoint: a later
  * direct message revokes it, and a pause, clear, completion, or material goal
  * edit advances the epoch it was given under. The close check cannot catch this
@@ -4690,6 +4720,14 @@ function answerTrustBrokenAfter(agent, index) {
         }
     }
     return false;
+}
+/**
+ * Whether the journal shows the last answer to one ask was revoked after it
+ * arrived, so the question is closed but no fresh answer covers it.
+ */
+function answerLostForce(agent, askCallId) {
+    const outcome = askOutcomeFor(agent, askCallId);
+    return outcome?.kind === 'answers' && answerTrustBrokenAfter(agent, outcome.index);
 }
 /** The turn one session event belongs to, or 0 before the first turn started. */
 function turnAtEvent(agent, index) {
@@ -5996,6 +6034,14 @@ function authenticateDecisions(ctx, agent, workspace, goal, decisions, config) {
         const question = questions.get(decision.id);
         if (question === undefined) {
             throw new Error(`work_checkpoint.${field}.id "${decision.id}" is unrelated to ask call "${askCallId}"`);
+        }
+        // An ask outside the active goal's creation boundary belongs to an earlier
+        // epoch: a pre-goal decision is never carried into the adopted goal's epoch.
+        if (goal !== undefined) {
+            const lifetime = establishedGoalLifetimeStart(agent, goal.id);
+            if (lifetime !== undefined && askCallEventIndex(agent, askCallId) < lifetime) {
+                throw new Error(`work_checkpoint.${field}.askCallId names an ask from before the current goal; a pre-goal decision is not carried into its epoch`);
+            }
         }
         const outcome = askOutcomeFor(agent, askCallId);
         if (decision.kind === 'answered') {
@@ -10416,7 +10462,11 @@ export function apply(ctx, config) {
             }
         }
         for (const [callId, answer] of answers) {
-            const unresolved = (questions.get(callId) ?? []).filter((id) => !covered(answer.index, callId, id, Infinity, turnAtEvent(agent, answer.index)) &&
+            // A direct message after the answered checkpoint revokes it before the
+            // close; the dependent lane waits for a fresh answer instead of resuming.
+            const revoked = directUserMessageBeforeTurnEnd(agent, answer.index);
+            const unresolved = (questions.get(callId) ?? []).filter((id) => (revoked ||
+                !covered(answer.index, callId, id, Infinity, turnAtEvent(agent, answer.index))) &&
                 !acknowledged(callId, id, answer));
             if (unresolved.length > 0) {
                 waits.push({ kind: 'unamended', askCallId: callId, questions: unresolved });

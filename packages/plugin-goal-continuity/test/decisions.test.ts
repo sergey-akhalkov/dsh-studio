@@ -1244,6 +1244,31 @@ describe('section-2 decision contract', () => {
     }
   })
 
+  it('allows one fresh ask after a revoked answer and denies a repeat while it is open', async () => {
+    const { harness, cleanup } = await BlockReviewHarness.create({ respond: () => operational() })
+    try {
+      roundTurn(harness)
+      const first = await harness.question(ASK)
+      // An immediate answer keeps the guard pending until a checkpoint; the
+      // direct message then revokes it, so it can no longer close the decision.
+      harness.dispatchQuestion(first.callId, answered())
+      harness.directMessage('Withdraw that answer; use the session context instead.')
+      const fresh = await harness.question(ASK)
+      expect(fresh.decision).toEqual({ kind: 'allow' })
+      expect(fresh.callId).not.toBe(first.callId)
+      harness.dispatchQuestion(fresh.callId, { pending: true, callId: fresh.callId })
+      // The fresh ask is a re-ask: a duplicate while it is open stays denied and
+      // its pending result is not auto-assumed.
+      const repeat = await harness.question(ASK)
+      expect(repeat.decision).toMatchObject({ kind: 'deny' })
+      expect(JSON.stringify(repeat.decision)).toContain('GOAL_DECISION_ALREADY_ASKED')
+      const pending = await harness.checkpoint(planWith([]))
+      expect(pending.text).toContain('decisions: 0')
+    } finally {
+      await cleanup()
+    }
+  })
+
   it('merges the fresh answer of a re-ask from the journal without a model decision', async () => {
     const { harness, cleanup } = await BlockReviewHarness.create({ respond: () => operational() })
     try {

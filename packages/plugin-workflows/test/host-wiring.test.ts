@@ -1265,6 +1265,7 @@ describe('retro fresh checkpoint', () => {
         },
       })
       events.push(
+        { type: 'turn/start', data: { turn: 2 } },
         reply('ask-layout', 1),
         reply('ask-font', 2),
         { type: 'tool/call', data: { name: 'work_checkpoint', callId: 'checkpoint-call' } },
@@ -1294,6 +1295,152 @@ describe('retro fresh checkpoint', () => {
     expect(
       await run([{ priorAskCallId: 'ask-layout', askCallId: 'ask-font' }], 'font-size'),
     ).toContain('authenticated amendment')
+  })
+
+  it('ignores an answer already settled by its own turn checkpoint', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const run = async (withOwnCheckpoint: boolean): Promise<string> => {
+      const workspace = await tempWorkspace()
+      const host = fakeHost(workspace)
+      apply(host.ctx as never)
+      await new Promise((resolve) => setTimeout(resolve, 100))
+      const decisions = [{ id: 'current', askCallId: 'ask-current', kind: 'answered' }]
+      const digest = (await import('node:crypto'))
+        .createHash('sha256')
+        .update(
+          JSON.stringify({
+            checkpointId: 'checkpoint-2-aaaaaaaa',
+            revision: 1,
+            decisions,
+            next: 'done',
+          }),
+        )
+        .digest('hex')
+      const answer = (id: string, selected: string): Record<string, unknown> => ({
+        type: 'tool/result',
+        data: {
+          message: {
+            toolCallId: id === 'old' ? 'ask-old' : 'ask-current',
+            isError: false,
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({ answers: [{ id, selected: [selected] }] }),
+              },
+            ],
+          },
+        },
+      })
+      const events: Array<Record<string, unknown>> = [
+        { type: 'turn/start', data: { turn: 1 } },
+        { type: 'tool/call', data: { name: 'ask_user_question', callId: 'ask-old' } },
+        answer('old', 'a'),
+        ...(withOwnCheckpoint
+          ? [
+              { type: 'tool/call', data: { name: 'work_checkpoint', callId: 'checkpoint-1' } },
+              {
+                type: 'tool/result',
+                data: {
+                  message: {
+                    toolCallId: 'checkpoint-1',
+                    isError: false,
+                    content: [{ type: 'text', text: 'checkpoint recorded' }],
+                  },
+                },
+              },
+            ]
+          : []),
+        { type: 'turn/start', data: { turn: 2 } },
+        { type: 'tool/call', data: { name: 'ask_user_question', callId: 'ask-current' } },
+        answer('current', 'b'),
+        { type: 'tool/call', data: { name: 'work_checkpoint', callId: 'checkpoint-call' } },
+        {
+          type: 'tool/result',
+          data: {
+            message: {
+              toolCallId: 'checkpoint-call',
+              isError: false,
+              content: [{ type: 'text', text: `Decision digest ${digest}; call checkpoint-call.` }],
+            },
+          },
+        },
+      ]
+      ;(host.agent.session as { snapshotEvents?: () => unknown }).snapshotEvents = () => events
+      await host.emit(
+        'agent/pre-step',
+        {
+          agent: host.agent,
+          turn: 2,
+          step: 1,
+          messages: [],
+          signal: new AbortController().signal,
+          modelSelection: { provider: 'p', model: 'm' },
+        },
+        async () => ({ kind: 'continue' }),
+      )
+      for (const [index, name] of ['read', 'read', 'read', 'read', 'write'].entries()) {
+        await host.emit(
+          'tools/result',
+          {
+            agent: host.agent,
+            callId: `call-${String(index)}`,
+            name,
+            arguments: name === 'write' ? { file_path: 'src/app.ts' } : {},
+          },
+          { isError: false, content: [{ type: 'text', text: 'ok' }] },
+        )
+      }
+      await host.emit(
+        'tools/result',
+        {
+          agent: host.agent,
+          callId: 'checkpoint-call',
+          name: 'work_checkpoint',
+          arguments: {},
+        },
+        {
+          isError: false,
+          content: [{ type: 'text', text: `Decision digest ${digest}; call checkpoint-call.` }],
+        },
+      )
+      await host.emit('agent/turn-stopping', { agent: host.agent, turn: 2 })
+      const runs = await import('../src/host/runs.ts')
+      const { HostAuth } = await import('../src/host/host-auth.ts')
+      const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+      let retro: { id: string; context: Record<string, unknown> } | undefined
+      await waitFor(async () => {
+        retro = (await runs.listAuthenticatedRuns(workspace, auth)).find(
+          (entry) => entry.definition.id === 'retro',
+        ) as typeof retro
+        return retro !== undefined
+      })
+      const checkpointPath = String(retro?.context.checkpoint ?? '')
+      await mkdir(dirname(join(workspace, checkpointPath)), { recursive: true })
+      await writeFile(
+        join(workspace, checkpointPath),
+        `${JSON.stringify({
+          version: 2,
+          checkpoint: 'checkpoint-2-aaaaaaaa',
+          revision: 1,
+          outcome: 'done',
+          turn: 2,
+          callId: 'checkpoint-call',
+          digest,
+          lanes: [],
+          decisions,
+          next: 'done',
+        })}\n`,
+        'utf8',
+      )
+      await host.emit('agent/turn-stopping', { agent: host.agent, turn: 2 })
+      return JSON.stringify(host.steers)
+    }
+
+    // Turn 1's answer was settled by its own checkpoint; only the current turn's
+    // answer needs the amendment, so the second close succeeds.
+    expect(await run(true)).not.toContain('authenticated amendment')
+    // Without that checkpoint the old answer still lacks an amendment.
+    expect(await run(false)).toContain('authenticated amendment')
   })
 
   it('keeps the run open while the checkpoint remedy is unexecuted', async () => {

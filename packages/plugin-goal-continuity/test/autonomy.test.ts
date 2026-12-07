@@ -1516,6 +1516,90 @@ describe('decision outcomes in continuation', () => {
     expect(readRecord(after.harness, 'withholding.json')).toMatchObject({ reason: 'user_decision' })
   })
 
+  it('does not re-record a pre-goal answer under the created goal epoch', async () => {
+    const harness = createHarness({ knownClear: true })
+    turnStart(harness, 1)
+    const callId = askCall(
+      harness,
+      {
+        questions: [
+          {
+            id: 'stand-mode-context',
+            question: 'Which context?',
+            options: [{ label: 'stand' }, { label: 'session' }],
+          },
+        ],
+      },
+      { answers: [{ id: 'stand-mode-context', selected: ['stand'] }] },
+    )
+    const plan = {
+      ...decisionPlan([]),
+      decisions: [
+        {
+          id: 'stand-mode-context',
+          askCallId: callId,
+          kind: 'answered',
+          option: 'stand',
+        },
+      ],
+    }
+    const before = await harness.executeCheckpoint(plan)
+    expect(before.text).toContain('decisions: 1')
+    // The goal is created after the answer, in the same turn; its epoch is not
+    // the epoch the answer was given under.
+    const created = harness.goals.create(harness.agent, { objective: 'Adopted work.' })
+    harness.emitSession({
+      type: 'goal/change',
+      seq: 1,
+      time: Date.now(),
+      data: {
+        operation: 'create',
+        goal: { id: created.id, revision: created.revision, objective: created.objective },
+      },
+    })
+    await expect(harness.executeCheckpoint(plan)).rejects.toThrow(
+      /pre-goal|before the current goal/u,
+    )
+  })
+
+  it('withholds the dependent lane after a direct message revokes the answered checkpoint', async () => {
+    const harness = createHarness()
+    setGoal(harness, { activation: 'disarmed' })
+    const goal = harness.goals.goal
+    if (goal === undefined) throw new Error('test goal missing')
+    turnStart(harness)
+    goalMessage(harness, goal, 1)
+    const callId = askCall(
+      harness,
+      {
+        questions: [
+          {
+            id: 'stand-mode-context',
+            question: 'Which context?',
+            options: [{ label: 'stand' }, { label: 'session' }],
+          },
+        ],
+      },
+      { answers: [{ id: 'stand-mode-context', selected: ['stand'] }] },
+    )
+    // A recorded receipt settles the answer; the direct message then revokes it
+    // before the turn close.
+    checkpointCall(
+      harness,
+      decisionPlan([
+        { id: 'stand-mode-context', askCallId: callId, kind: 'answered', option: 'stand' },
+      ]),
+      { turn: 1 },
+    )
+    directMessageText(harness, 'Withdraw that answer and keep the previous context.')
+    turnEnd(harness, COMPLETED, 1)
+    harness.emitStatus('idle')
+    await harness.flush()
+    expect(countCalls(harness, 'resume')).toBe(0)
+    expect(harness.goals.goal?.activation).not.toBe('armed')
+    expect(readRecord(harness, 'withholding.json')).toMatchObject({ reason: 'user_decision' })
+  })
+
   it('does not treat a late empty selection as an answered decision at write or close', async () => {
     const questions = [
       {

@@ -9975,7 +9975,11 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
             askCallId: string
             order: number
             questionIds: readonly string[]
+            turn: number
           }> = []
+          /** The last successful checkpoint in each turn, so a settled reply is skipped. */
+          const lastCheckpointByTurn = new Map<number, number>()
+          let turn = 0
           let checkpointOrder: number | undefined
           let lastDirectMessageSeq: number | undefined
           /** The text blocks of one message content array. */
@@ -10031,6 +10035,7 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
                   data?: {
                     name?: string
                     callId?: unknown
+                    turn?: unknown
                     text?: unknown
                     content?: unknown
                     message?: { toolCallId?: unknown; isError?: boolean; content?: unknown }
@@ -10038,6 +10043,10 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
                   }
                 }
               | undefined
+            if (event?.type === 'turn/start') {
+              if (typeof event.data?.turn === 'number') turn = event.data.turn
+              continue
+            }
             if (event?.type === 'tool/call') {
               if (event.data?.name === 'work_checkpoint') {
                 checkpointCalls.add(String(event.data.callId))
@@ -10050,12 +10059,13 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
               const callId = String(event.data?.message?.toolCallId)
               if (event.data?.message?.isError !== true && checkpointCalls.has(callId)) {
                 checkpointOrder = index
+                lastCheckpointByTurn.set(turn, index)
                 continue
               }
               if (event.data?.message?.isError === true || !askCalls.has(callId)) continue
               const answered = answerIdsOf(textOf(event.data?.message?.content))
               if (answered !== undefined) {
-                replies.push({ askCallId: callId, order: index, questionIds: answered })
+                replies.push({ askCallId: callId, order: index, questionIds: answered, turn })
               }
               continue
             }
@@ -10079,12 +10089,23 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
                     ? event.data.text
                     : textOf(event.data?.content),
                 ) ?? [],
+              turn,
             })
           }
           return {
             ...(checkpointOrder === undefined ? {} : { checkpointOrder }),
             ...(lastDirectMessageSeq === undefined ? {} : { lastDirectMessageSeq }),
-            replies,
+            // An answer from an earlier turn was checked by that turn's own
+            // successful checkpoint; only the close turn's answers are re-checked.
+            // An answer from an earlier turn was checked by that turn's own
+            // successful checkpoint; only the close turn's answers are re-checked.
+            replies: replies
+              .filter(
+                (reply) =>
+                  reply.turn === payload.turn ||
+                  (lastCheckpointByTurn.get(reply.turn) ?? -1) <= reply.order,
+              )
+              .map(({ askCallId, order, questionIds }) => ({ askCallId, order, questionIds })),
           }
         })()
         const goalContinuity = optionalService<{
