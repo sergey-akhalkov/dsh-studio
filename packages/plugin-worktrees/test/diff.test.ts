@@ -96,17 +96,9 @@ async function diff(
   return { status: response.status, payload: (await response.json()) as DiffPayload }
 }
 
-/**
- * The wire row without `deep`: the Client row gains that flag with the panel's
- * deferred-deep handling, so the decoder check compares the remaining shape.
- */
+/** The exact Host wire shape, `deep` included: the Client decoder is strict. */
 function panelWire(payload: DiffPayload): unknown {
-  const wire = JSON.parse(JSON.stringify(payload)) as {
-    worktree: { deep?: boolean }
-    [key: string]: unknown
-  }
-  delete wire.worktree.deep
-  return wire
+  return JSON.parse(JSON.stringify(payload)) as unknown
 }
 
 describe('bounded change review', { timeout: 240_000 }, () => {

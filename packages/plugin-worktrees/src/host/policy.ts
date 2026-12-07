@@ -131,6 +131,13 @@ function plural(count: number, noun: string): string {
   return `${String(count)} ${noun}${count === 1 ? '' : 's'}`
 }
 
+/** Append the deferred-deep note to a display row's reason. */
+function deferredNote(reason: string, facts: WorktreeFacts): string {
+  return facts.deep === false
+    ? `${reason}; the deep safety read runs when the removal starts`
+    : reason
+}
+
 /** Why a worktree is unsafe to remove automatically, or undefined when the read proves safety. */
 export function unsafeReason(facts: WorktreeFacts): string | undefined {
   if (!facts.statusComplete) {
@@ -286,16 +293,22 @@ export function planWorktree(
       permanent === undefined
         ? 'no base branch resolves, so ancestry is unavailable'
         : `${permanent.reason}; ancestry is unavailable`
-    return row('unknown-base', reason, { permanent: permanent !== undefined })
+    return row('unknown-base', deferredNote(reason, facts), { permanent: permanent !== undefined })
   }
   if (permanent !== undefined) {
-    return row(permanent.status, permanent.reason, { permanent: true })
+    return row(permanent.status, deferredNote(permanent.reason, facts), { permanent: true })
   }
 
   if (facts.deep === false) {
     // A display row proves no deep safety fact. It is never safe or eligible;
     // every removal re-reads the candidate completely before it acts.
-    return row('modified', 'the deep safety read runs when the removal starts')
+    if (facts.merged === undefined) {
+      return row(
+        'unknown-base',
+        deferredNote('ancestry against the base branch could not be verified', facts),
+      )
+    }
+    return row('modified', deferredNote('a display read proves the row is not safe', facts))
   }
 
   if (facts.checkout.detached) {

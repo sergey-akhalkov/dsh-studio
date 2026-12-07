@@ -2125,8 +2125,11 @@ function incompleteWorktreeFacts(
     flagged: [],
     flaggedComplete: false,
     flaggedIssue: issue,
-    submodulePopulated: true,
-    submoduleIssue: issue,
+    // A display read proves no submodule or ignored fact; a full read that did
+    // not finish stays fail-closed.
+    ...(deep
+      ? { submodulePopulated: true, submoduleIssue: issue }
+      : { submodulePopulated: false, ignored: [], ignoredComplete: false }),
     nestedCheckouts: [],
     submoduleCheckouts: [],
     nestedComplete: false,

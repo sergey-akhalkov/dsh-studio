@@ -243,7 +243,6 @@ function withDeep(value: unknown, fixture: WireFixture, list: boolean): unknown 
   }
   if (typeof value !== 'object' || value === null) return value
   if (worktreeShaped(value)) {
-    if ('deep' in value) return value
     const path = String(value.path)
     if (list && fixture.deferred?.(path) === true) {
       return {
@@ -255,7 +254,8 @@ function withDeep(value: unknown, fixture: WireFixture, list: boolean): unknown 
         reason: 'the deep safety read runs when the removal starts',
       }
     }
-    return { ...value, deep: true }
+    // The Host emits `deep` itself; an older payload gets the safe default.
+    return 'deep' in value ? value : { ...value, deep: true }
   }
   return Object.fromEntries(
     Object.entries(value).map(([key, entry]) => [key, withDeep(entry, fixture, list)]),
