@@ -2184,6 +2184,17 @@ export async function readRepository(
       if (checkout === undefined) return
       const controller = new AbortController()
       let expired = false
+      // A prunable registration nested inside this checkout means its subtree
+      // may now hold an unrelated directory: no git or filesystem read may run
+      // here, and the row stays unverified.
+      if (excludeWalkPaths.some((path) => isInside(checkout.path, path))) {
+        facts[index] = incompleteWorktreeFacts(
+          checkout,
+          'a prunable registration is nested inside this checkout',
+          true,
+        )
+        continue
+      }
       let releaseBound: (() => void) | undefined
       let shutdown: ReturnType<typeof setTimeout> | undefined
       const bound = new Promise<undefined>((settle) => {

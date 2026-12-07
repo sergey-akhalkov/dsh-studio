@@ -480,6 +480,7 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
       displayFacts.checkout.head === deepFacts.checkout.head &&
       (displayFacts.checkout.branch ?? '') === (deepFacts.checkout.branch ?? '') &&
       (displayFacts.checkout.locked ?? '') === (deepFacts.checkout.locked ?? '') &&
+      (displayFacts.checkout.prunable ?? '') === (deepFacts.checkout.prunable ?? '') &&
       displayFacts.contains.length === deepFacts.contains.length &&
       displayFacts.contains.every((path, index) =>
         samePath(path, deepFacts.contains[index] ?? ''),
@@ -500,7 +501,12 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
       if (candidate === undefined || !sameRegistration(facts, candidate)) return facts
       return candidate
     })
-    return { ...display.facts, worktrees }
+    return {
+      ...display.facts,
+      // A prunable registration is a sweep-plan row only; the display and the
+      // overview never show a checkout whose path is no longer a working tree.
+      worktrees: worktrees.filter((facts) => facts.checkout.prunable === undefined),
+    }
   }
 
   const inventoryFor = async (

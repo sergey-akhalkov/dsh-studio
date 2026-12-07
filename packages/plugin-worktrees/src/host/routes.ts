@@ -1053,6 +1053,21 @@ export function createWorktreeRoutes(host: WorktreeRoutesHost): FetchRoute[] {
           if (fresh === undefined) {
             return errorResponse(400, 'That path is not a linked worktree in this workspace.')
           }
+          // An agent that started during the candidate read refuses the request
+          // before any confirmation is offered, with the refreshed detail.
+          const startedAgents = host.liveAgentCountNow?.(workspace)
+          if (startedAgents !== undefined && startedAgents > 0) {
+            const refusal = liveTurnRefusal(startedAgents) ?? 'A turn started'
+            return errorResponse(409, refusal, {
+              detail: await detailOf(
+                planCandidate(fresh.facts, fresh.identity, host, startedAgents),
+                fresh.facts,
+                fresh.identity.baseCommit,
+                null,
+                refusal,
+              ),
+            })
+          }
           const enrolledDir = resolved.commonDir ?? fresh.identity.commonDir
           const enrolledId = resolved.commonId ?? fresh.identity.commonId
           if (enrolledId === undefined) {
