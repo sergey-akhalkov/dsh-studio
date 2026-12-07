@@ -15,8 +15,8 @@
 
 ## 3. Generated output and gate (serial, `resource:setup-generation`, owns `packages/plugin-openspec/cordis.patch.yml`, `packages/plugin-openspec/lib/**`, `packages/setup/package.json`, `packages/setup/cordis.patch.yml`, `packages/setup/node_modules/**`)
 
-- [ ] 3.1 Run `pnpm build` first, then `pnpm gen`, so the vendored setup copy carries the new built `lib/**`; commit the regenerated plugin patch, built output, setup patch, and vendored tree. Verify `pnpm gen:check`, `pnpm build && git diff --exit-code`, and the vendored `@dsh-studio/plugin-openspec` files match the package.
-- [ ] 3.2 Run `pnpm exec vitest run packages/plugin-openspec/test scripts/test/validate-composition-defaults.test.ts scripts/test/adapter-guidance.test.ts`, `pnpm typecheck`, `pnpm lint`, `pnpm validate:repo`, `pnpm validate:composition`, and `openspec validate add-change-delegation --strict`; verify all pass and that `taskLanes` marks lane 3 as the serial tail and ignores the `### Workflow follow-up` heading, then run the full `pnpm check` at the shared-code handoff.
+- [x] 3.1 Run `pnpm build` first, then `pnpm gen`, so the vendored setup copy carries the new built `lib/**`; commit the regenerated plugin patch, built output, setup patch, and vendored tree. Verify `pnpm gen:check`, `pnpm build && git diff --exit-code`, and the vendored `@dsh-studio/plugin-openspec` files match the package.
+- [x] 3.2 Run `pnpm exec vitest run packages/plugin-openspec/test scripts/test/validate-composition-defaults.test.ts scripts/test/adapter-guidance.test.ts`, `pnpm typecheck`, `pnpm lint`, `pnpm validate:repo`, `pnpm validate:composition`, and `openspec validate add-change-delegation --strict`; verify all pass and that `taskLanes` marks lane 3 as the serial tail and ignores the `### Workflow follow-up` heading, then run the full `pnpm check` at the shared-code handoff.
 
 ### Workflow follow-up
 
