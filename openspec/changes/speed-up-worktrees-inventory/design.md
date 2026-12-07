@@ -13,6 +13,29 @@ Four workers cut the wall time from ~480 s to 143 s. The remaining cost is struc
 pays the delete proof, and `/diff` and `/remove` pay it for every checkout before reading the one the
 owner asked about.
 
+## Measured on this machine
+
+Measured 2026-12-07 with the built `packages/plugin-worktrees/lib/**` and the real
+`defaultGitRunner`, from this change's worktree of the repository (228 registered checkouts). The
+shared machine was saturated during the run: total CPU stayed at 50–100% on four physical cores,
+other agent sessions ran Vitest suites concurrently, and one `git status` took 823 ms (about 20–50 ms
+when idle).
+
+| Reading                                                                   | Measured                                 | Target   |
+| ------------------------------------------------------------------------- | ---------------------------------------- | -------- |
+| Cold list (one inline display read, `state: cold`)                        | 50.5 s                                   | ≤ 10 s   |
+| Warm list (stored display snapshot)                                       | 1.51 s                                   | ≤ 250 ms |
+| Candidate read, lean checkout (`wt-audit-backfill`, complete read)        | 81.5 s                                   | ≤ 3 s    |
+| Candidate read, checkout with a capped nested scan (`dsh-studio-lane-1`)  | 114.9 s                                  | ≤ 3 s    |
+| Deep refresh                                                              | 1 772 s (29.5 min); 228/228 rows deep    | finishes |
+
+The cache behaves as designed: the cold request ran one display read inline and started the deep
+refresh, the later requests answered from the stores, the deep refresh shared its single in-flight
+read, and `deepAt` stayed stable after it landed. The absolute timing targets are not reproducible
+while the machine is loaded: the full read behind the deep refresh took 142.9 s when the change was
+designed and 1 772 s in this run (12.4×), and the display read pays the same per-Git-command
+slowdown. The timing acceptance needs a quiet machine.
+
 ## Decision 1 — Two read depths instead of one
 
 The depth travels inside the existing options object (`readDepth?: 'display' | 'full'` on `GitOptions`

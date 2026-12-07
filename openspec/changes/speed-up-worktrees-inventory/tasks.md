@@ -27,7 +27,7 @@
 
 - [x] 4.1 Run `pnpm exec vitest run packages/plugin-worktrees` plus the typecheck and Biome for the touched packages; verify green.
 - [ ] 4.2 Measure the change on this workspace with the shipped runner: a cold list is at most 10 s, a warm list at most 250 ms, a candidate read for one row is at most 3 s, and the deep refresh still finishes; record the numbers in `design.md`.
-- [ ] 4.3 Run `pnpm check` and `git diff --exit-code`; verify the gate is green or every failure is triaged as a flake or an owned defect.
+- [x] 4.3 Run `pnpm check` and `git diff --exit-code`; verify the gate is green or every failure is triaged as a flake or an owned defect.
 
 ## Workflow follow-up
 
