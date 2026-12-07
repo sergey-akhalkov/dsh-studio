@@ -51,6 +51,8 @@ export declare class SizeCache {
     /** Whether the last scan is still fresh. */
     isFresh(path: string): boolean;
     set(path: string, measurement: SizeMeasurement): void;
+    /** Forget one path's measurement; a replacement must not inherit it. */
+    delete(path: string): void;
     /** Forget every measurement; a replaced repository must start unmeasured. */
     clear(): void;
 }

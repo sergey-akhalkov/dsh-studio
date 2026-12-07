@@ -1170,13 +1170,18 @@ function readQuestionReview(workspace, goalId, askCallId) {
         value.grant.resource.trim() !== '' &&
         typeof value.grant.entryDigest === 'string' &&
         /^[a-f0-9]{32}$/u.test(value.grant.entryDigest) &&
-        (value.grant.description === undefined || typeof value.grant.description === 'string')
+        (value.grant.description === undefined || typeof value.grant.description === 'string') &&
+        (value.grant.offeredDescription === undefined ||
+            typeof value.grant.offeredDescription === 'string')
         ? {
             question: value.grant.question,
             option: value.grant.option,
             resource: value.grant.resource,
             ...(typeof value.grant.description === 'string'
                 ? { description: value.grant.description }
+                : {}),
+            ...(typeof value.grant.offeredDescription === 'string'
+                ? { offeredDescription: value.grant.offeredDescription }
                 : {}),
             entryDigest: value.grant.entryDigest,
         }
@@ -2136,9 +2141,10 @@ function installBlockReview(ctx, config) {
             })(),
         };
         /** Bind the exact structured grant entry a `granted` classification names. */
+        const grantCandidate = grantIdentityFor(workspace, exec.arguments);
         const reviewContextFor = (classification) => {
             const grant = classification?.kind === 'operational' && classification.resource === 'granted'
-                ? grantIdentityFor(workspace, exec.arguments)
+                ? grantCandidate
                 : undefined;
             return grant === undefined ? reviewContext : { ...reviewContext, grant };
         };
@@ -4500,6 +4506,7 @@ function coveringGrant(workspace, question, option, description) {
             option: entry.option,
             resource: entry.resource,
             ...(entry.description === undefined ? {} : { description: entry.description }),
+            ...(description === undefined ? {} : { offeredDescription: description }),
             entryDigest: entry.digest,
         },
     };
@@ -4526,7 +4533,7 @@ function grantIdentityFor(workspace, argumentsValue) {
 }
 /** Whether one previously matched grant entry still exists with identical content. */
 function grantStillCovers(workspace, grant) {
-    const match = coveringGrant(workspace, grant.question, grant.option, grant.description);
+    const match = coveringGrant(workspace, grant.question, grant.option, grant.offeredDescription);
     return match !== undefined && match.identity.entryDigest === grant.entryDigest;
 }
 function assumptionsDirectory(workspace, sessionId) {
