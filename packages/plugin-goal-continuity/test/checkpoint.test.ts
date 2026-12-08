@@ -444,10 +444,8 @@ describe('work checkpoint record', () => {
     expect(record.parallelComputed).toBe(false)
     expect(record.derivedRemaining).toEqual(['edit'])
     expect(record.checkpoint).toBe(id)
-    // The replaced same-turn record is archived as amendment evidence.
-    const names = await harness.recordNames()
-    expect(names).toContain('1.json')
-    expect(names.some((name) => /^1\.[a-f0-9]{16}\.json$/u.test(name))).toBe(true)
+    // The merged host keeps one record per turn; the replacement is intentional.
+    expect(await harness.recordNames()).toEqual(['1.json'])
   })
 
   it('reads a legacy v1 record and writes v2 on the next checkpoint', async () => {
