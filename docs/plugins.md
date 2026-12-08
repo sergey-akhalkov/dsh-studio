@@ -1178,15 +1178,16 @@ snapshot, refreshed in the background after 30 s, and a deep snapshot, refreshed
 row carries `deep: false` until the deep facts land; such a row is review-only and never safe,
 eligible, or confirmable. The deep refresh excludes the display snapshot's paths that its fresh
 registration no longer lists, and a checkout containing one keeps `deep: false` without being read; it
-keeps the paths captured when the request answered plus the paths an earlier list replacement dropped
-and the paths a reset after another removal cleared, so neither a list refresh landing during its
-identity check nor a replacement or reset that already dropped the snapshot can unlearn an old path.
-When the display snapshot is newer than the deep one, its status inventory is overlaid on the deep row,
-so a stale deep read cannot hide a detected edit. Every removal route verifies the path against a fresh
-registration read and reads its one candidate completely, and a turn that starts during the fingerprint
-withholds the confirmation, so the cached list is only a hint. No plugin-owned registry is authoritative,
-so a checkout changed outside DSH is reflected on the next read. It never modifies the existing workflow
-or OpenSpec plugins.
+keeps the paths captured when the request answered, the paths an earlier list replacement dropped, the
+paths a reset after another removal or a manual sweep cleared, and the tombstones of every other
+repository that owns a checkout nested in this one, so neither a list refresh landing during its
+identity check nor a replacement, reset, or cross-repository move that already dropped the snapshot can
+unlearn an old path. When the display snapshot is newer than the deep one, its status inventory is
+overlaid on the deep row, so a stale deep read cannot hide a detected edit. Every removal route verifies
+the path against a fresh registration read and reads its one candidate completely, and a turn that
+starts during the fingerprint withholds the confirmation, so the cached list is only a hint. No
+plugin-owned registry is authoritative, so a checkout changed outside DSH is reflected on the next
+read. It never modifies the existing workflow or OpenSpec plugins.
 
 The short version is here; the exact configuration, protection matrix, report format, delete
 contract, size cache, and routes are in [DETAIL.md](DETAIL.md).

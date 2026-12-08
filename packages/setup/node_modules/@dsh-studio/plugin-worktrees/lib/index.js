@@ -145,6 +145,16 @@ export function createWorktreeHost(options) {
             try {
                 const paths = await readCheckouts(target.identity.primary);
                 if (target.checkouts.join('\u0000') !== paths.join('\u0000')) {
+                    // A path the repository no longer registers may still exist on disk:
+                    // save it so the parent walks of every repository it was nested in keep
+                    // excluding its old directory before that repository's next list.
+                    const entry = inventories.get(target.identity.commonDir);
+                    if (entry !== undefined) {
+                        for (const path of target.checkouts) {
+                            if (!paths.some((other) => samePath(other, path)))
+                                entry.vanished.add(path);
+                        }
+                    }
                     target.checkouts = paths;
                     changed = true;
                 }
@@ -332,12 +342,18 @@ export function createWorktreeHost(options) {
                 // A display refresh can publish a newer registration while the identity
                 // check runs. A path from either snapshot, or a tombstone the cache kept
                 // when an earlier list replacement dropped it, is reconciled against the
-                // fresh registration before the walk.
+                // fresh registration before the walk. Another saved repository's
+                // tombstones travel too: its checkout may have moved away from inside
+                // one of this repository's checkouts.
                 const latestPaths = entry.display?.facts.worktrees.map((facts) => facts.checkout.path) ?? [];
+                const foreignVanished = [...inventories.values()]
+                    .filter((other) => other !== entry)
+                    .flatMap((other) => [...other.vanished]);
                 const facts = await readSnapshot(workspace, entry, 'full', [
                     ...knownPaths,
                     ...latestPaths,
                     ...entry.vanished,
+                    ...foreignVanished,
                 ]);
                 if (inventories.get(entry.commonDir) === entry) {
                     entry.deep = { facts: withoutPrunable(facts), at: now() };
@@ -782,12 +798,10 @@ export function createWorktreeHost(options) {
                 throw new Error('the workspace no longer resolves to its enrolled repository');
             }
             const outcome = await target.sweeper.sweep(trigger);
-            // A sweep may have removed rows: the cached registration is now a hint.
-            if (outcome.status === 'ran') {
-                const entry = inventories.get(target.identity.commonDir);
-                if (entry !== undefined)
-                    entry.display = undefined;
-            }
+            // A sweep may have removed rows: reset the cached registration through the
+            // same path that retains the cleared snapshot's vanished paths.
+            if (outcome.status === 'ran')
+                views.invalidateDisplay?.(target.identity.commonDir);
             // A manual sweep is not owned by the timer, so recompute its next time —
             // but only after it actually ran; a refused trigger changes nothing.
             if (trigger === 'manual' && outcome.status === 'ran')

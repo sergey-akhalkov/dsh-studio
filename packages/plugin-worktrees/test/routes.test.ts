@@ -2836,6 +2836,21 @@ describe('cached inventory and focused reads', { timeout: 240_000 }, () => {
       git(bRoot, ['worktree', 'move', lane, moved])
       await mkdir(lane, { recursive: true })
       await writeFile(join(lane, 'old.txt'), 'x'.repeat(1_592), 'utf8')
+
+      // First order: a size request for A before B's next list update. The
+      // registration reconciliation must save the dropped path for A's walk.
+      vi.mocked(opendir).mockClear()
+      const early = await post(routes, WORKTREE_SIZES_ROUTE, { session: 's1', rescan: true })
+      expect(early.status).toBe(200)
+      const earlySizes = (await early.json()) as {
+        sizes: ReadonlyArray<{ readonly path: string; readonly size: { readonly bytes: number } }>
+      }
+      const earlyParent = earlySizes.sizes.find((entry) => samePathList([entry.path], root))
+      expect(opensOf(lane)).toBe(0)
+      expect(earlyParent?.size.bytes).toBe(before?.size.bytes)
+
+      // Second order: B's list publishes the new path, then A's deep snapshot
+      // expires. The deep walk must exclude the old path too.
       instant += 31_000
       await list('s2')
       for (;;) {
@@ -2843,16 +2858,86 @@ describe('cached inventory and focused reads', { timeout: 240_000 }, () => {
         if (polled.worktrees.some((row) => samePathList([row.path], moved))) break
         await new Promise((resolve) => setTimeout(resolve, 20))
       }
+      const beforeDeep = (await list('s1')).cache.deepAt
+      instant += 300_000
+      vi.mocked(opendir).mockClear()
+      await list('s1')
+      for (;;) {
+        const polled = await list('s1')
+        if (polled.cache.deepAt !== beforeDeep) break
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      }
+      const settled = await list('s1')
+      const parent = settled.worktrees.find((row) => samePathList([row.path], root))
+      expect(opensOf(lane)).toBe(0)
+      expect(parent?.deep).toBe(false)
+    } finally {
+      host.dispose()
+    }
+  })
 
+  it('keeps the old path when a manual sweep resets the list snapshot', async () => {
+    const container = await mkdtemp(join(tmpdir(), 'worktrees-sizes-sweep-reset-'))
+    temporary.push(container)
+    const root = join(container, 'repo')
+    await initRepo(root)
+    await mkdir(join(root, 'nested'), { recursive: true })
+    const oldPath = join(root, 'nested', 'lane-swept')
+    git(root, ['worktree', 'add', '-q', '-b', 'lane-swept', oldPath])
+    await writeFile(join(oldPath, 'keep.txt'), 'keep\n', 'utf8')
+    const newPath = join(container, 'lane-swept-now')
+    const host = hostFor({ root }, CONFIG, {
+      readRepository: async (workspace, depth, seen, previousPaths) =>
+        readRepository(workspace, {
+          readDepth: depth,
+          ...(seen === undefined
+            ? {}
+            : {
+                expectCommonDir: seen.commonDir,
+                ...(seen.commonId === undefined ? {} : { expectCommonId: seen.commonId }),
+              }),
+          ...(previousPaths === undefined ? {} : { excludeWalkPaths: previousPaths }),
+        }),
+    })
+    const opensOf = (path: string): number =>
+      vi.mocked(opendir).mock.calls.filter(([opened]) => samePathList([String(opened)], path))
+        .length
+    try {
+      const routes = createWorktreeRoutes(host.routes)
+      const listed = (await (
+        await get(routes, WORKTREES_ROUTE, { session: 's1' })
+      ).json()) as ListPayload
+      expect(listed.worktrees.some((row) => samePathList([row.path], oldPath))).toBe(true)
+
+      // The registration moves; the next public action is a manual sweep.
+      git(root, ['worktree', 'move', oldPath, newPath])
+      await mkdir(oldPath, { recursive: true })
+      await writeFile(join(oldPath, 'old.txt'), 'x'.repeat(512), 'utf8')
+      const swept = await post(routes, WORKTREE_SWEEP_ROUTE, { session: 's1' })
+      expect(swept.status).toBe(200)
+      const outcome = (await swept.json()) as {
+        report: { readonly removed: readonly unknown[]; readonly kept: readonly unknown[] }
+      }
+      expect(outcome.report.removed).toEqual([])
+
+      // The next list loads the new paths; the sweep's reset must have retained
+      // the old path for the size walk.
+      await get(routes, WORKTREES_ROUTE, { session: 's1' })
+      for (;;) {
+        const polled = (await (
+          await get(routes, WORKTREES_ROUTE, { session: 's1' })
+        ).json()) as ListPayload
+        if (polled.worktrees.some((row) => samePathList([row.path], newPath))) break
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      }
       vi.mocked(opendir).mockClear()
       const sized = await post(routes, WORKTREE_SIZES_ROUTE, { session: 's1', rescan: true })
       expect(sized.status).toBe(200)
       const sizes = (await sized.json()) as {
-        sizes: ReadonlyArray<{ readonly path: string; readonly size: { readonly bytes: number } }>
+        sizes: ReadonlyArray<{ readonly path: string }>
       }
-      const after = sizes.sizes.find((entry) => samePathList([entry.path], root))
-      expect(opensOf(lane)).toBe(0)
-      expect(after?.size.bytes).toBe(before?.size.bytes)
+      expect(sizes.sizes.some((entry) => samePathList([entry.path], oldPath))).toBe(false)
+      expect(opensOf(oldPath)).toBe(0)
     } finally {
       host.dispose()
     }
