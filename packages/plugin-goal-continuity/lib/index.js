@@ -4828,6 +4828,17 @@ function reviewAssumptionEligibility(ctx, goal, stateWorkspace, evidenceWorkspac
     return { classification, basis: assumptionBasisText(classification, policy) };
 }
 /**
+ * Whether a restored ask's recorded assumption belongs to a superseded epoch.
+ * A restart re-review must not rewrite that trust under the current epoch: the
+ * old ask was answered under an objective the owner has since changed.
+ */
+function restoredAssumptionEpochChanged(ctx, agent, goal, askCallId, workspace) {
+    const record = readAssumptionRecord(workspace, agent.session.id, askCallId);
+    if (record === undefined || record.goalId !== goal.id)
+        return false;
+    return !epochMatches(record.epoch, currentEpoch(ctx, goal, workspace));
+}
+/**
  * Record one host-owned assumption for a qualifying timed `pending` result.
  * Only a single-question, goal-scoped, agent-initiated ask is eligible, and the
  * trust is written together with the record: the file alone never releases work.
@@ -4839,6 +4850,11 @@ function recordPendingAssumption(ctx, agent, config, goal, askCallId, reviewWork
         return undefined;
     if (!config.blockReview.enabled || !config.blockReview.reviewQuestions)
         return undefined;
+    // An assumption written before a material goal change cannot be restored under
+    // the new epoch without a fresh review and the owner's fresh answer machinery.
+    if (restoredAssumptionEpochChanged(ctx, agent, goal, askCallId, reviewWorkspace)) {
+        return undefined;
+    }
     const existing = trustedAssumptionFor(ctx, goal, askCallId, undefined, reviewWorkspace);
     if (existing !== undefined)
         return existing;
@@ -5743,40 +5759,6 @@ function answerEpochStale(ctx, agent, askCallId) {
         return true;
     return !epochMatches(observed.epoch, currentEpoch(ctx, goal, stateWorkspaceFor(ctx, agent)));
 }
-/**
- * The material epoch the goal/change journal proves at one event. A live
- * goal/changed edit is invisible here, so this is only the fallback when the
- * process did not observe the answer arrive (a restored log).
- */
-function journalEpochAt(agent, index, goalId) {
-    let objective;
-    let counter = 0;
-    const events = sessionEvents(agent);
-    for (let cursor = 0; cursor <= index && cursor < events.length; cursor += 1) {
-        const event = events[cursor];
-        if (event?.type !== 'goal/change')
-            continue;
-        const data = event.data;
-        if (data.goal?.id !== undefined && data.goal.id !== goalId)
-            continue;
-        const next = typeof data.goal?.objective === 'string' ? data.goal.objective : undefined;
-        if (data.operation === 'create') {
-            if (next !== undefined)
-                objective = next;
-            counter = 0;
-            continue;
-        }
-        if (data.operation === 'edit' && next !== undefined) {
-            if (objective !== undefined && objective !== next)
-                counter += 1;
-            objective = next;
-        }
-    }
-    return {
-        ...(objective === undefined ? {} : { objectiveDigest: objectiveDigestOf(objective) }),
-        materialCounter: counter,
-    };
-}
 /** The dispatched ask call with its arguments, at or after one event index. */
 function dispatchedAskAt(agent, askCallId, since = 0) {
     const events = sessionEvents(agent);
@@ -6310,23 +6292,15 @@ function authenticateDecisions(ctx, agent, workspace, goal, decisions, config) {
                 if (goal === undefined || goal.phase !== 'active') {
                     throw new Error(`work_checkpoint.${field} claims a later-turn answer without an active goal; only a same-turn reply may be recorded outside a goal`);
                 }
+                // The amendment exception requires the host to have observed the human
+                // answer when it arrived. A journal-only or model-supplied record for an
+                // earlier turn cannot prove that, so it is refused: harden's fresh-answer
+                // rule still governs every answer the host did not see arrive.
                 const observed = observedAnswerEpoch(ctx, agent, askCallId);
-                if (observed !== undefined) {
-                    if ((observed.seq >= 0 && observed.seq !== outcome.seq) ||
-                        observed.digest !== answerDigestOf(outcome.answers)) {
-                        throw new Error(`work_checkpoint.${field} cannot prove the goal epoch this answer arrived under; record a fresh answer`);
-                    }
-                }
-                else {
-                    // A restored log has no live observation; the journal counter is proof
-                    // only while it still matches the host's material epoch.
-                    const journal = journalEpochAt(agent, outcome.index, goal.id);
-                    const current = currentEpoch(ctx, goal, workspace);
-                    if (journal.materialCounter !== current.materialCounter ||
-                        (journal.objectiveDigest !== undefined &&
-                            journal.objectiveDigest !== current.objectiveDigest)) {
-                        throw new Error(`work_checkpoint.${field} cannot prove the goal epoch this answer arrived under; record a fresh answer`);
-                    }
+                if (observed === undefined ||
+                    (observed.seq >= 0 && observed.seq !== outcome.seq) ||
+                    observed.digest !== answerDigestOf(outcome.answers)) {
+                    throw new Error(`work_checkpoint.${field} cannot prove the goal epoch this answer arrived under; record a fresh answer`);
                 }
                 if (checkpointCoversAnswer(agent, workspace, askCallId, decision.id, outcome.index, currentTurn)) {
                     throw new Error(`work_checkpoint.${field} claims an answer an earlier checkpoint already recorded; no second amendment is required`);
@@ -7984,6 +7958,23 @@ export function apply(ctx, config) {
                 return false;
             }
         },
+        /**
+         * The supervisor's live re-check for one assumed ask, read by the workflows
+         * close: the master switch, an unchanged review and grant identity, the
+         * current epoch, and no later direct message.
+         */
+        assumptionActiveFor: (agent, askCallId) => {
+            if (!resolved.enabled || typeof askCallId !== 'string')
+                return false;
+            try {
+                const live = agent;
+                const goal = readCurrentGoal(ctx, live);
+                return goal !== undefined && liveAssumptionEligible(live, goal, askCallId);
+            }
+            catch {
+                return false;
+            }
+        },
     });
     if (!resolved.enabled)
         return;
@@ -8117,9 +8108,10 @@ export function apply(ctx, config) {
     /**
      * Whether one persisted assumed decision may still allow continuation. The
      * master switch is live, and a grant-backed decision additionally needs its
-     * reviewed sources unchanged and a concrete dated grant still present. A
-     * receipt-only legacy fixture carries no review and no grant to revalidate, so
-     * its write-time digest stays its only authority.
+     * own reviewed entry still covering this ask; an unrelated `grants.json`
+     * entry changing does not withdraw that grant. A receipt-only legacy fixture
+     * carries no review and no grant to revalidate, so its write-time digest stays
+     * its only authority.
      */
     function assumedDecisionActive(agent, goal, decision) {
         if (decision.kind !== 'assumed')
@@ -8143,11 +8135,7 @@ export function apply(ctx, config) {
             return false;
         if (classification.resource !== 'granted')
             return true;
-        const evidenceWorkspace = workspaceFor(ctx, agent);
-        return (review.grant !== undefined &&
-            grantStillCovers(evidenceWorkspace, review.grant) &&
-            review.grantsDigest !== undefined &&
-            review.grantsDigest === grantSourcesDigest(evidenceWorkspace));
+        return review.grant !== undefined && grantStillCovers(workspaceFor(ctx, agent), review.grant);
     }
     /**
      * The plan with every assumed decision whose policy or grant basis no longer
@@ -8562,6 +8550,12 @@ export function apply(ctx, config) {
             catch {
                 return;
             }
+        }
+        // A trust recorded under an earlier epoch cannot be restored by re-reviewing
+        // the old ask: the owner changed the objective it was answered under.
+        if (restoredAssumptionEpochChanged(ctx, agent, goal, askCallId, reviewWorkspace)) {
+            appendStatus(reviewWorkspace, agent.session.id, 'restart', 'the restored ask assumption belongs to an earlier goal epoch; the withholding stays');
+            return;
         }
         const workspace = workspaceFor(ctx, agent);
         // A disabled question review keeps the hold without launching the reviewer.

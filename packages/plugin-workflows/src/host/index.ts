@@ -10377,6 +10377,7 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
           defaultOnPending?: boolean
           epochFor?: (agent: unknown) => unknown
           reaskLinksFor?: (agent: unknown) => unknown
+          assumptionActiveFor?: (agent: unknown, askCallId: unknown) => unknown
         }>('goalContinuityStatus')
         const effectiveDefaultOnPending = goalContinuity?.defaultOnPending === true
         const isGoalEpoch = (
@@ -10436,6 +10437,17 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
             ? {}
             : { lastDirectMessageSeq: replyEvidence.lastDirectMessageSeq }),
           defaultOnPending: effectiveDefaultOnPending,
+          ...(typeof goalContinuity?.assumptionActiveFor === 'function'
+            ? {
+                assumptionActive: (askCallId: string): boolean => {
+                  try {
+                    return goalContinuity.assumptionActiveFor?.(payload.agent, askCallId) === true
+                  } catch {
+                    return false
+                  }
+                },
+              }
+            : {}),
           ...(isGoalEpoch(goalEpoch) ? { epoch: goalEpoch } : {}),
           ...(isReaskLinks(reaskLinks) ? { reaskLinks } : {}),
         })

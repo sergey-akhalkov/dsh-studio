@@ -11,7 +11,9 @@ authority only the user has. An operational classification SHALL carry the decla
 `reversible: true`, and a `resource`: `workspace` for a reversible means inside the agent's own
 workspace, or `granted` for a reversible restore-after change to a user-owned resource a dated
 structured grant covers. The `granted` classification SHALL be confirmed by the host only against a
-`grants.json` entry that names the same resource and action; a prose grant is not evidence. A
+`grants.json` entry whose `question` equals the dispatched `questions[0].question`, whose `option`
+equals the recommended label, and whose `resource` is a whole token in the question; `action` is a
+required description and SHALL NOT widen it. A prose grant is not evidence. A
 user-performed physical action, an irreversible environment change, a product decision, a credential,
 and a publication are `user-only`. A denial SHALL name one concrete next action the agent can take
 now.
@@ -39,7 +41,8 @@ now.
 #### Scenario: Grant-covered reversible fixture is operational
 
 - **WHEN** the question declares a reversible restore-after fixture and a `grants.json` entry dated
-  with `resource` and `action` that both appear verbatim in the question and its recommended option
+  with a `question` and recommended `option` that both match it exactly and a `resource` that appears
+  as a whole token in the question
 - **THEN** the classification is `blocker` with `classification.kind: operational`, `resource: granted`,
   the declared default, and `reversible: true`
 
@@ -134,7 +137,9 @@ The trust SHALL survive an ordinary resume or round increment and SHALL be inval
 edit, pause, clear, completion, or any direct user message after the assumption is recorded. There is
 no status-query exception: a message that asks for status is a direct message. After a restart the
 gate SHALL re-review the restored ask once, charge the per-goal bound, and restore trust only on
-success; the cached file alone MUST NOT. A failed or unavailable review keeps the withholding. A fresh
+success; the cached file alone MUST NOT. A restored ask whose assumption was recorded under an
+earlier material epoch SHALL NOT be re-reviewed into the new epoch: the record is left at its original
+epoch and the fresh-decision wait stays. A failed or unavailable review keeps the withholding. A fresh
 answer SHALL be a new `user-question-reply` to the ask call or the immediate `tool/result` answer for a
 newly dispatched call; both are checked for the call, turn, and epoch.
 
@@ -179,6 +184,11 @@ newly dispatched call; both are checked for the call, turn, and epoch.
   before the checkpoint
 - **THEN** the fresh review does not restore trust and the dependent lane waits for a new reply
 
+#### Scenario: Restart after an objective edit does not restore trust
+
+- **WHEN** an assumption was recorded under epoch 0, the objective is edited, and the process restarts
+- **THEN** the gate charges no re-review, leaves the record at epoch 0, and the fresh-decision wait stays
+
 ### Requirement: Assumption merge into the checkpoint
 
 The `work_checkpoint` tool SHALL merge a host assumption for a pending ask into `decisions` as an
@@ -188,7 +198,11 @@ SHALL apply to a model-supplied `answered` decision in the `work_checkpoint` cal
 host merge. A reply event SHALL be merged in the turn it is received for a still-open ask; an answer
 already merged in an earlier turn is not carried, and the dependent lane waits for a new reply event.
 A decision recorded in an earlier turn SHALL NOT be reused by the supervisor's read path; only a new
-`user-question-reply` event received in the current turn is a fresh answer. The supervisor and the
+`user-question-reply` event received in the current turn is a fresh answer. The one exception is the
+first explicit later-turn amendment of an outstanding human reply: the checkpoint MAY record that
+exact reply in a later turn of the same epoch only when the host observed the reply event in the turn
+it arrived, the answer is not already recorded, and the epoch is unchanged. A journal-only, restored,
+or model-supplied answer the host did not observe arrive SHALL be refused. The supervisor and the
 close gate SHALL read the authenticated decisions persisted by the successful checkpoint record, not
 only the call arguments.
 
@@ -247,7 +261,14 @@ only the call arguments.
 
 - **WHEN** the `work_checkpoint` call supplies an `answered` decision for an ask recorded in an earlier
   turn and no matching fresh reply exists
-- **THEN** the entry is rejected and the dependent lane stays withheld
+- **THEN** the entry is rejected and the dependent lane stays withheld; the only exception is the first
+  explicit amendment of the reply the host observed when it arrived in the same epoch
+
+#### Scenario: Bare explicit amendment is rejected
+
+- **WHEN** the checkpoint supplies an `answered` decision for a reply present only in a restored or
+  seeded history and the host did not observe it arrive
+- **THEN** the entry is rejected and the lane waits for a fresh answer
 
 #### Scenario: Recorded answer is not reused
 
@@ -557,7 +578,8 @@ authorize it. A malformed entry SHALL be ignored; the host SHALL revalidate befo
 Any direct user message after an assumption is recorded SHALL revoke it; no classifier MAY decide
 that a message is informational. A `user-question-reply` with a matching call id and option records
 an `answered` decision and marks the assumption superseded; an ordinary message is not a confirmation.
-A new turn SHALL require a new reply event.
+A new turn SHALL require a new reply event, except for the first explicit later-turn amendment of the
+reply the host observed when it arrived (see Assumption merge into the checkpoint).
 
 #### Scenario: Status message revokes
 
@@ -588,4 +610,5 @@ A new turn SHALL require a new reply event.
 #### Scenario: New turn needs a fresh answer
 
 - **WHEN** a new turn starts and the pending ask was answered in an earlier turn
-- **THEN** only a fresh answered decision releases the dependent lane
+- **THEN** only a fresh answered decision, or the first explicit amendment of the reply the host
+  observed when it arrived in the same epoch, releases the dependent lane

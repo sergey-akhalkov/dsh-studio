@@ -66,7 +66,11 @@ this change.
 - **Assumption continuation vs late answer.** The assumption remains valid for the next autonomous
   round when no direct user message intervenes. A late user answer is accepted only as a new
   `user-question-reply` event to the original ask call, received after the turn boundary; an answer
-  already recorded in the previous turn is never reused. The duplicate-ask guard does not block the
+  already recorded in the previous turn is never reused. The one exception is the first explicit
+  later-turn amendment in `fix-goal-decision-amendment`: a reply the host observed when it arrived,
+  still unrecorded, and still in its epoch may be recorded by an explicit checkpoint in a later turn.
+  A journal-only, restored, or model-supplied answer the host did not observe arrive is refused. The
+  duplicate-ask guard does not block the
   reply to the original call. A matching reply records `answered`, marks the assumption superseded,
   and continues the same route; it is never both current and superseded.
 - **Read-path parity.** The supervisor's reads (`latestCheckpointPlan`, `receiptDecisionsFor`,
@@ -96,7 +100,9 @@ this change.
   the cross-turn `supersededBy` carry that produced the revoked-answer P0s.
 - **Turn and epoch binding.** The existing `GoalEpoch` stays; every assumption and checkpoint also
   records the turn. The trust key covers the ask, the question digest, the structured grant entry
-  (when `granted`), and the epoch.
+  (when `granted`), and the epoch. A restart re-review restores trust only for the epoch the record
+  was written under; a material edit before the restart leaves the record stale and keeps the
+  fresh-decision wait instead of rewriting it under the new epoch.
 
 ## Risk posture
 

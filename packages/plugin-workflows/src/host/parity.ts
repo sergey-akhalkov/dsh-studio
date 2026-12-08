@@ -1746,6 +1746,12 @@ export function checkpointCloseIssue(input: {
   readonly checkpointOrder?: number
   /** The effective assumption policy; absent means unknown, so an assumption is not eligible. */
   readonly defaultOnPending?: boolean
+  /**
+   * The goal supervisor's live re-check for one assumed ask: grant identity,
+   * epoch, review trust, and no later direct message. Absent keeps the legacy
+   * receipt-only read for a host without the goal-continuity status service.
+   */
+  readonly assumptionActive?: (askCallId: string) => boolean
   /** The current goal epoch; an assumed decision with a stale epoch does not pass. */
   readonly epoch?: CheckpointGoalEpoch
   /**
@@ -2064,6 +2070,11 @@ export function checkpointCloseIssue(input: {
       }
       if (input.defaultOnPending !== true) {
         return `bottleneck "${id}" records an assumed decision while the effective defaultOnPending policy is not enabled; record the authenticated answer instead`
+      }
+      // The supervisor's own re-check is authoritative for a grant-backed
+      // assumption: a withdrawn or changed grant must not close the run.
+      if (input.assumptionActive !== undefined && !input.assumptionActive(matched.askCallId)) {
+        return `bottleneck "${id}" records an assumed decision whose grant, epoch, or trust no longer holds; write an amended work_checkpoint with a fresh decision`
       }
     }
     // The record must be the latest host-observed write, not an older file a failed overwrite left behind.
