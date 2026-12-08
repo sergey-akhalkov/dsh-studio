@@ -18,9 +18,10 @@ const TEXT_EXTENSIONS = new Set([
   '.ps1',
 ])
 
-/** Directories with no reviewed source: VCS, dependencies, transient state, generated publication. */
+/** Directories with no reviewed source: VCS, dependencies, transient state, agent worktrees, generated publication. */
 const SKIP_DIRECTORIES = new Set([
   '.git',
+  '.agents',
   'node_modules',
   '.tmp',
   '.dsh',
