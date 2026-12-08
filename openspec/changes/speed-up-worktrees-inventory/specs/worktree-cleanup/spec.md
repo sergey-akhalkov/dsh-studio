@@ -53,11 +53,19 @@ discarded instead of served.
 - **THEN** the refresh reads no facts, runs no nested walk, and opens no directory at that old path; a
   checkout containing it keeps `deep: false`
 
+#### Scenario: Display refresh lands during the deep identity check
+
+- **WHEN** both snapshots are stale, the request starts both refreshes, and the display refresh
+  publishes the new registration while the deep refresh's identity check is delayed
+- **THEN** the deep refresh still excludes the old path, opens no directory there, and the containing
+  checkout carries `deep: false`
+
 ### Requirement: Inventory cache reuse
 
 `/sizes` and `/overview` SHALL take the checkout list from the cached display snapshot and SHALL NOT
 repeat an inventory read for it. `/sizes` SHALL verify each path against a fresh registration read and
-SHALL NOT walk a path that is no longer registered.
+SHALL NOT walk a path that is no longer registered. A size measurement SHALL be scoped to the
+repository, so the same pathname in another repository neither serves nor retires it.
 
 #### Scenario: Sizes reuse the inventory
 
@@ -81,7 +89,8 @@ A response SHALL merge the newest deep facts onto one registration version. A ch
 does not cover SHALL be shown with `deep: false`, and `/list` and `/overview` SHALL return the same set.
 A prunable registration SHALL be a sweep-plan row only: `/list` and `/overview` SHALL NOT publish a
 checkout whose path is no longer a working tree in any cache state, and a deep row without deep facts
-SHALL NOT replace the display row it does not cover.
+SHALL NOT replace the display row it does not cover. A display snapshot newer than the deep snapshot
+SHALL contribute its status inventory, so a detected edit is not hidden by older deep facts.
 
 #### Scenario: New registration during a refresh
 
@@ -135,6 +144,11 @@ most one distinct checkout, while a sweep SHALL re-verify each candidate separat
 - **WHEN** the addressed registration becomes prunable at the last registration read before the removal
   decision
 - **THEN** the route refuses it and runs no later command in the old directory
+
+#### Scenario: Turn starts during the fingerprint
+
+- **WHEN** an agent starts a turn while the removal route calculates the candidate fingerprint
+- **THEN** the route withholds the confirmation and reports the live-turn refusal
 
 ### Requirement: Preview resolves covered rows before the action
 

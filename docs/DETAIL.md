@@ -65,10 +65,11 @@ selectable, never preselected, never `safe`, `eligible`, or `confirmable`, and i
 deferred deep read. That hint is all the list provides: `detail`, `diff`, and `remove` verify the
 path against a fresh `git worktree list --porcelain` plus the repository identity and read that one
 candidate completely, so one addressed removal reaches at most one distinct checkout. A registration
-that becomes prunable at any of those reads is refused before any file read at its path. The cleanup
-preview resolves a selected review row through the same complete candidate read; a row it proves
-safe is removed without a confirmation, and a failed read deselects it. The automatic sweep keeps
-its full repository read and re-reads each candidate before removal.
+that becomes prunable at any of those reads is refused before any file read at its path, and a turn that
+starts during the fingerprint withholds the confirmation. The cleanup preview resolves a selected review
+row through the same complete candidate read; a row it proves safe is removed without a confirmation,
+and a failed read deselects it. The automatic sweep keeps its full repository read and re-reads each
+candidate before removal.
 
 ## Protection matrix
 
@@ -96,9 +97,10 @@ symlinks or junctions; it stops descending into another registered checkout root
 to its own workspace) and continues with the remaining files, and it stops at 20,000 files, 5 seconds,
 or an unreadable directory. A limit or read failure marks the measurement `partial` with the reason
 instead of reporting zero; a nested ownership boundary alone does not. Measurements are cached for
-two minutes; `Rescan sizes` bypasses a fresh cache, rescans every workspace listed in the overview (not
-only ones with an unknown total), and keeps the previous values on screen until the new ones replace
-them. The `list` and `overview` routes read the cache and never scan, so a workspace with no
+two minutes and scoped to the repository, so a pathname another repository measured neither serves nor
+retires them; `Rescan sizes` bypasses a fresh cache, rescans every workspace listed in the overview
+(not only ones with an unknown total), and keeps the previous values on screen until the new ones
+replace them. The `list` and `overview` routes read the cache and never scan, so a workspace with no
 measurement shows `null` rather than `0`.
 
 The `overview` route accepts only the current live session or a Host-issued workspace identifier, never
