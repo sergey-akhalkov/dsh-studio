@@ -9216,9 +9216,9 @@ function installCheckpointTool(
             // The staged file was already absent.
           }
           published = false
-          // A plan without decisions still reports the failed write; a decision
-          // receipt cannot be reported as recorded when its plan did not land.
-          if (authenticated.some((item) => item.kind === 'answered')) {
+          // A plan without decisions still reports the failed write; any
+          // authenticated decision must fail when its plan did not land.
+          if (authenticated.length > 0) {
             throw new Error(
               `work_checkpoint ${id} could not write its final record at ${display}; retry the checkpoint`,
             )
@@ -9236,7 +9236,7 @@ function installCheckpointTool(
       const text = published
         ? `${identity} Work checkpoint ${id} recorded at ${display}. ${decision}`
         : `Work checkpoint ${id} could not write its local record at ${display}; the close gate still counts this checkpoint. ${decision} ${identity}`
-      if (written && goal !== undefined) {
+      if (published && goal !== undefined) {
         const covered = new Map<string, Set<string>>()
         for (const decisionItem of authenticated) {
           const ids = covered.get(decisionItem.askCallId) ?? new Set<string>()
@@ -9261,7 +9261,7 @@ function installCheckpointTool(
         }
       }
       const assumed = assumedDecisions
-      if (written && assumed.length > 0) {
+      if (published && assumed.length > 0) {
         const names = assumed
           .map(
             (item) =>
@@ -9284,7 +9284,7 @@ function installCheckpointTool(
       }
       // A late answer supersedes the assumption it answers; a contradictory one
       // changes the next round's route instead of repeating the restored action.
-      if (written) {
+      if (published) {
         for (const item of authenticated) {
           if (item.kind !== 'answered') continue
           const prior = priorAnswers.get(item.askCallId)
@@ -13755,10 +13755,9 @@ export function apply(ctx: Context, config?: Config): void {
           // The stored identity is clipped and redacted; the fixed-length key is
           // the authority that still names this complete ask and question.
           const names =
-            (decision.askCallId === callId && decision.id === id) ||
-            (key !== undefined &&
-              key.askCallId === decisionIdentity(callId) &&
-              key.id === decisionIdentity(id))
+            key !== undefined
+              ? key.askCallId === decisionIdentity(callId) && key.id === decisionIdentity(id)
+              : decision.askCallId === callId && decision.id === id
           return (
             names &&
             (decision.kind !== 'assumed' ||
