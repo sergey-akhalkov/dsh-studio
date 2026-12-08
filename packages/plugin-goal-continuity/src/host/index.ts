@@ -7939,8 +7939,7 @@ function recordAcceptedAmendments(
       at: new Date().toISOString(),
     }
     const index = entries.findIndex(
-      (existing) =>
-        existing.askCallId === entry.askCallId && existing.questionKey === questionKey,
+      (existing) => existing.askCallId === entry.askCallId && existing.questionKey === questionKey,
     )
     if (index >= 0) entries[index] = entry
     else entries.push(entry)
