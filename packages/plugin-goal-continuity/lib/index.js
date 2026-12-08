@@ -4137,6 +4137,28 @@ function clearWithholding(workspace, sessionId, reasons, subject) {
     removeStateRecord(withholdingPath(workspace, sessionId));
     return true;
 }
+/**
+ * A done withholding claims the last checkpoint declared the objective done.
+ * A later continue record disproves that claim: the goal was resumed and kept
+ * working, so the hold must not block it on the next restart.
+ */
+function releaseSupersededDoneHold(workspace, sessionId, goalId) {
+    const withholding = readWithholding(workspace, sessionId);
+    if (withholding?.reason !== 'done')
+        return;
+    if (withholding.goalId !== undefined && withholding.goalId !== goalId)
+        return;
+    const record = checkpointRecords(workspace, sessionId, Number.MAX_SAFE_INTEGER, 1)[0];
+    if (record?.outcome !== 'continue')
+        return;
+    const heldAt = typeof withholding.at === 'string' ? Date.parse(withholding.at) : Number.NaN;
+    const recordedAt = typeof record.time === 'string' ? Date.parse(record.time) : Number.NaN;
+    if (!Number.isFinite(heldAt) || !Number.isFinite(recordedAt) || recordedAt <= heldAt)
+        return;
+    if (!clearWithholding(workspace, sessionId, ['done']))
+        return;
+    appendStatus(workspace, sessionId, 'withholding', 'released the done withholding superseded by a newer continue checkpoint');
+}
 /** Read the consumed-resume counters. */
 function readConsumed(workspace, sessionId) {
     const value = readStateRecord(consumedPath(workspace, sessionId));
@@ -10315,6 +10337,10 @@ export function apply(ctx, config) {
         }
         if (goal.phase !== 'active')
             return;
+        // The claim inside a done hold is checked against the durable checkpoint
+        // before the restart table may repeat a stop that a later plan superseded.
+        if (restart)
+            releaseSupersededDoneHold(workspace, sessionId, goal.id);
         if (state.suppression?.terminal === true) {
             terminate(agent, state, goal, state.suppression.cause, state.suppression.detail, 'resume manually with /goal resume after fixing the blocker, or pause with /goal pause');
             return;
