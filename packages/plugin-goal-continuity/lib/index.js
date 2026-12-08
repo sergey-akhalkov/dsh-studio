@@ -5937,17 +5937,44 @@ function readAcceptedAmendments(workspace, sessionId) {
     }
     return entries;
 }
-/** Upsert one accepted amendment, bounded so the ledger never grows without limit. */
-function writeAcceptedAmendment(workspace, sessionId, entry) {
+/**
+ * Persist every accepted answer of one successful checkpoint as one journal
+ * write; a partial set would let a refused call leave half a decision behind.
+ */
+function recordAcceptedAmendments(workspace, sessionId, goalId, agent, decisions, turn, callSeq) {
+    if (callSeq === undefined)
+        return true;
     const current = readAcceptedAmendments(workspace, sessionId);
     if (current === undefined)
         return false;
-    const entries = current.filter((existing) => existing.askCallId !== entry.askCallId || existing.questionKey !== entry.questionKey);
+    const entries = [...current];
+    for (const decision of decisions) {
+        if (decision.kind !== 'answered')
+            continue;
+        const outcome = askOutcomeFor(agent, decision.askCallId);
+        if (outcome?.kind !== 'answers')
+            continue;
+        const questionKey = decisionIdentity(decision.id);
+        const entry = {
+            goalId,
+            askCallId: decision.askCallId,
+            questionKey,
+            answerSeq: outcome.seq,
+            answerDigest: answerDigestOf(outcome.answers),
+            turn,
+            callSeq,
+            at: new Date().toISOString(),
+        };
+        const index = entries.findIndex((existing) => existing.askCallId === entry.askCallId && existing.questionKey === questionKey);
+        if (index >= 0)
+            entries[index] = entry;
+        else
+            entries.push(entry);
+    }
     // The cap must never evict an older accepted answer: that answer could then be
-    // replayed. Refuse the new record until a safer bound exists.
-    if (entries.length >= MAX_ACCEPTED_AMENDMENTS)
+    // replayed. Refuse the whole record instead of dropping protection.
+    if (entries.length > MAX_ACCEPTED_AMENDMENTS)
         return false;
-    entries.push(entry);
     return writeStateRecord(amendmentsPath(workspace, sessionId), {
         version: 1,
         entries,
@@ -5970,34 +5997,6 @@ function acceptedAmendmentFor(workspace, sessionId, askCallId, questionId, answe
         (answerSeq === undefined || entry.answerSeq === answerSeq) &&
         (beforeSeq === undefined || entry.callSeq < beforeSeq) &&
         entry.turn < beforeTurn);
-}
-/**
- * The durable ledger entry for a first cross-turn amendment: a reply received in
- * an earlier turn that this successful checkpoint recorded as answered.
- */
-function recordAcceptedAmendments(workspace, sessionId, goalId, agent, decisions, turn, callSeq) {
-    if (callSeq === undefined)
-        return true;
-    for (const decision of decisions) {
-        if (decision.kind !== 'answered')
-            continue;
-        const outcome = askOutcomeFor(agent, decision.askCallId);
-        if (outcome?.kind !== 'answers')
-            continue;
-        const accepted = writeAcceptedAmendment(workspace, sessionId, {
-            goalId,
-            askCallId: decision.askCallId,
-            questionKey: decisionIdentity(decision.id),
-            answerSeq: outcome.seq,
-            answerDigest: answerDigestOf(outcome.answers),
-            turn,
-            callSeq,
-            at: new Date().toISOString(),
-        });
-        if (!accepted)
-            return false;
-    }
-    return true;
 }
 /** Whether the owner `/goal resume` command run resumed this exact goal. */
 function ownerResumeEvidence(agent, goalId, commandId, afterIndex) {
@@ -6980,6 +6979,17 @@ function installCheckpointTool(ctx, stateFor, config, effectiveDefaultOnPending)
             if (written &&
                 goal !== undefined &&
                 !recordAcceptedAmendments(workspace, agent.session.id, goal.id, agent, authenticated, turn, toolCallSequence(agent, callId))) {
+                // A refused call must not leave a plan its journal never accepted.
+                if (previous !== undefined)
+                    await writeRecord(path, previous);
+                else {
+                    try {
+                        await unlink(path);
+                    }
+                    catch {
+                        // The record was already absent.
+                    }
+                }
                 throw new Error(`work_checkpoint ${id} could not persist its accepted amendment at ${display}; retry the checkpoint`);
             }
             const bottleneck = input.bottleneck === undefined
