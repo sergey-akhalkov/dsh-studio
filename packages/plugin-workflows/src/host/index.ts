@@ -10122,6 +10122,12 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
           lastDirectMessageSeq?: number
           replies: Array<{ askCallId: string; order: number; questionIds: readonly string[] }>
         } => {
+          let continuity: { amendmentCoversFor?: (...args: unknown[]) => unknown } | undefined
+          try {
+            continuity = ctx.get('goalContinuityStatus') as typeof continuity
+          } catch {
+            continuity = undefined
+          }
           let events: readonly { type?: string; data?: unknown }[]
           try {
             events = payload.agent.session.snapshotEvents() as never
@@ -10137,11 +10143,8 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
             questionIds: readonly string[]
             turn: number
           }> = []
-          /** The last successful checkpoint in each turn: its call, digest, and order. */
-          const lastCheckpointByTurn = new Map<
-            number,
-            { callId: string; digest?: string; order: number }
-          >()
+          /** The last successful checkpoint in each turn: its call and optional digest. */
+          const lastCheckpointByTurn = new Map<number, { callId: string; digest?: string }>()
           let turn = 0
           let checkpointOrder: number | undefined
           let lastDirectMessageSeq: number | undefined
@@ -10181,27 +10184,8 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
               return undefined
             }
           }
-          /** The question ids one dispatched ask names; a non-JSON argument names none. */
-          const questionIdsOf = (raw: unknown): string[] | undefined => {
-            if (typeof raw !== 'string') return undefined
-            try {
-              const value: unknown = JSON.parse(raw)
-              if (typeof value !== 'object' || value === null) return undefined
-              const questions = (value as { questions?: unknown }).questions
-              if (!Array.isArray(questions)) return undefined
-              const ids = questions
-                .map((entry) =>
-                  typeof entry === 'object' && entry !== null
-                    ? (entry as { id?: unknown }).id
-                    : undefined,
-                )
-                .filter((entry): entry is string => typeof entry === 'string' && entry !== '')
-              return ids.length > 0 ? ids : undefined
-            } catch {
-              return undefined
-            }
-          }
-          const askQuestions = new Map<string, readonly string[]>()
+          // The goal-creation boundary limits which questions belong to this goal;
+          // checkpoint and direct-message order spans the whole session, so a goal
           // created after a revocation cannot hide it from the close.
           let start = 0
           for (let index = 0; index < events.length; index += 1) {
@@ -10220,7 +10204,6 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
                   data?: {
                     name?: string
                     callId?: unknown
-                    arguments?: unknown
                     turn?: unknown
                     text?: unknown
                     content?: unknown
@@ -10237,10 +10220,7 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
               if (event.data?.name === 'work_checkpoint') {
                 checkpointCalls.add(String(event.data.callId))
               } else if (event.data?.name === 'ask_user_question' && index >= start) {
-                const callId = String(event.data.callId)
-                askCalls.add(callId)
-                const ids = questionIdsOf(event.data.arguments)
-                if (ids !== undefined) askQuestions.set(callId, ids)
+                askCalls.add(String(event.data.callId))
               }
               continue
             }
@@ -10255,7 +10235,6 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
                 // inherit the previous call's digest.
                 lastCheckpointByTurn.set(turn, {
                   callId,
-                  order: index,
                   ...(digest === undefined ? {} : { digest }),
                 })
                 continue
@@ -10264,12 +10243,7 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
               if (event.data?.message?.isError === true || !askCalls.has(callId)) continue
               const answered = answerIdsOf(textOf(event.data?.message?.content))
               if (answered !== undefined) {
-                replies.push({
-                  askCallId: callId,
-                  order: index,
-                  questionIds: askQuestions.get(callId) ?? answered,
-                  turn,
-                })
+                replies.push({ askCallId: callId, order: index, questionIds: answered, turn })
               }
               continue
             }
@@ -10285,13 +10259,15 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
             if (source?.kind !== 'user-question-reply' || source.callId === undefined) continue
             // The reply carries its own answer batch: its question ids prove
             // which questions it actually answered.
-            const answered = answerIdsOf(
-              typeof event.data?.text === 'string' ? event.data.text : textOf(event.data?.content),
-            )
             replies.push({
               askCallId: source.callId,
               order: index,
-              questionIds: askQuestions.get(source.callId) ?? answered ?? [],
+              questionIds:
+                answerIdsOf(
+                  typeof event.data?.text === 'string'
+                    ? event.data.text
+                    : textOf(event.data?.content),
+                ) ?? [],
               turn,
             })
           }
@@ -10323,10 +10299,20 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
                 Array.isArray(record.decisions)
               ) {
                 keys = new Set<string>()
-                for (const entry of record.decisions) {
+                const decisionKeys = Array.isArray(record.decisionKeys) ? record.decisionKeys : []
+                for (const [position, entry] of record.decisions.entries()) {
                   if (!isRecord(entry) || entry.kind !== 'answered') continue
                   if (typeof entry.askCallId !== 'string' || typeof entry.id !== 'string') continue
                   keys.add(`${entry.askCallId}\u0000${entry.id}`)
+                  // The fixed-length key still names a clipped ask or question id.
+                  const key = decisionKeys[position]
+                  if (
+                    isRecord(key) &&
+                    typeof key.id === 'string' &&
+                    typeof key.askCallId === 'string'
+                  ) {
+                    keys.add(`${key.askCallId}\u0000${key.id}`)
+                  }
                 }
               }
             } catch {
@@ -10336,9 +10322,10 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
             return keys
           }
           /**
-           * Whether one earlier turn's saved checkpoint already recorded this
-           * reply. A successful call alone is not proof: the record must answer
-           * the same ask and question, or the amendment is still required.
+           * Whether any verified amendment between the answer and this close
+           * recorded the reply: the answer turn's own checkpoint, a later turn's
+           * accepted amendment, or the durable acceptance the goal host keeps
+           * beside a replaced turn file.
            */
           const alreadySettled = (reply: {
             readonly askCallId: string
@@ -10348,20 +10335,30 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
           }): boolean => {
             if (reply.turn === 0 || reply.turn === payload.turn) return false
             if (reply.questionIds.length === 0) return false
-            // A late amendment may be recorded in any turn after the reply, not
-            // only the reply's own turn.
-            for (
-              let checkpointTurn = reply.turn;
-              checkpointTurn < payload.turn;
-              checkpointTurn += 1
+            const identity = (value: string): string =>
+              createHash('sha256').update(value).digest('hex').slice(0, 32)
+            if (
+              reply.questionIds.every((id) => {
+                try {
+                  return (
+                    continuity?.amendmentCoversFor?.(payload.agent, reply.askCallId, id) === true
+                  )
+                } catch {
+                  return false
+                }
+              })
             ) {
-              const keys = savedAnswerKeys(checkpointTurn)
-              const checkpoint = lastCheckpointByTurn.get(checkpointTurn)
+              return true
+            }
+            for (let turn = reply.turn; turn <= payload.turn; turn += 1) {
+              const keys = savedAnswerKeys(turn)
+              if (keys === undefined) continue
               if (
-                keys !== undefined &&
-                checkpoint !== undefined &&
-                reply.order < checkpoint.order &&
-                reply.questionIds.every((id) => keys.has(`${reply.askCallId}\u0000${id}`))
+                reply.questionIds.every(
+                  (id) =>
+                    keys.has(`${reply.askCallId}\u0000${id}`) ||
+                    keys.has(`${identity(reply.askCallId)}\u0000${identity(id)}`),
+                )
               ) {
                 return true
               }

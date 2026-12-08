@@ -1190,25 +1190,26 @@ describe('owned checkpoint decisions', () => {
         }),
       )
       .digest('hex')
-    expect(
+    const record = {
+      version: 2,
+      checkpoint: 'checkpoint-1-aaaaaaaa',
+      revision: 1,
+      outcome: 'continue' as const,
+      callId: 'call-cp',
+      digest,
+      lanes: [],
+      decisions,
+      decisionKeys,
+      bottleneck: {
+        id: longId,
+        owner: 'lead',
+        action: 'user_decision' as const,
+        blockingLanes: [],
+      },
+    }
+    const close = (outcome: string): string | undefined =>
       checkpointCloseIssue({
-        record: {
-          version: 2,
-          checkpoint: 'checkpoint-1-aaaaaaaa',
-          revision: 1,
-          outcome: 'continue',
-          callId: 'call-cp',
-          digest,
-          lanes: [],
-          decisions,
-          decisionKeys,
-          bottleneck: {
-            id: longId,
-            owner: 'lead',
-            action: 'user_decision',
-            blockingLanes: [],
-          },
-        },
+        record: { ...record, outcome },
         checkpointId: 'checkpoint-1-aaaaaaaa',
         observations: [
           {
@@ -1222,9 +1223,12 @@ describe('owned checkpoint decisions', () => {
         ],
         bottleneckAge: 0,
         checkpointOrder: 2,
+        questionReplies: [{ askCallId: 'ask-long', order: 1, questionIds: [longId] }],
         defaultOnPending: true,
-      }),
-    ).toBeUndefined()
+      })
+    expect(close('continue')).toBeUndefined()
+    // A done close also reads the reply through the same keyed coverage.
+    expect(close('done')).toBeUndefined()
   })
 
   it('binds the persisted bottleneck age to the write-time digest', () => {

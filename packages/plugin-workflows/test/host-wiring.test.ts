@@ -299,6 +299,8 @@ function fakeHost(
     readonly goalEpoch?: unknown
     /** Confirmed re-ask links the goal-continuity status exposes to the close. */
     readonly reaskLinks?: unknown
+    /** Appended amendment coverage the goal-continuity status exposes to the close. */
+    readonly amendmentCovers?: (askCallId: string, questionId: string) => boolean
   } = {},
 ): {
   readonly ctx: Record<string, unknown>
@@ -605,6 +607,12 @@ function fakeHost(
           defaultOnPending: true,
           epochFor: () => options.goalEpoch,
           reaskLinksFor: () => options.reaskLinks,
+          ...(options.amendmentCovers === undefined
+            ? {}
+            : {
+                amendmentCoversFor: (_agent: unknown, askCallId: string, questionId: string) =>
+                  options.amendmentCovers?.(askCallId, questionId) === true,
+              }),
         }
       }
       if (name === 'userQuestions' && options.userQuestions === true) {
@@ -1743,6 +1751,192 @@ describe('retro fresh checkpoint', () => {
     expect(await run('stale-digest')).toContain('authenticated amendment')
     // Only the saved record's matching answered decision and digest settle it.
     expect(await run('matched')).not.toContain('authenticated amendment')
+  })
+
+  it('does not re-demand an amendment a verified later turn accepted', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const run = async (options: {
+      readonly replaced?: boolean
+      readonly amendmentCovers?: boolean
+    }): Promise<string> => {
+      const workspace = await tempWorkspace()
+      const host = fakeHost(workspace, {
+        ...(options.amendmentCovers === true
+          ? { amendmentCovers: (askCallId: string) => askCallId === 'ask-old' }
+          : {}),
+      })
+      apply(host.ctx as never)
+      await new Promise((resolve) => setTimeout(resolve, 100))
+      const crypto = await import('node:crypto')
+      const savedDecisions =
+        options.replaced === true ? [] : [{ id: 'old', askCallId: 'ask-old', kind: 'answered' }]
+      const savedDigest = crypto
+        .createHash('sha256')
+        .update(
+          JSON.stringify({
+            checkpointId: 'checkpoint-2-aaaaaaaa',
+            revision: 1,
+            decisions: savedDecisions,
+            next: 'continue',
+          }),
+        )
+        .digest('hex')
+      const doneDigest = crypto
+        .createHash('sha256')
+        .update(
+          JSON.stringify({
+            checkpointId: 'checkpoint-3-aaaaaaaa',
+            revision: 1,
+            decisions: [],
+            next: 'report',
+          }),
+        )
+        .digest('hex')
+      const events: Array<Record<string, unknown>> = [
+        { type: 'turn/start', data: { turn: 1 } },
+        { type: 'tool/call', data: { name: 'ask_user_question', callId: 'ask-old' } },
+        {
+          type: 'tool/result',
+          data: {
+            message: {
+              toolCallId: 'ask-old',
+              isError: false,
+              content: [
+                {
+                  type: 'text',
+                  text: JSON.stringify({ answers: [{ id: 'old', selected: ['a'] }] }),
+                },
+              ],
+            },
+          },
+        },
+        { type: 'turn/start', data: { turn: 2 } },
+        { type: 'tool/call', data: { name: 'work_checkpoint', callId: 'checkpoint-2' } },
+        {
+          type: 'tool/result',
+          data: {
+            message: {
+              toolCallId: 'checkpoint-2',
+              isError: false,
+              content: [
+                { type: 'text', text: `Decision digest ${savedDigest}; call checkpoint-2.` },
+              ],
+            },
+          },
+        },
+        { type: 'turn/start', data: { turn: 3 } },
+      ]
+      ;(host.agent.session as { snapshotEvents?: () => unknown }).snapshotEvents = () => events
+      const sessionKey = crypto.createHash('sha256').update('session-1').digest('hex').slice(0, 16)
+      const directory = join(workspace, '.dsh', 'work-checkpoints', sessionKey)
+      await mkdir(directory, { recursive: true })
+      await writeFile(
+        join(directory, '2.json'),
+        `${JSON.stringify({
+          version: 2,
+          checkpoint: 'checkpoint-2-aaaaaaaa',
+          revision: 1,
+          callId: 'checkpoint-2',
+          digest: savedDigest,
+          outcome: 'continue',
+          turn: 2,
+          lanes: [],
+          decisions: savedDecisions,
+          next: 'continue',
+        })}\n`,
+        'utf8',
+      )
+      await host.emit(
+        'agent/pre-step',
+        {
+          agent: host.agent,
+          turn: 3,
+          step: 1,
+          messages: [],
+          signal: new AbortController().signal,
+          modelSelection: { provider: 'p', model: 'm' },
+        },
+        async () => ({ kind: 'continue' }),
+      )
+      for (const [index, name] of ['read', 'read', 'read', 'read', 'write'].entries()) {
+        await host.emit(
+          'tools/result',
+          {
+            agent: host.agent,
+            callId: `call-${String(index)}`,
+            name,
+            arguments: name === 'write' ? { file_path: 'src/app.ts' } : {},
+          },
+          { isError: false, content: [{ type: 'text', text: 'ok' }] },
+        )
+      }
+      events.push(
+        { type: 'tool/call', data: { name: 'work_checkpoint', callId: 'checkpoint-call' } },
+        {
+          type: 'tool/result',
+          data: {
+            message: {
+              toolCallId: 'checkpoint-call',
+              isError: false,
+              content: [
+                { type: 'text', text: `Decision digest ${doneDigest}; call checkpoint-call.` },
+              ],
+            },
+          },
+        },
+      )
+      await host.emit(
+        'tools/result',
+        {
+          agent: host.agent,
+          callId: 'checkpoint-call',
+          name: 'work_checkpoint',
+          arguments: {},
+        },
+        {
+          isError: false,
+          content: [{ type: 'text', text: `Decision digest ${doneDigest}; call checkpoint-call.` }],
+        },
+      )
+      await host.emit('agent/turn-stopping', { agent: host.agent, turn: 3 })
+      const runs = await import('../src/host/runs.ts')
+      const { HostAuth } = await import('../src/host/host-auth.ts')
+      const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+      let retro: { id: string; context: Record<string, unknown> } | undefined
+      await waitFor(async () => {
+        retro = (await runs.listAuthenticatedRuns(workspace, auth)).find(
+          (entry) => entry.definition.id === 'retro',
+        ) as typeof retro
+        return retro !== undefined
+      })
+      const checkpointPath = String(retro?.context.checkpoint ?? '')
+      await mkdir(dirname(join(workspace, checkpointPath)), { recursive: true })
+      await writeFile(
+        join(workspace, checkpointPath),
+        `${JSON.stringify({
+          version: 2,
+          checkpoint: 'checkpoint-3-aaaaaaaa',
+          revision: 1,
+          callId: 'checkpoint-call',
+          digest: doneDigest,
+          outcome: 'done',
+          turn: 3,
+          lanes: [],
+          decisions: [],
+          next: 'report',
+        })}\n`,
+        'utf8',
+      )
+      await host.emit('agent/turn-stopping', { agent: host.agent, turn: 3 })
+      return JSON.stringify(host.steers)
+    }
+
+    // The verified turn-2 amendment is historical coverage for the turn-3 close.
+    expect(await run({})).not.toContain('authenticated amendment')
+    // A replaced turn-2 plan is still covered by the appended acceptance receipt.
+    expect(await run({ replaced: true, amendmentCovers: true })).not.toContain(
+      'authenticated amendment',
+    )
   })
 
   it('keeps the run open while the checkpoint remedy is unexecuted', async () => {

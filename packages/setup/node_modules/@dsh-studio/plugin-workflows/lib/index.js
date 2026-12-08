@@ -8443,6 +8443,13 @@ export function apply(ctx, config = {}) {
                 }
             };
             const replyEvidence = (() => {
+                let continuity;
+                try {
+                    continuity = ctx.get('goalContinuityStatus');
+                }
+                catch {
+                    continuity = undefined;
+                }
                 let events;
                 try {
                     events = payload.agent.session.snapshotEvents();
@@ -8455,7 +8462,7 @@ export function apply(ctx, config = {}) {
                 const checkpointCalls = new Set();
                 const askCalls = new Set();
                 const replies = [];
-                /** The last successful checkpoint in each turn: its call, digest, and order. */
+                /** The last successful checkpoint in each turn: its call and optional digest. */
                 const lastCheckpointByTurn = new Map();
                 let turn = 0;
                 let checkpointOrder;
@@ -8490,29 +8497,8 @@ export function apply(ctx, config = {}) {
                         return undefined;
                     }
                 };
-                /** The question ids one dispatched ask names; a non-JSON argument names none. */
-                const questionIdsOf = (raw) => {
-                    if (typeof raw !== 'string')
-                        return undefined;
-                    try {
-                        const value = JSON.parse(raw);
-                        if (typeof value !== 'object' || value === null)
-                            return undefined;
-                        const questions = value.questions;
-                        if (!Array.isArray(questions))
-                            return undefined;
-                        const ids = questions
-                            .map((entry) => typeof entry === 'object' && entry !== null
-                            ? entry.id
-                            : undefined)
-                            .filter((entry) => typeof entry === 'string' && entry !== '');
-                        return ids.length > 0 ? ids : undefined;
-                    }
-                    catch {
-                        return undefined;
-                    }
-                };
-                const askQuestions = new Map();
+                // The goal-creation boundary limits which questions belong to this goal;
+                // checkpoint and direct-message order spans the whole session, so a goal
                 // created after a revocation cannot hide it from the close.
                 let start = 0;
                 for (let index = 0; index < events.length; index += 1) {
@@ -8533,11 +8519,7 @@ export function apply(ctx, config = {}) {
                             checkpointCalls.add(String(event.data.callId));
                         }
                         else if (event.data?.name === 'ask_user_question' && index >= start) {
-                            const callId = String(event.data.callId);
-                            askCalls.add(callId);
-                            const ids = questionIdsOf(event.data.arguments);
-                            if (ids !== undefined)
-                                askQuestions.set(callId, ids);
+                            askCalls.add(String(event.data.callId));
                         }
                         continue;
                     }
@@ -8550,7 +8532,6 @@ export function apply(ctx, config = {}) {
                             // inherit the previous call's digest.
                             lastCheckpointByTurn.set(turn, {
                                 callId,
-                                order: index,
                                 ...(digest === undefined ? {} : { digest }),
                             });
                             continue;
@@ -8561,12 +8542,7 @@ export function apply(ctx, config = {}) {
                             continue;
                         const answered = answerIdsOf(textOf(event.data?.message?.content));
                         if (answered !== undefined) {
-                            replies.push({
-                                askCallId: callId,
-                                order: index,
-                                questionIds: askQuestions.get(callId) ?? answered,
-                                turn,
-                            });
+                            replies.push({ askCallId: callId, order: index, questionIds: answered, turn });
                         }
                         continue;
                     }
@@ -8585,11 +8561,12 @@ export function apply(ctx, config = {}) {
                         continue;
                     // The reply carries its own answer batch: its question ids prove
                     // which questions it actually answered.
-                    const answered = answerIdsOf(typeof event.data?.text === 'string' ? event.data.text : textOf(event.data?.content));
                     replies.push({
                         askCallId: source.callId,
                         order: index,
-                        questionIds: askQuestions.get(source.callId) ?? answered ?? [],
+                        questionIds: answerIdsOf(typeof event.data?.text === 'string'
+                            ? event.data.text
+                            : textOf(event.data?.content)) ?? [],
                         turn,
                     });
                 }
@@ -8616,12 +8593,20 @@ export function apply(ctx, config = {}) {
                             checkpointRecordDigest(record) === expected.digest &&
                             Array.isArray(record.decisions)) {
                             keys = new Set();
-                            for (const entry of record.decisions) {
+                            const decisionKeys = Array.isArray(record.decisionKeys) ? record.decisionKeys : [];
+                            for (const [position, entry] of record.decisions.entries()) {
                                 if (!isRecord(entry) || entry.kind !== 'answered')
                                     continue;
                                 if (typeof entry.askCallId !== 'string' || typeof entry.id !== 'string')
                                     continue;
                                 keys.add(`${entry.askCallId}\u0000${entry.id}`);
+                                // The fixed-length key still names a clipped ask or question id.
+                                const key = decisionKeys[position];
+                                if (isRecord(key) &&
+                                    typeof key.id === 'string' &&
+                                    typeof key.askCallId === 'string') {
+                                    keys.add(`${key.askCallId}\u0000${key.id}`);
+                                }
                             }
                         }
                     }
@@ -8632,24 +8617,33 @@ export function apply(ctx, config = {}) {
                     return keys;
                 };
                 /**
-                 * Whether one earlier turn's saved checkpoint already recorded this
-                 * reply. A successful call alone is not proof: the record must answer
-                 * the same ask and question, or the amendment is still required.
+                 * Whether any verified amendment between the answer and this close
+                 * recorded the reply: the answer turn's own checkpoint, a later turn's
+                 * accepted amendment, or the durable acceptance the goal host keeps
+                 * beside a replaced turn file.
                  */
                 const alreadySettled = (reply) => {
                     if (reply.turn === 0 || reply.turn === payload.turn)
                         return false;
                     if (reply.questionIds.length === 0)
                         return false;
-                    // A late amendment may be recorded in any turn after the reply, not
-                    // only the reply's own turn.
-                    for (let checkpointTurn = reply.turn; checkpointTurn < payload.turn; checkpointTurn += 1) {
-                        const keys = savedAnswerKeys(checkpointTurn);
-                        const checkpoint = lastCheckpointByTurn.get(checkpointTurn);
-                        if (keys !== undefined &&
-                            checkpoint !== undefined &&
-                            reply.order < checkpoint.order &&
-                            reply.questionIds.every((id) => keys.has(`${reply.askCallId}\u0000${id}`))) {
+                    const identity = (value) => createHash('sha256').update(value).digest('hex').slice(0, 32);
+                    if (reply.questionIds.every((id) => {
+                        try {
+                            return (continuity?.amendmentCoversFor?.(payload.agent, reply.askCallId, id) === true);
+                        }
+                        catch {
+                            return false;
+                        }
+                    })) {
+                        return true;
+                    }
+                    for (let turn = reply.turn; turn <= payload.turn; turn += 1) {
+                        const keys = savedAnswerKeys(turn);
+                        if (keys === undefined)
+                            continue;
+                        if (reply.questionIds.every((id) => keys.has(`${reply.askCallId}\u0000${id}`) ||
+                            keys.has(`${identity(reply.askCallId)}\u0000${identity(id)}`))) {
                             return true;
                         }
                     }
