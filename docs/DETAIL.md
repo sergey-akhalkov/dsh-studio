@@ -51,7 +51,11 @@ for it. A failed refresh keeps the previous snapshot and its instant, logs the c
 route error. The list payload reports `cold`, `fresh`, or `refreshing` with `displayAt` and `deepAt`
 (null until the first deep refresh lands). A deep refresh takes its own fresh registration read and
 re-proves the repository identity before reading any facts; a changed identity discards the
-snapshots instead of merging them.
+snapshots instead of merging them. The deep read excludes the paths its fresh registration no longer
+lists, the tombstones of its own earlier list replacements and resets, and every other saved
+repository's tombstones, so a moved checkout's old directory is never walked — a reset after another
+removal or a manual sweep passes through the same path that retains it, and a cross-repository move is
+closed before and after that repository's next list.
 
 The display read covers registration, creation time, the branch commit time, ancestry and the
 unmerged commits, `status --untracked-files=all`, and changed-path activity. It issues no
@@ -93,12 +97,12 @@ only the automatic sweep and leave the explicit manual path.
 The `sizes` route measures each checkout of one Host-issued workspace scope. Its checkout list comes
 from the workspace's cached display snapshot, and its walk roots and exclusions come from the one final
 Git listing the repository identity proof read; a path the registration no longer lists is dropped
-before the walk, a path an earlier list replacement, a reset after another removal, or another saved
-repository's tombstone remembers stays excluded, every final-registration path is excluded from the
-parent walk so a checkout moved into it between the reads is counted once, and a path the final listing
-marks `prunable` is never a root and never opened from a parent. The walk does not follow symlinks or
-junctions; it stops descending into another registered checkout root (that subtree belongs to its own
-workspace) and continues with the remaining files, and it stops at 20,000 files, 5 seconds, or an
+before the walk, a path an earlier list replacement, a reset after another removal or a manual sweep, or
+another saved repository's tombstone remembers stays excluded, every final-registration path is excluded
+from the parent walk so a checkout moved into it between the reads is counted once, and a path the final
+listing marks `prunable` is never a root and never opened from a parent. The walk does not follow
+symlinks or junctions; it stops descending into another registered checkout root (that subtree belongs to
+its own workspace) and continues with the remaining files, and it stops at 20,000 files, 5 seconds, or an
 unreadable directory. A limit or read failure marks the measurement `partial` with the reason instead of
 reporting zero; a nested ownership boundary alone does not. Measurements are cached for two minutes and
 scoped to the repository, so a pathname another repository measured neither serves nor retires them;
