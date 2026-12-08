@@ -56,7 +56,12 @@ lists, the tombstones of its own earlier list replacements and resets, and every
 repository's tombstones, so a moved checkout's old directory is never walked — a reset after another
 removal or a manual sweep passes through the same path that retains it, and a cross-repository move is
 closed before and after that repository's next list — reconciliation compares the fresh list with both
-that repository's last-read paths and its saved display snapshot.
+that repository's last-read paths and its saved display snapshot, and it creates the record even for an
+enrolled repository whose list was never opened. The deep read reconciles the other retained
+repositories' registrations before its walk, so a cross-repository move is excluded even when the next
+request is the parent's list. Reconciliation keeps the `prunable` flag and a failed registration read's
+last known paths excluded, so the parent stays `deep: false` until a read succeeds; a changed
+registration drops the cached size measurements whose walk bounds moved.
 
 The display read covers registration, creation time, the branch commit time, ancestry and the
 unmerged commits, `status --untracked-files=all`, and changed-path activity. It issues no
@@ -100,7 +105,9 @@ from the workspace's cached display snapshot, and its walk roots and exclusions 
 Git listing the repository identity proof read; a path the registration no longer lists is dropped
 before the walk, a path an earlier list replacement, a reset after another removal or a manual sweep, or
 another saved repository's tombstone remembers stays excluded (its registration reconciliation also
-compares the saved display snapshot), every final-registration path is excluded
+compares the saved display snapshot and creates the record for an enrolled repository without a list
+read), the walk records its last verified list so a vanished or prunable path stays excluded on the
+next measurement, every final-registration path is excluded
 from the parent walk so a checkout moved into it between the reads is counted once, and a path the final
 listing marks `prunable` is never a root and never opened from a parent. The walk does not follow
 symlinks or junctions; it stops descending into another registered checkout root (that subtree belongs to

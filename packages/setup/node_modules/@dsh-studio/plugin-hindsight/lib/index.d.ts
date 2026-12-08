@@ -18,13 +18,6 @@ export type { BankSnapshotInput, LockOptions, SnapshotLock, SnapshotOptions, Sna
 export { acquireSnapshotLock, DEFAULT_LOCK_STALE_MS, LOCK_FILE, normalizedContentHash, PENDING_FILE, recoverPendingSnapshot, STAGING_DIR, writeSnapshot, } from './export-snapshot.js';
 export type { ArchiveEntries } from './export-zip.js';
 export { packArchive, unpackArchive } from './export-zip.js';
-/**
- * Hindsight memory plugin: delegates the whole memory lifecycle (seeding,
- * recall, injection, retention, native tools, companion skill) to the official
- * native DSH plugin. This module supplies the setup's local-server defaults,
- * only when the machine has not set them already, and starts the installed
- * local daemon if it is missing.
- */
 /** Cordis plugin name, equal to the package name. */
 export declare const name = "@dsh-studio/plugin-hindsight";
 /** The official plugin binds the agent lifecycle events. */

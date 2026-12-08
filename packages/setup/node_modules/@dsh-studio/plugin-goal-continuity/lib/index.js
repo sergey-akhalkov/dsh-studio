@@ -5894,9 +5894,20 @@ function amendmentJournalStatus(workspace, sessionId) {
     return stateRecordStatus(amendmentsPath(workspace, sessionId));
 }
 function readAcceptedAmendments(workspace, sessionId) {
-    const value = readStateRecord(amendmentsPath(workspace, sessionId));
-    if (value === undefined || !Array.isArray(value.entries))
-        return [];
+    const path = amendmentsPath(workspace, sessionId);
+    const value = readStateRecord(path);
+    if (value === undefined) {
+        // A missing ledger is empty; an unreadable one is not proof of emptiness.
+        try {
+            readFileSync(path);
+            return undefined;
+        }
+        catch (error) {
+            return error.code === 'ENOENT' ? [] : undefined;
+        }
+    }
+    if (!Array.isArray(value.entries))
+        return undefined;
     const entries = [];
     for (const raw of value.entries) {
         if (!isRecord(raw) ||
@@ -5929,63 +5940,99 @@ function readAcceptedAmendments(workspace, sessionId) {
     }
     return entries;
 }
-/** Upsert one accepted amendment, bounded so the ledger never grows without limit. */
-function writeAcceptedAmendment(workspace, sessionId, entry) {
-    // Never replace a journal that exists but cannot be read: that would drop the
-    // acceptances already in it. The write fails until the journal is readable.
-    if (amendmentJournalStatus(workspace, sessionId) === 'invalid')
-        return false;
-    const entries = readAcceptedAmendments(workspace, sessionId).filter((existing) => existing.askCallId !== entry.askCallId || existing.questionKey !== entry.questionKey);
-    entries.push(entry);
-    return writeStateRecord(amendmentsPath(workspace, sessionId), {
-        version: 1,
-        entries: entries.slice(-MAX_ACCEPTED_AMENDMENTS),
-    });
-}
 /**
- * Whether a successful checkpoint accepted this exact observed answer for one
- * question. The answer seq binds the acceptance to the reply the host saw, and
- * the checkpoint call seq keeps a replay read from counting a later write. An
- * unreadable journal is not an absent one: the caller keeps its hold and must
- * not treat the answer as settled or record it again.
- */
-function acceptedAmendmentFor(workspace, sessionId, askCallId, questionId, answerSeq, beforeSeq, beforeTurn = Infinity) {
-    const questionKey = decisionIdentity(questionId);
-    return readAcceptedAmendments(workspace, sessionId).some((entry) => entry.askCallId === askCallId &&
-        entry.questionKey === questionKey &&
-        (answerSeq === undefined || entry.answerSeq === answerSeq) &&
-        (beforeSeq === undefined || entry.callSeq < beforeSeq) &&
-        entry.turn < beforeTurn);
-}
-/**
- * The durable ledger entry for a first cross-turn amendment: a reply received in
- * an earlier turn that this successful checkpoint recorded as answered.
+ * Persist every accepted answer of one successful checkpoint as one journal
+ * write; a partial set would let a refused call leave half a decision behind.
  */
 function recordAcceptedAmendments(workspace, sessionId, goalId, agent, decisions, turn, callSeq) {
     if (callSeq === undefined)
         return true;
+    // Never replace a journal that exists but cannot be read: that would drop the
+    // acceptances already in it. The read below returns undefined in that case.
+    if (amendmentJournalStatus(workspace, sessionId) === 'invalid')
+        return false;
+    const current = readAcceptedAmendments(workspace, sessionId);
+    if (current === undefined)
+        return false;
+    const entries = [...current];
     for (const decision of decisions) {
         if (decision.kind !== 'answered')
             continue;
         const outcome = askOutcomeFor(agent, decision.askCallId);
         if (outcome?.kind !== 'answers')
             continue;
-        if (turnAtEvent(agent, outcome.index) === turn)
-            continue;
-        const accepted = writeAcceptedAmendment(workspace, sessionId, {
+        const questionKey = decisionIdentity(decision.id);
+        const entry = {
             goalId,
             askCallId: decision.askCallId,
-            questionKey: decisionIdentity(decision.id),
+            questionKey,
             answerSeq: outcome.seq,
             answerDigest: answerDigestOf(outcome.answers),
             turn,
             callSeq,
             at: new Date().toISOString(),
-        });
-        if (!accepted)
-            return false;
+        };
+        const index = entries.findIndex((existing) => existing.askCallId === entry.askCallId && existing.questionKey === questionKey);
+        if (index >= 0)
+            entries[index] = entry;
+        else
+            entries.push(entry);
     }
-    return true;
+    // The cap must never evict an older accepted answer: that answer could then be
+    // replayed. Refuse the whole record instead of dropping protection.
+    if (entries.length > MAX_ACCEPTED_AMENDMENTS)
+        return false;
+    return writeStateRecord(amendmentsPath(workspace, sessionId), {
+        version: 1,
+        entries,
+    });
+}
+/**
+ * Whether the checkpoint call one acceptance entry names completed successfully.
+ * The journal is committed before the final plan rename; a failed publish leaves
+ * an inert entry, so the answer is not accepted until its call returns success.
+ */
+function checkpointCallSucceeded(agent, callSeq) {
+    const events = sessionEvents(agent);
+    let callId;
+    for (const [index, event] of events.entries()) {
+        if (event.type === 'tool/call' &&
+            event.data.name === CHECKPOINT_TOOL &&
+            eventSequenceOf(event, index) === callSeq) {
+            callId = String(event.data.callId);
+            break;
+        }
+    }
+    if (callId === undefined)
+        return false;
+    for (const event of events) {
+        if (event.type === 'tool/result' && String(event.data.message.toolCallId) === callId) {
+            return event.data.message.isError !== true;
+        }
+    }
+    return false;
+}
+/**
+ * Whether a successful checkpoint accepted this exact observed answer for one
+ * question. The answer seq binds the acceptance to the reply the host saw, the
+ * checkpoint call seq keeps a replay read from counting a later write, and the
+ * call must have completed successfully for the entry to count. An unreadable
+ * journal is not an absent one: the caller keeps its hold and must not treat the
+ * answer as settled or record it again.
+ */
+function acceptedAmendmentFor(agent, workspace, sessionId, askCallId, questionId, answerSeq, beforeSeq, beforeTurn = Infinity) {
+    const questionKey = decisionIdentity(questionId);
+    const entries = readAcceptedAmendments(workspace, sessionId);
+    // An unreadable ledger cannot prove the answer was not accepted; keep the
+    // replay refused instead of reopening it.
+    if (entries === undefined)
+        return true;
+    return entries.some((entry) => entry.askCallId === askCallId &&
+        entry.questionKey === questionKey &&
+        (answerSeq === undefined || entry.answerSeq === answerSeq) &&
+        (beforeSeq === undefined || entry.callSeq < beforeSeq) &&
+        entry.turn < beforeTurn &&
+        checkpointCallSucceeded(agent, entry.callSeq));
 }
 /** Whether the owner `/goal resume` command run resumed this exact goal. */
 function ownerResumeEvidence(agent, goalId, commandId, afterIndex) {
@@ -6099,7 +6146,7 @@ function checkpointCoversAnswer(agent, workspace, askCallId, questionId, afterIn
         ? eventSequenceOf(events[afterIndex], afterIndex)
         : undefined;
     // A later same-turn checkpoint replaces the turn file, not the acceptance.
-    if (acceptedAmendmentFor(workspace, agent.session.id, askCallId, questionId, answerSeq, undefined, beforeTurn)) {
+    if (acceptedAmendmentFor(agent, workspace, agent.session.id, askCallId, questionId, answerSeq, undefined, beforeTurn)) {
         return true;
     }
     const turns = new Map();
@@ -6910,9 +6957,10 @@ function installCheckpointTool(ctx, stateFor, config, effectiveDefaultOnPending)
                 id: lane.id,
                 checkpoints: previousStates?.get(lane.id) === lane.state ? (previousAges?.get(lane.id) ?? 0) + 1 : 1,
             }));
-            // Reuse the same record path for a repeated call in the turn; a legacy v1
-            // record stays readable but is never a satisfied plan.
-            const written = await writeRecord(path, {
+            // Stage the plan, commit the accepted-answer journal, then rename the plan
+            // into place: a refused journal leaves the previous successful record.
+            const stagedPath = `${path}.staged`;
+            const written = await writeRecord(stagedPath, {
                 version: 2,
                 checkpoint: id,
                 callId,
@@ -6955,6 +7003,7 @@ function installCheckpointTool(ctx, stateFor, config, effectiveDefaultOnPending)
                 // the record path already hashed the original id.
                 session: storedText(agent.session.id, workspace),
             });
+            let published = written;
             if (!written && authenticated.length > 0) {
                 // A decision is authenticated only by a persisted receipt; an unwritten
                 // amendment must fail the tool call so the close gate cannot count it.
@@ -6964,20 +7013,47 @@ function installCheckpointTool(ctx, stateFor, config, effectiveDefaultOnPending)
             // so a later same-turn checkpoint without decisions still settles it.
             if (written &&
                 goal !== undefined &&
+                authenticated.some((item) => item.kind === 'answered') &&
                 !recordAcceptedAmendments(workspace, agent.session.id, goal.id, agent, authenticated, turn, toolCallSequence(agent, callId))) {
+                // A refused call must leave the previous successful plan in place.
+                try {
+                    await unlink(stagedPath);
+                }
+                catch {
+                    // The staged file was already absent.
+                }
                 throw new Error(`work_checkpoint ${id} could not persist its accepted amendment at ${display}; retry the checkpoint`);
+            }
+            if (written) {
+                try {
+                    await rename(stagedPath, path);
+                }
+                catch {
+                    try {
+                        await unlink(stagedPath);
+                    }
+                    catch {
+                        // The staged file was already absent.
+                    }
+                    published = false;
+                    // A plan without decisions still reports the failed write; any
+                    // authenticated decision must fail when its plan did not land.
+                    if (authenticated.length > 0) {
+                        throw new Error(`work_checkpoint ${id} could not write its final record at ${display}; retry the checkpoint`);
+                    }
+                }
             }
             const bottleneck = input.bottleneck === undefined
                 ? 'none'
                 : `${storedText(input.bottleneck.id, workspace, MAX_CHECKPOINT_PATH_CHARS)} (${input.bottleneck.action})`;
             const decision = `${input.outcome}; ${storedPlan.length} lanes, ${remaining.length} remaining; ${parallelComputed ? 'parallel' : 'serial'}; bottleneck: ${bottleneck}; decisions: ${decisionRecord.length}; next: ${storedText(nextText, workspace, MAX_CHECKPOINT_NEXT_CHARS)}${blockedLanes.size === 0 ? '' : `; marked blocked: ${[...blockedLanes].join(', ')}`}`;
-            const identity = written
+            const identity = published
                 ? `Decision digest ${digest}; call ${callId}.`
                 : 'No decision digest: the record did not land.';
-            const text = written
+            const text = published
                 ? `${identity} Work checkpoint ${id} recorded at ${display}. ${decision}`
                 : `Work checkpoint ${id} could not write its local record at ${display}; the close gate still counts this checkpoint. ${decision} ${identity}`;
-            if (written && goal !== undefined) {
+            if (published && goal !== undefined) {
                 const covered = new Map();
                 for (const decisionItem of authenticated) {
                     const ids = covered.get(decisionItem.askCallId) ?? new Set();
@@ -6992,7 +7068,7 @@ function installCheckpointTool(ctx, stateFor, config, effectiveDefaultOnPending)
                 }
             }
             const assumed = assumedDecisions;
-            if (written && assumed.length > 0) {
+            if (published && assumed.length > 0) {
                 const names = assumed
                     .map((item) => `"${bound(item.option ?? 'the declared default', 80)}" for ${bound(item.id, 80)} (ask ${bound(item.askCallId, 80)})`)
                     .join('; ');
@@ -7003,7 +7079,7 @@ function installCheckpointTool(ctx, stateFor, config, effectiveDefaultOnPending)
             }
             // A late answer supersedes the assumption it answers; a contradictory one
             // changes the next round's route instead of repeating the restored action.
-            if (written) {
+            if (published) {
                 for (const item of authenticated) {
                     if (item.kind !== 'answered')
                         continue;
@@ -7987,7 +8063,7 @@ export function apply(ctx, config) {
                 const observation = observedAnswerFor(live, askCallId);
                 if (observation === undefined)
                     return false;
-                return acceptedAmendmentFor(stateWorkspaceFor(ctx, live), live.session.id, askCallId, questionId, observation.seq);
+                return acceptedAmendmentFor(live, stateWorkspaceFor(ctx, live), live.session.id, askCallId, questionId, observation.seq);
             }
             catch {
                 return false;
@@ -10526,7 +10602,7 @@ export function apply(ctx, config) {
             const answerEvent = events[index];
             if (answerEvent !== undefined) {
                 const beforeEvent = before === Infinity ? undefined : events[before];
-                if (acceptedAmendmentFor(workspace, agent.session.id, callId, id, eventSequenceOf(answerEvent, index), beforeEvent === undefined ? undefined : eventSequenceOf(beforeEvent, before))) {
+                if (acceptedAmendmentFor(agent, workspace, agent.session.id, callId, id, eventSequenceOf(answerEvent, index), beforeEvent === undefined ? undefined : eventSequenceOf(beforeEvent, before))) {
                     return true;
                 }
             }
@@ -10545,10 +10621,9 @@ export function apply(ctx, config) {
                     const key = keys[position];
                     // The stored identity is clipped and redacted; the fixed-length key is
                     // the authority that still names this complete ask and question.
-                    const names = (decision.askCallId === callId && decision.id === id) ||
-                        (key !== undefined &&
-                            key.askCallId === decisionIdentity(callId) &&
-                            key.id === decisionIdentity(id));
+                    const names = key !== undefined
+                        ? key.askCallId === decisionIdentity(callId) && key.id === decisionIdentity(id)
+                        : decision.askCallId === callId && decision.id === id;
                     return (names &&
                         (decision.kind !== 'assumed' ||
                             !reviewed ||

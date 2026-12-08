@@ -444,6 +444,7 @@ describe('work checkpoint record', () => {
     expect(record.parallelComputed).toBe(false)
     expect(record.derivedRemaining).toEqual(['edit'])
     expect(record.checkpoint).toBe(id)
+    // The merged host keeps one record per turn; the replacement is intentional.
     expect(await harness.recordNames()).toEqual(['1.json'])
   })
 

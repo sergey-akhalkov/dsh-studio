@@ -44,7 +44,12 @@ vi.mock('node:fs/promises', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs/promises')>()
   const guarded = (async (from: unknown, to: unknown) => {
     const target = String(to).replaceAll('\\', '/')
-    if (io.renameBusy > 0 && target.includes('/.dsh/work-checkpoints/')) {
+    // Fail only the final publish rename, not the staged write before it.
+    if (
+      io.renameBusy > 0 &&
+      target.includes('/.dsh/work-checkpoints/') &&
+      !target.endsWith('.staged')
+    ) {
       io.renameBusy -= 1
       const error = new Error('EBUSY: resource busy') as NodeJS.ErrnoException
       error.code = 'EBUSY'
@@ -249,14 +254,25 @@ describe('amendment journal reads', () => {
     io.renameBusy = 1
     await expect(
       harness.executeCheckpoint(planWith([decision(callId)]), { turn: 2 }),
-    ).rejects.toThrow(/could not write its local record/u)
-    // The retry after the transient failure must be accepted, not rejected as a replay.
-    const retry = await harness.executeCheckpoint(planWith([decision(callId)]), { turn: 2 })
-    expect(retry.text).toContain('decisions: 1')
+    ).rejects.toThrow(/could not write its (local|final) record/u)
+    const status = harness.ctx.get('goalContinuityStatus') as
+      | {
+          amendmentCoversFor?: (agent: unknown, askCallId: unknown, questionId: unknown) => unknown
+        }
+      | undefined
+    expect(status?.amendmentCoversFor?.(harness.agent, callId, DECISION_ID)).toBe(false)
+    turnEnd(harness, COMPLETED, 2)
+    harness.emitStatus('idle')
+    await settle(harness)
+    // The retry in the next turn must be accepted, not rejected as a replay.
     turnStart(harness, 3)
     goalMessage(harness, goal, 3)
+    const retry = await harness.executeCheckpoint(planWith([decision(callId)]), { turn: 3 })
+    expect(retry.text).toContain('decisions: 1')
+    turnStart(harness, 4)
+    goalMessage(harness, goal, 4)
     await expect(
-      harness.executeCheckpoint(planWith([decision(callId)]), { turn: 3 }),
+      harness.executeCheckpoint(planWith([decision(callId)]), { turn: 4 }),
     ).rejects.toThrow(/already recorded/u)
   })
 })

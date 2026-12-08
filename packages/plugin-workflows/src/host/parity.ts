@@ -2129,11 +2129,14 @@ export function checkpointCloseIssue(input: {
         return `a late answer to the question behind bottleneck "${id}" supersedes its assumed decision; record the answered decision in a new work_checkpoint`
       }
     } else {
-      const reply = (input.questionReplies ?? []).find(
+      // A later reply on the same call supersedes the recorded one; the newest
+      // event must be the one the checkpoint recorded.
+      const replies = (input.questionReplies ?? []).filter(
         (entry) => entry.askCallId === matched.askCallId,
       )
-      if (reply !== undefined && order !== undefined && reply.order >= order) {
-        return `the answer recorded for bottleneck "${id}" arrived after the checkpoint; record the amended answered decision before the close`
+      const lastReply = replies.at(-1)
+      if (lastReply !== undefined && order !== undefined && lastReply.order > order) {
+        return `a newer answer to ask ${matched.askCallId} arrived after the checkpoint; record the amended answered decision before the close`
       }
     }
     decisionEscape = true

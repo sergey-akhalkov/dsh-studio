@@ -143,22 +143,30 @@ export function createWorktreeHost(options) {
         let changed = false;
         for (const target of targets.values()) {
             try {
-                const paths = await readCheckouts(target.identity.primary);
+                // The registration keeps its prunable flag: a prunable path owns no
+                // working tree, and its old directory must never be walked either.
+                const entries = await readRegistration(target.identity.primary);
+                const paths = entries.map((checkout) => checkout.path);
                 // A path the repository no longer registers may still exist on disk:
                 // save it so the parent walks of every repository it was nested in keep
                 // excluding its old directory. Both the target's last-read paths and the
                 // saved display snapshot are compared: a target can be enrolled before a
-                // checkout appears, and its display snapshot may be the only record.
-                const entry = inventories.get(target.identity.commonDir);
-                if (entry !== undefined) {
-                    const saved = [
-                        ...target.checkouts,
-                        ...(entry.display?.facts.worktrees.map((facts) => facts.checkout.path) ?? []),
-                    ];
-                    for (const path of saved) {
-                        if (!paths.some((other) => samePath(other, path)))
-                            entry.vanished.add(path);
-                    }
+                // checkout appears, and its display snapshot may be the only record. The
+                // record is created here so an enrolled repository without a list read
+                // still keeps its vanished paths.
+                const entry = inventories.get(target.identity.commonDir) ??
+                    inventoryEntryFor(target.identity.commonDir, target.commonId);
+                const saved = [
+                    ...target.checkouts,
+                    ...(entry.display?.facts.worktrees.map((facts) => facts.checkout.path) ?? []),
+                ];
+                for (const path of saved) {
+                    if (!paths.some((other) => samePath(other, path)))
+                        entry.vanished.add(path);
+                }
+                for (const checkout of entries) {
+                    if (checkout.prunable !== undefined)
+                        entry.vanished.add(checkout.path);
                 }
                 if (target.checkouts.join('\u0000') !== paths.join('\u0000')) {
                     target.checkouts = paths;
@@ -168,8 +176,14 @@ export function createWorktreeHost(options) {
                     next.add(path);
             }
             catch {
-                for (const path of target.checkouts)
+                // A failed read cannot confirm the last known paths: keep them out of
+                // every parent walk (and its deep read false) until a read succeeds.
+                const entry = inventories.get(target.identity.commonDir) ??
+                    inventoryEntryFor(target.identity.commonDir, target.commonId);
+                for (const path of target.checkouts) {
                     next.add(path);
+                    entry.vanished.add(path);
+                }
             }
         }
         if (next.size !== knownCheckouts.size || [...next].some((path) => !knownCheckouts.has(path))) {
@@ -240,6 +254,7 @@ export function createWorktreeHost(options) {
             commonDir,
             ...(commonId === undefined ? {} : { commonId }),
             vanished: new Set(),
+            verified: new Set(),
         };
         inventories.set(commonDir, created);
         return created;
@@ -348,9 +363,13 @@ export function createWorktreeHost(options) {
                 // A display refresh can publish a newer registration while the identity
                 // check runs. A path from either snapshot, or a tombstone the cache kept
                 // when an earlier list replacement dropped it, is reconciled against the
-                // fresh registration before the walk. Another saved repository's
-                // tombstones travel too: its checkout may have moved away from inside
-                // one of this repository's checkouts.
+                // fresh registration before the walk. Reconcile the other retained
+                // repositories first: a nested checkout of another repository may have
+                // moved since that repository's last list, and its old directory must
+                // not be walked here either. A changed registration also invalidates the
+                // cached measurements whose walk bounds it changed.
+                if (await refreshKnownCheckouts())
+                    sizes.clear();
                 const latestPaths = entry.display?.facts.worktrees.map((facts) => facts.checkout.path) ?? [];
                 const foreignVanished = [...inventories.values()]
                     .filter((other) => other !== entry)
@@ -720,6 +739,17 @@ export function createWorktreeHost(options) {
                 throw new Error('the workspace now resolves to another repository');
             }
             const isRegistered = (facts) => registered.some((checkout) => samePath(checkout.path, facts.checkout.path));
+            // Remember the last verified registration list: the next measurement keeps
+            // excluding a path that vanishes without a list snapshot or reconciliation
+            // naming it, and a prunable path is excluded from its first appearance.
+            const verified = final.map((checkout) => checkout.path);
+            for (const path of entry.verified) {
+                if (!verified.some((other) => samePath(other, path)))
+                    entry.vanished.add(path);
+            }
+            for (const path of prunable)
+                entry.vanished.add(path);
+            entry.verified = new Set(verified);
             const checkouts = display.facts.worktrees
                 .filter(isRegistered)
                 .map((facts) => ({ path: facts.checkout.path }));

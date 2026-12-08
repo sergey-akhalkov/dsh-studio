@@ -218,7 +218,9 @@ The first session in a repository can be slow while the daemon downloads its API
 seeds the repository. Memory calls fail open if the daemon is down: the Harness keeps working and
 the plugin logs the failure; the default-on autostart below tries to bring it back, and
 `& "$env:USERPROFILE\.hindsight\start-hindsight.ps1"` or `install.ps1 -HindsightOnly` remain the
-manual paths.
+manual paths. The plugin probes the managed daemon every five minutes and starts it again after a
+crash; a start is given 15 minutes to finish (the CLI default of 180 seconds is too short for a
+first model load), and the probe never races a start that is still initializing.
 
 ## Durable memory export
 
