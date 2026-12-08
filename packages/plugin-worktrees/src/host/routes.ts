@@ -313,8 +313,12 @@ export interface WorktreeViews {
     expectedCommonDir?: string,
     expectedCommonId?: string,
   ): Promise<Map<string, WireSize>>
-  /** The cached sizes of the given paths; never scans. */
-  cachedSizes(paths: readonly string[]): ReadonlyMap<string, WireSize>
+  /**
+   * The cached sizes of the given paths in one repository; never scans. The
+   * repository common directory scopes the cache, so a pathname reused by
+   * another repository cannot serve its measurement.
+   */
+  cachedSizes(commonDir: string, paths: readonly string[]): ReadonlyMap<string, WireSize>
   /**
    * The recorded report-write failure of a Host-issued id, readable without a
    * fresh repository lookup so an unverifiable identity cannot hide it.
@@ -896,7 +900,10 @@ export function createWorktreeRoutes(host: WorktreeRoutesHost): FetchRoute[] {
               resolved.commonDir,
             )
             const cached =
-              host.views?.cachedSizes(plan.worktrees.map((row) => row.path)) ?? new Map()
+              host.views?.cachedSizes(
+                facts.commonDir,
+                plan.worktrees.map((row) => row.path),
+              ) ?? new Map()
             const at = host.now()
             return jsonResponse(
               200,
@@ -913,7 +920,11 @@ export function createWorktreeRoutes(host: WorktreeRoutesHost): FetchRoute[] {
             host.now(),
             await host.liveAgentCount(resolved.workspace),
           )
-          const cached = host.views?.cachedSizes(plan.worktrees.map((row) => row.path)) ?? new Map()
+          const cached =
+            host.views?.cachedSizes(
+              inventory.facts.commonDir,
+              plan.worktrees.map((row) => row.path),
+            ) ?? new Map()
           return jsonResponse(
             200,
             listPayload(plan, inventory.facts, host.config, cached, inventory.cache),
@@ -946,7 +957,8 @@ export function createWorktreeRoutes(host: WorktreeRoutesHost): FetchRoute[] {
           }
           const liveAgents = await host.liveAgentCount(resolved.workspace)
           const row = planCandidate(fresh.facts, fresh.identity, host, liveAgents)
-          const size = host.views?.cachedSizes([row.path]).get(row.path) ?? null
+          const size =
+            host.views?.cachedSizes(fresh.identity.commonDir, [row.path]).get(row.path) ?? null
           return jsonResponse(
             200,
             await detailOf(
@@ -1173,6 +1185,22 @@ export function createWorktreeRoutes(host: WorktreeRoutesHost): FetchRoute[] {
               409,
               'ancestry against the base branch is unavailable, so the deletion cannot be reviewed',
             )
+          }
+          // The fingerprint hashing has just awaited: a turn that started during
+          // it must not receive a confirmation.
+          const countedAfterHash = host.liveAgentCountNow?.(workspace)
+          const startedRefusal =
+            countedAfterHash === undefined ? undefined : liveTurnRefusal(countedAfterHash)
+          if (startedRefusal !== undefined) {
+            return errorResponse(409, startedRefusal, {
+              detail: await detailOf(
+                row,
+                worktree,
+                fresh.identity.baseCommit,
+                null,
+                startedRefusal,
+              ),
+            })
           }
           if (!confirm) {
             return errorResponse(
@@ -1634,7 +1662,8 @@ export function createWorktreeRoutes(host: WorktreeRoutesHost): FetchRoute[] {
               refusal = 'the changes moved while the review was rendered; review again'
             }
           }
-          const size = host.views?.cachedSizes([row.path]).get(row.path) ?? null
+          const size =
+            host.views?.cachedSizes(fresh.identity.commonDir, [row.path]).get(row.path) ?? null
           const payload: DiffPayload = {
             worktree: wireRow(row, size, confirmation !== undefined),
             base: fresh.identity.base ?? null,

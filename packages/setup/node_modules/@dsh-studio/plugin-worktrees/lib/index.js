@@ -75,15 +75,9 @@ export function createWorktreeHost(options) {
     const targets = new Map();
     const identities = new Map();
     const sizes = new SizeCache(now);
-    /** Paths each repository identity measured, so its sizes retire with it. */
-    const sizedByRepository = new Map();
-    const forgetRepositorySizes = (commonDir, commonId) => {
-        const key = `${commonDir}\u0000${commonId ?? ''}`;
-        const paths = sizedByRepository.get(key);
-        if (paths !== undefined)
-            for (const path of paths)
-                sizes.delete(path);
-        sizedByRepository.delete(key);
+    /** Retire one repository's measurements; another repository at a shared path keeps its own. */
+    const forgetRepositorySizes = (commonDir) => {
+        sizes.clearScope(commonDir);
     };
     const inventories = new Map();
     const gitOptions = options.runGit === undefined ? {} : { run: options.runGit };
@@ -224,11 +218,7 @@ export function createWorktreeHost(options) {
         // only its own sizes and snapshot retire, a neighbor's stay warm.
         if (existing !== undefined) {
             inventories.delete(commonDir);
-            forgetRepositorySizes(commonDir, existing.commonId);
-            for (const facts of existing.display?.facts.worktrees ?? [])
-                sizes.delete(facts.checkout.path);
-            for (const facts of existing.deep?.facts.worktrees ?? [])
-                sizes.delete(facts.checkout.path);
+            forgetRepositorySizes(commonDir);
         }
         const created = {
             commonDir,
@@ -303,7 +293,7 @@ export function createWorktreeHost(options) {
             console.error(`[${name}] the display inventory refresh failed: ${errorText(error)}`);
         });
     };
-    const refreshDeep = (workspace, entry) => {
+    const refreshDeep = (workspace, entry, knownPaths) => {
         if (entry.deepRefresh !== undefined)
             return;
         const refresh = (async () => {
@@ -316,11 +306,12 @@ export function createWorktreeHost(options) {
                     (entry.commonId !== undefined && (commonId === undefined || commonId !== entry.commonId))) {
                     throw new Error('the repository identity changed during the deep inventory refresh');
                 }
-                // The display snapshot names the checkouts the last list read. A path
-                // the fresh registration no longer lists is a vanished subtree: the
-                // full read excludes it instead of walking its old directory.
-                const previousPaths = entry.display?.facts.worktrees.map((facts) => facts.checkout.path);
-                const facts = await readSnapshot(workspace, entry, 'full', previousPaths);
+                // A display refresh can publish a newer registration while the identity
+                // check runs. A path from either snapshot that the fresh registration no
+                // longer lists is a vanished subtree: reconciling both sets keeps the
+                // exclusion independent of which snapshot wins that race.
+                const latestPaths = entry.display?.facts.worktrees.map((facts) => facts.checkout.path) ?? [];
+                const facts = await readSnapshot(workspace, entry, 'full', [...knownPaths, ...latestPaths]);
                 if (inventories.get(entry.commonDir) === entry) {
                     entry.deep = { facts: withoutPrunable(facts), at: now() };
                 }
@@ -349,6 +340,20 @@ export function createWorktreeHost(options) {
             displayFacts.contains.length === deepFacts.contains.length &&
             displayFacts.contains.every((path, index) => samePath(path, deepFacts.contains[index] ?? '')));
     }
+    /**
+     * A deep row with the status facts of a newer display read. The deep read can
+     * predate an edit the display refresh already detected; the newer status
+     * keeps that edit visible without discarding the deep safety facts.
+     */
+    function withDisplayStatus(deepFacts, displayFacts) {
+        return {
+            ...deepFacts,
+            changed: displayFacts.changed,
+            statusComplete: displayFacts.statusComplete,
+            statusIssue: displayFacts.statusIssue,
+            lastActivityMs: Math.max(deepFacts.lastActivityMs, displayFacts.lastActivityMs),
+        };
+    }
     /** The display registration version with the newest deep facts merged onto it. */
     const mergedInventory = (entry) => {
         const display = entry.display;
@@ -358,6 +363,7 @@ export function createWorktreeHost(options) {
         if (deep === undefined)
             return withoutPrunable(display.facts);
         const deepByPath = new Map(deep.facts.worktrees.map((facts) => [facts.checkout.path, facts]));
+        const displayIsNewer = display.at > deep.at;
         const worktrees = display.facts.worktrees.map((facts) => {
             const candidate = deepByPath.get(facts.checkout.path);
             // A registration that changed after the deep read makes its facts stale:
@@ -368,7 +374,7 @@ export function createWorktreeHost(options) {
                 candidate.deep === false ||
                 !sameRegistration(facts, candidate))
                 return facts;
-            return candidate;
+            return displayIsNewer ? withDisplayStatus(candidate, facts) : candidate;
         });
         return withoutPrunable({ ...display.facts, worktrees });
     };
@@ -379,7 +385,11 @@ export function createWorktreeHost(options) {
         if (!cold && now() - display.at >= DISPLAY_INVENTORY_MS)
             refreshDisplay(workspace, entry);
         if (entry.deep === undefined || now() - entry.deep.at >= DEEP_INVENTORY_MS) {
-            refreshDeep(workspace, entry);
+            // Capture the paths this request answered with before the refresh's first
+            // await: the display refresh started above may publish a newer
+            // registration while the deep identity check runs, and the old path must
+            // still be excluded from the walk.
+            refreshDeep(workspace, entry, display.facts.worktrees.map((facts) => facts.checkout.path));
         }
         const refreshing = entry.displayRefresh !== undefined || entry.deepRefresh !== undefined;
         return {
@@ -419,16 +429,9 @@ export function createWorktreeHost(options) {
             existing = undefined;
             if (replaced) {
                 // The path now holds another repository; only the predecessor's own
-                // snapshot, sizes and measurements retire, so a neighbor stays warm.
-                const retired = inventories.get(predecessor.identity.commonDir);
+                // snapshot and measurements retire, so a neighbor stays warm.
                 inventories.delete(predecessor.identity.commonDir);
-                forgetRepositorySizes(predecessor.identity.commonDir, predecessor.commonId);
-                for (const facts of retired?.display?.facts.worktrees ?? []) {
-                    sizes.delete(facts.checkout.path);
-                }
-                for (const facts of retired?.deep?.facts.worktrees ?? []) {
-                    sizes.delete(facts.checkout.path);
-                }
+                forgetRepositorySizes(predecessor.identity.commonDir);
             }
         }
         const primary = identity.primary;
@@ -589,7 +592,7 @@ export function createWorktreeHost(options) {
                     rows.push({
                         id: target.id,
                         plan,
-                        sizeOf: (path) => sizes.get(path),
+                        sizeOf: (path) => sizes.get(path, target.identity.commonDir),
                         // A row without deep facts is reviewable, exactly as the list places
                         // it: the removal route re-reads the checkout before it acts.
                         isConfirmable: (row) => !row.deep ||
@@ -636,11 +639,11 @@ export function createWorktreeHost(options) {
             const vanished = display.facts.worktrees
                 .filter((facts) => !isRegistered(facts))
                 .map((facts) => facts.checkout.path);
-            // Current registrations own the exclusions. A changed set invalidates the
-            // earlier measurements because a parent scan may have skipped a subtree
-            // that is now ordinary files, or counted a checkout that moved.
+            // Current registrations own the exclusions. A changed set invalidates this
+            // repository's earlier measurements because a parent scan may have skipped
+            // a subtree that is now ordinary files, or counted a checkout that moved.
             if (await refreshKnownCheckouts())
-                sizes.clear();
+                sizes.clearScope(target.identity.commonDir);
             // The registration read is asynchronous: re-prove the identity right
             // before the walk, so a replacement cannot be measured under the old id.
             const current = await options.readIdentity(target.identity.primary);
@@ -653,19 +656,19 @@ export function createWorktreeHost(options) {
             }
             const measured = await measureWorkspace(checkouts, sizes, {
                 now,
+                scope: target.identity.commonDir,
                 ...(rescan ? { rescan: true } : {}),
                 extraRoots: [...knownCheckouts, ...vanished],
             });
             const result = new Map();
             for (const [path, measurement] of measured)
                 result.set(path, wireSize(measurement));
-            sizedByRepository.set(`${target.identity.commonDir}\u0000${target.commonId ?? ''}`, new Set(measured.keys()));
             return result;
         },
-        cachedSizes(paths) {
+        cachedSizes(scope, paths) {
             const result = new Map();
             for (const path of paths) {
-                const measurement = sizes.get(path);
+                const measurement = sizes.get(path, scope);
                 if (measurement !== undefined)
                     result.set(path, wireSize(measurement));
             }

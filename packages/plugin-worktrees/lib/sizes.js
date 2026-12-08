@@ -179,16 +179,20 @@ export class SizeCache {
         this.now = now;
         this.freshMs = freshMs;
     }
+    /** One repository's path: the same pathname in another repository stays apart. */
+    key(path, scope) {
+        return `${scope}\u0000${path}`;
+    }
     /**
      * The value to display: a partial rescan retains the last complete bytes and
      * adds the new failure reason. A partial value before any complete scan keeps
      * its measured lower bound; a failed root scan reports unknown (null).
      */
-    get(path) {
-        const latest = this.latest.get(path);
+    get(path, scope = '') {
+        const latest = this.latest.get(this.key(path, scope));
         if (latest === undefined)
             return undefined;
-        const complete = this.complete.get(path);
+        const complete = this.complete.get(this.key(path, scope));
         if (latest.partial && complete !== undefined) {
             return {
                 bytes: complete.bytes,
@@ -200,24 +204,38 @@ export class SizeCache {
         return latest;
     }
     /** The stored value, without the last-complete substitution. */
-    raw(path) {
-        return this.latest.get(path);
+    raw(path, scope = '') {
+        return this.latest.get(this.key(path, scope));
     }
     /** Whether the last scan is still fresh. */
-    isFresh(path) {
-        const value = this.latest.get(path);
+    isFresh(path, scope = '') {
+        const value = this.latest.get(this.key(path, scope));
         return value !== undefined && this.now() - value.measuredAt < this.freshMs;
     }
-    set(path, measurement) {
-        this.latest.set(path, measurement);
+    set(path, measurement, scope = '') {
+        const key = this.key(path, scope);
+        this.latest.set(key, measurement);
         if (!measurement.partial && measurement.bytes !== null) {
-            this.complete.set(path, measurement);
+            this.complete.set(key, measurement);
         }
     }
     /** Forget one path's measurement; a replacement must not inherit it. */
-    delete(path) {
-        this.latest.delete(path);
-        this.complete.delete(path);
+    delete(path, scope = '') {
+        const key = this.key(path, scope);
+        this.latest.delete(key);
+        this.complete.delete(key);
+    }
+    /** Forget every measurement of one repository scope, and no other repository's. */
+    clearScope(scope) {
+        const prefix = `${scope}\u0000`;
+        for (const key of [...this.latest.keys()]) {
+            if (key.startsWith(prefix))
+                this.latest.delete(key);
+        }
+        for (const key of [...this.complete.keys()]) {
+            if (key.startsWith(prefix))
+                this.complete.delete(key);
+        }
     }
     /** Forget every measurement; a replaced repository must start unmeasured. */
     clear() {
@@ -232,11 +250,12 @@ export class SizeCache {
  */
 export async function measureWorkspace(checkouts, cache, options = {}) {
     const now = options.now ?? Date.now;
+    const scope = options.scope ?? '';
     const roots = [...checkouts.map((checkout) => checkout.path), ...(options.extraRoots ?? [])];
     const measured = new Map();
     for (const checkout of checkouts) {
-        if (options.rescan !== true && cache.isFresh(checkout.path)) {
-            const cached = cache.get(checkout.path);
+        if (options.rescan !== true && cache.isFresh(checkout.path, scope)) {
+            const cached = cache.get(checkout.path, scope);
             if (cached !== undefined) {
                 measured.set(checkout.path, cached);
                 continue;
@@ -249,8 +268,8 @@ export async function measureWorkspace(checkouts, cache, options = {}) {
             ...(options.maxFiles === undefined ? {} : { maxFiles: options.maxFiles }),
             ...(options.maxElapsedMs === undefined ? {} : { maxElapsedMs: options.maxElapsedMs }),
         });
-        cache.set(checkout.path, measurement);
-        const display = cache.get(checkout.path) ?? measurement;
+        cache.set(checkout.path, measurement, scope);
+        const display = cache.get(checkout.path, scope) ?? measurement;
         measured.set(checkout.path, display);
     }
     return measured;

@@ -203,15 +203,20 @@ export class SizeCache {
     private readonly freshMs: number = DEFAULT_SIZES_FRESH_MS,
   ) {}
 
+  /** One repository's path: the same pathname in another repository stays apart. */
+  private key(path: string, scope: string): string {
+    return `${scope}\u0000${path}`
+  }
+
   /**
    * The value to display: a partial rescan retains the last complete bytes and
    * adds the new failure reason. A partial value before any complete scan keeps
    * its measured lower bound; a failed root scan reports unknown (null).
    */
-  get(path: string): SizeMeasurement | undefined {
-    const latest = this.latest.get(path)
+  get(path: string, scope = ''): SizeMeasurement | undefined {
+    const latest = this.latest.get(this.key(path, scope))
     if (latest === undefined) return undefined
-    const complete = this.complete.get(path)
+    const complete = this.complete.get(this.key(path, scope))
     if (latest.partial && complete !== undefined) {
       return {
         bytes: complete.bytes,
@@ -224,27 +229,40 @@ export class SizeCache {
   }
 
   /** The stored value, without the last-complete substitution. */
-  raw(path: string): SizeMeasurement | undefined {
-    return this.latest.get(path)
+  raw(path: string, scope = ''): SizeMeasurement | undefined {
+    return this.latest.get(this.key(path, scope))
   }
 
   /** Whether the last scan is still fresh. */
-  isFresh(path: string): boolean {
-    const value = this.latest.get(path)
+  isFresh(path: string, scope = ''): boolean {
+    const value = this.latest.get(this.key(path, scope))
     return value !== undefined && this.now() - value.measuredAt < this.freshMs
   }
 
-  set(path: string, measurement: SizeMeasurement): void {
-    this.latest.set(path, measurement)
+  set(path: string, measurement: SizeMeasurement, scope = ''): void {
+    const key = this.key(path, scope)
+    this.latest.set(key, measurement)
     if (!measurement.partial && measurement.bytes !== null) {
-      this.complete.set(path, measurement)
+      this.complete.set(key, measurement)
     }
   }
 
   /** Forget one path's measurement; a replacement must not inherit it. */
-  delete(path: string): void {
-    this.latest.delete(path)
-    this.complete.delete(path)
+  delete(path: string, scope = ''): void {
+    const key = this.key(path, scope)
+    this.latest.delete(key)
+    this.complete.delete(key)
+  }
+
+  /** Forget every measurement of one repository scope, and no other repository's. */
+  clearScope(scope: string): void {
+    const prefix = `${scope}\u0000`
+    for (const key of [...this.latest.keys()]) {
+      if (key.startsWith(prefix)) this.latest.delete(key)
+    }
+    for (const key of [...this.complete.keys()]) {
+      if (key.startsWith(prefix)) this.complete.delete(key)
+    }
   }
 
   /** Forget every measurement; a replaced repository must start unmeasured. */
@@ -268,6 +286,8 @@ export interface WorkspaceScanOptions {
   readonly rescan?: boolean
   /** Other known checkouts whose subtrees belong to another workspace. */
   readonly extraRoots?: readonly string[]
+  /** The repository the measurements belong to; the same path in another one stays separate. */
+  readonly scope?: string
 }
 
 /**
@@ -281,11 +301,12 @@ export async function measureWorkspace(
   options: WorkspaceScanOptions = {},
 ): Promise<Map<string, SizeMeasurement>> {
   const now = options.now ?? Date.now
+  const scope = options.scope ?? ''
   const roots = [...checkouts.map((checkout) => checkout.path), ...(options.extraRoots ?? [])]
   const measured = new Map<string, SizeMeasurement>()
   for (const checkout of checkouts) {
-    if (options.rescan !== true && cache.isFresh(checkout.path)) {
-      const cached = cache.get(checkout.path)
+    if (options.rescan !== true && cache.isFresh(checkout.path, scope)) {
+      const cached = cache.get(checkout.path, scope)
       if (cached !== undefined) {
         measured.set(checkout.path, cached)
         continue
@@ -298,8 +319,8 @@ export async function measureWorkspace(
       ...(options.maxFiles === undefined ? {} : { maxFiles: options.maxFiles }),
       ...(options.maxElapsedMs === undefined ? {} : { maxElapsedMs: options.maxElapsedMs }),
     })
-    cache.set(checkout.path, measurement)
-    const display = cache.get(checkout.path) ?? measurement
+    cache.set(checkout.path, measurement, scope)
+    const display = cache.get(checkout.path, scope) ?? measurement
     measured.set(checkout.path, display)
   }
   return measured

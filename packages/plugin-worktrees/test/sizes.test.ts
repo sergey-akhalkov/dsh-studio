@@ -107,6 +107,22 @@ describe('size cache and workspace sums', () => {
     expect(cache.get(root)?.bytes).toBe(10)
   })
 
+  it('keeps two repositories apart for the same pathname', async () => {
+    const root = join(await container('worktrees-sizes-'), 'checkout')
+    await file(join(root, 'a.txt'), 10)
+    const cache = new SizeCache(() => 1_000)
+    const measured = await measureWorkspace([{ path: root }], cache, { scope: 'repo-a' })
+    expect(measured.get(root)?.bytes).toBe(10)
+    // A read or a retirement of one repository never serves or drops the
+    // measurement of another repository at the same path.
+    expect(cache.get(root, 'repo-b')).toBeUndefined()
+    const other: SizeMeasurement = { bytes: 999, measuredAt: 900, partial: false }
+    cache.set(root, other, 'repo-b')
+    cache.clearScope('repo-a')
+    expect(cache.get(root, 'repo-a')).toBeUndefined()
+    expect(cache.get(root, 'repo-b')).toEqual(other)
+  })
+
   it('sums linked checkouts once and excludes the primary from the total', async () => {
     const containerRoot = await container('worktrees-sizes-')
     const primary = join(containerRoot, 'primary')

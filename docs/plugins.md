@@ -1177,11 +1177,14 @@ proof is the deferred deep read. A per-workspace cache answers `list` and `overv
 snapshot, refreshed in the background after 30 s, and a deep snapshot, refreshed after 5 min, so a
 row carries `deep: false` until the deep facts land; such a row is review-only and never safe,
 eligible, or confirmable. The deep refresh excludes the display snapshot's paths that its fresh
-registration no longer lists, and a checkout containing one keeps `deep: false` without being read.
-Every removal route verifies the path against a fresh registration read and reads its one candidate
-completely, so the cached list is only a hint. No plugin-owned registry is authoritative, so a
-checkout changed outside DSH is reflected on the next read. It never modifies the existing workflow or
-OpenSpec plugins.
+registration no longer lists, and a checkout containing one keeps `deep: false` without being read; it
+keeps the paths captured when the request answered, so a display refresh landing during its identity
+check cannot unlearn an old path. When the display snapshot is newer than the deep one, its status
+inventory is overlaid on the deep row, so a stale deep read cannot hide a detected edit. Every removal
+route verifies the path against a fresh registration read and reads its one candidate completely, and a
+turn that starts during the fingerprint withholds the confirmation, so the cached list is only a hint.
+No plugin-owned registry is authoritative, so a checkout changed outside DSH is reflected on the next
+read. It never modifies the existing workflow or OpenSpec plugins.
 
 The short version is here; the exact configuration, protection matrix, report format, delete
 contract, size cache, and routes are in [DETAIL.md](DETAIL.md).
@@ -1200,7 +1203,8 @@ measures — is excluded from the parent walk, so its old directory is never ope
 each checkout without following symlinks or junctions. It stops descending into another registered
 checkout root (that subtree belongs to its own workspace) and continues with the remaining files; a
 file count, elapsed-time limit, or unreadable directory marks the scan partial with its reason and
-never reports it as zero. Nested ownership alone does not. The last value stays visible until
+never reports it as zero. Nested ownership alone does not. Measurements are cached per repository, so a
+pathname another repository measured neither serves nor retires them. The last value stays visible until
 `Rescan sizes` replaces it. Per-workspace totals sum linked checkouts only — the primary checkout has
 its own size and is never part of a reclaimable total.
 

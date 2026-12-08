@@ -18,6 +18,7 @@ import {
   defaultGitRunner,
   type GitRunner,
   type RepositoryFacts,
+  type RepositoryIdentity,
   readRepository,
   removeCheckout,
   resolveRepositoryIdentity,
@@ -188,6 +189,7 @@ interface HostForOptions {
     expected?: { readonly commonDir: string; readonly commonId?: string },
     previousPaths?: readonly string[],
   ) => Promise<RepositoryFacts>
+  readonly readIdentity?: (workspace: string) => Promise<RepositoryIdentity>
   readonly liveAgentCount?: () => Promise<number>
   readonly liveAgentCountNow?: () => number
   readonly omitLiveAgentNow?: boolean
@@ -209,7 +211,7 @@ function hostFor(
       if (sessionId === 's2') return join(paths.root, 'packages', 'nested')
       return undefined
     },
-    readIdentity: (workspace) => resolveRepositoryIdentity(workspace),
+    readIdentity: options.readIdentity ?? ((workspace) => resolveRepositoryIdentity(workspace)),
     readRepository: options.readRepository ?? ((workspace) => readRepository(workspace)),
     liveAgentCount: options.liveAgentCount ?? (async () => 0),
     ...(options.omitLiveAgentNow === true
@@ -1532,6 +1534,30 @@ describe('live turn is a permanent removal refusal', { timeout: 240_000 }, () =>
       host.dispose()
     }
   })
+
+  it('withholds a confirmation when a turn starts during the fingerprint', async () => {
+    const { root, lane } = await confirmableLane('worktrees-confirm-live-')
+    let liveCalls = 0
+    const host = hostFor({ root }, CONFIG, {
+      liveAgentCountNow: () => {
+        liveCalls += 1
+        // The first two samples prove no turn before the fingerprint; the third
+        // runs after the fingerprint hashing awaited.
+        return liveCalls >= 3 ? 1 : 0
+      },
+    })
+    try {
+      const routes = createWorktreeRoutes(host.routes)
+      const refused = await post(routes, WORKTREE_REMOVE_ROUTE, { session: 's1', path: lane })
+      expect(refused.status).toBe(409)
+      const body = (await refused.json()) as { error?: string; confirmation?: unknown }
+      expect(body.error).toContain('running a turn')
+      expect(body.confirmation).toBeUndefined()
+      expectPaths(worktreePaths(root), lane)
+    } finally {
+      host.dispose()
+    }
+  })
 })
 
 describe('review and removal binding', { timeout: 240_000 }, () => {
@@ -1980,6 +2006,7 @@ describe('cached inventory and focused reads', { timeout: 240_000 }, () => {
     temporary.push(container)
     const root = join(container, 'repo')
     await initRepo(root)
+    const { commonDir } = await resolveRepositoryIdentity(root)
     const oldPath = join(container, 'lane-moved')
     git(root, ['worktree', 'add', '-q', '-b', 'lane-moved', oldPath])
     await writeFile(join(oldPath, 'keep.txt'), 'keep\n', 'utf8')
@@ -2024,7 +2051,7 @@ describe('cached inventory and focused reads', { timeout: 240_000 }, () => {
       }
       expect(sizes.sizes.some((entry) => samePathList([entry.path], oldPath))).toBe(false)
       // The scan never measured the unregistered path.
-      expect(host.routes.views.cachedSizes([oldPath]).size).toBe(0)
+      expect(host.routes.views.cachedSizes(commonDir, [oldPath]).size).toBe(0)
 
       const beforeDeep = calls.length
       release()
@@ -2168,6 +2195,7 @@ describe('cached inventory and focused reads', { timeout: 240_000 }, () => {
     temporary.push(container)
     const root = join(container, 'repo')
     await initRepo(root)
+    const { commonDir } = await resolveRepositoryIdentity(root)
     const lane = join(container, 'lane-prunable')
     git(root, ['worktree', 'add', '-q', '-b', 'lane-prunable', lane])
     await writeFile(join(lane, 'lane.txt'), 'lane\n', 'utf8')
@@ -2200,7 +2228,7 @@ describe('cached inventory and focused reads', { timeout: 240_000 }, () => {
         sizes: ReadonlyArray<{ readonly path: string }>
       }
       expect(sizes.sizes.some((entry) => samePathList([entry.path], lane))).toBe(false)
-      expect(host.routes.views.cachedSizes([lane]).size).toBe(0)
+      expect(host.routes.views.cachedSizes(commonDir, [lane]).size).toBe(0)
 
       release()
       await waitFor(() => deepFinished, 'the deep refresh')
@@ -2216,6 +2244,120 @@ describe('cached inventory and focused reads', { timeout: 240_000 }, () => {
       ).json()) as ListPayload
       // The row is still a display hint, but no deep snapshot ever covers it.
       expect(after.worktrees.find((row) => samePathList([row.path], lane))?.deep).toBe(false)
+    } finally {
+      host.dispose()
+    }
+  })
+
+  it('excludes a nested moved checkout when both snapshots refresh together', async () => {
+    const container = await mkdtemp(join(tmpdir(), 'worktrees-sizes-race-'))
+    temporary.push(container)
+    const root = join(container, 'repo')
+    await initRepo(root)
+    // The checkout is nested inside the primary one, so its old path is a
+    // subtree of the checkout the deep read still measures.
+    await mkdir(join(root, 'nested'), { recursive: true })
+    const oldPath = join(root, 'nested', 'lane-raced')
+    git(root, ['worktree', 'add', '-q', '-b', 'lane-raced', oldPath])
+    await writeFile(join(oldPath, 'keep.txt'), 'keep\n', 'utf8')
+    const newPath = join(container, 'lane-raced-now')
+    const identity = await resolveRepositoryIdentity(root)
+    const expected = {
+      commonDir: identity.commonDir,
+      ...(identity.commonId === undefined ? {} : { commonId: identity.commonId }),
+    }
+    let instant = Date.now()
+    let holdDeepIdentity = false
+    let identityCalls = 0
+    let displayReads = 0
+    let deepReads = 0
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const host = hostFor({ root }, CONFIG, {
+      now: () => instant,
+      readIdentity: async (workspace) => {
+        identityCalls += 1
+        if (holdDeepIdentity && identityCalls === 1) await gate
+        return resolveRepositoryIdentity(workspace)
+      },
+      readRepository: async (workspace, depth, seen, previousPaths) => {
+        if (depth === 'display') displayReads += 1
+        const facts = await readRepository(workspace, {
+          readDepth: depth,
+          ...(seen === undefined
+            ? {}
+            : {
+                expectCommonDir: seen.commonDir,
+                ...(seen.commonId === undefined ? {} : { expectCommonId: seen.commonId }),
+              }),
+          ...(previousPaths === undefined ? {} : { excludeWalkPaths: previousPaths }),
+        })
+        if (depth === 'full') deepReads += 1
+        return facts
+      },
+    })
+    // Answer from the warm entry directly so polling never starts an identity
+    // lookup of its own: only the deep refresh's check is held below.
+    const inventory = async () => host.routes.views.inventory(root, expected)
+    const opensOf = (path: string): number =>
+      vi.mocked(opendir).mock.calls.filter(([opened]) => samePathList([String(opened)], path))
+        .length
+    try {
+      const cold = await inventory()
+      expect(cold.cache.state).toBe('cold')
+      while ((await inventory()).cache.deepAt === null) {
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      }
+      expect(displayReads).toBe(1)
+      expect(deepReads).toBe(1)
+
+      // The registration moved; an ordinary directory sits at the old path.
+      git(root, ['worktree', 'move', oldPath, newPath])
+      await mkdir(oldPath, { recursive: true })
+      await writeFile(join(oldPath, 'ordinary.txt'), 'x'.repeat(512), 'utf8')
+
+      // Both snapshots expire. The request starts both refreshes and holds the
+      // deep refresh's identity check, while the display refresh publishes the
+      // new registration.
+      instant += 300_001
+      displayReads = 0
+      deepReads = 0
+      identityCalls = 0
+      holdDeepIdentity = true
+      vi.mocked(opendir).mockClear()
+      const raced = await inventory()
+      expect(raced.cache.state).toBe('refreshing')
+      expect(raced.facts.worktrees.some((row) => samePathList([row.checkout.path], oldPath))).toBe(
+        true,
+      )
+      while (displayReads === 0) {
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      }
+      for (;;) {
+        const polled = await inventory()
+        if (polled.facts.worktrees.some((row) => samePathList([row.checkout.path], newPath))) break
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      }
+      expect(identityCalls).toBe(1)
+
+      const beforeDeep = (await inventory()).cache.deepAt
+      release()
+      while (deepReads === 0) {
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      }
+      for (;;) {
+        const polled = await inventory()
+        if (polled.cache.deepAt !== beforeDeep) break
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      }
+      const settled = await inventory()
+      const parent = settled.facts.worktrees.find((row) => samePathList([row.checkout.path], root))
+      // The deep walk never entered the old path, and the parent row keeps its
+      // display facts because a full read could not enter that subtree.
+      expect(opensOf(oldPath)).toBe(0)
+      expect(parent?.deep).toBe(false)
     } finally {
       host.dispose()
     }

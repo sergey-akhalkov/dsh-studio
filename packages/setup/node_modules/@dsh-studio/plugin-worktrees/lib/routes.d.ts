@@ -252,8 +252,12 @@ export interface WorktreeViews {
     overview(currentWorkspace: string | undefined): Promise<OverviewPayload>;
     /** Measure one workspace's checkouts; a rescan bypasses a fresh cache. */
     measure(workspace: string, rescan: boolean, expectedCommonDir?: string, expectedCommonId?: string): Promise<Map<string, WireSize>>;
-    /** The cached sizes of the given paths; never scans. */
-    cachedSizes(paths: readonly string[]): ReadonlyMap<string, WireSize>;
+    /**
+     * The cached sizes of the given paths in one repository; never scans. The
+     * repository common directory scopes the cache, so a pathname reused by
+     * another repository cannot serve its measurement.
+     */
+    cachedSizes(commonDir: string, paths: readonly string[]): ReadonlyMap<string, WireSize>;
     /**
      * The recorded report-write failure of a Host-issued id, readable without a
      * fresh repository lookup so an unverifiable identity cannot hide it.
