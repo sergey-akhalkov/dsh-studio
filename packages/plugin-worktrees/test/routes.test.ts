@@ -185,6 +185,8 @@ interface HostForOptions {
   readonly readRepository?: (
     workspace: string,
     depth: 'display' | 'full',
+    expected?: { readonly commonDir: string; readonly commonId?: string },
+    previousPaths?: readonly string[],
   ) => Promise<RepositoryFacts>
   readonly liveAgentCount?: () => Promise<number>
   readonly liveAgentCountNow?: () => number
@@ -2060,7 +2062,7 @@ describe('cached inventory and focused reads', { timeout: 240_000 }, () => {
     })
     let deepFinished = false
     const host = hostFor({ root }, CONFIG, {
-      readRepository: async (workspace, depth, _expected, excluded) => {
+      readRepository: async (workspace, depth, _expected?, excluded?) => {
         if (depth === 'display') return readRepository(workspace, { readDepth: 'display' })
         await gate
         const facts = await readRepository(workspace, {
