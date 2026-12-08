@@ -4887,11 +4887,21 @@ function planStop(plan: ContinuationPlan): { cause: StopCause; detail: string } 
   }
   if (plan.bottleneckAction !== 'user_decision') return undefined
   // A re-ask supersedes the earlier call for the same decision: the newest
-  // answered entry is current, never an older recorded answer.
+  // answered entry is current, never an older recorded answer. A full key wins
+  // over a clipped display id when the receipt carries one.
+  const keys = plan.decisionKeys
+  const wantedKey =
+    plan.bottleneckId === undefined ? undefined : decisionIdentity(plan.bottleneckId)
   const matches =
-    plan.decisions?.filter(
-      (entry) => entry.id === plan.bottleneckId || entry.askCallId === plan.bottleneckId,
-    ) ?? []
+    plan.decisions?.filter((entry, index) => {
+      const key = keys?.[index]
+      if (key !== undefined) {
+        return (
+          wantedKey !== undefined && (key.id === wantedKey || key.askCallId === wantedKey)
+        )
+      }
+      return entry.id === plan.bottleneckId || entry.askCallId === plan.bottleneckId
+    }) ?? []
   let decision: CheckpointDecision | undefined
   for (const entry of matches) {
     if (entry.kind === 'answered') decision = entry
