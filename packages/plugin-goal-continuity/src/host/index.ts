@@ -9126,9 +9126,10 @@ function installCheckpointTool(
         checkpoints:
           previousStates?.get(lane.id) === lane.state ? (previousAges?.get(lane.id) ?? 0) + 1 : 1,
       }))
-      // Reuse the same record path for a repeated call in the turn; a legacy v1
-      // record stays readable but is never a satisfied plan.
-      const written = await writeRecord(path, {
+      // Stage the plan, commit the accepted-answer journal, then rename the plan
+      // into place: a refused journal leaves the previous successful record.
+      const stagedPath = `${path}.staged`
+      const written = await writeRecord(stagedPath, {
         version: 2,
         checkpoint: id,
         callId,
@@ -9171,6 +9172,7 @@ function installCheckpointTool(
         // the record path already hashed the original id.
         session: storedText(agent.session.id, workspace),
       })
+      let published = written
       if (!written && authenticated.length > 0) {
         // A decision is authenticated only by a persisted receipt; an unwritten
         // amendment must fail the tool call so the close gate cannot count it.
@@ -9183,6 +9185,7 @@ function installCheckpointTool(
       if (
         written &&
         goal !== undefined &&
+        authenticated.some((item) => item.kind === 'answered') &&
         !recordAcceptedAmendments(
           workspace,
           agent.session.id,
@@ -9193,28 +9196,44 @@ function installCheckpointTool(
           toolCallSequence(agent, callId),
         )
       ) {
-        // A refused call must not leave a plan its journal never accepted.
-        if (previous !== undefined) await writeRecord(path, previous)
-        else {
-          try {
-            await unlink(path)
-          } catch {
-            // The record was already absent.
-          }
+        // A refused call must leave the previous successful plan in place.
+        try {
+          await unlink(stagedPath)
+        } catch {
+          // The staged file was already absent.
         }
         throw new Error(
           `work_checkpoint ${id} could not persist its accepted amendment at ${display}; retry the checkpoint`,
         )
+      }
+      if (written) {
+        try {
+          await rename(stagedPath, path)
+        } catch {
+          try {
+            await unlink(stagedPath)
+          } catch {
+            // The staged file was already absent.
+          }
+          published = false
+          // A plan without decisions still reports the failed write; a decision
+          // receipt cannot be reported as recorded when its plan did not land.
+          if (authenticated.some((item) => item.kind === 'answered')) {
+            throw new Error(
+              `work_checkpoint ${id} could not write its final record at ${display}; retry the checkpoint`,
+            )
+          }
+        }
       }
       const bottleneck =
         input.bottleneck === undefined
           ? 'none'
           : `${storedText(input.bottleneck.id, workspace, MAX_CHECKPOINT_PATH_CHARS)} (${input.bottleneck.action})`
       const decision = `${input.outcome}; ${storedPlan.length} lanes, ${remaining.length} remaining; ${parallelComputed ? 'parallel' : 'serial'}; bottleneck: ${bottleneck}; decisions: ${decisionRecord.length}; next: ${storedText(nextText, workspace, MAX_CHECKPOINT_NEXT_CHARS)}${blockedLanes.size === 0 ? '' : `; marked blocked: ${[...blockedLanes].join(', ')}`}`
-      const identity = written
+      const identity = published
         ? `Decision digest ${digest}; call ${callId}.`
         : 'No decision digest: the record did not land.'
-      const text = written
+      const text = published
         ? `${identity} Work checkpoint ${id} recorded at ${display}. ${decision}`
         : `Work checkpoint ${id} could not write its local record at ${display}; the close gate still counts this checkpoint. ${decision} ${identity}`
       if (written && goal !== undefined) {
