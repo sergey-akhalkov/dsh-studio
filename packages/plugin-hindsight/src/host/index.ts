@@ -2,7 +2,6 @@ import { spawn } from 'node:child_process'
 import { existsSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { setInterval } from 'node:timers'
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-agent'
 import { apply as applyHindsight } from '@vectorize-io/hindsight-coding-agents/dsh'
@@ -109,6 +108,18 @@ export { packArchive, unpackArchive } from './export-zip.js'
  * only when the machine has not set them already, and starts the installed
  * local daemon if it is missing.
  */
+
+/** How often a down managed daemon is probed and restarted. */
+const DAEMON_RECOVERY_INTERVAL_MS = 5 * 60_000
+
+/** A detached start can take up to its 900 s timeout; do not race it. */
+const DAEMON_START_WINDOW_MS = 16 * 60_000
+
+/** State shared by the boot probe and the recovery timer. */
+interface DaemonRecoveryState {
+  /** Epoch ms until a spawned start may still be running; 0 means none in flight. */
+  startDeadline: number
+}
 
 /** Cordis plugin name, equal to the package name. */
 export const name = '@dsh-studio/plugin-hindsight'
@@ -264,9 +275,14 @@ function resolvedApiUrl(config: HindsightConfig, machine: MachineConfig): string
 /**
  * Probe the local endpoint and, only when it is down, spawn the installed
  * daemon start detached. Every failure is ignored: the upstream plugin already
- * fails open, and the session must never wait for this.
+ * fails open, and the session must never wait for this. The recovery timer and
+ * the boot call share `recovery` so a start that is still initializing is never
+ * raced by a second one.
  */
-async function startLocalDaemon(config: HindsightConfig): Promise<void> {
+async function startLocalDaemon(
+  config: HindsightConfig,
+  recovery: DaemonRecoveryState,
+): Promise<void> {
   try {
     const machine = readMachineConfig()
     if (!shouldAutostart(config, machine)) return
@@ -275,11 +291,22 @@ async function startLocalDaemon(config: HindsightConfig): Promise<void> {
       const health = await fetch(new URL('/health', apiUrl), {
         signal: AbortSignal.timeout(1500),
       })
-      if (health.ok) return
+      if (health.ok) {
+        recovery.startDeadline = 0
+        return
+      }
     } catch {
       // Unhealthy or unreachable: attempt a detached start below.
     }
-    const env: NodeJS.ProcessEnv = { ...process.env, HINDSIGHT_EMBED_PROFILE: 'default' }
+    if (recovery.startDeadline > Date.now()) return
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      HINDSIGHT_EMBED_PROFILE: 'default',
+      // A first start loads local models; the CLI's 180 s default kills a slow
+      // but healthy start.
+      HINDSIGHT_EMBED_DAEMON_STARTUP_TIMEOUT:
+        process.env.HINDSIGHT_EMBED_DAEMON_STARTUP_TIMEOUT ?? '900',
+    }
     const cert = join(homedir(), '.hindsight', 'windows-certs.pem')
     if (existsSync(cert)) {
       env.SSL_CERT_FILE = cert
@@ -293,6 +320,7 @@ async function startLocalDaemon(config: HindsightConfig): Promise<void> {
       windowsHide: true,
       env,
     })
+    recovery.startDeadline = Date.now() + DAEMON_START_WINDOW_MS
     child.on('error', () => undefined)
     child.unref()
   } catch {
@@ -309,8 +337,19 @@ async function startLocalDaemon(config: HindsightConfig): Promise<void> {
 export function apply(ctx: Context, config: HindsightConfig = {}): void {
   if (config.serverMode) process.env.HINDSIGHT_SERVER_MODE ??= config.serverMode
   if (config.apiUrl) process.env.HINDSIGHT_API_URL ??= config.apiUrl
-  void startLocalDaemon(config)
+  const recovery: DaemonRecoveryState = { startDeadline: 0 }
+  void startLocalDaemon(config, recovery)
   applyHindsight(ctx)
+  if (shouldAutostart(config)) {
+    ctx.effect(() => {
+      const timer = setInterval(
+        () => void startLocalDaemon(config, recovery),
+        DAEMON_RECOVERY_INTERVAL_MS,
+      )
+      timer.unref()
+      return () => clearInterval(timer)
+    })
+  }
 
   const exportConfig = resolveExportConfig(config.export)
   if (!exportConfig.enabled) return

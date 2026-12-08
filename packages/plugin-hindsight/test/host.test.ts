@@ -31,7 +31,7 @@ interface FakeContext {
   disposers: Array<() => void>
   on(name: string, listener: (payload: { status: string }) => void): void
   inject(): void
-  effect(execute: () => (() => void) | void): void
+  effect(execute: () => (() => void) | undefined): void
 }
 
 function fakeContext(): FakeContext {
@@ -76,6 +76,7 @@ afterEach(() => {
   else process.env.HINDSIGHT_CONFIG = originalConfig
   if (originalExportConfig === undefined) delete process.env.HINDSIGHT_EXPORT_CONFIG
   else process.env.HINDSIGHT_EXPORT_CONFIG = originalExportConfig
+  vi.useRealTimers()
   vi.unstubAllGlobals()
 })
 
@@ -209,6 +210,37 @@ describe('plugin-hindsight', () => {
     expect(fetchMock).toHaveBeenCalledTimes(1)
     expect(String(fetchMock.mock.calls[0]?.[0])).toBe('http://127.0.0.1:8888/health')
     expect(spawn).not.toHaveBeenCalled()
+  })
+
+  it('restarts a down managed daemon without racing a start already in flight', async () => {
+    process.env.HINDSIGHT_CONFIG = join(tmpdir(), 'hindsight-missing-config-test.json')
+    const fetchMock = vi.fn().mockRejectedValue(new Error('down'))
+    vi.stubGlobal('fetch', fetchMock)
+    vi.mocked(spawn).mockReturnValue({ on: vi.fn(), unref: vi.fn() } as never)
+    vi.useFakeTimers()
+    const ctx = fakeContext()
+    apply(ctx as never, {
+      serverMode: 'self-hosted',
+      apiUrl: 'http://127.0.0.1:8888',
+      autostart: true,
+    })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(spawn).toHaveBeenCalledTimes(1)
+    const options = vi.mocked(spawn).mock.calls[0]?.[2] as
+      | { env: Record<string, string> }
+      | undefined
+    expect(options?.env.HINDSIGHT_EMBED_DAEMON_STARTUP_TIMEOUT).toBe('900')
+
+    // While the spawned start may still be initializing, the timer must not race it.
+    await vi.advanceTimersByTimeAsync(5 * 60_000)
+    expect(spawn).toHaveBeenCalledTimes(1)
+
+    // After the start window, a still-down daemon gets another attempt.
+    await vi.advanceTimersByTimeAsync(16 * 60_000)
+    expect(spawn).toHaveBeenCalledTimes(2)
+
+    for (const dispose of ctx.disposers) dispose()
+    vi.useRealTimers()
   })
 
   it('registers no export trigger when the effective configuration disables it', () => {
