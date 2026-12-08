@@ -1,0 +1,16 @@
+{
+  "rule": "task-review",
+  "change": "fix-goal-decision-amendment",
+  "scope": "task",
+  "taskId": "c4c88d40f6aeaf56",
+  "digest": "7fd9faf9006f95cdada2cf40c03822ebe7652525063b84ff94413d27ffde0da3",
+  "worktreeDigest": "05ba5cf055d059ef59c0bd83b87946d37e267e2e667a990290b410f915596720",
+  "verdict": "PASS",
+  "findings": [],
+  "target": {
+    "provider": "spawn",
+    "model": "gpt-6.2-astra",
+    "reasoningEffort": "xhigh"
+  },
+  "time": "2026-12-08T11:45:32.676Z"
+}
