@@ -79,8 +79,10 @@ snapshot that named them is gone still excludes their old directories. A list re
 removal clears the snapshot before the next load) moves the cleared snapshot's paths into the same
 tombstone set, so the reset cannot forget a moved checkout either. A manual sweep resets through the
 same path. Reconciling every retained repository's registration also saves the paths it no longer
-lists, so a cross-repository move is closed before that repository's next list: the parent's size walk
-and its background deep read both apply every saved repository's tombstones.
+lists, comparing the fresh list with both its last-read target paths and its saved display snapshot
+(the snapshot can be the only record of a checkout registered after the target was enrolled), so a
+cross-repository move is closed before that repository's next list: the parent's size walk and its
+background deep read both apply every saved repository's tombstones.
 
 A request answers from the newest snapshot. When the snapshot is older than its interval (display 30 s,
 deep 5 min, missing = stale) the request also starts one background refresh and returns at once.
@@ -209,8 +211,9 @@ Client -> /sizes                   -> cached display paths, verified against a f
   is neither measured nor opened, a checkout moved into the parent between the reads is excluded from
   the parent walk, a directory the final listing marks prunable is never opened, another repository's
   vanished checkout nested in the parent is excluded by the size walk before that repository's next
-  list and by the parent's deep read after it, and a manual sweep resets the list without losing the
-  moved checkout's old path.
+  list and by the parent's deep read after it, another repository's checkout that only its display
+  snapshot records is remembered when its registration is reconciled, and a manual sweep resets the
+  list without losing the moved checkout's old path.
 - `sizes.test.ts`: two repositories do not serve or retire each other's measurement for one pathname.
 - `overview.test.ts`: a row without deep facts appears in the review category on the overview and in the
   list buckets.
