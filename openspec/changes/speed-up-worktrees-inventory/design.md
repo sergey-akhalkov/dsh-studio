@@ -86,7 +86,12 @@ background deep read both apply every saved repository's tombstones. A repositor
 panel read still gets its cache record, so reconciling its registration saves vanished paths there too.
 The deep refresh reconciles every retained repository's registration before its walk instead of reusing
 only the tombstones stored so far, so a cross-repository move is closed even when the next request is
-the parent's list.
+the parent's list. A changed reconciliation clears the cached size measurements whose walk bounds moved.
+Reconciliation keeps the `prunable` flag and treats those paths as excluded, and a failed registration
+read keeps its last known paths excluded too, so the parent's deep read skips them and stays
+`deep: false` until a read succeeds. The size walk records its last verified registration list in the
+repository record, so a path that disappears before any snapshot or reconciliation names it — and a
+path first seen prunable — stays excluded from later measurements.
 
 A request answers from the newest snapshot. When the snapshot is older than its interval (display 30 s,
 deep 5 min, missing = stale) the request also starts one background refresh and returns at once.
@@ -167,8 +172,12 @@ Client -> /sizes                   -> cached display paths, verified against a f
   tombstones, and its background deep read reconciles the other registrations before its walk and
   excludes them too, so neither a path that disappears between the request's reads, one the current
   snapshot no longer names, nor another repository's moved checkout is measured or descended into. The
-  deep refresh excludes the same paths from its walks, and a checkout containing one is not read at all
-  and keeps `deep: false`. `measureCheckout` keeps its own no-symlink, single-owner rules.
+  size walk also records its last verified registration list, so a path that vanishes before any
+  snapshot or reconciliation names it stays excluded from later measurements; reconciliation keeps the
+  `prunable` flag, keeps a failed registration read's last known paths excluded, and drops cached
+  measurements when the registration changed. The deep refresh excludes the same paths from its walks,
+  and a checkout containing one is not read at all and keeps `deep: false`. `measureCheckout` keeps its
+  own no-symlink, single-owner rules.
 - Isolation: size measurements are cached per repository common directory, so a pathname another
   repository measured neither serves nor retires them.
 - Data loss: the only loss path in this plugin is `git worktree remove`. No removal decision reads the
@@ -220,7 +229,9 @@ Client -> /sizes                   -> cached display paths, verified against a f
   snapshot records is remembered when its registration is reconciled, an enrolled repository whose list
   was never opened still records its moved checkout, the parent's deep read reconciles the other
   repositories before its walk, and a manual sweep resets the list without losing the moved checkout's
-  old path.
+  old path; the size walk remembers its last verified list across two measurements for a registered and
+  a prunable path, a background registration change drops the stale measurement, and another
+  repository's prunable or unreadable registration is excluded from the parent deep read.
 - `sizes.test.ts`: two repositories do not serve or retire each other's measurement for one pathname.
 - `overview.test.ts`: a row without deep facts appears in the review category on the overview and in the
   list buckets.
