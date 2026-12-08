@@ -3003,6 +3003,131 @@ describe('cached inventory and focused reads', { timeout: 240_000 }, () => {
     }
   })
 
+  it('records a vanished path for an enrolled repository without a list read', async () => {
+    const container = await mkdtemp(join(tmpdir(), 'worktrees-sizes-enrolled-'))
+    temporary.push(container)
+    const root = join(container, 'repo')
+    await initRepo(root)
+    // B, inside A, is enrolled but its list is never opened.
+    const bRoot = join(root, 'packages', 'nested')
+    await mkdir(bRoot, { recursive: true })
+    await initRepo(bRoot)
+    const lane = join(root, 'b-enrolled')
+    const moved = join(container, 'b-enrolled-now')
+    const host = hostFor({ root }, CONFIG, {
+      readRepository: async (workspace, depth, seen, previousPaths) =>
+        readRepository(workspace, {
+          readDepth: depth,
+          ...(seen === undefined
+            ? {}
+            : {
+                expectCommonDir: seen.commonDir,
+                ...(seen.commonId === undefined ? {} : { expectCommonId: seen.commonId }),
+              }),
+          ...(previousPaths === undefined ? {} : { excludeWalkPaths: previousPaths }),
+        }),
+    })
+    const opensOf = (path: string): number =>
+      vi.mocked(opendir).mock.calls.filter(([opened]) => samePathList([String(opened)], path))
+        .length
+    try {
+      const routes = createWorktreeRoutes(host.routes)
+      await host.enroll(bRoot)
+
+      // The checkout appears after the enrollment; the first size scan learns
+      // its registration and skips its directory.
+      git(bRoot, ['worktree', 'add', '-q', '-b', 'lane-enrolled', lane])
+      await writeFile(join(lane, 'lane.txt'), 'lane\n', 'utf8')
+      const baseline = (await (
+        await post(routes, WORKTREE_SIZES_ROUTE, { session: 's1', rescan: true })
+      ).json()) as {
+        sizes: ReadonlyArray<{ readonly path: string; readonly size: { readonly bytes: number } }>
+      }
+      const before = baseline.sizes.find((entry) => samePathList([entry.path], root))
+      expect(before?.size.bytes).toBeGreaterThan(0)
+
+      // It moves away and leaves an ordinary directory behind.
+      git(bRoot, ['worktree', 'move', lane, moved])
+      await mkdir(lane, { recursive: true })
+      await writeFile(join(lane, 'old.txt'), 'x'.repeat(1_592), 'utf8')
+
+      vi.mocked(opendir).mockClear()
+      const sized = await post(routes, WORKTREE_SIZES_ROUTE, { session: 's1', rescan: true })
+      expect(sized.status).toBe(200)
+      const sizes = (await sized.json()) as {
+        sizes: ReadonlyArray<{ readonly path: string; readonly size: { readonly bytes: number } }>
+      }
+      const after = sizes.sizes.find((entry) => samePathList([entry.path], root))
+      expect(opensOf(lane)).toBe(0)
+      expect(after?.size.bytes).toBe(before?.size.bytes)
+    } finally {
+      host.dispose()
+    }
+  })
+
+  it('reconciles another repository before the parent deep read', async () => {
+    const container = await mkdtemp(join(tmpdir(), 'worktrees-sizes-deep-reconcile-'))
+    temporary.push(container)
+    const root = join(container, 'repo')
+    await initRepo(root)
+    const bRoot = join(root, 'packages', 'nested')
+    await mkdir(bRoot, { recursive: true })
+    await initRepo(bRoot)
+    const lane = join(root, 'b-deep-lane')
+    git(bRoot, ['worktree', 'add', '-q', '-b', 'lane-deep', lane])
+    await writeFile(join(lane, 'lane.txt'), 'lane\n', 'utf8')
+    const moved = join(container, 'b-deep-lane-now')
+    let instant = Date.now()
+    const host = hostFor({ root }, CONFIG, {
+      now: () => instant,
+      readRepository: async (workspace, depth, seen, previousPaths) =>
+        readRepository(workspace, {
+          readDepth: depth,
+          ...(seen === undefined
+            ? {}
+            : {
+                expectCommonDir: seen.commonDir,
+                ...(seen.commonId === undefined ? {} : { expectCommonId: seen.commonId }),
+              }),
+          ...(previousPaths === undefined ? {} : { excludeWalkPaths: previousPaths }),
+        }),
+    })
+    const opensOf = (path: string): number =>
+      vi.mocked(opendir).mock.calls.filter(([opened]) => samePathList([String(opened)], path))
+        .length
+    try {
+      const routes = createWorktreeRoutes(host.routes)
+      const list = async (session: string): Promise<ListPayload> =>
+        (await (await get(routes, WORKTREES_ROUTE, { session })).json()) as ListPayload
+      await host.identify(bRoot)
+      await list('s1')
+      await list('s2')
+      while ((await list('s1')).cache.deepAt === null || (await list('s2')).cache.deepAt === null) {
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      }
+
+      // B moves its nested checkout; the next request is A's list alone.
+      git(bRoot, ['worktree', 'move', lane, moved])
+      await mkdir(lane, { recursive: true })
+      await writeFile(join(lane, 'old.txt'), 'x'.repeat(1_592), 'utf8')
+      const beforeDeep = (await list('s1')).cache.deepAt
+      instant += 300_000
+      vi.mocked(opendir).mockClear()
+      await list('s1')
+      for (;;) {
+        const polled = await list('s1')
+        if (polled.cache.deepAt !== beforeDeep) break
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      }
+      const settled = await list('s1')
+      const parent = settled.worktrees.find((row) => samePathList([row.path], root))
+      expect(opensOf(lane)).toBe(0)
+      expect(parent?.deep).toBe(false)
+    } finally {
+      host.dispose()
+    }
+  })
+
   it('reads only the requested checkout on the review and removal routes', async () => {
     const { root, lane } = await confirmableLane('worktrees-focused-reads-')
     const neighbor = join(dirname(lane), 'lane-neighbor')

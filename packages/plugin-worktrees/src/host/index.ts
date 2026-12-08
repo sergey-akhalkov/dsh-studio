@@ -328,16 +328,18 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
         // save it so the parent walks of every repository it was nested in keep
         // excluding its old directory. Both the target's last-read paths and the
         // saved display snapshot are compared: a target can be enrolled before a
-        // checkout appears, and its display snapshot may be the only record.
-        const entry = inventories.get(target.identity.commonDir)
-        if (entry !== undefined) {
-          const saved = [
-            ...target.checkouts,
-            ...(entry.display?.facts.worktrees.map((facts) => facts.checkout.path) ?? []),
-          ]
-          for (const path of saved) {
-            if (!paths.some((other) => samePath(other, path))) entry.vanished.add(path)
-          }
+        // checkout appears, and its display snapshot may be the only record. The
+        // record is created here so an enrolled repository without a list read
+        // still keeps its vanished paths.
+        const entry =
+          inventories.get(target.identity.commonDir) ??
+          inventoryEntryFor(target.identity.commonDir, target.commonId)
+        const saved = [
+          ...target.checkouts,
+          ...(entry.display?.facts.worktrees.map((facts) => facts.checkout.path) ?? []),
+        ]
+        for (const path of saved) {
+          if (!paths.some((other) => samePath(other, path))) entry.vanished.add(path)
         }
         if (target.checkouts.join('\u0000') !== paths.join('\u0000')) {
           target.checkouts = paths
@@ -552,9 +554,11 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
         // A display refresh can publish a newer registration while the identity
         // check runs. A path from either snapshot, or a tombstone the cache kept
         // when an earlier list replacement dropped it, is reconciled against the
-        // fresh registration before the walk. Another saved repository's
-        // tombstones travel too: its checkout may have moved away from inside
-        // one of this repository's checkouts.
+        // fresh registration before the walk. Reconcile the other retained
+        // repositories first: a nested checkout of another repository may have
+        // moved since that repository's last list, and its old directory must
+        // not be walked here either.
+        await refreshKnownCheckouts()
         const latestPaths = entry.display?.facts.worktrees.map((facts) => facts.checkout.path) ?? []
         const foreignVanished = [...inventories.values()]
           .filter((other) => other !== entry)
