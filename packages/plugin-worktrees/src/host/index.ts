@@ -122,6 +122,12 @@ interface InventoryEntry {
   readonly commonId?: string
   display?: InventorySnapshot
   deep?: InventorySnapshot
+  /**
+   * List-snapshot paths a replacement dropped. Their old directories may still
+   * hold unrelated content, so both walks exclude them until a registration
+   * lists the path again or the repository cache retires.
+   */
+  readonly vanished: Set<string>
   displayRefresh?: Promise<void>
   deepRefresh?: Promise<void>
 }
@@ -390,6 +396,7 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
     const created: InventoryEntry = {
       commonDir,
       ...(commonId === undefined ? {} : { commonId }),
+      vanished: new Set<string>(),
     }
     inventories.set(commonDir, created)
     return created
@@ -457,13 +464,35 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
     return facts
   }
 
+  /**
+   * Retain the list-snapshot paths a replacement drops. The deep refresh and the
+   * size walk can run after the list that named them is gone, so the cache keeps
+   * the tombstones instead of relying on the snapshot that is currently served.
+   */
+  const rememberVanishedListPaths = (entry: InventoryEntry, next: RepositoryFacts): void => {
+    const registered = next.worktrees.filter((facts) => facts.checkout.prunable === undefined)
+    for (const facts of entry.display?.facts.worktrees ?? []) {
+      const path = facts.checkout.path
+      if (!registered.some((other) => samePath(other.checkout.path, path))) entry.vanished.add(path)
+    }
+    // A path the new list registers again is a working tree, not a tombstone.
+    for (const facts of registered) {
+      for (const known of entry.vanished) {
+        if (samePath(known, facts.checkout.path)) entry.vanished.delete(known)
+      }
+    }
+  }
+
   /** Load (or join) the display snapshot; a failure is the caller's to report. */
   const loadDisplay = (workspace: string, entry: InventoryEntry): Promise<void> => {
     if (entry.displayRefresh !== undefined) return entry.displayRefresh
     const refresh = (async () => {
       try {
         const facts = await readSnapshot(workspace, entry, 'display')
-        if (inventories.get(entry.commonDir) === entry) entry.display = { facts, at: now() }
+        if (inventories.get(entry.commonDir) === entry) {
+          rememberVanishedListPaths(entry, facts)
+          entry.display = { facts, at: now() }
+        }
       } finally {
         entry.displayRefresh = undefined
       }
@@ -497,11 +526,15 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
           throw new Error('the repository identity changed during the deep inventory refresh')
         }
         // A display refresh can publish a newer registration while the identity
-        // check runs. A path from either snapshot that the fresh registration no
-        // longer lists is a vanished subtree: reconciling both sets keeps the
-        // exclusion independent of which snapshot wins that race.
+        // check runs. A path from either snapshot, or a tombstone the cache kept
+        // when an earlier list replacement dropped it, is reconciled against the
+        // fresh registration before the walk.
         const latestPaths = entry.display?.facts.worktrees.map((facts) => facts.checkout.path) ?? []
-        const facts = await readSnapshot(workspace, entry, 'full', [...knownPaths, ...latestPaths])
+        const facts = await readSnapshot(workspace, entry, 'full', [
+          ...knownPaths,
+          ...latestPaths,
+          ...entry.vanished,
+        ])
         if (inventories.get(entry.commonDir) === entry) {
           entry.deep = { facts: withoutPrunable(facts), at: now() }
         }
@@ -857,26 +890,17 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
         throw new Error('the workspace no longer resolves to its enrolled repository')
       }
       const display = await displaySnapshot(target.identity.primary, entry)
-      // A fresh registration read owns membership: a moved checkout is dropped
-      // before any walk, and a prunable entry owns no working tree.
-      const registered = (await readRegistration(target.identity.primary)).filter(
-        (checkout) => checkout.prunable === undefined,
-      )
-      const isRegistered = (facts: WorktreeFacts): boolean =>
-        registered.some((checkout) => samePath(checkout.path, facts.checkout.path))
-      const checkouts = display.facts.worktrees
-        .filter(isRegistered)
-        .map((facts) => ({ path: facts.checkout.path }))
-      // A display row the fresh registration no longer lists names a vanished
-      // checkout: its old directory may now hold unrelated content, so a parent
-      // walk stops there instead of descending into it.
-      const vanished = display.facts.worktrees
-        .filter((facts) => !isRegistered(facts))
-        .map((facts) => facts.checkout.path)
       // Current registrations own the exclusions. A changed set invalidates this
       // repository's earlier measurements because a parent scan may have skipped
       // a subtree that is now ordinary files, or counted a checkout that moved.
       if (await refreshKnownCheckouts()) sizes.clearScope(target.identity.commonDir)
+      // The last verified registration read owns membership immediately before
+      // the walk: refreshKnownCheckouts has already re-read this repository, so a
+      // path that disappeared since the snapshot is neither measured nor
+      // descended into from a parent.
+      const registered = (await readRegistration(target.identity.primary)).filter(
+        (checkout) => checkout.prunable === undefined,
+      )
       // The registration read is asynchronous: re-prove the identity right
       // before the walk, so a replacement cannot be measured under the old id.
       const current = await options.readIdentity(target.identity.primary)
@@ -889,6 +913,24 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
       ) {
         throw new Error('the workspace now resolves to another repository')
       }
+      const isRegistered = (facts: WorktreeFacts): boolean =>
+        registered.some((checkout) => samePath(checkout.path, facts.checkout.path))
+      const checkouts = display.facts.worktrees
+        .filter(isRegistered)
+        .map((facts) => ({ path: facts.checkout.path }))
+      // A display row the fresh registration no longer lists names a vanished
+      // checkout: its old directory may now hold unrelated content, so a parent
+      // walk stops there instead of descending into it. A tombstone an earlier
+      // list replacement retained stays excluded until a registration lists that
+      // path again.
+      const vanished = [
+        ...display.facts.worktrees
+          .filter((facts) => !isRegistered(facts))
+          .map((facts) => facts.checkout.path),
+        ...[...entry.vanished].filter(
+          (path) => !registered.some((checkout) => samePath(checkout.path, path)),
+        ),
+      ]
       const measured = await measureWorkspace(checkouts, sizes, {
         now,
         scope: target.identity.commonDir,
