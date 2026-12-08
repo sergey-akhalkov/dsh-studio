@@ -61,6 +61,21 @@ The `work_checkpoint` tool SHALL merge a trusted host assumption for a pending a
 - **WHEN** one turn records an answer and a later turn needs a fresh decision but only the earlier receipt exists
 - **THEN** the supervisor recognizes historical settlement of the original ask and the earlier receipt does not authorize the new decision
 
+#### Scenario: A replaced plan keeps the first amendment
+
+- **WHEN** a checkpoint accepted a cross-turn amendment and a later checkpoint in the same turn replaces the turn file without decisions
+- **THEN** the accepted answer still settles the historical wait and a later turn cannot submit it again as fresh authority
+
+#### Scenario: An answer to a superseded call is refused
+
+- **WHEN** a confirmed re-ask replaced an earlier ask call and a later checkpoint names that predecessor
+- **THEN** the amendment is refused and only the current replacement call may record the decision
+
+#### Scenario: A later-turn amendment needs an active goal
+
+- **WHEN** a checkpoint names an answer received in an earlier turn while no goal is active
+- **THEN** the entry is refused and no decision is recorded
+
 #### Scenario: Inadmissible ask is not merged
 
 - **WHEN** a pending ask has no reversible default, an inadmissible resource, or no authenticated host assumption
@@ -102,8 +117,24 @@ When an outstanding human answer is provably revoked, superseded, or outside the
 #### Scenario: Objective edit invalidates an outstanding answer
 
 - **WHEN** the owner changes the objective after the reply and before its first amendment, including changing it back to its original text
-- **THEN** the old choice cannot authorize a checkpoint in the new epoch and the supervisor retires the old amendment request with a visible reason
+- **THEN** the old choice cannot authorize a checkpoint in the new epoch, even when only the live `goal/changed` path observed the edit and revert, and the supervisor retires the old amendment request with a visible reason
 - **AND** a qualifying plan for the new objective can continue without recording the stale answer
+
+#### Scenario: A revoked answer with a skipped sibling keeps the sibling held
+
+- **WHEN** a multi-question call answered one question and skipped another, and a later direct message revokes the answered one
+- **THEN** the hold remains for the skipped question and no resume occurs until a fresh decision or replacement ask settles it
+
+#### Scenario: A pre-write revocation retires with an independent plan
+
+- **WHEN** a direct message revokes the reply before any checkpoint recorded it and a fresh independent `continue` plan qualifies
+- **THEN** the historical amendment wait ends and the goal resumes once
+- **AND** a dependent plan written with no replacement decision keeps the hold for a fresh outcome
+
+#### Scenario: A failed dependent-plan write keeps the fresh-decision hold
+
+- **WHEN** the revocation arrives after a dependent plan was written and the model's next dependent plan write fails
+- **THEN** the last successful dependent plan keeps the hold and no resume occurs
 
 #### Scenario: Ordinary goal progress preserves the answer
 

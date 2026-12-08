@@ -808,22 +808,38 @@ export function taskReviewCoverage(workspace, change, rule, options = {}) {
     }
     return { ok: gaps.length === 0, gaps };
 }
+/** The fixed-length identity the host stores beside a bounded decision id. */
+function decisionKey(value) {
+    return createHash('sha256').update(value).digest('hex').slice(0, 32);
+}
+/** Whether a persisted decision names one complete ask call. */
+function namesAsk(decision, askCallId) {
+    return decision.askCallId === askCallId || decision.keyAsk === decisionKey(askCallId);
+}
+/** Whether a persisted decision names one complete question id. */
+function namesQuestion(decision, questionId) {
+    return decision.id === questionId || decision.keyId === decisionKey(questionId);
+}
 function persistedDecisions(record) {
     if (!Array.isArray(record.decisions))
         return [];
-    return record.decisions.flatMap((entry) => {
+    const keys = Array.isArray(record.decisionKeys) ? record.decisionKeys : [];
+    return record.decisions.flatMap((entry, index) => {
         if (!isRecord(entry))
             return [];
         if (typeof entry.id !== 'string' || typeof entry.askCallId !== 'string')
             return [];
         if (entry.kind !== 'answered' && entry.kind !== 'assumed')
             return [];
+        const key = keys[index];
         return [
             {
                 id: entry.id,
                 askCallId: entry.askCallId,
                 kind: entry.kind,
                 ...(typeof entry.reversible === 'boolean' ? { reversible: entry.reversible } : {}),
+                ...(isRecord(key) && typeof key.id === 'string' ? { keyId: key.id } : {}),
+                ...(isRecord(key) && typeof key.askCallId === 'string' ? { keyAsk: key.askCallId } : {}),
             },
         ];
     });
@@ -1310,8 +1326,10 @@ export function checkpointCloseIssue(input) {
     const answeredBy = (entries, reply) => {
         const ids = reply.questionIds ?? [];
         return answerCallsOf(reply.askCallId).some((call) => ids.length === 0
-            ? entries.some((entry) => entry.askCallId === call && entry.kind === 'answered')
-            : ids.every((questionId) => entries.some((entry) => entry.askCallId === call && entry.id === questionId && entry.kind === 'answered')));
+            ? entries.some((entry) => namesAsk(entry, call) && entry.kind === 'answered')
+            : ids.every((questionId) => entries.some((entry) => namesAsk(entry, call) &&
+                namesQuestion(entry, questionId) &&
+                entry.kind === 'answered')));
     };
     const recordedDigest = typeof record.digest === 'string' ? record.digest : undefined;
     const recomputedDigest = checkpointRecordDigest(record);
@@ -1460,9 +1478,9 @@ export function checkpointCloseIssue(input) {
         const covered = (reply) => {
             const ids = reply.questionIds ?? [];
             return answerCallsOf(reply.askCallId).some((call) => ids.length === 0
-                ? remedyDecisions.some((decision) => decision.askCallId === call)
-                : ids.every((questionId) => remedyDecisions.some((decision) => decision.askCallId === call &&
-                    decision.id === questionId &&
+                ? remedyDecisions.some((decision) => namesAsk(decision, call))
+                : ids.every((questionId) => remedyDecisions.some((decision) => namesAsk(decision, call) &&
+                    namesQuestion(decision, questionId) &&
                     decision.kind === 'answered')));
         };
         const uncovered = (input.questionReplies ?? []).find((reply) => !covered(reply));
@@ -1470,7 +1488,7 @@ export function checkpointCloseIssue(input) {
             return `an answer to ask ${uncovered.askCallId} has no authenticated amendment; record one before the close`;
         }
         // The newest answered entry wins when a re-ask superseded the earlier call.
-        const matches = remedyDecisions.filter((entry) => entry.id === id || entry.askCallId === id);
+        const matches = remedyDecisions.filter((entry) => namesQuestion(entry, id) || namesAsk(entry, id));
         let matched;
         for (const entry of matches) {
             if (entry.kind === 'answered')
@@ -1479,7 +1497,7 @@ export function checkpointCloseIssue(input) {
         if (matched === undefined)
             matched = matches[matches.length - 1];
         if (matched === undefined && Array.isArray(record.decisionKeys)) {
-            const wanted = createHash('sha256').update(id).digest('hex').slice(0, 32);
+            const wanted = decisionKey(id);
             const index = record.decisionKeys.findIndex((entry) => isRecord(entry) && (entry.id === wanted || entry.askCallId === wanted));
             if (index >= 0)
                 matched = remedyDecisions[index];

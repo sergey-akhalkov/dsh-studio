@@ -8443,6 +8443,13 @@ export function apply(ctx, config = {}) {
                 }
             };
             const replyEvidence = (() => {
+                let continuity;
+                try {
+                    continuity = ctx.get('goalContinuityStatus');
+                }
+                catch {
+                    continuity = undefined;
+                }
                 let events;
                 try {
                     events = payload.agent.session.snapshotEvents();
@@ -8586,12 +8593,20 @@ export function apply(ctx, config = {}) {
                             checkpointRecordDigest(record) === expected.digest &&
                             Array.isArray(record.decisions)) {
                             keys = new Set();
-                            for (const entry of record.decisions) {
+                            const decisionKeys = Array.isArray(record.decisionKeys) ? record.decisionKeys : [];
+                            for (const [position, entry] of record.decisions.entries()) {
                                 if (!isRecord(entry) || entry.kind !== 'answered')
                                     continue;
                                 if (typeof entry.askCallId !== 'string' || typeof entry.id !== 'string')
                                     continue;
                                 keys.add(`${entry.askCallId}\u0000${entry.id}`);
+                                // The fixed-length key still names a clipped ask or question id.
+                                const key = decisionKeys[position];
+                                if (isRecord(key) &&
+                                    typeof key.id === 'string' &&
+                                    typeof key.askCallId === 'string') {
+                                    keys.add(`${key.askCallId}\u0000${key.id}`);
+                                }
                             }
                         }
                     }
@@ -8602,17 +8617,37 @@ export function apply(ctx, config = {}) {
                     return keys;
                 };
                 /**
-                 * Whether one earlier turn's saved checkpoint already recorded this
-                 * reply. A successful call alone is not proof: the record must answer
-                 * the same ask and question, or the amendment is still required.
+                 * Whether any verified amendment between the answer and this close
+                 * recorded the reply: the answer turn's own checkpoint, a later turn's
+                 * accepted amendment, or the durable acceptance the goal host keeps
+                 * beside a replaced turn file.
                  */
                 const alreadySettled = (reply) => {
                     if (reply.turn === 0 || reply.turn === payload.turn)
                         return false;
-                    const keys = savedAnswerKeys(reply.turn);
-                    if (keys === undefined || reply.questionIds.length === 0)
+                    if (reply.questionIds.length === 0)
                         return false;
-                    return reply.questionIds.every((id) => keys.has(`${reply.askCallId}\u0000${id}`));
+                    const identity = (value) => createHash('sha256').update(value).digest('hex').slice(0, 32);
+                    if (reply.questionIds.every((id) => {
+                        try {
+                            return (continuity?.amendmentCoversFor?.(payload.agent, reply.askCallId, id) === true);
+                        }
+                        catch {
+                            return false;
+                        }
+                    })) {
+                        return true;
+                    }
+                    for (let turn = reply.turn; turn <= payload.turn; turn += 1) {
+                        const keys = savedAnswerKeys(turn);
+                        if (keys === undefined)
+                            continue;
+                        if (reply.questionIds.every((id) => keys.has(`${reply.askCallId}\u0000${id}`) ||
+                            keys.has(`${identity(reply.askCallId)}\u0000${identity(id)}`))) {
+                            return true;
+                        }
+                    }
+                    return false;
                 };
                 return {
                     ...(checkpointOrder === undefined ? {} : { checkpointOrder }),
