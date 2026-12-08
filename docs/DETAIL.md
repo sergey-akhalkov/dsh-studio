@@ -93,17 +93,19 @@ only the automatic sweep and leave the explicit manual path.
 The `sizes` route measures each checkout of one Host-issued workspace scope. Its checkout list comes
 from the workspace's cached display snapshot, and its walk roots and exclusions come from the one final
 Git listing the repository identity proof read; a path the registration no longer lists is dropped
-before the walk, a path an earlier list replacement or a reset after another removal dropped stays
-excluded, and every final-registration path is excluded from the parent walk so a checkout moved into it
-between the reads is counted once. The walk does not follow symlinks or junctions; it stops descending
-into another registered checkout root (that subtree belongs to its own workspace) and continues with the
-remaining files, and it stops at 20,000 files, 5 seconds, or an unreadable directory. A limit or read
-failure marks the measurement `partial` with the reason instead of reporting zero; a nested ownership
-boundary alone does not. Measurements are cached for two minutes and scoped to the repository, so a
-pathname another repository measured neither serves nor retires them; `Rescan sizes` bypasses a fresh
-cache, rescans every workspace listed in the overview (not only ones with an unknown total), and keeps
-the previous values on screen until the new ones replace them. The `list` and `overview` routes read the
-cache and never scan, so a workspace with no measurement shows `null` rather than `0`.
+before the walk, a path an earlier list replacement, a reset after another removal, or another saved
+repository's tombstone remembers stays excluded, every final-registration path is excluded from the
+parent walk so a checkout moved into it between the reads is counted once, and a path the final listing
+marks `prunable` is never a root and never opened from a parent. The walk does not follow symlinks or
+junctions; it stops descending into another registered checkout root (that subtree belongs to its own
+workspace) and continues with the remaining files, and it stops at 20,000 files, 5 seconds, or an
+unreadable directory. A limit or read failure marks the measurement `partial` with the reason instead of
+reporting zero; a nested ownership boundary alone does not. Measurements are cached for two minutes and
+scoped to the repository, so a pathname another repository measured neither serves nor retires them;
+`Rescan sizes` bypasses a fresh cache, rescans every workspace listed in the overview (not only ones
+with an unknown total), and keeps the previous values on screen until the new ones replace them. The
+`list` and `overview` routes read the cache and never scan, so a workspace with no measurement shows
+`null` rather than `0`.
 
 The `overview` route accepts only the current live session or a Host-issued workspace identifier, never
 a path. It maps each retained workspace to its primary checkout, dedupes by Git common directory, and

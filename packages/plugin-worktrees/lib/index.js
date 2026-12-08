@@ -673,12 +673,23 @@ export function createWorktreeHost(options) {
                 proof.checkouts = checkouts;
             });
             // A Host whose identity seam cannot hand back its listing keeps the
-            // separate final registration read.
-            const registered = proof.checkouts === undefined
-                ? (await readRegistration(target.identity.primary)).filter((checkout) => checkout.prunable === undefined)
-                : proof.checkouts
-                    .filter((checkout) => checkout.prunable === undefined)
-                    .map((checkout) => ({ path: checkout.path }));
+            // separate final registration read. The final listing's allowed roots and
+            // its prunable paths stay apart: a prunable registration is never measured,
+            // but its old directory may still exist and must never be walked.
+            let final;
+            if (proof.checkouts === undefined) {
+                final = await readRegistration(target.identity.primary);
+            }
+            else {
+                final = proof.checkouts.map((checkout) => ({
+                    path: checkout.path,
+                    ...(checkout.prunable === undefined ? {} : { prunable: checkout.prunable }),
+                }));
+            }
+            const registered = final.filter((checkout) => checkout.prunable === undefined);
+            const prunable = final
+                .filter((checkout) => checkout.prunable !== undefined)
+                .map((checkout) => checkout.path);
             const currentId = await filesystemId(current.commonDir);
             if (current.commonDir !== target.identity.commonDir ||
                 target.commonId === undefined ||
@@ -701,6 +712,11 @@ export function createWorktreeHost(options) {
                     .map((facts) => facts.checkout.path),
                 ...[...entry.vanished].filter((path) => !registered.some((checkout) => samePath(checkout.path, path))),
             ];
+            // A checkout of another saved repository nested inside this parent may
+            // have moved away; only that repository's cache remembers where it was.
+            const foreignVanished = [...inventories.values()]
+                .filter((other) => other !== entry)
+                .flatMap((other) => [...other.vanished]);
             const measured = await measureWorkspace(checkouts, sizes, {
                 now,
                 scope: target.identity.commonDir,
@@ -708,10 +724,14 @@ export function createWorktreeHost(options) {
                 extraRoots: [
                     ...knownCheckouts,
                     ...vanished,
+                    ...foreignVanished,
                     // Every final-registration path is another checkout's root: one that
                     // moved into this parent after knownCheckouts was read must not be
                     // counted twice.
                     ...registered.map((checkout) => checkout.path),
+                    // A prunable registration owns no working tree, but the directory its
+                    // old path names may still hold unrelated content.
+                    ...prunable,
                 ],
             });
             const result = new Map();
