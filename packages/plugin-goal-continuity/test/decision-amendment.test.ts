@@ -145,6 +145,33 @@ describe('late decision amendment', () => {
     expect(withholding(harness)).toBeUndefined()
   })
 
+  it('settles a first amendment at turn 2 and does not demand it at a done close', async () => {
+    const { harness, goal, callId } = await openAnswer()
+    turnStart(harness, 2)
+    goalMessage(harness, goal, 2)
+    const amended = await harness.executeCheckpoint(decisionPlan([decision(callId)]), { turn: 2 })
+    expect(amended.text).toContain('decisions: 1')
+    turnEnd(harness, COMPLETED, 2)
+    harness.emitStatus('idle')
+    await harness.flush()
+    expect(withholding(harness)).toBeUndefined()
+    expect(countCalls(harness, 'resume')).toBe(1)
+    // The done close at turn 3 must not re-demand an amendment for the same answer.
+    const stopsBefore = amendmentStops(harness)
+    turnStart(harness, 3)
+    goalMessage(harness, goal, 3)
+    await harness.executeCheckpoint(
+      { outcome: 'done', verified: ['finished'], next: 'report' },
+      { turn: 3 },
+    )
+    turnEnd(harness, COMPLETED, 3)
+    harness.emitStatus('idle')
+    await harness.flush()
+    expect(amendmentStops(harness)).toBe(stopsBefore)
+    expect(withholding(harness)).toMatchObject({ reason: 'done' })
+    expect(countCalls(harness, 'resume')).toBe(1)
+  })
+
   it('records a structured late reply received in the previous turn', async () => {
     const harness = createHarness()
     const goal = setGoal(harness, { activation: 'disarmed' })
@@ -261,9 +288,7 @@ describe('late decision amendment', () => {
     await harness.flush()
     expect(countCalls(harness, 'resume')).toBe(0)
     expect(withholding(harness)).toMatchObject({ reason: 'user_decision' })
-    expect(JSON.stringify(withholding(harness))).toContain(
-      'user decision with no authenticated outcome',
-    )
+    expect(JSON.stringify(withholding(harness))).toContain('record a fresh decision')
   })
 
   it('preserves a higher-priority done hold while retiring the stale answer', async () => {
