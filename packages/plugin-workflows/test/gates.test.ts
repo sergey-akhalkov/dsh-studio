@@ -1026,10 +1026,9 @@ describe('pre-execute intake gate', () => {
   it('keeps the dispatch attempt count across the close and stops at the bound', async () => {
     const workspace = await tempWorkspace()
     const definition = intakeDefinition()
-    const controller = new AbortController()
-    controller.abort()
     const owned = new OwnedCalls()
     const agent = new FakeAgent()
+    let dispatches = 0
     let run = createRun({
       definition: 'change-intake',
       trigger: 'tool.pre-execute',
@@ -1055,12 +1054,12 @@ describe('pre-execute intake gate', () => {
         step,
         runner: {
           async call() {
-            throw new Error('the turn stopped before the dispatch')
+            dispatches += 1
+            return { ok: false, notStarted: true, error: 'the host refused the call before it ran' }
           },
         },
         owned,
         evidenceContext: evidenceContextFor(),
-        signal: controller.signal,
       })
       // The close gate steers the step but never rewrites the dispatch count.
       const outcome = evaluateTurnClose({
@@ -1078,24 +1077,27 @@ describe('pre-execute intake gate', () => {
       expect(current?.attempts).toBe(refusal)
       expect(current?.steers).toBe(refusal)
     }
+    expect(dispatches).toBe(3)
     // The third refusal's count survives the store: the close gate never
     // rewrites the engine's own dispatch attempts.
     await writeRun(workspace, run, gateAuth())
     const stored = await readAuthenticatedRun(workspace, run.id, gateAuth())
     if (stored === undefined) throw new Error('the stored intake run is missing')
     expect(stored.steps.find((entry) => entry.id === 'create-change')?.attempts).toBe(3)
-    // The fourth close goes through the handler on the re-read run. It steers
-    // the bounded step but keeps the counter and the agent's own call as the
-    // remedy.
+    // The fourth close is the same turn: the budget is spent, so it records the
+    // one allowed VIOLATION, dispatches nothing, and keeps the counter and the
+    // agent's own call as the remedy.
     const fourth = evaluateTurnClose({
       run: stored,
       definition,
       agent,
       evidenceContext: evidenceContextFor(),
-      turn: 2,
+      turn: 1,
       maxBlocks: 3,
       installedLegacy: installed,
     })
+    expect(fourth.kind).toBe('violation')
+    expect(dispatches).toBe(3)
     await writeRun(workspace, fourth.run, gateAuth())
     const afterFourth = await readAuthenticatedRun(workspace, run.id, gateAuth())
     if (afterFourth === undefined) throw new Error('the stored intake run disappeared')
@@ -1104,9 +1106,8 @@ describe('pre-execute intake gate', () => {
     expect(await evaluateIntakeGate(gateInput(workspace, storedRuns, []))).toMatchObject({
       kind: 'allow',
     })
-    // The next close stops dispatching and leaves the agent's own call as the
+    // The next advance stops dispatching and leaves the agent's own call as the
     // remedy named on the step.
-    let dispatches = 0
     const bounded = await advanceIntake({
       run: afterFourth,
       definition,
@@ -1122,7 +1123,7 @@ describe('pre-execute intake gate', () => {
         },
       },
     })
-    expect(dispatches).toBe(0)
+    expect(dispatches).toBe(3)
     const boundedStep = bounded.run.steps.find((entry) => entry.id === 'create-change')
     expect(boundedStep?.state).toBe('open')
     expect(boundedStep?.attempts).toBe(3)
