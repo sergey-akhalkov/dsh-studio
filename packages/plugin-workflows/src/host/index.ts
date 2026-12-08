@@ -10122,7 +10122,12 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
           lastDirectMessageSeq?: number
           replies: Array<{ askCallId: string; order: number; questionIds: readonly string[] }>
         } => {
-          let continuity: { amendmentCoversFor?: (...args: unknown[]) => unknown } | undefined
+          let continuity:
+            | {
+                amendmentCoversFor?: (...args: unknown[]) => unknown
+                amendmentJournalStateFor?: (agent: unknown) => unknown
+              }
+            | undefined
           try {
             continuity = ctx.get('goalContinuityStatus') as typeof continuity
           } catch {
@@ -10144,7 +10149,10 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
             turn: number
           }> = []
           /** The last successful checkpoint in each turn: its call and optional digest. */
-          const lastCheckpointByTurn = new Map<number, { callId: string; digest?: string }>()
+          const lastCheckpointByTurn = new Map<
+            number,
+            { callId: string; digest?: string; order: number }
+          >()
           let turn = 0
           let checkpointOrder: number | undefined
           let lastDirectMessageSeq: number | undefined
@@ -10236,6 +10244,7 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
                 lastCheckpointByTurn.set(turn, {
                   callId,
                   ...(digest === undefined ? {} : { digest }),
+                  order: index,
                 })
                 continue
               }
@@ -10273,14 +10282,20 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
           }
           /**
            * The answered (ask, question) keys one saved turn checkpoint records,
-           * bound to the call the journal observed writing that turn's checkpoint.
+           * bound to the call the journal observed writing that turn's checkpoint
+           * and to its event order so an earlier write cannot settle a later answer.
            */
-          const savedAnswersByTurn = new Map<number, Set<string> | undefined>()
-          const savedAnswerKeys = (checkpointTurn: number): Set<string> | undefined => {
+          const savedAnswersByTurn = new Map<
+            number,
+            { readonly keys: Set<string>; readonly order: number } | undefined
+          >()
+          const savedAnswerKeys = (
+            checkpointTurn: number,
+          ): { readonly keys: Set<string>; readonly order: number } | undefined => {
             if (savedAnswersByTurn.has(checkpointTurn)) {
               return savedAnswersByTurn.get(checkpointTurn)
             }
-            let keys: Set<string> | undefined
+            let saved: { readonly keys: Set<string>; readonly order: number } | undefined
             try {
               const record = readCheckpointRecord(
                 workspace,
@@ -10298,7 +10313,7 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
                 checkpointRecordDigest(record) === expected.digest &&
                 Array.isArray(record.decisions)
               ) {
-                keys = new Set<string>()
+                const keys = new Set<string>()
                 const decisionKeys = Array.isArray(record.decisionKeys) ? record.decisionKeys : []
                 for (const [position, entry] of record.decisions.entries()) {
                   if (!isRecord(entry) || entry.kind !== 'answered') continue
@@ -10314,12 +10329,13 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
                     keys.add(`${key.askCallId}\u0000${key.id}`)
                   }
                 }
+                saved = { keys, order: expected.order }
               }
             } catch {
-              keys = undefined
+              saved = undefined
             }
-            savedAnswersByTurn.set(checkpointTurn, keys)
-            return keys
+            savedAnswersByTurn.set(checkpointTurn, saved)
+            return saved
           }
           /**
            * Whether any verified amendment between the answer and this close
@@ -10335,6 +10351,15 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
           }): boolean => {
             if (reply.turn === 0 || reply.turn === payload.turn) return false
             if (reply.questionIds.length === 0) return false
+            // An unreadable acceptance journal is not an absent one: historical
+            // checkpoint receipts cannot close the question either.
+            try {
+              if (continuity?.amendmentJournalStateFor?.(payload.agent) === 'unreadable') {
+                return false
+              }
+            } catch {
+              return false
+            }
             const identity = (value: string): string =>
               createHash('sha256').update(value).digest('hex').slice(0, 32)
             if (
@@ -10351,13 +10376,14 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
               return true
             }
             for (let turn = reply.turn; turn <= payload.turn; turn += 1) {
-              const keys = savedAnswerKeys(turn)
-              if (keys === undefined) continue
+              const saved = savedAnswerKeys(turn)
+              // An earlier checkpoint cannot settle a later answer event.
+              if (saved === undefined || saved.order <= reply.order) continue
               if (
                 reply.questionIds.every(
                   (id) =>
-                    keys.has(`${reply.askCallId}\u0000${id}`) ||
-                    keys.has(`${identity(reply.askCallId)}\u0000${identity(id)}`),
+                    saved.keys.has(`${reply.askCallId}\u0000${id}`) ||
+                    saved.keys.has(`${identity(reply.askCallId)}\u0000${identity(id)}`),
                 )
               ) {
                 return true

@@ -303,6 +303,8 @@ function fakeHost(
     readonly amendmentCovers?: (askCallId: string, questionId: string) => boolean
     /** Whether the goal-continuity status still accepts an assumed decision. */
     readonly assumptionActive?: boolean
+    /** The accepted-amendment journal state the close carries. */
+    readonly amendmentJournalState?: 'ok' | 'missing' | 'unreadable'
   } = {},
 ): {
   readonly ctx: Record<string, unknown>
@@ -616,6 +618,9 @@ function fakeHost(
                   options.amendmentCovers?.(askCallId, questionId) === true,
               }),
           assumptionActiveFor: () => options.assumptionActive ?? true,
+          ...(options.amendmentJournalState === undefined
+            ? {}
+            : { amendmentJournalStateFor: () => options.amendmentJournalState }),
         }
       }
       if (name === 'userQuestions' && options.userQuestions === true) {
@@ -1538,9 +1543,13 @@ describe('retro fresh checkpoint', () => {
     process.env.DSH_WORKFLOWS_HOST_KEY = KEY
     const run = async (
       ownCheckpoint: 'none' | 'empty' | 'unsigned' | 'stale-digest' | 'matched',
+      later = false,
+      journalUnreadable = false,
     ): Promise<string> => {
       const workspace = await tempWorkspace()
-      const host = fakeHost(workspace)
+      const host = fakeHost(workspace, {
+        ...(journalUnreadable ? { amendmentJournalState: 'unreadable' as const } : {}),
+      })
       apply(host.ctx as never)
       await new Promise((resolve) => setTimeout(resolve, 100))
       const decisions = [{ id: 'current', askCallId: 'ask-current', kind: 'answered' }]
@@ -1632,6 +1641,22 @@ describe('retro fresh checkpoint', () => {
                   ]
                 : []),
             ]),
+        ...(later
+          ? [
+              {
+                type: 'user/message',
+                data: {
+                  source: { kind: 'user-question-reply', callId: 'ask-old' },
+                  content: [
+                    {
+                      type: 'text',
+                      text: JSON.stringify({ answers: [{ id: 'old', selected: ['b'] }] }),
+                    },
+                  ],
+                },
+              },
+            ]
+          : []),
         { type: 'turn/start', data: { turn: 2 } },
         { type: 'tool/call', data: { name: 'ask_user_question', callId: 'ask-current' } },
         answer('current', 'b'),
@@ -1754,6 +1779,9 @@ describe('retro fresh checkpoint', () => {
     expect(await run('stale-digest')).toContain('authenticated amendment')
     // Only the saved record's matching answered decision and digest settle it.
     expect(await run('matched')).not.toContain('authenticated amendment')
+    // A later answer to the same call is not settled by the earlier write.
+    expect(await run('matched', true)).toContain('authenticated amendment')
+    // An unreadable acceptance journal keeps the historical answer open too.    expect(await run('matched', false, true)).toContain('journal cannot be read')
   })
 
   it('does not re-demand an amendment a verified later turn accepted', async () => {

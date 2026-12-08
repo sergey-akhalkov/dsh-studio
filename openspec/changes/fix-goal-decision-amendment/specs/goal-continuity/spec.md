@@ -71,6 +71,16 @@ The `work_checkpoint` tool SHALL merge a trusted host assumption for a pending a
 - **WHEN** the checkpoint record fails to publish after the amendment was authenticated
 - **THEN** no acceptance is recorded, the dependent work stays withheld, and the same reply can be retried
 
+#### Scenario: An answer arriving during the write fails the call
+
+- **WHEN** the owner answers a question again while the checkpoint's plan is being written
+- **THEN** the call records no acceptance for either stale identity, fails with the retry remedy, and the journal keeps only the authenticated answer
+
+#### Scenario: A failed independent publish keeps the dependency
+
+- **WHEN** a dependent plan stands and a later independent plan fails its final publish without an authenticated decision
+- **THEN** the failed call replaces no last successful plan and the dependent hold stays
+
 #### Scenario: A failed repeat keeps the earlier confirmation
 
 - **WHEN** a checkpoint already recorded the answer successfully and a repeat write of the same answer fails to publish
@@ -78,13 +88,23 @@ The `work_checkpoint` tool SHALL merge a trusted host assumption for a pending a
 
 #### Scenario: An unreadable acceptance journal keeps the wait
 
-- **WHEN** the accepted-amendment journal exists but cannot be read
+- **WHEN** the accepted-amendment journal exists but cannot be read, including a damaged row or a non-array `entries` field
 - **THEN** the answer is not treated as settled even when a saved checkpoint carries it, the dependent work stays withheld, the close refuses, and a replay is refused until the journal recovers
+
+#### Scenario: A later turn records the next accepted answer
+
+- **WHEN** the journal already holds the per-turn bound of earlier accepted answers and a new turn accepts another
+- **THEN** the new acceptance is recorded and no earlier distinct answer is evicted
 
 #### Scenario: An answer to a superseded call is refused
 
 - **WHEN** a confirmed re-ask replaced an earlier ask call and a later checkpoint names that predecessor
 - **THEN** the amendment is refused and only the current replacement call may record the decision
+
+#### Scenario: The automatic merge applies the replacement check
+
+- **WHEN** a reply to the replaced call arrives in the current turn and the model supplies no decision
+- **THEN** the host merge adds no decision for the replaced call; only the current replacement call is eligible
 
 #### Scenario: A later-turn amendment needs an active goal
 
