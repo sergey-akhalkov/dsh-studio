@@ -1176,10 +1176,12 @@ log, and birth time for the panel; the flagged-file, submodule, ignored-file, an
 proof is the deferred deep read. A per-workspace cache answers `list` and `overview` from a display
 snapshot, refreshed in the background after 30 s, and a deep snapshot, refreshed after 5 min, so a
 row carries `deep: false` until the deep facts land; such a row is review-only and never safe,
-eligible, or confirmable. Every removal route verifies the path against a fresh registration read
-and reads its one candidate completely, so the cached list is only a hint. No plugin-owned registry
-is authoritative, so a checkout changed outside DSH is reflected on the next read. It never modifies
-the existing workflow or OpenSpec plugins.
+eligible, or confirmable. The deep refresh excludes the display snapshot's paths that its fresh
+registration no longer lists, and a checkout containing one keeps `deep: false` without being read.
+Every removal route verifies the path against a fresh registration read and reads its one candidate
+completely, so the cached list is only a hint. No plugin-owned registry is authoritative, so a
+checkout changed outside DSH is reflected on the next read. It never modifies the existing workflow or
+OpenSpec plugins.
 
 The short version is here; the exact configuration, protection matrix, report format, delete
 contract, size cache, and routes are in [DETAIL.md](DETAIL.md).
@@ -1192,13 +1194,15 @@ contract, size cache, and routes are in [DETAIL.md](DETAIL.md).
 | `minIdleMinutes` | `15`      | Coupling window after creation or last activity                |
 
 **Disk usage.** The scan takes its checkout list from the workspace's cached display snapshot,
-verifies each path against a fresh registration read, and drops a moved path before the walk. The
-Host measures each checkout without following symlinks or junctions. It stops descending into
-another registered checkout root (that subtree belongs to its own workspace) and continues with the
-remaining files; a file count, elapsed-time limit, or unreadable directory marks the scan partial
-with its reason and never reports it as zero. Nested ownership alone does not. The
-last value stays visible until `Rescan sizes` replaces it. Per-workspace totals sum linked checkouts
-only — the primary checkout has its own size and is never part of a reclaimable total.
+verifies each path against a fresh registration read, and drops a moved path before the walk. A path
+the fresh registration no longer lists — including one nested inside a checkout the scan still
+measures — is excluded from the parent walk, so its old directory is never opened. The Host measures
+each checkout without following symlinks or junctions. It stops descending into another registered
+checkout root (that subtree belongs to its own workspace) and continues with the remaining files; a
+file count, elapsed-time limit, or unreadable directory marks the scan partial with its reason and
+never reports it as zero. Nested ownership alone does not. The last value stays visible until
+`Rescan sizes` replaces it. Per-workspace totals sum linked checkouts only — the primary checkout has
+its own size and is never part of a reclaimable total.
 
 **Safe automatic removal.** A sweep removes a checkout only when every commit of its branch is
 reachable from the base branch (`main`, else the primary checkout's branch), the status read is

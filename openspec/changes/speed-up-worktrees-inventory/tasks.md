@@ -41,3 +41,7 @@
 
 - [x] 5.1 Update `docs/plugins.md` (Worktrees panel) and `docs/DETAIL.md` (routes table, read split, cache, removal planning): the list and overview read a cached snapshot, a row carries deep facts or not, the removal routes verify the registration and read one candidate, and the size scan verifies its roots; verify neither page claims the list reads every checkout's flagged state.
 - [x] 5.2 Run `pnpm build` and then `pnpm gen`, and commit the regenerated `packages/plugin-worktrees/lib/**` together with the refreshed vendored copy under `packages/setup/node_modules/@dsh-studio/plugin-worktrees/**`; verify `pnpm gen:check` and `git diff --exit-code` after the build show no drift.
+
+## 6. Post-merge review fixes
+
+- [ ] 6.1 Close the path-boundary findings of the merged review: a moved checkout nested inside a still-registered checkout is excluded from the parent size walk; the deep refresh matches the display snapshot paths against its fresh registration, excludes vanished subtrees, reads no checkout containing one, and keeps its row `deep: false`; a candidate that becomes prunable at the final registration read is refused before any file read in its old directory; a prunable registration is hidden from the cold list and a non-deep deep row never replaces the display row. Verify `git.test.ts`, `routes.test.ts`, and `host-index.test.ts` cover both probes, then run the task review.
