@@ -144,17 +144,23 @@ export function createWorktreeHost(options) {
         for (const target of targets.values()) {
             try {
                 const paths = await readCheckouts(target.identity.primary);
-                if (target.checkouts.join('\u0000') !== paths.join('\u0000')) {
-                    // A path the repository no longer registers may still exist on disk:
-                    // save it so the parent walks of every repository it was nested in keep
-                    // excluding its old directory before that repository's next list.
-                    const entry = inventories.get(target.identity.commonDir);
-                    if (entry !== undefined) {
-                        for (const path of target.checkouts) {
-                            if (!paths.some((other) => samePath(other, path)))
-                                entry.vanished.add(path);
-                        }
+                // A path the repository no longer registers may still exist on disk:
+                // save it so the parent walks of every repository it was nested in keep
+                // excluding its old directory. Both the target's last-read paths and the
+                // saved display snapshot are compared: a target can be enrolled before a
+                // checkout appears, and its display snapshot may be the only record.
+                const entry = inventories.get(target.identity.commonDir);
+                if (entry !== undefined) {
+                    const saved = [
+                        ...target.checkouts,
+                        ...(entry.display?.facts.worktrees.map((facts) => facts.checkout.path) ?? []),
+                    ];
+                    for (const path of saved) {
+                        if (!paths.some((other) => samePath(other, path)))
+                            entry.vanished.add(path);
                     }
+                }
+                if (target.checkouts.join('\u0000') !== paths.join('\u0000')) {
                     target.checkouts = paths;
                     changed = true;
                 }
