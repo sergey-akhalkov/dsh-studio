@@ -293,6 +293,8 @@ function fakeHost(
     readonly onToolAborted?: () => void
     /** Return one shell result whose sandbox runner failed before the command ran. */
     readonly toolSandboxFailureOnce?: boolean
+    /** Return one structured sandbox-unavailable tool error with no shell value. */
+    readonly toolSandboxUnavailableOnce?: boolean
     /** The current goal epoch the goal-continuity status exposes to the close. */
     readonly goalEpoch?: unknown
     /** Confirmed re-ask links the goal-continuity status exposes to the close. */
@@ -398,6 +400,7 @@ function fakeHost(
   if (options.toolExecute === true) {
     let abortedDuringExecute = false
     let sandboxFailed = false
+    let sandboxUnavailable = false
     tools.execute = async (input: {
       calls: ReadonlyArray<{ type: 'tool-call'; id: string; name: string; arguments: string }>
     }) => {
@@ -479,6 +482,28 @@ function fakeHost(
                 sandbox: { denied: false, runnerFailed: true },
                 stdout: { text: '', truncated: false },
                 stderr: { text: '', truncated: false },
+              },
+            },
+          })
+          continue
+        }
+        if (
+          !denied &&
+          call.name !== 'delegate' &&
+          options.toolSandboxUnavailableOnce === true &&
+          !sandboxUnavailable
+        ) {
+          // The native pwsh sandbox throws a structured error with no `value`:
+          // the command never ran.
+          sandboxUnavailable = true
+          results.push({
+            callId: call.id,
+            result: {
+              isError: true,
+              content: [{ type: 'text', text: 'Error: the sandbox is unavailable' }],
+              error: {
+                message: 'the sandbox is unavailable',
+                info: { name: 'SandboxUnavailableError', code: 'SANDBOX_UNAVAILABLE' },
               },
             },
           })
@@ -8792,6 +8817,36 @@ describe('intake dispatch recovery', () => {
     // The sandbox runner failed before the command ran and no stop arrived: the
     // live close keeps the step retryable with one attempt and no evidence
     // instead of closing it failed.
+    const first = await runs.readAuthenticatedRun(workspace, runId, auth)
+    expect(first?.status).toBe('running')
+    expect((await createChange())?.state).toBe('open')
+    expect((await createChange())?.attempts).toBe(1)
+    expect((await createChange())?.evidence).toBeUndefined()
+    expect(host.toolExecutions).toHaveLength(1)
+    // The next live close retries the command that never ran, exactly once.
+    await host.emit('agent/turn-stopping', { agent: host.agent, turn: 2 })
+    await waitFor(async () => (await createChange())?.state === 'done')
+    expect(host.toolExecutions).toHaveLength(2)
+    // No second dispatch after the retry completed.
+    await host.emit('agent/turn-stopping', { agent: host.agent, turn: 3 })
+    expect(host.toolExecutions).toHaveLength(2)
+    expect((await createChange())?.state).toBe('done')
+  })
+
+  it('keeps a structured sandbox-unavailable failure retryable instead of closing the step', async () => {
+    const { workspace, runs, auth, run } = await preparedIntake({ id: 'create-change' })
+    const host = fakeHost(workspace, { toolExecute: true, toolSandboxUnavailableOnce: true })
+    apply(host.ctx as never)
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    await runs.writeRun(workspace, run, auth)
+    const runId = run.id
+    const createChange = async () =>
+      (await runs.readAuthenticatedRun(workspace, runId, auth))?.steps.find(
+        (step) => step.id === 'create-change',
+      )
+    await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
+    // The native pwsh sandbox error carries only error.info.code with no shell
+    // value: it is the retryable not-started refusal, not a failed step.
     const first = await runs.readAuthenticatedRun(workspace, runId, auth)
     expect(first?.status).toBe('running')
     expect((await createChange())?.state).toBe('open')

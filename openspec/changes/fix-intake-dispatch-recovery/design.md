@@ -43,7 +43,8 @@ passes.
 
 - Host refusal before start on a live turn (the adapter reports that the call never dispatched):
   persist the step open with `attempts + 1`; the next close retries.
-- A sandbox runner failure before the command body ran is that same not-started refusal on a live
+- A sandbox runner failure before the command body ran (including the native structured
+  `SANDBOX_UNAVAILABLE` error with no shell value) is that same not-started refusal on a live
   turn: the step stays open with one more attempt and no evidence, and the next close retries.
 - User stop: persist nothing and steer nothing; the run keeps its last persisted state, per the
   existing turn-close contract. The next turn owns the obligation. A plain non-zero result the
@@ -62,8 +63,9 @@ The close handler passes the turn signal into `advanceIntake` and the adapter, s
 in D4 is possible. A stop that arrives after the result never reclassifies a confirmed non-zero exit,
 and the confirmed failure is persisted without the turn-stop fence so the next close cannot
 re-dispatch the command. Only a plain numeric non-zero exit is confirmed: the registry replaces a
-cancelled call's result with `ABORTED`, the sandbox runner reports a synthetic code when the command
-never ran, and a lost result carries no code at all, so none of them is read as a command failure.
+cancelled call's result with `ABORTED`, the sandbox reports a synthetic code or a structured
+`SANDBOX_UNAVAILABLE` error when the command never ran, and a lost result carries no code at all, so
+none of them is read as a command failure.
 
 ## Alternatives rejected
 
