@@ -73,20 +73,23 @@ this change.
   A journal-only, restored, or model-supplied answer the host did not observe arrive is refused. The
   duplicate-ask guard does not block the
   reply to the original call. A matching reply records `answered`, marks the assumption superseded,
-  and continues the same route; it is never both current and superseded. A reply to one ask revokes
-  only that ask's assumption and never advances the epoch: independent replies in one turn do not
-  revoke each other.
+  and continues the same route; it is never both current and superseded. A fresh reply to the
+  original open ask is merged in its turn even when no assumption record exists (a user-only review).
+  A reply to one ask revokes only that ask's assumption and never advances the epoch: independent
+  replies in one turn do not revoke each other.
 - **Read-path parity.** The supervisor's reads (`latestCheckpointPlan`, `receiptDecisionsFor`,
   `liveContinuationPlan`) apply the same turn, epoch, and revocation check as the write path. The
   workflows close check (`packages/plugin-workflows/src/host/parity.ts`) checks the epoch and the
   revocation for an `answered` decision as well as an `assumed` one, and accepts the newest call's
   answer when a re-ask superseded the earlier call; a recorded answer from an earlier turn does not
   release the lane on its own. A review or acceptance journal that exists but cannot be read is
-  never treated as absent: the hold stays and the close refuses until the record is readable. The
-  close re-checks every assumed decision in the saved checkpoint through the supervisor's own live
+  never treated as absent: the hold stays and the close refuses until the record is readable, and
+  the close carries the journal's read state separately from absence so a saved answered decision
+  cannot lift the hold while the accepted-amendment evidence is unreadable. The supervisor and the
+  close re-check every assumed decision in the saved checkpoint through the supervisor's own live
   eligibility, not only the one the bottleneck names, resolving a clipped ask id through the saved
   decision key. A current-format assumed decision needs its readable, authentic question review;
-  only a pre-v2 record's explicit legacy marker may keep a receipt-only fallback.
+  only the explicitly supported pre-v2 (version 1) record marker may keep a receipt-only fallback.
 - **One re-ask after a closed question.** When the original question is settled and its answer is no
   longer usable, the duplicate guard allows one fresh ask with a new call id; the new call supersedes
   the earlier call for that decision, the close and supervisor read the newest authenticated answer

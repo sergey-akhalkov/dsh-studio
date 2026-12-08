@@ -200,13 +200,15 @@ SHALL apply to a model-supplied `answered` decision in the `work_checkpoint` cal
 host merge. A reply event SHALL be merged in the turn it is received for a still-open ask; an answer
 already merged in an earlier turn is not carried, and the dependent lane waits for a new reply event.
 A decision recorded in an earlier turn SHALL NOT be reused by the supervisor's read path; only a new
-`user-question-reply` event received in the current turn is a fresh answer. The one exception is the
-first explicit later-turn amendment of an outstanding human reply: the checkpoint MAY record that
-exact reply in a later turn of the same epoch only when the host observed the reply event in the turn
-it arrived, the answer is not already recorded, and the epoch is unchanged. A journal-only, restored,
-or model-supplied answer the host did not observe arrive SHALL be refused. The supervisor and the
-close gate SHALL read the authenticated decisions persisted by the successful checkpoint record, not
-only the call arguments.
+`user-question-reply` event received in the current turn is a fresh answer. A fresh reply to the
+original open ask SHALL be merged in that turn even when its review recorded no assumption (for
+example a user-only question), under the same call, turn, and revocation checks. The one exception
+is the first explicit later-turn amendment of an outstanding human reply: the checkpoint MAY record
+that exact reply in a later turn of the same epoch only when the host observed the reply event in the
+turn it arrived, the answer is not already recorded, and the epoch is unchanged. A journal-only,
+restored, or model-supplied answer the host did not observe arrive SHALL be refused. The supervisor
+and the close gate SHALL read the authenticated decisions persisted by the successful checkpoint
+record, not only the call arguments.
 
 #### Scenario: Model-supplied assumed needs host trust
 
@@ -224,6 +226,13 @@ only the call arguments.
 - **WHEN** a checkpoint names a `user_decision` bottleneck whose pending ask has an authenticated host
   assumption and the model supplied no decision for it
 - **THEN** the record stores the assumption as an `assumed` decision and the digest covers it
+
+#### Scenario: Original open ask answer is merged
+
+- **WHEN** a checkpoint runs in the turn a human reply answers the original open ask and its review
+  recorded no assumption
+- **THEN** the answered decision is merged into the checkpoint under the same call, turn, and
+  revocation checks
 
 #### Scenario: Model entry wins
 
@@ -371,15 +380,17 @@ MUST NOT change.
 
 #### Scenario: Unreadable evidence keeps the hold
 
-- **WHEN** an assumed decision's question review, or an accepted-amendment journal, exists but cannot
-  be read
-- **THEN** the supervisor keeps the pending-decision hold and the close refuses the same checkpoint
+- **WHEN** an assumed decision's question review, or an accepted-amendment journal that authenticates
+  a saved answered decision, exists but cannot be read
+- **THEN** the supervisor keeps the hold and the close refuses the saved checkpoint even though it
+  carries the answer
 
 #### Scenario: A current-format assumed decision needs its review
 
-- **WHEN** a saved v2 checkpoint's assumed decision has no readable question-review record
+- **WHEN** a saved checkpoint's assumed decision has no readable question-review record
 - **THEN** the supervisor keeps the pending-decision hold and the close refuses
-- **AND** only a pre-v2 record's explicit legacy marker keeps the receipt-only fallback
+- **AND** only the explicitly supported pre-v2 (version 1) marker keeps the receipt-only fallback;
+  an unknown or missing version needs verified review evidence
 
 #### Scenario: Resumable plan stops nothing
 

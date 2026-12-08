@@ -331,9 +331,14 @@ export declare function checkpointCloseIssue(input: {
     /**
      * The goal supervisor's live re-check for one assumed ask. The full-identity
      * key resolves a clipped display id, and `legacy` is the saved record's
-     * explicit pre-v2 marker (only it may accept a missing review).
+     * supported pre-v2 (version 1) marker; unknown versions need review evidence.
      */
     readonly assumptionActive?: (askCallId: string, askCallIdKey: string | undefined, legacy: boolean) => boolean;
+    /**
+     * The accepted-amendment journal's read state. An unreadable journal keeps a
+     * dependent answered decision open even when the checkpoint carries the answer.
+     */
+    readonly amendmentJournalState?: 'ok' | 'missing' | 'unreadable';
     /** The current goal epoch; an assumed decision with a stale epoch does not pass. */
     readonly epoch?: CheckpointGoalEpoch;
     /**

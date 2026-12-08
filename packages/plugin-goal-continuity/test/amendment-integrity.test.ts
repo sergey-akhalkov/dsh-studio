@@ -369,6 +369,72 @@ describe('amendment journal reads', () => {
       harness.executeCheckpoint(planWith([decision(callId)]), { turn: 3 }),
     ).rejects.toThrow(/already recorded/u)
   })
+
+  it('keeps the hold when a saved checkpoint answer and the journal is unreadable', async () => {
+    const harness = createHarness({ reviewVerdict: userOnly() })
+    await harness.flush()
+    const goal = setGoal(harness, { activation: 'disarmed', roundsStarted: 3 })
+    turnStart(harness, 1)
+    goalMessage(harness, goal, 3)
+    const gate = await harness.questionGate(ASK, { pending: true })
+    expect(gate.allowed).toBe(true)
+    turnEnd(harness, COMPLETED, 1)
+    harness.emitStatus('idle')
+    await settle(harness)
+    expect(withholding(harness)).toMatchObject({ reason: 'pending-decision' })
+
+    // The user answers and the checkpoint saves the answer in turn 2.
+    turnStart(harness, 2)
+    goalMessage(harness, goal, 3)
+    lateAnswer(
+      harness,
+      gate.callId,
+      JSON.stringify({ answers: [{ id: DECISION_ID, selected: [DEFAULT_LABEL] }] }),
+    )
+    const checkpoint = await harness.executeCheckpoint(planWith([decision(gate.callId)]), {
+      turn: 2,
+    })
+    expect(checkpoint.text).toContain('decisions: 1')
+    // The acceptance journal is unreadable before the close: the saved answer
+    // alone must not release the dependent decision.
+    io.ledgerEio = true
+    turnEnd(harness, COMPLETED, 2)
+    harness.emitStatus('idle')
+    await settle(harness)
+    expect(countCalls(harness, 'resume')).toBe(0)
+    expect(harness.goals.goal?.activation).not.toBe('armed')
+    expect(withholding(harness)).toBeDefined()
+  })
+
+  it('merges a fresh reply to the original user-only question', async () => {
+    const harness = createHarness({ reviewVerdict: userOnly() })
+    await harness.flush()
+    const goal = setGoal(harness, { activation: 'disarmed', roundsStarted: 3 })
+    turnStart(harness, 1)
+    goalMessage(harness, goal, 3)
+    const gate = await harness.questionGate(ASK, { pending: true })
+    expect(gate.allowed).toBe(true)
+    turnEnd(harness, COMPLETED, 1)
+    harness.emitStatus('idle')
+    await settle(harness)
+    expect(withholding(harness)).toMatchObject({ reason: 'pending-decision' })
+
+    // No assumption record exists for a user-only review: the fresh reply must
+    // still be collected into the checkpoint through the guard entry.
+    turnStart(harness, 2)
+    goalMessage(harness, goal, 3)
+    lateAnswer(
+      harness,
+      gate.callId,
+      JSON.stringify({ answers: [{ id: DECISION_ID, selected: [DEFAULT_LABEL] }] }),
+    )
+    const checkpoint = await harness.executeCheckpoint(planWith([]), { turn: 2 })
+    expect(checkpoint.text).toContain('decisions: 1')
+    turnEnd(harness, COMPLETED, 2)
+    harness.emitStatus('idle')
+    await settle(harness)
+    expect(countCalls(harness, 'resume')).toBe(1)
+  })
 })
 
 describe('unreadable question review', () => {

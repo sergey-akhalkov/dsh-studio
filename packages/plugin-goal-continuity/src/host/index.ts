@@ -4871,7 +4871,7 @@ function latestCheckpointPlan(
         : { bottleneckAction: input.bottleneck.action, bottleneckId: input.bottleneck.id }),
       ...(decisions.length === 0 ? {} : { decisions }),
       ...(decisionKeys.length === 0 ? {} : { decisionKeys }),
-      ...(receipt !== undefined && receipt.record.version !== 2 ? { legacy: true } : {}),
+      ...(receipt !== undefined && receipt.record.version === 1 ? { legacy: true } : {}),
       recordedAt: last.time,
     }
   } catch {
@@ -4990,6 +4990,20 @@ function askCallEventIndex(agent: Agent, askCallId: string): number {
     }
   }
   return -1
+}
+
+/**
+ * The full dispatched ask call id for a stored (possibly clipped) identity. The
+ * decision key is the full-identity hash, so it still names the call in the log.
+ */
+function dispatchedAskCallId(agent: Agent, askCallId: string, askCallIdKey?: string): string {
+  if (askCallIdKey === undefined) return askCallId
+  for (const event of sessionEvents(agent)) {
+    if (event.type !== 'tool/call' || event.data.name !== ASK_USER_QUESTION_TOOL) continue
+    const callId = String(event.data.callId)
+    if (decisionIdentity(callId) === askCallIdKey) return callId
+  }
+  return askCallId
 }
 
 /** The bottleneck id of the latest successful checkpoint plan in this session. */
@@ -8866,6 +8880,21 @@ function hostDecisionMerges(
     }
     covered.add(entry.askCallId)
   }
+  // A fresh reply to the original open ask is confirmed evidence even when its
+  // review recorded no assumption (for example a user-only question): merge it
+  // under the same call, turn, and revocation checks as the re-ask answer.
+  for (const entry of guardEntries) {
+    if (entry.reask === true || covered.has(entry.askCallId)) continue
+    const outcome = askOutcomeFor(agent, entry.askCallId)
+    if (outcome?.kind !== 'answers') continue
+    if (currentTurn === undefined || turnAtEvent(agent, outcome.index) !== currentTurn) continue
+    if (answerTrustBroken(ctx, agent, outcome.index, entry.askCallId)) continue
+    for (const answer of outcome.answers) {
+      if (answer.selected.length === 0 && (answer.custom ?? '').trim() === '') continue
+      merged.push(decisionForAnswer(entry.askCallId, answer))
+    }
+    covered.add(entry.askCallId)
+  }
   return merged
 }
 
@@ -10579,17 +10608,11 @@ export function apply(ctx: Context, config?: Config): void {
         const goal = readCurrentGoal(ctx, live)
         if (goal === undefined) return false
         const workspace = stateWorkspaceFor(ctx, live)
-        let full = askCallId
-        if (typeof askCallIdKey === 'string') {
-          for (const event of sessionEvents(live)) {
-            if (event.type !== 'tool/call' || event.data.name !== ASK_USER_QUESTION_TOOL) continue
-            const callId = String(event.data.callId)
-            if (decisionIdentity(callId) === askCallIdKey) {
-              full = callId
-              break
-            }
-          }
-        }
+        const full = dispatchedAskCallId(
+          live,
+          askCallId,
+          typeof askCallIdKey === 'string' ? askCallIdKey : undefined,
+        )
         const status = questionReviewStatus(workspace, goal.id, full)
         // Unreadable evidence is never valid; a missing review is sufficient only
         // for the pre-v2 record marker, matching assumedDecisionActive.
@@ -10598,6 +10621,21 @@ export function apply(ctx: Context, config?: Config): void {
         return liveAssumptionEligible(live, goal, full, workspace)
       } catch {
         return false
+      }
+    },
+    /**
+     * Whether the accepted-amendment journal is readable, absent, or unreadable.
+     * The close carries the error separately from absence: while the journal is
+     * unreadable, a saved answered decision may not close a dependent lane.
+     */
+    amendmentJournalStateFor: (agent: unknown): 'ok' | 'missing' | 'unreadable' => {
+      if (!resolved.enabled) return 'ok'
+      try {
+        const live = agent as Agent
+        const status = amendmentJournalStatus(stateWorkspaceFor(ctx, live), live.session.id)
+        return status === 'ok' ? 'ok' : status === 'missing' ? 'missing' : 'unreadable'
+      } catch {
+        return 'unreadable'
       }
     },
   })
@@ -10766,24 +10804,28 @@ export function apply(ctx: Context, config?: Config): void {
     goal: GoalView,
     decision: CheckpointDecision,
     legacy = false,
+    askCallIdKey?: string,
   ): boolean {
     if (decision.kind !== 'assumed') return true
     if (!resolved.enabled || !resolved.defaultOnPending) return false
     const workspace = stateWorkspaceFor(ctx, agent)
-    const reviewStatus = questionReviewStatus(workspace, goal.id, decision.askCallId)
+    // The saved decision may carry a clipped display id; its full-identity key
+    // still names the dispatched call the review and record are filed under.
+    const askCallId = dispatchedAskCallId(agent, decision.askCallId, askCallIdKey)
+    const reviewStatus = questionReviewStatus(workspace, goal.id, askCallId)
     // A present but unreadable or malformed review cannot confirm validity; a
     // missing review is only sufficient for an explicit legacy record.
     if (reviewStatus === 'invalid') return false
-    const review = readQuestionReview(workspace, goal.id, decision.askCallId)
+    const review = readQuestionReview(workspace, goal.id, askCallId)
     if (review === undefined) return legacy && reviewStatus === 'missing'
-    const record = readAssumptionRecord(workspace, agent.session.id, decision.askCallId)
+    const record = readAssumptionRecord(workspace, agent.session.id, askCallId)
     if (record?.supersededBy !== undefined) return false
     const classification = review.classification
     if (!assumptionResourceAdmissible(classification, resolved.assumptionPolicy)) return false
     // Any direct user message after the ask revokes the assumption, whatever the
     // later checkpoint copied; a reply to another ask is not this ask's message.
-    const askIndex = askCallEventIndex(agent, decision.askCallId)
-    if (askIndex < 0 || directMessageAfter(agent, askIndex, decision.askCallId)) return false
+    const askIndex = askCallEventIndex(agent, askCallId)
+    if (askIndex < 0 || directMessageAfter(agent, askIndex, askCallId)) return false
     if (classification.resource !== 'granted') return true
     return review.grant !== undefined && grantStillCovers(workspaceFor(ctx, agent), review.grant)
   }
@@ -10801,9 +10843,15 @@ export function apply(ctx: Context, config?: Config): void {
     const goal = readGoal(agent)
     if (goal === undefined) return plan
     const keep = plan.decisions.map(
-      (decision) =>
+      (decision, index) =>
         decision.kind !== 'assumed' ||
-        assumedDecisionActive(agent, goal, decision, plan.legacy === true),
+        assumedDecisionActive(
+          agent,
+          goal,
+          decision,
+          plan.legacy === true,
+          plan.decisionKeys?.[index]?.askCallId,
+        ),
     )
     if (keep.every((value) => value)) return plan
     const decisions = plan.decisions.filter((_decision, index) => keep[index])
@@ -13801,6 +13849,9 @@ export function apply(ctx: Context, config?: Config): void {
       }
     }
     const questions = new Map<string, readonly string[]>()
+    // An unreadable accepted-amendment journal proves no answer was accepted;
+    // a saved checkpoint's answered decision must not lift the hold by itself.
+    const journalUnreadable = amendmentJournalStatus(workspace, agent.session.id) === 'invalid'
     const answers = new Map<
       string,
       {
@@ -13906,7 +13957,7 @@ export function apply(ctx: Context, config?: Config): void {
       const covers = (checkpoint: { readonly receipt: CheckpointReceipt }): boolean => {
         const decisions = receiptDecisionsFor(checkpoint.receipt, epoch)
         const keys = receiptDecisionKeysFor(checkpoint.receipt, epoch)
-        const legacyReceipt = checkpoint.receipt.record.version !== 2
+        const legacyReceipt = checkpoint.receipt.record.version === 1
         return decisions.some((decision, position) => {
           const key = keys[position]
           // The stored identity is clipped and redacted; the fixed-length key is
@@ -13917,6 +13968,7 @@ export function apply(ctx: Context, config?: Config): void {
               : decision.askCallId === callId && decision.id === id
           return (
             names &&
+            (decision.kind !== 'answered' || !journalUnreadable) &&
             (decision.kind !== 'assumed' ||
               (reviewStatus === 'ok' &&
                 goal !== undefined &&
@@ -14834,6 +14886,7 @@ export function apply(ctx: Context, config?: Config): void {
       }),
     )
     // A covered first wait must not hide a second decision that is still unanswered.
+    const journalUnreadable = amendmentJournalStatus(stateWorkspace, agent.session.id) === 'invalid'
     const ask = unsettledAsks(agent, turn).find((wait) => {
       // A revoked recorded decision is a fresh-decision gate: no plan entry
       // recorded before the revocation may cover it.
@@ -14842,13 +14895,15 @@ export function apply(ctx: Context, config?: Config): void {
         plan?.decisions?.some(
           (decision) =>
             decision.askCallId === wait.askCallId &&
-            (wait.questions.length === 0 || wait.questions.includes(decision.id)),
+            (wait.questions.length === 0 || wait.questions.includes(decision.id)) &&
+            (decision.kind !== 'answered' || !journalUnreadable),
         ) === true ||
         plan?.decisionKeys?.some(
-          (key) =>
+          (key, index) =>
             key.askCallId === decisionIdentity(wait.askCallId) &&
             (wait.questions.length === 0 ||
-              wait.questions.some((id) => key.id === decisionIdentity(id))),
+              wait.questions.some((id) => key.id === decisionIdentity(id))) &&
+            (plan.decisions?.[index]?.kind !== 'answered' || !journalUnreadable),
         ) === true
       return !covered
     })
