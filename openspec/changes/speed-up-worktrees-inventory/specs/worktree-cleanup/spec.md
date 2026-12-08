@@ -97,6 +97,21 @@ repository, so the same pathname in another repository neither serves nor retire
 - **THEN** the walk and its exclusions come from the last verified registration read, so the old path
   is neither measured nor opened
 
+#### Scenario: Two measurements without a list
+
+- **WHEN** a nested path first appears in the size request's verified registration list — registered or
+  `prunable` — and its registration then vanishes before the next ordinary measurement, with no list
+  snapshot or registration reconciliation naming the old path
+- **THEN** both measurements exclude the old path, opening no directory there and counting the same
+  parent bytes
+
+#### Scenario: Background reconciliation changes the walk bounds
+
+- **WHEN** the background deep refresh reconciles a changed registration and an ordinary size request
+  follows
+- **THEN** the measurement whose walk bounds changed is not reused, so the parent counts only its own
+  files
+
 #### Scenario: Move visible at the final registration check
 
 - **WHEN** the registration changes exactly when the size request proves the repository identity
@@ -146,6 +161,13 @@ repository, so the same pathname in another repository neither serves nor retire
   list, with no size request or list read in between
 - **THEN** the parent's deep refresh reconciles that repository's registration first, excludes the old
   path, and the parent row carries `deep: false`
+
+#### Scenario: Another repository's registration is unconfirmed
+
+- **WHEN** another saved repository's nested path is `prunable`, or its registration read fails, before
+  the parent's deep refresh
+- **THEN** the deep read excludes that last known path and the parent row carries `deep: false` until
+  the check succeeds
 
 #### Scenario: Manual sweep resets the list snapshot
 

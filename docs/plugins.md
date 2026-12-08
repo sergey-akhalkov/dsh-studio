@@ -1184,7 +1184,10 @@ keeps the paths captured when the request answered, the paths an earlier list re
 paths a reset after another removal or a manual sweep cleared, and the tombstones of every other
 repository that owns a checkout nested in this one; it reconciles those other registrations before its
 walk, so neither a list refresh landing during its identity check nor a replacement, reset, or
-cross-repository move that already dropped the snapshot can unlearn an old path. When the display snapshot is newer than the deep one, its status inventory is
+cross-repository move that already dropped the snapshot can unlearn an old path. Reconciliation keeps
+the `prunable` or unreadable registrations' last known paths excluded, and a changed registration drops
+the cached sizes whose walk bounds moved. When the display snapshot is newer than the deep one, its
+status inventory is
 overlaid on the deep row, so a stale deep read cannot hide a detected edit. Every removal route verifies
 the path against a fresh registration read and reads its one candidate completely, and a turn that
 starts during the fingerprint withholds the confirmation, so the cached list is only a hint. No
@@ -1208,8 +1211,10 @@ fresh registration no longer lists — including one nested inside a checkout th
 an earlier list replacement dropped, one a reset after another removal cleared, or one another saved
 repository's tombstone remembers (its registration reconciliation also compares the saved display
 snapshot, and the record exists even for an enrolled repository without a list read) — is excluded
-from the parent walk, so its old directory is never
-opened. Every final-registration path is excluded too, so a checkout moved into the parent between the
+from the parent walk, so its old directory is never opened. The walk records its last verified
+registration list, so a path that vanishes before any snapshot or reconciliation names it, or one
+first seen `prunable`, stays excluded on the next measurement. Every final-registration path is
+excluded too, so a checkout moved into the parent between the
 reads is counted once, and a path the final listing marks `prunable` is never a root and its old
 directory is never opened. The Host measures each checkout without following symlinks or junctions. It
 stops descending into another registered checkout root (that subtree belongs to its own workspace) and
