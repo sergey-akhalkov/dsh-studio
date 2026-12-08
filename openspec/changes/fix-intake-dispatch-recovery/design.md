@@ -43,6 +43,8 @@ passes.
 
 - Host refusal before start on a live turn (the adapter reports that the call never dispatched):
   persist the step open with `attempts + 1`; the next close retries.
+- A sandbox runner failure before the command body ran is that same not-started refusal on a live
+  turn: the step stays open with one more attempt and no evidence, and the next close retries.
 - User stop: persist nothing and steer nothing; the run keeps its last persisted state, per the
   existing turn-close contract. The next turn owns the obligation. A plain non-zero result the
   command already produced is the exception: it is a fact the stop cannot undo and is persisted

@@ -8777,6 +8777,37 @@ describe('intake dispatch recovery', () => {
     expect((await createChange())?.state).toBe('done')
   })
 
+  it('keeps a live sandbox runner failure retryable instead of closing the step', async () => {
+    const { workspace, runs, auth, run } = await preparedIntake({ id: 'create-change' })
+    const host = fakeHost(workspace, { toolExecute: true, toolSandboxFailureOnce: true })
+    apply(host.ctx as never)
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    await runs.writeRun(workspace, run, auth)
+    const runId = run.id
+    const createChange = async () =>
+      (await runs.readAuthenticatedRun(workspace, runId, auth))?.steps.find(
+        (step) => step.id === 'create-change',
+      )
+    await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
+    // The sandbox runner failed before the command ran and no stop arrived: the
+    // live close keeps the step retryable with one attempt and no evidence
+    // instead of closing it failed.
+    const first = await runs.readAuthenticatedRun(workspace, runId, auth)
+    expect(first?.status).toBe('running')
+    expect((await createChange())?.state).toBe('open')
+    expect((await createChange())?.attempts).toBe(1)
+    expect((await createChange())?.evidence).toBeUndefined()
+    expect(host.toolExecutions).toHaveLength(1)
+    // The next live close retries the command that never ran, exactly once.
+    await host.emit('agent/turn-stopping', { agent: host.agent, turn: 2 })
+    await waitFor(async () => (await createChange())?.state === 'done')
+    expect(host.toolExecutions).toHaveLength(2)
+    // No second dispatch after the retry completed.
+    await host.emit('agent/turn-stopping', { agent: host.agent, turn: 3 })
+    expect(host.toolExecutions).toHaveLength(2)
+    expect((await createChange())?.state).toBe('done')
+  })
+
   async function recoverFromOwnCall(command: string, callId: string): Promise<void> {
     const { workspace, runs, auth, run } = await preparedIntake({
       id: 'create-change',

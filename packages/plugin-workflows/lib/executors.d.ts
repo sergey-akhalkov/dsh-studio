@@ -156,6 +156,8 @@ export interface ToolDispatchResult {
     readonly notStarted?: true;
     /** The host cancelled the started call; there is no command outcome. */
     readonly aborted?: true;
+    /** The sandbox runner failed before the command body started. */
+    readonly runnerFailed?: true;
     /** The plain shell exit code the host confirmed, when the result carries one. */
     readonly exitCode?: number;
 }

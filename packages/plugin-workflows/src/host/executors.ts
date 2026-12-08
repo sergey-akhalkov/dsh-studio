@@ -897,6 +897,8 @@ export interface ToolDispatchResult {
   readonly notStarted?: true
   /** The host cancelled the started call; there is no command outcome. */
   readonly aborted?: true
+  /** The sandbox runner failed before the command body started. */
+  readonly runnerFailed?: true
   /** The plain shell exit code the host confirmed, when the result carries one. */
   readonly exitCode?: number
 }
@@ -1082,6 +1084,13 @@ export async function runToolStep(input: ToolStepInput): Promise<WorkflowRun> {
     // A cancelled call has no command outcome: settle nothing so the stored run
     // keeps its open step and the next close retries the command.
     return input.run
+  }
+  if (outcome.runnerFailed === true) {
+    // The sandbox refused the dispatch before the command body ran: keep the
+    // established retryable not-started refusal instead of a failed step.
+    return notStarted(
+      'the dispatch did not start: the sandbox runner failed before the command ran',
+    )
   }
   if (!outcome.ok) {
     const reason = `the tool call failed${outcome.error === undefined ? '' : `: ${outcome.error.slice(0, 200)}`}`

@@ -29,6 +29,12 @@ terminal.
 - **THEN** the step stays open with no attempt bump and no confirmed exit evidence, and the next
   close retries the command
 
+#### Scenario: A live sandbox runner failure is retryable
+
+- **WHEN** the sandbox runner fails before the command body runs and the turn is live
+- **THEN** the step stays open with one more attempt and no evidence, the run stays running, and the
+  next close retries the command
+
 #### Scenario: A command that ran fails
 
 - **WHEN** the dispatched command exits non-zero
