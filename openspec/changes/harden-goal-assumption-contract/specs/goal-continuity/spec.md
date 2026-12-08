@@ -289,7 +289,10 @@ only the call arguments.
 A fresh plan that declares `outcome: done` MUST stop and write a done withholding. A plan that names
 a `user_decision` bottleneck MUST stop when the decision is unresolved or pending; an `answered` or
 eligible `assumed` decision MUST continue only while it is current for the pending ask and no direct
-user message has revoked it. Any direct user message after the assumption revokes it; there is no
+user message has revoked it. A current-format `assumed` decision additionally needs its readable,
+authentic question review; only a pre-v2 record's explicit legacy marker may keep a receipt-only
+fallback. The workflows close MUST apply the same per-decision check to every assumed decision in the
+saved checkpoint. Any direct user message after the assumption revokes it; there is no
 status-query exception. A pending ask with no outcome MUST write a pending-decision withholding and
 start no round. A user-aborted goal round and a terminal end reason keep their own record. The phase
 MUST NOT change.
@@ -371,6 +374,12 @@ MUST NOT change.
 - **WHEN** an assumed decision's question review, or an accepted-amendment journal, exists but cannot
   be read
 - **THEN** the supervisor keeps the pending-decision hold and the close refuses the same checkpoint
+
+#### Scenario: A current-format assumed decision needs its review
+
+- **WHEN** a saved v2 checkpoint's assumed decision has no readable question-review record
+- **THEN** the supervisor keeps the pending-decision hold and the close refuses
+- **AND** only a pre-v2 record's explicit legacy marker keeps the receipt-only fallback
 
 #### Scenario: Resumable plan stops nothing
 
@@ -511,6 +520,12 @@ the guard until the first adoption; the replay records that limit.
 - **THEN** one fresh ask for the same subject with a new call id is allowed and its reply releases the
   lane
 
+#### Scenario: Restart re-ask after an unrecorded answer
+
+- **WHEN** a restart leaves the guard pending although the journal holds the final answer and this
+  process has no live observation of that reply
+- **THEN** one fresh ask is allowed; a live process still amends the reply instead
+
 #### Scenario: Re-ask supersedes the earlier call
 
 - **WHEN** the fresh ask is dispatched for a decision whose earlier call is settled
@@ -590,10 +605,10 @@ authorize it. A malformed entry SHALL be ignored; the host SHALL revalidate befo
 ### Requirement: Direct-message decision revocation
 
 Any direct user message after an assumption is recorded SHALL revoke it; no classifier MAY decide
-that a message is informational. A `user-question-reply` with a matching call id and option records
-an `answered` decision and marks the assumption superseded; an ordinary message is not a confirmation.
-A new turn SHALL require a new reply event, except for the first explicit later-turn amendment of the
-reply the host observed when it arrived (see Assumption merge into the checkpoint).
+that a message is informational. A `user-question-reply` matching the ask's call id records an
+`answered` decision and supersedes that assumption; an ordinary message is not a confirmation. A
+reply to one ask is not a direct message for another ask. A new turn requires a fresh reply, except
+the first explicit later-turn amendment of the observed reply.
 
 #### Scenario: Status message revokes
 
@@ -605,6 +620,11 @@ reply the host observed when it arrived (see Assumption merge into the checkpoin
 - **WHEN** a `user-question-reply` matches the pending ask's call id and the already selected option
 - **THEN** the checkpoint records an `answered` decision, the assumption is marked superseded, and the
   route continues
+
+#### Scenario: Independent replies do not revoke each other
+
+- **WHEN** two independent asks are outstanding and one receives its `user-question-reply`
+- **THEN** the other ask's assumption and answer epoch stay valid, and only the replied ask settles
 
 #### Scenario: Ordinary direct message is not a confirmation
 

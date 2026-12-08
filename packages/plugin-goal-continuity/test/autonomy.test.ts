@@ -636,7 +636,9 @@ describe('local autonomy state', () => {
           { id: 'second', askCallId: callId, kind: 'assumed', option: 'c', reversible: true },
         ],
       },
-      { turn: 2 },
+      // The fixture carries an assumed receipt without a review: the explicit
+      // pre-v2 marker is the only legacy authority that keeps it valid.
+      { turn: 2, version: 1 },
     )
     turnEnd(harness, COMPLETED, 2)
     await harness.flush()
@@ -1318,6 +1320,8 @@ describe('decision outcomes in continuation', () => {
           reversible: true,
         },
       ]),
+      // A receipt-only assumed fixture: the explicit pre-v2 marker keeps it valid.
+      { version: 1 },
     )
     turnEnd(harness, COMPLETED)
     harness.emitStatus('idle')

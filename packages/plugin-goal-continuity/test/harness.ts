@@ -800,7 +800,7 @@ export function askCall(
 export function checkpointCall(
   harness: Harness,
   args: Record<string, unknown> | string,
-  options: { isError?: boolean; turn?: number } = {},
+  options: { isError?: boolean; turn?: number; version?: 1 | 2 } = {},
 ): void {
   const callId = `call-${randomUUID()}`
   const turn = options.turn ?? 1
@@ -840,7 +840,7 @@ export function checkpointCall(
         .digest('hex')
       resultText = `Decision digest ${digest}; call ${callId}.`
       record = {
-        version: 2,
+        version: options.version ?? 2,
         checkpoint,
         callId,
         digest,

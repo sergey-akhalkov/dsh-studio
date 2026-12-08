@@ -1,5 +1,5 @@
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { goalContinuityStateDirectory } from '../lib/index.js'
 import {
@@ -8,6 +8,7 @@ import {
   createHarness,
   goalMessage,
   type Harness,
+  lateAnswer,
   setGoal,
   turnEnd,
   turnStart,
@@ -116,6 +117,40 @@ const CONTINUE_PLAN = {
 
 function decision(askCallId: string): Record<string, unknown> {
   return { id: DECISION_ID, askCallId, kind: 'answered', option: DEFAULT_LABEL }
+}
+
+function independentPlan(): Record<string, unknown> {
+  return {
+    outcome: 'continue',
+    verified: ['still working'],
+    lanes: [{ id: 'main', owner: 'lead', scope: ['src'], state: 'running' }],
+    bottleneck: {
+      id: 'next-step',
+      owner: 'lead',
+      action: 'lead_action',
+      blockingLanes: [],
+      targets: ['src/a.ts'],
+    },
+    next: 'write the next step',
+  }
+}
+
+/** Drive the timed-pending result through the host hook so the assumption is recorded. */
+function assumePending(harness: Harness, callId: string): void {
+  harness.ctx.emit(
+    'tools/result',
+    {
+      agent: harness.agent,
+      name: 'ask_user_question',
+      callId,
+      rootCallId: callId,
+      arguments: {},
+    } as never,
+    {
+      isError: false,
+      content: [{ type: 'text', text: JSON.stringify({ pending: true, callId }) }],
+    } as never,
+  )
 }
 
 function planWith(decisions: readonly Record<string, unknown>[]): Record<string, unknown> {
@@ -275,6 +310,65 @@ describe('amendment journal reads', () => {
       harness.executeCheckpoint(planWith([decision(callId)]), { turn: 4 }),
     ).rejects.toThrow(/already recorded/u)
   })
+
+  it('writes pending-decision on the first evaluation while the journal is unreadable', async () => {
+    const harness = createHarness({ reviewVerdict: userOnly() })
+    await harness.flush()
+    const goal = setGoal(harness, { activation: 'disarmed', roundsStarted: 3 })
+    turnStart(harness, 1)
+    goalMessage(harness, goal, 3)
+    const gate = await harness.questionGate(ASK, { pending: true })
+    expect(gate.allowed).toBe(true)
+    // The journal exists but is unreadable before the turn completes: the pending
+    // question is not an accepted amendment, so the first evaluation must hold.
+    const journalPath = join(
+      goalContinuityStateDirectory(harness.workspace, harness.session.id),
+      'amendments.json',
+    )
+    mkdirSync(dirname(journalPath), { recursive: true })
+    writeFileSync(journalPath, '{"version":1,"entries":[]}\n', 'utf8')
+    io.ledgerEio = true
+    turnEnd(harness, COMPLETED, 1)
+    harness.emitStatus('idle')
+    await settle(harness)
+    expect(countCalls(harness, 'resume')).toBe(0)
+    expect(harness.goals.goal?.activation).toBe('disarmed')
+    expect(withholding(harness)).toMatchObject({ reason: 'pending-decision' })
+  })
+
+  it('keeps an accepted answer when a repeat publish fails before its rename', async () => {
+    const harness = createHarness()
+    await harness.flush()
+    const goal = setGoal(harness, { activation: 'disarmed' })
+    turnStart(harness, 2)
+    goalMessage(harness, goal, 2)
+    const callId = askCall(harness, ASK, {
+      answers: [{ id: DECISION_ID, selected: [DEFAULT_LABEL] }],
+    })
+    const accepted = await harness.executeCheckpoint(planWith([decision(callId)]), { turn: 2 })
+    expect(accepted.text).toContain('decisions: 1')
+    // A plan without decisions replaces the turn file; the accepted journal must
+    // remain the only proof of the earlier answer.
+    await harness.executeCheckpoint(independentPlan(), { turn: 2 })
+    const status = harness.ctx.get('goalContinuityStatus') as
+      | {
+          amendmentCoversFor?: (agent: unknown, askCallId: unknown, questionId: unknown) => unknown
+        }
+      | undefined
+    expect(status?.amendmentCoversFor?.(harness.agent, callId, DECISION_ID)).toBe(true)
+    // A repeat of the same answer publishes the plan but fails the final rename;
+    // the earlier successful link must survive the failed upsert.
+    io.renameBusy = 1
+    await expect(
+      harness.executeCheckpoint(planWith([decision(callId)]), { turn: 2 }),
+    ).rejects.toThrow(/could not write its final record/u)
+    expect(status?.amendmentCoversFor?.(harness.agent, callId, DECISION_ID)).toBe(true)
+    turnStart(harness, 3)
+    goalMessage(harness, goal, 3)
+    await expect(
+      harness.executeCheckpoint(planWith([decision(callId)]), { turn: 3 }),
+    ).rejects.toThrow(/already recorded/u)
+  })
 })
 
 describe('unreadable question review', () => {
@@ -320,5 +414,92 @@ describe('unreadable question review', () => {
     expect(countCalls(harness, 'resume')).toBe(0)
     expect(harness.goals.goal?.activation).not.toBe('armed')
     expect(withholding(harness)).toMatchObject({ reason: 'pending-decision' })
+  })
+
+  it('does not revive a revoked grant when the review record is missing', async () => {
+    const harness = createHarness({
+      reviewVerdict: operational('granted'),
+      config: { assumptionPolicy: 'reversible', watchdogSeconds: 0 },
+      initialGoal: { id: 'goal-1' },
+    })
+    const goal = harness.goals.goal
+    if (goal === undefined) throw new Error('test goal missing')
+    writeGrant(harness.workspace)
+    turnStart(harness, 1)
+    goalMessage(harness, goal, 1)
+    const gate = await harness.questionGate(ASK, { pending: true })
+    const checkpoint = await harness.executeCheckpoint(
+      planWith([
+        {
+          id: DECISION_ID,
+          askCallId: gate.callId,
+          kind: 'assumed',
+          option: DEFAULT_LABEL,
+          reversible: true,
+        },
+      ]),
+    )
+    expect(checkpoint.text).toContain('decisions: 1')
+    // The grant is withdrawn and the review record is absent: the current-format
+    // checkpoint must not fall back to the legacy receipt-only authority.
+    writeFileSync(grantFile(harness.workspace), '[]\n', 'utf8')
+    rmSync(reviewPath(harness.workspace, 'goal-1', gate.callId))
+    turnEnd(harness, COMPLETED, 1)
+    harness.emitStatus('idle')
+    await settle(harness)
+    const status = harness.ctx.get('goalContinuityStatus') as
+      | {
+          assumptionActiveFor?: (
+            agent: unknown,
+            askCallId: unknown,
+            askCallIdKey?: unknown,
+            legacy?: unknown,
+          ) => unknown
+        }
+      | undefined
+    expect(status?.assumptionActiveFor?.(harness.agent, gate.callId)).toBe(false)
+    // Only the explicit legacy record marker keeps the receipt-only fallback.
+    expect(status?.assumptionActiveFor?.(harness.agent, gate.callId, undefined, true)).toBe(true)
+    expect(countCalls(harness, 'resume')).toBe(0)
+    expect(harness.goals.goal?.activation).not.toBe('armed')
+    expect(withholding(harness)).toMatchObject({ reason: 'pending-decision' })
+  })
+})
+
+describe('independent replies', () => {
+  it('does not revoke another ask answered in the same turn', async () => {
+    const harness = createHarness({ reviewVerdict: operational() })
+    await harness.flush()
+    const goal = setGoal(harness, { activation: 'disarmed', roundsStarted: 3 })
+    turnStart(harness, 1)
+    goalMessage(harness, goal, 3)
+    const askOf = (id: string): Record<string, unknown> => ({
+      questions: [
+        {
+          id,
+          question: QUESTION,
+          options: [{ label: DEFAULT_LABEL }, { label: 'Use the session context' }],
+        },
+      ],
+    })
+    const first = await harness.questionGate(askOf('first-mode'), { pending: true })
+    expect(first.allowed).toBe(true)
+    assumePending(harness, first.callId)
+    const second = await harness.questionGate(askOf('second-mode'), { pending: true })
+    expect(second.allowed).toBe(true)
+    assumePending(harness, second.callId)
+    const status = harness.ctx.get('goalContinuityStatus') as
+      | { assumptionActiveFor?: (agent: unknown, askCallId: unknown) => unknown }
+      | undefined
+    expect(status?.assumptionActiveFor?.(harness.agent, first.callId)).toBe(true)
+    expect(status?.assumptionActiveFor?.(harness.agent, second.callId)).toBe(true)
+    // A structured reply to the second ask must not revoke the first ask's trust.
+    lateAnswer(
+      harness,
+      second.callId,
+      JSON.stringify({ answers: [{ id: 'second-mode', selected: [DEFAULT_LABEL] }] }),
+    )
+    expect(status?.assumptionActiveFor?.(harness.agent, first.callId)).toBe(true)
+    expect(status?.assumptionActiveFor?.(harness.agent, second.callId)).toBe(false)
   })
 })

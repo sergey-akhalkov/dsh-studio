@@ -18,7 +18,8 @@ this change.
 **Goals:**
 
 - One deterministic grant contract: a `granted` assumption is authorized only by a dated structured
-  `grants.json` entry whose `resource` and `action` match the question/option text verbatim.
+  `grants.json` entry with the exact question and recommended option and a `resource` whole token in
+  the question; `action` is a required description and never widens it.
 - One deterministic decision lifetime: an assumption is bound to its ask, turn, and epoch; any direct
   user message revokes it; a new turn needs a fresh answer.
 - Remove the text classifiers and verb lists that produced the rotating P0s.
@@ -72,7 +73,9 @@ this change.
   A journal-only, restored, or model-supplied answer the host did not observe arrive is refused. The
   duplicate-ask guard does not block the
   reply to the original call. A matching reply records `answered`, marks the assumption superseded,
-  and continues the same route; it is never both current and superseded.
+  and continues the same route; it is never both current and superseded. A reply to one ask revokes
+  only that ask's assumption and never advances the epoch: independent replies in one turn do not
+  revoke each other.
 - **Read-path parity.** The supervisor's reads (`latestCheckpointPlan`, `receiptDecisionsFor`,
   `liveContinuationPlan`) apply the same turn, epoch, and revocation check as the write path. The
   workflows close check (`packages/plugin-workflows/src/host/parity.ts`) checks the epoch and the
@@ -81,11 +84,15 @@ this change.
   release the lane on its own. A review or acceptance journal that exists but cannot be read is
   never treated as absent: the hold stays and the close refuses until the record is readable. The
   close re-checks every assumed decision in the saved checkpoint through the supervisor's own live
-  eligibility, not only the one the bottleneck names.
+  eligibility, not only the one the bottleneck names, resolving a clipped ask id through the saved
+  decision key. A current-format assumed decision needs its readable, authentic question review;
+  only a pre-v2 record's explicit legacy marker may keep a receipt-only fallback.
 - **One re-ask after a closed question.** When the original question is settled and its answer is no
   longer usable, the duplicate guard allows one fresh ask with a new call id; the new call supersedes
   the earlier call for that decision, the close and supervisor read the newest authenticated answer
-  as current, and the earlier answer is recorded as superseded. The reply may be the immediate
+  as current, and the earlier answer is recorded as superseded. A restart whose reconciled guard is
+  still pending may use the journal's final answer for the same allowance when no live observation
+  exists; a live process amends instead. The reply may be the immediate
   `tool/result` answer or a later `user-question-reply`. A re-ask that needs a fresh human answer is
   not eligible for automatic assumption: a `pending` result keeps the withholding until the human
   reply. The settled Telegram question path (`commitSettlement`) cannot accept a reply, so this is

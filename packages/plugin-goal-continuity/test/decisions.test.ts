@@ -639,9 +639,9 @@ it('allows one re-ask when a restart prevented recording the journal answer', as
     const first = await harness.question(ASK)
     expect(first.decision).toEqual({ kind: 'allow' })
     harness.dispatchQuestion(first.callId, answered())
-    // Model a crash after the guard settled the question but before the answer
-    // reached a checkpoint: the restarted process has no live observation, so
-    // the amendment cannot prove the reply and one fresh ask is the remedy.
+    // Model a crash after dispatch but before any checkpoint: the restart
+    // reconciles the guard to pending, has no live observation, and only the
+    // session journal still holds the final answer.
     const guardPath = join(
       harness.workspace,
       '.dsh',
@@ -655,9 +655,9 @@ it('allows one re-ask when a restart prevented recording the journal answer', as
     }
     for (const entry of record.entries) {
       if (entry.askCallId !== first.callId) continue
-      entry.phase = 'outcome'
-      entry.answerable = false
-      entry.settledTurn = 1
+      entry.phase = 'pending'
+      delete entry.answerable
+      delete entry.settledTurn
     }
     writeFileSync(guardPath, `${JSON.stringify(record)}\n`, 'utf8')
     harness.turnStart(2)

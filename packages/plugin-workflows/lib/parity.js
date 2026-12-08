@@ -1373,9 +1373,10 @@ export function checkpointCloseIssue(input) {
     }
     // Every assumed decision is re-checked, not only the one the bottleneck names:
     // a sibling assumption with a revoked grant invalidates the whole decision set,
-    // and an unreadable review cannot confirm validity.
+    // and an unreadable or absent review cannot confirm a current-format decision.
     if (input.assumptionActive !== undefined) {
-        const stale = assumedDecisions.find((decision) => !input.assumptionActive?.(decision.askCallId));
+        const legacyCheckpoint = record.version !== 2;
+        const stale = assumedDecisions.find((decision) => !input.assumptionActive?.(decision.askCallId, decision.keyAsk, legacyCheckpoint));
         if (stale !== undefined) {
             return `an assumed decision for ask ${stale.askCallId} no longer holds its grant, epoch, or trust; write an amended work_checkpoint with a fresh decision`;
         }
@@ -1548,12 +1549,12 @@ export function checkpointCloseIssue(input) {
         const order = input.checkpointOrder ?? lastCheckpointCall.seq;
         // Any answer after the checkpoint, even for a different question, needs an
         // amendment before the close can prove the decision set is current.
-        const newerAnswer = (input.questionReplies ?? []).find((reply) => reply.askCallId !== matched.askCallId && order !== undefined && reply.order > order);
+        const newerAnswer = (input.questionReplies ?? []).find((reply) => !namesAsk(matched, reply.askCallId) && order !== undefined && reply.order > order);
         if (newerAnswer !== undefined) {
             return `a newer answer to ask ${newerAnswer.askCallId} arrived after the checkpoint; record an amended work_checkpoint naming it before the close`;
         }
         if (matched.kind === 'assumed') {
-            const superseded = (input.questionReplies ?? []).some((reply) => reply.askCallId === matched.askCallId && (order === undefined || reply.order > order));
+            const superseded = (input.questionReplies ?? []).some((reply) => namesAsk(matched, reply.askCallId) && (order === undefined || reply.order > order));
             if (superseded) {
                 return `a late answer to the question behind bottleneck "${id}" supersedes its assumed decision; record the answered decision in a new work_checkpoint`;
             }
@@ -1561,7 +1562,7 @@ export function checkpointCloseIssue(input) {
         else {
             // A later reply on the same call supersedes the recorded one; the newest
             // event must be the one the checkpoint recorded.
-            const replies = (input.questionReplies ?? []).filter((entry) => entry.askCallId === matched.askCallId);
+            const replies = (input.questionReplies ?? []).filter((entry) => namesAsk(matched, entry.askCallId));
             const lastReply = replies.at(-1);
             if (lastReply !== undefined && order !== undefined && lastReply.order > order) {
                 return `a newer answer to ask ${matched.askCallId} arrived after the checkpoint; record the amended answered decision before the close`;
