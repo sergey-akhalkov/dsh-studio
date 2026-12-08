@@ -133,6 +133,20 @@ repository, so the same pathname in another repository neither serves nor retire
 - **THEN** reconciling that registration records the old path from the display snapshot, and a parent's
   size walk opens no directory there
 
+#### Scenario: Enrolled repository without a list read
+
+- **WHEN** a repository is enrolled but its list is never opened, a checkout appears nested inside the
+  measured parent, and its registration then moves away
+- **THEN** reconciling that registration creates the repository's cache record and records the old
+  path, so the parent's size walk opens no directory there
+
+#### Scenario: Another repository moves before the parent deep read
+
+- **WHEN** another saved repository's nested checkout moves away and the next request is the parent's
+  list, with no size request or list read in between
+- **THEN** the parent's deep refresh reconciles that repository's registration first, excludes the old
+  path, and the parent row carries `deep: false`
+
 #### Scenario: Manual sweep resets the list snapshot
 
 - **WHEN** a manual sweep runs after a nested checkout moved and leaves an ordinary directory at its
