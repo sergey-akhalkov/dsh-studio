@@ -77,7 +77,9 @@ registration mid-flight cannot unlearn the old path. A list replacement also kee
 as tombstones in the repository cache record, so a size walk or deep refresh that starts after the
 snapshot that named them is gone still excludes their old directories. A list reset (a successful
 removal clears the snapshot before the next load) moves the cleared snapshot's paths into the same
-tombstone set, so the reset cannot forget a moved checkout either.
+tombstone set, so the reset cannot forget a moved checkout either. A parent measurement also honours
+the tombstones of every other saved repository, because a checkout of another repository nested inside
+it can move away while only that repository's own list snapshot saw it.
 
 A request answers from the newest snapshot. When the snapshot is older than its interval (display 30 s,
 deep 5 min, missing = stale) the request also starts one background refresh and returns at once.
@@ -150,11 +152,13 @@ Client -> /sizes                   -> cached display paths, verified against a f
   from the last verified registration read immediately before the walk, and the identity proof shares
   that one Git listing: a move the proof sees is also in the roots. Every final-registration path is
   excluded from the parent walk, so a checkout that moved into it between the reads is not counted
-  twice. A list replacement, and a reset after another removal, keep their dropped paths in the cache
-  record, so neither a path that disappears between the request's reads nor one the current snapshot no
-  longer names is measured or descended into. The deep refresh excludes the same paths from its walks,
-  and a checkout containing one is not read at all and keeps `deep: false`. `measureCheckout` keeps its
-  own no-symlink, single-owner rules.
+  twice, and the final listing's prunable paths are always excluded so a leftover directory first
+  marked prunable is never opened. A list replacement, and a reset after another removal, keep their
+  dropped paths in the cache record, and a parent measurement also excludes every other saved
+  repository's tombstones, so neither a path that disappears between the request's reads, one the
+  current snapshot no longer names, nor another repository's moved checkout is measured or descended
+  into. The deep refresh excludes the same paths from its walks, and a checkout containing one is not
+  read at all and keeps `deep: false`. `measureCheckout` keeps its own no-symlink, single-owner rules.
 - Isolation: size measurements are cached per repository common directory, so a pathname another
   repository measured neither serves nor retires them.
 - Data loss: the only loss path in this plugin is `git worktree remove`. No removal decision reads the
@@ -199,8 +203,9 @@ Client -> /sizes                   -> cached display paths, verified against a f
   becomes prunable at its final registration read is refused with no later command in its old
   directory; a turn that starts during the fingerprint withholds the confirmation; the size walk takes
   its roots from the same final listing as the identity proof, so a move visible exactly at that check
-  is neither measured nor opened, and a checkout moved into the parent between the reads is excluded
-  from the parent walk.
+  is neither measured nor opened, a checkout moved into the parent between the reads is excluded from
+  the parent walk, a directory the final listing marks prunable is never opened, and another
+  repository's vanished checkout nested in the parent is excluded before and after its move.
 - `sizes.test.ts`: two repositories do not serve or retire each other's measurement for one pathname.
 - `overview.test.ts`: a row without deep facts appears in the review category on the overview and in the
   list buckets.

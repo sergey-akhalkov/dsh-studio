@@ -1202,16 +1202,17 @@ contract, size cache, and routes are in [DETAIL.md](DETAIL.md).
 verifies each path against a fresh registration read, and drops a moved path before the walk. The
 walk's roots and exclusions come from the one final listing the identity proof read, and a path the
 fresh registration no longer lists — including one nested inside a checkout the scan still measures, one
-an earlier list replacement dropped, or one a reset after another removal cleared — is excluded from the
-parent walk, so its old directory is never opened. Every final-registration path is excluded too, so a
-checkout moved into the parent between the reads is counted once. The Host measures each checkout
-without following symlinks or junctions. It stops descending into another registered checkout root (that
-subtree belongs to its own workspace) and continues with the remaining files; a file count,
-elapsed-time limit, or unreadable directory marks the scan partial with its reason and never reports it
-as zero. Nested ownership alone does not. Measurements are cached per repository, so a pathname another
-repository measured neither serves nor retires them. The last value stays visible until `Rescan sizes`
-replaces it. Per-workspace totals sum linked checkouts only — the primary checkout has its own size and
-is never part of a reclaimable total.
+an earlier list replacement dropped, one a reset after another removal cleared, or one another saved
+repository's tombstone remembers — is excluded from the parent walk, so its old directory is never
+opened. Every final-registration path is excluded too, so a checkout moved into the parent between the
+reads is counted once, and a path the final listing marks `prunable` is never a root and its old
+directory is never opened. The Host measures each checkout without following symlinks or junctions. It
+stops descending into another registered checkout root (that subtree belongs to its own workspace) and
+continues with the remaining files; a file count, elapsed-time limit, or unreadable directory marks the
+scan partial with its reason and never reports it as zero. Nested ownership alone does not. Measurements
+are cached per repository, so a pathname another repository measured neither serves nor retires them. The
+last value stays visible until `Rescan sizes` replaces it. Per-workspace totals sum linked checkouts
+only — the primary checkout has its own size and is never part of a reclaimable total.
 
 **Safe automatic removal.** A sweep removes a checkout only when every commit of its branch is
 reachable from the base branch (`main`, else the primary checkout's branch), the status read is

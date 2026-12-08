@@ -114,6 +114,17 @@ repository, so the same pathname in another repository neither serves nor retire
   old path is still only known to that snapshot
 - **THEN** the next size walk and deep refresh still exclude the old path and open no directory there
 
+#### Scenario: Final registration marks a path prunable
+
+- **WHEN** a nested path first appears in the size request's final registration already `prunable`
+- **THEN** the path is never a walk root and the parent walk never opens or counts its old directory
+
+#### Scenario: Another repository's nested checkout moves away
+
+- **WHEN** a checkout of another saved repository nested inside the measured parent moves to a new path
+  and only that repository's list snapshot saw the old one
+- **THEN** the parent's size walk excludes the old path and opens no directory there
+
 ### Requirement: One registration version per response
 
 A response SHALL merge the newest deep facts onto one registration version. A checkout the deep snapshot
