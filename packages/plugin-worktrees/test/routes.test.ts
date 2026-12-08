@@ -2722,6 +2722,142 @@ describe('cached inventory and focused reads', { timeout: 240_000 }, () => {
     }
   })
 
+  it('excludes a directory the final registration marks prunable', async () => {
+    const container = await mkdtemp(join(tmpdir(), 'worktrees-sizes-final-prunable-'))
+    temporary.push(container)
+    const root = join(container, 'repo')
+    await initRepo(root)
+    const leftover = join(root, 'nested', 'leftover')
+    await mkdir(leftover, { recursive: true })
+    await writeFile(join(leftover, 'old.txt'), 'x'.repeat(1_592), 'utf8')
+    const prunable: CheckoutEntry = {
+      path: leftover,
+      head: 'a'.repeat(40),
+      branch: 'lane-gone',
+      detached: false,
+      bare: false,
+      prunable: 'gitdir file points to non-existent location',
+    }
+    let arming = false
+    const host = hostFor({ root }, CONFIG, {
+      readIdentity: async (workspace, onCheckouts) => {
+        const checkouts = await listCheckouts(workspace)
+        // The path first appears in the final listing, already prunable.
+        onCheckouts?.(arming ? [...checkouts, prunable] : checkouts)
+        return resolveRepositoryIdentity(workspace, {}, checkouts)
+      },
+      readRepository: async (workspace, depth, seen, previousPaths) =>
+        readRepository(workspace, {
+          readDepth: depth,
+          ...(seen === undefined
+            ? {}
+            : {
+                expectCommonDir: seen.commonDir,
+                ...(seen.commonId === undefined ? {} : { expectCommonId: seen.commonId }),
+              }),
+          ...(previousPaths === undefined ? {} : { excludeWalkPaths: previousPaths }),
+        }),
+    })
+    const opensOf = (path: string): number =>
+      vi.mocked(opendir).mock.calls.filter(([opened]) => samePathList([String(opened)], path))
+        .length
+    try {
+      await host.enroll(root)
+      const routes = createWorktreeRoutes(host.routes)
+      await get(routes, WORKTREES_ROUTE, { session: 's1' })
+      const expected = await measureCheckout({ root, excludeRoots: [leftover] })
+      arming = true
+      vi.mocked(opendir).mockClear()
+      const sized = await post(routes, WORKTREE_SIZES_ROUTE, { session: 's1', rescan: true })
+      expect(sized.status).toBe(200)
+      const sizes = (await sized.json()) as {
+        sizes: ReadonlyArray<{ readonly path: string; readonly size: { readonly bytes: number } }>
+      }
+      const parent = sizes.sizes.find((entry) => samePathList([entry.path], root))
+      expect(opensOf(leftover)).toBe(0)
+      expect(parent?.size.bytes).toBe(expected.bytes)
+    } finally {
+      host.dispose()
+    }
+  })
+
+  it("keeps another repository's vanished checkout out of the parent size walk", async () => {
+    const container = await mkdtemp(join(tmpdir(), 'worktrees-sizes-cross-repo-'))
+    temporary.push(container)
+    const root = join(container, 'repo')
+    await initRepo(root)
+    // Repository B lives inside A; its linked checkout is a sibling subtree of
+    // B's primary, still inside A.
+    const bRoot = join(root, 'packages', 'nested')
+    await mkdir(bRoot, { recursive: true })
+    await initRepo(bRoot)
+    const lane = join(root, 'b-lane')
+    git(bRoot, ['worktree', 'add', '-q', '-b', 'lane-b', lane])
+    await writeFile(join(lane, 'lane.txt'), 'lane\n', 'utf8')
+    const moved = join(container, 'lane-b-now')
+    let instant = Date.now()
+    const host = hostFor({ root }, CONFIG, {
+      now: () => instant,
+      readRepository: async (workspace, depth, seen, previousPaths) =>
+        readRepository(workspace, {
+          readDepth: depth,
+          ...(seen === undefined
+            ? {}
+            : {
+                expectCommonDir: seen.commonDir,
+                ...(seen.commonId === undefined ? {} : { expectCommonId: seen.commonId }),
+              }),
+          ...(previousPaths === undefined ? {} : { excludeWalkPaths: previousPaths }),
+        }),
+    })
+    const opensOf = (path: string): number =>
+      vi.mocked(opendir).mock.calls.filter(([opened]) => samePathList([String(opened)], path))
+        .length
+    try {
+      const routes = createWorktreeRoutes(host.routes)
+      const list = async (session: string): Promise<ListPayload> =>
+        (await (await get(routes, WORKTREES_ROUTE, { session })).json()) as ListPayload
+      await host.identify(bRoot)
+      await list('s1')
+      await list('s2')
+      while ((await list('s1')).cache.deepAt === null || (await list('s2')).cache.deepAt === null) {
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      }
+      const baseline = (await (
+        await post(routes, WORKTREE_SIZES_ROUTE, { session: 's1', rescan: true })
+      ).json()) as {
+        sizes: ReadonlyArray<{ readonly path: string; readonly size: { readonly bytes: number } }>
+      }
+      const before = baseline.sizes.find((entry) => samePathList([entry.path], root))
+      expect(before?.size.bytes).toBeGreaterThan(0)
+
+      // B moves its nested checkout away and leaves an ordinary directory where
+      // it was; only B's snapshot knows the old path.
+      git(bRoot, ['worktree', 'move', lane, moved])
+      await mkdir(lane, { recursive: true })
+      await writeFile(join(lane, 'old.txt'), 'x'.repeat(1_592), 'utf8')
+      instant += 31_000
+      await list('s2')
+      for (;;) {
+        const polled = await list('s2')
+        if (polled.worktrees.some((row) => samePathList([row.path], moved))) break
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      }
+
+      vi.mocked(opendir).mockClear()
+      const sized = await post(routes, WORKTREE_SIZES_ROUTE, { session: 's1', rescan: true })
+      expect(sized.status).toBe(200)
+      const sizes = (await sized.json()) as {
+        sizes: ReadonlyArray<{ readonly path: string; readonly size: { readonly bytes: number } }>
+      }
+      const after = sizes.sizes.find((entry) => samePathList([entry.path], root))
+      expect(opensOf(lane)).toBe(0)
+      expect(after?.size.bytes).toBe(before?.size.bytes)
+    } finally {
+      host.dispose()
+    }
+  })
+
   it('reads only the requested checkout on the review and removal routes', async () => {
     const { root, lane } = await confirmableLane('worktrees-focused-reads-')
     const neighbor = join(dirname(lane), 'lane-neighbor')
