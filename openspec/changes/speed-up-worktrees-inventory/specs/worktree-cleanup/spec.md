@@ -97,6 +97,23 @@ repository, so the same pathname in another repository neither serves nor retire
 - **THEN** the walk and its exclusions come from the last verified registration read, so the old path
   is neither measured nor opened
 
+#### Scenario: Move visible at the final registration check
+
+- **WHEN** the registration changes exactly when the size request proves the repository identity
+- **THEN** the walk's roots come from the same final listing the identity proof read, so the old path is
+  neither measured nor opened
+
+#### Scenario: Checkout moved into the parent between the reads
+
+- **WHEN** a checkout is registered inside the parent after the request's earlier registration read
+- **THEN** the parent's size walk excludes that checkout's root and counts its files once
+
+#### Scenario: List snapshot reset by another removal
+
+- **WHEN** a successful removal of another worktree clears the list snapshot while a moved checkout's
+  old path is still only known to that snapshot
+- **THEN** the next size walk and deep refresh still exclude the old path and open no directory there
+
 ### Requirement: One registration version per response
 
 A response SHALL merge the newest deep facts onto one registration version. A checkout the deep snapshot
