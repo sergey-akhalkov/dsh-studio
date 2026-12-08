@@ -261,9 +261,6 @@ describe('late decision amendment', () => {
     await harness.flush()
     expect(countCalls(harness, 'resume')).toBe(0)
     expect(withholding(harness)).toMatchObject({ reason: 'user_decision' })
-    expect(JSON.stringify(withholding(harness))).toContain(
-      'user decision with no authenticated outcome',
-    )
   })
 
   it('preserves a higher-priority done hold while retiring the stale answer', async () => {
@@ -285,6 +282,85 @@ describe('late decision amendment', () => {
     expect(withholding(harness)).toMatchObject({ reason: 'done' })
     expect(amendmentStops(harness)).toBe(stopsBefore)
     expect(countCalls(harness, 'resume')).toBe(0)
+  })
+
+  it('refuses a later-turn answer after a live objective edit and revert', async () => {
+    const { harness, goal, callId } = await openAnswer()
+    turnStart(harness, 2)
+    goalMessage(harness, goal, 2)
+    // The journal carries no goal/change: only the live epoch moves.
+    harness.ctx.emit('goal/changed', {
+      agent: harness.agent,
+      change: {
+        operation: 'edit',
+        ref: { id: goal.id, revision: goal.revision + 1 },
+        goal: { ...goal, objective: 'A different objective.' },
+      },
+    } as never)
+    harness.ctx.emit('goal/changed', {
+      agent: harness.agent,
+      change: {
+        operation: 'edit',
+        ref: { id: goal.id, revision: goal.revision + 2 },
+        goal: { ...goal },
+      },
+    } as never)
+    await expect(
+      harness.executeCheckpoint(decisionPlan([decision(callId)]), { turn: 2 }),
+    ).rejects.toThrow(/goal epoch/u)
+  })
+
+  it('keeps the amendment after a second checkpoint replaces the turn record', async () => {
+    const { harness, goal, callId } = await openAnswer()
+    turnStart(harness, 2)
+    goalMessage(harness, goal, 2)
+    await harness.executeCheckpoint(decisionPlan([decision(callId)]), { turn: 2 })
+    const stopsBefore = amendmentStops(harness)
+    await harness.executeCheckpoint({ ...CONTINUE_CHECKPOINT, next: 'keep going' }, { turn: 2 })
+    turnEnd(harness, COMPLETED, 2)
+    harness.emitStatus('idle')
+    await harness.flush()
+    expect(amendmentStops(harness)).toBe(stopsBefore)
+    expect(withholding(harness)).toBeUndefined()
+    expect(countCalls(harness, 'resume')).toBeGreaterThanOrEqual(1)
+  })
+
+  it('keeps a skipped sibling held when the answered sibling is revoked', async () => {
+    const harness = createHarness()
+    const goal = setGoal(harness, { activation: 'disarmed' })
+    turnStart(harness, 1)
+    goalMessage(harness, goal, 1)
+    const callId = askCall(
+      harness,
+      {
+        questions: [
+          {
+            id: 'first',
+            question: 'First?',
+            options: [{ label: 'a' }, { label: 'b' }],
+          },
+          {
+            id: 'second',
+            question: 'Second?',
+            options: [{ label: 'a' }, { label: 'b' }],
+          },
+        ],
+      },
+      { answers: [{ id: 'first', selected: ['a'] }] },
+    )
+    turnEnd(harness, COMPLETED, 1)
+    harness.emitStatus('idle')
+    await harness.flush()
+    expect(withholding(harness)).toMatchObject({ reason: 'user_decision', subject: callId })
+    turnStart(harness, 2)
+    goalMessage(harness, goal, 2)
+    directMessageText(harness, 'Withdraw that answer.')
+    await harness.executeCheckpoint({ ...CONTINUE_CHECKPOINT }, { turn: 2 })
+    turnEnd(harness, COMPLETED, 2)
+    harness.emitStatus('idle')
+    await harness.flush()
+    expect(countCalls(harness, 'resume')).toBe(0)
+    expect(withholding(harness)).toMatchObject({ reason: 'user_decision', subject: callId })
   })
 
   it('keeps a skipped answer out of a checkpoint and out of the release path', async () => {

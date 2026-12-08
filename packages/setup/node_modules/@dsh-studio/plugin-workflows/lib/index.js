@@ -8455,7 +8455,7 @@ export function apply(ctx, config = {}) {
                 const checkpointCalls = new Set();
                 const askCalls = new Set();
                 const replies = [];
-                /** The last successful checkpoint in each turn: its call and optional digest. */
+                /** The last successful checkpoint in each turn: its call, digest, and order. */
                 const lastCheckpointByTurn = new Map();
                 let turn = 0;
                 let checkpointOrder;
@@ -8490,8 +8490,29 @@ export function apply(ctx, config = {}) {
                         return undefined;
                     }
                 };
-                // The goal-creation boundary limits which questions belong to this goal;
-                // checkpoint and direct-message order spans the whole session, so a goal
+                /** The question ids one dispatched ask names; a non-JSON argument names none. */
+                const questionIdsOf = (raw) => {
+                    if (typeof raw !== 'string')
+                        return undefined;
+                    try {
+                        const value = JSON.parse(raw);
+                        if (typeof value !== 'object' || value === null)
+                            return undefined;
+                        const questions = value.questions;
+                        if (!Array.isArray(questions))
+                            return undefined;
+                        const ids = questions
+                            .map((entry) => typeof entry === 'object' && entry !== null
+                            ? entry.id
+                            : undefined)
+                            .filter((entry) => typeof entry === 'string' && entry !== '');
+                        return ids.length > 0 ? ids : undefined;
+                    }
+                    catch {
+                        return undefined;
+                    }
+                };
+                const askQuestions = new Map();
                 // created after a revocation cannot hide it from the close.
                 let start = 0;
                 for (let index = 0; index < events.length; index += 1) {
@@ -8512,7 +8533,11 @@ export function apply(ctx, config = {}) {
                             checkpointCalls.add(String(event.data.callId));
                         }
                         else if (event.data?.name === 'ask_user_question' && index >= start) {
-                            askCalls.add(String(event.data.callId));
+                            const callId = String(event.data.callId);
+                            askCalls.add(callId);
+                            const ids = questionIdsOf(event.data.arguments);
+                            if (ids !== undefined)
+                                askQuestions.set(callId, ids);
                         }
                         continue;
                     }
@@ -8525,6 +8550,7 @@ export function apply(ctx, config = {}) {
                             // inherit the previous call's digest.
                             lastCheckpointByTurn.set(turn, {
                                 callId,
+                                order: index,
                                 ...(digest === undefined ? {} : { digest }),
                             });
                             continue;
@@ -8535,7 +8561,12 @@ export function apply(ctx, config = {}) {
                             continue;
                         const answered = answerIdsOf(textOf(event.data?.message?.content));
                         if (answered !== undefined) {
-                            replies.push({ askCallId: callId, order: index, questionIds: answered, turn });
+                            replies.push({
+                                askCallId: callId,
+                                order: index,
+                                questionIds: askQuestions.get(callId) ?? answered,
+                                turn,
+                            });
                         }
                         continue;
                     }
@@ -8554,12 +8585,11 @@ export function apply(ctx, config = {}) {
                         continue;
                     // The reply carries its own answer batch: its question ids prove
                     // which questions it actually answered.
+                    const answered = answerIdsOf(typeof event.data?.text === 'string' ? event.data.text : textOf(event.data?.content));
                     replies.push({
                         askCallId: source.callId,
                         order: index,
-                        questionIds: answerIdsOf(typeof event.data?.text === 'string'
-                            ? event.data.text
-                            : textOf(event.data?.content)) ?? [],
+                        questionIds: askQuestions.get(source.callId) ?? answered ?? [],
                         turn,
                     });
                 }
@@ -8609,10 +8639,21 @@ export function apply(ctx, config = {}) {
                 const alreadySettled = (reply) => {
                     if (reply.turn === 0 || reply.turn === payload.turn)
                         return false;
-                    const keys = savedAnswerKeys(reply.turn);
-                    if (keys === undefined || reply.questionIds.length === 0)
+                    if (reply.questionIds.length === 0)
                         return false;
-                    return reply.questionIds.every((id) => keys.has(`${reply.askCallId}\u0000${id}`));
+                    // A late amendment may be recorded in any turn after the reply, not
+                    // only the reply's own turn.
+                    for (let checkpointTurn = reply.turn; checkpointTurn < payload.turn; checkpointTurn += 1) {
+                        const keys = savedAnswerKeys(checkpointTurn);
+                        const checkpoint = lastCheckpointByTurn.get(checkpointTurn);
+                        if (keys !== undefined &&
+                            checkpoint !== undefined &&
+                            reply.order < checkpoint.order &&
+                            reply.questionIds.every((id) => keys.has(`${reply.askCallId}\u0000${id}`))) {
+                            return true;
+                        }
+                    }
+                    return false;
                 };
                 return {
                     ...(checkpointOrder === undefined ? {} : { checkpointOrder }),

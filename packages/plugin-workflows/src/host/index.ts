@@ -10137,8 +10137,11 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
             questionIds: readonly string[]
             turn: number
           }> = []
-          /** The last successful checkpoint in each turn: its call and optional digest. */
-          const lastCheckpointByTurn = new Map<number, { callId: string; digest?: string }>()
+          /** The last successful checkpoint in each turn: its call, digest, and order. */
+          const lastCheckpointByTurn = new Map<
+            number,
+            { callId: string; digest?: string; order: number }
+          >()
           let turn = 0
           let checkpointOrder: number | undefined
           let lastDirectMessageSeq: number | undefined
@@ -10178,8 +10181,27 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
               return undefined
             }
           }
-          // The goal-creation boundary limits which questions belong to this goal;
-          // checkpoint and direct-message order spans the whole session, so a goal
+          /** The question ids one dispatched ask names; a non-JSON argument names none. */
+          const questionIdsOf = (raw: unknown): string[] | undefined => {
+            if (typeof raw !== 'string') return undefined
+            try {
+              const value: unknown = JSON.parse(raw)
+              if (typeof value !== 'object' || value === null) return undefined
+              const questions = (value as { questions?: unknown }).questions
+              if (!Array.isArray(questions)) return undefined
+              const ids = questions
+                .map((entry) =>
+                  typeof entry === 'object' && entry !== null
+                    ? (entry as { id?: unknown }).id
+                    : undefined,
+                )
+                .filter((entry): entry is string => typeof entry === 'string' && entry !== '')
+              return ids.length > 0 ? ids : undefined
+            } catch {
+              return undefined
+            }
+          }
+          const askQuestions = new Map<string, readonly string[]>()
           // created after a revocation cannot hide it from the close.
           let start = 0
           for (let index = 0; index < events.length; index += 1) {
@@ -10198,6 +10220,7 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
                   data?: {
                     name?: string
                     callId?: unknown
+                    arguments?: unknown
                     turn?: unknown
                     text?: unknown
                     content?: unknown
@@ -10214,7 +10237,10 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
               if (event.data?.name === 'work_checkpoint') {
                 checkpointCalls.add(String(event.data.callId))
               } else if (event.data?.name === 'ask_user_question' && index >= start) {
-                askCalls.add(String(event.data.callId))
+                const callId = String(event.data.callId)
+                askCalls.add(callId)
+                const ids = questionIdsOf(event.data.arguments)
+                if (ids !== undefined) askQuestions.set(callId, ids)
               }
               continue
             }
@@ -10229,6 +10255,7 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
                 // inherit the previous call's digest.
                 lastCheckpointByTurn.set(turn, {
                   callId,
+                  order: index,
                   ...(digest === undefined ? {} : { digest }),
                 })
                 continue
@@ -10237,7 +10264,12 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
               if (event.data?.message?.isError === true || !askCalls.has(callId)) continue
               const answered = answerIdsOf(textOf(event.data?.message?.content))
               if (answered !== undefined) {
-                replies.push({ askCallId: callId, order: index, questionIds: answered, turn })
+                replies.push({
+                  askCallId: callId,
+                  order: index,
+                  questionIds: askQuestions.get(callId) ?? answered,
+                  turn,
+                })
               }
               continue
             }
@@ -10253,15 +10285,13 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
             if (source?.kind !== 'user-question-reply' || source.callId === undefined) continue
             // The reply carries its own answer batch: its question ids prove
             // which questions it actually answered.
+            const answered = answerIdsOf(
+              typeof event.data?.text === 'string' ? event.data.text : textOf(event.data?.content),
+            )
             replies.push({
               askCallId: source.callId,
               order: index,
-              questionIds:
-                answerIdsOf(
-                  typeof event.data?.text === 'string'
-                    ? event.data.text
-                    : textOf(event.data?.content),
-                ) ?? [],
+              questionIds: askQuestions.get(source.callId) ?? answered ?? [],
               turn,
             })
           }
@@ -10317,9 +10347,26 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
             readonly turn: number
           }): boolean => {
             if (reply.turn === 0 || reply.turn === payload.turn) return false
-            const keys = savedAnswerKeys(reply.turn)
-            if (keys === undefined || reply.questionIds.length === 0) return false
-            return reply.questionIds.every((id) => keys.has(`${reply.askCallId}\u0000${id}`))
+            if (reply.questionIds.length === 0) return false
+            // A late amendment may be recorded in any turn after the reply, not
+            // only the reply's own turn.
+            for (
+              let checkpointTurn = reply.turn;
+              checkpointTurn < payload.turn;
+              checkpointTurn += 1
+            ) {
+              const keys = savedAnswerKeys(checkpointTurn)
+              const checkpoint = lastCheckpointByTurn.get(checkpointTurn)
+              if (
+                keys !== undefined &&
+                checkpoint !== undefined &&
+                reply.order < checkpoint.order &&
+                reply.questionIds.every((id) => keys.has(`${reply.askCallId}\u0000${id}`))
+              ) {
+                return true
+              }
+            }
+            return false
           }
           return {
             ...(checkpointOrder === undefined ? {} : { checkpointOrder }),
