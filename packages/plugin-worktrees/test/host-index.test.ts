@@ -951,6 +951,29 @@ describe('retained target', () => {
 })
 
 describe('cached inventory', () => {
+  it('hides a prunable registration from the cold list', async () => {
+    const primary = await newDirectory()
+    const identity = identityOf(primary)
+    const lane = join(primary, '..', 'lane-prunable-cold')
+    const prunable: WorktreeFacts = {
+      ...displayWorktree(lane),
+      checkout: { ...checkout(lane), prunable: 'gitdir file points to non-existent location' },
+    }
+    const host = repositoryHost(identity, repository(primary, identity.commonDir, []), {
+      readRepository: async () => repository(primary, identity.commonDir, [prunable]),
+    })
+    const routes = createWorktreeRoutes(host.routes)
+    try {
+      // The first list answers from the display read alone, where the prunable
+      // registration is a sweep-plan row and never a published checkout.
+      const listed = await listOf(routes)
+      expect(listed.cache.deepAt).toBeNull()
+      expect(listed.worktrees.some((row) => row.path === lane)).toBe(false)
+    } finally {
+      host.dispose()
+    }
+  })
+
   it('answers a cold list from one display read and keeps one deep refresh in flight', async () => {
     const primary = await newDirectory()
     const identity = identityOf(primary)

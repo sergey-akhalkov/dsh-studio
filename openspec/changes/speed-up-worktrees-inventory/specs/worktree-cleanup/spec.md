@@ -49,8 +49,9 @@ discarded instead of served.
 #### Scenario: Moved checkout is not walked
 
 - **WHEN** a registered checkout moved before a deep refresh and an ordinary directory sits at its old
-  path
-- **THEN** the refresh reads no facts and runs no nested walk at that old path
+  path, including when another still-registered checkout contains that old path
+- **THEN** the refresh reads no facts, runs no nested walk, and opens no directory at that old path; a
+  checkout containing it keeps `deep: false`
 
 ### Requirement: Inventory cache reuse
 
@@ -70,13 +71,17 @@ SHALL NOT walk a path that is no longer registered.
 
 #### Scenario: Moved checkout is dropped
 
-- **WHEN** a cached checkout path is no longer a registered worktree of the repository
-- **THEN** the size scan does not walk that path
+- **WHEN** a cached checkout path is no longer a registered worktree of the repository, including when
+  that path is nested inside a checkout the size scan still measures
+- **THEN** the size scan does not walk that path nor descend into it from the parent checkout
 
 ### Requirement: One registration version per response
 
 A response SHALL merge the newest deep facts onto one registration version. A checkout the deep snapshot
 does not cover SHALL be shown with `deep: false`, and `/list` and `/overview` SHALL return the same set.
+A prunable registration SHALL be a sweep-plan row only: `/list` and `/overview` SHALL NOT publish a
+checkout whose path is no longer a working tree in any cache state, and a deep row without deep facts
+SHALL NOT replace the display row it does not cover.
 
 #### Scenario: New registration during a refresh
 
@@ -124,6 +129,12 @@ most one distinct checkout, while a sweep SHALL re-verify each candidate separat
 - **THEN** the removal route reads that checkout completely; without a valid confirmation it refuses a
   checkout that is not clean, and a confirmed request is still refused when the fresh read makes the
   checkout unsafe or its fingerprint moved
+
+#### Scenario: Candidate becomes prunable at the final read
+
+- **WHEN** the addressed registration becomes prunable at the last registration read before the removal
+  decision
+- **THEN** the route refuses it and runs no later command in the old directory
 
 ### Requirement: Preview resolves covered rows before the action
 

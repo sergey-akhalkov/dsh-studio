@@ -67,7 +67,10 @@ list request of a Host lifetime therefore performs the display read inline, stor
 first deep refresh immediately; `deepAt` stays `null` until that refresh lands. The deep refresh takes
 its own fresh registration read and re-proves the repository identity before reading any facts, so the
 old path of a moved checkout is never walked; a snapshot whose repository identity changed is discarded
-instead of merged.
+instead of merged. The deep refresh also matches the display snapshot's paths against that fresh
+registration: a path it no longer lists is a vanished subtree, excluded exactly like a prunable
+registration. A checkout that contains such a subtree is not read at all — a full read could enter it
+through a scan the exclusion does not cover — so its row keeps `deep: false` and the display facts.
 
 A request answers from the newest snapshot. When the snapshot is older than its interval (display 30 s,
 deep 5 min, missing = stale) the request also starts one background refresh and returns at once.
@@ -87,7 +90,8 @@ disagree.
 - `/diff`, `/detail`, and `/remove` verify the requested path against a **fresh registration read**
   (`git worktree list --porcelain` plus the common-directory identity, about 155 ms for 213 checkouts),
   then read **that one candidate completely** — status, flagged files, submodules, ignored files, nested
-  checkouts, fingerprint. They MUST NOT read a neighbor's facts.
+  checkouts, fingerprint. They MUST NOT read a neighbor's facts. A registration that turns prunable at
+  the final registration read is refused before any file read at its old path.
 - The sweep keeps its full repository read: it plans every row and was always a background job.
 
 This is the fresh inventory the delete re-validation requirement demands: registration plus repository
@@ -99,9 +103,11 @@ The rule is one *distinct* checkout per removal, never one call per request.
 
 `/list` and `/overview` merge the newest deep facts onto **one registration version**: a checkout the
 deep snapshot does not cover is shown with `deep: false`, so both surfaces see the same set even when a
-registration changed during a refresh. Classification applies the same precedence on both surfaces — a
-known permanent protection, an unknown base, or a live turn first, then the review category for a row
-without deep facts.
+registration changed during a refresh. A deep row that carries no deep facts (a skipped parent read)
+never replaces the display row it does not cover, and a prunable registration is never published — not
+even by a cold response that has only the display snapshot. Classification applies the same precedence on
+both surfaces — a known permanent protection, an unknown base, or a live turn first, then the review
+category for a row without deep facts.
 
 The panel resolves a row without deep facts through that same candidate read. When the read proves the
 row safe, the deletion proceeds without a confirmation; when it proves the row unsafe, the route returns
@@ -129,8 +135,10 @@ Client -> /sizes                   -> cached display paths, verified against a f
   existing session/workspace authentication.
 - Filesystem boundary: the cache stores paths and Git facts only, never file content. `/sizes` walks
   only paths that a fresh `git worktree list` still registers for the requested repository; a stale
-  path is dropped before the walk, so a moved checkout cannot make the scanner descend into an ordinary
-  directory. `measureCheckout` keeps its own no-symlink, single-owner rules.
+  path is dropped before the walk, and the old path of a moved checkout — nested inside a checkout that
+  is still measured included — is excluded from the parent measurement. The deep refresh excludes the
+  same paths from its walks, and a checkout containing one is not read at all and keeps `deep: false`.
+  `measureCheckout` keeps its own no-symlink, single-owner rules.
 - Data loss: the only loss path in this plugin is `git worktree remove`. No removal decision reads the
   cache; every one re-reads its candidate completely and re-applies every protection. A stale snapshot
   can show a row that is gone or dirty; the removal refuses it.
@@ -156,14 +164,19 @@ Client -> /sizes                   -> cached display paths, verified against a f
 
 - `git.test.ts`: a display read issues no `ls-files -v`, `ls-files -s`, `ls-tree`, `ls-files --others
   --ignored`, and no nested walk; a full read still issues each; the timed-out slot retention test stays
-  green with the depth in the options object.
+  green with the depth in the options object; a full read excludes a snapshot path the fresh
+  registration no longer lists and opens no directory there.
 - `policy.test.ts`: a display fact set never yields `safe` or `eligible`; every protection the display
   read can still prove still refuses.
 - `host-index.test.ts`: with a controlled clock, a warm request returns without a read, a cold request
-  starts the first deep refresh, concurrent requests share it, and a failed refresh keeps the snapshot.
+  starts the first deep refresh, concurrent requests share it, and a failed refresh keeps the snapshot;
+  a cold response hides a prunable registration.
 - `routes.test.ts`: the list payload carries `cache` and `deep`; two list calls run one inventory read;
   `/diff` and `/remove` read one candidate and no neighbor; `/sizes` runs no inventory read and drops a
-  path the fresh registration no longer lists.
+  path the fresh registration no longer lists; a moved checkout nested inside a measured checkout yields
+  zero `opendir` calls at its old path during the size scan and the deep refresh, and the parent row
+  stays `deep: false`; a candidate that becomes prunable at its final registration read is refused with
+  no later command in its old directory.
 - `overview.test.ts`: a row without deep facts appears in the review category on the overview and in the
   list buckets.
 - `client.test.ts` / `pane.test.ts`: a `deep: false` row lands in the review bucket, is selectable, is

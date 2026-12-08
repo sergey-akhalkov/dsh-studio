@@ -388,6 +388,30 @@ describe('read depth', () => {
     ])
     expect(await walkedInto()).toBe(true)
   })
+
+  it('does not walk a snapshot path the fresh registration no longer lists', async () => {
+    const root = await newRepo()
+    // A checkout nested inside the primary one: moving it leaves an ordinary
+    // directory at its old path while the registration points elsewhere.
+    await mkdir(join(root, 'nested'), { recursive: true })
+    const oldPath = join(root, 'nested', 'lane-vanished')
+    git(root, ['worktree', 'add', '-q', '-b', 'lane-vanished', oldPath])
+    const newPath = join(root, '..', `${root.split(/[\\/]/u).pop() ?? 'repo'}-vanished-now`)
+    temporary.push(newPath)
+    git(root, ['worktree', 'move', oldPath, newPath])
+    await mkdir(oldPath, { recursive: true })
+    await writeFile(join(oldPath, 'ordinary.txt'), 'x'.repeat(512), 'utf8')
+
+    const walk = vi.mocked(opendir)
+    walk.mockClear()
+    const repository = await readRepository(root, { excludeWalkPaths: [oldPath] })
+    const parent = await rowAt(repository, root)
+    // The parent row keeps no deep claim, and the old path was never opened.
+    expect(parent?.deep).toBe(false)
+    for (const [opened] of walk.mock.calls) {
+      expect(await sameFixturePath(String(opened), oldPath)).toBe(false)
+    }
+  })
 })
 
 describe('base resolution', () => {

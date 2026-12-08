@@ -150,6 +150,8 @@ export interface WorktreeHostOptions {
     workspace: string,
     depth: 'display' | 'full',
     expected?: { readonly commonDir: string; readonly commonId?: string },
+    /** Paths an older snapshot knew; the fresh registration decides which vanished. */
+    previousPaths?: readonly string[],
   ) => Promise<RepositoryFacts>
   /** The repository's checkout paths; tests inject the fake repository's list. */
   readonly readCheckouts?: (primary: string) => Promise<readonly string[]>
@@ -434,13 +436,20 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
     workspace: string,
     entry: InventoryEntry,
     depth: 'display' | 'full',
+    previousPaths?: readonly string[],
   ): Promise<RepositoryFacts> => {
     // The expected identity travels with the read, so a replacement is refused
-    // before any checkout of it is read.
-    const facts = await options.readRepository(workspace, depth, {
-      commonDir: entry.commonDir,
-      ...(entry.commonId === undefined ? {} : { commonId: entry.commonId }),
-    })
+    // before any checkout of it is read. A path from an older snapshot travels
+    // too, so the read can refuse to walk where that registration no longer is.
+    const facts = await options.readRepository(
+      workspace,
+      depth,
+      {
+        commonDir: entry.commonDir,
+        ...(entry.commonId === undefined ? {} : { commonId: entry.commonId }),
+      },
+      previousPaths,
+    )
     if (facts.commonDir !== entry.commonDir) {
       throw new Error('the workspace now resolves to another repository')
     }
@@ -489,7 +498,11 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
         ) {
           throw new Error('the repository identity changed during the deep inventory refresh')
         }
-        const facts = await readSnapshot(workspace, entry, 'full')
+        // The display snapshot names the checkouts the last list read. A path
+        // the fresh registration no longer lists is a vanished subtree: the
+        // full read excludes it instead of walking its old directory.
+        const previousPaths = entry.display?.facts.worktrees.map((facts) => facts.checkout.path)
+        const facts = await readSnapshot(workspace, entry, 'full', previousPaths)
         if (inventories.get(entry.commonDir) === entry) {
           entry.deep = { facts: withoutPrunable(facts), at: now() }
         }
@@ -528,21 +541,25 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
   const mergedInventory = (entry: InventoryEntry): RepositoryFacts => {
     const display = entry.display as InventorySnapshot
     const deep = entry.deep
-    if (deep === undefined) return display.facts
+    // A prunable registration is a sweep-plan row only; the display and the
+    // overview never show a checkout whose path is no longer a working tree.
+    if (deep === undefined) return withoutPrunable(display.facts)
     const deepByPath = new Map(deep.facts.worktrees.map((facts) => [facts.checkout.path, facts]))
     const worktrees = display.facts.worktrees.map((facts) => {
       const candidate = deepByPath.get(facts.checkout.path)
       // A registration that changed after the deep read makes its facts stale:
-      // the current row is served deferred until a matching full read lands.
-      if (candidate === undefined || !sameRegistration(facts, candidate)) return facts
+      // the current row is served deferred until a matching full read lands. A
+      // deep row that carries no deep facts is a skipped read, so the display
+      // row keeps the fresher status it covers.
+      if (
+        candidate === undefined ||
+        candidate.deep === false ||
+        !sameRegistration(facts, candidate)
+      )
+        return facts
       return candidate
     })
-    return {
-      ...display.facts,
-      // A prunable registration is a sweep-plan row only; the display and the
-      // overview never show a checkout whose path is no longer a working tree.
-      worktrees: worktrees.filter((facts) => facts.checkout.prunable === undefined),
-    }
+    return withoutPrunable({ ...display.facts, worktrees })
   }
 
   const inventoryFor = async (
@@ -829,11 +846,17 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
       const registered = (await readRegistration(target.identity.primary)).filter(
         (checkout) => checkout.prunable === undefined,
       )
+      const isRegistered = (facts: WorktreeFacts): boolean =>
+        registered.some((checkout) => samePath(checkout.path, facts.checkout.path))
       const checkouts = display.facts.worktrees
-        .filter((facts) =>
-          registered.some((checkout) => samePath(checkout.path, facts.checkout.path)),
-        )
+        .filter(isRegistered)
         .map((facts) => ({ path: facts.checkout.path }))
+      // A display row the fresh registration no longer lists names a vanished
+      // checkout: its old directory may now hold unrelated content, so a parent
+      // walk stops there instead of descending into it.
+      const vanished = display.facts.worktrees
+        .filter((facts) => !isRegistered(facts))
+        .map((facts) => facts.checkout.path)
       // Current registrations own the exclusions. A changed set invalidates the
       // earlier measurements because a parent scan may have skipped a subtree
       // that is now ordinary files, or counted a checkout that moved.
@@ -853,7 +876,7 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
       const measured = await measureWorkspace(checkouts, sizes, {
         now,
         ...(rescan ? { rescan: true } : {}),
-        extraRoots: [...knownCheckouts],
+        extraRoots: [...knownCheckouts, ...vanished],
       })
       const result = new Map<string, WireSize>()
       for (const [path, measurement] of measured) result.set(path, wireSize(measurement))
@@ -1265,7 +1288,7 @@ export function apply(ctx: Context, rawConfig?: unknown): void {
     config,
     workspaceOf: (sessionId) => sessionWorkspace(services, sessionId),
     readIdentity: (workspace) => resolveRepositoryIdentity(workspace),
-    readRepository: (workspace, depth, expected) =>
+    readRepository: (workspace, depth, expected, previousPaths) =>
       readRepository(workspace, {
         readDepth: depth,
         ...(expected === undefined
@@ -1274,6 +1297,7 @@ export function apply(ctx: Context, rawConfig?: unknown): void {
               expectCommonDir: expected.commonDir,
               ...(expected.commonId === undefined ? {} : { expectCommonId: expected.commonId }),
             }),
+        ...(previousPaths === undefined ? {} : { excludeWalkPaths: previousPaths }),
       }),
     liveAgentCount: (workspace) => liveAgents.resolve(workspace),
     liveAgentCountNow: (workspace) => liveAgents.now(workspace),

@@ -25,7 +25,9 @@ export interface WorktreeHostOptions {
     readonly readRepository: (workspace: string, depth: 'display' | 'full', expected?: {
         readonly commonDir: string;
         readonly commonId?: string;
-    }) => Promise<RepositoryFacts>;
+    }, 
+    /** Paths an older snapshot knew; the fresh registration decides which vanished. */
+    previousPaths?: readonly string[]) => Promise<RepositoryFacts>;
     /** The repository's checkout paths; tests inject the fake repository's list. */
     readonly readCheckouts?: (primary: string) => Promise<readonly string[]>;
     /** Agents executing a turn in the workspace right now. */

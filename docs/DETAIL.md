@@ -64,7 +64,8 @@ A row whose facts lack the deep read carries `deep: false`; it is placed in the 
 selectable, never preselected, never `safe`, `eligible`, or `confirmable`, and its reason names the
 deferred deep read. That hint is all the list provides: `detail`, `diff`, and `remove` verify the
 path against a fresh `git worktree list --porcelain` plus the repository identity and read that one
-candidate completely, so one addressed removal reaches at most one distinct checkout. The cleanup
+candidate completely, so one addressed removal reaches at most one distinct checkout. A registration
+that becomes prunable at any of those reads is refused before any file read at its path. The cleanup
 preview resolves a selected review row through the same complete candidate read; a row it proves
 safe is removed without a confirmation, and a failed read deselects it. The automatic sweep keeps
 its full repository read and re-reads each candidate before removal.
