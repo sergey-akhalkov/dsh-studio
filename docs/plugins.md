@@ -1206,7 +1206,8 @@ verifies each path against a fresh registration read, and drops a moved path bef
 walk's roots and exclusions come from the one final listing the identity proof read, and a path the
 fresh registration no longer lists — including one nested inside a checkout the scan still measures, one
 an earlier list replacement dropped, one a reset after another removal cleared, or one another saved
-repository's tombstone remembers — is excluded from the parent walk, so its old directory is never
+repository's tombstone remembers (its registration reconciliation also compares the saved display
+snapshot) — is excluded from the parent walk, so its old directory is never
 opened. Every final-registration path is excluded too, so a checkout moved into the parent between the
 reads is counted once, and a path the final listing marks `prunable` is never a root and its old
 directory is never opened. The Host measures each checkout without following symlinks or junctions. It

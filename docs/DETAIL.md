@@ -55,7 +55,8 @@ snapshots instead of merging them. The deep read excludes the paths its fresh re
 lists, the tombstones of its own earlier list replacements and resets, and every other saved
 repository's tombstones, so a moved checkout's old directory is never walked — a reset after another
 removal or a manual sweep passes through the same path that retains it, and a cross-repository move is
-closed before and after that repository's next list.
+closed before and after that repository's next list — reconciliation compares the fresh list with both
+that repository's last-read paths and its saved display snapshot.
 
 The display read covers registration, creation time, the branch commit time, ancestry and the
 unmerged commits, `status --untracked-files=all`, and changed-path activity. It issues no
@@ -98,7 +99,8 @@ The `sizes` route measures each checkout of one Host-issued workspace scope. Its
 from the workspace's cached display snapshot, and its walk roots and exclusions come from the one final
 Git listing the repository identity proof read; a path the registration no longer lists is dropped
 before the walk, a path an earlier list replacement, a reset after another removal or a manual sweep, or
-another saved repository's tombstone remembers stays excluded, every final-registration path is excluded
+another saved repository's tombstone remembers stays excluded (its registration reconciliation also
+compares the saved display snapshot), every final-registration path is excluded
 from the parent walk so a checkout moved into it between the reads is counted once, and a path the final
 listing marks `prunable` is never a root and never opened from a parent. The walk does not follow
 symlinks or junctions; it stops descending into another registered checkout root (that subtree belongs to

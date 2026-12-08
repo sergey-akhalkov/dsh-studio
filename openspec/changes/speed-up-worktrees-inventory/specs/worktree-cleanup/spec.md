@@ -126,6 +126,13 @@ repository, so the same pathname in another repository neither serves nor retire
 - **THEN** the parent's size walk excludes the old path before that repository's next list, and after
   the list publishes the new path the parent's deep refresh excludes it too, opening no directory there
 
+#### Scenario: Checkout appears after its target was enrolled
+
+- **WHEN** a repository's checkout is registered after the Host enrolled its target, so only the saved
+  display snapshot names it, and it then moves away
+- **THEN** reconciling that registration records the old path from the display snapshot, and a parent's
+  size walk opens no directory there
+
 #### Scenario: Manual sweep resets the list snapshot
 
 - **WHEN** a manual sweep runs after a nested checkout moved and leaves an ordinary directory at its
