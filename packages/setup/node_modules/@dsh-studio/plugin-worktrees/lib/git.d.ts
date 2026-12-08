@@ -57,7 +57,11 @@ export interface GitOptions {
     readonly worktreeConcurrency?: number;
     /** Deadline for one worktree's initial inventory read; expiry keeps the row. */
     readonly worktreeTimeoutMs?: number;
-    /** Registrations Git marked prunable: their subtrees are never walked. */
+    /**
+     * Snapshot paths whose subtrees are never walked: a path here that the fresh
+     * registration still lists is registered, so only a vanished or prunable one
+     * is excluded.
+     */
     readonly excludeWalkPaths?: readonly string[];
     /** The repository the caller proved; a replacement is refused before any read. */
     readonly expectCommonDir?: string;

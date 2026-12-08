@@ -1833,10 +1833,13 @@ export async function readRepository(workspace, options = {}) {
     // A prunable registration names a checkout Git already considers gone; its
     // path may now hold an unrelated directory, so it never reaches a worker. It
     // still appears as a kept row, and its subtree is excluded from a parent walk.
+    // A path from an older snapshot that this registration no longer lists is
+    // vanished the same way: its old directory may now hold unrelated content.
     const listed = await listCheckouts(workspace, options);
     const checkouts = listed.filter((entry) => entry.prunable === undefined);
     const prunable = listed.filter((entry) => entry.prunable !== undefined);
-    const excludeWalkPaths = prunable.map((entry) => entry.path);
+    const vanished = resolved.excludeWalkPaths.filter((path) => !listed.some((entry) => samePath(entry.path, path)));
+    const excludeWalkPaths = [...prunable.map((entry) => entry.path), ...vanished];
     const identity = await resolveRepositoryIdentity(workspace, options, checkouts);
     // The caller's proved identity gates the walk: a replacement registered
     // between the caller's check and this listing is refused before any read.
@@ -1858,11 +1861,11 @@ export async function readRepository(workspace, options = {}) {
                 return;
             const controller = new AbortController();
             let expired = false;
-            // A prunable registration nested inside this checkout means its subtree
-            // may now hold an unrelated directory: no git or filesystem read may run
-            // here, and the row stays unverified.
+            // A prunable registration or a vanished snapshot path nested inside this
+            // checkout means its subtree may now hold an unrelated directory: no git
+            // or filesystem read may run here, and the row keeps no deep claim.
             if (excludeWalkPaths.some((path) => isInside(checkout.path, path))) {
-                facts[index] = incompleteWorktreeFacts(checkout, 'a prunable registration is nested inside this checkout', true);
+                facts[index] = incompleteWorktreeFacts(checkout, 'a registration whose path is no longer a working tree is nested inside this checkout', false);
                 continue;
             }
             let releaseBound;
@@ -2314,6 +2317,10 @@ export async function readCandidateWorktree(workspace, wantedPath, options = {},
     if (lastIndex === -1)
         return undefined;
     const lastEntry = last[lastIndex];
+    // The registration may have become prunable at this last read: its path may
+    // now hold an unrelated directory, so no file read may follow it.
+    if (lastEntry.prunable !== undefined)
+        return undefined;
     const lastRepository = await resolveRepositoryIdentity(workspace, options, last);
     const lastCommonId = await fileIdentity(lastRepository.commonDir);
     const lastIdentity = {
