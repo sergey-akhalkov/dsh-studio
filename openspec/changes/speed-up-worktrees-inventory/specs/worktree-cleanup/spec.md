@@ -123,7 +123,14 @@ repository, so the same pathname in another repository neither serves nor retire
 
 - **WHEN** a checkout of another saved repository nested inside the measured parent moves to a new path
   and only that repository's list snapshot saw the old one
-- **THEN** the parent's size walk excludes the old path and opens no directory there
+- **THEN** the parent's size walk excludes the old path before that repository's next list, and after
+  the list publishes the new path the parent's deep refresh excludes it too, opening no directory there
+
+#### Scenario: Manual sweep resets the list snapshot
+
+- **WHEN** a manual sweep runs after a nested checkout moved and leaves an ordinary directory at its
+  old path
+- **THEN** the reset keeps the cleared snapshot's paths, and the next size walk excludes the old path
 
 ### Requirement: One registration version per response
 
