@@ -5760,7 +5760,9 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
       readable: true,
       ok,
       exitCode: typeof exitCode === 'number' ? exitCode : 1,
-      exitCodeConfirmed: typeof exitCode === 'number',
+      // A sandbox runner failure reports a synthetic code; the command never
+      // ran, so its exit is not a confirmed command outcome.
+      exitCodeConfirmed: typeof exitCode === 'number' && !runnerFailed,
       ...(value.timedOut === true ? { timedOut: true } : {}),
       ...(value.aborted === true ? { aborted: true } : {}),
       ...(typeof signal === 'string' ? { signal } : {}),

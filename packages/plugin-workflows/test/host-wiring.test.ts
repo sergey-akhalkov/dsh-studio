@@ -291,6 +291,8 @@ function fakeHost(
     readonly toolAbortDuringExecute?: boolean
     /** Runs when that aborted result is produced, so a test can stop the turn there. */
     readonly onToolAborted?: () => void
+    /** Return one shell result whose sandbox runner failed before the command ran. */
+    readonly toolSandboxFailureOnce?: boolean
     /** The current goal epoch the goal-continuity status exposes to the close. */
     readonly goalEpoch?: unknown
     /** Confirmed re-ask links the goal-continuity status exposes to the close. */
@@ -395,6 +397,7 @@ function fakeHost(
   }
   if (options.toolExecute === true) {
     let abortedDuringExecute = false
+    let sandboxFailed = false
     tools.execute = async (input: {
       calls: ReadonlyArray<{ type: 'tool-call'; id: string; name: string; arguments: string }>
     }) => {
@@ -445,6 +448,37 @@ function fakeHost(
               error: {
                 message: 'the tool call was aborted',
                 info: { name: 'AbortError', code: 'ABORTED' },
+              },
+            },
+          })
+          continue
+        }
+        if (
+          !denied &&
+          call.name !== 'delegate' &&
+          options.toolSandboxFailureOnce === true &&
+          !sandboxFailed
+        ) {
+          // The sandbox runner failed before the command ran: the shell result
+          // carries exit code 1 and runnerFailed, but no tool output.
+          sandboxFailed = true
+          options.onShellResult?.()
+          results.push({
+            callId: call.id,
+            result: {
+              isError: false,
+              content: [],
+              value: {
+                kind: 'foreground',
+                cwd: workspace,
+                exitCode: 1,
+                signal: null,
+                timedOut: false,
+                aborted: false,
+                timeoutMs: 120_000,
+                sandbox: { denied: false, runnerFailed: true },
+                stdout: { text: '', truncated: false },
+                stderr: { text: '', truncated: false },
               },
             },
           })
@@ -8698,6 +8732,46 @@ describe('intake dispatch recovery', () => {
     await waitFor(async () => (await createChange())?.state === 'done')
     expect(host.toolExecutions).toHaveLength(2)
     // The completed call is never dispatched a second time.
+    await host.emit('agent/turn-stopping', { agent: host.agent, turn: 3 })
+    expect(host.toolExecutions).toHaveLength(2)
+    expect((await createChange())?.state).toBe('done')
+  })
+
+  it('leaves the run open when a sandbox runner failure lands on a turn stop', async () => {
+    const { workspace, runs, auth, run } = await preparedIntake({ id: 'create-change' })
+    const controller = new AbortController()
+    const host = fakeHost(workspace, {
+      toolExecute: true,
+      toolSandboxFailureOnce: true,
+      onShellResult: () => controller.abort(),
+    })
+    apply(host.ctx as never)
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    await runs.writeRun(workspace, run, auth)
+    const runId = run.id
+    const createChange = async () =>
+      (await runs.readAuthenticatedRun(workspace, runId, auth))?.steps.find(
+        (step) => step.id === 'create-change',
+      )
+    await host.emit('agent/turn-stopping', {
+      agent: host.agent,
+      turn: 1,
+      signal: controller.signal,
+    })
+    // The sandbox failed before the command ran: the numeric code is not a
+    // command outcome, so the stopped close persists nothing and records no
+    // confirmed exit.
+    const first = await runs.readAuthenticatedRun(workspace, runId, auth)
+    expect(first?.status).toBe('running')
+    expect((await createChange())?.state).toBe('open')
+    expect((await createChange())?.attempts).toBeUndefined()
+    expect((await createChange())?.evidence?.exitCode).toBeUndefined()
+    expect(host.toolExecutions).toHaveLength(1)
+    // The next live close retries the command that never ran, exactly once.
+    await host.emit('agent/turn-stopping', { agent: host.agent, turn: 2 })
+    await waitFor(async () => (await createChange())?.state === 'done')
+    expect(host.toolExecutions).toHaveLength(2)
+    // No second dispatch after the retry completed.
     await host.emit('agent/turn-stopping', { agent: host.agent, turn: 3 })
     expect(host.toolExecutions).toHaveLength(2)
     expect((await createChange())?.state).toBe('done')

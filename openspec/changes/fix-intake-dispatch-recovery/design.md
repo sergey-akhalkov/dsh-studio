@@ -47,7 +47,8 @@ passes.
   existing turn-close contract. The next turn owns the obligation. A plain non-zero result the
   command already produced is the exception: it is a fact the stop cannot undo and is persisted
   (D5), so the next turn cannot turn the settled failure back into a retry. An `ABORTED` result
-  from a started call carries no command outcome and stays in the persist-nothing branch.
+  from a started call and a sandbox runner failure carry no command outcome and stay in the
+  persist-nothing branch.
 
 The adapter must carry an explicit `not-started` outcome. An empty or lost result without that
 confirmation is not a refusal: it is recovered as a failure of the advance, without an automatic
@@ -59,8 +60,8 @@ The close handler passes the turn signal into `advanceIntake` and the adapter, s
 in D4 is possible. A stop that arrives after the result never reclassifies a confirmed non-zero exit,
 and the confirmed failure is persisted without the turn-stop fence so the next close cannot
 re-dispatch the command. Only a plain numeric non-zero exit is confirmed: the registry replaces a
-cancelled call's result with `ABORTED`, so an abort or a lost result is never read as a command
-failure.
+cancelled call's result with `ABORTED`, the sandbox runner reports a synthetic code when the command
+never ran, and a lost result carries no code at all, so none of them is read as a command failure.
 
 ## Alternatives rejected
 

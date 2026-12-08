@@ -5,8 +5,9 @@
 A workflow step that dispatches a tool call SHALL keep the step open and the run alive when the turn
 stop signal is already aborted before the dispatch, because no command ran. The step MUST record the
 bounded reason and its attempt count, and MUST NOT carry tool evidence. The same retryable state
-applies when the host cancels a started call and returns its `ABORTED` result without a command
-outcome; only a confirmed plain non-zero exit is terminal.
+applies when the host cancels a started call and returns its `ABORTED` result, or its sandbox runner
+failed before the command ran, leaving no command outcome; only a confirmed plain non-zero exit is
+terminal.
 
 #### Scenario: The turn stops before the dispatch
 
@@ -20,6 +21,13 @@ outcome; only a confirmed plain non-zero exit is terminal.
   no exit code
 - **THEN** the step stays open with no attempt bump, the run keeps its status, and the next close
   retries the command once
+
+#### Scenario: A sandbox runner failure is not a command exit
+
+- **WHEN** the shell result reports `sandbox.runnerFailed` with a synthetic numeric code during a
+  turn stop
+- **THEN** the step stays open with no attempt bump and no confirmed exit evidence, and the next
+  close retries the command
 
 #### Scenario: A command that ran fails
 
