@@ -1,6 +1,6 @@
 import { lstat } from 'node:fs/promises';
 import { resolveConfig } from './config.js';
-import { listCheckouts, readCandidateWorktree, readRepository, readStatusSnapshot, removeCheckout, resolveRepositoryIdentity, samePath, } from './git.js';
+import { isInside, listCheckouts, readCandidateWorktree, readRepository, readStatusSnapshot, removeCheckout, resolveRepositoryIdentity, samePath, } from './git.js';
 import { overviewPayload, workspaceId } from './overview.js';
 import { planRepository } from './policy.js';
 import { ReportStore, reportStoreId } from './report.js';
@@ -75,9 +75,15 @@ export function createWorktreeHost(options) {
     const targets = new Map();
     const identities = new Map();
     const sizes = new SizeCache(now);
+    /** The walk bounds each cached measurement was produced under, per repository. */
+    const sizeBounds = new Map();
     /** Retire one repository's measurements; another repository at a shared path keeps its own. */
     const forgetRepositorySizes = (commonDir) => {
         sizes.clearScope(commonDir);
+        for (const key of [...sizeBounds.keys()]) {
+            if (key.startsWith(`${commonDir}\u0000`))
+                sizeBounds.delete(key);
+        }
     };
     const inventories = new Map();
     const gitOptions = options.runGit === undefined ? {} : { run: options.runGit };
@@ -134,6 +140,17 @@ export function createWorktreeHost(options) {
         return facts;
     };
     /**
+     * Every path any saved record still associates with one repository: the
+     * target's last read, its display and deep snapshots, and the last list a size
+     * walk verified. A path in only one of them can still be on disk.
+     */
+    const lastKnownPaths = (target, entry) => [
+        ...target.checkouts,
+        ...(entry.display?.facts.worktrees.map((facts) => facts.checkout.path) ?? []),
+        ...entry.verified,
+        ...(entry.deep?.facts.worktrees.map((facts) => facts.checkout.path) ?? []),
+    ];
+    /**
      * Rebuild the size-exclusion set from every retained target's current
      * inventory. A failed read keeps that repository's last known paths; the
      * caller evicts measurements when the set or a registration changed.
@@ -147,26 +164,27 @@ export function createWorktreeHost(options) {
                 // working tree, and its old directory must never be walked either.
                 const entries = await readRegistration(target.identity.primary);
                 const paths = entries.map((checkout) => checkout.path);
-                // A path the repository no longer registers may still exist on disk:
-                // save it so the parent walks of every repository it was nested in keep
-                // excluding its old directory. Both the target's last-read paths and the
-                // saved display snapshot are compared: a target can be enrolled before a
-                // checkout appears, and its display snapshot may be the only record. The
-                // record is created here so an enrolled repository without a list read
-                // still keeps its vanished paths.
+                // A path any saved record knew may still exist on disk: save it so the
+                // parent walks of every repository it was nested in keep excluding its
+                // old directory. The record is created here so an enrolled repository
+                // without a list read still keeps its vanished paths.
                 const entry = inventories.get(target.identity.commonDir) ??
                     inventoryEntryFor(target.identity.commonDir, target.commonId);
-                const saved = [
-                    ...target.checkouts,
-                    ...(entry.display?.facts.worktrees.map((facts) => facts.checkout.path) ?? []),
-                ];
-                for (const path of saved) {
+                for (const path of lastKnownPaths(target, entry)) {
                     if (!paths.some((other) => samePath(other, path)))
                         entry.vanished.add(path);
                 }
                 for (const checkout of entries) {
                     if (checkout.prunable !== undefined)
                         entry.vanished.add(checkout.path);
+                }
+                // A successful reconciliation clears the temporary tombstone of every
+                // path it re-confirms as a working tree; the current registration is a
+                // walk root anyway.
+                for (const path of [...entry.vanished]) {
+                    const confirmed = entries.some((checkout) => checkout.prunable === undefined && samePath(checkout.path, path));
+                    if (confirmed)
+                        entry.vanished.delete(path);
                 }
                 if (target.checkouts.join('\u0000') !== paths.join('\u0000')) {
                     target.checkouts = paths;
@@ -176,11 +194,12 @@ export function createWorktreeHost(options) {
                     next.add(path);
             }
             catch {
-                // A failed read cannot confirm the last known paths: keep them out of
-                // every parent walk (and its deep read false) until a read succeeds.
+                // A failed read cannot confirm the last known paths: keep the whole saved
+                // set out of every parent walk (and its deep read false) until a read
+                // succeeds.
                 const entry = inventories.get(target.identity.commonDir) ??
                     inventoryEntryFor(target.identity.commonDir, target.commonId);
-                for (const path of target.checkouts) {
+                for (const path of lastKnownPaths(target, entry)) {
                     next.add(path);
                     entry.vanished.add(path);
                 }
@@ -366,10 +385,8 @@ export function createWorktreeHost(options) {
                 // fresh registration before the walk. Reconcile the other retained
                 // repositories first: a nested checkout of another repository may have
                 // moved since that repository's last list, and its old directory must
-                // not be walked here either. A changed registration also invalidates the
-                // cached measurements whose walk bounds it changed.
-                if (await refreshKnownCheckouts())
-                    sizes.clear();
+                // not be walked here either.
+                await refreshKnownCheckouts();
                 const latestPaths = entry.display?.facts.worktrees.map((facts) => facts.checkout.path) ?? [];
                 const foreignVanished = [...inventories.values()]
                     .filter((other) => other !== entry)
@@ -432,6 +449,9 @@ export function createWorktreeHost(options) {
             return withoutPrunable(display.facts);
         const deepByPath = new Map(deep.facts.worktrees.map((facts) => [facts.checkout.path, facts]));
         const displayIsNewer = display.at > deep.at;
+        // Ancestry measured against another base cannot be merged onto this display
+        // version: the row would claim a result the base never had.
+        const baseMatched = deep.facts.base === display.facts.base && deep.facts.baseCommit === display.facts.baseCommit;
         const worktrees = display.facts.worktrees.map((facts) => {
             const candidate = deepByPath.get(facts.checkout.path);
             // A registration that changed after the deep read makes its facts stale:
@@ -439,6 +459,7 @@ export function createWorktreeHost(options) {
             // deep row that carries no deep facts is a skipped read, so the display
             // row keeps the fresher status it covers.
             if (candidate === undefined ||
+                !baseMatched ||
                 candidate.deep === false ||
                 !sameRegistration(facts, candidate))
                 return facts;
@@ -702,11 +723,9 @@ export function createWorktreeHost(options) {
                 throw new Error('the workspace no longer resolves to its enrolled repository');
             }
             const display = await displaySnapshot(target.identity.primary, entry);
-            // Current registrations own the exclusions. A changed set invalidates this
-            // repository's earlier measurements because a parent scan may have skipped
-            // a subtree that is now ordinary files, or counted a checkout that moved.
-            if (await refreshKnownCheckouts())
-                sizes.clearScope(target.identity.commonDir);
+            // Current registrations own the exclusions; the bounds below evict only
+            // the measurements whose walk bounds changed.
+            await refreshKnownCheckouts();
             // The identity proof and the walk roots share one final Git listing: a move
             // the check sees therefore also supplies the registration the walk uses.
             const proof = {};
@@ -769,22 +788,38 @@ export function createWorktreeHost(options) {
             const foreignVanished = [...inventories.values()]
                 .filter((other) => other !== entry)
                 .flatMap((other) => [...other.vanished]);
+            const exclusions = [
+                ...knownCheckouts,
+                ...vanished,
+                ...foreignVanished,
+                // Every final-registration path is another checkout's root: one that
+                // moved into this parent after knownCheckouts was read must not be
+                // counted twice.
+                ...registered.map((checkout) => checkout.path),
+                // A prunable registration owns no working tree, but the directory its
+                // old path names may still hold unrelated content.
+                ...prunable,
+            ];
+            // A cached measurement is reusable only under the walk bounds it was taken
+            // with: reusing it after a nested root appeared or vanished undercounts or
+            // double-counts that subtree.
+            const scope = target.identity.commonDir;
+            for (const checkout of checkouts) {
+                const bounds = exclusions
+                    .filter((path) => !samePath(path, checkout.path) && isInside(checkout.path, path))
+                    .sort()
+                    .join('\u0000');
+                const key = `${scope}\u0000${checkout.path}`;
+                if (sizeBounds.get(key) !== bounds) {
+                    sizeBounds.set(key, bounds);
+                    sizes.delete(checkout.path, scope);
+                }
+            }
             const measured = await measureWorkspace(checkouts, sizes, {
                 now,
-                scope: target.identity.commonDir,
+                scope,
                 ...(rescan ? { rescan: true } : {}),
-                extraRoots: [
-                    ...knownCheckouts,
-                    ...vanished,
-                    ...foreignVanished,
-                    // Every final-registration path is another checkout's root: one that
-                    // moved into this parent after knownCheckouts was read must not be
-                    // counted twice.
-                    ...registered.map((checkout) => checkout.path),
-                    // A prunable registration owns no working tree, but the directory its
-                    // old path names may still hold unrelated content.
-                    ...prunable,
-                ],
+                extraRoots: exclusions,
             });
             const result = new Map();
             for (const [path, measurement] of measured)

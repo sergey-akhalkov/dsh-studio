@@ -1184,11 +1184,13 @@ keeps the paths captured when the request answered, the paths an earlier list re
 paths a reset after another removal or a manual sweep cleared, and the tombstones of every other
 repository that owns a checkout nested in this one; it reconciles those other registrations before its
 walk, so neither a list refresh landing during its identity check nor a replacement, reset, or
-cross-repository move that already dropped the snapshot can unlearn an old path. Reconciliation keeps
-the `prunable` or unreadable registrations' last known paths excluded, and a changed registration drops
-the cached sizes whose walk bounds moved. When the display snapshot is newer than the deep one, its
+cross-repository move that already dropped the snapshot can unlearn an old path. Reconciliation compares the fresh registration with every
+saved record, keeps `prunable` paths excluded, temporarily excludes an unreadable registration's whole
+last-known set (cleared when a read re-confirms it), and re-measures only the roots whose walk bounds
+moved. When the display snapshot is newer than the deep one, its
 status inventory is
-overlaid on the deep row, so a stale deep read cannot hide a detected edit. Every removal route verifies
+overlaid on the deep row, so a stale deep read cannot hide a detected edit; a deep row measured against
+another base is not merged. Every removal route verifies
 the path against a fresh registration read and reads its one candidate completely, and a turn that
 starts during the fingerprint withholds the confirmation, so the cached list is only a hint. No
 plugin-owned registry is authoritative, so a checkout changed outside DSH is reflected on the next
