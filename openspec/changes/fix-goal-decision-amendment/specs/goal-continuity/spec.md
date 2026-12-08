@@ -79,7 +79,7 @@ The `work_checkpoint` tool SHALL merge a trusted host assumption for a pending a
 #### Scenario: An unreadable acceptance journal keeps the wait
 
 - **WHEN** the accepted-amendment journal exists but cannot be read
-- **THEN** the answer is not treated as settled, the dependent work stays withheld, and a replay is refused until the journal recovers
+- **THEN** the answer is not treated as settled even when a saved checkpoint carries it, the dependent work stays withheld, the close refuses, and a replay is refused until the journal recovers
 
 #### Scenario: An answer to a superseded call is refused
 

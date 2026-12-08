@@ -1749,13 +1749,18 @@ export function checkpointCloseIssue(input: {
   /**
    * The goal supervisor's live re-check for one assumed ask. The full-identity
    * key resolves a clipped display id, and `legacy` is the saved record's
-   * explicit pre-v2 marker (only it may accept a missing review).
+   * supported pre-v2 (version 1) marker; unknown versions need review evidence.
    */
   readonly assumptionActive?: (
     askCallId: string,
     askCallIdKey: string | undefined,
     legacy: boolean,
   ) => boolean
+  /**
+   * The accepted-amendment journal's read state. An unreadable journal keeps a
+   * dependent answered decision open even when the checkpoint carries the answer.
+   */
+  readonly amendmentJournalState?: 'ok' | 'missing' | 'unreadable'
   /** The current goal epoch; an assumed decision with a stale epoch does not pass. */
   readonly epoch?: CheckpointGoalEpoch
   /**
@@ -1882,6 +1887,11 @@ export function checkpointCloseIssue(input: {
   ) {
     return 'the checkpoint record contents do not match its write-time digest; write an amended work_checkpoint before the close'
   }
+  // An unreadable acceptance journal is not an absent one: a saved answered
+  // decision cannot close while the evidence that authenticated it is unreadable.
+  if (input.amendmentJournalState === 'unreadable' && answeredDecisions.length > 0) {
+    return 'the accepted-amendment journal cannot be read; recover it and retry the close'
+  }
   const recordedEpoch = record.epoch
   const epochMismatch =
     input.epoch === undefined ||
@@ -1911,7 +1921,7 @@ export function checkpointCloseIssue(input: {
   // a sibling assumption with a revoked grant invalidates the whole decision set,
   // and an unreadable or absent review cannot confirm a current-format decision.
   if (input.assumptionActive !== undefined) {
-    const legacyCheckpoint = record.version !== 2
+    const legacyCheckpoint = record.version === 1
     const stale = assumedDecisions.find(
       (decision) =>
         !input.assumptionActive?.(decision.askCallId, decision.keyAsk, legacyCheckpoint),

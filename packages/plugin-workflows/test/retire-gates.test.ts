@@ -1091,7 +1091,11 @@ describe('owned checkpoint decisions', () => {
         readonly defaultOnPending?: boolean
         readonly checkpointOrder?: number
         readonly questionReplies?: readonly { readonly askCallId: string; readonly order: number }[]
-        readonly assumptionActive?: boolean | ((askCallId: string) => boolean)
+        readonly assumptionActive?:
+          | boolean
+          | ((askCallId: string, askCallIdKey?: string, legacy?: boolean) => boolean)
+        readonly recordVersion?: 1 | 2 | 3 | 'missing'
+        readonly amendmentJournalState?: 'ok' | 'missing' | 'unreadable'
       } = {},
     ) => {
       const assumed = decisions.some((decision) => decision.kind === 'assumed')
@@ -1113,7 +1117,7 @@ describe('owned checkpoint decisions', () => {
       return checkpointCloseIssue({
         record: {
           ...base,
-          version: 2,
+          ...(options.recordVersion === 'missing' ? {} : { version: options.recordVersion ?? 2 }),
           checkpoint: 'checkpoint-1-aaaaaaaa',
           revision: 1,
           callId,
@@ -1139,11 +1143,14 @@ describe('owned checkpoint decisions', () => {
         ...(options.assumptionActive === undefined
           ? {}
           : {
-              assumptionActive: (askCallId: string) =>
+              assumptionActive: (askCallId: string, askCallIdKey?: string, legacy?: boolean) =>
                 typeof options.assumptionActive === 'function'
-                  ? options.assumptionActive(askCallId)
+                  ? options.assumptionActive(askCallId, askCallIdKey, legacy)
                   : options.assumptionActive === true,
             }),
+        ...(options.amendmentJournalState === undefined
+          ? {}
+          : { amendmentJournalState: options.amendmentJournalState }),
         ...(epoch === undefined ? {} : { epoch }),
       })
     }
@@ -1164,6 +1171,37 @@ describe('owned checkpoint decisions', () => {
     expect(
       close([{ id: 'guard', askCallId: 'ask-1', kind: 'assumed', reversible: true }], {
         assumptionActive: true,
+      }),
+    ).toBeUndefined()
+
+    // Only the explicitly supported old version is the legacy marker; an unknown
+    // or missing version still needs verified review evidence.
+    let legacySeen: boolean | undefined
+    const captureLegacy = (_ask: string, _key?: string, legacy?: boolean): boolean => {
+      legacySeen = legacy
+      return true
+    }
+    const assumed = [{ id: 'guard', askCallId: 'ask-1', kind: 'assumed', reversible: true }]
+    expect(close(assumed, { assumptionActive: captureLegacy })).toBeUndefined()
+    expect(legacySeen).toBe(false)
+    expect(close(assumed, { recordVersion: 1, assumptionActive: captureLegacy })).toBeUndefined()
+    expect(legacySeen).toBe(true)
+    expect(close(assumed, { recordVersion: 3, assumptionActive: captureLegacy })).toBeUndefined()
+    expect(legacySeen).toBe(false)
+    expect(
+      close(assumed, { recordVersion: 'missing', assumptionActive: captureLegacy }),
+    ).toBeUndefined()
+    expect(legacySeen).toBe(false)
+    // An unreadable acceptance journal keeps a saved answered decision open; an
+    // absent journal is not an error.
+    expect(
+      close([{ id: 'guard', askCallId: 'ask-1', kind: 'answered' }], {
+        amendmentJournalState: 'unreadable',
+      }),
+    ).toContain('journal cannot be read')
+    expect(
+      close([{ id: 'guard', askCallId: 'ask-1', kind: 'answered' }], {
+        amendmentJournalState: 'missing',
       }),
     ).toBeUndefined()
 

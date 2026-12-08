@@ -10383,6 +10383,8 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
             askCallIdKey?: unknown,
             legacy?: unknown,
           ) => unknown
+          /** The accepted-amendment journal's read state; absence is not an error. */
+          amendmentJournalStateFor?: (agent: unknown) => unknown
         }>('goalContinuityStatus')
         const effectiveDefaultOnPending = goalContinuity?.defaultOnPending === true
         const isGoalEpoch = (
@@ -10442,6 +10444,18 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
             ? {}
             : { lastDirectMessageSeq: replyEvidence.lastDirectMessageSeq }),
           defaultOnPending: effectiveDefaultOnPending,
+          ...(typeof goalContinuity?.amendmentJournalStateFor === 'function'
+            ? {
+                amendmentJournalState: (() => {
+                  try {
+                    const state = goalContinuity.amendmentJournalStateFor?.(payload.agent)
+                    return state === 'ok' || state === 'missing' ? state : 'unreadable'
+                  } catch {
+                    return 'unreadable' as const
+                  }
+                })(),
+              }
+            : {}),
           ...(typeof goalContinuity?.assumptionActiveFor === 'function'
             ? {
                 assumptionActive: (

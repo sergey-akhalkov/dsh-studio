@@ -1349,6 +1349,11 @@ export function checkpointCloseIssue(input) {
         (recomputedDigest === undefined || recordedDigest !== recomputedDigest)) {
         return 'the checkpoint record contents do not match its write-time digest; write an amended work_checkpoint before the close';
     }
+    // An unreadable acceptance journal is not an absent one: a saved answered
+    // decision cannot close while the evidence that authenticated it is unreadable.
+    if (input.amendmentJournalState === 'unreadable' && answeredDecisions.length > 0) {
+        return 'the accepted-amendment journal cannot be read; recover it and retry the close';
+    }
     const recordedEpoch = record.epoch;
     const epochMismatch = input.epoch === undefined ||
         recordedEpoch === undefined ||
@@ -1375,7 +1380,7 @@ export function checkpointCloseIssue(input) {
     // a sibling assumption with a revoked grant invalidates the whole decision set,
     // and an unreadable or absent review cannot confirm a current-format decision.
     if (input.assumptionActive !== undefined) {
-        const legacyCheckpoint = record.version !== 2;
+        const legacyCheckpoint = record.version === 1;
         const stale = assumedDecisions.find((decision) => !input.assumptionActive?.(decision.askCallId, decision.keyAsk, legacyCheckpoint));
         if (stale !== undefined) {
             return `an assumed decision for ask ${stale.askCallId} no longer holds its grant, epoch, or trust; write an amended work_checkpoint with a fresh decision`;

@@ -8703,6 +8703,19 @@ export function apply(ctx, config = {}) {
                     ? {}
                     : { lastDirectMessageSeq: replyEvidence.lastDirectMessageSeq }),
                 defaultOnPending: effectiveDefaultOnPending,
+                ...(typeof goalContinuity?.amendmentJournalStateFor === 'function'
+                    ? {
+                        amendmentJournalState: (() => {
+                            try {
+                                const state = goalContinuity.amendmentJournalStateFor?.(payload.agent);
+                                return state === 'ok' || state === 'missing' ? state : 'unreadable';
+                            }
+                            catch {
+                                return 'unreadable';
+                            }
+                        })(),
+                    }
+                    : {}),
                 ...(typeof goalContinuity?.assumptionActiveFor === 'function'
                     ? {
                         assumptionActive: (askCallId, askCallIdKey, legacy) => {
