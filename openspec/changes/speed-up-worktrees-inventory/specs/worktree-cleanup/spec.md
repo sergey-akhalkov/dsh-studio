@@ -60,6 +60,13 @@ discarded instead of served.
 - **THEN** the deep refresh still excludes the old path, opens no directory there, and the containing
   checkout carries `deep: false`
 
+#### Scenario: Only the list snapshot refreshed first
+
+- **WHEN** the list snapshot replaced the registration before the request and the deep snapshot expires
+  later, so no current list snapshot names the old path
+- **THEN** the deep refresh still excludes that old path, opens no directory there, and the containing
+  checkout carries `deep: false`
+
 ### Requirement: Inventory cache reuse
 
 `/sizes` and `/overview` SHALL take the checkout list from the cached display snapshot and SHALL NOT
@@ -82,6 +89,13 @@ repository, so the same pathname in another repository neither serves nor retire
 - **WHEN** a cached checkout path is no longer a registered worktree of the repository, including when
   that path is nested inside a checkout the size scan still measures
 - **THEN** the size scan does not walk that path nor descend into it from the parent checkout
+
+#### Scenario: Registration changes between the size request's reads
+
+- **WHEN** the size request's first registration read still lists a checkout whose registration changes
+  before the walk starts
+- **THEN** the walk and its exclusions come from the last verified registration read, so the old path
+  is neither measured nor opened
 
 ### Requirement: One registration version per response
 

@@ -73,7 +73,9 @@ registration. A checkout that contains such a subtree is not read at all — a f
 through a scan the exclusion does not cover — so its row keeps `deep: false` and the display facts.
 The refresh captures the request's display paths before its first await and reconciles them with any
 newer display snapshot it finds after the identity check, so a display refresh that publishes the new
-registration mid-flight cannot unlearn the old path.
+registration mid-flight cannot unlearn the old path. A list replacement also keeps the paths it drops
+as tombstones in the repository cache record, so a size walk or deep refresh that starts after the
+snapshot that named them is gone still excludes their old directories.
 
 A request answers from the newest snapshot. When the snapshot is older than its interval (display 30 s,
 deep 5 min, missing = stale) the request also starts one background refresh and returns at once.
@@ -142,9 +144,12 @@ Client -> /sizes                   -> cached display paths, verified against a f
 - Filesystem boundary: the cache stores paths and Git facts only, never file content. `/sizes` walks
   only paths that a fresh `git worktree list` still registers for the requested repository; a stale
   path is dropped before the walk, and the old path of a moved checkout — nested inside a checkout that
-  is still measured included — is excluded from the parent measurement. The deep refresh excludes the
-  same paths from its walks, and a checkout containing one is not read at all and keeps `deep: false`.
-  `measureCheckout` keeps its own no-symlink, single-owner rules.
+  is still measured included — is excluded from the parent measurement. The roots and exclusions come
+  from the last verified registration read immediately before the walk, and a list replacement keeps
+  its dropped paths in the cache record, so neither a path that disappears between the request's reads
+  nor one the current snapshot no longer names is measured or descended into. The deep refresh excludes
+  the same paths from its walks, and a checkout containing one is not read at all and keeps
+  `deep: false`. `measureCheckout` keeps its own no-symlink, single-owner rules.
 - Isolation: size measurements are cached per repository common directory, so a pathname another
   repository measured neither serves nor retires them.
 - Data loss: the only loss path in this plugin is `git worktree remove`. No removal decision reads the
@@ -184,9 +189,11 @@ Client -> /sizes                   -> cached display paths, verified against a f
   path the fresh registration no longer lists; a moved checkout nested inside a measured checkout yields
   zero `opendir` calls at its old path during the size scan and the deep refresh, and the parent row
   stays `deep: false`, including when both snapshots refresh together and the display refresh lands
-  during the deep identity check; a candidate that becomes prunable at its final registration read is
+  during the deep identity check, and when only the list snapshot refreshed earlier and no snapshot
+  still names the old path; a candidate that becomes prunable at its final registration read is
   refused with no later command in its old directory; a turn that starts during the fingerprint
-  withholds the confirmation.
+  withholds the confirmation; the size walk takes its roots from the last verified registration read, so
+  a path that disappears between the request's two reads is neither measured nor opened.
 - `sizes.test.ts`: two repositories do not serve or retire each other's measurement for one pathname.
 - `overview.test.ts`: a row without deep facts appears in the review category on the overview and in the
   list buckets.

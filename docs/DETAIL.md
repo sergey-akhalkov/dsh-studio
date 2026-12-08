@@ -91,17 +91,18 @@ only the automatic sweep and leave the explicit manual path.
 ## Disk usage and the overview
 
 The `sizes` route measures each checkout of one Host-issued workspace scope. Its checkout list comes
-from the workspace's cached display snapshot, verified against a fresh registration read; a path the
-registration no longer lists is dropped before the walk. The walk does not follow
-symlinks or junctions; it stops descending into another registered checkout root (that subtree belongs
-to its own workspace) and continues with the remaining files, and it stops at 20,000 files, 5 seconds,
-or an unreadable directory. A limit or read failure marks the measurement `partial` with the reason
-instead of reporting zero; a nested ownership boundary alone does not. Measurements are cached for
-two minutes and scoped to the repository, so a pathname another repository measured neither serves nor
-retires them; `Rescan sizes` bypasses a fresh cache, rescans every workspace listed in the overview
-(not only ones with an unknown total), and keeps the previous values on screen until the new ones
-replace them. The `list` and `overview` routes read the cache and never scan, so a workspace with no
-measurement shows `null` rather than `0`.
+from the workspace's cached display snapshot, and its walk roots and exclusions come from the last
+verified registration read immediately before the walk; a path the registration no longer lists is
+dropped before the walk, and a path an earlier list replacement dropped stays excluded too. The walk
+does not follow symlinks or junctions; it stops descending into another registered checkout root (that
+subtree belongs to its own workspace) and continues with the remaining files, and it stops at 20,000
+files, 5 seconds, or an unreadable directory. A limit or read failure marks the measurement `partial`
+with the reason instead of reporting zero; a nested ownership boundary alone does not. Measurements are
+cached for two minutes and scoped to the repository, so a pathname another repository measured neither
+serves nor retires them; `Rescan sizes` bypasses a fresh cache, rescans every workspace listed in the
+overview (not only ones with an unknown total), and keeps the previous values on screen until the new
+ones replace them. The `list` and `overview` routes read the cache and never scan, so a workspace with
+no measurement shows `null` rather than `0`.
 
 The `overview` route accepts only the current live session or a Host-issued workspace identifier, never
 a path. It maps each retained workspace to its primary checkout, dedupes by Git common directory, and
