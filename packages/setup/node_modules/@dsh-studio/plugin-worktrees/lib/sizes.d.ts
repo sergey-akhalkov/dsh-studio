@@ -40,19 +40,23 @@ export declare class SizeCache {
     private readonly latest;
     private readonly complete;
     constructor(now?: () => number, freshMs?: number);
+    /** One repository's path: the same pathname in another repository stays apart. */
+    private key;
     /**
      * The value to display: a partial rescan retains the last complete bytes and
      * adds the new failure reason. A partial value before any complete scan keeps
      * its measured lower bound; a failed root scan reports unknown (null).
      */
-    get(path: string): SizeMeasurement | undefined;
+    get(path: string, scope?: string): SizeMeasurement | undefined;
     /** The stored value, without the last-complete substitution. */
-    raw(path: string): SizeMeasurement | undefined;
+    raw(path: string, scope?: string): SizeMeasurement | undefined;
     /** Whether the last scan is still fresh. */
-    isFresh(path: string): boolean;
-    set(path: string, measurement: SizeMeasurement): void;
+    isFresh(path: string, scope?: string): boolean;
+    set(path: string, measurement: SizeMeasurement, scope?: string): void;
     /** Forget one path's measurement; a replacement must not inherit it. */
-    delete(path: string): void;
+    delete(path: string, scope?: string): void;
+    /** Forget every measurement of one repository scope, and no other repository's. */
+    clearScope(scope: string): void;
     /** Forget every measurement; a replaced repository must start unmeasured. */
     clear(): void;
 }
@@ -69,6 +73,8 @@ export interface WorkspaceScanOptions {
     readonly rescan?: boolean;
     /** Other known checkouts whose subtrees belong to another workspace. */
     readonly extraRoots?: readonly string[];
+    /** The repository the measurements belong to; the same path in another one stays separate. */
+    readonly scope?: string;
 }
 /**
  * Measure every checkout of one workspace, reusing fresh cache entries unless

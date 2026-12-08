@@ -411,7 +411,7 @@ export function createWorktreeRoutes(host) {
                         // A Host without the workspace registry still lists from one full
                         // read; there is no cache to report.
                         const { plan, facts } = await planWorkspace(host, resolved.workspace, resolved.commonDir);
-                        const cached = host.views?.cachedSizes(plan.worktrees.map((row) => row.path)) ?? new Map();
+                        const cached = host.views?.cachedSizes(facts.commonDir, plan.worktrees.map((row) => row.path)) ?? new Map();
                         const at = host.now();
                         return jsonResponse(200, listPayload(plan, facts, host.config, cached, {
                             state: 'fresh',
@@ -420,7 +420,7 @@ export function createWorktreeRoutes(host) {
                         }));
                     }
                     const plan = planRepository(inventory.facts, host.config, host.now(), await host.liveAgentCount(resolved.workspace));
-                    const cached = host.views?.cachedSizes(plan.worktrees.map((row) => row.path)) ?? new Map();
+                    const cached = host.views?.cachedSizes(inventory.facts.commonDir, plan.worktrees.map((row) => row.path)) ?? new Map();
                     return jsonResponse(200, listPayload(plan, inventory.facts, host.config, cached, inventory.cache));
                 }
                 catch (error) {
@@ -448,7 +448,7 @@ export function createWorktreeRoutes(host) {
                     }
                     const liveAgents = await host.liveAgentCount(resolved.workspace);
                     const row = planCandidate(fresh.facts, fresh.identity, host, liveAgents);
-                    const size = host.views?.cachedSizes([row.path]).get(row.path) ?? null;
+                    const size = host.views?.cachedSizes(fresh.identity.commonDir, [row.path]).get(row.path) ?? null;
                     return jsonResponse(200, await detailOf(row, fresh.facts, fresh.identity.baseCommit, size, fresh.changedReason ?? liveTurnRefusal(liveAgents)));
                 }
                 catch (error) {
@@ -623,6 +623,15 @@ export function createWorktreeRoutes(host) {
                     const confirmation = firstAttempt.confirmation;
                     if (confirmation === undefined) {
                         return errorResponse(409, 'ancestry against the base branch is unavailable, so the deletion cannot be reviewed');
+                    }
+                    // The fingerprint hashing has just awaited: a turn that started during
+                    // it must not receive a confirmation.
+                    const countedAfterHash = host.liveAgentCountNow?.(workspace);
+                    const startedRefusal = countedAfterHash === undefined ? undefined : liveTurnRefusal(countedAfterHash);
+                    if (startedRefusal !== undefined) {
+                        return errorResponse(409, startedRefusal, {
+                            detail: await detailOf(row, worktree, fresh.identity.baseCommit, null, startedRefusal),
+                        });
                     }
                     if (!confirm) {
                         return errorResponse(409, 'This worktree is not safely removable; a confirmation is required.', { confirmation });
@@ -941,7 +950,7 @@ export function createWorktreeRoutes(host) {
                             refusal = 'the changes moved while the review was rendered; review again';
                         }
                     }
-                    const size = host.views?.cachedSizes([row.path]).get(row.path) ?? null;
+                    const size = host.views?.cachedSizes(fresh.identity.commonDir, [row.path]).get(row.path) ?? null;
                     const payload = {
                         worktree: wireRow(row, size, confirmation !== undefined),
                         base: fresh.identity.base ?? null,
