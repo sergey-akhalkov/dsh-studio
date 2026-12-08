@@ -329,11 +329,11 @@ export declare function checkpointCloseIssue(input: {
     /** The effective assumption policy; absent means unknown, so an assumption is not eligible. */
     readonly defaultOnPending?: boolean;
     /**
-     * The goal supervisor's live re-check for one assumed ask: grant identity,
-     * epoch, review trust, and no later direct message. Absent keeps the legacy
-     * receipt-only read for a host without the goal-continuity status service.
+     * The goal supervisor's live re-check for one assumed ask. The full-identity
+     * key resolves a clipped display id, and `legacy` is the saved record's
+     * explicit pre-v2 marker (only it may accept a missing review).
      */
-    readonly assumptionActive?: (askCallId: string) => boolean;
+    readonly assumptionActive?: (askCallId: string, askCallIdKey: string | undefined, legacy: boolean) => boolean;
     /** The current goal epoch; an assumed decision with a stale epoch does not pass. */
     readonly epoch?: CheckpointGoalEpoch;
     /**

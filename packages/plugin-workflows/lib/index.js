@@ -8705,9 +8705,9 @@ export function apply(ctx, config = {}) {
                 defaultOnPending: effectiveDefaultOnPending,
                 ...(typeof goalContinuity?.assumptionActiveFor === 'function'
                     ? {
-                        assumptionActive: (askCallId) => {
+                        assumptionActive: (askCallId, askCallIdKey, legacy) => {
                             try {
-                                return goalContinuity.assumptionActiveFor?.(payload.agent, askCallId) === true;
+                                return (goalContinuity.assumptionActiveFor?.(payload.agent, askCallId, askCallIdKey, legacy) === true);
                             }
                             catch {
                                 return false;

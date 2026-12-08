@@ -506,14 +506,12 @@ describe('session 1950ab52 replay', () => {
     expect(amendedRecord.next).toContain('Use the session context')
     expect(amendedRecord.next).not.toContain('repeat the already-restored')
     expect(noticeText(harness.injected.at(-1) as never)).toContain('new action')
-    // The late reply is a direct message: it revokes the turn-1 assumptions and
-    // only the answered ask is fresh in this turn. The other four revoked asks
-    // stay pending, so the goal withholds instead of resuming on carried answers.
+    // The reply revokes only its own ask's assumption: the other four observed
+    // assumptions stay valid, so the amended checkpoint closes and resumes again.
     turnEnd(harness, FINAL, 2)
     await settle(harness)
-    expect(countCalls(harness, 'resume')).toBe(1)
-    expect(withholdingReason(harness.workspace, harness.session.id)).toBe('pending-decision')
-    expect(noticeText(harness.injected.at(-1) as never)).toContain('pending')
+    expect(countCalls(harness, 'resume')).toBe(2)
+    expect(withholdingReason(harness.workspace, harness.session.id)).toBeUndefined()
   })
 
   it('replays the grant-backed fixture under both policies and the withdrawn grant', async () => {

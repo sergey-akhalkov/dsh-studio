@@ -14,8 +14,9 @@ authorize an action, and a revoked assumption can resume the goal.
 ## What Changes
 
 - **Structured grants only.** A `granted` classification is accepted only when a dated entry in
-  `.dsh/goal-continuity/grants.json` names the resource and the action that appear verbatim
-  (case/whitespace-normalized) in the question and its recommended option. Prose grants in
+  `.dsh/goal-continuity/grants.json` carries the exact question and recommended option text and a
+  `resource` that appears as a whole token in the question; its `action` is a required description
+  and never widens the authorization. Prose grants in
   `AGENTS.md` and verb lists no longer authorize an assumption; the owner migrates them to
   `grants.json`. **BREAKING** for profiles that rely on prose grants.
 - **Deterministic decision scope.** An assumption is bound to its ask call, turn, and goal epoch. Any

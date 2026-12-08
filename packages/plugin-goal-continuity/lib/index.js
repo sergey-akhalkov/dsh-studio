@@ -1271,25 +1271,27 @@ function reserveDecisionGuard(ctx, agent, workspace, goalId, entry) {
             reaskPrior = prior.askCallId;
         }
         else {
-            // A second ask while the original is still open or still answerable stays
-            // denied, and so does one whose answer settled in the current turn.
-            if (prior.phase !== 'outcome' || prior.answerable === true)
-                return undefined;
+            // The journal's final answer stands in for a restart that could not settle
+            // the reconciled guard; a live process must amend instead.
+            const observation = observedAnswerFor(agent, prior.askCallId);
+            const live = observedAnswerEpoch(ctx, agent, prior.askCallId) !== undefined;
+            const journalFinal = observation !== undefined &&
+                !live &&
+                !answerTrustBroken(ctx, agent, observation.index, prior.askCallId);
+            if (prior.phase !== 'outcome' || prior.answerable === true) {
+                if (!journalFinal)
+                    return undefined;
+                prior.phase = 'outcome';
+                prior.answerable = false;
+            }
+            // One whose answer settled in the current turn stays denied.
             if (prior.settledTurn !== undefined && prior.settledTurn === entry.turn)
                 return undefined;
             // A still-usable, unrecorded reply is amended in a checkpoint, not re-asked.
-            const observation = observedAnswerFor(agent, prior.askCallId);
             const recorded = observation !== undefined &&
                 askQuestionIdsForCall(agent, prior.askCallId).some((id) => checkpointCoversAnswer(agent, workspace, prior.askCallId, id, observation.index));
-            if (!recorded) {
-                // A restart that prevented the first recording also removed the live
-                // observation the amendment exception needs. The journal still proves the
-                // final answer, so one fresh ask is the supported remedy; a live process
-                // must amend instead.
-                const live = observedAnswerEpoch(ctx, agent, prior.askCallId) !== undefined;
-                if (observation === undefined || live)
-                    return undefined;
-            }
+            if (!recorded && !journalFinal)
+                return undefined;
             reaskPrior = prior.askCallId;
         }
     }
@@ -3546,6 +3548,7 @@ function latestCheckpointPlan(agent, settledTurn, workspace, epoch, exactTurn = 
                 : { bottleneckAction: input.bottleneck.action, bottleneckId: input.bottleneck.id }),
             ...(decisions.length === 0 ? {} : { decisions }),
             ...(decisionKeys.length === 0 ? {} : { decisionKeys }),
+            ...(receipt !== undefined && receipt.record.version !== 2 ? { legacy: true } : {}),
             recordedAt: last.time,
         };
     }
@@ -4704,17 +4707,26 @@ function turnWasDirectUser(agent, index) {
     }
     return false;
 }
-/** Whether any direct user message follows one session event. */
-function directMessageAfter(agent, index) {
+/**
+ * Whether a direct user message, or a reply to the named ask, follows one event.
+ * A reply to a different ask is a user signal for that ask, not a revocation of
+ * this one; an unnamed reply keeps the historical any-message meaning.
+ */
+function directMessageAfter(agent, index, askCallId) {
     const events = sessionEvents(agent);
     for (let cursor = index + 1; cursor < events.length; cursor += 1) {
         const event = events[cursor];
         if (event?.type !== 'user/message')
             continue;
         const kind = event.data.source.kind;
-        // Any direct user message revokes; a confirmation reply settles its own ask
-        // through the answered decision, so it is not a status exception either.
-        if (kind === 'user' || kind === 'user-question-reply')
+        if (kind === 'user')
+            return true;
+        if (kind !== 'user-question-reply')
+            continue;
+        if (askCallId === undefined)
+            return true;
+        const source = event.data.source;
+        if (source.callId === askCallId)
             return true;
     }
     return false;
@@ -4891,9 +4903,9 @@ function recordPendingAssumption(ctx, agent, config, goal, askCallId, reviewWork
         return undefined;
     if (turnWasDirectUser(agent, callIndex))
         return undefined;
-    // Any direct user message after the ask revokes it: a later message is not
-    // covered by the original review, so the assumption is never restored.
-    if (directMessageAfter(agent, callIndex))
+    // A direct user message or a reply to this ask after it revokes the default; a
+    // reply to another ask is unrelated and must not restore or revoke this one.
+    if (directMessageAfter(agent, callIndex, askCallId))
         return undefined;
     // A fresh re-ask that needs a human answer is never auto-assumed.
     const guard = readDecisionGuard(reviewWorkspace, goal.id).entries.find((entry) => entry.askCallId === askCallId);
@@ -5973,10 +5985,21 @@ function recordAcceptedAmendments(workspace, sessionId, goalId, agent, decisions
             at: new Date().toISOString(),
         };
         const index = entries.findIndex((existing) => existing.askCallId === entry.askCallId && existing.questionKey === questionKey);
-        if (index >= 0)
+        if (index >= 0) {
+            const existing = entries[index];
+            // A failed repeat publish must not replace the link to the checkpoint that
+            // already accepted this same answer: the journal is committed before the
+            // final rename, so a repeat that never publishes leaves the old link inert.
+            if (existing.answerSeq === entry.answerSeq &&
+                existing.answerDigest === entry.answerDigest &&
+                checkpointCallSucceeded(agent, existing.callSeq)) {
+                continue;
+            }
             entries[index] = entry;
-        else
+        }
+        else {
             entries.push(entry);
+        }
     }
     // The cap must never evict an older accepted answer: that answer could then be
     // replayed. Refuse the whole record instead of dropping protection.
@@ -6023,10 +6046,10 @@ function checkpointCallSucceeded(agent, callSeq) {
 function acceptedAmendmentFor(agent, workspace, sessionId, askCallId, questionId, answerSeq, beforeSeq, beforeTurn = Infinity) {
     const questionKey = decisionIdentity(questionId);
     const entries = readAcceptedAmendments(workspace, sessionId);
-    // An unreadable ledger cannot prove the answer was not accepted; keep the
-    // replay refused instead of reopening it.
+    // An unreadable ledger proves no acceptance: the question keeps its hold and
+    // the writer refuses a replay until the journal recovers.
     if (entries === undefined)
-        return true;
+        return false;
     return entries.some((entry) => entry.askCallId === askCallId &&
         entry.questionKey === questionKey &&
         (answerSeq === undefined || entry.answerSeq === answerSeq) &&
@@ -8072,9 +8095,11 @@ export function apply(ctx, config) {
         /**
          * The supervisor's live re-check for one assumed ask, read by the workflows
          * close: the master switch, an unchanged review and grant identity, the
-         * current epoch, and no later direct message.
+         * current epoch, and no later direct message. The saved decision may carry a
+         * clipped display id, so its full-identity key names the dispatched call; a
+         * missing review is only sufficient for an explicitly legacy record.
          */
-        assumptionActiveFor: (agent, askCallId) => {
+        assumptionActiveFor: (agent, askCallId, askCallIdKey, legacy) => {
             if (!resolved.enabled || typeof askCallId !== 'string')
                 return false;
             try {
@@ -8083,14 +8108,26 @@ export function apply(ctx, config) {
                 if (goal === undefined)
                     return false;
                 const workspace = stateWorkspaceFor(ctx, live);
-                const status = questionReviewStatus(workspace, goal.id, askCallId);
-                // Unreadable evidence is never valid; a missing review keeps the legacy
-                // receipt-only fixture, matching assumedDecisionActive.
+                let full = askCallId;
+                if (typeof askCallIdKey === 'string') {
+                    for (const event of sessionEvents(live)) {
+                        if (event.type !== 'tool/call' || event.data.name !== ASK_USER_QUESTION_TOOL)
+                            continue;
+                        const callId = String(event.data.callId);
+                        if (decisionIdentity(callId) === askCallIdKey) {
+                            full = callId;
+                            break;
+                        }
+                    }
+                }
+                const status = questionReviewStatus(workspace, goal.id, full);
+                // Unreadable evidence is never valid; a missing review is sufficient only
+                // for the pre-v2 record marker, matching assumedDecisionActive.
                 if (status === 'invalid')
                     return false;
                 if (status === 'missing')
-                    return true;
-                return liveAssumptionEligible(live, goal, askCallId, workspace);
+                    return legacy === true;
+                return liveAssumptionEligible(live, goal, full, workspace);
             }
             catch {
                 return false;
@@ -8213,9 +8250,10 @@ export function apply(ctx, config) {
     function liveAssumptionEligible(agent, goal, askCallId, reviewWorkspace = stateWorkspaceFor(ctx, agent)) {
         if (!effectiveDefaultOnPending())
             return false;
-        // A direct user message after the ask revokes the assumption for every reader.
+        // A direct user message after the ask revokes the assumption for every reader;
+        // a reply to another ask is not this ask's revocation.
         const askIndex = askCallEventIndex(agent, askCallId);
-        if (askIndex < 0 || directMessageAfter(agent, askIndex))
+        if (askIndex < 0 || directMessageAfter(agent, askIndex, askCallId))
             return false;
         // A superseded record (a late answer or a fresh re-ask) authorizes nothing.
         if (readAssumptionRecord(reviewWorkspace, agent.session.id, askCallId)?.supersededBy !== undefined) {
@@ -8230,25 +8268,24 @@ export function apply(ctx, config) {
      * Whether one persisted assumed decision may still allow continuation. The
      * master switch is live, and a grant-backed decision additionally needs its
      * own reviewed entry still covering this ask; an unrelated `grants.json`
-     * entry changing does not withdraw that grant. A receipt-only legacy fixture
-     * carries no review and no grant to revalidate, so its write-time digest stays
-     * its only authority.
+     * entry changing does not withdraw that grant. Only a pre-v2 record's explicit
+     * legacy marker keeps the receipt-only fallback; a current record needs a
+     * verifiable review and the live grant check.
      */
-    function assumedDecisionActive(agent, goal, decision) {
+    function assumedDecisionActive(agent, goal, decision, legacy = false) {
         if (decision.kind !== 'assumed')
             return true;
         if (!resolved.enabled || !resolved.defaultOnPending)
             return false;
         const workspace = stateWorkspaceFor(ctx, agent);
         const reviewStatus = questionReviewStatus(workspace, goal.id, decision.askCallId);
-        // A present but unreadable or malformed review cannot confirm validity, so
-        // the assumed decision is not active; a missing review keeps the legacy
-        // receipt-only fixture's write-time digest as its authority.
+        // A present but unreadable or malformed review cannot confirm validity; a
+        // missing review is only sufficient for an explicit legacy record.
         if (reviewStatus === 'invalid')
             return false;
         const review = readQuestionReview(workspace, goal.id, decision.askCallId);
         if (review === undefined)
-            return reviewStatus === 'missing';
+            return legacy && reviewStatus === 'missing';
         const record = readAssumptionRecord(workspace, agent.session.id, decision.askCallId);
         if (record?.supersededBy !== undefined)
             return false;
@@ -8256,9 +8293,9 @@ export function apply(ctx, config) {
         if (!assumptionResourceAdmissible(classification, resolved.assumptionPolicy))
             return false;
         // Any direct user message after the ask revokes the assumption, whatever the
-        // later checkpoint copied; only a fresh reply to the ask records an answer.
+        // later checkpoint copied; a reply to another ask is not this ask's message.
         const askIndex = askCallEventIndex(agent, decision.askCallId);
-        if (askIndex < 0 || directMessageAfter(agent, askIndex))
+        if (askIndex < 0 || directMessageAfter(agent, askIndex, decision.askCallId))
             return false;
         if (classification.resource !== 'granted')
             return true;
@@ -8275,7 +8312,8 @@ export function apply(ctx, config) {
         const goal = readGoal(agent);
         if (goal === undefined)
             return plan;
-        const keep = plan.decisions.map((decision) => decision.kind !== 'assumed' || assumedDecisionActive(agent, goal, decision));
+        const keep = plan.decisions.map((decision) => decision.kind !== 'assumed' ||
+            assumedDecisionActive(agent, goal, decision, plan.legacy === true));
         if (keep.every((value) => value))
             return plan;
         const decisions = plan.decisions.filter((_decision, index) => keep[index]);
@@ -10608,15 +10646,15 @@ export function apply(ctx, config) {
             }
             const goal = goalOf();
             const epoch = goal === undefined ? undefined : currentEpoch(ctx, goal, workspace);
-            // A review that exists is re-evaluated live; a receipt without a review is a
-            // legacy fixture that the receipt digest itself has already authenticated.
-            // A present but unreadable review is evidence we cannot validate, so it must
-            // not let an assumed decision cover the question.
+            // A review that exists is re-evaluated live; only a pre-v2 receipt's
+            // explicit legacy marker makes a missing review sufficient. A present but
+            // unreadable review is evidence we cannot validate, so it must not let an
+            // assumed decision cover the question.
             const reviewStatus = goal === undefined ? 'missing' : questionReviewStatus(workspace, goal.id, callId);
-            const reviewed = reviewStatus !== 'missing';
             const covers = (checkpoint) => {
                 const decisions = receiptDecisionsFor(checkpoint.receipt, epoch);
                 const keys = receiptDecisionKeysFor(checkpoint.receipt, epoch);
+                const legacyReceipt = checkpoint.receipt.record.version !== 2;
                 return decisions.some((decision, position) => {
                     const key = keys[position];
                     // The stored identity is clipped and redacted; the fixed-length key is
@@ -10626,10 +10664,10 @@ export function apply(ctx, config) {
                         : decision.askCallId === callId && decision.id === id;
                     return (names &&
                         (decision.kind !== 'assumed' ||
-                            !reviewed ||
                             (reviewStatus === 'ok' &&
                                 goal !== undefined &&
-                                liveAssumptionEligible(agent, goal, callId, workspace))));
+                                liveAssumptionEligible(agent, goal, callId, workspace)) ||
+                            (reviewStatus === 'missing' && legacyReceipt)));
                 });
             };
             return checkpoints.some((checkpoint) => checkpoint.index > index && checkpoint.index < before && covers(checkpoint));
@@ -11896,9 +11934,11 @@ export function apply(ctx, config) {
                     // A question reply settles that ask; an unrelated direct message leaves
                     // every outstanding ask held.
                     refreshPendingAskHolds(agent, state);
-                    // Any direct user message revokes a recorded assumption and the review
-                    // authority that could recreate it; a matching reply records the answer.
-                    {
+                    // A direct user message revokes every recorded assumption and the review
+                    // authority that could recreate it. A structured reply settles only its
+                    // own ask (the per-ask checks handle it), so it must not advance the
+                    // epoch or wipe a sibling ask's trust and review.
+                    if (kind === 'user') {
                         const workspace = stateWorkspaceFor(ctx, agent);
                         const goal = readGoal(agent);
                         if (goal !== undefined && goal.phase === 'active') {
@@ -11907,8 +11947,8 @@ export function apply(ctx, config) {
                             invalidateGoalReviewAuthority(ctx, workspace, goal.id);
                         }
                     }
-                    // The reply's epoch is recorded after its own authorization advance, so
-                    // a later amendment compares against the same counter.
+                    // The reply's epoch is recorded under the current authorization, so a
+                    // later amendment compares against the same counter.
                     if (kind === 'user-question-reply') {
                         const callId = event.data.source.callId;
                         if (typeof callId === 'string') {

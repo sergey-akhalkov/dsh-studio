@@ -71,6 +71,11 @@ The `work_checkpoint` tool SHALL merge a trusted host assumption for a pending a
 - **WHEN** the checkpoint record fails to publish after the amendment was authenticated
 - **THEN** no acceptance is recorded, the dependent work stays withheld, and the same reply can be retried
 
+#### Scenario: A failed repeat keeps the earlier confirmation
+
+- **WHEN** a checkpoint already recorded the answer successfully and a repeat write of the same answer fails to publish
+- **THEN** the earlier confirmation stays, the close still sees the acceptance, and the same answer stays refused as a replay
+
 #### Scenario: An unreadable acceptance journal keeps the wait
 
 - **WHEN** the accepted-amendment journal exists but cannot be read
