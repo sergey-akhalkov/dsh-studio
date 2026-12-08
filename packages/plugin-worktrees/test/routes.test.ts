@@ -2943,6 +2943,66 @@ describe('cached inventory and focused reads', { timeout: 240_000 }, () => {
     }
   })
 
+  it('records a vanished path from the repository display snapshot', async () => {
+    const container = await mkdtemp(join(tmpdir(), 'worktrees-sizes-late-registration-'))
+    temporary.push(container)
+    const root = join(container, 'repo')
+    await initRepo(root)
+    // Repository B lives inside A. It is registered in the Host before its
+    // nested checkout exists, so its saved target paths never name that path;
+    // only its display snapshot does.
+    const bRoot = join(root, 'packages', 'nested')
+    await mkdir(bRoot, { recursive: true })
+    await initRepo(bRoot)
+    const lane = join(root, 'b-late')
+    const moved = join(container, 'b-late-now')
+    const host = hostFor({ root }, CONFIG, {
+      readRepository: async (workspace, depth, seen, previousPaths) =>
+        readRepository(workspace, {
+          readDepth: depth,
+          ...(seen === undefined
+            ? {}
+            : {
+                expectCommonDir: seen.commonDir,
+                ...(seen.commonId === undefined ? {} : { expectCommonId: seen.commonId }),
+              }),
+          ...(previousPaths === undefined ? {} : { excludeWalkPaths: previousPaths }),
+        }),
+    })
+    const opensOf = (path: string): number =>
+      vi.mocked(opendir).mock.calls.filter(([opened]) => samePathList([String(opened)], path))
+        .length
+    try {
+      const routes = createWorktreeRoutes(host.routes)
+      await host.identify(bRoot)
+
+      // The checkout is registered after the target was enrolled; B's list is
+      // the only saved record that names it.
+      git(bRoot, ['worktree', 'add', '-q', '-b', 'lane-late', lane])
+      await writeFile(join(lane, 'lane.txt'), 'lane\n', 'utf8')
+      const listed = (await (
+        await get(routes, WORKTREES_ROUTE, { session: 's2' })
+      ).json()) as ListPayload
+      expect(listed.worktrees.some((row) => samePathList([row.path], lane))).toBe(true)
+
+      // The registration moves away and leaves an ordinary directory behind.
+      git(bRoot, ['worktree', 'move', lane, moved])
+      await mkdir(lane, { recursive: true })
+      await writeFile(join(lane, 'old.txt'), 'x'.repeat(1_592), 'utf8')
+
+      vi.mocked(opendir).mockClear()
+      const sized = await post(routes, WORKTREE_SIZES_ROUTE, { session: 's1', rescan: true })
+      expect(sized.status).toBe(200)
+      const sizes = (await sized.json()) as {
+        sizes: ReadonlyArray<{ readonly path: string }>
+      }
+      expect(sizes.sizes.some((entry) => samePathList([entry.path], lane))).toBe(false)
+      expect(opensOf(lane)).toBe(0)
+    } finally {
+      host.dispose()
+    }
+  })
+
   it('reads only the requested checkout on the review and removal routes', async () => {
     const { root, lane } = await confirmableLane('worktrees-focused-reads-')
     const neighbor = join(dirname(lane), 'lane-neighbor')
