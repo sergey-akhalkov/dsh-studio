@@ -1,9 +1,18 @@
 import { execFileSync } from 'node:child_process'
 import { realpathSync } from 'node:fs'
-import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import {
+  mkdir,
+  mkdtemp,
+  opendir,
+  readdir,
+  readFile,
+  rm,
+  symlink,
+  writeFile,
+} from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
-import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import type { WorktreesConfig } from '../src/host/config.ts'
 import {
   defaultGitRunner,
@@ -32,6 +41,13 @@ import {
 import type { ScheduleClock } from '../src/host/schedule.ts'
 
 const temporary: string[] = []
+
+// Every filesystem walk opens a directory with `opendir`; a boundary test can
+// count the opens of one path instead of trusting the Git calls only.
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>()
+  return { ...actual, opendir: vi.fn(actual.opendir) }
+})
 
 afterAll(async () => {
   await Promise.all(
@@ -2021,6 +2037,125 @@ describe('cached inventory and focused reads', { timeout: 240_000 }, () => {
       // The deep read listed and read the current registration only.
       expect(calls.slice(beforeDeep).some((call) => samePathList([call.cwd], oldPath))).toBe(false)
       expect(await readFile(join(oldPath, 'ordinary.txt'), 'utf8')).toBe('x'.repeat(1024))
+    } finally {
+      host.dispose()
+    }
+  })
+
+  it('never opens the old directory of a nested moved checkout', async () => {
+    const container = await mkdtemp(join(tmpdir(), 'worktrees-sizes-moved-nested-'))
+    temporary.push(container)
+    const root = join(container, 'repo')
+    await initRepo(root)
+    // The checkout is nested inside the primary one, so the old path is a
+    // subtree of a checkout this Host still measures and deep-reads.
+    await mkdir(join(root, 'nested'), { recursive: true })
+    const oldPath = join(root, 'nested', 'lane-moved')
+    git(root, ['worktree', 'add', '-q', '-b', 'lane-moved-nested', oldPath])
+    await writeFile(join(oldPath, 'keep.txt'), 'keep\n', 'utf8')
+    const newPath = join(container, 'lane-moved-nested-now')
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    let deepFinished = false
+    const host = hostFor({ root }, CONFIG, {
+      readRepository: async (workspace, depth, _expected, excluded) => {
+        if (depth === 'display') return readRepository(workspace, { readDepth: 'display' })
+        await gate
+        const facts = await readRepository(workspace, {
+          ...(excluded === undefined ? {} : { excludeWalkPaths: excluded }),
+        })
+        deepFinished = true
+        return facts
+      },
+    })
+    const opensOf = (path: string): number =>
+      vi.mocked(opendir).mock.calls.filter(([opened]) => samePathList([String(opened)], path))
+        .length
+    try {
+      const routes = createWorktreeRoutes(host.routes)
+      const listed = (await (
+        await get(routes, WORKTREES_ROUTE, { session: 's1' })
+      ).json()) as ListPayload
+      expect(listed.worktrees.some((row) => samePathList([row.path], oldPath))).toBe(true)
+
+      // The registration moved; an ordinary directory now sits at the old path.
+      git(root, ['worktree', 'move', oldPath, newPath])
+      await mkdir(oldPath, { recursive: true })
+      await writeFile(join(oldPath, 'ordinary.txt'), 'x'.repeat(1024), 'utf8')
+
+      vi.mocked(opendir).mockClear()
+      const sized = await post(routes, WORKTREE_SIZES_ROUTE, { session: 's1', rescan: true })
+      expect(sized.status).toBe(200)
+      const sizes = (await sized.json()) as {
+        sizes: ReadonlyArray<{ readonly path: string }>
+      }
+      expect(sizes.sizes.some((entry) => samePathList([entry.path], oldPath))).toBe(false)
+      // The parent measurement stops at the vanished subtree rather than
+      // descending into the ordinary directory left behind.
+      expect(opensOf(oldPath)).toBe(0)
+
+      vi.mocked(opendir).mockClear()
+      release()
+      await waitFor(() => deepFinished, 'the deep refresh')
+      for (;;) {
+        const polled = (await (
+          await get(routes, WORKTREES_ROUTE, { session: 's1' })
+        ).json()) as ListPayload
+        if (polled.cache.deepAt !== null) break
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      }
+      // The deep refresh never entered the old path, and the parent row keeps
+      // its display facts because a full read could not enter that subtree.
+      expect(opensOf(oldPath)).toBe(0)
+      const after = (await (
+        await get(routes, WORKTREES_ROUTE, { session: 's1' })
+      ).json()) as ListPayload
+      expect(after.worktrees.find((row) => samePathList([row.path], root))?.deep).toBe(false)
+    } finally {
+      host.dispose()
+    }
+  })
+
+  it('refuses a registration that becomes prunable at the final listing', async () => {
+    const container = await mkdtemp(join(tmpdir(), 'worktrees-detail-prunable-'))
+    temporary.push(container)
+    const root = join(container, 'repo')
+    await initRepo(root)
+    // The lane sits inside the primary checkout, so a command run at its old
+    // path after the registration vanished would resolve to the enclosing
+    // repository and make the route answer as if the checkout still existed.
+    const lane = join(root, 'lane-prunable-final')
+    git(root, ['worktree', 'add', '-q', '-b', 'lane-prunable-final', lane])
+    await writeFile(join(lane, 'lane.txt'), 'lane\n', 'utf8')
+    const calls: Array<{ readonly cwd: string; readonly args: readonly string[] }> = []
+    let lists = 0
+    let finalListIndex = -1
+    const runner: GitRunner = async (args, cwd, options) => {
+      calls.push({ cwd, args: [...args] })
+      if (args[0] === 'worktree' && args.includes('-z')) {
+        lists += 1
+        // The fourth listing is the final registration read before the route
+        // may report the candidate; the checkout becomes prunable exactly then.
+        if (lists === 4) {
+          finalListIndex = calls.length - 1
+          await rm(join(lane, '.git'), { force: true })
+        }
+      }
+      return defaultGitRunner(args, cwd, options)
+    }
+    const host = hostFor({ root }, CONFIG, { runGit: runner })
+    try {
+      const routes = createWorktreeRoutes(host.routes)
+      const detail = await get(routes, WORKTREE_DETAIL_ROUTE, { session: 's1', path: lane })
+      expect(finalListIndex).toBeGreaterThan(-1)
+      // The route refuses the vanished registration and issues no command in
+      // its old directory afterwards.
+      expect(detail.status).toBe(400)
+      expect(
+        calls.slice(finalListIndex + 1).filter((call) => samePathList([call.cwd], lane)),
+      ).toEqual([])
     } finally {
       host.dispose()
     }
