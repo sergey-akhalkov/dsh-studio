@@ -5795,32 +5795,35 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
     }
     return undefined
   }
+  /** The structured `error.info.code` one tool result carries, if any. */
+  const toolErrorCode = (result: unknown): string | undefined => {
+    if (typeof result !== 'object' || result === null) return undefined
+    const error = (result as { error?: unknown }).error
+    if (typeof error !== 'object' || error === null) return undefined
+    const info = (error as { info?: unknown }).info
+    if (typeof info !== 'object' || info === null) return undefined
+    const code = (info as { code?: unknown }).code
+    return typeof code === 'string' ? code : undefined
+  }
   /**
    * Whether the host confirmed a call never reached its tool body: the batch
    * reports `ABORTED_BEFORE_DISPATCH` with a synthetic result. An empty or lost
    * result carries no such confirmation and stays a failure.
    */
-  const abortedBeforeDispatch = (result: unknown): boolean => {
-    if (typeof result !== 'object' || result === null) return false
-    const error = (result as { error?: unknown }).error
-    if (typeof error !== 'object' || error === null) return false
-    const info = (error as { info?: unknown }).info
-    if (typeof info !== 'object' || info === null) return false
-    return (info as { code?: unknown }).code === 'ABORTED_BEFORE_DISPATCH'
-  }
+  const abortedBeforeDispatch = (result: unknown): boolean =>
+    toolErrorCode(result) === 'ABORTED_BEFORE_DISPATCH'
   /**
    * Whether the host cancelled a call after it started: the registry reports
    * `ABORTED` and replaces the result, so no command outcome or exit code is
    * left. Only a plain exit code is a confirmed command result.
    */
-  const abortedAfterDispatch = (result: unknown): boolean => {
-    if (typeof result !== 'object' || result === null) return false
-    const error = (result as { error?: unknown }).error
-    if (typeof error !== 'object' || error === null) return false
-    const info = (error as { info?: unknown }).info
-    if (typeof info !== 'object' || info === null) return false
-    return (info as { code?: unknown }).code === 'ABORTED'
-  }
+  const abortedAfterDispatch = (result: unknown): boolean => toolErrorCode(result) === 'ABORTED'
+  /**
+   * Whether the native sandbox reported itself unavailable: it throws a
+   * structured error with no shell value, so the command never ran.
+   */
+  const sandboxUnavailable = (result: unknown): boolean =>
+    toolErrorCode(result) === 'SANDBOX_UNAVAILABLE'
   const liveToolRunner = (agent: Agent): ToolRunner | undefined => {
     const tools = ctx.get('tools') as
       | {
@@ -5874,6 +5877,15 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
         }
         const isShellTool =
           request.name === 'pwsh' || request.name === 'bash' || request.name === 'terminal_send'
+        if (isShellTool && sandboxUnavailable(first.result)) {
+          // The native sandbox reports a structured error with no shell value:
+          // the command never ran, so use the retryable not-started path.
+          return {
+            ok: false,
+            runnerFailed: true,
+            error: `the ${request.name} sandbox is unavailable`,
+          }
+        }
         const shell = isShellTool ? shellOutcomeOf(first.result) : undefined
         const failure = toolFailureDetail(first.result)
         const failed = (

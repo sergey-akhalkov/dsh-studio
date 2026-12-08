@@ -4719,38 +4719,36 @@ export function apply(ctx, config = {}) {
         }
         return undefined;
     };
+    /** The structured `error.info.code` one tool result carries, if any. */
+    const toolErrorCode = (result) => {
+        if (typeof result !== 'object' || result === null)
+            return undefined;
+        const error = result.error;
+        if (typeof error !== 'object' || error === null)
+            return undefined;
+        const info = error.info;
+        if (typeof info !== 'object' || info === null)
+            return undefined;
+        const code = info.code;
+        return typeof code === 'string' ? code : undefined;
+    };
     /**
      * Whether the host confirmed a call never reached its tool body: the batch
      * reports `ABORTED_BEFORE_DISPATCH` with a synthetic result. An empty or lost
      * result carries no such confirmation and stays a failure.
      */
-    const abortedBeforeDispatch = (result) => {
-        if (typeof result !== 'object' || result === null)
-            return false;
-        const error = result.error;
-        if (typeof error !== 'object' || error === null)
-            return false;
-        const info = error.info;
-        if (typeof info !== 'object' || info === null)
-            return false;
-        return info.code === 'ABORTED_BEFORE_DISPATCH';
-    };
+    const abortedBeforeDispatch = (result) => toolErrorCode(result) === 'ABORTED_BEFORE_DISPATCH';
     /**
      * Whether the host cancelled a call after it started: the registry reports
      * `ABORTED` and replaces the result, so no command outcome or exit code is
      * left. Only a plain exit code is a confirmed command result.
      */
-    const abortedAfterDispatch = (result) => {
-        if (typeof result !== 'object' || result === null)
-            return false;
-        const error = result.error;
-        if (typeof error !== 'object' || error === null)
-            return false;
-        const info = error.info;
-        if (typeof info !== 'object' || info === null)
-            return false;
-        return info.code === 'ABORTED';
-    };
+    const abortedAfterDispatch = (result) => toolErrorCode(result) === 'ABORTED';
+    /**
+     * Whether the native sandbox reported itself unavailable: it throws a
+     * structured error with no shell value, so the command never ran.
+     */
+    const sandboxUnavailable = (result) => toolErrorCode(result) === 'SANDBOX_UNAVAILABLE';
     const liveToolRunner = (agent) => {
         const tools = ctx.get('tools');
         if (typeof tools?.execute !== 'function')
@@ -4788,6 +4786,15 @@ export function apply(ctx, config = {}) {
                     };
                 }
                 const isShellTool = request.name === 'pwsh' || request.name === 'bash' || request.name === 'terminal_send';
+                if (isShellTool && sandboxUnavailable(first.result)) {
+                    // The native sandbox reports a structured error with no shell value:
+                    // the command never ran, so use the retryable not-started path.
+                    return {
+                        ok: false,
+                        runnerFailed: true,
+                        error: `the ${request.name} sandbox is unavailable`,
+                    };
+                }
                 const shell = isShellTool ? shellOutcomeOf(first.result) : undefined;
                 const failure = toolFailureDetail(first.result);
                 const failed = (detail, exitCode) => ({
