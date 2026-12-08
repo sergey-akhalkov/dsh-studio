@@ -5891,9 +5891,20 @@ function amendmentsPath(workspace, sessionId) {
     return join(goalContinuityStateDirectory(workspace, sessionId), 'amendments.json');
 }
 function readAcceptedAmendments(workspace, sessionId) {
-    const value = readStateRecord(amendmentsPath(workspace, sessionId));
-    if (value === undefined || !Array.isArray(value.entries))
-        return [];
+    const path = amendmentsPath(workspace, sessionId);
+    const value = readStateRecord(path);
+    if (value === undefined) {
+        // A missing ledger is empty; an unreadable one is not proof of emptiness.
+        try {
+            readFileSync(path);
+            return undefined;
+        }
+        catch (error) {
+            return error.code === 'ENOENT' ? [] : undefined;
+        }
+    }
+    if (!Array.isArray(value.entries))
+        return undefined;
     const entries = [];
     for (const raw of value.entries) {
         if (!isRecord(raw) ||
@@ -5928,11 +5939,18 @@ function readAcceptedAmendments(workspace, sessionId) {
 }
 /** Upsert one accepted amendment, bounded so the ledger never grows without limit. */
 function writeAcceptedAmendment(workspace, sessionId, entry) {
-    const entries = readAcceptedAmendments(workspace, sessionId).filter((existing) => existing.askCallId !== entry.askCallId || existing.questionKey !== entry.questionKey);
+    const current = readAcceptedAmendments(workspace, sessionId);
+    if (current === undefined)
+        return false;
+    const entries = current.filter((existing) => existing.askCallId !== entry.askCallId || existing.questionKey !== entry.questionKey);
+    // The cap must never evict an older accepted answer: that answer could then be
+    // replayed. Refuse the new record until a safer bound exists.
+    if (entries.length >= MAX_ACCEPTED_AMENDMENTS)
+        return false;
     entries.push(entry);
     return writeStateRecord(amendmentsPath(workspace, sessionId), {
         version: 1,
-        entries: entries.slice(-MAX_ACCEPTED_AMENDMENTS),
+        entries,
     });
 }
 /**
@@ -5942,7 +5960,12 @@ function writeAcceptedAmendment(workspace, sessionId, entry) {
  */
 function acceptedAmendmentFor(workspace, sessionId, askCallId, questionId, answerSeq, beforeSeq, beforeTurn = Infinity) {
     const questionKey = decisionIdentity(questionId);
-    return readAcceptedAmendments(workspace, sessionId).some((entry) => entry.askCallId === askCallId &&
+    const entries = readAcceptedAmendments(workspace, sessionId);
+    // An unreadable ledger cannot prove the answer was not accepted; keep the
+    // replay refused instead of reopening it.
+    if (entries === undefined)
+        return true;
+    return entries.some((entry) => entry.askCallId === askCallId &&
         entry.questionKey === questionKey &&
         (answerSeq === undefined || entry.answerSeq === answerSeq) &&
         (beforeSeq === undefined || entry.callSeq < beforeSeq) &&
@@ -5960,8 +5983,6 @@ function recordAcceptedAmendments(workspace, sessionId, goalId, agent, decisions
             continue;
         const outcome = askOutcomeFor(agent, decision.askCallId);
         if (outcome?.kind !== 'answers')
-            continue;
-        if (turnAtEvent(agent, outcome.index) === turn)
             continue;
         const accepted = writeAcceptedAmendment(workspace, sessionId, {
             goalId,
