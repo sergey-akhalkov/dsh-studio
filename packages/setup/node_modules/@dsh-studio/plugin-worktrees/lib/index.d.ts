@@ -1,6 +1,6 @@
 import type { Context } from '@deepseek-ai/cordis';
 import { type WorktreesConfig } from './config.js';
-import { type GitRunner, type RepositoryFacts, type RepositoryIdentity } from './git.js';
+import { type CheckoutEntry, type GitRunner, type RepositoryFacts, type RepositoryIdentity } from './git.js';
 import { type WorktreeRoutesHost, type WorktreeViews } from './routes.js';
 import { type ScheduleClock } from './schedule.js';
 /**
@@ -20,7 +20,12 @@ export interface WorktreeHostOptions {
     readonly now?: () => number;
     /** The workspace of a live session, or undefined when the session is not live. */
     readonly workspaceOf: (sessionId: string) => string | undefined;
-    readonly readIdentity: (workspace: string) => Promise<RepositoryIdentity>;
+    /**
+     * Re-prove the repository identity. The optional callback receives the one Git
+     * listing the proof read, so a size walk can use that same registration for its
+     * roots instead of letting a later listing disagree with the identity check.
+     */
+    readonly readIdentity: (workspace: string, onCheckouts?: (checkouts: readonly CheckoutEntry[]) => void) => Promise<RepositoryIdentity>;
     /** One inventory read; `display` skips every deep safety read. */
     readonly readRepository: (workspace: string, depth: 'display' | 'full', expected?: {
         readonly commonDir: string;
