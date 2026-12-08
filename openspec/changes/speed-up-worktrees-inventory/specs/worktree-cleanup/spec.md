@@ -109,8 +109,15 @@ repository, so the same pathname in another repository neither serves nor retire
 
 - **WHEN** the background deep refresh reconciles a changed registration and an ordinary size request
   follows
-- **THEN** the measurement whose walk bounds changed is not reused, so the parent counts only its own
-  files
+- **THEN** only the measurements whose walk bounds changed are re-measured, so the parent counts only
+  its own files
+
+#### Scenario: Last known only in one record
+
+- **WHEN** a nested path is known only by the last size-verified list, or only by the deep snapshot, and
+  its registration then vanishes
+- **THEN** reconciliation compares every saved record and the other scanner excludes the old path,
+  opening no directory there
 
 #### Scenario: Move visible at the final registration check
 
@@ -166,8 +173,13 @@ repository, so the same pathname in another repository neither serves nor retire
 
 - **WHEN** another saved repository's nested path is `prunable`, or its registration read fails, before
   the parent's deep refresh
-- **THEN** the deep read excludes that last known path and the parent row carries `deep: false` until
-  the check succeeds
+- **THEN** the deep read excludes the whole last known set — including a path named only by that
+  repository's display snapshot — and the parent row carries `deep: false` until the check succeeds
+
+#### Scenario: Deep row from another base
+
+- **WHEN** the deep snapshot was measured against a different base commit than the display snapshot
+- **THEN** its facts are not merged onto the displayed rows
 
 #### Scenario: Manual sweep resets the list snapshot
 

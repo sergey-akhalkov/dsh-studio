@@ -59,9 +59,11 @@ closed before and after that repository's next list — reconciliation compares 
 that repository's last-read paths and its saved display snapshot, and it creates the record even for an
 enrolled repository whose list was never opened. The deep read reconciles the other retained
 repositories' registrations before its walk, so a cross-repository move is excluded even when the next
-request is the parent's list. Reconciliation keeps the `prunable` flag and a failed registration read's
-last known paths excluded, so the parent stays `deep: false` until a read succeeds; a changed
-registration drops the cached size measurements whose walk bounds moved.
+request is the parent's list. Reconciliation compares the fresh registration with the union of every
+saved record (the target's last read, the display and deep snapshots, and the last size-verified list),
+keeps the `prunable` flag, and temporarily excludes a failed read's whole last-known set, so the parent
+stays `deep: false` until a read succeeds; a successful read clears the tombstone of each re-confirmed
+path, and only the roots whose walk bounds moved are re-measured.
 
 The display read covers registration, creation time, the branch commit time, ancestry and the
 unmerged commits, `status --untracked-files=all`, and changed-path activity. It issues no
