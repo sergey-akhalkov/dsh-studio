@@ -194,7 +194,9 @@ newly dispatched call; both are checked for the call, turn, and epoch.
 ### Requirement: Assumption merge into the checkpoint
 
 The `work_checkpoint` tool SHALL merge a host assumption for a pending ask into `decisions` as an
-`assumed` entry when the model supplied none, after the same check. A model-supplied `assumed` entry
+`assumed` entry when the model supplied none, after the same check. The automatic merge SHALL apply
+the confirmed-replacement check in every branch: an answer to a call replaced by a confirmed re-ask
+is never merged, and only the current call is eligible. A model-supplied `assumed` entry
 SHALL require the same trusted host assumption; a human `answered` entry is accepted alone. The same turn, epoch, and revocation check
 SHALL apply to a model-supplied `answered` decision in the `work_checkpoint` call, not only to the
 host merge. A reply event SHALL be merged in the turn it is received for a still-open ask; an answer
@@ -233,6 +235,12 @@ record, not only the call arguments.
   recorded no assumption
 - **THEN** the answered decision is merged into the checkpoint under the same call, turn, and
   revocation checks
+
+#### Scenario: Replaced call answer is not merged
+
+- **WHEN** a confirmed re-ask replaced the earlier call, the successor is still pending, and the
+  predecessor receives a reply in the current turn
+- **THEN** the host merge adds no decision for the predecessor and only the current call is eligible
 
 #### Scenario: Model entry wins
 
@@ -404,7 +412,9 @@ digest, and the material-change counter) when a goal exists; a genuine answered 
 before the first goal carries none and is not carried into the adopted goal's epoch. Any objective
 edit after the write, including a revert, or a direct-message revocation after the write SHALL make
 the decision stale and the close MUST refuse until an amended checkpoint; an ordinary resume, round
-increment, or round-cap extension preserves the epoch. The workflows verifier SHALL receive the
+increment, or round-cap extension preserves the epoch. A saved receipt settles an answered reply only
+when the checkpoint's write order follows that reply's event; an earlier write cannot settle a later
+answer. The workflows verifier SHALL receive the
 current epoch through `checkpointOptions` and the sequence number of the last direct user message;
 an answered checkpoint written before that sequence, including one with no goal epoch, MUST refuse
 the close until an amended checkpoint.
@@ -420,6 +430,11 @@ the close until an amended checkpoint.
 - **WHEN** the objective changes from A to B and back to A before the close
 - **THEN** the advanced material counter makes the checkpoint stale and the close requires an amended
   checkpoint
+
+#### Scenario: An earlier receipt does not settle a later answer
+
+- **WHEN** one ask receives a later reply after a saved checkpoint and the close reads only that earlier receipt
+- **THEN** the close requires a checkpoint written after the later reply before it releases the lane
 
 #### Scenario: Ordinary resume preserves the epoch
 
@@ -477,8 +492,9 @@ The plugin SHALL record the provisional decision when an agent-initiated turn qu
 keyed by the normalized question subject plus the current bottleneck id, before any outcome exists.
 It SHALL deny a second ask for the same subject while the original question is open, including a new
 round, a notification-driven turn, or a restart, and allow a different subject. It SHALL allow one
-fresh ask after the original question is settled and its answer is no longer usable; the fresh ask
-binds a new call id and its reply is the fresh answer. A review-denied question records no assumption
+fresh ask after the original question is settled and its answer is no longer usable, or after a reply
+skipped that question without a choice; the fresh ask binds a new call id and its reply is the fresh
+answer. A review-denied question records no assumption
 and names the next action. A direct turn is not gated. An ask made before any goal exists is outside
 the guard until the first adoption; the replay records that limit.
 
@@ -530,6 +546,11 @@ the guard until the first adoption; the replay records that limit.
   blocks the lane
 - **THEN** one fresh ask for the same subject with a new call id is allowed and its reply releases the
   lane
+
+#### Scenario: Re-ask after a skipped question
+
+- **WHEN** a reply answered one sibling and skipped another question in the same ask
+- **THEN** one fresh ask for the skipped question is allowed and its reply releases that question
 
 #### Scenario: Restart re-ask after an unrecorded answer
 
@@ -612,6 +633,18 @@ authorize it. A malformed entry SHALL be ignored; the host SHALL revalidate befo
 
 - **WHEN** an entry lacks `date`, `resource`/`scope`, or `action`, or a value is not a string
 - **THEN** the entry authorizes nothing
+
+### Requirement: Owner resume acknowledgment coverage
+
+A successful owner `/goal resume` acknowledgment SHALL cover only the questions whose reply carried a
+selection or custom text. A skipped sibling SHALL keep its hold and SHALL NOT be covered by the
+acknowledgment.
+
+#### Scenario: Skipped sibling stays held
+
+- **WHEN** a reply answers one question, skips its sibling, and the owner resumes with the
+  acknowledgment built from that reply
+- **THEN** only the answered question is acknowledged and the skipped sibling's hold remains
 
 ### Requirement: Direct-message decision revocation
 

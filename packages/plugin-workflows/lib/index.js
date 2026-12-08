@@ -8533,6 +8533,7 @@ export function apply(ctx, config = {}) {
                             lastCheckpointByTurn.set(turn, {
                                 callId,
                                 ...(digest === undefined ? {} : { digest }),
+                                order: index,
                             });
                             continue;
                         }
@@ -8572,14 +8573,15 @@ export function apply(ctx, config = {}) {
                 }
                 /**
                  * The answered (ask, question) keys one saved turn checkpoint records,
-                 * bound to the call the journal observed writing that turn's checkpoint.
+                 * bound to the call the journal observed writing that turn's checkpoint
+                 * and to its event order so an earlier write cannot settle a later answer.
                  */
                 const savedAnswersByTurn = new Map();
                 const savedAnswerKeys = (checkpointTurn) => {
                     if (savedAnswersByTurn.has(checkpointTurn)) {
                         return savedAnswersByTurn.get(checkpointTurn);
                     }
-                    let keys;
+                    let saved;
                     try {
                         const record = readCheckpointRecord(workspace, `.dsh/work-checkpoints/${sessionHash(String(payload.agent.session.id))}/${String(checkpointTurn)}.json`);
                         const expected = lastCheckpointByTurn.get(checkpointTurn);
@@ -8592,7 +8594,7 @@ export function apply(ctx, config = {}) {
                             record.digest === expected.digest &&
                             checkpointRecordDigest(record) === expected.digest &&
                             Array.isArray(record.decisions)) {
-                            keys = new Set();
+                            const keys = new Set();
                             const decisionKeys = Array.isArray(record.decisionKeys) ? record.decisionKeys : [];
                             for (const [position, entry] of record.decisions.entries()) {
                                 if (!isRecord(entry) || entry.kind !== 'answered')
@@ -8608,13 +8610,14 @@ export function apply(ctx, config = {}) {
                                     keys.add(`${key.askCallId}\u0000${key.id}`);
                                 }
                             }
+                            saved = { keys, order: expected.order };
                         }
                     }
                     catch {
-                        keys = undefined;
+                        saved = undefined;
                     }
-                    savedAnswersByTurn.set(checkpointTurn, keys);
-                    return keys;
+                    savedAnswersByTurn.set(checkpointTurn, saved);
+                    return saved;
                 };
                 /**
                  * Whether any verified amendment between the answer and this close
@@ -8627,6 +8630,16 @@ export function apply(ctx, config = {}) {
                         return false;
                     if (reply.questionIds.length === 0)
                         return false;
+                    // An unreadable acceptance journal is not an absent one: historical
+                    // checkpoint receipts cannot close the question either.
+                    try {
+                        if (continuity?.amendmentJournalStateFor?.(payload.agent) === 'unreadable') {
+                            return false;
+                        }
+                    }
+                    catch {
+                        return false;
+                    }
                     const identity = (value) => createHash('sha256').update(value).digest('hex').slice(0, 32);
                     if (reply.questionIds.every((id) => {
                         try {
@@ -8639,11 +8652,12 @@ export function apply(ctx, config = {}) {
                         return true;
                     }
                     for (let turn = reply.turn; turn <= payload.turn; turn += 1) {
-                        const keys = savedAnswerKeys(turn);
-                        if (keys === undefined)
+                        const saved = savedAnswerKeys(turn);
+                        // An earlier checkpoint cannot settle a later answer event.
+                        if (saved === undefined || saved.order <= reply.order)
                             continue;
-                        if (reply.questionIds.every((id) => keys.has(`${reply.askCallId}\u0000${id}`) ||
-                            keys.has(`${identity(reply.askCallId)}\u0000${identity(id)}`))) {
+                        if (reply.questionIds.every((id) => saved.keys.has(`${reply.askCallId}\u0000${id}`) ||
+                            saved.keys.has(`${identity(reply.askCallId)}\u0000${identity(id)}`))) {
                             return true;
                         }
                     }

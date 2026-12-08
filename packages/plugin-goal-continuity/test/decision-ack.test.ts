@@ -495,6 +495,39 @@ describe('owner resume acknowledgment', () => {
     expect(countCalls(harness, 'resume')).toBe(0)
   })
 
+  it('does not acknowledge a skipped sibling on the owner resume', async () => {
+    const harness = createHarness()
+    setGoal(harness)
+    turnStart(harness, 1)
+    const callId = askCall(
+      harness,
+      {
+        questions: [
+          { id: 'first', question: 'first?', options: [{ label: 'x' }] },
+          { id: 'second', question: 'second?', options: [{ label: 'y' }] },
+        ],
+      },
+      {
+        answers: [
+          { id: 'first', selected: ['x'] },
+          { id: 'second', selected: [] },
+        ],
+      },
+    )
+    turnEnd(harness, COMPLETED, 1)
+    ownerResume(harness)
+    await harness.flush()
+    // The skipped sibling was not answered; the resume may only confirm the first.
+    expect(acks(harness)).toHaveLength(1)
+    expect(acks(harness)[0]).toMatchObject({
+      askCallId: callId,
+      questionKeys: [subjectKey('first')],
+    })
+    expect(readState(harness, 'withholding.json')?.reason).toBe('user_decision')
+    expect(harness.goals.goal?.activation).toBe('disarmed')
+    expect(countCalls(harness, 'resume')).toBe(0)
+  })
+
   it('keeps a second pending ask held after an answered ask', async () => {
     const harness = createHarness()
     // Question A is answered and held first; question B is dispatched afterwards

@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -6,6 +7,7 @@ import {
   askCall,
   countCalls,
   createHarness,
+  directMessage,
   goalMessage,
   type Harness,
   lateAnswer,
@@ -23,7 +25,12 @@ import {
  */
 
 /** One test-only fault per immutable read or publish path. */
-const io = vi.hoisted(() => ({ ledgerEio: false, reviewEio: false, renameBusy: 0 }))
+const io = vi.hoisted(() => ({
+  ledgerEio: false,
+  reviewEio: false,
+  renameBusy: 0,
+  duringStagedCheckpoint: undefined as (() => void) | undefined,
+}))
 
 vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs')>()
@@ -58,13 +65,28 @@ vi.mock('node:fs/promises', async (importOriginal) => {
     }
     return (actual.rename as unknown as (...values: unknown[]) => unknown)(from, to)
   }) as unknown as typeof actual.rename
-  return { ...actual, rename: guarded }
+  const guardedWriteFile = (async (path: unknown, data: unknown, ...rest: unknown[]) => {
+    const target = String(path).replaceAll('\\', '/')
+    const hook = io.duringStagedCheckpoint
+    // The staged plan is written through a temporary file under `.json.staged`.
+    if (
+      hook !== undefined &&
+      target.includes('/.dsh/work-checkpoints/') &&
+      target.includes('.json.staged.')
+    ) {
+      io.duringStagedCheckpoint = undefined
+      hook()
+    }
+    return (actual.writeFile as unknown as (...values: unknown[]) => unknown)(path, data, ...rest)
+  }) as unknown as typeof actual.writeFile
+  return { ...actual, rename: guarded, writeFile: guardedWriteFile }
 })
 
 afterEach(() => {
   io.ledgerEio = false
   io.reviewEio = false
   io.renameBusy = 0
+  io.duringStagedCheckpoint = undefined
 })
 
 const COMPLETED = { kind: 'completed' }
@@ -567,5 +589,191 @@ describe('independent replies', () => {
     )
     expect(status?.assumptionActiveFor?.(harness.agent, first.callId)).toBe(true)
     expect(status?.assumptionActiveFor?.(harness.agent, second.callId)).toBe(false)
+  })
+})
+
+describe('decision evidence integrity', () => {
+  it('does not auto-merge an answer to a call replaced by a confirmed re-ask', async () => {
+    const harness = createHarness({ reviewVerdict: userOnly() })
+    await harness.flush()
+    const goal = setGoal(harness, { activation: 'disarmed' })
+    turnStart(harness, 1)
+    goalMessage(harness, goal, 1)
+    const first = await harness.questionGate(ASK, { pending: true })
+    expect(first.allowed).toBe(true)
+    // A confirmed replacement ask for the same subject, still pending.
+    const replacement = askCall(harness, ASK, { pending: true }, { turn: 1 })
+    const guardPath = join(
+      harness.workspace,
+      '.dsh',
+      'goal-continuity',
+      'block-review',
+      String(goal.id),
+      'decisions.json',
+    )
+    const guard = JSON.parse(readFileSync(guardPath, 'utf8')) as {
+      entries: Array<Record<string, unknown>>
+    }
+    const prior = guard.entries.find((entry) => entry.askCallId === first.callId)
+    if (prior === undefined) throw new Error('decision guard entry missing')
+    guard.entries.push({
+      ...prior,
+      askCallId: replacement,
+      phase: 'pending',
+      reask: true,
+      reaskPrior: first.callId,
+    })
+    writeFileSync(guardPath, `${JSON.stringify(guard)}\n`, 'utf8')
+    turnStart(harness, 2)
+    goalMessage(harness, goal, 2)
+    lateAnswer(
+      harness,
+      first.callId,
+      JSON.stringify({ answers: [{ id: DECISION_ID, selected: [DEFAULT_LABEL] }] }),
+    )
+    const checkpoint = await harness.executeCheckpoint(planWith([]), { turn: 2 })
+    expect(checkpoint.text).not.toContain('decisions: 1')
+    const sessionKey = createHash('sha256').update(String(harness.session.id)).digest('hex')
+    const record = JSON.parse(
+      readFileSync(
+        join(harness.workspace, '.dsh', 'work-checkpoints', sessionKey.slice(0, 16), '2.json'),
+        'utf8',
+      ),
+    ) as { decisions?: unknown[] }
+    expect(record.decisions ?? []).toHaveLength(0)
+    // The explicit write of the replaced call is refused by the same check.
+    await expect(
+      harness.executeCheckpoint(planWith([decision(first.callId)]), { turn: 2 }),
+    ).rejects.toThrow(/superseded by re-ask/u)
+  })
+
+  it('fails when the owner answers again while the checkpoint is being written', async () => {
+    const harness = createHarness()
+    await harness.flush()
+    const goal = setGoal(harness, { activation: 'disarmed' })
+    turnStart(harness, 1)
+    goalMessage(harness, goal, 1)
+    const callId = askCall(harness, ASK, {
+      answers: [{ id: DECISION_ID, selected: [DEFAULT_LABEL] }],
+    })
+    io.duringStagedCheckpoint = () => {
+      lateAnswer(
+        harness,
+        callId,
+        JSON.stringify({ answers: [{ id: DECISION_ID, selected: ['Use the session context'] }] }),
+      )
+    }
+    await expect(
+      harness.executeCheckpoint(planWith([decision(callId)]), { turn: 1 }),
+    ).rejects.toThrow(/answered again|retry the checkpoint/iu)
+    const status = harness.ctx.get('goalContinuityStatus') as
+      | {
+          amendmentCoversFor?: (agent: unknown, askCallId: unknown, questionId: unknown) => unknown
+        }
+      | undefined
+    expect(status?.amendmentCoversFor?.(harness.agent, callId, DECISION_ID)).toBe(false)
+  })
+
+  it('keeps the dependent hold when an independent plan fails to publish', async () => {
+    const harness = createHarness()
+    await harness.flush()
+    const goal = setGoal(harness, { activation: 'disarmed' })
+    turnStart(harness, 1)
+    goalMessage(harness, goal, 1)
+    const callId = askCall(harness, ASK, {
+      answers: [{ id: DECISION_ID, selected: [DEFAULT_LABEL] }],
+    })
+    const dependent = await harness.executeCheckpoint(planWith([decision(callId)]), {
+      turn: 1,
+    })
+    expect(dependent.text).toContain('decisions: 1')
+    directMessage(harness)
+    io.renameBusy = 1
+    const failed = await harness.executeCheckpoint(independentPlan(), { turn: 1 })
+    expect(failed.text).toMatch(/could not write its local record/u)
+    turnEnd(harness, COMPLETED, 1)
+    harness.emitStatus('idle')
+    await settle(harness)
+    // The failed call left no published receipt, so the dependent plan stands.
+    expect(countCalls(harness, 'resume')).toBe(0)
+    expect(withholding(harness)).toBeDefined()
+  })
+
+  it('treats a damaged journal row as unreadable and refuses the replay', async () => {
+    const { harness, goal, callId } = await openAnswer()
+    turnStart(harness, 2)
+    goalMessage(harness, goal, 2)
+    const accepted = await harness.executeCheckpoint(planWith([decision(callId)]), { turn: 2 })
+    expect(accepted.text).toContain('decisions: 1')
+    // A later plan replaces the receipt; the journal is the only acceptance.
+    await harness.executeCheckpoint(independentPlan(), { turn: 2 })
+    const journalPath = join(
+      goalContinuityStateDirectory(harness.workspace, harness.session.id),
+      'amendments.json',
+    )
+    const journal = JSON.parse(readFileSync(journalPath, 'utf8')) as {
+      entries: Array<Record<string, unknown>>
+    }
+    delete journal.entries[0]?.answerDigest
+    writeFileSync(journalPath, `${JSON.stringify(journal)}\n`, 'utf8')
+    turnStart(harness, 3)
+    goalMessage(harness, goal, 3)
+    await expect(
+      harness.executeCheckpoint(planWith([decision(callId)]), { turn: 3 }),
+    ).rejects.toThrow(/journal|unreadable|retry/u)
+  })
+
+  it('reports a journal whose entries are not an array as unreadable', async () => {
+    const harness = createHarness()
+    await harness.flush()
+    const journalPath = join(
+      goalContinuityStateDirectory(harness.workspace, harness.session.id),
+      'amendments.json',
+    )
+    mkdirSync(dirname(journalPath), { recursive: true })
+    writeFileSync(journalPath, `${JSON.stringify({ version: 1, entries: null })}\n`, 'utf8')
+    const status = harness.ctx.get('goalContinuityStatus') as
+      | {
+          amendmentJournalStateFor?: (agent: unknown) => unknown
+          amendmentCoversFor?: (agent: unknown, askCallId: unknown, questionId: unknown) => unknown
+        }
+      | undefined
+    expect(status?.amendmentJournalStateFor?.(harness.agent)).toBe('unreadable')
+    expect(status?.amendmentCoversFor?.(harness.agent, 'ask-any', DECISION_ID)).toBe(false)
+  })
+
+  it('records the 33rd accepted answer in a later turn', async () => {
+    const harness = createHarness()
+    await harness.flush()
+    const goal = setGoal(harness, { activation: 'disarmed' })
+    const journalPath = join(
+      goalContinuityStateDirectory(harness.workspace, harness.session.id),
+      'amendments.json',
+    )
+    mkdirSync(dirname(journalPath), { recursive: true })
+    const entries = Array.from({ length: 32 }, (_, index) => ({
+      goalId: String(goal.id),
+      askCallId: `old-ask-${String(index)}`,
+      questionKey: createHash('sha256')
+        .update(`old-question-${String(index)}`)
+        .digest('hex')
+        .slice(0, 32),
+      answerSeq: 1,
+      answerDigest: createHash('sha256')
+        .update(`old-answer-${String(index)}`)
+        .digest('hex')
+        .slice(0, 32),
+      turn: 1,
+      callSeq: 0,
+      at: '',
+    }))
+    writeFileSync(journalPath, `${JSON.stringify({ version: 1, entries })}\n`, 'utf8')
+    turnStart(harness, 2)
+    goalMessage(harness, goal, 2)
+    const callId = askCall(harness, ASK, {
+      answers: [{ id: DECISION_ID, selected: [DEFAULT_LABEL] }],
+    })
+    const checkpoint = await harness.executeCheckpoint(planWith([decision(callId)]), { turn: 2 })
+    expect(checkpoint.text).toContain('decisions: 1')
   })
 })

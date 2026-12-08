@@ -61,7 +61,8 @@ this change.
   direct message, including "Yes, continue", is not a confirmation and revokes. The assumption
   record and the checkpoint carry the turn and epoch; `hostDecisionMerges` accepts an answer only for
   the recording turn and only while the ask is unresolved, and the same check applies to a
-  model-supplied `answered` entry in the `work_checkpoint` call.
+  model-supplied `answered` entry in the `work_checkpoint` call. The automatic merge applies the
+  confirmed-replacement check in every branch, so an answer to a replaced call is never merged.
   *Alternative rejected:* a narrower status whitelist; the reviewer demonstrated a mixed
   status+revocation sentence that any whitelist can misclassify.
 - **Assumption continuation vs late answer.** The assumption remains valid for the next autonomous
@@ -82,7 +83,12 @@ this change.
   workflows close check (`packages/plugin-workflows/src/host/parity.ts`) checks the epoch and the
   revocation for an `answered` decision as well as an `assumed` one, and accepts the newest call's
   answer when a re-ask superseded the earlier call; a recorded answer from an earlier turn does not
-  release the lane on its own. A review or acceptance journal that exists but cannot be read is
+  release the lane on its own. A saved receipt settles a reply only when the checkpoint's write
+  order follows that reply's event; an earlier write cannot settle a later answer. The owner-resume
+  acknowledgment covers only the questions whose reply carried a selection or custom text, so a
+  skipped sibling keeps its hold. A damaged journal row or a non-array `entries` field makes the
+  whole journal unreadable, never partially readable. A review or acceptance journal that exists but
+  cannot be read is
   never treated as absent: the hold stays and the close refuses until the record is readable, and
   the close carries the journal's read state separately from absence so a saved answered decision
   cannot lift the hold while the accepted-amendment evidence is unreadable. The supervisor and the
