@@ -1,0 +1,65 @@
+# Design
+
+## Context
+
+The writer and supervisor use the turn number for two different purposes. `authenticateDecisions` rejects a reply from an earlier turn before checking revocation or the selected value. In `unsettledAsks`, historical coverage also requires the receipt turn to equal the answer turn. By contrast, the existing autonomy test constructs a turn-2 receipt directly. The current plan can mask the historical wait at that close, so the test passes without exercising the writer or proving the wait stays settled.
+
+The repeated stop also has two sources. `evidenceStop` reconstructs unanswered amendment requests from the session journal. `writeWithholding` separately preserves a higher-priority hold for a different subject. In the reported incident the durable reason was `done`, while the repeated notice came from the journal. Deleting the withholding file would lose a legitimate stop and leave the cause of the repeated notice intact.
+
+The supplied baseline for `decision-amendment.test.ts` is four failures in five cases. The later write, the revocation diagnostic, and both release cases fail. The skipped-answer control passes. This design uses that reported run. Builds and tests were outside the read-only drafting pass.
+
+## Goals / Non-Goals
+
+**Goals:**
+
+- Let a real checkpoint record a still-outstanding human answer in the active goal epoch, including when no worker is alive to start another turn.
+- Give the writer, supervisor, and close verifier consistent results for the same answer and checkpoint.
+- Distinguish an obsolete request to amend an answer from a current plan that still needs a decision.
+
+**Non-Goals:**
+
+- Extending automatic host merges, assumption authority, owner-resume acknowledgments, or the pre-goal adoption exception.
+- Changing block-review verdicts, withholding priority, checkpoint wire format, restart policy, or continuation budgets.
+
+## Decisions
+
+### D1 - Authenticate the first explicit amendment against the answer event
+
+Resolve `askCallId` through the existing canonical call lookup, including its supported public-question-id alias. For a later-turn entry, require a dispatched ask in this session and goal, the latest matching `AskOutcome` of kind `answers`, and an outstanding answer for that question. An immediate tool result and a structured `user-question-reply` are both evidence. Validate the selected option, complete multi-selection, and custom text exactly as for a same-turn entry. A skipped item has no choice to authenticate.
+
+Use the answer event as the start of the trust check. Establish its goal epoch from host-observed goal and session evidence and compare it with the current goal id, objective digest, and material-change counter. Include the live `goal/changed` path: a material edit can reach the host before a journal-only reader sees it. An edit followed by a revert still invalidates the reply. A normal resume, round increment, or cap-only edit preserves it. A later direct user message revokes it regardless of wording. A newer structured reply replaces the observation for its own call. A confirmed replacement ask prevents reuse of the superseded call.
+
+A previous successful amendment for the same answer and question settles that observation. A later turn cannot submit it again as fresh authority. Preserve normal same-turn checkpoint replacement and retry after a failed write. A prior assumption for the question does not count as recording a subsequently received human answer. If the event identity or epoch cannot be established, keep the dependent action withheld and give the fresh-answer remedy.
+
+This exception applies to an explicit checkpoint entry. `hostDecisionMerges` continues to require a reply received in the merge turn. Dropping every turn check would also allow an old receipt or a restarted host to supply a choice the current checkpoint never authenticated.
+
+### D2 - Distinguish historical coverage from permission to close now
+
+For historical coverage, use a successful checkpoint written after the answer, verified against the observed checkpoint call and its returned digest. Match the canonical ask and individual question, including the existing full-identity keys for bounded records. For a human answer, require an `answered` entry. Compare the receipt with the answer's epoch and event ordering. The answer turn and the amendment turn can differ. This coverage prevents the same historical wait from reappearing after the amendment turn.
+
+For permission to close, retain the current-plan freshness check in `latestCheckpointPlan` and the digest, epoch, later-message, and remedy checks in workflows. The receipt belongs to the turn that wrote it. Reading it in a later turn can establish that the old ask was settled, but cannot supply a fresh decision for a new plan. Check all outstanding question ids before releasing a multi-question call. One matching entry must not hide a skipped sibling or another pending ask.
+
+### D3 - Retire only the wait that lost its evidence
+
+On reconciliation, distinguish an outstanding usable answer, an authenticated amendment, and positive evidence that an answer has been revoked or made stale. Use that result in `unsettledAsks`, `refreshPendingAskHolds`, `remainingWait`, and `evidenceStop`, including owner-resume replay. A rejected write leaves the checkpoint unmodified. The reconciliation path can retire the obsolete amendment request without treating the rejected write as a decision or an acknowledgment.
+
+Clear a durable `user_decision` hold and its in-memory suppression only when they identify that obsolete answer. Match the goal, ask subject or full identity key, and remaining questions. Re-evaluate the current bottleneck and all other waits before arming. If the current plan still depends on the decision, report that it needs a fresh answer. If a fresh independent plan satisfies the ordinary continuation rules, it can resume once. Record a bounded release reason without the answer text. An unknown legacy subject, a skipped or missing outcome, and a failed checkpoint provide no proof of obsolescence.
+
+This also handles the incident with `done` on disk. The obsolete ask stops producing an amendment notice, and `done` continues to own the stop.
+
+### D4 - Narrow the overlapping hardening change
+
+`harden-goal-assumption-contract` applies its recording-turn rule to both implicit merges and model-supplied `answered` entries. This change supersedes that rule only for the first explicit amendment of an authenticated, outstanding human reply. Its restrictions on assumptions, direct-message revocation, replay of an already recorded answer, and restart without a fresh implicit reply still apply. The duplicate-ask guard should direct the caller to amend a usable outstanding reply. One reviewed re-ask remains available when the old choice has lost force and the decision still blocks work.
+
+At spec review, compare both active deltas, particularly “Assumption merge into the checkpoint” and “Direct-message decision revocation.” Interpret the older “new turn needs a fresh answer” scenario as applying to implicit carry, previously recorded choices, and revoked evidence. When the deltas are eventually synchronized, preserve the explicit first-amendment exception in the combined text. The hardening change keeps its own outstanding full-gate and review tasks.
+
+## Risks / Trade-offs
+
+- [Old evidence authorizes new work] Keep the answer event, historical coverage, and current close as distinct checks. Test a valid first amendment followed by an attempted replay in another turn.
+- [An objective edit is missed] Exercise both the live goal-change hook and journal replay, including edit-and-revert. Never assign an old answer the epoch first observed at checkpoint write.
+- [One release clears a different stop] Exercise two questions, a pending re-ask, a still-dependent plan, and a higher-priority `done` hold. Check the recorded reason as well as the resume count.
+- [Restart or incomplete history] Reconstruct only what the host can authenticate. A missing or corrupt receipt cannot settle a wait or authorize dependent work.
+
+## Migration Plan
+
+Reconcile existing holds on the next normal host evaluation using the existing session journal, goal state, and checkpoint receipts. No bulk rewrite or deletion of session state is required. Rollback uses the previous plugin and its matching generated setup copy. That version can exhibit the original later-turn refusal.

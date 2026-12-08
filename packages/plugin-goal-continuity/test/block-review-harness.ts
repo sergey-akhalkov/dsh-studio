@@ -526,9 +526,19 @@ export class BlockReviewHarness {
   }> {
     const definition = this.toolDefinitions.get('work_checkpoint')
     if (definition === undefined) throw new Error('the checkpoint tool is not registered')
+    // The real host stamps the open turn on the call; a fixed turn would point
+    // the receipt lookup at the wrong per-turn record file.
+    let turn = 1
+    for (let index = this.events.length - 1; index >= 0; index -= 1) {
+      const event = this.events[index] as { type?: string; data?: { turn?: unknown } }
+      if (event.type === 'turn/start' && typeof event.data?.turn === 'number') {
+        turn = event.data.turn
+        break
+      }
+    }
     this.append({
       type: 'tool/call',
-      data: { turn: 1, step: 1, callId, name: 'work_checkpoint', arguments: JSON.stringify(args) },
+      data: { turn, step: 1, callId, name: 'work_checkpoint', arguments: JSON.stringify(args) },
     })
     const value = (await definition.execute(args, { agent: this.agent, callId } as never)) as {
       text: string

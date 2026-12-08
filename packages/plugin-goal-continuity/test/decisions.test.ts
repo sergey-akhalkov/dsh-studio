@@ -1306,23 +1306,21 @@ describe('section-2 decision contract', () => {
     }
   })
 
-  it('allows one fresh ask when the unrecorded answer belongs to a previous turn', async () => {
+  it('denies a fresh ask for a previous-turn answer that is still amendable', async () => {
     const { harness, cleanup } = await BlockReviewHarness.create({ respond: () => operational() })
     try {
       roundTurn(harness)
       const first = await harness.question(ASK)
       harness.dispatchQuestion(first.callId, answered())
-      // The answer was never checkpointed and the turn advanced: it cannot cover
-      // the new turn, so exactly one fresh ask is allowed.
+      // The answer was never checkpointed and the turn advanced, but it is still
+      // usable: one explicit later-turn amendment, not a second question.
       harness.turnStart(2)
       goalRoundAt(harness, 4)
-      const fresh = await harness.question(ASK)
-      expect(fresh.decision).toEqual({ kind: 'allow' })
-      harness.dispatchQuestion(fresh.callId, { pending: true, callId: fresh.callId })
       const repeat = await harness.question(ASK)
       expect(repeat.decision).toMatchObject({ kind: 'deny' })
-      const pending = await harness.checkpoint(planWith([]))
-      expect(pending.text).toContain('decisions: 0')
+      expect(JSON.stringify(repeat.decision)).toContain('GOAL_DECISION_ALREADY_ASKED')
+      const amended = await harness.checkpoint(planWith([decision(first.callId)]))
+      expect(amended.text).toContain('decisions: 1')
     } finally {
       await cleanup()
     }

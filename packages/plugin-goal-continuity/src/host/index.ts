@@ -2004,6 +2004,14 @@ function reserveDecisionGuard(
       // denied, and so does one whose answer settled in the current turn.
       if (prior.phase !== 'outcome' || prior.answerable === true) return undefined
       if (prior.settledTurn !== undefined && prior.settledTurn === entry.turn) return undefined
+      // A still-usable, unrecorded reply is amended in a checkpoint, not re-asked.
+      const observation = observedAnswerFor(agent, prior.askCallId)
+      const recorded =
+        observation !== undefined &&
+        askQuestionIdsForCall(agent, prior.askCallId).some((id) =>
+          checkpointCoversAnswer(agent, workspace, prior.askCallId, id, observation.index),
+        )
+      if (!recorded) return undefined
       reaskPrior = prior.askCallId
     }
   }
@@ -6277,10 +6285,7 @@ function directMessageAfter(agent: Agent, index: number): boolean {
   return false
 }
 
-/**
- * Whether a direct user message follows one event before its turn ends, so an
- * answered checkpoint in that turn was revoked at the next close.
- */
+/** Whether a direct user message follows one event before its turn ends. */
 function directUserMessageBeforeTurnEnd(agent: Agent, index: number): boolean {
   const events = sessionEvents(agent)
   for (let cursor = index + 1; cursor < events.length; cursor += 1) {
@@ -6345,15 +6350,13 @@ function answerTrustBrokenAfter(agent: Agent, index: number, askCallId: string):
 }
 
 /**
- * Whether the last answer to one ask can no longer cover the current turn: it
- * was revoked after it arrived, or it was received in an earlier turn and never
- * recorded, so only a fresh ask can obtain a usable answer.
+ * Whether the decision guard may offer one fresh re-ask: the last answer was
+ * received in an earlier turn or a later signal revoked it. The earlier answer
+ * itself stays recordable while unrevoked; the re-ask is a convenience.
  */
 function answerLostForce(agent: Agent, askCallId: string): boolean {
   const outcome = askOutcomeFor(agent, askCallId)
   if (outcome?.kind !== 'answers') return false
-  const currentTurn = openTurnNumber(agent)
-  if (currentTurn !== undefined && turnAtEvent(agent, outcome.index) !== currentTurn) return true
   return answerTrustBrokenAfter(agent, outcome.index, askCallId)
 }
 
@@ -7794,6 +7797,7 @@ function checkpointCoversAnswer(
   askCallId: string,
   questionId: string,
   afterIndex: number,
+  beforeTurn = Infinity,
 ): boolean {
   const events = sessionEvents(agent)
   const turns = new Map<string, number>()
@@ -7810,7 +7814,7 @@ function checkpointCoversAnswer(
     if (event?.type !== 'tool/result' || event.data.message.isError === true) continue
     const callId = String(event.data.message.toolCallId)
     const turn = turns.get(callId)
-    if (turn === undefined) continue
+    if (turn === undefined || turn >= beforeTurn) continue
     const receipt = verifiedCheckpointReceipt(agent, workspace, callId, turn)
     if (receipt === undefined) continue
     if (
@@ -7977,7 +7981,6 @@ function authenticateDecisions(
   decisions: readonly CheckpointDecision[],
   config: ResolvedConfig,
 ): CheckpointDecision[] {
-  const currentTurn = openTurnNumber(agent)
   return decisions.map((decision, index) => {
     const field = `decisions[${index}]`
     // A decision may name the public question id instead of the dispatched call
@@ -8013,20 +8016,9 @@ function authenticateDecisions(
     const outcome = askOutcomeFor(agent, askCallId)
     if (decision.kind === 'answered') {
       const answer = answerFor(outcome, decision.id)
-      if (answer === undefined) {
+      if (answer === undefined || outcome?.kind !== 'answers') {
         throw new Error(
           `work_checkpoint.${field} claims an answer that ask call "${askCallId}" did not return or receive`,
-        )
-      }
-      // Only a reply (or the ask's own result) received in this turn is fresh; an
-      // answer merged in an earlier turn is never carried forward.
-      if (
-        currentTurn === undefined ||
-        outcome?.kind !== 'answers' ||
-        turnAtEvent(agent, outcome.index) !== currentTurn
-      ) {
-        throw new Error(
-          `work_checkpoint.${field} claims an answer from an earlier turn; only a reply received in this turn is a fresh answer`,
         )
       }
       // The answer must still be current at the write: a direct message or a
@@ -8034,6 +8026,18 @@ function authenticateDecisions(
       if (answerTrustBrokenAfter(agent, outcome.index, askCallId)) {
         throw new Error(
           `work_checkpoint.${field} claims an answer revoked by a later direct user message or goal change; record a fresh answer`,
+        )
+      }
+      // A reply a previous turn already recorded is settled; it may not be
+      // submitted again as fresh authority in a later turn.
+      const currentTurn = openTurnNumber(agent)
+      if (
+        currentTurn !== undefined &&
+        turnAtEvent(agent, outcome.index) !== currentTurn &&
+        checkpointCoversAnswer(agent, workspace, askCallId, decision.id, outcome.index, currentTurn)
+      ) {
+        throw new Error(
+          `work_checkpoint.${field} claims an answer an earlier checkpoint already recorded; no second amendment is required`,
         )
       }
       // A skipped item records no choice; it must not be written as an answer
@@ -13130,6 +13134,8 @@ export function apply(ctx: Context, config?: Config): void {
     readonly kind: 'pending' | 'unamended'
     readonly askCallId: string
     readonly questions: readonly string[]
+    /** The answer was revoked after a receipt had already amended it. */
+    readonly revoked?: boolean
   }
 
   /** One owner acknowledgment rebuilt from the session log after ledger eviction. */
@@ -13240,16 +13246,11 @@ export function apply(ctx: Context, config?: Config): void {
     }
     /**
      * Whether a later authenticated receipt records this ask's decision. An
-     * answered decision counts only in the turn its answer event arrived; a
-     * still-pending ask is covered by any later authenticated answer.
+     * answered decision counts in the epoch it was recorded under, even when the
+     * receipt arrived in a later turn than the answer; a still-pending ask is
+     * covered by any later authenticated answer.
      */
-    const covered = (
-      index: number,
-      callId: string,
-      id: string,
-      before = Infinity,
-      answeredTurn?: number,
-    ): boolean => {
+    const covered = (index: number, callId: string, id: string, before = Infinity): boolean => {
       const goal = goalOf()
       const epoch = goal === undefined ? undefined : currentEpoch(ctx, goal, workspace)
       // A review that exists is re-evaluated live; a receipt without a review is a
@@ -13257,8 +13258,8 @@ export function apply(ctx: Context, config?: Config): void {
       const reviewed =
         goal !== undefined && readQuestionReview(workspace, goal.id, callId) !== undefined
       const covers = (checkpoint: { readonly receipt: CheckpointReceipt }): boolean => {
-        const decisions = receiptDecisionsFor(checkpoint.receipt, epoch, answeredTurn)
-        const keys = receiptDecisionKeysFor(checkpoint.receipt, epoch, answeredTurn)
+        const decisions = receiptDecisionsFor(checkpoint.receipt, epoch)
+        const keys = receiptDecisionKeysFor(checkpoint.receipt, epoch)
         return decisions.some((decision, position) => {
           const key = keys[position]
           // The stored identity is clipped and redacted; the fixed-length key is
@@ -13320,13 +13321,8 @@ export function apply(ctx: Context, config?: Config): void {
       ): string[] =>
         (questions.get(callId) ?? []).filter(
           (id) =>
-            !covered(
-              observation.index,
-              callId,
-              id,
-              before,
-              turnAtEvent(agent, observation.index),
-            ) && !replayCovers(callId, id, observation),
+            !covered(observation.index, callId, id, before) &&
+            !replayCovers(callId, id, observation),
         )
       const candidateOf = (
         callId: string,
@@ -13355,12 +13351,7 @@ export function apply(ctx: Context, config?: Config): void {
         before: number,
       ): boolean => {
         const ids = questions.get(callId) ?? []
-        return (
-          ids.length > 0 &&
-          ids.every((id) =>
-            covered(observation.index, callId, id, before, turnAtEvent(agent, observation.index)),
-          )
-        )
+        return ids.length > 0 && ids.every((id) => covered(observation.index, callId, id, before))
       }
       /** The decision hold one stop would persist, in the live write-priority order. */
       const firstWait = (
@@ -13610,35 +13601,42 @@ export function apply(ctx: Context, config?: Config): void {
       seen.add(askCallId)
       return reaskReplacements(askCallId).some((replacement) => {
         const outcome = askOutcomeFor(agent, replacement)
-        if (
-          outcome?.kind === 'answers' &&
-          covered(
-            outcome.index,
-            replacement,
-            questionId,
-            Infinity,
-            turnAtEvent(agent, outcome.index),
-          )
-        ) {
+        if (outcome?.kind === 'answers' && covered(outcome.index, replacement, questionId)) {
           return true
         }
         return replacementAnswered(replacement, questionId, seen)
       })
     }
     for (const [callId, answer] of answers) {
-      // A direct message after the answered checkpoint revokes it before the
-      // close; the dependent lane waits for a fresh answer instead of resuming.
-      const revoked = directUserMessageBeforeTurnEnd(agent, answer.index)
-      const unresolved = (questions.get(callId) ?? []).filter((id) => {
+      const ids = questions.get(callId) ?? []
+      // A same-turn direct message revokes the decision before this close, even
+      // when a receipt already covers it: the close needs a fresh decision.
+      if (directUserMessageBeforeTurnEnd(agent, answer.index)) {
+        const revoked = ids.filter(
+          (id) => !replacementAnswered(callId, id) && !acknowledged(callId, id, answer),
+        )
+        if (revoked.length > 0) {
+          waits.push({ kind: 'unamended', revoked: true, askCallId: callId, questions: revoked })
+        }
+        continue
+      }
+      const unresolved = ids.filter((id) => {
         const resolved =
           replacementAnswered(callId, id) ||
-          (!revoked &&
-            covered(answer.index, callId, id, Infinity, turnAtEvent(agent, answer.index)))
-        return !resolved && !acknowledged(callId, id, answer)
+          covered(answer.index, callId, id) ||
+          acknowledged(callId, id, answer)
+        return !resolved
       })
-      if (unresolved.length > 0) {
-        waits.push({ kind: 'unamended', askCallId: callId, questions: unresolved })
+      if (unresolved.length === 0) continue
+      if (answerTrustBrokenAfter(agent, answer.index, callId)) {
+        // An answer no receipt amended can never be amended once a later direct
+        // signal revoked it; a recorded one keeps the decision gate and asks for
+        // a fresh decision instead of the impossible amendment.
+        if (!ids.some((id) => covered(answer.index, callId, id))) continue
+        waits.push({ kind: 'unamended', revoked: true, askCallId: callId, questions: unresolved })
+        continue
       }
+      waits.push({ kind: 'unamended', askCallId: callId, questions: unresolved })
     }
     return waits
   }
@@ -13677,7 +13675,10 @@ export function apply(ctx: Context, config?: Config): void {
       : {
           cause: 'checkpoint-user-decision',
           reason: 'user_decision',
-          detail: `an answer to ${bound(wait.questions.join(', ') || 'a question', 120)} has no amended checkpoint`,
+          detail:
+            wait.revoked === true
+              ? `the answer to ${bound(wait.questions.join(', ') || 'a question', 120)} was revoked by a later direct message or goal change; record a fresh decision`
+              : `an answer to ${bound(wait.questions.join(', ') || 'a question', 120)} has no amended checkpoint`,
           subject: wait.askCallId,
         }
   }
@@ -13694,7 +13695,11 @@ export function apply(ctx: Context, config?: Config): void {
     coverage?: AckCoverage,
   ): RemainingWait | undefined {
     for (const wait of unsettledAsks(agent, turn, 'session')) {
-      if (coverage !== undefined && wait.askCallId === coverage.askCallId) {
+      if (
+        coverage !== undefined &&
+        wait.revoked !== true &&
+        wait.askCallId === coverage.askCallId
+      ) {
         // An unreadable question list cannot be proven covered.
         if (wait.questions.length === 0) return askWait(wait)
         const rest = wait.questions.filter((id) => !coverage.questionIds.includes(id))
@@ -14132,6 +14137,9 @@ export function apply(ctx: Context, config?: Config): void {
     )
     // A covered first wait must not hide a second decision that is still unanswered.
     const ask = unsettledAsks(agent, turn).find((wait) => {
+      // A revoked recorded decision is a fresh-decision gate: no plan entry
+      // recorded before the revocation may cover it.
+      if (wait.revoked === true) return true
       const covered =
         plan?.decisions?.some(
           (decision) =>
@@ -14156,7 +14164,9 @@ export function apply(ctx: Context, config?: Config): void {
             detail:
               ask.kind === 'pending'
                 ? `a timed question (${bound(ask.questions.join(', ') || 'unnamed', 120)}) is pending with no recorded outcome`
-                : `an answer to ${bound(ask.questions.join(', ') || 'a question', 120)} has no amended checkpoint`,
+                : ask.revoked === true
+                  ? `the answer to ${bound(ask.questions.join(', ') || 'a question', 120)} was revoked by a later direct message or goal change; record a fresh decision`
+                  : `an answer to ${bound(ask.questions.join(', ') || 'a question', 120)} has no amended checkpoint`,
           }
         : ((plan === undefined ? undefined : planStop(plan)) ??
           (state.noEffect >= NO_EFFECT_ROUND_LIMIT && !ladder && !wallActive
@@ -14191,8 +14201,68 @@ export function apply(ctx: Context, config?: Config): void {
     }
   }
 
+  /**
+   * Release a persisted decision hold whose answer a later direct message or
+   * goal change revoked before any checkpoint recorded it: no amendment can
+   * ever arrive, so waiting for one would hold the goal forever.
+   */
+  function releaseRevokedDecisionHold(agent: Agent, state: AgentState): void {
+    const workspace = stateWorkspaceFor(ctx, agent)
+    const sessionId = agent.session.id
+    const withholding = readWithholding(workspace, sessionId)
+    if (withholding?.reason !== 'user_decision') return
+    const goal = readGoal(agent)
+    if (goal === undefined) return
+    if (withholding.goalId !== undefined && withholding.goalId !== goal.id) return
+    const askCallId = heldAskCallId(agent, withholding)
+    if (askCallId === undefined) return
+    const observation = observedAnswerFor(agent, askCallId)
+    if (observation === undefined) return
+    if (!answerTrustBrokenAfter(agent, observation.index, askCallId)) return
+    // A receipt that already amended the answer keeps the ordinary decision gate.
+    if (
+      askQuestionIdsForCall(agent, askCallId).some((id) =>
+        checkpointCoversAnswer(agent, workspace, askCallId, id, observation.index),
+      )
+    ) {
+      return
+    }
+    const cleared =
+      clearWithholding(workspace, sessionId, ['user_decision'], askCallId) ||
+      (withholding.subjectKey !== undefined &&
+        clearWithholdingByKey(workspace, sessionId, ['user_decision'], withholding.subjectKey))
+    if (!cleared) return
+    const suppression = state.suppression
+    if (
+      suppression !== null &&
+      suppression.cause === 'checkpoint-user-decision' &&
+      (suppression.subject === undefined ||
+        suppression.subject === askCallId ||
+        suppression.subject === withholding.subject)
+    ) {
+      state.suppression = null
+    }
+    appendStatus(
+      workspace,
+      sessionId,
+      'released',
+      `the answer to ${bound(askCallId, 80)} was revoked by a later direct message or goal change; no checkpoint amendment is required`,
+    )
+    queueMicrotask(() => {
+      deliverNotice(
+        agent,
+        bound(
+          `Goal continuity released the stale answer to ask ${bound(askCallId, 80)}: a later direct message or goal change revoked it before any checkpoint recorded it, so no amendment is required. The ordinary decision gates still apply.`,
+          NOTICE_TEXT_MAX_CHARS,
+        ),
+        'goal-continuity: stale decision released',
+      )
+    })
+  }
+
   /** Apply the evidence stop for one settled turn; true when continuation stopped. */
   function stopForEvidence(agent: Agent, state: AgentState, turn: number): boolean {
+    releaseRevokedDecisionHold(agent, state)
     const stop = evidenceStop(agent, state, turn)
     // Reading the goal is a service call; evidence that stops nothing reads nothing.
     if (stop === undefined) return false

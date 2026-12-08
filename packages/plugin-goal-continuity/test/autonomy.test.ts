@@ -1814,6 +1814,54 @@ describe('decision outcomes in continuation', () => {
     await harness.flush()
     expect(countCalls(harness, 'resume')).toBe(1)
   })
+
+  it('records a previous-turn answer with the real writer and resumes once', async () => {
+    const harness = createHarness()
+    const readHeld = (value: ReturnType<typeof createHarness>): unknown => {
+      try {
+        return readRecord(value, 'withholding.json')
+      } catch {
+        return undefined
+      }
+    }
+    setGoal(harness, { activation: 'disarmed' })
+    const goal = harness.goals.goal
+    if (goal === undefined) throw new Error('test goal missing')
+    turnStart(harness, 1)
+    goalMessage(harness, goal, 1)
+    const callId = askCall(
+      harness,
+      {
+        questions: [
+          {
+            id: 'stand-mode-context',
+            question: 'Which context?',
+            options: [{ label: 'stand' }, { label: 'session' }],
+          },
+        ],
+      },
+      { answers: [{ id: 'stand-mode-context', selected: ['stand'] }] },
+    )
+    turnEnd(harness, COMPLETED, 1)
+    harness.emitStatus('idle')
+    await harness.flush()
+    expect(countCalls(harness, 'resume')).toBe(0)
+    expect(readHeld(harness)).toMatchObject({ reason: 'user_decision', subject: callId })
+    turnStart(harness, 2)
+    goalMessage(harness, goal, 2)
+    const late = await harness.executeCheckpoint(
+      decisionPlan([
+        { id: 'stand-mode-context', askCallId: callId, kind: 'answered', option: 'stand' },
+      ]),
+      { turn: 2 },
+    )
+    expect(late.text).toContain('decisions: 1')
+    turnEnd(harness, COMPLETED, 2)
+    harness.emitStatus('idle')
+    await harness.flush()
+    expect(countCalls(harness, 'resume')).toBe(1)
+    expect(readHeld(harness)).toBeUndefined()
+  })
 })
 
 describe('withholding release', () => {

@@ -372,11 +372,13 @@ The same row makes one bounded, read-only review call and delivers the work-chec
   record stays local under `.dsh/work-checkpoints/`. A checkpoint may carry authenticated `decisions`
   (`answered` or `assumed`); the tool merges an in-process trusted assumption the model omitted,
   requires the same trust for a model-supplied `assumed` entry, and records the goal epoch with a
-  decision written under an active goal. An `answered` decision is fresh only in the turn that
-  received the reply, and the workflows close refuses a checkpoint whose answer was revoked by a
-  later direct user message. A `user_decision` remedy needs one of them, never a dispatched or
-  pending question alone; a `resource: granted` entry under `operational` is rejected at write time,
-  so the close never sees it.
+  decision written under an active goal. An `answered` entry may record an outstanding first
+  amendment in a later turn of the same epoch, while automatic answer merges stay in the turn that
+  received the reply and an already recorded reply is not replayed. The workflows close refuses a
+  checkpoint whose answer was revoked; a revoked or epoch-stale answer releases its amendment hold
+  with a visible reason, while an ordinary `user_decision` plan still waits for a current decision. A
+  `user_decision` remedy needs one of them, never a dispatched or pending question alone; a
+  `resource: granted` entry under `operational` is rejected at write time, so the close never sees it.
 
 How long a question may hold the turn is a preset setting, not the review's: the setup's
 `dsh-studio-question-timeout` row derives the timed `ask_user_question` of every preset, its watched

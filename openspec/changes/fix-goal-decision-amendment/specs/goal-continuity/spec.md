@@ -1,0 +1,136 @@
+# Spec Delta
+
+## MODIFIED Requirements
+
+### Requirement: Assumption merge into the checkpoint
+
+The `work_checkpoint` tool SHALL merge a trusted host assumption for a pending ask into `decisions` as an `assumed` entry when the model supplied none. A supplied `assumed` entry SHALL require the same trust. The tool SHALL accept an explicit first amendment for an outstanding, authenticated human reply in a later turn of the same active goal epoch. Automatic answer merges SHALL remain scoped to the turn that received the reply. The supervisor and close gate SHALL read the authenticated decisions in the successful checkpoint receipt.
+
+#### Scenario: Model-supplied assumed needs host trust
+
+- **WHEN** the model supplies an `assumed` entry without a matching, still-pending ask outcome and trusted host assumption
+- **THEN** the entry is rejected and the dependent work stays withheld
+
+#### Scenario: Contradictory answer changes the next route
+
+- **WHEN** the user selects another option after a default was assumed and the fixture already restored
+- **THEN** the next round applies the selected route as a new action and the checkpoint records the answer and correction
+
+#### Scenario: Host assumption is merged
+
+- **WHEN** a checkpoint names a `user_decision` bottleneck whose pending ask has an authenticated host assumption and the model supplied no decision for it
+- **THEN** the record stores the assumption as an `assumed` decision and the digest covers it
+
+#### Scenario: Model entry wins
+
+- **WHEN** the model supplies an authenticated `assumed` or `answered` decision for the same ask
+- **THEN** the tool keeps that entry without duplicating or overriding it
+
+#### Scenario: Persisted decision is read without a model entry
+
+- **WHEN** the host persists an eligible merged `assumed` or `answered` decision and the model supplied none
+- **THEN** the supervisor and close gate read the persisted decision when evaluating that checkpoint
+
+#### Scenario: Late answer supersedes
+
+- **WHEN** a pending ask receives a human reply after its default was assumed
+- **THEN** a checkpoint recording that reply stores the actual answer form and marks the assumption superseded
+
+#### Scenario: Late answer across a turn boundary is not carried
+
+- **WHEN** a later turn supplies no explicit amendment and receives no fresh reply
+- **THEN** the host does not automatically merge the earlier human answer, including after a restart
+
+#### Scenario: First reply in a later turn is accepted
+
+- **WHEN** a still-open ask receives its first structured reply in a later turn
+- **THEN** the reply can be authenticated and recorded in the turn that received it
+
+#### Scenario: Contradictory answer reverses the reversible part
+
+- **WHEN** a late human answer selects a different option
+- **THEN** the next round reverses the reversible part as applicable and records the answered decision
+
+#### Scenario: Model-supplied old answer is rejected
+
+- **WHEN** a later checkpoint supplies an answer that has been revoked, superseded, recorded in an earlier checkpoint turn, or invalidated by a goal epoch change
+- **THEN** the tool refuses the entry with the applicable reason and writes no successful amendment
+
+#### Scenario: Recorded answer is not reused
+
+- **WHEN** one turn records an answer and a later turn needs a fresh decision but only the earlier receipt exists
+- **THEN** the supervisor recognizes historical settlement of the original ask and the earlier receipt does not authorize the new decision
+
+#### Scenario: Inadmissible ask is not merged
+
+- **WHEN** a pending ask has no reversible default, an inadmissible resource, or no authenticated host assumption
+- **THEN** the checkpoint carries no merged assumption and dependent work stays withheld
+
+#### Scenario: First explicit amendment in a later turn
+
+- **WHEN** a human selects an option in turn N, the turn closes without recording it, and a later `continue` checkpoint explicitly names the same outstanding ask and question with the actual choice in the same epoch
+- **THEN** the goal stays withheld before the amendment, the writer records the authenticated `answered` decision in the later turn, and its receipt satisfies that decision at close
+- **AND** if all other conditions permit continuation, the goal resumes once without a new ask, worker, or owner resume, and later closes do not recreate the settled wait
+
+#### Scenario: Exact answer and question identity
+
+- **WHEN** the actual reply contains multiple selections or custom text, or the dispatched ask contains several questions
+- **THEN** the later entry must match the complete selection and custom text for its identified question, and settling it leaves each outstanding sibling question open
+
+#### Scenario: Evidence that cannot authenticate an amendment
+
+- **WHEN** the claimed question was denied before dispatch, has no matching answer, returned `pending`, was skipped without custom text, or belongs to a previous goal
+- **THEN** the later entry is refused, no `answered` decision is recorded, and the claim cannot release dependent work
+
+#### Scenario: A failed write can be retried
+
+- **WHEN** the first amendment fails to persist and the same human reply remains current
+- **THEN** the failed attempt gives no coverage and a successful retry can record the reply
+
+## ADDED Requirements
+
+### Requirement: Retirement of an obsolete human-answer hold
+
+When an outstanding human answer is provably revoked, superseded, or outside the current goal epoch, the supervisor SHALL retire the request to amend that answer and report the reason. It SHALL release only the matching answer hold and SHALL evaluate current bottlenecks, other waits, and stop conditions before continuing. Retirement MUST NOT supply a decision or acknowledge an ask on the owner's behalf.
+
+#### Scenario: Direct message revokes the reply before amendment
+
+- **WHEN** a direct user message follows the answer and a later checkpoint explicitly claims that answer
+- **THEN** the writer reports revocation and rejects the claim
+- **AND** when a fresh independent `continue` plan subsequently qualifies, the supervisor records why the obsolete hold was released and resumes once
+
+#### Scenario: Objective edit invalidates an outstanding answer
+
+- **WHEN** the owner changes the objective after the reply and before its first amendment, including changing it back to its original text
+- **THEN** the old choice cannot authorize a checkpoint in the new epoch and the supervisor retires the old amendment request with a visible reason
+- **AND** a qualifying plan for the new objective can continue without recording the stale answer
+
+#### Scenario: Ordinary goal progress preserves the answer
+
+- **WHEN** only a normal resume, round increment, or cap extension intervenes before the explicit amendment
+- **THEN** the epoch still matches and the outstanding reply remains eligible
+
+#### Scenario: A live dependency still needs its own outcome
+
+- **WHEN** the old answer is revoked and the current plan still names its `user_decision` bottleneck or a replacement ask remains pending
+- **THEN** the dependent lane stays withheld for a current authenticated outcome, and the notice identifies the outstanding decision
+
+#### Scenario: A newer reply supersedes only its own ask
+
+- **WHEN** a newer structured reply replaces an earlier choice on one ask while another ask also has an outstanding answer
+- **THEN** only the latest valid reply can amend the first ask and the second ask retains its own amendment requirement
+
+#### Scenario: A higher-priority stop is preserved
+
+- **WHEN** the journal contains an obsolete amendment wait and the durable withholding names `done` for another subject
+- **THEN** reconciliation stops reporting the obsolete amendment, preserves `done`, and starts no round
+
+#### Scenario: Revocation after a successful write
+
+- **WHEN** a direct user message or material goal change invalidates a checkpoint decision after it was written but before close
+- **THEN** the close refuses the stale receipt and retiring the obsolete answer cannot satisfy its decision-dependent plan
+
+#### Scenario: Skip is not a release event
+
+- **WHEN** a question returns an empty selection and no custom answer and the only subsequent event is a turn boundary
+- **THEN** the writer refuses an `answered` entry for the skipped question and the decision remains withheld
