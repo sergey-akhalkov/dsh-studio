@@ -692,6 +692,15 @@ or unauthenticated, say so once and continue the task.
 | `pnpm dogfood` reports a changed owner row                     | The setup layer would override a profile-patch value; inspect the failing row in the composed dump and keep the owner value in `cordis.patch.yml`                                                                                                                                                                                                                                                                                  |
 | Market artifact looks wrong                                    | Regenerate with `pnpm generate:market`; never edit `market/` or trust a pre-existing local copy                                                                                                                                                                                                                                                                                                                                    |
 
+## Session speed
+
+Long interactive sessions slow down when the machine is busy. Measured on the owner's machine: tool p50 is 5.9 s with one other active session and 15.4 s with four or more.
+
+- Run `pnpm check`, `pnpm test`, and `pnpm validate` as a managed background job or in a separate session. Never run the full gate inside the session you are chatting in: vitest and `tsc --watch` take every core.
+- Keep one heavy activity at a time, and close duplicate exploration sessions. Subagents count too.
+- Prefer `read`, `grep`, and `glob` over `pwsh` for inspection, and one `node -e` script over several `pwsh` calls. Each PowerShell spawn costs 2–4 s.
+- If a `hindsight_*` tool hangs, check `http://127.0.0.1:8888/health` first. A stopped daemon makes memory calls wait minutes; start it with `hindsight-embed daemon start`.
+
 ## Where to look
 
 | Need                                                   | File                                                                                                                                      |
