@@ -2,6 +2,7 @@ import { lstat } from 'node:fs/promises'
 import type { Context } from '@deepseek-ai/cordis'
 import { resolveConfig, type WorktreesConfig } from './config.js'
 import {
+  type CheckoutEntry,
   type GitRunner,
   listCheckouts,
   type RepositoryFacts,
@@ -150,7 +151,15 @@ export interface WorktreeHostOptions {
   readonly now?: () => number
   /** The workspace of a live session, or undefined when the session is not live. */
   readonly workspaceOf: (sessionId: string) => string | undefined
-  readonly readIdentity: (workspace: string) => Promise<RepositoryIdentity>
+  /**
+   * Re-prove the repository identity. The optional callback receives the one Git
+   * listing the proof read, so a size walk can use that same registration for its
+   * roots instead of letting a later listing disagree with the identity check.
+   */
+  readonly readIdentity: (
+    workspace: string,
+    onCheckouts?: (checkouts: readonly CheckoutEntry[]) => void,
+  ) => Promise<RepositoryIdentity>
   /** One inventory read; `display` skips every deep safety read. */
   readonly readRepository: (
     workspace: string,
@@ -808,7 +817,15 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
     },
     invalidateDisplay(commonDir) {
       const entry = inventories.get(commonDir)
-      if (entry !== undefined) entry.display = undefined
+      if (entry === undefined) return
+      // The reset must not forget the paths the cleared snapshot named: the next
+      // load has no previous snapshot to compare, and a removed neighbor's reset
+      // can otherwise let a vanished checkout's old directory stay walkable. The
+      // load's reconciliation drops every path the new snapshot registers again.
+      for (const facts of entry.display?.facts.worktrees ?? []) {
+        entry.vanished.add(facts.checkout.path)
+      }
+      entry.display = undefined
     },
     async overview(currentWorkspace) {
       // A delayed enrollment from the session catalog must land before the
@@ -894,16 +911,22 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
       // repository's earlier measurements because a parent scan may have skipped
       // a subtree that is now ordinary files, or counted a checkout that moved.
       if (await refreshKnownCheckouts()) sizes.clearScope(target.identity.commonDir)
-      // The last verified registration read owns membership immediately before
-      // the walk: refreshKnownCheckouts has already re-read this repository, so a
-      // path that disappeared since the snapshot is neither measured nor
-      // descended into from a parent.
-      const registered = (await readRegistration(target.identity.primary)).filter(
-        (checkout) => checkout.prunable === undefined,
-      )
-      // The registration read is asynchronous: re-prove the identity right
-      // before the walk, so a replacement cannot be measured under the old id.
-      const current = await options.readIdentity(target.identity.primary)
+      // The identity proof and the walk roots share one final Git listing: a move
+      // the check sees therefore also supplies the registration the walk uses.
+      const proof: { checkouts?: readonly CheckoutEntry[] } = {}
+      const current = await options.readIdentity(target.identity.primary, (checkouts) => {
+        proof.checkouts = checkouts
+      })
+      // A Host whose identity seam cannot hand back its listing keeps the
+      // separate final registration read.
+      const registered =
+        proof.checkouts === undefined
+          ? (await readRegistration(target.identity.primary)).filter(
+              (checkout) => checkout.prunable === undefined,
+            )
+          : proof.checkouts
+              .filter((checkout) => checkout.prunable === undefined)
+              .map((checkout) => ({ path: checkout.path }))
       const currentId = await filesystemId(current.commonDir)
       if (
         current.commonDir !== target.identity.commonDir ||
@@ -935,7 +958,14 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
         now,
         scope: target.identity.commonDir,
         ...(rescan ? { rescan: true } : {}),
-        extraRoots: [...knownCheckouts, ...vanished],
+        extraRoots: [
+          ...knownCheckouts,
+          ...vanished,
+          // Every final-registration path is another checkout's root: one that
+          // moved into this parent after knownCheckouts was read must not be
+          // counted twice.
+          ...registered.map((checkout) => checkout.path),
+        ],
       })
       const result = new Map<string, WireSize>()
       for (const [path, measurement] of measured) result.set(path, wireSize(measurement))
@@ -1342,7 +1372,12 @@ export function apply(ctx: Context, rawConfig?: unknown): void {
   const host = createWorktreeHost({
     config,
     workspaceOf: (sessionId) => sessionWorkspace(services, sessionId),
-    readIdentity: (workspace) => resolveRepositoryIdentity(workspace),
+    readIdentity: async (workspace, onCheckouts) => {
+      // One listing proves the identity and can supply a measure's walk roots.
+      const checkouts = await listCheckouts(workspace)
+      onCheckouts?.(checkouts)
+      return resolveRepositoryIdentity(workspace, {}, checkouts)
+    },
     readRepository: (workspace, depth, expected, previousPaths) =>
       readRepository(workspace, {
         readDepth: depth,

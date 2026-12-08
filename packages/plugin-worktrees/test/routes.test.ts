@@ -15,8 +15,10 @@ import { basename, dirname, join, resolve } from 'node:path'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import type { WorktreesConfig } from '../src/host/config.ts'
 import {
+  type CheckoutEntry,
   defaultGitRunner,
   type GitRunner,
+  listCheckouts,
   type RepositoryFacts,
   type RepositoryIdentity,
   readRepository,
@@ -40,6 +42,7 @@ import {
   WORKTREES_ROUTE,
 } from '../src/host/routes.ts'
 import type { ScheduleClock } from '../src/host/schedule.ts'
+import { measureCheckout } from '../src/host/sizes.ts'
 
 const temporary: string[] = []
 
@@ -189,7 +192,10 @@ interface HostForOptions {
     expected?: { readonly commonDir: string; readonly commonId?: string },
     previousPaths?: readonly string[],
   ) => Promise<RepositoryFacts>
-  readonly readIdentity?: (workspace: string) => Promise<RepositoryIdentity>
+  readonly readIdentity?: (
+    workspace: string,
+    onCheckouts?: (checkouts: readonly CheckoutEntry[]) => void,
+  ) => Promise<RepositoryIdentity>
   readonly readCheckouts?: (primary: string) => Promise<readonly string[]>
   readonly liveAgentCount?: () => Promise<number>
   readonly liveAgentCountNow?: () => number
@@ -2508,6 +2514,209 @@ describe('cached inventory and focused reads', { timeout: 240_000 }, () => {
       expect(sizes.sizes.some((entry) => samePathList([entry.path], oldPath))).toBe(false)
       expect(opensOf(oldPath)).toBe(0)
       expect(host.routes.views.cachedSizes(commonDir, [oldPath]).size).toBe(0)
+    } finally {
+      host.dispose()
+    }
+  })
+
+  it('retains the vanished paths when a removal resets the list snapshot', async () => {
+    const container = await mkdtemp(join(tmpdir(), 'worktrees-sizes-reset-'))
+    temporary.push(container)
+    const root = join(container, 'repo')
+    await initRepo(root)
+    await mkdir(join(root, 'nested'), { recursive: true })
+    const oldPath = join(root, 'nested', 'lane-reset')
+    git(root, ['worktree', 'add', '-q', '-b', 'lane-reset', oldPath])
+    await writeFile(join(oldPath, 'keep.txt'), 'keep\n', 'utf8')
+    const newPath = join(container, 'lane-reset-now')
+    const { commonDir } = await resolveRepositoryIdentity(root)
+    let instant = Date.now()
+    const host = hostFor({ root }, CONFIG, {
+      now: () => instant,
+      readRepository: async (workspace, depth, seen, previousPaths) =>
+        readRepository(workspace, {
+          readDepth: depth,
+          ...(seen === undefined
+            ? {}
+            : {
+                expectCommonDir: seen.commonDir,
+                ...(seen.commonId === undefined ? {} : { expectCommonId: seen.commonId }),
+              }),
+          ...(previousPaths === undefined ? {} : { excludeWalkPaths: previousPaths }),
+        }),
+    })
+    const opensOf = (path: string): number =>
+      vi.mocked(opendir).mock.calls.filter(([opened]) => samePathList([String(opened)], path))
+        .length
+    try {
+      const routes = createWorktreeRoutes(host.routes)
+      const list = async (): Promise<ListPayload> =>
+        (await (await get(routes, WORKTREES_ROUTE, { session: 's1' })).json()) as ListPayload
+      expect((await list()).worktrees.some((row) => samePathList([row.path], oldPath))).toBe(true)
+      while ((await list()).cache.deepAt === null) {
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      }
+
+      // The registration moved and an ordinary directory sits at the old path.
+      git(root, ['worktree', 'move', oldPath, newPath])
+      await mkdir(oldPath, { recursive: true })
+      await writeFile(join(oldPath, 'ordinary.txt'), 'x'.repeat(512), 'utf8')
+
+      // A successful removal elsewhere resets the list snapshot; the next load
+      // must keep the vanished path the cleared snapshot named.
+      host.routes.views.invalidateDisplay?.(commonDir)
+      await list()
+      vi.mocked(opendir).mockClear()
+      const sized = await post(routes, WORKTREE_SIZES_ROUTE, { session: 's1', rescan: true })
+      expect(sized.status).toBe(200)
+      const sizes = (await sized.json()) as {
+        sizes: ReadonlyArray<{ readonly path: string }>
+      }
+      expect(sizes.sizes.some((entry) => samePathList([entry.path], oldPath))).toBe(false)
+      expect(opensOf(oldPath)).toBe(0)
+
+      const beforeDeep = (await list()).cache.deepAt
+      instant += 300_000
+      vi.mocked(opendir).mockClear()
+      await list()
+      for (;;) {
+        const polled = await list()
+        if (polled.cache.deepAt !== beforeDeep) break
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      }
+      const settled = await list()
+      const parent = settled.worktrees.find((row) => samePathList([row.path], root))
+      expect(opensOf(oldPath)).toBe(0)
+      expect(parent?.deep).toBe(false)
+    } finally {
+      host.dispose()
+    }
+  })
+
+  it('proves the identity and walks the roots of one final listing', async () => {
+    const container = await mkdtemp(join(tmpdir(), 'worktrees-sizes-final-check-'))
+    temporary.push(container)
+    const root = join(container, 'repo')
+    await initRepo(root)
+    await mkdir(join(root, 'nested'), { recursive: true })
+    const oldPath = join(root, 'nested', 'lane-final-check')
+    git(root, ['worktree', 'add', '-q', '-b', 'lane-final-check', oldPath])
+    await writeFile(join(oldPath, 'keep.txt'), 'keep\n', 'utf8')
+    const newPath = join(container, 'lane-final-check-now')
+    let arming = false
+    let identityChecks = 0
+    let moved = false
+    const host = hostFor({ root }, CONFIG, {
+      readIdentity: async (workspace, onCheckouts) => {
+        if (arming) {
+          identityChecks += 1
+          // The move becomes visible exactly at the measure's identity check,
+          // after its earlier registration reads.
+          if (identityChecks === 2 && !moved) {
+            moved = true
+            git(root, ['worktree', 'move', oldPath, newPath])
+            await mkdir(oldPath, { recursive: true })
+            await writeFile(join(oldPath, 'ordinary.txt'), 'x'.repeat(512), 'utf8')
+          }
+        }
+        const checkouts = await listCheckouts(workspace)
+        onCheckouts?.(checkouts)
+        return resolveRepositoryIdentity(workspace, {}, checkouts)
+      },
+      readRepository: async (workspace, depth, seen, previousPaths) =>
+        readRepository(workspace, {
+          readDepth: depth,
+          ...(seen === undefined
+            ? {}
+            : {
+                expectCommonDir: seen.commonDir,
+                ...(seen.commonId === undefined ? {} : { expectCommonId: seen.commonId }),
+              }),
+          ...(previousPaths === undefined ? {} : { excludeWalkPaths: previousPaths }),
+        }),
+    })
+    const opensOf = (path: string): number =>
+      vi.mocked(opendir).mock.calls.filter(([opened]) => samePathList([String(opened)], path))
+        .length
+    try {
+      await host.enroll(root)
+      const routes = createWorktreeRoutes(host.routes)
+      const listed = (await (
+        await get(routes, WORKTREES_ROUTE, { session: 's1' })
+      ).json()) as ListPayload
+      expect(listed.worktrees.some((row) => samePathList([row.path], oldPath))).toBe(true)
+
+      arming = true
+      vi.mocked(opendir).mockClear()
+      const sized = await post(routes, WORKTREE_SIZES_ROUTE, { session: 's1', rescan: true })
+      expect(sized.status).toBe(200)
+      expect(moved).toBe(true)
+      const sizes = (await sized.json()) as {
+        sizes: ReadonlyArray<{ readonly path: string }>
+      }
+      expect(sizes.sizes.some((entry) => samePathList([entry.path], oldPath))).toBe(false)
+      expect(opensOf(oldPath)).toBe(0)
+    } finally {
+      host.dispose()
+    }
+  })
+
+  it('excludes a checkout moved into the parent from its size walk', async () => {
+    const container = await mkdtemp(join(tmpdir(), 'worktrees-sizes-moved-in-'))
+    temporary.push(container)
+    const root = join(container, 'repo')
+    await initRepo(root)
+    const lane = join(container, 'lane-outside')
+    git(root, ['worktree', 'add', '-q', '-b', 'lane-outside', lane])
+    await writeFile(join(lane, 'outside.txt'), 'outside\n', 'utf8')
+    const before = worktreePaths(root)
+    let switched = false
+    let registrationReads = 0
+    const host = hostFor({ root }, CONFIG, {
+      readCheckouts: async () => {
+        if (!switched) return worktreePaths(root)
+        registrationReads += 1
+        return registrationReads === 1 ? before : worktreePaths(root)
+      },
+      readRepository: async (workspace, depth, seen, previousPaths) =>
+        readRepository(workspace, {
+          readDepth: depth,
+          ...(seen === undefined
+            ? {}
+            : {
+                expectCommonDir: seen.commonDir,
+                ...(seen.commonId === undefined ? {} : { expectCommonId: seen.commonId }),
+              }),
+          ...(previousPaths === undefined ? {} : { excludeWalkPaths: previousPaths }),
+        }),
+    })
+    const opensOf = (path: string): number =>
+      vi.mocked(opendir).mock.calls.filter(([opened]) => samePathList([String(opened)], path))
+        .length
+    try {
+      await host.enroll(root)
+      const routes = createWorktreeRoutes(host.routes)
+      await get(routes, WORKTREES_ROUTE, { session: 's1' })
+
+      // A checkout appears inside the parent between the two registration reads.
+      await mkdir(join(root, 'nested'), { recursive: true })
+      const inside = join(root, 'nested', 'lane-inc')
+      git(root, ['worktree', 'add', '-q', '-b', 'lane-inc', inside])
+      await writeFile(join(inside, 'inside.txt'), 'x'.repeat(4_096), 'utf8')
+      const expected = await measureCheckout({ root, excludeRoots: [inside] })
+      switched = true
+      registrationReads = 0
+      vi.mocked(opendir).mockClear()
+      const sized = await post(routes, WORKTREE_SIZES_ROUTE, { session: 's1', rescan: true })
+      expect(sized.status).toBe(200)
+      const sizes = (await sized.json()) as {
+        sizes: ReadonlyArray<{ readonly path: string; readonly size: { readonly bytes: number } }>
+      }
+      const parent = sizes.sizes.find((entry) => samePathList([entry.path], root))
+      // The moved-in checkout is excluded from the parent walk: no open, and no
+      // bytes counted twice.
+      expect(opensOf(inside)).toBe(0)
+      expect(parent?.size.bytes).toBe(expected.bytes)
     } finally {
       host.dispose()
     }
