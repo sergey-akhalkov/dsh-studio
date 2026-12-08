@@ -1,5 +1,5 @@
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
-import { closeSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync, writeSync, } from 'node:fs';
+import { closeSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync, writeSync, } from 'node:fs';
 import { mkdir, readdir, rename, unlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
@@ -2950,59 +2950,6 @@ function checkpointRecords(workspace, sessionId, latestTurn, limit) {
     }
     return records;
 }
-/** The archived record a later checkpoint in the same turn replaced, when present. */
-function checkpointArchivePathFor(workspace, sessionId, turn, callId) {
-    return join(checkpointDirectory(workspace, sessionId), `${turn}.${createHash('sha256').update(callId).digest('hex').slice(0, 16)}.json`);
-}
-/** The record of one successful checkpoint call, including a same-turn archive. */
-function checkpointRecordForCall(workspace, sessionId, turn, callId) {
-    const candidates = [checkpointPathFor(workspace, sessionId, turn)];
-    const archive = checkpointArchivePathFor(workspace, sessionId, turn, callId);
-    candidates.push(archive);
-    for (const path of candidates) {
-        try {
-            const value = JSON.parse(readFileSync(path, 'utf8'));
-            if (isRecord(value) && value.callId === callId)
-                return value;
-        }
-        catch {
-            // The next candidate may hold the record.
-        }
-    }
-    return undefined;
-}
-/** Preserve the record a same-turn checkpoint is about to replace, as evidence. */
-function archiveReplacedCheckpoint(workspace, sessionId, turn, nextCallId) {
-    const path = checkpointPathFor(workspace, sessionId, turn);
-    let stat;
-    try {
-        stat = statSync(path);
-    }
-    catch (error) {
-        return error.code === 'ENOENT';
-    }
-    // A directory at the path is not a receipt; the write below reports its own failure.
-    if (!stat.isFile())
-        return true;
-    let value;
-    try {
-        value = JSON.parse(readFileSync(path, 'utf8'));
-    }
-    catch {
-        return false;
-    }
-    if (!isRecord(value) || typeof value.callId !== 'string')
-        return true;
-    if (value.callId === nextCallId)
-        return true;
-    try {
-        writeFileSync(checkpointArchivePathFor(workspace, sessionId, turn, value.callId), `${JSON.stringify(value, null, 2)}\n`, 'utf8');
-        return true;
-    }
-    catch {
-        return false;
-    }
-}
 /** The stored decision list, dropping malformed entries instead of trusting them. */
 function receiptDecisions(raw) {
     if (!Array.isArray(raw))
@@ -3037,7 +2984,7 @@ function receiptDecisions(raw) {
  * continuation or releases a withholding.
  */
 function verifiedCheckpointReceipt(agent, workspace, callId, turn) {
-    const record = checkpointRecordForCall(workspace, agent.session.id, turn, callId);
+    const record = checkpointRecords(workspace, agent.session.id, turn, 1)[0];
     if (record === undefined ||
         record.callId !== callId ||
         typeof record.checkpoint !== 'string' ||
@@ -3606,17 +3553,8 @@ function planStop(plan) {
     if (plan.bottleneckAction !== 'user_decision')
         return undefined;
     // A re-ask supersedes the earlier call for the same decision: the newest
-    // answered entry is current, never an older recorded answer. A full key wins
-    // over a clipped display id when the receipt carries one.
-    const keys = plan.decisionKeys;
-    const wantedKey = plan.bottleneckId === undefined ? undefined : decisionIdentity(plan.bottleneckId);
-    const matches = plan.decisions?.filter((entry, index) => {
-        const key = keys?.[index];
-        if (key !== undefined) {
-            return (wantedKey !== undefined && (key.id === wantedKey || key.askCallId === wantedKey));
-        }
-        return entry.id === plan.bottleneckId || entry.askCallId === plan.bottleneckId;
-    }) ?? [];
+    // answered entry is current, never an older recorded answer.
+    const matches = plan.decisions?.filter((entry) => entry.id === plan.bottleneckId || entry.askCallId === plan.bottleneckId) ?? [];
     let decision;
     for (const entry of matches) {
         if (entry.kind === 'answered')
@@ -4396,13 +4334,6 @@ function currentEpoch(ctx, goal, workspace) {
         objectiveDigest: objectiveDigestOf(goal.objective),
         materialCounter: state.counters.get(goal.id) ?? 0,
     };
-}
-/** The goal epoch observed at each ask's answer event, per live root agent. */
-const answerEpochs = new WeakMap();
-function rememberAnswerEpoch(agent, askCallId, epoch) {
-    const byAsk = answerEpochs.get(agent) ?? new Map();
-    byAsk.set(askCallId, epoch);
-    answerEpochs.set(agent, byAsk);
 }
 /**
  * Advance the authorization generation after a lifecycle invalidation: an old
@@ -6179,16 +6110,16 @@ function checkpointCoversAnswer(agent, workspace, askCallId, questionId, afterIn
         const receipt = verifiedCheckpointReceipt(agent, workspace, callId, turn);
         if (receipt === undefined)
             continue;
-        if (receipt.decisions.some((decision, position) => {
+        const names = receipt.decisions.some((decision, position) => {
+            if (decision.askCallId === askCallId && decision.id === questionId)
+                return true;
             const key = receipt.decisionKeys?.[position];
-            if (key !== undefined) {
-                return (key.askCallId === decisionIdentity(askCallId) &&
-                    key.id === decisionIdentity(questionId));
-            }
-            return decision.askCallId === askCallId && decision.id === questionId;
-        })) {
+            return (key !== undefined &&
+                key.askCallId === decisionIdentity(askCallId) &&
+                key.id === decisionIdentity(questionId));
+        });
+        if (names)
             return true;
-        }
     }
     return false;
 }
@@ -6351,11 +6282,6 @@ function authenticateDecisions(ctx, agent, workspace, goal, decisions, config) {
             if (lifetime !== undefined && askCallEventIndex(agent, askCallId) < lifetime) {
                 throw new Error(`work_checkpoint.${field}.askCallId names an ask from before the current goal; a pre-goal decision is not carried into its epoch`);
             }
-            // A confirmed re-ask supersedes the call it replaced: only the re-ask's
-            // answer may authorize the decision, never the older call.
-            if (readDecisionGuard(workspace, goal.id).entries.some((entry) => entry.reask === true && entry.reaskPrior === askCallId)) {
-                throw new Error(`work_checkpoint.${field}.askCallId names an ask superseded by a confirmed re-ask; record the re-ask's answer`);
-            }
         }
         const outcome = askOutcomeFor(agent, askCallId);
         if (decision.kind === 'answered') {
@@ -6378,32 +6304,33 @@ function authenticateDecisions(ctx, agent, workspace, goal, decisions, config) {
                 throw new Error(`work_checkpoint.${field} claims an answer revoked by a later direct user message or goal change; record a fresh answer`);
             }
             const currentTurn = openTurnNumber(agent);
-            const answerTurn = turnAtEvent(agent, outcome.index);
-            if (goal === undefined) {
-                if (currentTurn !== undefined && answerTurn !== currentTurn) {
-                    throw new Error(`work_checkpoint.${field} claims a later-turn answer without an active goal; record a fresh answer`);
+            // A cross-turn amendment needs the active goal and the epoch observed when
+            // its answer arrived; a reply a previous turn already recorded is settled.
+            if (currentTurn !== undefined && turnAtEvent(agent, outcome.index) !== currentTurn) {
+                if (goal === undefined || goal.phase !== 'active') {
+                    throw new Error(`work_checkpoint.${field} claims a later-turn answer without an active goal; only a same-turn reply may be recorded outside a goal`);
                 }
-            }
-            else {
-                const observed = answerEpochs.get(agent)?.get(askCallId) ??
-                    readQuestionReview(workspace, goal.id, askCallId)?.epoch;
-                if (observed === undefined) {
-                    // The live host records every answer event; a synthetic or restored
-                    // turn without that record is only trusted inside its own turn.
-                    if (currentTurn !== undefined && answerTurn !== currentTurn) {
-                        throw new Error(`work_checkpoint.${field} claims a later-turn answer whose goal epoch cannot be proven; record a fresh answer`);
+                const observed = observedAnswerEpoch(ctx, agent, askCallId);
+                if (observed !== undefined) {
+                    if ((observed.seq >= 0 && observed.seq !== outcome.seq) ||
+                        observed.digest !== answerDigestOf(outcome.answers)) {
+                        throw new Error(`work_checkpoint.${field} cannot prove the goal epoch this answer arrived under; record a fresh answer`);
                     }
                 }
-                else if (!epochMatches(observed, currentEpoch(ctx, goal, workspace))) {
-                    throw new Error(`work_checkpoint.${field} claims an answer whose goal epoch changed; record a fresh answer`);
+                else {
+                    // A restored log has no live observation; the journal counter is proof
+                    // only while it still matches the host's material epoch.
+                    const journal = journalEpochAt(agent, outcome.index, goal.id);
+                    const current = currentEpoch(ctx, goal, workspace);
+                    if (journal.materialCounter !== current.materialCounter ||
+                        (journal.objectiveDigest !== undefined &&
+                            journal.objectiveDigest !== current.objectiveDigest)) {
+                        throw new Error(`work_checkpoint.${field} cannot prove the goal epoch this answer arrived under; record a fresh answer`);
+                    }
                 }
-            }
-            // A reply a previous turn already recorded is settled; it may not be
-            // submitted again as fresh authority in a later turn.
-            if (currentTurn !== undefined &&
-                answerTurn !== currentTurn &&
-                checkpointCoversAnswer(agent, workspace, askCallId, decision.id, outcome.index, currentTurn)) {
-                throw new Error(`work_checkpoint.${field} claims an answer an earlier checkpoint already recorded; no second amendment is required`);
+                if (checkpointCoversAnswer(agent, workspace, askCallId, decision.id, outcome.index, currentTurn)) {
+                    throw new Error(`work_checkpoint.${field} claims an answer an earlier checkpoint already recorded; no second amendment is required`);
+                }
             }
             // A skipped item records no choice; it must not be written as an answer
             // and can never release a bottleneck.
@@ -6978,12 +6905,7 @@ function installCheckpointTool(ctx, stateFor, config, effectiveDefaultOnPending)
                 checkpoints: previousStates?.get(lane.id) === lane.state ? (previousAges?.get(lane.id) ?? 0) + 1 : 1,
             }));
             // Reuse the same record path for a repeated call in the turn; a legacy v1
-            // record stays readable but is never a satisfied plan. A replaced record
-            // is archived so its authenticated amendment stays provable at a later close;
-            // a receipt carrying decisions must not be lost to a failed archive.
-            if (!archiveReplacedCheckpoint(workspace, agent.session.id, turn, callId)) {
-                throw new Error('work_checkpoint could not preserve the previous authenticated receipt; no checkpoint was recorded, retry');
-            }
+            // record stays readable but is never a satisfied plan.
             const written = await writeRecord(path, {
                 version: 2,
                 checkpoint: id,
@@ -10575,9 +10497,10 @@ export function apply(ctx, config) {
                     const key = keys[position];
                     // The stored identity is clipped and redacted; the fixed-length key is
                     // the authority that still names this complete ask and question.
-                    const names = key !== undefined
-                        ? key.askCallId === decisionIdentity(callId) && key.id === decisionIdentity(id)
-                        : decision.askCallId === callId && decision.id === id;
+                    const names = (decision.askCallId === callId && decision.id === id) ||
+                        (key !== undefined &&
+                            key.askCallId === decisionIdentity(callId) &&
+                            key.id === decisionIdentity(id));
                     return (names &&
                         (decision.kind !== 'assumed' ||
                             !reviewed ||
@@ -10875,19 +10798,66 @@ export function apply(ctx, config) {
                 return replacementAnswered(replacement, questionId, seen);
             });
         };
-        const hasChoice = (callId, id) => {
-            const outcome = askOutcomeFor(agent, callId);
-            const item = outcome?.kind === 'answers' ? outcome.answers.find((entry) => entry.id === id) : undefined;
-            return item !== undefined && (item.selected.length > 0 || (item.custom ?? '').trim() !== '');
+        let lastPlan;
+        const lastSuccessfulPlan = () => {
+            if (lastPlan !== undefined)
+                return lastPlan ?? undefined;
+            const successful = new Set();
+            for (const event of events) {
+                if (event.type === 'tool/result' && event.data.message.isError !== true) {
+                    successful.add(String(event.data.message.toolCallId));
+                }
+            }
+            let latest;
+            for (const event of events) {
+                if (event.type !== 'tool/call' || event.data.name !== CHECKPOINT_TOOL)
+                    continue;
+                if (!successful.has(String(event.data.callId)))
+                    continue;
+                try {
+                    const input = parseCheckpointInput(JSON.parse(event.data.arguments));
+                    latest = {
+                        ...(input.bottleneck === undefined
+                            ? {}
+                            : { action: input.bottleneck.action, bottleneckId: input.bottleneck.id }),
+                    };
+                }
+                catch {
+                    // An unreadable plan proves no dependency.
+                }
+            }
+            lastPlan = latest ?? null;
+            return latest;
+        };
+        /** Whether the last successful plan still needs this ask's decision. */
+        const planDependsOn = (callId, questionIds) => {
+            const plan = lastSuccessfulPlan();
+            if (plan?.action !== 'user_decision' || plan.bottleneckId === undefined)
+                return false;
+            return plan.bottleneckId === callId || questionIds.includes(plan.bottleneckId);
         };
         for (const [callId, answer] of answers) {
             const ids = questions.get(callId) ?? [];
-            // A same-turn direct message revokes the decision before this close, even
-            // when a receipt already covers it. Later turns retire the historical wait.
-            const sameTurn = turn > 0 && turnAtEvent(agent, answer.index) === turn;
-            if (sameTurn && directUserMessageBeforeTurnEnd(agent, answer.index)) {
-                const revoked = ids.filter((id) => !replacementAnswered(callId, id) && !acknowledged(callId, id, answer));
-                if (revoked.length > 0) {
+            const answeredIds = new Set(answer.answers
+                .filter((item) => item.selected.length > 0 || (item.custom ?? '').trim() !== '')
+                .map((item) => item.id));
+            const revoked = ids.filter((id) => answeredIds.has(id) &&
+                !replacementAnswered(callId, id) &&
+                !acknowledged(callId, id, answer));
+            // A skipped or omitted sibling is never settled by this reply: it keeps the
+            // decision withheld (a skip is not a release event).
+            const missing = ids.filter((id) => !answeredIds.has(id) &&
+                !replacementAnswered(callId, id) &&
+                !acknowledged(callId, id, answer));
+            if (missing.length > 0) {
+                waits.push({ kind: 'unamended', missing: true, askCallId: callId, questions: missing });
+            }
+            if (revoked.length === 0)
+                continue;
+            if (answerTrustBroken(ctx, agent, answer.index, callId)) {
+                // A revoked answer can never be amended. Its historical wait ends, and a
+                // fresh decision is required only while the last plan still depends on it.
+                if (planDependsOn(callId, revoked)) {
                     waits.push({ kind: 'unamended', revoked: true, askCallId: callId, questions: revoked });
                 }
                 continue;
@@ -10895,20 +10865,6 @@ export function apply(ctx, config) {
             const unresolved = revoked.filter((id) => !covered(answer.index, callId, id));
             if (unresolved.length === 0)
                 continue;
-            if (answerTrustBrokenAfter(agent, answer.index, callId)) {
-                // An amended answer keeps the fresh-decision gate; an unamended answer
-                // that a later signal revoked releases only the questions it answered,
-                // while a skipped sibling keeps its own wait.
-                if (ids.some((id) => covered(answer.index, callId, id))) {
-                    waits.push({ kind: 'unamended', revoked: true, askCallId: callId, questions: unresolved });
-                    continue;
-                }
-                const stillOpen = unresolved.filter((id) => !hasChoice(callId, id));
-                if (stillOpen.length > 0) {
-                    waits.push({ kind: 'unamended', askCallId: callId, questions: stillOpen });
-                }
-                continue;
-            }
             waits.push({ kind: 'unamended', askCallId: callId, questions: unresolved });
         }
         return waits;
@@ -11288,13 +11244,11 @@ export function apply(ctx, config) {
             // recorded before the revocation may cover it.
             if (wait.revoked === true)
                 return true;
-            const keys = plan?.decisionKeys;
-            const covered = keys !== undefined && keys.length > 0
-                ? keys.some((key) => key.askCallId === decisionIdentity(wait.askCallId) &&
+            const covered = plan?.decisions?.some((decision) => decision.askCallId === wait.askCallId &&
+                (wait.questions.length === 0 || wait.questions.includes(decision.id))) === true ||
+                plan?.decisionKeys?.some((key) => key.askCallId === decisionIdentity(wait.askCallId) &&
                     (wait.questions.length === 0 ||
-                        wait.questions.some((id) => key.id === decisionIdentity(id))))
-                : plan?.decisions?.some((decision) => decision.askCallId === wait.askCallId &&
-                    (wait.questions.length === 0 || wait.questions.includes(decision.id))) === true;
+                        wait.questions.some((id) => key.id === decisionIdentity(id)))) === true;
             return !covered;
         });
         const stop = ask !== undefined
@@ -11361,20 +11315,32 @@ export function apply(ctx, config) {
         const observation = observedAnswerFor(agent, askCallId);
         if (observation === undefined)
             return;
-        if (!answerTrustBrokenAfter(agent, observation.index, askCallId))
-            return;
-        // A still-current plan that names this user decision keeps the hold until a
-        // fresh decision or a successful independent plan replaces it.
-        const latest = checkpointRecords(workspace, sessionId, Number.MAX_SAFE_INTEGER, 1)[0];
-        const planBottleneck = isRecord(latest?.bottleneck) ? latest.bottleneck : undefined;
-        if (planBottleneck?.action === 'user_decision' &&
-            typeof planBottleneck.id === 'string' &&
-            (planBottleneck.id === askCallId ||
-                askQuestionIdsForCall(agent, askCallId).includes(planBottleneck.id))) {
-            return;
-        }
-        // A receipt that already amended the answer keeps the ordinary decision gate.
-        if (askQuestionIdsForCall(agent, askCallId).some((id) => checkpointCoversAnswer(agent, workspace, askCallId, id, observation.index))) {
+        const revoked = answerTrustBroken(ctx, agent, observation.index, askCallId);
+        const turn = state.turn ?? settledTurnOf(agent) ?? 0;
+        const wait = unsettledAsks(agent, turn).find((candidate) => candidate.askCallId === askCallId);
+        const replacement = readDecisionGuard(workspace, goal.id).entries.find((entry) => entry.reask === true &&
+            entry.reaskPrior === askCallId &&
+            askOutcomeFor(agent, entry.askCallId)?.kind === 'pending');
+        // A still-dependent plan or another outstanding question keeps the hold; the
+        // historical amendment wait alone must not keep it after the answer settled.
+        if (wait !== undefined || replacement !== undefined) {
+            if (wait !== undefined) {
+                const next = askWait(wait);
+                if (withholding.detail !== next.detail) {
+                    writeWithholding(workspace, sessionId, next.reason, next.detail, {
+                        goalId: goal.id,
+                        revision: goal.revision,
+                        ...(next.subject === undefined ? {} : { subject: next.subject }),
+                    });
+                    appendStatus(workspace, sessionId, 'stop', `the held decision still needs a fresh outcome: ${next.detail}`);
+                }
+                state.suppression = {
+                    cause: next.cause,
+                    terminal: false,
+                    detail: next.detail,
+                    ...(next.subject === undefined ? {} : { subject: next.subject }),
+                };
+            }
             return;
         }
         // Only a revoked answer or a durably recorded decision releases the hold. An
@@ -11408,50 +11374,9 @@ export function apply(ctx, config) {
                 : `Goal continuity released the held answer to ask ${bound(askCallId, 80)}: an accepted checkpoint already records it, so no further amendment is required. The ordinary decision gates still apply.`, NOTICE_TEXT_MAX_CHARS), 'goal-continuity: stale decision released');
         });
     }
-    /** Release a persisted decision hold whose ask now has a recorded amendment. */
-    function releaseAmendedDecisionHold(agent, state) {
-        const workspace = stateWorkspaceFor(ctx, agent);
-        const sessionId = agent.session.id;
-        const withholding = readWithholding(workspace, sessionId);
-        if (withholding?.reason !== 'user_decision')
-            return;
-        const goal = readGoal(agent);
-        if (goal === undefined)
-            return;
-        if (withholding.goalId !== undefined && withholding.goalId !== goal.id)
-            return;
-        const askCallId = heldAskCallId(agent, withholding);
-        if (askCallId === undefined)
-            return;
-        const observation = observedAnswerFor(agent, askCallId);
-        if (observation === undefined)
-            return;
-        if (answerTrustBrokenAfter(agent, observation.index, askCallId))
-            return;
-        const questionIds = askQuestionIdsForCall(agent, askCallId);
-        if (questionIds.length === 0 ||
-            !questionIds.every((id) => checkpointCoversAnswer(agent, workspace, askCallId, id, observation.index))) {
-            return;
-        }
-        const cleared = clearWithholding(workspace, sessionId, ['user_decision'], askCallId) ||
-            (withholding.subjectKey !== undefined &&
-                clearWithholdingByKey(workspace, sessionId, ['user_decision'], withholding.subjectKey));
-        if (!cleared)
-            return;
-        const suppression = state.suppression;
-        if (suppression !== null &&
-            suppression.cause === 'checkpoint-user-decision' &&
-            (suppression.subject === undefined ||
-                suppression.subject === askCallId ||
-                suppression.subject === withholding.subject)) {
-            state.suppression = null;
-        }
-        appendStatus(workspace, sessionId, 'released', `the answer to ${bound(askCallId, 80)} has an authenticated checkpoint; the amendment hold is released`);
-    }
     /** Apply the evidence stop for one settled turn; true when continuation stopped. */
     function stopForEvidence(agent, state, turn) {
         releaseRevokedDecisionHold(agent, state);
-        releaseAmendedDecisionHold(agent, state);
         const stop = evidenceStop(agent, state, turn);
         // Reading the goal is a service call; evidence that stops nothing reads nothing.
         if (stop === undefined)
@@ -11782,17 +11707,22 @@ export function apply(ctx, config) {
             settleOwnerAck(agent, state, claim);
             return;
         }
-        if (event.type === 'tool/result' && event.data.message.isError !== true) {
-            const callId = String(event.data.message.toolCallId);
-            const text = toolResultText(event);
-            const goal = readGoal(agent);
-            if (goal !== undefined &&
-                goal.phase === 'active' &&
-                dispatchedAskAt(agent, callId) !== undefined &&
-                !askResultIsPending(text, callId) &&
-                answerItems(text) !== undefined) {
-                rememberAnswerEpoch(agent, callId, currentEpoch(ctx, goal, stateWorkspaceFor(ctx, agent)));
+        // Bind an answer to the material epoch observed at its arrival. A live
+        // goal/changed edit advances that counter without a session event, so a
+        // later writer could not recover the epoch the reply was given under.
+        if (event.type === 'tool/result') {
+            if (event.data.message.isError !== true) {
+                const callId = String(event.data.message.toolCallId);
+                const text = toolResultText(event);
+                const answers = answerItems(text);
+                if (answers !== undefined) {
+                    observeAnswerEpoch(ctx, agent, callId, answers, eventSequenceOf(event, sessionEvents(agent).length - 1));
+                }
+                else if (askResultIsPending(text, callId)) {
+                    observeAnswerEpoch(ctx, agent, callId, undefined, -1);
+                }
             }
+            return;
         }
         switch (event.type) {
             case 'goal/change': {
@@ -11850,12 +11780,6 @@ export function apply(ctx, config) {
                             advanceGoalAuthorization(ctx, goal.id, workspace);
                             invalidateGoalAssumptions(ctx, goal.id);
                             invalidateGoalReviewAuthority(ctx, workspace, goal.id);
-                            if (kind === 'user-question-reply') {
-                                const callId = event.data.source.callId;
-                                if (typeof callId === 'string') {
-                                    rememberAnswerEpoch(agent, callId, currentEpoch(ctx, goal, workspace));
-                                }
-                            }
                         }
                     }
                     // The reply's epoch is recorded after its own authorization advance, so
