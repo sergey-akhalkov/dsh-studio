@@ -1785,6 +1785,15 @@ function questionReviewPathFor(workspace: string, goalId: string, callId: string
   return join(questionReviewDirectory(workspace, goalId), `${goalDirectoryName(callId)}.json`)
 }
 
+/** Whether one persisted question review is readable, absent, or unreadable. */
+function questionReviewStatus(
+  workspace: string,
+  goalId: string,
+  callId: string,
+): StateRecordStatus {
+  return stateRecordStatus(questionReviewPathFor(workspace, goalId, callId))
+}
+
 /** Persist the authenticated question classification for checkpoint write-time checks. */
 function writeQuestionReview(
   workspace: string,
@@ -2012,7 +2021,14 @@ function reserveDecisionGuard(
         askQuestionIdsForCall(agent, prior.askCallId).some((id) =>
           checkpointCoversAnswer(agent, workspace, prior.askCallId, id, observation.index),
         )
-      if (!recorded) return undefined
+      if (!recorded) {
+        // A restart that prevented the first recording also removed the live
+        // observation the amendment exception needs. The journal still proves the
+        // final answer, so one fresh ask is the supported remedy; a live process
+        // must amend instead.
+        const live = observedAnswerEpoch(ctx, agent, prior.askCallId) !== undefined
+        if (observation === undefined || live) return undefined
+      }
       reaskPrior = prior.askCallId
     }
   }
@@ -6486,9 +6502,10 @@ function reviewAssumptionEligibility(
 }
 
 /**
- * Whether a restored ask's recorded assumption belongs to a superseded epoch.
- * A restart re-review must not rewrite that trust under the current epoch: the
- * old ask was answered under an objective the owner has since changed.
+ * Whether a restored ask's recorded assumption is expired for the current goal.
+ * A missing file is no prior trust; an existing record that cannot be read, a
+ * legacy record without `turn`/`epoch`, a record from another goal, or one from
+ * another material epoch is expired evidence the restart must not rewrite.
  */
 function restoredAssumptionEpochChanged(
   ctx: Context,
@@ -6497,8 +6514,11 @@ function restoredAssumptionEpochChanged(
   askCallId: string,
   workspace: string,
 ): boolean {
+  const status = stateRecordStatus(assumptionPathFor(workspace, agent.session.id, askCallId))
+  if (status === 'missing') return false
+  if (status === 'invalid') return true
   const record = readAssumptionRecord(workspace, agent.session.id, askCallId)
-  if (record === undefined || record.goalId !== goal.id) return false
+  if (record === undefined || record.goalId !== goal.id) return true
   return !epochMatches(record.epoch, currentEpoch(ctx, goal, workspace))
 }
 
@@ -7855,6 +7875,11 @@ function amendmentsPath(workspace: string, sessionId: string): string {
   return join(goalContinuityStateDirectory(workspace, sessionId), 'amendments.json')
 }
 
+/** Whether the durable amendment journal is readable, absent, or unreadable. */
+function amendmentJournalStatus(workspace: string, sessionId: string): StateRecordStatus {
+  return stateRecordStatus(amendmentsPath(workspace, sessionId))
+}
+
 function readAcceptedAmendments(workspace: string, sessionId: string): AcceptedAmendment[] {
   const value = readStateRecord<AcceptedAmendmentRecord>(amendmentsPath(workspace, sessionId))
   if (value === undefined || !Array.isArray(value.entries)) return []
@@ -7899,6 +7924,9 @@ function writeAcceptedAmendment(
   sessionId: string,
   entry: AcceptedAmendment,
 ): boolean {
+  // Never replace a journal that exists but cannot be read: that would drop the
+  // acceptances already in it. The write fails until the journal is readable.
+  if (amendmentJournalStatus(workspace, sessionId) === 'invalid') return false
   const entries = readAcceptedAmendments(workspace, sessionId).filter(
     (existing) =>
       existing.askCallId !== entry.askCallId || existing.questionKey !== entry.questionKey,
@@ -7913,7 +7941,9 @@ function writeAcceptedAmendment(
 /**
  * Whether a successful checkpoint accepted this exact observed answer for one
  * question. The answer seq binds the acceptance to the reply the host saw, and
- * the checkpoint call seq keeps a replay read from counting a later write.
+ * the checkpoint call seq keeps a replay read from counting a later write. An
+ * unreadable journal is not an absent one: the caller keeps its hold and must
+ * not treat the answer as settled or record it again.
  */
 function acceptedAmendmentFor(
   workspace: string,
@@ -8372,6 +8402,13 @@ function authenticateDecisions(
         ) {
           throw new Error(
             `work_checkpoint.${field} cannot prove the goal epoch this answer arrived under; record a fresh answer`,
+          )
+        }
+        // An unreadable ledger cannot confirm or refuse the replay. Fail closed and
+        // retry instead of recording the same answer twice or dropping coverage.
+        if (amendmentJournalStatus(workspace, agent.session.id) === 'invalid') {
+          throw new Error(
+            `work_checkpoint.${field} cannot read the accepted-amendment journal; retry the checkpoint`,
           )
         }
         if (
@@ -10382,6 +10419,9 @@ export function apply(ctx: Context, config?: Config): void {
       if (typeof askCallId !== 'string' || typeof questionId !== 'string') return false
       try {
         const live = agent as Agent
+        if (amendmentJournalStatus(stateWorkspaceFor(ctx, live), live.session.id) === 'invalid') {
+          return false
+        }
         const observation = observedAnswerFor(live, askCallId)
         if (observation === undefined) return false
         return acceptedAmendmentFor(
@@ -10405,7 +10445,14 @@ export function apply(ctx: Context, config?: Config): void {
       try {
         const live = agent as Agent
         const goal = readCurrentGoal(ctx, live)
-        return goal !== undefined && liveAssumptionEligible(live, goal, askCallId)
+        if (goal === undefined) return false
+        const workspace = stateWorkspaceFor(ctx, live)
+        const status = questionReviewStatus(workspace, goal.id, askCallId)
+        // Unreadable evidence is never valid; a missing review keeps the legacy
+        // receipt-only fixture, matching assumedDecisionActive.
+        if (status === 'invalid') return false
+        if (status === 'missing') return true
+        return liveAssumptionEligible(live, goal, askCallId, workspace)
       } catch {
         return false
       }
@@ -10578,8 +10625,13 @@ export function apply(ctx: Context, config?: Config): void {
     if (decision.kind !== 'assumed') return true
     if (!resolved.enabled || !resolved.defaultOnPending) return false
     const workspace = stateWorkspaceFor(ctx, agent)
+    const reviewStatus = questionReviewStatus(workspace, goal.id, decision.askCallId)
+    // A present but unreadable or malformed review cannot confirm validity, so
+    // the assumed decision is not active; a missing review keeps the legacy
+    // receipt-only fixture's write-time digest as its authority.
+    if (reviewStatus === 'invalid') return false
     const review = readQuestionReview(workspace, goal.id, decision.askCallId)
-    if (review === undefined) return true
+    if (review === undefined) return reviewStatus === 'missing'
     const record = readAssumptionRecord(workspace, agent.session.id, decision.askCallId)
     if (record?.supersededBy !== undefined) return false
     const classification = review.classification
@@ -13697,8 +13749,11 @@ export function apply(ctx: Context, config?: Config): void {
       const epoch = goal === undefined ? undefined : currentEpoch(ctx, goal, workspace)
       // A review that exists is re-evaluated live; a receipt without a review is a
       // legacy fixture that the receipt digest itself has already authenticated.
-      const reviewed =
-        goal !== undefined && readQuestionReview(workspace, goal.id, callId) !== undefined
+      // A present but unreadable review is evidence we cannot validate, so it must
+      // not let an assumed decision cover the question.
+      const reviewStatus =
+        goal === undefined ? 'missing' : questionReviewStatus(workspace, goal.id, callId)
+      const reviewed = reviewStatus !== 'missing'
       const covers = (checkpoint: { readonly receipt: CheckpointReceipt }): boolean => {
         const decisions = receiptDecisionsFor(checkpoint.receipt, epoch)
         const keys = receiptDecisionKeysFor(checkpoint.receipt, epoch)
@@ -13715,7 +13770,9 @@ export function apply(ctx: Context, config?: Config): void {
             names &&
             (decision.kind !== 'assumed' ||
               !reviewed ||
-              (goal !== undefined && liveAssumptionEligible(agent, goal, callId, workspace)))
+              (reviewStatus === 'ok' &&
+                goal !== undefined &&
+                liveAssumptionEligible(agent, goal, callId, workspace)))
           )
         })
       }

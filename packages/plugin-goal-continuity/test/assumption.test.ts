@@ -1493,6 +1493,58 @@ describe('restart re-review', () => {
     }
   })
 
+  it('does not migrate a legacy assumption record onto a changed goal', async () => {
+    const base = await basePendingAsk({
+      direct: false,
+      assume: true,
+      verdict: () => operational(),
+    })
+    try {
+      const path = assumptionPath(base.workspace, base.sessionId, base.callId)
+      // A pre-hardening record without turn or epoch cannot be migrated: it is
+      // expired evidence, not an absent record the restart may rewrite.
+      const legacy = JSON.parse(readFileSync(path, 'utf8')) as Record<string, unknown>
+      delete legacy.turn
+      delete legacy.epoch
+      writeFileSync(path, `${JSON.stringify(legacy)}\n`, 'utf8')
+      const before = attemptCount(base.workspace)
+      const goal = base.harness.goal
+      if (goal === undefined) throw new Error('test goal missing')
+      goal.objective = 'A different objective.'
+      base.harness.ctx.emit('goal/changed', {
+        agent: base.harness.agent,
+        change: {
+          operation: 'edit',
+          ref: { id: goal.id, revision: goal.revision + 1 },
+          goal: { ...goal, revision: goal.revision + 1 },
+        },
+      } as never)
+      base.events.push({
+        type: 'goal/change',
+        seq: base.events.length,
+        time: Date.now(),
+        data: { operation: 'edit', goal: { id: goal.id, objective: goal.objective } },
+      })
+      const harness = restartHarness(base, {}, 'A different objective.')
+      await settle(harness)
+      expect(attemptCount(base.workspace)).toBe(before)
+      const after = JSON.parse(readFileSync(path, 'utf8')) as Record<string, unknown>
+      expect(after.turn).toBeUndefined()
+      expect(after.epoch).toBeUndefined()
+      expect(countCalls(harness, 'resume')).toBe(0)
+      expect(harness.goals.goal?.activation).toBe('disarmed')
+      const withholding = JSON.parse(
+        readFileSync(
+          join(goalContinuityStateDirectory(base.workspace, base.sessionId), 'withholding.json'),
+          'utf8',
+        ),
+      ) as { reason?: string }
+      expect(withholding.reason).toBe('pending-decision')
+    } finally {
+      await base.cleanup()
+    }
+  })
+
   it('keeps the goal disarmed and withheld when the restart re-review fails', async () => {
     const base = await basePendingAsk({ direct: false })
     try {

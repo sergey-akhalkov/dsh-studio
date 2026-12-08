@@ -1091,7 +1091,7 @@ describe('owned checkpoint decisions', () => {
         readonly defaultOnPending?: boolean
         readonly checkpointOrder?: number
         readonly questionReplies?: readonly { readonly askCallId: string; readonly order: number }[]
-        readonly assumptionActive?: boolean
+        readonly assumptionActive?: boolean | ((askCallId: string) => boolean)
       } = {},
     ) => {
       const assumed = decisions.some((decision) => decision.kind === 'assumed')
@@ -1138,7 +1138,12 @@ describe('owned checkpoint decisions', () => {
         defaultOnPending: options.defaultOnPending ?? true,
         ...(options.assumptionActive === undefined
           ? {}
-          : { assumptionActive: () => options.assumptionActive === true }),
+          : {
+              assumptionActive: (askCallId: string) =>
+                typeof options.assumptionActive === 'function'
+                  ? options.assumptionActive(askCallId)
+                  : options.assumptionActive === true,
+            }),
         ...(epoch === undefined ? {} : { epoch }),
       })
     }
@@ -1161,6 +1166,17 @@ describe('owned checkpoint decisions', () => {
         assumptionActive: true,
       }),
     ).toBeUndefined()
+
+    // Every assumed decision is re-checked, not only the bottleneck's: a revoked
+    // grant on a sibling assumption must still require an amended checkpoint.
+    const twoAssumed = [
+      { id: 'guard', askCallId: 'ask-1', kind: 'assumed', reversible: true },
+      { id: 'guard', askCallId: 'ask-2', kind: 'assumed', reversible: true },
+    ]
+    expect(close(twoAssumed, { assumptionActive: (askCallId) => askCallId === 'ask-2' })).toContain(
+      'no longer holds',
+    )
+    expect(close(twoAssumed, { assumptionActive: () => true })).toBeUndefined()
 
     expect(
       close([{ id: 'guard', askCallId: 'ask-1', kind: 'assumed', reversible: true }], {

@@ -78,7 +78,10 @@ this change.
   workflows close check (`packages/plugin-workflows/src/host/parity.ts`) checks the epoch and the
   revocation for an `answered` decision as well as an `assumed` one, and accepts the newest call's
   answer when a re-ask superseded the earlier call; a recorded answer from an earlier turn does not
-  release the lane on its own.
+  release the lane on its own. A review or acceptance journal that exists but cannot be read is
+  never treated as absent: the hold stays and the close refuses until the record is readable. The
+  close re-checks every assumed decision in the saved checkpoint through the supervisor's own live
+  eligibility, not only the one the bottleneck names.
 - **One re-ask after a closed question.** When the original question is settled and its answer is no
   longer usable, the duplicate guard allows one fresh ask with a new call id; the new call supersedes
   the earlier call for that decision, the close and supervisor read the newest authenticated answer
@@ -102,7 +105,8 @@ this change.
   records the turn. The trust key covers the ask, the question digest, the structured grant entry
   (when `granted`), and the epoch. A restart re-review restores trust only for the epoch the record
   was written under; a material edit before the restart leaves the record stale and keeps the
-  fresh-decision wait instead of rewriting it under the new epoch.
+  fresh-decision wait instead of rewriting it under the new epoch. A legacy record without
+  `turn`/`epoch` is expired evidence, not an absent one, so the restart does not migrate it.
 
 ## Risk posture
 

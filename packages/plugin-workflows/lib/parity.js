@@ -1371,6 +1371,15 @@ export function checkpointCloseIssue(input) {
             return 'the checkpoint records an answered decision revoked by a later direct user message; write an amended work_checkpoint before the close';
         }
     }
+    // Every assumed decision is re-checked, not only the one the bottleneck names:
+    // a sibling assumption with a revoked grant invalidates the whole decision set,
+    // and an unreadable review cannot confirm validity.
+    if (input.assumptionActive !== undefined) {
+        const stale = assumedDecisions.find((decision) => !input.assumptionActive?.(decision.askCallId));
+        if (stale !== undefined) {
+            return `an assumed decision for ask ${stale.askCallId} no longer holds its grant, epoch, or trust; write an amended work_checkpoint with a fresh decision`;
+        }
+    }
     // The producer can fail to overwrite an older done record; the latest
     // validated arguments are the authoritative attempted outcome.
     const outcome = typeof rawArguments?.outcome === 'string'
@@ -1511,11 +1520,6 @@ export function checkpointCloseIssue(input) {
             }
             if (input.defaultOnPending !== true) {
                 return `bottleneck "${id}" records an assumed decision while the effective defaultOnPending policy is not enabled; record the authenticated answer instead`;
-            }
-            // The supervisor's own re-check is authoritative for a grant-backed
-            // assumption: a withdrawn or changed grant must not close the run.
-            if (input.assumptionActive !== undefined && !input.assumptionActive(matched.askCallId)) {
-                return `bottleneck "${id}" records an assumed decision whose grant, epoch, or trust no longer holds; write an amended work_checkpoint with a fresh decision`;
             }
         }
         // The record must be the latest host-observed write, not an older file a failed overwrite left behind.

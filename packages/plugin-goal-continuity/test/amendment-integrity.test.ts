@@ -1,0 +1,308 @@
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { goalContinuityStateDirectory } from '../lib/index.js'
+import {
+  askCall,
+  countCalls,
+  createHarness,
+  goalMessage,
+  type Harness,
+  setGoal,
+  turnEnd,
+  turnStart,
+} from './harness.js'
+
+/**
+ * P0 regressions from the harden-goal-assumption integration review: an
+ * unreadable amendment journal or question review must never turn an
+ * unanswered question into a closed one, an unpublished checkpoint must not
+ * leave an answer accepted, and an assumed decision whose grant cannot be
+ * re-read must keep the pending-decision hold.
+ */
+
+/** One test-only fault per immutable read or publish path. */
+const io = vi.hoisted(() => ({ ledgerEio: false, reviewEio: false, renameBusy: 0 }))
+
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs')>()
+  const guarded = ((...args: unknown[]) => {
+    const path = String(args[0]).replaceAll('\\', '/')
+    const fault = (): never => {
+      const error = new Error('EIO: i/o error') as NodeJS.ErrnoException
+      error.code = 'EIO'
+      throw error
+    }
+    if (io.ledgerEio && path.endsWith('/amendments.json')) fault()
+    if (io.reviewEio && path.includes('/block-review/') && path.endsWith('.json')) fault()
+    return (actual.readFileSync as unknown as (...values: unknown[]) => unknown)(...args)
+  }) as unknown as typeof actual.readFileSync
+  return { ...actual, readFileSync: guarded }
+})
+
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>()
+  const guarded = (async (from: unknown, to: unknown) => {
+    const target = String(to).replaceAll('\\', '/')
+    if (io.renameBusy > 0 && target.includes('/.dsh/work-checkpoints/')) {
+      io.renameBusy -= 1
+      const error = new Error('EBUSY: resource busy') as NodeJS.ErrnoException
+      error.code = 'EBUSY'
+      throw error
+    }
+    return (actual.rename as unknown as (...values: unknown[]) => unknown)(from, to)
+  }) as unknown as typeof actual.rename
+  return { ...actual, rename: guarded }
+})
+
+afterEach(() => {
+  io.ledgerEio = false
+  io.reviewEio = false
+  io.renameBusy = 0
+})
+
+const COMPLETED = { kind: 'completed' }
+const DECISION_ID = 'stand-mode-context'
+const DEFAULT_LABEL = 'Use the stand mode context (Recommended)'
+const QUESTION = 'Which context should the stand mode use?'
+const ASK = {
+  questions: [
+    {
+      id: DECISION_ID,
+      question: QUESTION,
+      options: [{ label: DEFAULT_LABEL }, { label: 'Use the session context' }],
+    },
+  ],
+}
+
+function verdict(classification: Record<string, unknown>): string {
+  return `\`\`\`json\n${JSON.stringify({
+    verdict: 'blocker',
+    classification,
+    evidence: [],
+  })}\n\`\`\``
+}
+
+function operational(resource: 'workspace' | 'granted' = 'workspace'): string {
+  return verdict({ kind: 'operational', default: DEFAULT_LABEL, reversible: true, resource })
+}
+
+function userOnly(): string {
+  return `\`\`\`json\n${JSON.stringify({
+    verdict: 'blocker',
+    userAction: 'restart the application',
+    classification: { kind: 'user-only' },
+    evidence: [],
+  })}\n\`\`\``
+}
+
+const CONTINUE_PLAN = {
+  outcome: 'continue',
+  verified: ['the parser fails'],
+  lanes: [{ id: 'main', owner: 'lead', scope: ['src'], state: 'running' }],
+  bottleneck: {
+    id: DECISION_ID,
+    owner: 'lead',
+    action: 'user_decision',
+    blockingLanes: [],
+  },
+  next: 'continue on the route',
+}
+
+function decision(askCallId: string): Record<string, unknown> {
+  return { id: DECISION_ID, askCallId, kind: 'answered', option: DEFAULT_LABEL }
+}
+
+function planWith(decisions: readonly Record<string, unknown>[]): Record<string, unknown> {
+  return { ...CONTINUE_PLAN, decisions }
+}
+
+function readState(harness: Harness, name: string): unknown {
+  try {
+    return JSON.parse(
+      readFileSync(
+        join(goalContinuityStateDirectory(harness.workspace, harness.session.id), name),
+        'utf8',
+      ),
+    )
+  } catch {
+    return undefined
+  }
+}
+
+function withholding(harness: Harness): unknown {
+  return readState(harness, 'withholding.json')
+}
+
+function grantFile(workspace: string): string {
+  return join(workspace, '.dsh', 'goal-continuity', 'grants.json')
+}
+
+function writeGrant(workspace: string): void {
+  mkdirSync(join(workspace, '.dsh', 'goal-continuity'), { recursive: true })
+  writeFileSync(
+    grantFile(workspace),
+    `${JSON.stringify([
+      {
+        date: '2026-01-01',
+        question: QUESTION,
+        option: DEFAULT_LABEL,
+        resource: 'stand',
+        action: 'restore the stand mode',
+      },
+    ])}\n`,
+    'utf8',
+  )
+}
+
+function reviewPath(workspace: string, goalId: string, callId: string): string {
+  return join(
+    workspace,
+    '.dsh',
+    'goal-continuity',
+    'block-review',
+    goalId,
+    'questions',
+    `${callId}.json`,
+  )
+}
+
+async function settle(harness: Harness): Promise<void> {
+  await harness.flush()
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  await harness.flush()
+}
+
+/** Turn 1 asks and answers one question live, then closes without a checkpoint. */
+async function openAnswer(): Promise<{
+  harness: Harness
+  goal: ReturnType<typeof setGoal>
+  callId: string
+}> {
+  const harness = createHarness()
+  await harness.flush()
+  const goal = setGoal(harness, { activation: 'disarmed' })
+  turnStart(harness, 1)
+  goalMessage(harness, goal, 1)
+  const callId = askCall(harness, ASK, {
+    answers: [{ id: DECISION_ID, selected: [DEFAULT_LABEL] }],
+  })
+  turnEnd(harness, COMPLETED, 1)
+  harness.emitStatus('idle')
+  await settle(harness)
+  expect(withholding(harness)).toMatchObject({ reason: 'user_decision', subject: callId })
+  return { harness, goal, callId }
+}
+
+describe('amendment journal reads', () => {
+  it('keeps a pending ask held when the amendment journal is unreadable', async () => {
+    const harness = createHarness({ reviewVerdict: userOnly() })
+    await harness.flush()
+    const goal = setGoal(harness, { activation: 'disarmed', roundsStarted: 3 })
+    turnStart(harness, 1)
+    goalMessage(harness, goal, 3)
+    const gate = await harness.questionGate(ASK, { pending: true })
+    expect(gate.allowed).toBe(true)
+    turnEnd(harness, COMPLETED, 1)
+    harness.emitStatus('idle')
+    await settle(harness)
+    expect(withholding(harness)).toMatchObject({ reason: 'pending-decision' })
+    // An unreadable amendment journal must not make the unanswered question look closed.
+    io.ledgerEio = true
+    harness.emitStatus('idle')
+    await settle(harness)
+    expect(countCalls(harness, 'resume')).toBe(0)
+    expect(harness.goals.goal?.activation).toBe('disarmed')
+    expect(withholding(harness)).toMatchObject({ reason: 'pending-decision' })
+  })
+
+  it('refuses a replay while the amendment journal is unreadable', async () => {
+    const { harness, goal, callId } = await openAnswer()
+    turnStart(harness, 2)
+    goalMessage(harness, goal, 2)
+    const amended = await harness.executeCheckpoint(planWith([decision(callId)]), { turn: 2 })
+    expect(amended.text).toContain('decisions: 1')
+    turnEnd(harness, COMPLETED, 2)
+    harness.emitStatus('idle')
+    await settle(harness)
+    expect(countCalls(harness, 'resume')).toBe(1)
+    // The accepted answer is on disk but its journal is unreadable: the replay
+    // cannot be confirmed, so it is refused until the journal recovers.
+    io.ledgerEio = true
+    turnStart(harness, 3)
+    goalMessage(harness, goal, 3)
+    await expect(
+      harness.executeCheckpoint(planWith([decision(callId)]), { turn: 3 }),
+    ).rejects.toThrow(/journal|unreadable|retry/u)
+    io.ledgerEio = false
+    // Once readable, the accepted answer still refuses the duplicate.
+    await expect(
+      harness.executeCheckpoint(planWith([decision(callId)]), { turn: 3 }),
+    ).rejects.toThrow(/already recorded/u)
+  })
+
+  it('does not mark an answer accepted when the checkpoint publish fails once', async () => {
+    const { harness, goal, callId } = await openAnswer()
+    turnStart(harness, 2)
+    goalMessage(harness, goal, 2)
+    // The final rename never lands: the plan is unpublished, so no acceptance may survive.
+    io.renameBusy = 1
+    await expect(
+      harness.executeCheckpoint(planWith([decision(callId)]), { turn: 2 }),
+    ).rejects.toThrow(/could not write its local record/u)
+    // The retry after the transient failure must be accepted, not rejected as a replay.
+    const retry = await harness.executeCheckpoint(planWith([decision(callId)]), { turn: 2 })
+    expect(retry.text).toContain('decisions: 1')
+    turnStart(harness, 3)
+    goalMessage(harness, goal, 3)
+    await expect(
+      harness.executeCheckpoint(planWith([decision(callId)]), { turn: 3 }),
+    ).rejects.toThrow(/already recorded/u)
+  })
+})
+
+describe('unreadable question review', () => {
+  it('keeps an assumed decision held when its grant is withdrawn but the review is unreadable', async () => {
+    const harness = createHarness({
+      reviewVerdict: operational('granted'),
+      config: { assumptionPolicy: 'reversible', watchdogSeconds: 0 },
+      initialGoal: { id: 'goal-1' },
+    })
+    const goal = harness.goals.goal
+    if (goal === undefined) throw new Error('test goal missing')
+    writeGrant(harness.workspace)
+    turnStart(harness, 1)
+    goalMessage(harness, goal, 1)
+    const gate = await harness.questionGate(ASK, { pending: true })
+    const checkpoint = await harness.executeCheckpoint(
+      planWith([
+        {
+          id: DECISION_ID,
+          askCallId: gate.callId,
+          kind: 'assumed',
+          option: DEFAULT_LABEL,
+          reversible: true,
+        },
+      ]),
+    )
+    expect(checkpoint.text).toContain('decisions: 1')
+    // The owner withdraws the only grant; the review read now fails with EIO.
+    writeFileSync(grantFile(harness.workspace), '[]\n', 'utf8')
+    expect(readFileSync(reviewPath(harness.workspace, 'goal-1', gate.callId), 'utf8')).toContain(
+      'version',
+    )
+    io.reviewEio = true
+    turnEnd(harness, COMPLETED, 1)
+    harness.emitStatus('idle')
+    await settle(harness)
+    // The supervisor's own re-check already refuses the decision; its plan read
+    // and the journal coverage read must agree.
+    const status = harness.ctx.get('goalContinuityStatus') as
+      | { assumptionActiveFor?: (agent: unknown, askCallId: unknown) => unknown }
+      | undefined
+    expect(status?.assumptionActiveFor?.(harness.agent, gate.callId)).toBe(false)
+    expect(countCalls(harness, 'resume')).toBe(0)
+    expect(harness.goals.goal?.activation).not.toBe('armed')
+    expect(withholding(harness)).toMatchObject({ reason: 'pending-decision' })
+  })
+})

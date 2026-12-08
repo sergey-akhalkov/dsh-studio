@@ -632,6 +632,44 @@ it('allows one fresh re-ask only after the settled answer is no longer usable', 
   }
 })
 
+it('allows one re-ask when a restart prevented recording the journal answer', async () => {
+  const { harness, cleanup } = await BlockReviewHarness.create({ respond: () => operational() })
+  try {
+    roundTurn(harness)
+    const first = await harness.question(ASK)
+    expect(first.decision).toEqual({ kind: 'allow' })
+    harness.dispatchQuestion(first.callId, answered())
+    // Model a crash after the guard settled the question but before the answer
+    // reached a checkpoint: the restarted process has no live observation, so
+    // the amendment cannot prove the reply and one fresh ask is the remedy.
+    const guardPath = join(
+      harness.workspace,
+      '.dsh',
+      'goal-continuity',
+      'block-review',
+      'goal-1',
+      'decisions.json',
+    )
+    const record = JSON.parse(readFileSync(guardPath, 'utf8')) as {
+      entries: Array<Record<string, unknown>>
+    }
+    for (const entry of record.entries) {
+      if (entry.askCallId !== first.callId) continue
+      entry.phase = 'outcome'
+      entry.answerable = false
+      entry.settledTurn = 1
+    }
+    writeFileSync(guardPath, `${JSON.stringify(record)}\n`, 'utf8')
+    harness.turnStart(2)
+    goalRoundAt(harness, 4)
+    const reask = await harness.question(ASK)
+    expect(reask.decision).toEqual({ kind: 'allow' })
+    expect(reask.callId).not.toBe(first.callId)
+  } finally {
+    await cleanup()
+  }
+})
+
 it('denies a re-ask while the original question stays answerable under an assumption', async () => {
   const { harness, cleanup } = await BlockReviewHarness.create({ respond: () => operational() })
   try {

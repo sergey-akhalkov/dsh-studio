@@ -66,6 +66,16 @@ The `work_checkpoint` tool SHALL merge a trusted host assumption for a pending a
 - **WHEN** a checkpoint accepted a cross-turn amendment and a later checkpoint in the same turn replaces the turn file without decisions
 - **THEN** the accepted answer still settles the historical wait and a later turn cannot submit it again as fresh authority
 
+#### Scenario: An unpublished checkpoint records no acceptance
+
+- **WHEN** the checkpoint record fails to publish after the amendment was authenticated
+- **THEN** no acceptance is recorded, the dependent work stays withheld, and the same reply can be retried
+
+#### Scenario: An unreadable acceptance journal keeps the wait
+
+- **WHEN** the accepted-amendment journal exists but cannot be read
+- **THEN** the answer is not treated as settled, the dependent work stays withheld, and a replay is refused until the journal recovers
+
 #### Scenario: An answer to a superseded call is refused
 
 - **WHEN** a confirmed re-ask replaced an earlier ask call and a later checkpoint names that predecessor

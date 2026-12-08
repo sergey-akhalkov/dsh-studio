@@ -53,7 +53,7 @@ now.
 
 #### Scenario: Partial structured grant is not evidence
 
-- **WHEN** the structured grant names the resource but a different action
+- **WHEN** the structured grant names the resource but a different recommended option or question
 - **THEN** the host does not confirm the assumption and the pending withholding stays
 
 #### Scenario: User-performed physical action stays user-only
@@ -111,10 +111,10 @@ default SHALL be `operational`.
 ### Requirement: Assumption grant revalidation
 
 Before confirming a `resource: granted` assumption, the supervisor SHALL re-read
-`.dsh/goal-continuity/grants.json` and confirm the same dated entry still names the resource and
-action that appear in the question and its recommended option. A grant withdrawn or changed during
-the timed wait keeps the withholding, even when the review digest still matches. Prose grants and
-verb lists SHALL NOT participate in the confirmation.
+`.dsh/goal-continuity/grants.json` and confirm the same dated entry still names the same `question`,
+recommended `option`, and `resource` token that the review matched. A grant withdrawn or changed
+during the timed wait keeps the withholding, even when the review digest still matches. Prose grants
+and verb lists SHALL NOT participate in the confirmation.
 
 #### Scenario: Grant withdrawn during the wait
 
@@ -123,12 +123,14 @@ verb lists SHALL NOT participate in the confirmation.
 
 #### Scenario: Grant scope changed during the wait
 
-- **WHEN** the entry no longer names the resource or action at confirmation time
+- **WHEN** the entry no longer names the same question, recommended option, or resource token at
+  confirmation time
 - **THEN** no assumption is confirmed and a fresh review is required
 
 #### Scenario: Unchanged grant confirms
 
-- **WHEN** the same dated structured grant still covers the action at confirmation time
+- **WHEN** the same dated structured grant still matches the question, option, and resource token at
+  confirmation time
 - **THEN** the assumption is confirmed
 
 ### Requirement: Assumption trust across resume and restart
@@ -364,6 +366,12 @@ MUST NOT change.
 - **WHEN** a timed ask returned `pending` and no outcome is recorded
 - **THEN** the supervisor writes the pending-decision withholding and starts no next round
 
+#### Scenario: Unreadable evidence keeps the hold
+
+- **WHEN** an assumed decision's question review, or an accepted-amendment journal, exists but cannot
+  be read
+- **THEN** the supervisor keeps the pending-decision hold and the close refuses the same checkpoint
+
 #### Scenario: Resumable plan stops nothing
 
 - **WHEN** the latest fresh plan declares `outcome: continue` with a worker-start or lead-action bottleneck
@@ -436,6 +444,12 @@ the close until an amended checkpoint.
 - **WHEN** a direct user message revokes the answered decision after the checkpoint write and before
   the close
 - **THEN** the close refuses and requires an amended checkpoint
+
+#### Scenario: Close revalidates every assumed decision
+
+- **WHEN** the saved checkpoint carries several assumed decisions and any one of their grants is
+  withdrawn or changed, even when the bottleneck names another one
+- **THEN** the close refuses and requires an amended checkpoint with a fresh decision
 
 ### Requirement: Duplicate decision ask guard
 
