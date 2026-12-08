@@ -2,6 +2,7 @@ import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { BlockReviewHarness, noticeText } from './block-review-harness.js'
+import { createHarness, goalMessage, setGoal, turnStart } from './harness.js'
 
 /** One answer/assumption decision flow through the real review gate and tool. */
 function roundTurn(harness: BlockReviewHarness, round = 3): void {
@@ -1307,23 +1308,25 @@ describe('section-2 decision contract', () => {
   })
 
   it('denies a fresh ask for a previous-turn answer that is still amendable', async () => {
-    const { harness, cleanup } = await BlockReviewHarness.create({ respond: () => operational() })
-    try {
-      roundTurn(harness)
-      const first = await harness.question(ASK)
-      harness.dispatchQuestion(first.callId, answered())
-      // The answer was never checkpointed and the turn advanced, but it is still
-      // usable: one explicit later-turn amendment, not a second question.
-      harness.turnStart(2)
-      goalRoundAt(harness, 4)
-      const repeat = await harness.question(ASK)
-      expect(repeat.decision).toMatchObject({ kind: 'deny' })
-      expect(JSON.stringify(repeat.decision)).toContain('GOAL_DECISION_ALREADY_ASKED')
-      const amended = await harness.checkpoint(planWith([decision(first.callId)]))
-      expect(amended.text).toContain('decisions: 1')
-    } finally {
-      await cleanup()
-    }
+    // The reply must be observed live in its own turn: a journal-only record is
+    // not the first explicit amendment the exception allows.
+    const harness = createHarness({ reviewVerdict: operational() })
+    const goal = setGoal(harness, { activation: 'disarmed', roundsStarted: 3 })
+    turnStart(harness, 1)
+    goalMessage(harness, goal, 3)
+    const first = await harness.questionGate(ASK, answered())
+    expect(first.allowed).toBe(true)
+    // The answer was never checkpointed and the turn advanced, but it is still
+    // usable: one explicit later-turn amendment, not a second question.
+    turnStart(harness, 2)
+    goalMessage(harness, goal, 4)
+    const repeat = await harness.questionGate(ASK, { pending: true })
+    expect(repeat.allowed).toBe(false)
+    expect(JSON.stringify(repeat.decision)).toContain('GOAL_DECISION_ALREADY_ASKED')
+    const amended = await harness.executeCheckpoint(planWith([decision(first.callId)]), {
+      turn: 2,
+    })
+    expect(amended.text).toContain('decisions: 1')
   })
 
   it('merges the fresh answer of a re-ask from the journal without a model decision', async () => {

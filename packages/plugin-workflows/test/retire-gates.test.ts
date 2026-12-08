@@ -1091,6 +1091,7 @@ describe('owned checkpoint decisions', () => {
         readonly defaultOnPending?: boolean
         readonly checkpointOrder?: number
         readonly questionReplies?: readonly { readonly askCallId: string; readonly order: number }[]
+        readonly assumptionActive?: boolean
       } = {},
     ) => {
       const assumed = decisions.some((decision) => decision.kind === 'assumed')
@@ -1135,6 +1136,9 @@ describe('owned checkpoint decisions', () => {
         checkpointOrder: options.checkpointOrder ?? 2,
         questionReplies: options.questionReplies ?? [],
         defaultOnPending: options.defaultOnPending ?? true,
+        ...(options.assumptionActive === undefined
+          ? {}
+          : { assumptionActive: () => options.assumptionActive === true }),
         ...(epoch === undefined ? {} : { epoch }),
       })
     }
@@ -1142,6 +1146,20 @@ describe('owned checkpoint decisions', () => {
 
     expect(
       close([{ id: 'guard', askCallId: 'ask-1', kind: 'assumed', reversible: true }]),
+    ).toBeUndefined()
+
+    // The supervisor's live re-check decides whether the assumed grant still
+    // covers this ask; a revoked grant must require an amended checkpoint.
+    expect(
+      close([{ id: 'guard', askCallId: 'ask-1', kind: 'assumed', reversible: true }], {
+        assumptionActive: false,
+      }),
+    ).toContain('no longer holds')
+
+    expect(
+      close([{ id: 'guard', askCallId: 'ask-1', kind: 'assumed', reversible: true }], {
+        assumptionActive: true,
+      }),
     ).toBeUndefined()
 
     expect(

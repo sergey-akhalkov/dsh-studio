@@ -8703,6 +8703,18 @@ export function apply(ctx, config = {}) {
                     ? {}
                     : { lastDirectMessageSeq: replyEvidence.lastDirectMessageSeq }),
                 defaultOnPending: effectiveDefaultOnPending,
+                ...(typeof goalContinuity?.assumptionActiveFor === 'function'
+                    ? {
+                        assumptionActive: (askCallId) => {
+                            try {
+                                return goalContinuity.assumptionActiveFor?.(payload.agent, askCallId) === true;
+                            }
+                            catch {
+                                return false;
+                            }
+                        },
+                    }
+                    : {}),
                 ...(isGoalEpoch(goalEpoch) ? { epoch: goalEpoch } : {}),
                 ...(isReaskLinks(reaskLinks) ? { reaskLinks } : {}),
             });

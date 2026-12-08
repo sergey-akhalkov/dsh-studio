@@ -4,7 +4,7 @@
 
 ### Requirement: Assumption merge into the checkpoint
 
-The `work_checkpoint` tool SHALL merge a trusted host assumption for a pending ask into `decisions` as an `assumed` entry when the model supplied none. A supplied `assumed` entry SHALL require the same trust. The tool SHALL accept an explicit first amendment for an outstanding, authenticated human reply in a later turn of the same active goal epoch. Automatic answer merges SHALL remain scoped to the turn that received the reply. The supervisor and close gate SHALL read the authenticated decisions in the successful checkpoint receipt.
+The `work_checkpoint` tool SHALL merge a trusted host assumption for a pending ask into `decisions` as an `assumed` entry when the model supplied none. A supplied `assumed` entry SHALL require the same trust. The tool SHALL accept an explicit first amendment for an outstanding, authenticated human reply the host observed in the turn it arrived, recorded in a later turn of the same active goal epoch. A journal-only, restored, or model-supplied answer the host did not observe arrive SHALL be refused. Automatic answer merges SHALL remain scoped to the turn that received the reply. The supervisor and close gate SHALL read the authenticated decisions in the successful checkpoint receipt.
 
 #### Scenario: Model-supplied assumed needs host trust
 
@@ -83,9 +83,10 @@ The `work_checkpoint` tool SHALL merge a trusted host assumption for a pending a
 
 #### Scenario: First explicit amendment in a later turn
 
-- **WHEN** a human selects an option in turn N, the turn closes without recording it, and a later `continue` checkpoint explicitly names the same outstanding ask and question with the actual choice in the same epoch
+- **WHEN** a human selects an option in turn N, the host observed that reply when it arrived, the turn closes without recording it, and a later `continue` checkpoint explicitly names the same outstanding ask and question with the actual choice in the same epoch
 - **THEN** the goal stays withheld before the amendment, the writer records the authenticated `answered` decision in the later turn, and its receipt satisfies that decision at close
 - **AND** if all other conditions permit continuation, the goal resumes once without a new ask, worker, or owner resume, and later closes do not recreate the settled wait
+- **AND** a journal-only, restored, or model-supplied answer the host did not observe arrive is refused with the fresh-answer remedy
 
 #### Scenario: Exact answer and question identity
 
@@ -94,7 +95,7 @@ The `work_checkpoint` tool SHALL merge a trusted host assumption for a pending a
 
 #### Scenario: Evidence that cannot authenticate an amendment
 
-- **WHEN** the claimed question was denied before dispatch, has no matching answer, returned `pending`, was skipped without custom text, or belongs to a previous goal
+- **WHEN** the claimed question was denied before dispatch, has no matching answer, returned `pending`, was skipped without custom text, belongs to a previous goal, or was not observed by the host when the reply arrived
 - **THEN** the later entry is refused, no `answered` decision is recorded, and the claim cannot release dependent work
 
 #### Scenario: A failed write can be retried

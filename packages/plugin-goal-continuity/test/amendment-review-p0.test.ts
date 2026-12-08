@@ -142,6 +142,52 @@ describe('late amendment epoch binding', () => {
     expect(withholding(harness)).toMatchObject({ reason: 'user_decision', subject: callId })
   })
 
+  it('rejects a bare model-supplied answer that the host never observed arrive', async () => {
+    // A restored/seed log carries the reply but this process never observed it in
+    // its turn, so the later-turn amendment exception cannot authenticate it.
+    const askCallId = 'ask-bare'
+    const harness = createHarness({
+      initialGoal: { id: 'goal-1', objective: 'Ship the migration.' },
+      events: [
+        { type: 'turn/start', time: Date.now(), data: { turn: 1 } },
+        {
+          type: 'tool/call',
+          time: Date.now(),
+          data: {
+            turn: 1,
+            step: 1,
+            callId: askCallId,
+            name: 'ask_user_question',
+            arguments: JSON.stringify(QUESTION),
+          },
+        },
+        {
+          type: 'tool/result',
+          time: Date.now(),
+          data: {
+            turn: 1,
+            step: 1,
+            message: {
+              role: 'tool',
+              source: { kind: 'tool', callId: askCallId },
+              toolCallId: askCallId,
+              content: [{ type: 'text', text: JSON.stringify(ANSWER) }],
+              isError: false,
+            },
+          },
+        },
+        { type: 'turn/end', time: Date.now(), data: { turn: 1, reason: COMPLETED } },
+      ],
+    })
+    turnStart(harness, 2)
+    await expect(
+      harness.executeCheckpoint(
+        dependentPlan('take-over-main', [{ ...decision(askCallId), id: 'take-over-main' }]),
+        { turn: 2 },
+      ),
+    ).rejects.toThrow(/cannot prove the goal epoch|fresh answer/u)
+  })
+
   it('retires an answer an edit-and-revert invalidated through goal/changed only', async () => {
     const { harness, goal } = await openAnswer()
     const stopsBefore = amendmentStops(harness)

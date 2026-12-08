@@ -1204,6 +1204,7 @@ describe('goal epoch', () => {
 
 describe('restart re-review', () => {
   interface BaseReview {
+    readonly harness: BlockReviewHarness
     readonly workspace: string
     readonly sessionId: string
     readonly events: unknown[]
@@ -1250,6 +1251,7 @@ describe('restart re-review', () => {
       )
     }
     return {
+      harness,
       workspace: harness.workspace,
       sessionId: harness.session.id,
       events: [...harness.events],
@@ -1269,7 +1271,11 @@ describe('restart re-review', () => {
     }
   }
 
-  function restartHarness(base: BaseReview, config: Config = {}): Harness {
+  function restartHarness(
+    base: BaseReview,
+    config: Config = {},
+    objective = 'Ship the migration.',
+  ): Harness {
     return createHarness({
       restart: true,
       knownClear: true,
@@ -1280,7 +1286,7 @@ describe('restart re-review', () => {
       config: { ...config },
       initialGoal: {
         id: 'goal-1',
-        objective: 'Ship the migration.',
+        objective,
         revision: 1,
         roundsStarted: 3,
         maxGoalRounds: 256,
@@ -1348,6 +1354,7 @@ describe('restart re-review', () => {
     })
     harness.dispatchQuestion(second.callId, { pending: true, callId: second.callId })
     return {
+      harness,
       workspace: harness.workspace,
       sessionId: harness.session.id,
       events: [...harness.events],
@@ -1421,6 +1428,57 @@ describe('restart re-review', () => {
       await settle(harness)
       // The re-review runs and charges its bound, but the branch stays blocked.
       expect(attemptCount(base.workspace)).toBe(before + 1)
+      expect(countCalls(harness, 'resume')).toBe(0)
+      expect(harness.goals.goal?.activation).toBe('disarmed')
+      const withholding = JSON.parse(
+        readFileSync(
+          join(goalContinuityStateDirectory(base.workspace, base.sessionId), 'withholding.json'),
+          'utf8',
+        ),
+      ) as { reason?: string }
+      expect(withholding.reason).toBe('pending-decision')
+    } finally {
+      await base.cleanup()
+    }
+  })
+
+  it('does not restore an assumption recorded under an earlier goal epoch', async () => {
+    const base = await basePendingAsk({
+      direct: false,
+      assume: true,
+      verdict: () => operational(),
+    })
+    try {
+      expect(readAssumption(base.workspace, base.sessionId, base.callId).epoch).toMatchObject({
+        materialCounter: 0,
+      })
+      const before = attemptCount(base.workspace)
+      const goal = base.harness.goal
+      if (goal === undefined) throw new Error('test goal missing')
+      // The owner edits the objective after the assumption was written. The host
+      // observes the edit, persists the new epoch, and only then the process restarts.
+      goal.objective = 'A different objective.'
+      base.harness.ctx.emit('goal/changed', {
+        agent: base.harness.agent,
+        change: {
+          operation: 'edit',
+          ref: { id: goal.id, revision: goal.revision + 1 },
+          goal: { ...goal, revision: goal.revision + 1 },
+        },
+      } as never)
+      base.events.push({
+        type: 'goal/change',
+        seq: base.events.length,
+        time: Date.now(),
+        data: { operation: 'edit', goal: { id: goal.id, objective: goal.objective } },
+      })
+      const harness = restartHarness(base, {}, 'A different objective.')
+      await settle(harness)
+      // The re-review must not run or rewrite the record under the new epoch.
+      expect(attemptCount(base.workspace)).toBe(before)
+      expect(readAssumption(base.workspace, base.sessionId, base.callId).epoch).toMatchObject({
+        materialCounter: 0,
+      })
       expect(countCalls(harness, 'resume')).toBe(0)
       expect(harness.goals.goal?.activation).toBe('disarmed')
       const withholding = JSON.parse(

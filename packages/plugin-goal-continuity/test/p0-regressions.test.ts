@@ -260,6 +260,49 @@ describe('P0: a withdrawn grant stops the next round', () => {
     expect(withholdingReason(harness.workspace, harness.session.id)).toBe('pending-decision')
   })
 
+  it('keeps the assumption active when an unrelated grant entry changes', async () => {
+    const compaction = compactionFake()
+    const harness = createHarness({
+      reviewVerdict: operational('granted'),
+      compaction,
+      config: { assumptionPolicy: 'reversible', watchdogSeconds: 0 },
+      initialGoal: {},
+    })
+    const goal = harness.goals.goal
+    if (goal === undefined) throw new Error('test goal missing')
+    writeGrant(harness.workspace)
+    turnStart(harness, 1)
+    goalMessage(harness, goal, 1)
+    const gate = await harness.questionGate(ASK, { pending: true })
+    const checkpoint = await harness.executeCheckpoint({
+      ...CONTINUE_PLAN,
+      decisions: [
+        {
+          id: DECISION_ID,
+          askCallId: gate.callId,
+          kind: 'assumed',
+          option: DEFAULT_LABEL,
+          reversible: true,
+        },
+      ],
+    })
+    expect(checkpoint.text).toContain('decisions: 1')
+    // An unrelated entry changes the file but not this assumption's grant identity.
+    const grants = JSON.parse(readFileSync(grantFile(harness.workspace), 'utf8')) as unknown[]
+    grants.push({
+      date: '2026-01-02',
+      question: 'Which context should the other mode use?',
+      option: 'Other (Recommended)',
+      resource: 'other',
+      action: 'other',
+    })
+    writeFileSync(grantFile(harness.workspace), `${JSON.stringify(grants)}\n`, 'utf8')
+    turnEnd(harness, COMPLETED, 1)
+    await settle(harness)
+    expect(withholdingReason(harness.workspace, harness.session.id)).toBeUndefined()
+    expect(harness.goals.goal?.activation).toBe('armed')
+  })
+
   it('refuses to continue when the assumption switch is disabled after the checkpoint', async () => {
     let enabled = true
     const compaction = compactionFake()

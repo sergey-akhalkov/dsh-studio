@@ -301,6 +301,8 @@ function fakeHost(
     readonly reaskLinks?: unknown
     /** Appended amendment coverage the goal-continuity status exposes to the close. */
     readonly amendmentCovers?: (askCallId: string, questionId: string) => boolean
+    /** Whether the goal-continuity status still accepts an assumed decision. */
+    readonly assumptionActive?: boolean
   } = {},
 ): {
   readonly ctx: Record<string, unknown>
@@ -613,6 +615,7 @@ function fakeHost(
                 amendmentCoversFor: (_agent: unknown, askCallId: string, questionId: string) =>
                   options.amendmentCovers?.(askCallId, questionId) === true,
               }),
+          assumptionActiveFor: () => options.assumptionActive ?? true,
         }
       }
       if (name === 'userQuestions' && options.userQuestions === true) {
@@ -1937,6 +1940,124 @@ describe('retro fresh checkpoint', () => {
     expect(await run({ replaced: true, amendmentCovers: true })).not.toContain(
       'authenticated amendment',
     )
+  })
+
+  it('refuses an assumed decision whose grant the supervisor no longer accepts', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const run = async (assumptionActive: boolean): Promise<string> => {
+      const workspace = await tempWorkspace()
+      const epoch = { goalId: 'goal-1', objectiveDigest: 'a'.repeat(32), materialCounter: 0 }
+      const host = fakeHost(workspace, { goalEpoch: epoch, assumptionActive })
+      apply(host.ctx as never)
+      await new Promise((resolve) => setTimeout(resolve, 100))
+      const decisions = [{ id: 'guard', askCallId: 'ask-1', kind: 'assumed', reversible: true }]
+      const digest = (await import('node:crypto'))
+        .createHash('sha256')
+        .update(
+          JSON.stringify({
+            checkpointId: 'checkpoint-2-aaaaaaaa',
+            revision: 1,
+            decisions,
+            epoch,
+            next: 'continue',
+          }),
+        )
+        .digest('hex')
+      const events: Array<Record<string, unknown>> = [{ type: 'turn/start', data: { turn: 2 } }]
+      ;(host.agent.session as { snapshotEvents?: () => unknown }).snapshotEvents = () => events
+      await host.emit(
+        'agent/pre-step',
+        {
+          agent: host.agent,
+          turn: 2,
+          step: 1,
+          messages: [],
+          signal: new AbortController().signal,
+          modelSelection: { provider: 'p', model: 'm' },
+        },
+        async () => ({ kind: 'continue' }),
+      )
+      for (const [index, name] of ['read', 'read', 'read', 'read', 'write'].entries()) {
+        await host.emit(
+          'tools/result',
+          {
+            agent: host.agent,
+            callId: `call-${String(index)}`,
+            name,
+            arguments: name === 'write' ? { file_path: 'src/app.ts' } : {},
+          },
+          { isError: false, content: [{ type: 'text', text: 'ok' }] },
+        )
+      }
+      events.push(
+        { type: 'tool/call', data: { name: 'work_checkpoint', callId: 'checkpoint-call' } },
+        {
+          type: 'tool/result',
+          data: {
+            message: {
+              toolCallId: 'checkpoint-call',
+              isError: false,
+              content: [{ type: 'text', text: `Decision digest ${digest}; call checkpoint-call.` }],
+            },
+          },
+        },
+      )
+      await host.emit(
+        'tools/result',
+        {
+          agent: host.agent,
+          callId: 'checkpoint-call',
+          name: 'work_checkpoint',
+          arguments: {},
+        },
+        {
+          isError: false,
+          content: [{ type: 'text', text: `Decision digest ${digest}; call checkpoint-call.` }],
+        },
+      )
+      await host.emit('agent/turn-stopping', { agent: host.agent, turn: 2 })
+      const runs = await import('../src/host/runs.ts')
+      const { HostAuth } = await import('../src/host/host-auth.ts')
+      const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+      let retro: { id: string; context: Record<string, unknown> } | undefined
+      await waitFor(async () => {
+        retro = (await runs.listAuthenticatedRuns(workspace, auth)).find(
+          (entry) => entry.definition.id === 'retro',
+        ) as typeof retro
+        return retro !== undefined
+      })
+      const checkpointPath = String(retro?.context.checkpoint ?? '')
+      await mkdir(dirname(join(workspace, checkpointPath)), { recursive: true })
+      await writeFile(
+        join(workspace, checkpointPath),
+        `${JSON.stringify({
+          version: 2,
+          checkpoint: 'checkpoint-2-aaaaaaaa',
+          revision: 1,
+          callId: 'checkpoint-call',
+          digest,
+          outcome: 'continue',
+          turn: 2,
+          lanes: [],
+          decisions,
+          epoch,
+          bottleneck: {
+            id: 'guard',
+            owner: 'lead',
+            action: 'user_decision',
+            blockingLanes: [],
+          },
+          next: 'continue',
+        })}\n`,
+        'utf8',
+      )
+      await host.emit('agent/turn-stopping', { agent: host.agent, turn: 2 })
+      return JSON.stringify(host.steers)
+    }
+
+    // The goal supervisor rejects the assumed decision once the grant is gone.
+    expect(await run(false)).toContain('no longer holds')
+    expect(await run(true)).not.toContain('no longer holds')
   })
 
   it('keeps the run open while the checkpoint remedy is unexecuted', async () => {

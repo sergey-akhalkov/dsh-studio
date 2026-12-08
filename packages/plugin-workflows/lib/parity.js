@@ -1512,6 +1512,11 @@ export function checkpointCloseIssue(input) {
             if (input.defaultOnPending !== true) {
                 return `bottleneck "${id}" records an assumed decision while the effective defaultOnPending policy is not enabled; record the authenticated answer instead`;
             }
+            // The supervisor's own re-check is authoritative for a grant-backed
+            // assumption: a withdrawn or changed grant must not close the run.
+            if (input.assumptionActive !== undefined && !input.assumptionActive(matched.askCallId)) {
+                return `bottleneck "${id}" records an assumed decision whose grant, epoch, or trust no longer holds; write an amended work_checkpoint with a fresh decision`;
+            }
         }
         // The record must be the latest host-observed write, not an older file a failed overwrite left behind.
         const lastCheckpointCall = input.observations
