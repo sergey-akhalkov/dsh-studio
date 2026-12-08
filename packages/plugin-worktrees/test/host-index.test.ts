@@ -974,6 +974,55 @@ describe('cached inventory', () => {
     }
   })
 
+  it('keeps a display-detected edit over an older deep row', async () => {
+    const primary = await newDirectory()
+    const identity = identityOf(primary)
+    const lane = join(primary, '..', 'lane-stale-deep')
+    const clock = new FakeClock(Date.now() + 60_000)
+    let displayReads = 0
+    const host = repositoryHost(
+      identity,
+      repository(primary, identity.commonDir, [worktree(lane)]),
+      {
+        now: () => clock.now(),
+        readRepository: async (_workspace, depth) => {
+          if (depth === 'display') {
+            displayReads += 1
+            const row = displayWorktree(lane)
+            // The first display read predates the edit; the refresh after 31 s
+            // has already detected it.
+            return repository(primary, identity.commonDir, [
+              displayReads === 1
+                ? row
+                : {
+                    ...row,
+                    changed: [{ path: 'edited.txt', code: 'M', untracked: false }],
+                  },
+            ])
+          }
+          return repository(primary, identity.commonDir, [worktree(lane)])
+        },
+      },
+    )
+    const routes = createWorktreeRoutes(host.routes)
+    try {
+      await listOf(routes)
+      await waitFor(async () => (await listOf(routes)).cache.deepAt !== null, 'the deep snapshot')
+      // The deep snapshot is older than the display refresh this starts.
+      await clock.advance(31_000)
+      await listOf(routes)
+      await waitFor(() => displayReads === 2, 'the display refresh')
+      let row = (await listOf(routes)).worktrees.find((entry) => entry.path === lane)
+      await waitFor(async () => {
+        row = (await listOf(routes)).worktrees.find((entry) => entry.path === lane)
+        return row?.changedFiles === 1
+      }, 'the detected edit')
+      expect(row?.deep).toBe(true)
+    } finally {
+      host.dispose()
+    }
+  })
+
   it('answers a cold list from one display read and keeps one deep refresh in flight', async () => {
     const primary = await newDirectory()
     const identity = identityOf(primary)
@@ -1123,13 +1172,13 @@ describe('cached inventory', () => {
       await waitFor(async () => (await listOf(routes)).cache.deepAt !== null, 'the deep snapshot')
       await host.identify(primary)
       await host.routes.views.measure(primary, true)
-      expect(host.routes.views.cachedSizes([lane]).size).toBe(1)
+      expect(host.routes.views.cachedSizes(identity.commonDir, [lane]).size).toBe(1)
 
       // The same pathname now resolves to another repository object: the
       // retained target is replaced and every cache of it is dropped.
       currentId = 'replacement'
       await host.identify(primary)
-      expect(host.routes.views.cachedSizes([lane]).size).toBe(0)
+      expect(host.routes.views.cachedSizes(identity.commonDir, [lane]).size).toBe(0)
       const cold = await listOf(routes)
       expect(cold.cache.state).toBe('cold')
       expect(cold.cache.deepAt).toBeNull()
