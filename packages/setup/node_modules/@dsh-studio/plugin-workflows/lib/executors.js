@@ -832,6 +832,11 @@ export async function runToolStep(input) {
         // keeps its open step and the next close retries the command.
         return input.run;
     }
+    if (outcome.runnerFailed === true) {
+        // The sandbox refused the dispatch before the command body ran: keep the
+        // established retryable not-started refusal instead of a failed step.
+        return notStarted('the dispatch did not start: the sandbox runner failed before the command ran');
+    }
     if (!outcome.ok) {
         const reason = `the tool call failed${outcome.error === undefined ? '' : `: ${outcome.error.slice(0, 200)}`}`;
         return failed(reason, {

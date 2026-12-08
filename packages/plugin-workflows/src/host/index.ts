@@ -5706,6 +5706,8 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
     readonly aborted?: boolean
     readonly signal?: string
     readonly sandboxDenied?: boolean
+    /** The sandbox runner failed before the command body started. */
+    readonly runnerFailed?: boolean
     readonly background?: boolean
     readonly cwd?: string
   }
@@ -5767,6 +5769,7 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
       ...(value.aborted === true ? { aborted: true } : {}),
       ...(typeof signal === 'string' ? { signal } : {}),
       ...(denied ? { sandboxDenied: true } : {}),
+      ...(runnerFailed ? { runnerFailed: true } : {}),
       ...(typeof value.cwd === 'string' && value.cwd !== '' ? { cwd: value.cwd } : {}),
     }
   }
@@ -5889,6 +5892,15 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
           }
         }
         if (shell !== undefined && (shell.background === true || !shell.ok)) {
+          // The sandbox runner failed before the command body ran: this is the
+          // retryable not-started refusal, not a command failure.
+          if (shell.runnerFailed === true) {
+            return {
+              ok: false,
+              runnerFailed: true,
+              error: `the ${request.name} sandbox runner failed before the command ran`,
+            }
+          }
           // Only a plain non-zero exit is a confirmed command result; a timeout,
           // signal, sandbox denial, or unreadable result leaves no exit code.
           const confirmedExit =

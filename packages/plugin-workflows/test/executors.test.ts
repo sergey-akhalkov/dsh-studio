@@ -1278,6 +1278,24 @@ it('keeps a host-confirmed not-started dispatch retryable and a lost result term
   expect(cancelled.steps[0]?.attempts).toBeUndefined()
   expect(cancelled.steps[0]?.evidence).toBeUndefined()
   expect(cancelled.status).toBe('running')
+  // A sandbox runner failure before the command body ran is the retryable
+  // not-started refusal, not a failed step.
+  const sandbox = await runToolStep({
+    run: toolRun(),
+    definition: toolDefinition,
+    step: toolDefinition.steps[0] as (typeof toolDefinition.steps)[number],
+    runner: {
+      async call() {
+        return { ok: false, runnerFailed: true, error: 'the sandbox runner failed' }
+      },
+    },
+    owned: new OwnedCalls(),
+    evidenceContext,
+  })
+  expect(sandbox.steps[0]?.state).toBe('open')
+  expect(sandbox.steps[0]?.attempts).toBe(1)
+  expect(sandbox.steps[0]?.evidence).toBeUndefined()
+  expect(sandbox.status).toBe('running')
 })
 
 it('keeps a command that ran and failed terminal when a cancel lands after its start', async () => {
