@@ -1186,8 +1186,8 @@ repository that owns a checkout nested in this one; it reconciles those other re
 walk, so neither a list refresh landing during its identity check nor a replacement, reset, or
 cross-repository move that already dropped the snapshot can unlearn an old path. Reconciliation compares the fresh registration with every
 saved record, keeps `prunable` paths excluded, temporarily excludes an unreadable registration's whole
-last-known set (cleared when a read re-confirms it), and re-measures only the roots whose walk bounds
-moved. When the display snapshot is newer than the deep one, its
+last-known set (cleared only when a registration read re-confirms it, never by a display snapshot), and
+re-measures only the roots whose walk bounds moved. When the display snapshot is newer than the deep one, its
 status inventory is
 overlaid on the deep row, so a stale deep read cannot hide a detected edit; a deep row measured against
 another base is not merged. Every removal route verifies
