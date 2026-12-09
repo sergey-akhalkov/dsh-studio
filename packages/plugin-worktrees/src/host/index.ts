@@ -670,6 +670,13 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
         }
         const facts = await readSnapshot(workspace, entry, 'full', excludes)
         if (inventories.get(entry.commonDir) === entry) {
+          // The identity check is a registration version too: a tree it named
+          // and this final read no longer has must stay excluded for the next
+          // walk, not just for this one.
+          const listed = facts.worktrees.map((worktree) => worktree.checkout.path)
+          for (const path of ownListing) {
+            if (!listed.some((other) => samePath(other, path))) entry.vanished.add(path)
+          }
           // A path first marked prunable in this read is never a working tree:
           // keep it before the UI filter drops the row, so the next walk still
           // excludes its old directory.
@@ -1152,6 +1159,12 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
           (path) => !registered.some((checkout) => samePath(checkout.path, path)),
         ),
       ]
+      // A queued request that already captured one of these roots' bounds must
+      // not walk it: another request just confirmed the move.
+      for (const path of vanished) {
+        sizes.delete(path, target.identity.commonDir)
+        sizeBounds.delete(`${target.identity.commonDir}\u0000${path}`)
+      }
       // A checkout of another saved repository nested inside this parent may
       // have moved away; only that repository's cache remembers where it was.
       const foreignVanished = [...inventories.values()]
@@ -1189,18 +1202,20 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
         }
       }
       const epoch = sizeEpoch
+      const boundsCurrent = (path: string): boolean => {
+        const used = boundsUsed.get(path)
+        const key = `${scope}\u0000${path}`
+        return used !== undefined && sizeBounds.get(key) === used && sizeEpoch === epoch
+      }
       const measured = await measureWorkspace(checkouts, sizes, {
         now,
         scope,
         ...(rescan ? { rescan: true } : {}),
         extraRoots: exclusions,
-        // The check runs before the write, so a stale walk never enters the
-        // cache even briefly.
-        accept: (path) => {
-          const used = boundsUsed.get(path)
-          const key = `${scope}\u0000${path}`
-          return used !== undefined && sizeBounds.get(key) === used && sizeEpoch === epoch
-        },
+        // Both run before their step: queued roots are skipped before a walk and
+        // a finished walk is never written under outdated bounds.
+        shouldMeasure: boundsCurrent,
+        accept: boundsCurrent,
       })
       // The accept callback already refused a stale write; a mismatch here only
       // withholds the served value, never deletes a newer record.

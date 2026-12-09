@@ -290,6 +290,8 @@ export interface WorkspaceScanOptions {
   readonly scope?: string
   /** A measurement is written to the cache only while this still returns true. */
   readonly accept?: (path: string) => boolean
+  /** A queued root is skipped when its bounds version changed before its walk. */
+  readonly shouldMeasure?: (path: string) => boolean
 }
 
 /**
@@ -307,6 +309,9 @@ export async function measureWorkspace(
   const roots = [...checkouts.map((checkout) => checkout.path), ...(options.extraRoots ?? [])]
   const measured = new Map<string, SizeMeasurement>()
   for (const checkout of checkouts) {
+    // A registration version may have moved this root while earlier roots were
+    // walked: do not start (or reuse) a walk under outdated bounds.
+    if (options.shouldMeasure !== undefined && !options.shouldMeasure(checkout.path)) continue
     if (options.rescan !== true && cache.isFresh(checkout.path, scope)) {
       const cached = cache.get(checkout.path, scope)
       if (cached !== undefined) {
