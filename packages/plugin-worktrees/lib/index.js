@@ -356,13 +356,9 @@ export function createWorktreeHost(options) {
             if (!registered.some((other) => samePath(other.checkout.path, path)))
                 entry.vanished.add(path);
         }
-        // A path the new list registers again is a working tree, not a tombstone.
-        for (const facts of registered) {
-            for (const known of entry.vanished) {
-                if (samePath(known, facts.checkout.path))
-                    entry.vanished.delete(known);
-            }
-        }
+        // A display snapshot may have been read before a move the cache already
+        // recorded, so it must never clear a tombstone: only a fresh registration
+        // read that lists the path as a working tree re-confirms it.
     };
     /** Load (or join) the display snapshot; a failure is the caller's to report. */
     const loadDisplay = (workspace, entry) => {
