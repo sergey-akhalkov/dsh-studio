@@ -3799,6 +3799,100 @@ describe('cached inventory and focused reads', { timeout: 240_000 }, () => {
     }
   })
 
+  it('keeps a confirmed exclusion when a stale neighbor display read lands', async () => {
+    const container = await mkdtemp(join(tmpdir(), 'worktrees-stale-display-'))
+    temporary.push(container)
+    const root = join(container, 'repo')
+    await initRepo(root)
+    const bRoot = join(root, 'packages', 'nested')
+    await mkdir(bRoot, { recursive: true })
+    await initRepo(bRoot)
+    const lane = join(root, 'b-stale-lane')
+    const moved = join(container, 'b-stale-lane-now')
+    git(bRoot, ['worktree', 'add', '-q', '-b', 'lane-stale', lane])
+    await writeFile(join(lane, 'payload.bin'), 'x'.repeat(156_571), 'utf8')
+    let instant = Date.now()
+    let captured = 0
+    let releaseGate: (() => void) | undefined
+    const gate = new Promise<void>((resolve) => {
+      releaseGate = resolve
+    })
+    let armed = false
+    let rootIdentityCalls = 0
+    const host = hostFor({ root }, CONFIG, {
+      now: () => instant,
+      readIdentity: async (workspace, onCheckouts) => {
+        const identity = await resolveRepositoryIdentity(workspace, {})
+        if (armed && samePathList([workspace], root)) {
+          rootIdentityCalls += 1
+          if (rootIdentityCalls === 2) {
+            // The stale display read lands inside this request, after the first
+            // exclusion was confirmed and before the walk bounds are built.
+            releaseGate?.()
+            await new Promise((resolve) => setTimeout(resolve, 50))
+          }
+        }
+        onCheckouts?.(await listCheckouts(workspace))
+        return identity
+      },
+      readRepository: async (workspace, depth, seen, previousPaths) => {
+        const facts = await readRepository(workspace, {
+          readDepth: depth,
+          ...(seen === undefined
+            ? {}
+            : {
+                expectCommonDir: seen.commonDir,
+                ...(seen.commonId === undefined ? {} : { expectCommonId: seen.commonId }),
+              }),
+          ...(previousPaths === undefined ? {} : { excludeWalkPaths: previousPaths }),
+        })
+        // B's display read lists the tree before the move, then stalls.
+        if (depth === 'display' && samePathList([workspace], bRoot) && armed) {
+          captured += 1
+          await gate
+        }
+        return facts
+      },
+    })
+    const opensOf = (path: string): number =>
+      vi.mocked(opendir).mock.calls.filter(([opened]) => samePathList([String(opened)], path))
+        .length
+    try {
+      const routes = createWorktreeRoutes(host.routes)
+      const list = async (session: string): Promise<ListPayload> =>
+        (await (await get(routes, WORKTREES_ROUTE, { session })).json()) as ListPayload
+      await host.identify(bRoot)
+      await list('s1')
+      await list('s2')
+      while ((await list('s1')).cache.deepAt === null || (await list('s2')).cache.deepAt === null) {
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      }
+      armed = true
+      instant += 31_000
+      const stale = list('s2')
+      while (captured === 0) {
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      }
+      git(bRoot, ['worktree', 'move', lane, moved])
+      await mkdir(lane, { recursive: true })
+      await writeFile(join(lane, 'old.txt'), 'x'.repeat(1_592), 'utf8')
+      const expected = await measureCheckout({ root, excludeRoots: [lane, bRoot] })
+      vi.mocked(opendir).mockClear()
+      const sized = await post(routes, WORKTREE_SIZES_ROUTE, { session: 's1', rescan: true })
+      expect(sized.status).toBe(200)
+      const sizes = (await sized.json()) as {
+        sizes: ReadonlyArray<{ readonly path: string; readonly size: { readonly bytes: number } }>
+      }
+      const parent = sizes.sizes.find((entry) => samePathList([entry.path], root))
+      expect(opensOf(lane)).toBe(0)
+      expect(parent?.size.bytes).toBe(expected.bytes)
+      await stale
+    } finally {
+      releaseGate?.()
+      host.dispose()
+    }
+  })
+
   it('reads only the requested checkout on the review and removal routes', async () => {
     const { root, lane } = await confirmableLane('worktrees-focused-reads-')
     const neighbor = join(dirname(lane), 'lane-neighbor')
