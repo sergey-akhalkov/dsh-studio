@@ -436,6 +436,7 @@ export function createWorktreeRoutes(host) {
                         : await host.views.inventory(resolved.workspace, {
                             ...(resolved.commonDir === undefined ? {} : { commonDir: resolved.commonDir }),
                             ...(resolved.commonId === undefined ? {} : { commonId: resolved.commonId }),
+                            ...(resolved.knownPaths === undefined ? {} : { knownPaths: resolved.knownPaths }),
                         });
                     if (inventory === undefined) {
                         // A Host without the workspace registry still lists from one full
