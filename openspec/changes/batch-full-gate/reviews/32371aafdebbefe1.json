@@ -1,0 +1,16 @@
+{
+  "rule": "task-review",
+  "change": "batch-full-gate",
+  "scope": "task",
+  "taskId": "32371aafdebbefe1",
+  "digest": "60cfbd28233115d6ca5b63cc7320d33a6adb90f347ffd9c1bd8e1b8e29e31bf3",
+  "worktreeDigest": "3f13aae449f41bbde71cf9d90cafa2ab236ce53fa5bd5d72ed981b3fa7273e28",
+  "verdict": "PASS",
+  "findings": [],
+  "target": {
+    "provider": "spawn",
+    "model": "gpt-6.2-astra",
+    "reasoningEffort": "xhigh"
+  },
+  "time": "2026-12-09T18:24:01.925Z"
+}

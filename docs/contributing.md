@@ -71,19 +71,22 @@ Useful environment variables: `DSH_CLI` (CLI command to use instead of `pnpm dlx
 
 ### Verification cadence and measured baseline
 
-An intermediate commit and a lane handoff run the narrow checks for the touched package or module:
+An intermediate commit and a lane handoff run the narrow checks for the touched package or module
+and its affected callers:
 `pnpm exec biome check <touched-files>` (add `--write` to fix only those files) and
 `pnpm exec vitest run packages/plugin-<name>/test` (or `<file>`). `pnpm typecheck` is project-wide, so
 it belongs to the full gate rather than the narrow check; `pnpm lint:fix` rewrites every file and is
 not a narrow check. One full `pnpm check` covers an integration batch on its pinned revision: the
 batch is every merge to `main`, including another session's, after the last passing batch through the
 commit the integrator pins, and a merge that lands after the pin awaits the next batch gate. The
-handoff names the pinned commit, its command, and its outcome; a green run verifies only that commit.
-A failed gate leaves the batch unverified, and the integrator reports the failing step, uses the
-narrow checks to tell an individual regression from an interaction, then obtains one full pass on the
-corrected revision. A code or shipped-asset change after a passing gate needs the applicable check
-again; a verdict-only round changes neither and runs nothing. A session asked about the same pinned
-commit reuses the running job handle instead of starting another gate.
+integrator pins the current `main` commit when the planned work is in or the session is ready to
+hand off; one change is enough. The handoff names the pinned commit, its command, and its outcome; a
+green run verifies only that commit. A failed gate leaves the batch unverified, and the integrator
+reports the failing step, uses the narrow checks to tell an individual regression from an
+interaction, then obtains one full pass on the corrected revision. A code or shipped-asset change
+after a passing gate needs the applicable check again; a verdict-only round changes neither and runs
+nothing. A session asked about the same pinned commit reuses the running job handle instead of
+starting another gate.
 
 `.github/workflows/validate.yml` runs only on a push to `main`, a pull request, or manual dispatch, so
 a lane branch without a pull request gets no run and its local checks are its authority: the narrow
@@ -706,7 +709,7 @@ or unauthenticated, say so once and continue the task.
 
 Long interactive sessions slow down when the machine is busy. Measured on the owner's machine: tool p50 is 5.9 s with one other active session and 15.4 s with four or more.
 
-- Run `pnpm check`, `pnpm test`, and `pnpm validate` as a managed background job or in a separate session. Never run the full gate inside the session you are chatting in: vitest and `tsc --watch` take every core.
+- When the profile allows a background run, run `pnpm check`, `pnpm test`, and `pnpm validate` as a managed background job or in a separate session; a configured foreground command still wins. Never run an unconfigured full gate inside the session you are chatting in: vitest and `tsc --watch` take every core.
 - Keep one heavy activity at a time, and close duplicate exploration sessions. Subagents count too.
 - Prefer `read`, `grep`, and `glob` over `pwsh` for inspection, and one `node -e` script over several `pwsh` calls. Each PowerShell spawn costs 2–4 s.
 - If a `hindsight_*` tool hangs, check `http://127.0.0.1:8888/health` first. A stopped daemon makes memory calls wait minutes; start it with `hindsight-embed daemon start`.
