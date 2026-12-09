@@ -28,7 +28,9 @@ import {
 const io = vi.hoisted(() => ({
   ledgerEio: false,
   reviewEio: false,
+  recordReadEio: false,
   renameBusy: 0,
+  restoreBusy: 0,
   duringStagedCheckpoint: undefined as (() => void) | undefined,
   duringFinalRename: undefined as (() => void) | undefined,
 }))
@@ -44,6 +46,13 @@ vi.mock('node:fs', async (importOriginal) => {
     }
     if (io.ledgerEio && path.endsWith('/amendments.json')) fault()
     if (io.reviewEio && path.includes('/block-review/') && path.endsWith('.json')) fault()
+    if (
+      io.recordReadEio &&
+      path.includes('/.dsh/work-checkpoints/') &&
+      /\/\d+\.json$/u.test(path)
+    ) {
+      fault()
+    }
     return (actual.readFileSync as unknown as (...values: unknown[]) => unknown)(...args)
   }) as unknown as typeof actual.readFileSync
   return { ...actual, readFileSync: guarded }
@@ -53,11 +62,18 @@ vi.mock('node:fs/promises', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs/promises')>()
   const guarded = (async (from: unknown, to: unknown) => {
     const target = String(to).replaceAll('\\', '/')
+    if (io.restoreBusy > 0 && String(from).replaceAll('\\', '/').includes('.restore.')) {
+      io.restoreBusy -= 1
+      const error = new Error('EBUSY: resource busy') as NodeJS.ErrnoException
+      error.code = 'EBUSY'
+      throw error
+    }
     // Fail only the final publish rename, not the staged write before it.
     if (
       io.renameBusy > 0 &&
       target.includes('/.dsh/work-checkpoints/') &&
-      !target.endsWith('.staged')
+      !target.endsWith('.staged') &&
+      !target.endsWith('.rollback')
     ) {
       io.renameBusy -= 1
       const error = new Error('EBUSY: resource busy') as NodeJS.ErrnoException
@@ -68,7 +84,8 @@ vi.mock('node:fs/promises', async (importOriginal) => {
     if (
       hook !== undefined &&
       target.includes('/.dsh/work-checkpoints/') &&
-      !target.endsWith('.staged')
+      !target.endsWith('.staged') &&
+      !target.endsWith('.rollback')
     ) {
       io.duringFinalRename = undefined
       hook()
@@ -95,7 +112,9 @@ vi.mock('node:fs/promises', async (importOriginal) => {
 afterEach(() => {
   io.ledgerEio = false
   io.reviewEio = false
+  io.recordReadEio = false
   io.renameBusy = 0
+  io.restoreBusy = 0
   io.duringStagedCheckpoint = undefined
   io.duringFinalRename = undefined
 })
@@ -903,6 +922,75 @@ describe('decision evidence integrity', () => {
     ).rejects.toThrow(/answered again/u)
     // The first successful same-turn record survives the rolled-back repeat.
     expect(readFileSync(recordPath, 'utf8')).toBe(previous)
+  })
+
+  it('aborts before replacing the record when the predecessor read fails', async () => {
+    const harness = createHarness()
+    await harness.flush()
+    const goal = setGoal(harness, { activation: 'disarmed' })
+    turnStart(harness, 1)
+    goalMessage(harness, goal, 1)
+    const first = await harness.executeCheckpoint(planWith([]), { turn: 1 })
+    expect(first.text).toContain('decisions: 0')
+    const sessionKey = createHash('sha256').update(String(harness.session.id)).digest('hex')
+    const recordPath = join(
+      harness.workspace,
+      '.dsh',
+      'work-checkpoints',
+      sessionKey.slice(0, 16),
+      '1.json',
+    )
+    const previous = readFileSync(recordPath, 'utf8')
+    const callId = askCall(harness, ASK, {
+      answers: [{ id: DECISION_ID, selected: [DEFAULT_LABEL] }],
+    })
+    io.recordReadEio = true
+    await expect(
+      harness.executeCheckpoint(planWith([decision(callId)]), { turn: 1 }),
+    ).rejects.toThrow(/could not read the previous record/u)
+    io.recordReadEio = false
+    expect(readFileSync(recordPath, 'utf8')).toBe(previous)
+  })
+
+  it('keeps the rollback copy when the restore fails and recovers on retry', async () => {
+    const harness = createHarness()
+    await harness.flush()
+    const goal = setGoal(harness, { activation: 'disarmed' })
+    turnStart(harness, 1)
+    goalMessage(harness, goal, 1)
+    const first = await harness.executeCheckpoint(planWith([]), { turn: 1 })
+    expect(first.text).toContain('decisions: 0')
+    const sessionKey = createHash('sha256').update(String(harness.session.id)).digest('hex')
+    const recordPath = join(
+      harness.workspace,
+      '.dsh',
+      'work-checkpoints',
+      sessionKey.slice(0, 16),
+      '1.json',
+    )
+    const previous = readFileSync(recordPath, 'utf8')
+    const callId = askCall(harness, ASK, {
+      answers: [{ id: DECISION_ID, selected: [DEFAULT_LABEL] }],
+    })
+    io.duringFinalRename = () => {
+      lateAnswer(
+        harness,
+        callId,
+        JSON.stringify({ answers: [{ id: DECISION_ID, selected: ['Use the session context'] }] }),
+      )
+    }
+    io.restoreBusy = 1
+    await expect(
+      harness.executeCheckpoint(planWith([decision(callId)]), { turn: 1 }),
+    ).rejects.toThrow(/answered again/u)
+    const rollbackPath = `${recordPath}.rollback`
+    expect(existsSync(rollbackPath)).toBe(true)
+    const copy = JSON.parse(readFileSync(rollbackPath, 'utf8')) as { record?: unknown }
+    expect(copy.record).toBe(previous)
+    // The next call recovers the predecessor before its own publish.
+    const retry = await harness.executeCheckpoint(planWith([]), { turn: 1 })
+    expect(retry.text).toContain('decisions: 0')
+    expect(existsSync(rollbackPath)).toBe(false)
   })
 
   it('clears a skipped batch question after its confirmed re-ask', async () => {

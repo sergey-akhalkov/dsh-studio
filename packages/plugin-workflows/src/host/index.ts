@@ -10120,6 +10120,7 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
         const replyEvidence = ((): {
           checkpointOrder?: number
           lastDirectMessageSeq?: number
+          pendingAsks?: readonly string[]
           replies: Array<{ askCallId: string; order: number; questionIds: readonly string[] }>
         } => {
           let continuity:
@@ -10146,6 +10147,8 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
           // The question ids from the sent ask, so a reply that skips a sibling
           // still proves the full question set the close must cover.
           const askQuestionIdsByCall = new Map<string, readonly string[]>()
+          /** Asks whose timed result is still pending; a later reply settles one. */
+          const pendingAskCalls = new Set<string>()
           const replies: Array<{
             askCallId: string
             order: number
@@ -10163,8 +10166,11 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
           let checkpointOrder: number | undefined
           let lastDirectMessageSeq: number | undefined
           /** The plan named by the last successful checkpoint call in this scan. */
-          let lastPlan: { action?: string; id?: string } | undefined
-          const checkpointPlanCalls = new Map<string, { action?: string; id?: string }>()
+          let lastPlan: { action?: string; id?: string; outcome?: string } | undefined
+          const checkpointPlanCalls = new Map<
+            string,
+            { action?: string; id?: string; outcome?: string }
+          >()
           /** The text blocks of one message content array. */
           const textOf = (content: unknown): string =>
             Array.isArray(content)
@@ -10197,6 +10203,26 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
                     : undefined,
                 )
                 .filter((entry): entry is string => typeof entry === 'string')
+            } catch {
+              return undefined
+            }
+          }
+          /** The questions one answer batch actually answered (a skip has no choice). */
+          const selectedIdsOf = (text: string): string[] | undefined => {
+            try {
+              const value: unknown = JSON.parse(text)
+              if (!isRecord(value) || !Array.isArray((value as { answers?: unknown }).answers)) {
+                return undefined
+              }
+              return (value as { answers: unknown[] }).answers
+                .filter(
+                  (entry): entry is { id: string; selected?: unknown[]; custom?: unknown } =>
+                    isRecord(entry) &&
+                    typeof entry.id === 'string' &&
+                    ((Array.isArray(entry.selected) && entry.selected.length > 0) ||
+                      (typeof entry.custom === 'string' && entry.custom.trim() !== '')),
+                )
+                .map((entry) => entry.id)
             } catch {
               return undefined
             }
@@ -10269,10 +10295,12 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
                     const action =
                       typeof raw.bottleneck.action === 'string' ? raw.bottleneck.action : undefined
                     const id = typeof raw.bottleneck.id === 'string' ? raw.bottleneck.id : undefined
+                    const outcome = typeof raw.outcome === 'string' ? raw.outcome : undefined
                     if (action !== undefined || id !== undefined) {
                       checkpointPlanCalls.set(callId, {
                         ...(action === undefined ? {} : { action }),
                         ...(id === undefined ? {} : { id }),
+                        ...(outcome === undefined ? {} : { outcome }),
                       })
                     }
                   }
@@ -10293,7 +10321,10 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
               const callId = String(event.data?.message?.toolCallId)
               if (event.data?.message?.isError !== true && checkpointCalls.has(callId)) {
                 checkpointOrder = index
-                lastPlan = checkpointPlanCalls.get(callId) ?? lastPlan
+                const plan = checkpointPlanCalls.get(callId)
+                // A done plan has no live dependency; it must not inherit the
+                // previous plan's user_decision bottleneck.
+                lastPlan = plan?.outcome === 'done' ? undefined : (plan ?? lastPlan)
                 const digest = /Decision digest ([a-f0-9]{64})/u.exec(
                   textOf(event.data?.message?.content),
                 )?.[1]
@@ -10310,13 +10341,16 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
               if (event.data?.message?.isError === true || !askCalls.has(callId)) continue
               const answered = answerIdsOf(textOf(event.data?.message?.content))
               if (answered !== undefined) {
+                pendingAskCalls.delete(callId)
                 replies.push({
                   askCallId: callId,
                   order: index,
                   questionIds: askQuestionIdsByCall.get(callId) ?? answered,
-                  answeredIds: answered,
+                  answeredIds: selectedIdsOf(textOf(event.data?.message?.content)) ?? [],
                   turn,
                 })
+              } else if (/pending/iu.test(textOf(event.data?.message?.content))) {
+                pendingAskCalls.add(callId)
               }
               continue
             }
@@ -10330,6 +10364,7 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
             }
             if (index < start) continue
             if (source?.kind !== 'user-question-reply' || source.callId === undefined) continue
+            pendingAskCalls.delete(source.callId)
             // The reply carries its own answer batch: its question ids prove
             // which questions it actually answered.
             replies.push({
@@ -10344,7 +10379,7 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
                 ) ??
                 [],
               answeredIds:
-                answerIdsOf(
+                selectedIdsOf(
                   typeof event.data?.text === 'string'
                     ? event.data.text
                     : textOf(event.data?.content),
@@ -10502,6 +10537,7 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
           return {
             ...(checkpointOrder === undefined ? {} : { checkpointOrder }),
             ...(lastDirectMessageSeq === undefined ? {} : { lastDirectMessageSeq }),
+            ...(pendingAskCalls.size === 0 ? {} : { pendingAsks: [...pendingAskCalls] }),
             replies: replies
               .map((reply) => {
                 // A direct message revokes only the answered questions; skipped
@@ -10592,6 +10628,9 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
             ).values(),
           ].flatMap((lanes) => [...lanes.values()]),
           questionReplies: replyEvidence.replies,
+          ...(replyEvidence.pendingAsks === undefined
+            ? {}
+            : { pendingAsks: replyEvidence.pendingAsks }),
           ...(replyEvidence.checkpointOrder === undefined
             ? {}
             : { checkpointOrder: replyEvidence.checkpointOrder }),

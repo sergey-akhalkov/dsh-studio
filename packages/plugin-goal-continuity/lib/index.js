@@ -1322,8 +1322,13 @@ function reserveDecisionGuard(ctx, agent, workspace, goalId, entry) {
                 return undefined;
             // A still-usable, unrecorded reply is amended in a checkpoint, not re-asked;
             // a skipped question records no choice, so its exact hold may be re-asked.
+            // The recorded state is per requested question: a re-ask may follow only
+            // when every question it names is already recorded; a live, unamended
+            // answer keeps its first-amendment requirement.
+            const requestedIds = entry.questionIds ?? askQuestionIdsForCall(agent, prior.askCallId);
             const recorded = observation !== undefined &&
-                askQuestionIdsForCall(agent, prior.askCallId).some((id) => checkpointCoversAnswer(agent, workspace, prior.askCallId, id, observation.index));
+                requestedIds.length > 0 &&
+                requestedIds.every((id) => checkpointCoversAnswer(agent, workspace, prior.askCallId, id, observation.index));
             if (!recorded && !journalFinal && !skippedRight)
                 return undefined;
             reaskPrior = prior.askCallId;
@@ -6094,6 +6099,10 @@ function recordAcceptedAmendments(workspace, sessionId, goalId, agent, decisions
         const captured = answers.get(decision.askCallId);
         if (captured === undefined)
             continue;
+        // The answer must precede the checkpoint call that registers it; an answer
+        // that arrives afterwards is not this call's acceptance.
+        if (captured.seq >= callSeq)
+            return false;
         const questionKey = decisionIdentity(decision.id);
         const entry = {
             goalId,
@@ -7161,14 +7170,63 @@ function installCheckpointTool(ctx, stateFor, config, effectiveDefaultOnPending)
             // Stage the plan, commit the accepted-answer journal, then rename the plan
             // into place: a refused journal leaves the previous successful record.
             const stagedPath = `${path}.staged`;
+            const rollbackPath = `${path}.rollback`;
+            // A predecessor preserved by a failed revert is restored before this call
+            // starts; only the rejected call's own plan triggers the recovery.
+            try {
+                const pending = JSON.parse(readFileSync(rollbackPath, 'utf8'));
+                if (!isRecord(pending) ||
+                    pending.version !== 1 ||
+                    typeof pending.rejectedCallId !== 'string') {
+                    throw new Error('malformed rollback copy');
+                }
+                let currentCallId;
+                try {
+                    const current = JSON.parse(readFileSync(path, 'utf8'));
+                    currentCallId =
+                        isRecord(current) && typeof current.callId === 'string' ? current.callId : undefined;
+                }
+                catch (error) {
+                    if (error.code !== 'ENOENT')
+                        throw error;
+                }
+                if (currentCallId === pending.rejectedCallId) {
+                    const restorePath = `${path}.recover.${randomUUID()}.tmp`;
+                    if (typeof pending.record === 'string') {
+                        await writeFile(restorePath, pending.record, 'utf8');
+                        await rename(restorePath, path);
+                    }
+                    else {
+                        await unlink(path);
+                    }
+                }
+                await unlink(rollbackPath);
+            }
+            catch (error) {
+                if (error.code !== 'ENOENT') {
+                    throw new Error(`work_checkpoint ${id} could not recover the previous record at ${display}; no checkpoint was written, retry`);
+                }
+            }
             // Capture the previous same-turn record before the staged publish replaces
-            // it, so a rolled-back final publish can restore it atomically.
+            // it, so a rolled-back final publish can restore it atomically. Only an
+            // absent record is "no predecessor"; any other read error aborts before
+            // the file is replaced.
             let previousRecord;
             try {
                 previousRecord = readFileSync(path, 'utf8');
             }
-            catch {
+            catch (error) {
+                if (error.code !== 'ENOENT') {
+                    throw new Error(`work_checkpoint ${id} could not read the previous record at ${display}; no checkpoint was written, retry`);
+                }
                 previousRecord = undefined;
+            }
+            if (!(await writeRecord(rollbackPath, {
+                version: 1,
+                rejectedCallId: callId,
+                record: previousRecord ?? null,
+            }))) {
+                throw new Error(`work_checkpoint ${id} could not preserve the previous record at ${display}; no checkpoint was written, retry`);
             }
             const written = await writeRecord(stagedPath, {
                 version: 2,
@@ -7214,7 +7272,16 @@ function installCheckpointTool(ctx, stateFor, config, effectiveDefaultOnPending)
                 session: storedText(agent.session.id, workspace),
             });
             let published = written;
+            const dropRollbackCopy = async () => {
+                try {
+                    await unlink(rollbackPath);
+                }
+                catch {
+                    // The rollback copy was already absent or unreadable.
+                }
+            };
             if (!written && authenticated.length > 0) {
+                await dropRollbackCopy();
                 // A decision is authenticated only by a persisted receipt; an unwritten
                 // amendment must fail the tool call so the close gate cannot count it.
                 throw new Error(`work_checkpoint ${id} could not write its local record at ${display}; no decision was recorded, retry the checkpoint`);
@@ -7232,6 +7299,7 @@ function installCheckpointTool(ctx, stateFor, config, effectiveDefaultOnPending)
                     catch {
                         // The staged file was already absent.
                     }
+                    await dropRollbackCopy();
                     throw new Error(`work_checkpoint ${id} was answered again while it was being written at ${display}; no decision was recorded, retry the checkpoint with the new answer`);
                 }
             }
@@ -7246,6 +7314,7 @@ function installCheckpointTool(ctx, stateFor, config, effectiveDefaultOnPending)
                 catch {
                     // The staged file was already absent.
                 }
+                await dropRollbackCopy();
                 throw new Error(`work_checkpoint ${id} could not persist its accepted amendment at ${display}; retry the checkpoint`);
             }
             if (written) {
@@ -7260,6 +7329,7 @@ function installCheckpointTool(ctx, stateFor, config, effectiveDefaultOnPending)
                         // The staged file was already absent.
                     }
                     published = false;
+                    await dropRollbackCopy();
                     // A plan without decisions still reports the failed write; any
                     // authenticated decision must fail when its plan did not land.
                     if (authenticated.length > 0) {
@@ -7276,13 +7346,15 @@ function installCheckpointTool(ctx, stateFor, config, effectiveDefaultOnPending)
                         current.seq !== captured.seq ||
                         current.digest !== captured.digest) {
                         // Restore the previous confirmed record; only a rollback with no
-                        // predecessor deletes the turn file.
+                        // predecessor deletes the turn file. A failed restore keeps the
+                        // rollback copy for the next call's recovery and holds the close.
                         if (previousRecord === undefined) {
                             try {
                                 await unlink(path);
+                                await dropRollbackCopy();
                             }
                             catch {
-                                // The record was already absent.
+                                // The copy remains for the next retry.
                             }
                         }
                         else {
@@ -7290,6 +7362,7 @@ function installCheckpointTool(ctx, stateFor, config, effectiveDefaultOnPending)
                             try {
                                 await writeFile(restorePath, previousRecord, 'utf8');
                                 await rename(restorePath, path);
+                                await dropRollbackCopy();
                             }
                             catch {
                                 try {
@@ -7298,12 +7371,15 @@ function installCheckpointTool(ctx, stateFor, config, effectiveDefaultOnPending)
                                 catch {
                                     // The restore temporary was already absent.
                                 }
+                                // The rollback copy remains; the next call recovers it.
                             }
                         }
                         throw new Error(`work_checkpoint ${id} was answered again during its final publish at ${display}; no decision was recorded, retry the checkpoint with the new answer`);
                     }
                 }
             }
+            if (published)
+                await dropRollbackCopy();
             const bottleneck = input.bottleneck === undefined
                 ? 'none'
                 : `${storedText(input.bottleneck.id, workspace, MAX_CHECKPOINT_PATH_CHARS)} (${input.bottleneck.action})`;
@@ -10890,7 +10966,10 @@ export function apply(ctx, config) {
             const answerEvent = events[index];
             if (answerEvent !== undefined) {
                 const beforeEvent = before === Infinity ? undefined : events[before];
-                if (acceptedAmendmentFor(agent, workspace, agent.session.id, callId, id, eventSequenceOf(answerEvent, index), beforeEvent === undefined ? undefined : eventSequenceOf(beforeEvent, before))) {
+                if (
+                // The whole-journal state is checked before any single row is used.
+                !journalUnreadable &&
+                    acceptedAmendmentFor(agent, workspace, agent.session.id, callId, id, eventSequenceOf(answerEvent, index), beforeEvent === undefined ? undefined : eventSequenceOf(beforeEvent, before))) {
                     return true;
                 }
             }
@@ -11241,11 +11320,16 @@ export function apply(ctx, config) {
                     continue;
                 try {
                     const input = parseCheckpointInput(JSON.parse(event.data.arguments));
-                    latest = {
-                        ...(input.bottleneck === undefined
+                    // A done plan has no live dependency; it must not inherit the previous
+                    // plan's user_decision bottleneck.
+                    latest =
+                        input.outcome === 'done'
                             ? {}
-                            : { action: input.bottleneck.action, bottleneckId: input.bottleneck.id }),
-                    };
+                            : {
+                                ...(input.bottleneck === undefined
+                                    ? {}
+                                    : { action: input.bottleneck.action, bottleneckId: input.bottleneck.id }),
+                            };
                 }
                 catch {
                     // An unreadable plan proves no dependency.

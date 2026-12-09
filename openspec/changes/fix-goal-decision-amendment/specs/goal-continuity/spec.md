@@ -86,6 +86,21 @@ The `work_checkpoint` tool SHALL merge a trusted host assumption for a pending a
 - **WHEN** the same turn already saved a confirmed checkpoint and a repeat publish rolls back after the answer changes
 - **THEN** the previous confirmed record is restored atomically; only a rollback with no predecessor leaves no record
 
+#### Scenario: A failed predecessor read aborts
+
+- **WHEN** reading the previous record fails for any reason other than absence
+- **THEN** the checkpoint is not written or published, and the failure names the retry remedy
+
+#### Scenario: A failed restore keeps the rollback copy
+
+- **WHEN** the rollback restore itself fails
+- **THEN** the predecessor stays in the rollback copy, the rejected plan is not treated as confirmed, and the next call recovers the predecessor before publishing; the close holds meanwhile
+
+#### Scenario: An answer after the call registration is not accepted
+
+- **WHEN** the observed answer sequence is not before the checkpoint call sequence
+- **THEN** no journal row is written, the call fails with the retry remedy, and the close is not released
+
 #### Scenario: A failed independent publish keeps the dependency
 
 - **WHEN** a dependent plan stands and a later independent plan fails its final publish without an authenticated decision

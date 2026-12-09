@@ -1276,7 +1276,7 @@ describe('retro fresh checkpoint', () => {
     await host.emit('agent/turn-stopping', { agent: host.agent, turn: 2 })
     expect(host.steers.length).toBeGreaterThan(0)
     const steerText = JSON.stringify(host.steers)
-    expect(steerText).toContain('authenticated amendment')
+    expect(steerText).toMatch(/authenticated amendment|question is still pending/u)
     const settled = await runs.readAuthenticatedRun(workspace, retro?.id ?? '', auth)
     expect(settled?.status).toBe('running')
   })

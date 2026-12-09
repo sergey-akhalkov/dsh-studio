@@ -326,6 +326,8 @@ export declare function checkpointCloseIssue(input: {
     }[];
     /** Event order of the latest successful checkpoint result, for reply ordering. */
     readonly checkpointOrder?: number;
+    /** Timed asks of the current goal whose result is still pending. */
+    readonly pendingAsks?: readonly string[];
     /** The effective assumption policy; absent means unknown, so an assumption is not eligible. */
     readonly defaultOnPending?: boolean;
     /**

@@ -8464,6 +8464,8 @@ export function apply(ctx, config = {}) {
                 // The question ids from the sent ask, so a reply that skips a sibling
                 // still proves the full question set the close must cover.
                 const askQuestionIdsByCall = new Map();
+                /** Asks whose timed result is still pending; a later reply settles one. */
+                const pendingAskCalls = new Set();
                 const replies = [];
                 /** The last successful checkpoint in each turn: its call and optional digest. */
                 const lastCheckpointByTurn = new Map();
@@ -8498,6 +8500,24 @@ export function apply(ctx, config = {}) {
                             ? entry.id
                             : undefined)
                             .filter((entry) => typeof entry === 'string');
+                    }
+                    catch {
+                        return undefined;
+                    }
+                };
+                /** The questions one answer batch actually answered (a skip has no choice). */
+                const selectedIdsOf = (text) => {
+                    try {
+                        const value = JSON.parse(text);
+                        if (!isRecord(value) || !Array.isArray(value.answers)) {
+                            return undefined;
+                        }
+                        return value.answers
+                            .filter((entry) => isRecord(entry) &&
+                            typeof entry.id === 'string' &&
+                            ((Array.isArray(entry.selected) && entry.selected.length > 0) ||
+                                (typeof entry.custom === 'string' && entry.custom.trim() !== '')))
+                            .map((entry) => entry.id);
                     }
                     catch {
                         return undefined;
@@ -8550,10 +8570,12 @@ export function apply(ctx, config = {}) {
                                 if (isRecord(raw) && isRecord(raw.bottleneck)) {
                                     const action = typeof raw.bottleneck.action === 'string' ? raw.bottleneck.action : undefined;
                                     const id = typeof raw.bottleneck.id === 'string' ? raw.bottleneck.id : undefined;
+                                    const outcome = typeof raw.outcome === 'string' ? raw.outcome : undefined;
                                     if (action !== undefined || id !== undefined) {
                                         checkpointPlanCalls.set(callId, {
                                             ...(action === undefined ? {} : { action }),
                                             ...(id === undefined ? {} : { id }),
+                                            ...(outcome === undefined ? {} : { outcome }),
                                         });
                                     }
                                 }
@@ -8576,7 +8598,10 @@ export function apply(ctx, config = {}) {
                         const callId = String(event.data?.message?.toolCallId);
                         if (event.data?.message?.isError !== true && checkpointCalls.has(callId)) {
                             checkpointOrder = index;
-                            lastPlan = checkpointPlanCalls.get(callId) ?? lastPlan;
+                            const plan = checkpointPlanCalls.get(callId);
+                            // A done plan has no live dependency; it must not inherit the
+                            // previous plan's user_decision bottleneck.
+                            lastPlan = plan?.outcome === 'done' ? undefined : (plan ?? lastPlan);
                             const digest = /Decision digest ([a-f0-9]{64})/u.exec(textOf(event.data?.message?.content))?.[1];
                             // Replace the whole entry: a later call without a digest must not
                             // inherit the previous call's digest.
@@ -8593,13 +8618,17 @@ export function apply(ctx, config = {}) {
                             continue;
                         const answered = answerIdsOf(textOf(event.data?.message?.content));
                         if (answered !== undefined) {
+                            pendingAskCalls.delete(callId);
                             replies.push({
                                 askCallId: callId,
                                 order: index,
                                 questionIds: askQuestionIdsByCall.get(callId) ?? answered,
-                                answeredIds: answered,
+                                answeredIds: selectedIdsOf(textOf(event.data?.message?.content)) ?? [],
                                 turn,
                             });
+                        }
+                        else if (/pending/iu.test(textOf(event.data?.message?.content))) {
+                            pendingAskCalls.add(callId);
                         }
                         continue;
                     }
@@ -8616,6 +8645,7 @@ export function apply(ctx, config = {}) {
                         continue;
                     if (source?.kind !== 'user-question-reply' || source.callId === undefined)
                         continue;
+                    pendingAskCalls.delete(source.callId);
                     // The reply carries its own answer batch: its question ids prove
                     // which questions it actually answered.
                     replies.push({
@@ -8626,7 +8656,7 @@ export function apply(ctx, config = {}) {
                                 ? event.data.text
                                 : textOf(event.data?.content)) ??
                             [],
-                        answeredIds: answerIdsOf(typeof event.data?.text === 'string'
+                        answeredIds: selectedIdsOf(typeof event.data?.text === 'string'
                             ? event.data.text
                             : textOf(event.data?.content)) ?? [],
                         turn,
@@ -8760,6 +8790,7 @@ export function apply(ctx, config = {}) {
                 return {
                     ...(checkpointOrder === undefined ? {} : { checkpointOrder }),
                     ...(lastDirectMessageSeq === undefined ? {} : { lastDirectMessageSeq }),
+                    ...(pendingAskCalls.size === 0 ? {} : { pendingAsks: [...pendingAskCalls] }),
                     replies: replies
                         .map((reply) => {
                         // A direct message revokes only the answered questions; skipped
@@ -8824,6 +8855,9 @@ export function apply(ctx, config = {}) {
                     ...(laneAssignments.get(sessionId) ?? new Map()).values(),
                 ].flatMap((lanes) => [...lanes.values()]),
                 questionReplies: replyEvidence.replies,
+                ...(replyEvidence.pendingAsks === undefined
+                    ? {}
+                    : { pendingAsks: replyEvidence.pendingAsks }),
                 ...(replyEvidence.checkpointOrder === undefined
                     ? {}
                     : { checkpointOrder: replyEvidence.checkpointOrder }),

@@ -442,6 +442,21 @@ the close until an amended checkpoint.
 - **WHEN** the sent ask named two questions and the reply answered only one, even if a checkpoint records that answer
 - **THEN** the close keeps the unanswered question open and does not release the dependent lane
 
+#### Scenario: A pending ask blocks the close
+
+- **WHEN** a timed ask of the current goal is still pending and a checkpoint requests the close
+- **THEN** the close refuses until the question is answered or an amended checkpoint records it
+
+#### Scenario: A done plan has no live dependency
+
+- **WHEN** the latest confirmed checkpoint declares `done`
+- **THEN** the close does not inherit the previous plan's `user_decision` dependency
+
+#### Scenario: Only selected questions are answered
+
+- **WHEN** a reply carries an empty selection for a sibling
+- **THEN** that sibling is not counted as answered, and its hold stays until a confirmed answer
+
 #### Scenario: A revoked answer with no live dependency closes
 
 - **WHEN** a direct message revokes an answer and the last plan no longer names its question
