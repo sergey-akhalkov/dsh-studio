@@ -4603,13 +4603,17 @@ describe('cached inventory and focused reads', { timeout: 240_000 }, () => {
       expect(sizes.sizes.some((entry) => samePathList([entry.path], nested))).toBe(false)
       expect(opensOf(nested)).toBe(0)
       // The display snapshot still carries the old row; the prunable record from
-      // the identity check keeps it out of the list.
-      armed = false
-      expect(
+      // the identity check keeps it out of the list. The rescan may read the
+      // identity in the background, so wait for it while the listing stays armed.
+      const listedNested = async (): Promise<boolean> =>
         (await list({ workspace: id as string })).worktrees.some((row) =>
           samePathList([row.path], nested),
-        ),
-      ).toBe(false)
+        )
+      for (let attempt = 0; attempt < 250 && (await listedNested()); attempt += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      }
+      armed = false
+      expect(await listedNested()).toBe(false)
     } finally {
       host.dispose()
     }
