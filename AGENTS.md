@@ -45,8 +45,7 @@ pnpm validate:repo
 pnpm dogfood                 # Windows: verify install.ps1 against a copy of the live desktop profile
 ```
 
-An intermediate commit and a plugin-only handoff run the narrow checks; one full `pnpm check` is the release gate. A configured foreground command outranks. `.github/workflows/validate.yml` runs on a push to `main`, a PR, or
-dispatch; a lane branch without a PR runs no CI, so its local checks are authoritative.
+An intermediate commit and a plugin-only handoff run the narrow checks; one full `pnpm check` is the release gate.
 **Never build while a live review runs**: the dev host reloads the rebuilt plugin, interrupts its
 runs (`host process ended`), and drops the review gate. Batch fixes, build once, then review, and
 resume interrupted runs after any reload.
@@ -211,19 +210,21 @@ local reproduction: [docs/contributing.md](docs/contributing.md#ci-gate-what-blo
   Desktop one, so verify there; never restart or reload that host from a session.
 - **UI follows the house palette**: copy the nearest shipped control's tokens, sizes, and fonts; invent none.
 - **Do not combine** the setup bundle with an individual plugin bundle for the same plugin.
+- **Concurrent sessions are normal.** Another session may hold uncommitted changes or add changes
+  while you work: never stash, revert, or commit them; keep your own work on a branch/worktree and
+  continue your lane. A concurrent write can discard a live review - rerun it; do not stop or ask.
 
 ## 12. Where to look
 
-| Need                                    | File                                                                                           |
-| --------------------------------------- | ---------------------------------------------------------------------------------------------- |
-| Add/change a plugin, Client slots, HMR  | [docs/plugins.md](docs/plugins.md), `packages/plugin-rust/**` (package shape)                  |
-| Setup patch/manifest/vendor generation  | [docs/setup-composition.md](docs/setup-composition.md), `scripts/lib/generate.ts`              |
-| Installer, manual install, dogfood      | [docs/install.md](docs/install.md), `install.ps1`, `scripts/dogfood.ts`                        |
-| Release, Pages, version accumulation    | [docs/releasing.md](docs/releasing.md), `.github/workflows/release.yml`                        |
-| Requirements, history, owner follow-ups | `openspec/specs/*/spec.md`, [docs/openspec-status.md](docs/openspec-status.md)                 |
-| Reviews, Codex fork                     | [docs/workflows.md](docs/workflows.md), [docs/codex-subagent.md](docs/codex-subagent.md)       |
-| Validation assertions                   | `scripts/validate-repo.ts`, `scripts/validate-composition.ts`, `scripts/validate-installer.ts` |
-| DSH API types                           | `node_modules/@deepseek-ai/cordis`, `node_modules/@deepseek-ai/dsh-client-ui-*`                |
+| Need                                    | File                                                                                     |
+| --------------------------------------- | ---------------------------------------------------------------------------------------- |
+| Add/change a plugin, Client slots, HMR  | [docs/plugins.md](docs/plugins.md), `packages/plugin-rust/**` (package shape)            |
+| Setup patch/manifest/vendor generation  | [docs/setup-composition.md](docs/setup-composition.md), `scripts/lib/generate.ts`        |
+| Installer, manual install, dogfood      | [docs/install.md](docs/install.md), `install.ps1`, `scripts/dogfood.ts`                  |
+| Release, Pages, version accumulation    | [docs/releasing.md](docs/releasing.md), `.github/workflows/release.yml`                  |
+| Requirements, history, owner follow-ups | `openspec/specs/*/spec.md`, [docs/openspec-status.md](docs/openspec-status.md)           |
+| Reviews, Codex fork                     | [docs/workflows.md](docs/workflows.md), [docs/codex-subagent.md](docs/codex-subagent.md) |
+| DSH API types                           | `node_modules/@deepseek-ai/cordis`, `node_modules/@deepseek-ai/dsh-client-ui-*`          |
 
 Troubleshooting and reference table:
 [docs/contributing.md](docs/contributing.md#troubleshooting).
