@@ -782,6 +782,39 @@ describe('decision evidence integrity', () => {
     expect(countCalls(harness, 'resume')).toBe(1)
   })
 
+  it('keeps the hold when a successful plan next quotes the failed-publish wording', async () => {
+    const harness = createHarness()
+    await harness.flush()
+    const goal = setGoal(harness, { activation: 'disarmed' })
+    turnStart(harness, 1)
+    goalMessage(harness, goal, 1)
+    const checkpoint = await harness.executeCheckpoint(
+      {
+        ...planWith([]),
+        next: 'Investigate why the checkpoint could not write its local record',
+      },
+      { turn: 1 },
+    )
+    expect(checkpoint.text).toContain('recorded')
+    const callId = askCall(harness, ASK, {
+      answers: [{ id: DECISION_ID, selected: [DEFAULT_LABEL] }],
+    })
+    turnEnd(harness, COMPLETED, 1)
+    harness.emitStatus('idle')
+    await harness.flush()
+    expect(withholding(harness)).toMatchObject({ reason: 'user_decision', subject: callId })
+    turnStart(harness, 2)
+    goalMessage(harness, goal, 2)
+    directMessage(harness)
+    turnEnd(harness, COMPLETED, 2)
+    harness.emitStatus('idle')
+    await harness.flush()
+    // The phrase is model text in `next`, not the service's failed-publish
+    // header: the successful plan still depends on the revoked answer.
+    expect(countCalls(harness, 'resume')).toBe(0)
+    expect(withholding(harness)).toMatchObject({ reason: 'user_decision' })
+  })
+
   it('treats a damaged journal row as unreadable and refuses the replay', async () => {
     const { harness, goal, callId } = await openAnswer()
     turnStart(harness, 2)

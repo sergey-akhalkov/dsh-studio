@@ -3654,11 +3654,12 @@ function shellOutcomeOf(result: {
 const CHECKPOINT_TOOL = 'work_checkpoint'
 
 /**
- * A non-error checkpoint result that still reports its record never landed. The
- * call keeps the previous receipt, so it must not replace the last plan.
+ * The exact service header of a non-error checkpoint result whose record never
+ * landed. Never match the phrase anywhere: the model-supplied `next` text is
+ * echoed in the same result and must not impersonate the failed-publish marker.
  */
 const FAILED_CHECKPOINT_RESULT =
-  /could not write its (?:local|final) record|No decision digest: the record did not land/u
+  /^Work checkpoint \S+ could not write its (?:local|final) record at /u
 
 /** Tool whose successful result is a user answer, not a turn-closing event. */
 const ASK_USER_QUESTION_TOOL = 'ask_user_question'
@@ -9727,15 +9728,37 @@ function installCheckpointTool(
           // as a confirmed result or as the saved predecessor. A rejected publish
           // or an absent record restores the predecessor; any other readable
           // record is protected while the copy is the only confirmed predecessor.
+          const predecessorBytes = typeof pending.record === 'string' ? pending.record : undefined
           const savedPredecessor =
-            typeof pending.record === 'string' &&
+            predecessorBytes !== undefined &&
             currentRead.status === 'ok' &&
-            currentRead.text === pending.record
-          if (!confirmed && !savedPredecessor) {
+            currentRead.text === predecessorBytes
+          // A digest never covers the stored plan fields (lanes), so a record that
+          // claims the saved predecessor's call id is accepted only on exact byte
+          // equality: any mismatch restores the saved bytes before it is trusted.
+          const predecessorCallId = (() => {
+            if (predecessorBytes === undefined) return undefined
+            try {
+              const value: unknown = JSON.parse(predecessorBytes)
+              return isRecord(value) && typeof value.callId === 'string' ? value.callId : undefined
+            } catch {
+              return undefined
+            }
+          })()
+          const damagedPredecessor =
+            predecessorCallId !== undefined &&
+            currentCallId === predecessorCallId &&
+            currentRead.status === 'ok' &&
+            currentRead.text !== predecessorBytes
+          if (damagedPredecessor) {
+            const restorePath = `${recordPath}.recover.${randomUUID()}.tmp`
+            await writeFile(restorePath, predecessorBytes as string, 'utf8')
+            await rename(restorePath, recordPath)
+          } else if (!confirmed && !savedPredecessor) {
             if (rejectedCurrent || currentRead.status === 'absent') {
-              if (typeof pending.record === 'string') {
+              if (predecessorBytes !== undefined) {
                 const restorePath = `${recordPath}.recover.${randomUUID()}.tmp`
-                await writeFile(restorePath, pending.record, 'utf8')
+                await writeFile(restorePath, predecessorBytes, 'utf8')
                 await rename(restorePath, recordPath)
               } else {
                 try {
@@ -9744,7 +9767,7 @@ function installCheckpointTool(
                   if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
                 }
               }
-            } else if (typeof pending.record === 'string') {
+            } else if (predecessorBytes !== undefined) {
               throw new Error('unidentified current checkpoint record')
             }
           }
@@ -9752,7 +9775,7 @@ function installCheckpointTool(
           // rename or receipt; restore the confirmed bytes before any reader
           // compares them. A record that is itself a landed publish keeps its
           // own journal.
-          const publishLanded = confirmed && !savedPredecessor
+          const publishLanded = confirmed && !savedPredecessor && !damagedPredecessor
           if (!publishLanded && pending.journal !== undefined) {
             await restoreAmendmentJournal(
               workspace,
@@ -10296,9 +10319,9 @@ function installCheckpointTool(
           }
         }
       }
-      // Anchor the close's freshness to a plan that actually landed: a rejected
-      // or failed amendment must not make a stale checkpoint look fresh.
-      if (published) state.checkpointStep = state.steps
+      // A normally completed call counts for the close, including the warned
+      // write-failure result; a refused amendment exits before this point.
+      state.checkpointStep = state.steps
       const output: CheckpointOutput = { text: bound(text, MAX_CHECKPOINT_SUMMARY_CHARS) }
       return output
     },

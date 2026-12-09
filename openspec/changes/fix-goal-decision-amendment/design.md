@@ -69,7 +69,9 @@ fails the call retryably, and so does a readable record that is neither the conf
 the saved predecessor while the copy carries the only confirmed predecessor. The copy is deleted
 only after the current record is confirmed from its full receipt content and a matching successful
 result, or equals the saved predecessor, or after the predecessor record and journal are restored.
-Confirmed journal bytes are never kept only in memory.
+A receipt that claims the saved predecessor's call id is accepted only on exact byte equality with
+it, never by a field subset or a digest that omits stored plan fields. Confirmed journal bytes are
+never kept only in memory.
 
 ### Hold invariant
 

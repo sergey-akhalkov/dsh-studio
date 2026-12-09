@@ -414,21 +414,51 @@ describe('bottleneck age', () => {
     )
     expect(await readFile(rollback, 'utf8')).toBe(copyText)
     expect(await readFile(harness.recordPath(1), 'utf8')).toBe('{}\n')
-    // A damaged record that kept only the predecessor's call id and digest is
-    // still not the confirmed result: the receipt content is the authority.
+    // A record that claims the predecessor's call identity but differs in its
+    // stored bytes is restored from the copy before the next publish.
     const predecessor = JSON.parse(copy.record) as { callId: string; digest: string }
     await writeFile(
       harness.recordPath(1),
       `${JSON.stringify({ callId: predecessor.callId, digest: predecessor.digest })}\n`,
       'utf8',
     )
-    await expect(harness.checkpoint(plan())).rejects.toThrow(
-      /could not recover a previous checkpoint record.*retry/u,
-    )
-    expect(await readFile(rollback, 'utf8')).toBe(copyText)
-    // A successful restore of the saved predecessor lets the next call proceed.
-    await writeFile(harness.recordPath(1), copy.record, 'utf8')
     const retry = await harness.checkpoint(plan())
     expect(retry.text).toContain('recorded')
+    // The restored predecessor (one running lane) was the previous record, so
+    // its lane age counts twice; a damaged record without lanes would reset it.
+    expect((await harness.readRecord(1)).laneAges).toEqual([{ id: 'lane-a', checkpoints: 2 }])
+  })
+
+  it('restores the saved predecessor when the receipt loses its lanes', async () => {
+    const harness = await create()
+    harness.turnStart(1)
+    await harness.checkpoint(plan())
+    const recordPath = harness.recordPath(1)
+    const rollback = `${recordPath}.rollback`
+    const full = await readFile(recordPath, 'utf8')
+    const record = JSON.parse(full) as { callId: string; lanes: unknown[] }
+    expect(record.lanes).toHaveLength(1)
+    const damaged = JSON.parse(full) as Record<string, unknown>
+    delete damaged.lanes
+    // A failed repeat publish leaves the full predecessor beside a receipt that
+    // kept the same call id and a digest that never covered the plan lanes.
+    await writeFile(
+      rollback,
+      `${JSON.stringify({ version: 1, rejectedCallId: 'call-failed-repeat', record: full })}\n`,
+      'utf8',
+    )
+    await writeFile(recordPath, `${JSON.stringify(damaged)}\n`, 'utf8')
+    // The recovery restores the saved bytes before any other check; an invalid
+    // amendment then stops the call, so the restored record stays observable.
+    await expect(
+      harness.checkpoint({
+        ...plan(),
+        decisions: [
+          { id: 'guard-missing', askCallId: 'call-missing', kind: 'answered', option: 'x' },
+        ],
+      }),
+    ).rejects.toThrow(/does not name an ask_user_question call/u)
+    expect(await readFile(recordPath, 'utf8')).toBe(full)
+    await expect(readFile(rollback, 'utf8')).rejects.toThrow()
   })
 })
