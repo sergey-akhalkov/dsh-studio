@@ -119,6 +119,25 @@ repository, so the same pathname in another repository neither serves nor retire
 - **THEN** reconciliation compares every saved record and the other scanner excludes the old path,
   opening no directory there
 
+#### Scenario: Identity check named a tree the final listing dropped
+
+- **WHEN** the size request's identity check lists a nested tree that the final registration no longer
+  has
+- **THEN** the size walk and the parent's deep read open no directory there, and the containing tree
+  keeps `deep: false`
+
+#### Scenario: Prunable record outlives the deep snapshot
+
+- **WHEN** a registration is prunable, the deep snapshot drops its row, and Git later drops the
+  registration entirely
+- **THEN** the next walk still excludes the old directory, and `/list` keeps the row hidden until a
+  newer registration lists the tree as a working tree
+
+#### Scenario: Late measurement result
+
+- **WHEN** the walk-bounds version changes while a size walk is running
+- **THEN** that walk's result is not stored or served
+
 #### Scenario: Move visible at the final registration check
 
 - **WHEN** the registration changes exactly when the size request proves the repository identity
