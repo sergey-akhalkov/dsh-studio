@@ -561,7 +561,15 @@ the guard until the first adoption; the replay records that limit.
 #### Scenario: Re-ask after a skipped question
 
 - **WHEN** a reply answered one sibling and skipped another question in the same ask
-- **THEN** one fresh ask for the skipped question is allowed and its reply releases that question
+- **THEN** one fresh ask for the skipped question is allowed and its reply releases that question; a
+  fresh ask that repeats the answered question is denied
+
+#### Scenario: A partial re-ask replaces only its question
+
+- **WHEN** a fresh ask repeats one question of an original call and the original call still holds
+  another answered question
+- **THEN** the replacement covers only the repeated question, and the original call may still record
+  its other answer; the close merges confirmations per question from both calls
 
 #### Scenario: The skipped question's original hold clears
 

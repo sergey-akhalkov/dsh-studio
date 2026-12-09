@@ -1215,6 +1215,9 @@ function readDecisionGuard(workspace, goalId) {
             (entry.answerable === undefined || typeof entry.answerable === 'boolean') &&
             (entry.reask === undefined || typeof entry.reask === 'boolean') &&
             (entry.reaskPrior === undefined || typeof entry.reaskPrior === 'string') &&
+            (entry.reaskQuestionKeys === undefined ||
+                (Array.isArray(entry.reaskQuestionKeys) &&
+                    entry.reaskQuestionKeys.every((key) => typeof key === 'string' && /^[a-f0-9]{32}$/u.test(key)))) &&
             (entry.settledTurn === undefined ||
                 (typeof entry.settledTurn === 'number' && Number.isSafeInteger(entry.settledTurn))))
         : [];
@@ -1294,18 +1297,22 @@ function reserveDecisionGuard(ctx, agent, workspace, goalId, entry) {
                 !live &&
                 !answerTrustBroken(ctx, agent, observation.index, prior.askCallId);
             // A reply that skipped this question records no choice, so one fresh ask is
-            // the remedy for the unanswered id even while the original entry is open.
-            const skipped = (() => {
+            // the remedy for that unanswered id. The right is per question: a fresh ask
+            // that also repeats an answered question is not the skipped-question remedy.
+            const skippedRight = (() => {
+                if (entry.questionIds === undefined || entry.questionIds.length === 0)
+                    return false;
                 const outcome = askOutcomeFor(agent, prior.askCallId);
                 if (outcome?.kind !== 'answers')
                     return false;
                 const answered = new Set(outcome.answers
                     .filter((answer) => answer.selected.length > 0 || (answer.custom ?? '').trim() !== '')
                     .map((answer) => answer.id));
-                return askQuestionIdsForCall(agent, prior.askCallId).some((id) => !answered.has(id));
+                const skipped = askQuestionIdsForCall(agent, prior.askCallId).filter((id) => !answered.has(id));
+                return entry.questionIds.every((id) => skipped.includes(id));
             })();
             if (prior.phase !== 'outcome' || prior.answerable === true) {
-                if (!journalFinal && !skipped)
+                if (!journalFinal && !skippedRight)
                     return undefined;
                 prior.phase = 'outcome';
                 prior.answerable = false;
@@ -1317,7 +1324,7 @@ function reserveDecisionGuard(ctx, agent, workspace, goalId, entry) {
             // a skipped question records no choice, so its exact hold may be re-asked.
             const recorded = observation !== undefined &&
                 askQuestionIdsForCall(agent, prior.askCallId).some((id) => checkpointCoversAnswer(agent, workspace, prior.askCallId, id, observation.index));
-            if (!recorded && !journalFinal && !skipped)
+            if (!recorded && !journalFinal && !skippedRight)
                 return undefined;
             reaskPrior = prior.askCallId;
         }
@@ -1328,7 +1335,16 @@ function reserveDecisionGuard(ctx, agent, workspace, goalId, entry) {
         askCallId: entry.askCallId,
         ...(entry.bottleneckId === undefined ? {} : { bottleneckId: entry.bottleneckId }),
         phase: 'reserved',
-        ...(reaskPrior === undefined ? {} : { reask: true, reaskPrior }),
+        ...(reaskPrior === undefined
+            ? {}
+            : {
+                reask: true,
+                reaskPrior,
+                // A partial re-ask replaces only the questions it repeats.
+                ...(entry.questionIds === undefined || entry.questionIds.length === 0
+                    ? {}
+                    : { reaskQuestionKeys: entry.questionIds.map(decisionIdentity) }),
+            }),
         at: new Date().toISOString(),
     });
     return writeDecisionGuard(workspace, goalId, record)
@@ -1357,13 +1373,21 @@ function promoteDecisionGuard(workspace, goalId, askCallId, phase) {
  * the current authority for that question, so the settled call may not be
  * reused even after a newer checkpoint records the replacement's answer.
  */
-function openReplacementAsk(agent, workspace, goalId, askCallId) {
+function openReplacementAsk(agent, workspace, goalId, askCallId, questionId) {
+    const questionKey = questionId === undefined ? undefined : decisionIdentity(questionId);
     for (const entry of readDecisionGuard(workspace, goalId).entries) {
         if (entry.reask !== true || entry.reaskPrior !== askCallId)
             continue;
         // A reservation the journal never dispatched is not a confirmed re-ask.
         if (entry.phase === 'reserved' && askCallEventIndex(agent, entry.askCallId) < 0)
             continue;
+        // A partial re-ask replaces only the questions it repeats; the legacy entry
+        // without keys replaces the whole call.
+        if (questionKey !== undefined &&
+            Array.isArray(entry.reaskQuestionKeys) &&
+            !entry.reaskQuestionKeys.includes(questionKey)) {
+            continue;
+        }
         return entry.askCallId;
     }
     return undefined;
@@ -6480,7 +6504,7 @@ function authenticateDecisions(ctx, agent, workspace, goal, decisions, config) {
             // A confirmed re-ask supersedes the call it repeats: only the current call
             // may record the decision while the replacement is still open.
             if (goal !== undefined) {
-                const replacement = openReplacementAsk(agent, workspace, goal.id, askCallId);
+                const replacement = openReplacementAsk(agent, workspace, goal.id, askCallId, decision.id);
                 if (replacement !== undefined) {
                     throw new Error(`work_checkpoint.${field}.askCallId names a call superseded by re-ask "${replacement}"; record the answer to the current call`);
                 }
@@ -6740,7 +6764,7 @@ function hostDecisionMerges(ctx, agent, goal, supplied, reviewWorkspace, config)
     const reaskDigests = new Set(guardEntries.filter((entry) => entry.reask === true).map((entry) => entry.decisionDigest));
     // A confirmed replacement ask is the current authority for its question; the
     // replaced call's answer must not be auto-merged behind the explicit check.
-    const replacedByOpenAsk = (askCallId) => openReplacementAsk(agent, reviewWorkspace, goal.id, askCallId) !== undefined;
+    const replacedByOpenAsk = (askCallId, questionId) => openReplacementAsk(agent, reviewWorkspace, goal.id, askCallId, questionId) !== undefined;
     for (const record of assumptionRecords(reviewWorkspace, agent.session.id)) {
         if (record.goalId !== goal.id || covered.has(record.askCallId))
             continue;
@@ -6804,7 +6828,7 @@ function hostDecisionMerges(ctx, agent, goal, supplied, reviewWorkspace, config)
     for (const entry of guardEntries) {
         if (entry.reask !== true || covered.has(entry.askCallId))
             continue;
-        if (entry.reaskPrior === undefined || replacedByOpenAsk(entry.askCallId))
+        if (entry.reaskPrior === undefined)
             continue;
         const outcome = askOutcomeFor(agent, entry.askCallId);
         if (outcome?.kind !== 'answers')
@@ -6816,6 +6840,9 @@ function hostDecisionMerges(ctx, agent, goal, supplied, reviewWorkspace, config)
         for (const answer of outcome.answers) {
             if (answer.selected.length === 0 && (answer.custom ?? '').trim() === '')
                 continue;
+            // A newer re-ask replaces only the questions it repeats.
+            if (replacedByOpenAsk(entry.askCallId, answer.id))
+                continue;
             merged.push(decisionForAnswer(entry.askCallId, answer));
         }
         covered.add(entry.askCallId);
@@ -6826,8 +6853,6 @@ function hostDecisionMerges(ctx, agent, goal, supplied, reviewWorkspace, config)
     for (const entry of guardEntries) {
         if (entry.reask === true || covered.has(entry.askCallId))
             continue;
-        if (replacedByOpenAsk(entry.askCallId))
-            continue;
         const outcome = askOutcomeFor(agent, entry.askCallId);
         if (outcome?.kind !== 'answers')
             continue;
@@ -6837,6 +6862,9 @@ function hostDecisionMerges(ctx, agent, goal, supplied, reviewWorkspace, config)
             continue;
         for (const answer of outcome.answers) {
             if (answer.selected.length === 0 && (answer.custom ?? '').trim() === '')
+                continue;
+            // A partial re-ask replaces only its questions; the other answers stay valid.
+            if (replacedByOpenAsk(entry.askCallId, answer.id))
                 continue;
             merged.push(decisionForAnswer(entry.askCallId, answer));
         }

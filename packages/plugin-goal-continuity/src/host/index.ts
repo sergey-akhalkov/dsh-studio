@@ -1898,6 +1898,8 @@ interface DecisionGuardEntry {
   reask?: boolean
   /** The settled call this fresh ask supersedes, kept while the fresh ask lives. */
   reaskPrior?: string
+  /** The question keys this fresh ask repeats; other questions keep the old call. */
+  reaskQuestionKeys?: string[]
   /** The turn the question settled in; its answer is current only in that turn. */
   settledTurn?: number
   readonly at: string
@@ -1932,6 +1934,11 @@ function readDecisionGuard(workspace: string, goalId: string): DecisionGuardReco
           (entry.answerable === undefined || typeof entry.answerable === 'boolean') &&
           (entry.reask === undefined || typeof entry.reask === 'boolean') &&
           (entry.reaskPrior === undefined || typeof entry.reaskPrior === 'string') &&
+          (entry.reaskQuestionKeys === undefined ||
+            (Array.isArray(entry.reaskQuestionKeys) &&
+              entry.reaskQuestionKeys.every(
+                (key) => typeof key === 'string' && /^[a-f0-9]{32}$/u.test(key),
+              ))) &&
           (entry.settledTurn === undefined ||
             (typeof entry.settledTurn === 'number' && Number.isSafeInteger(entry.settledTurn))),
       )
@@ -2034,8 +2041,10 @@ function reserveDecisionGuard(
         !live &&
         !answerTrustBroken(ctx, agent, observation.index, prior.askCallId)
       // A reply that skipped this question records no choice, so one fresh ask is
-      // the remedy for the unanswered id even while the original entry is open.
-      const skipped = (() => {
+      // the remedy for that unanswered id. The right is per question: a fresh ask
+      // that also repeats an answered question is not the skipped-question remedy.
+      const skippedRight = (() => {
+        if (entry.questionIds === undefined || entry.questionIds.length === 0) return false
         const outcome = askOutcomeFor(agent, prior.askCallId)
         if (outcome?.kind !== 'answers') return false
         const answered = new Set(
@@ -2043,10 +2052,13 @@ function reserveDecisionGuard(
             .filter((answer) => answer.selected.length > 0 || (answer.custom ?? '').trim() !== '')
             .map((answer) => answer.id),
         )
-        return askQuestionIdsForCall(agent, prior.askCallId).some((id) => !answered.has(id))
+        const skipped = askQuestionIdsForCall(agent, prior.askCallId).filter(
+          (id) => !answered.has(id),
+        )
+        return entry.questionIds.every((id) => skipped.includes(id))
       })()
       if (prior.phase !== 'outcome' || prior.answerable === true) {
-        if (!journalFinal && !skipped) return undefined
+        if (!journalFinal && !skippedRight) return undefined
         prior.phase = 'outcome'
         prior.answerable = false
       }
@@ -2059,7 +2071,7 @@ function reserveDecisionGuard(
         askQuestionIdsForCall(agent, prior.askCallId).some((id) =>
           checkpointCoversAnswer(agent, workspace, prior.askCallId, id, observation.index),
         )
-      if (!recorded && !journalFinal && !skipped) return undefined
+      if (!recorded && !journalFinal && !skippedRight) return undefined
       reaskPrior = prior.askCallId
     }
   }
@@ -2069,7 +2081,16 @@ function reserveDecisionGuard(
     askCallId: entry.askCallId,
     ...(entry.bottleneckId === undefined ? {} : { bottleneckId: entry.bottleneckId }),
     phase: 'reserved',
-    ...(reaskPrior === undefined ? {} : { reask: true, reaskPrior }),
+    ...(reaskPrior === undefined
+      ? {}
+      : {
+          reask: true,
+          reaskPrior,
+          // A partial re-ask replaces only the questions it repeats.
+          ...(entry.questionIds === undefined || entry.questionIds.length === 0
+            ? {}
+            : { reaskQuestionKeys: entry.questionIds.map(decisionIdentity) }),
+        }),
     at: new Date().toISOString(),
   })
   return writeDecisionGuard(workspace, goalId, record)
@@ -2108,11 +2129,22 @@ function openReplacementAsk(
   workspace: string,
   goalId: string,
   askCallId: string,
+  questionId?: string,
 ): string | undefined {
+  const questionKey = questionId === undefined ? undefined : decisionIdentity(questionId)
   for (const entry of readDecisionGuard(workspace, goalId).entries) {
     if (entry.reask !== true || entry.reaskPrior !== askCallId) continue
     // A reservation the journal never dispatched is not a confirmed re-ask.
     if (entry.phase === 'reserved' && askCallEventIndex(agent, entry.askCallId) < 0) continue
+    // A partial re-ask replaces only the questions it repeats; the legacy entry
+    // without keys replaces the whole call.
+    if (
+      questionKey !== undefined &&
+      Array.isArray(entry.reaskQuestionKeys) &&
+      !entry.reaskQuestionKeys.includes(questionKey)
+    ) {
+      continue
+    }
     return entry.askCallId
   }
   return undefined
@@ -8573,7 +8605,7 @@ function authenticateDecisions(
       // A confirmed re-ask supersedes the call it repeats: only the current call
       // may record the decision while the replacement is still open.
       if (goal !== undefined) {
-        const replacement = openReplacementAsk(agent, workspace, goal.id, askCallId)
+        const replacement = openReplacementAsk(agent, workspace, goal.id, askCallId, decision.id)
         if (replacement !== undefined) {
           throw new Error(
             `work_checkpoint.${field}.askCallId names a call superseded by re-ask "${replacement}"; record the answer to the current call`,
@@ -8906,8 +8938,8 @@ function hostDecisionMerges(
   )
   // A confirmed replacement ask is the current authority for its question; the
   // replaced call's answer must not be auto-merged behind the explicit check.
-  const replacedByOpenAsk = (askCallId: string): boolean =>
-    openReplacementAsk(agent, reviewWorkspace, goal.id, askCallId) !== undefined
+  const replacedByOpenAsk = (askCallId: string, questionId?: string): boolean =>
+    openReplacementAsk(agent, reviewWorkspace, goal.id, askCallId, questionId) !== undefined
   for (const record of assumptionRecords(reviewWorkspace, agent.session.id)) {
     if (record.goalId !== goal.id || covered.has(record.askCallId)) continue
     if (replacedByOpenAsk(record.askCallId)) continue
@@ -8972,13 +9004,15 @@ function hostDecisionMerges(
   // by its ask call id. Its reply is the supported way to answer a settled ask.
   for (const entry of guardEntries) {
     if (entry.reask !== true || covered.has(entry.askCallId)) continue
-    if (entry.reaskPrior === undefined || replacedByOpenAsk(entry.askCallId)) continue
+    if (entry.reaskPrior === undefined) continue
     const outcome = askOutcomeFor(agent, entry.askCallId)
     if (outcome?.kind !== 'answers') continue
     if (currentTurn === undefined || turnAtEvent(agent, outcome.index) !== currentTurn) continue
     if (answerTrustBroken(ctx, agent, outcome.index, entry.askCallId)) continue
     for (const answer of outcome.answers) {
       if (answer.selected.length === 0 && (answer.custom ?? '').trim() === '') continue
+      // A newer re-ask replaces only the questions it repeats.
+      if (replacedByOpenAsk(entry.askCallId, answer.id)) continue
       merged.push(decisionForAnswer(entry.askCallId, answer))
     }
     covered.add(entry.askCallId)
@@ -8988,13 +9022,14 @@ function hostDecisionMerges(
   // under the same call, turn, and revocation checks as the re-ask answer.
   for (const entry of guardEntries) {
     if (entry.reask === true || covered.has(entry.askCallId)) continue
-    if (replacedByOpenAsk(entry.askCallId)) continue
     const outcome = askOutcomeFor(agent, entry.askCallId)
     if (outcome?.kind !== 'answers') continue
     if (currentTurn === undefined || turnAtEvent(agent, outcome.index) !== currentTurn) continue
     if (answerTrustBroken(ctx, agent, outcome.index, entry.askCallId)) continue
     for (const answer of outcome.answers) {
       if (answer.selected.length === 0 && (answer.custom ?? '').trim() === '') continue
+      // A partial re-ask replaces only its questions; the other answers stay valid.
+      if (replacedByOpenAsk(entry.askCallId, answer.id)) continue
       merged.push(decisionForAnswer(entry.askCallId, answer))
     }
     covered.add(entry.askCallId)

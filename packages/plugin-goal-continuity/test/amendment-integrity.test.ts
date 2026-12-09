@@ -926,15 +926,8 @@ describe('decision evidence integrity', () => {
       },
     )
     expect(first.allowed).toBe(true)
-    // The answered half is recorded; only the skipped backup keeps its hold.
-    const primary = await harness.executeCheckpoint(
-      {
-        ...independentPlan(),
-        decisions: [{ id: 'primary', askCallId: first.callId, kind: 'answered', option: 'x' }],
-      },
-      { turn: 1 },
-    )
-    expect(primary.text).toContain('decisions: 1')
+    // The answered primary stays recorded only by its own call; the skipped
+    // backup keeps the hold.
     turnEnd(harness, COMPLETED, 1)
     harness.emitStatus('idle')
     await settle(harness)
@@ -942,19 +935,31 @@ describe('decision evidence integrity', () => {
     expect(withholding(harness)).toMatchObject({ reason: 'user_decision' })
     turnStart(harness, 2)
     goalMessage(harness, goal, 2)
+    // The skipped-question right is per question: the answered primary may not
+    // be re-asked, and no replacement may be linked to it.
+    const primaryReask = await harness.questionGate(
+      { questions: [{ id: 'primary', question: 'primary?', options: [{ label: 'x' }] }] },
+      { answers: [{ id: 'primary', selected: ['x'] }] },
+    )
+    expect(primaryReask.allowed, JSON.stringify(primaryReask.decision)).toBe(false)
     const reask = await harness.questionGate(
       { questions: [{ id: 'backup', question: 'backup?', options: [{ label: 'y' }] }] },
       { answers: [{ id: 'backup', selected: ['y'] }] },
     )
     expect(reask.allowed, JSON.stringify(reask.decision)).toBe(true)
+    // The original primary answer and the linked backup answer are recorded
+    // together; the partial re-ask replaces only backup.
     const checkpoint = await harness.executeCheckpoint(
       {
         ...independentPlan(),
-        decisions: [{ id: 'backup', askCallId: reask.callId, kind: 'answered', option: 'y' }],
+        decisions: [
+          { id: 'primary', askCallId: first.callId, kind: 'answered', option: 'x' },
+          { id: 'backup', askCallId: reask.callId, kind: 'answered', option: 'y' },
+        ],
       },
       { turn: 2 },
     )
-    expect(checkpoint.text).toContain('decisions: 1')
+    expect(checkpoint.text).toContain('decisions: 2')
     turnEnd(harness, COMPLETED, 2)
     harness.emitStatus('idle')
     await settle(harness)
