@@ -1413,3 +1413,41 @@ describe('section-2 decision contract', () => {
     }
   })
 })
+
+it('refuses a whole-group re-ask that overlaps an open confirmed replacement', async () => {
+  const { harness, cleanup } = await BlockReviewHarness.create({ respond: () => operational() })
+  try {
+    roundTurn(harness)
+    const firstQuestion = {
+      id: 'first-mode',
+      question: 'Use the first mode?',
+      options: [{ label: 'a' }, { label: 'b' }],
+    }
+    const secondQuestion = {
+      id: 'second-mode',
+      question: 'Use the second mode?',
+      options: [{ label: 'c' }, { label: 'd' }],
+    }
+    const group = { questions: [firstQuestion, secondQuestion] }
+    const first = await harness.question(group)
+    expect(first.decision).toEqual({ kind: 'allow' })
+    harness.dispatchQuestion(first.callId, {
+      answers: [
+        { id: 'first-mode', selected: ['a'] },
+        { id: 'second-mode', selected: ['c'] },
+      ],
+    })
+    harness.directMessage('Withdraw that answer; wait for the other session.')
+    // A partial re-ask replaces the first question and stays open.
+    const partial = await harness.question({ questions: [firstQuestion] })
+    expect(partial.decision).toEqual({ kind: 'allow' })
+    harness.dispatchQuestion(partial.callId, { pending: true, callId: partial.callId })
+    // The whole-group repeat matches the original ask exactly, but it would
+    // reopen the question the open confirmed replacement already owns.
+    const whole = await harness.question(group)
+    expect(whole.decision).toMatchObject({ kind: 'deny' })
+    expect(JSON.stringify(whole.decision)).toContain('GOAL_DECISION_ALREADY_ASKED')
+  } finally {
+    await cleanup()
+  }
+})

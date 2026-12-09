@@ -1137,3 +1137,266 @@ describe('decision evidence integrity', () => {
     expect(countCalls(harness, 'resume')).toBe(1)
   })
 })
+
+/** The per-turn checkpoint record path for one harness session. */
+function recordPathFor(harness: Harness, turn: number): string {
+  const sessionKey = createHash('sha256').update(String(harness.session.id)).digest('hex')
+  return join(
+    harness.workspace,
+    '.dsh',
+    'work-checkpoints',
+    sessionKey.slice(0, 16),
+    `${turn}.json`,
+  )
+}
+
+describe('state-persistence invariants', () => {
+  it('keeps the dependent hold when the last plan receipt cannot be read', async () => {
+    const harness = createHarness()
+    await harness.flush()
+    const goal = setGoal(harness, { activation: 'disarmed' })
+    turnStart(harness, 1)
+    goalMessage(harness, goal, 1)
+    await harness.executeCheckpoint(planWith([]), { turn: 1 })
+    const callId = askCall(harness, ASK, {
+      answers: [{ id: DECISION_ID, selected: [DEFAULT_LABEL] }],
+    })
+    turnEnd(harness, COMPLETED, 1)
+    harness.emitStatus('idle')
+    await harness.flush()
+    expect(withholding(harness)).toMatchObject({ reason: 'user_decision', subject: callId })
+    // The revocation arrives; a read error on the dependent plan's receipt must
+    // not be treated as proof that the plan is independent of the answer.
+    turnStart(harness, 2)
+    goalMessage(harness, goal, 2)
+    directMessage(harness)
+    io.recordReadEio = true
+    turnEnd(harness, COMPLETED, 2)
+    harness.emitStatus('idle')
+    await harness.flush()
+    expect(countCalls(harness, 'resume')).toBe(0)
+    expect(withholding(harness)).toMatchObject({ reason: 'user_decision' })
+    // A successful read keeps the hold while the dependent plan still stands.
+    io.recordReadEio = false
+    harness.emitStatus('idle')
+    await harness.flush()
+    expect(countCalls(harness, 'resume')).toBe(0)
+    // A new independent plan is what releases the obsolete hold.
+    turnStart(harness, 3)
+    goalMessage(harness, goal, 3)
+    await harness.executeCheckpoint(independentPlan(), { turn: 3 })
+    turnEnd(harness, COMPLETED, 3)
+    harness.emitStatus('idle')
+    await harness.flush()
+    expect(countCalls(harness, 'resume')).toBe(1)
+  })
+
+  it('keeps the rollback copy when the current record cannot be read', async () => {
+    const harness = createHarness()
+    await harness.flush()
+    const goal = setGoal(harness, { activation: 'disarmed' })
+    turnStart(harness, 1)
+    goalMessage(harness, goal, 1)
+    const first = await harness.executeCheckpoint(planWith([]), { turn: 1 })
+    expect(first.text).toContain('decisions: 0')
+    const recordPath = recordPathFor(harness, 1)
+    const previous = readFileSync(recordPath, 'utf8')
+    const rollbackPath = `${recordPath}.rollback`
+    const callId = askCall(harness, ASK, {
+      answers: [{ id: DECISION_ID, selected: [DEFAULT_LABEL] }],
+    })
+    // The answer changes during the final rename and both restores fail, so the
+    // rejected record stays and the rollback copy is the only predecessor.
+    io.duringFinalRename = () => {
+      lateAnswer(
+        harness,
+        callId,
+        JSON.stringify({ answers: [{ id: DECISION_ID, selected: ['Use the session context'] }] }),
+      )
+    }
+    io.restoreBusy = 2
+    await expect(
+      harness.executeCheckpoint(planWith([decision(callId)]), { turn: 1 }),
+    ).rejects.toThrow(/answered again or revoked/u)
+    expect(existsSync(rollbackPath)).toBe(true)
+    expect(JSON.parse(readFileSync(rollbackPath, 'utf8'))).toMatchObject({ record: previous })
+    // The current record is now unreadable: the call must fail retryably and
+    // keep the copy instead of deleting the confirmed predecessor.
+    io.recordReadEio = true
+    await expect(harness.executeCheckpoint(planWith([]), { turn: 1 })).rejects.toThrow(
+      /could not recover a previous checkpoint record.*retry/u,
+    )
+    io.recordReadEio = false
+    expect(existsSync(rollbackPath)).toBe(true)
+    expect(JSON.parse(readFileSync(rollbackPath, 'utf8'))).toMatchObject({ record: previous })
+    // A readable record lets the next call restore the predecessor first.
+    const retry = await harness.executeCheckpoint(planWith([]), { turn: 1 })
+    expect(retry.text).toContain('recorded')
+  })
+
+  it('restores the confirmed journal from the rollback copy after a failed restore', async () => {
+    const { harness, goal, callId } = await openAnswer()
+    turnStart(harness, 2)
+    goalMessage(harness, goal, 2)
+    const accepted = await harness.executeCheckpoint(planWith([decision(callId)]), { turn: 2 })
+    expect(accepted.text).toContain('decisions: 1')
+    // B answers the same question. Its final rename and the journal restore both
+    // fail, leaving the unconfirmed B row on disk.
+    lateAnswer(
+      harness,
+      callId,
+      JSON.stringify({ answers: [{ id: DECISION_ID, selected: ['Use the session context'] }] }),
+    )
+    const bDecision = {
+      id: DECISION_ID,
+      askCallId: callId,
+      kind: 'answered',
+      option: 'Use the session context',
+    }
+    io.renameBusy = 1
+    io.restoreBusy = 1
+    await expect(harness.executeCheckpoint(planWith([bDecision]), { turn: 2 })).rejects.toThrow(
+      /could not write its final record/u,
+    )
+    io.renameBusy = 0
+    io.restoreBusy = 0
+    const status = harness.ctx.get('goalContinuityStatus') as
+      | { amendmentJournalStateFor?: (agent: unknown) => unknown }
+      | undefined
+    expect(status?.amendmentJournalStateFor?.(harness.agent)).toBe('unreadable')
+    // The next call restores the confirmed journal from the rollback copy before
+    // comparing, so the same amendment can be retried.
+    const retry = await harness.executeCheckpoint(planWith([bDecision]), { turn: 2 })
+    expect(retry.text).toContain('decisions: 1')
+    expect(status?.amendmentJournalStateFor?.(harness.agent)).toBe('ok')
+  })
+})
+
+describe('answer-validity invariants', () => {
+  it('fails when a direct message revokes the answer during the final publish', async () => {
+    const harness = createHarness()
+    await harness.flush()
+    const goal = setGoal(harness, { activation: 'disarmed' })
+    turnStart(harness, 1)
+    goalMessage(harness, goal, 1)
+    const callId = askCall(harness, ASK, {
+      answers: [{ id: DECISION_ID, selected: [DEFAULT_LABEL] }],
+    })
+    io.duringFinalRename = () => directMessage(harness)
+    await expect(
+      harness.executeCheckpoint(planWith([decision(callId)]), { turn: 1 }),
+    ).rejects.toThrow(/answered again or revoked.*retry the checkpoint/iu)
+    // The published record is removed and no acceptance survives the rejection.
+    expect(existsSync(recordPathFor(harness, 1))).toBe(false)
+    const status = harness.ctx.get('goalContinuityStatus') as
+      | {
+          amendmentCoversFor?: (agent: unknown, askCallId: unknown, questionId: unknown) => unknown
+        }
+      | undefined
+    expect(status?.amendmentCoversFor?.(harness.agent, callId, DECISION_ID)).toBe(false)
+  })
+
+  it('does not let an assumed receipt block the explicit human answer', async () => {
+    const harness = createHarness({ reviewVerdict: operational() })
+    await harness.flush()
+    const goal = setGoal(harness, { activation: 'disarmed' })
+    turnStart(harness, 1)
+    goalMessage(harness, goal, 1)
+    const gate = await harness.questionGate(ASK, { pending: true })
+    expect(gate.allowed).toBe(true)
+    assumePending(harness, gate.callId)
+    // The owner answers red while the assumption publish (blue) is in flight: the
+    // receipt stores only the assumption.
+    io.duringStagedCheckpoint = () => {
+      lateAnswer(
+        harness,
+        gate.callId,
+        JSON.stringify({ answers: [{ id: DECISION_ID, selected: ['Use the session context'] }] }),
+      )
+    }
+    const assumed = await harness.executeCheckpoint(
+      planWith([
+        {
+          id: DECISION_ID,
+          askCallId: gate.callId,
+          kind: 'assumed',
+          option: DEFAULT_LABEL,
+          reversible: true,
+        },
+      ]),
+      { turn: 1 },
+    )
+    expect(assumed.text).toContain('decisions: 1')
+    turnStart(harness, 2)
+    goalMessage(harness, goal, 2)
+    // The explicit answered record for the same question and event must land; an
+    // assumed receipt is not proof that a human answer was already recorded.
+    const answered = await harness.executeCheckpoint(
+      planWith([
+        {
+          id: DECISION_ID,
+          askCallId: gate.callId,
+          kind: 'answered',
+          option: 'Use the session context',
+        },
+      ]),
+      { turn: 2 },
+    )
+    expect(answered.text).toContain('decisions: 1')
+  })
+})
+
+describe('question-identity invariants', () => {
+  it('does not let a redacted display id cover a different question', async () => {
+    const harness = createHarness()
+    await harness.flush()
+    const goal = setGoal(harness, { activation: 'disarmed' })
+    // The first id is a workspace path: the record stores it redacted to the
+    // same text as the second, literal question id.
+    const firstId = `${harness.workspace}/q`
+    const secondId = '[workspace]/q'
+    const ask = {
+      questions: [
+        { id: firstId, question: 'the first question?', options: [{ label: 'a' }] },
+        { id: secondId, question: 'the second question?', options: [{ label: 'a' }] },
+      ],
+    }
+    turnStart(harness, 1)
+    goalMessage(harness, goal, 1)
+    const callId = askCall(harness, ask, {
+      answers: [
+        { id: firstId, selected: ['a'] },
+        { id: secondId, selected: [] },
+      ],
+    })
+    turnEnd(harness, COMPLETED, 1)
+    harness.emitStatus('idle')
+    await harness.flush()
+    expect(withholding(harness)).toMatchObject({ reason: 'user_decision' })
+    turnStart(harness, 2)
+    goalMessage(harness, goal, 2)
+    const amended = await harness.executeCheckpoint(
+      {
+        outcome: 'continue',
+        verified: ['the first answer was recorded'],
+        lanes: [{ id: 'main', owner: 'lead', scope: ['src'], state: 'running' }],
+        bottleneck: { id: firstId, owner: 'lead', action: 'user_decision', blockingLanes: [] },
+        next: 'continue with the first answer',
+        decisions: [{ id: firstId, askCallId: callId, kind: 'answered', option: 'a' }],
+      },
+      { turn: 2 },
+    )
+    expect(amended.text).toContain('decisions: 1')
+    const status = harness.ctx.get('goalContinuityStatus') as
+      | { heldQuestionIdsFor?: (agent: unknown, askCallId: unknown) => unknown }
+      | undefined
+    expect(status?.heldQuestionIdsFor?.(harness.agent, callId)).toEqual([secondId])
+    // The full-identity key does not cover the literal id, so the close holds.
+    turnEnd(harness, COMPLETED, 2)
+    harness.emitStatus('idle')
+    await harness.flush()
+    expect(countCalls(harness, 'resume')).toBe(0)
+    expect(withholding(harness)).toMatchObject({ reason: 'user_decision' })
+    expect(JSON.stringify(withholding(harness))).toContain(secondId)
+  })
+})

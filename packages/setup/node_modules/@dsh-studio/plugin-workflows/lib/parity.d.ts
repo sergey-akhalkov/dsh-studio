@@ -325,6 +325,18 @@ export declare function checkpointCloseIssue(input: {
         readonly order: number;
         readonly questionIds?: readonly string[];
     }[];
+    /**
+     * Every observed answer event of the goal, including one the reply filter
+     * removed, so a revocation can be ordered against the accepted answer rather
+     * than only against the checkpoint result.
+     */
+    readonly answerOrders?: readonly {
+        readonly askCallId: string;
+        readonly order: number;
+        /** The durable answer event sequence the receipt pins as `answerSeq`. */
+        readonly seq?: number;
+        readonly questionIds?: readonly string[];
+    }[];
     /** Event order of the latest successful checkpoint result, for reply ordering. */
     readonly checkpointOrder?: number;
     /** Timed asks of the current goal whose result is still pending. */
@@ -378,6 +390,12 @@ export declare function checkpointGateIssue(workspace: string, checkpointPath: s
     readonly questionReplies?: readonly {
         readonly askCallId: string;
         readonly order: number;
+        readonly questionIds?: readonly string[];
+    }[];
+    readonly answerOrders?: readonly {
+        readonly askCallId: string;
+        readonly order: number;
+        readonly seq?: number;
         readonly questionIds?: readonly string[];
     }[];
     readonly checkpointOrder?: number;

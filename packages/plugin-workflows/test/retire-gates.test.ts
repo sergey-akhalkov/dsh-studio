@@ -13,6 +13,7 @@ import { evaluateArchiveGate, evaluateTurnClose } from '../src/host/gates.ts'
 import { adHocLaneFingerprint, planHeadingFingerprint } from '../src/host/lanes.ts'
 import {
   checkpointCloseIssue,
+  checkpointRecordDigest,
   parityLoadIssues,
   readParityReport,
   resolveVerifySettings,
@@ -1899,6 +1900,107 @@ describe('owned checkpoint decisions', () => {
       checkpointIssue: { text: 'execute the bottleneck remedy' },
     })
     expect(refused.kind).toBe('refuse')
+  })
+
+  it('orders a revocation against the accepted answer event, not the checkpoint result', () => {
+    const identity = (value: string): string =>
+      createHash('sha256').update(value).digest('hex').slice(0, 32)
+    const decisions = [{ id: 'q', askCallId: 'ask-1', kind: 'answered' }]
+    const decisionKeys = [
+      {
+        id: identity('q'),
+        askCallId: identity('ask-1'),
+        answerSeq: 2,
+        answerDigest: 'a'.repeat(32),
+      },
+    ]
+    const record: Record<string, unknown> = {
+      version: 2,
+      checkpoint: 'checkpoint-1-aaaaaaaa',
+      revision: 1,
+      outcome: 'continue',
+      callId: 'call-cp',
+      lanes: [],
+      decisions,
+      decisionKeys,
+      bottleneck: { id: 'q', owner: 'lead', action: 'user_decision', blockingLanes: [] },
+    }
+    const digest = checkpointRecordDigest(record as never)
+    if (digest === undefined) throw new Error('checkpoint digest missing')
+    record.digest = digest
+    const close = (lastDirectMessageSeq: number): string | undefined =>
+      checkpointCloseIssue({
+        record: record as never,
+        checkpointId: 'checkpoint-1-aaaaaaaa',
+        observations: [
+          {
+            toolName: 'work_checkpoint',
+            arguments: {},
+            ok: true,
+            seq: 1,
+            callId: 'call-cp',
+            detail: `Decision digest ${digest}; call call-cp.`,
+          },
+        ],
+        bottleneckAge: 2,
+        checkpointOrder: 5,
+        lastDirectMessageSeq,
+        answerOrders: [{ askCallId: 'ask-1', order: 2, seq: 2, questionIds: ['q'] }],
+        fresh: true,
+        workerVisible: true,
+        enforceParallel: true,
+        defaultOnPending: true,
+      })
+    // The message (4) precedes the checkpoint result (5) but follows the accepted
+    // answer event (2), so the receipt is revoked despite the result order.
+    expect(close(4)).toContain('revoked')
+    // A message at or before the accepted answer event does not revoke it.
+    expect(close(2)).toBeUndefined()
+  })
+
+  it('does not let a redacted display id close another question', () => {
+    const identity = (value: string): string =>
+      createHash('sha256').update(value).digest('hex').slice(0, 32)
+    // The first id is a workspace path whose redacted display text equals the
+    // second, literal question id.
+    const fullQuestionId = '/workspace/q'
+    const displayId = '[workspace]/q'
+    const decisions = [{ id: displayId, askCallId: 'ask-1', kind: 'answered' }]
+    const record: Record<string, unknown> = {
+      version: 2,
+      checkpoint: 'checkpoint-1-aaaaaaaa',
+      revision: 1,
+      outcome: 'done',
+      callId: 'call-cp',
+      lanes: [],
+      decisions,
+      decisionKeys: [{ id: identity(fullQuestionId), askCallId: identity('ask-1') }],
+    }
+    const digest = checkpointRecordDigest(record as never)
+    if (digest === undefined) throw new Error('checkpoint digest missing')
+    record.digest = digest
+    const close = (questionId: string): string | undefined =>
+      checkpointCloseIssue({
+        record: record as never,
+        checkpointId: 'checkpoint-1-aaaaaaaa',
+        observations: [
+          {
+            toolName: 'work_checkpoint',
+            arguments: {},
+            ok: true,
+            seq: 1,
+            callId: 'call-cp',
+            detail: `Decision digest ${digest}; call call-cp.`,
+          },
+        ],
+        bottleneckAge: 0,
+        checkpointOrder: 2,
+        questionReplies: [{ askCallId: 'ask-1', order: 1, questionIds: [questionId] }],
+      })
+    // The full key names the path id only; the literal display text is another
+    // question and its answer is not covered.
+    expect(close(displayId)).toContain('no authenticated amendment')
+    expect(close(fullQuestionId)).toBeUndefined()
   })
 })
 

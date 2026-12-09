@@ -53,6 +53,53 @@ This also handles the incident with `done` on disk. The obsolete ask stops produ
 
 At spec review, compare both active deltas, particularly “Assumption merge into the checkpoint” and “Direct-message decision revocation.” Interpret the older “new turn needs a fresh answer” scenario as applying to implicit carry, previously recorded choices, and revoked evidence. When the deltas are eventually synchronized, preserve the explicit first-amendment exception in the combined text. The hardening change keeps its own outstanding full-gate and review tasks.
 
+## Invariants
+
+These six rules are the authority for the checkpoint/amendment path. A change that leaves a
+probe below failing is not a fix.
+
+### Recovery contract
+
+A rejected publish has one recovery source: the `.rollback` record beside the turn file. It
+carries the previous plan bytes (or null) and, when the call replaced the journal, the previous
+confirmed journal bytes (or null; the field is absent when the call never touched the journal).
+Recovery restores both before any comparison or cleanup. A current record that cannot be read or
+parsed keeps the rollback copy and fails the call retryably. The copy is deleted only after the
+current record is confirmed by its successful result, or after the predecessor record and journal
+are restored. Confirmed journal bytes are never kept only in memory.
+
+### Hold invariant
+
+An absent checkpoint receipt is `ENOENT`; a read error is not absence. Every receipt and hold read
+distinguishes the two. A read error keeps the existing hold (an unreadable last plan, an
+unpublished decision set) until a successful read or a new independent plan replaces the record.
+
+### Answer validity
+
+Before a checkpoint returns success, each accepted answer is re-checked end to end: the same
+observed event sequence and digest, no direct user message after that event, and the same material
+goal epoch. On loss the call restores the previous plan and confirmed journal and fails with the
+retry remedy. The workflows close compares the revocation order with the accepted answer event
+(pinned by the receipt's `answerSeq`), not only with the checkpoint result order.
+
+### Question identity
+
+When a receipt carries `decisionKeys`, a coverage check matches the full ask-call and question key
+pair and never the stored display strings. Display-id or text matching is reserved for legacy
+receipts without keys.
+
+### Re-ask overlap
+
+A re-ask, single question or whole group, is refused when any requested question overlaps an open
+confirmed replacement of the original call, even when the new ask matches the original group
+exactly.
+
+### Human-answer proof
+
+A human answer counts only through an `answered` decision bound to the same observed answer event.
+An `assumed` receipt never blocks the later explicit `answered` record for that question, and an
+`answered` key that pins a different event does not cover the current one.
+
 ## Risks / Trade-offs
 
 - [Old evidence authorizes new work] Keep the answer event, historical coverage, and current close as distinct checks. Test a valid first amendment followed by an attempted replay in another turn.

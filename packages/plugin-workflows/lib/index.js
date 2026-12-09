@@ -8622,6 +8622,9 @@ export function apply(ctx, config = {}) {
                             replies.push({
                                 askCallId: callId,
                                 order: index,
+                                ...(typeof event.seq === 'number'
+                                    ? { seq: event.seq }
+                                    : {}),
                                 questionIds: askQuestionIdsByCall.get(callId) ?? answered,
                                 answeredIds: selectedIdsOf(textOf(event.data?.message?.content)) ?? [],
                                 turn,
@@ -8651,6 +8654,9 @@ export function apply(ctx, config = {}) {
                     replies.push({
                         askCallId: source.callId,
                         order: index,
+                        ...(typeof event.seq === 'number'
+                            ? { seq: event.seq }
+                            : {}),
                         questionIds: askQuestionIdsByCall.get(source.callId) ??
                             answerIdsOf(typeof event.data?.text === 'string'
                                 ? event.data.text
@@ -8687,19 +8693,24 @@ export function apply(ctx, config = {}) {
                             Array.isArray(record.decisions)) {
                             const keys = new Set();
                             const decisionKeys = Array.isArray(record.decisionKeys) ? record.decisionKeys : [];
+                            // A keyed record matches only its full ask+question pair; the
+                            // display ids are clipped and redacted and can collide.
+                            const keyed = Array.isArray(record.decisionKeys);
                             for (const [position, entry] of record.decisions.entries()) {
                                 if (!isRecord(entry) || entry.kind !== 'answered')
                                     continue;
                                 if (typeof entry.askCallId !== 'string' || typeof entry.id !== 'string')
                                     continue;
-                                keys.add(`${entry.askCallId}\u0000${entry.id}`);
-                                // The fixed-length key still names a clipped ask or question id.
-                                const key = decisionKeys[position];
-                                if (isRecord(key) &&
-                                    typeof key.id === 'string' &&
-                                    typeof key.askCallId === 'string') {
-                                    keys.add(`${key.askCallId}\u0000${key.id}`);
+                                if (keyed) {
+                                    const key = decisionKeys[position];
+                                    if (isRecord(key) &&
+                                        typeof key.id === 'string' &&
+                                        typeof key.askCallId === 'string') {
+                                        keys.add(`${key.askCallId}\u0000${key.id}`);
+                                    }
+                                    continue;
                                 }
+                                keys.add(`${entry.askCallId}\u0000${entry.id}`);
                             }
                             saved = { keys, order: expected.order };
                         }
@@ -8790,6 +8801,14 @@ export function apply(ctx, config = {}) {
                 return {
                     ...(checkpointOrder === undefined ? {} : { checkpointOrder }),
                     ...(lastDirectMessageSeq === undefined ? {} : { lastDirectMessageSeq }),
+                    // Unfiltered answer events, so the close can order a revocation
+                    // against the answer a receipt accepted.
+                    answerOrders: replies.map((reply) => ({
+                        askCallId: reply.askCallId,
+                        order: reply.order,
+                        ...(reply.seq === undefined ? {} : { seq: reply.seq }),
+                        questionIds: reply.questionIds,
+                    })),
                     ...(pendingAskCalls.size === 0
                         ? {}
                         : (() => {
@@ -8887,6 +8906,9 @@ export function apply(ctx, config = {}) {
                     ...(laneAssignments.get(sessionId) ?? new Map()).values(),
                 ].flatMap((lanes) => [...lanes.values()]),
                 questionReplies: replyEvidence.replies,
+                ...(replyEvidence.answerOrders === undefined
+                    ? {}
+                    : { answerOrders: replyEvidence.answerOrders }),
                 ...(replyEvidence.pendingAsks === undefined
                     ? {}
                     : { pendingAsks: replyEvidence.pendingAsks }),

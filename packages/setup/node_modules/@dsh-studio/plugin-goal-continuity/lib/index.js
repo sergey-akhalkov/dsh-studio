@@ -1278,6 +1278,31 @@ function reserveDecisionGuard(ctx, agent, workspace, goalId, entry) {
             break;
         }
     }
+    // A re-ask must not reopen a question an open confirmed replacement already
+    // owns. The exact-original branch above would otherwise miss that overlap
+    // when the whole group is repeated after a partial re-ask.
+    if (prior !== undefined) {
+        const requestedIds = entry.questionIds ?? askQuestionIdsForCall(agent, prior.askCallId);
+        if (requestedIds.length > 0) {
+            const requestedKeys = new Set(requestedIds.map(decisionIdentity));
+            const overlaps = record.entries.some((existing) => {
+                if (existing.reask !== true || existing.reaskPrior !== prior?.askCallId)
+                    return false;
+                // A reservation the journal never dispatched is not a confirmed re-ask.
+                if (existing.phase === 'reserved' && askCallEventIndex(agent, existing.askCallId) < 0) {
+                    return false;
+                }
+                // A settled replacement no longer owns the question.
+                if (existing.phase === 'outcome' && existing.answerable !== true)
+                    return false;
+                if (!Array.isArray(existing.reaskQuestionKeys))
+                    return true;
+                return existing.reaskQuestionKeys.some((key) => requestedKeys.has(key));
+            });
+            if (overlaps)
+                return undefined;
+        }
+    }
     let reaskPrior;
     if (prior !== undefined) {
         // An answer the journal shows as revoked before it was recorded no longer
@@ -1651,6 +1676,28 @@ async function writeRecord(path, record) {
     catch {
         // Audit state is best-effort: the tool decision is already determined.
         return false;
+    }
+}
+/**
+ * Read the current record one rollback copy would restore. Absence is not an
+ * error; a read or parse failure is, and must keep the rollback copy.
+ */
+function readRollbackCurrent(path) {
+    let text;
+    try {
+        text = readFileSync(path, 'utf8');
+    }
+    catch (error) {
+        return error.code === 'ENOENT'
+            ? { status: 'absent' }
+            : { status: 'invalid' };
+    }
+    try {
+        JSON.parse(text);
+        return { status: 'ok', text };
+    }
+    catch {
+        return { status: 'invalid' };
     }
 }
 /** Parse exactly one fenced JSON block; anything else is a review error. */
@@ -3023,6 +3070,27 @@ function checkpointRecords(workspace, sessionId, latestTurn, limit) {
     }
     return records;
 }
+/**
+ * Whether one checkpoint receipt exists but cannot be read or parsed. Absence
+ * (ENOENT) is not an error; every other failure is evidence the caller cannot
+ * treat as "no record".
+ */
+function checkpointReceiptUnreadable(workspace, sessionId, turn) {
+    let raw;
+    try {
+        raw = readFileSync(checkpointPathFor(workspace, sessionId, turn), 'utf8');
+    }
+    catch (error) {
+        return error.code !== 'ENOENT';
+    }
+    try {
+        JSON.parse(raw);
+        return false;
+    }
+    catch {
+        return true;
+    }
+}
 /** The stored decision list, dropping malformed entries instead of trusting them. */
 function receiptDecisions(raw) {
     if (!Array.isArray(raw))
@@ -3603,7 +3671,13 @@ function latestCheckpointPlan(agent, settledTurn, workspace, epoch, exactTurn = 
         const receipt = workspace === undefined
             ? undefined
             : verifiedCheckpointReceipt(agent, workspace, last.callId, last.turn);
-        let decisions = input.decisions;
+        // A read error is not an absent receipt: the call arguments never prove
+        // which decisions were authenticated, so an unreadable record withholds
+        // rather than letting a model-supplied outcome release the decision.
+        const receiptUnreadable = workspace !== undefined &&
+            receipt === undefined &&
+            checkpointReceiptUnreadable(workspace, agent.session.id, last.turn);
+        let decisions = receiptUnreadable ? [] : input.decisions;
         let decisionKeys = [];
         if (workspace !== undefined) {
             // Both an assumed and an answered decision are bound to the epoch they
@@ -3613,8 +3687,10 @@ function latestCheckpointPlan(agent, settledTurn, workspace, epoch, exactTurn = 
                 : typeof epoch === 'function'
                     ? epoch()
                     : epoch;
-            decisions = receiptDecisionsFor(receipt, current, settledTurn, true);
-            decisionKeys = receiptDecisionKeysFor(receipt, current, settledTurn, true);
+            decisions = receiptUnreadable ? [] : receiptDecisionsFor(receipt, current, settledTurn, true);
+            decisionKeys = receiptUnreadable
+                ? []
+                : receiptDecisionKeysFor(receipt, current, settledTurn, true);
         }
         const recordedNext = typeof receipt?.record.next === 'string' && receipt.record.next !== ''
             ? receipt.record.next
@@ -3646,8 +3722,13 @@ function planStop(plan) {
     if (plan.bottleneckAction !== 'user_decision')
         return undefined;
     // A re-ask supersedes the earlier call for the same decision: the newest
-    // answered entry is current, never an older recorded answer.
-    const matches = plan.decisions?.filter((entry) => entry.id === plan.bottleneckId || entry.askCallId === plan.bottleneckId) ?? [];
+    // answered entry is current, never an older recorded answer. When the receipt
+    // carries full-identity keys, only the keyed pair names the decision; the
+    // stored display id is clipped and redacted and can collide across questions.
+    const keyed = plan.decisionKeys !== undefined;
+    const matches = keyed
+        ? []
+        : (plan.decisions?.filter((entry) => entry.id === plan.bottleneckId || entry.askCallId === plan.bottleneckId) ?? []);
     let decision;
     for (const entry of matches) {
         if (entry.kind === 'answered')
@@ -5201,15 +5282,27 @@ function taggedWorkerStarted(evidence, id, bottleneckId) {
     return false;
 }
 /** Whether the checkpoint authenticated an answered or eligible assumed decision. */
-function userDecisionRecorded(decisions, bottleneck) {
-    return decisions.some((decision) => (decision.id === bottleneck.id || decision.askCallId === bottleneck.id) &&
+function userDecisionRecorded(decisions, bottleneck, decisionKeys) {
+    const bottleneckKey = decisionKeys === undefined ? undefined : decisionIdentity(bottleneck.id);
+    return decisions.some((decision, index) => {
+        // Full-identity keys win: a clipped, redacted display id cannot name the
+        // question once the receipt carries the complete pair.
+        const names = decisionKeys === undefined || bottleneckKey === undefined
+            ? decision.id === bottleneck.id || decision.askCallId === bottleneck.id
+            : (() => {
+                const key = decisionKeys[index];
+                return (key !== undefined && (key.id === bottleneckKey || key.askCallId === bottleneckKey));
+            })();
+        if (!names)
+            return false;
         // A skipped item is recorded as answered with no choice; it never satisfies
         // the bottleneck's remedy.
-        ((decision.kind === 'answered' &&
+        return ((decision.kind === 'answered' &&
             (decision.option !== undefined ||
                 (decision.selected?.length ?? 0) > 0 ||
                 (decision.answer ?? '').trim() !== '')) ||
-            (decision.kind === 'assumed' && decision.reversible === true)));
+            (decision.kind === 'assumed' && decision.reversible === true));
+    });
 }
 /**
  * Whether one successful edit or write landed on a declared remedy target.
@@ -5227,7 +5320,7 @@ function targetMatched(targets, destination, workspace) {
  * dispatched question; a non-`lead` bottleneck is not a lead write while a
  * worker tool is visible.
  */
-function remedyMatched(evidence, bottleneck, id, workspace, workerVisible, decisions) {
+function remedyMatched(evidence, bottleneck, id, workspace, workerVisible, decisions, decisionKeys) {
     const checkpoint = evidence.checkpoint;
     if (checkpoint === undefined)
         return false;
@@ -5235,14 +5328,14 @@ function remedyMatched(evidence, bottleneck, id, workspace, workerVisible, decis
         return taggedWorkerStarted(evidence, id, bottleneck.id);
     }
     if (bottleneck.action === 'user_decision') {
-        return userDecisionRecorded(decisions, bottleneck);
+        return userDecisionRecorded(decisions, bottleneck, decisionKeys);
     }
     const workerOwned = bottleneck.owner !== 'lead' && workerVisible;
     // The worker remedy replaces a refused non-lead lead_action; without worker
     // tools a targeted edit/write stays the fail-open escape.
     if (workerOwned) {
         return (taggedWorkerStarted(evidence, id, bottleneck.id) ||
-            userDecisionRecorded(decisions, bottleneck));
+            userDecisionRecorded(decisions, bottleneck, decisionKeys));
     }
     for (const call of evidence.calls.values()) {
         if (call.index <= checkpoint.index || call.result !== 'success')
@@ -6213,6 +6306,27 @@ function writeAcceptedAmendmentEntries(workspace, sessionId, entries) {
     });
 }
 /**
+ * Restore one confirmed journal snapshot: bytes, or absence when null. The
+ * writer and the rollback recovery share it, so a failed restore can be retried
+ * from the rollback copy on a later call.
+ */
+async function restoreAmendmentJournal(workspace, sessionId, bytes) {
+    const path = amendmentsPath(workspace, sessionId);
+    if (bytes === null) {
+        try {
+            await unlink(path);
+        }
+        catch (error) {
+            if (error.code !== 'ENOENT')
+                throw error;
+        }
+        return;
+    }
+    const temporary = `${path}.restore.${randomUUID()}.tmp`;
+    await writeFile(temporary, bytes, 'utf8');
+    await rename(temporary, path);
+}
+/**
  * Whether the checkpoint call one acceptance entry names completed successfully.
  * The journal is committed before the final plan rename; a failed publish leaves
  * an inert entry, so the answer is not accepted until its call returns success.
@@ -6399,13 +6513,25 @@ function checkpointCoversAnswer(agent, workspace, askCallId, questionId, afterIn
         const receipt = verifiedCheckpointReceipt(agent, workspace, callId, turn);
         if (receipt === undefined)
             continue;
+        // Only an answered decision proves a human answer. When the receipt carries
+        // full-identity keys, only the exact keyed pair counts, and a key pinned to
+        // another observed answer does not cover this one.
+        const answeredOutcome = askOutcomeFor(agent, askCallId);
+        const observedDigest = answeredOutcome?.kind === 'answers' ? answerDigestOf(answeredOutcome.answers) : undefined;
         const names = receipt.decisions.some((decision, position) => {
-            if (decision.askCallId === askCallId && decision.id === questionId)
-                return true;
+            if (decision.kind !== 'answered')
+                return false;
             const key = receipt.decisionKeys?.[position];
-            return (key !== undefined &&
-                key.askCallId === decisionIdentity(askCallId) &&
-                key.id === decisionIdentity(questionId));
+            if (receipt.decisionKeys !== undefined) {
+                return (key !== undefined &&
+                    key.askCallId === decisionIdentity(askCallId) &&
+                    key.id === decisionIdentity(questionId) &&
+                    (key.answerSeq === undefined ||
+                        (answerSeq !== undefined && key.answerSeq === answerSeq)) &&
+                    (key.answerDigest === undefined ||
+                        (observedDigest !== undefined && key.answerDigest === observedDigest)));
+            }
+            return decision.askCallId === askCallId && decision.id === questionId;
         });
         if (names)
             return true;
@@ -7135,9 +7261,25 @@ function installCheckpointTool(ctx, stateFor, config, effectiveDefaultOnPending)
                     continue;
                 const observed = observedAnswerFor(agent, item.askCallId);
                 if (observed !== undefined) {
-                    acceptedAnswers.set(item.askCallId, { seq: observed.seq, digest: observed.digest });
+                    acceptedAnswers.set(item.askCallId, {
+                        index: observed.index,
+                        seq: observed.seq,
+                        digest: observed.digest,
+                    });
                 }
             }
+            /**
+             * Whether one accepted answer lost force before the publish result: a newer
+             * observed answer, a direct message after the accepted event, or a material
+             * epoch change. The checkpoint must then restore and fail, not return.
+             */
+            const answerNoLongerCurrent = (askCallId, captured) => {
+                const current = observedAnswerFor(agent, askCallId);
+                return (current === undefined ||
+                    current.seq !== captured.seq ||
+                    current.digest !== captured.digest ||
+                    answerTrustBroken(ctx, agent, captured.index, askCallId));
+            };
             const assumedDecisions = authenticated.filter((item) => item.kind === 'assumed');
             if (assumedDecisions.length > 0 && goal === undefined) {
                 throw new Error('work_checkpoint carries an assumed decision without a goal epoch; only an active goal authorizes an assumption');
@@ -7188,7 +7330,10 @@ function installCheckpointTool(ctx, stateFor, config, effectiveDefaultOnPending)
             const parallelComputed = computesParallel(lanes, workspace);
             // Restore an unfinished rollback (including the previous turn's) before
             // choosing the previous checkpoint, so revision, lane ages, and the
-            // bottleneck age read the confirmed record, not the rejected plan.
+            // bottleneck age read the confirmed record, not the rejected plan. The
+            // rollback copy is the single recovery source for the record and the
+            // accepted-amendment journal; it is discarded only after the current
+            // record is confirmed or both predecessors are restored.
             try {
                 const directory = checkpointDirectory(workspace, agent.session.id);
                 let backupNames = [];
@@ -7215,24 +7360,28 @@ function installCheckpointTool(ctx, stateFor, config, effectiveDefaultOnPending)
                     }
                     if (!isRecord(pending) ||
                         pending.version !== 1 ||
-                        typeof pending.rejectedCallId !== 'string') {
+                        typeof pending.rejectedCallId !== 'string' ||
+                        (pending.record !== null && typeof pending.record !== 'string') ||
+                        (pending.journal !== undefined &&
+                            pending.journal !== null &&
+                            typeof pending.journal !== 'string')) {
                         throw new Error('malformed rollback copy');
                     }
+                    const currentRead = readRollbackCurrent(recordPath);
+                    // An unreadable or unparseable current record is not absence: keep the
+                    // copy and fail this call retryably instead of deleting the only copy
+                    // of the confirmed predecessor.
+                    if (currentRead.status === 'invalid') {
+                        throw new Error('unreadable current checkpoint record');
+                    }
                     let current;
-                    try {
-                        current = JSON.parse(readFileSync(recordPath, 'utf8'));
-                    }
-                    catch {
-                        // An unreadable current record is not provable here; leave the copy
-                        // for the next call instead of failing the turn.
-                        current = undefined;
-                    }
+                    if (currentRead.status === 'ok')
+                        current = JSON.parse(currentRead.text);
                     const currentCallId = isRecord(current) && typeof current.callId === 'string' ? current.callId : undefined;
                     const currentDigest = isRecord(current) && typeof current.digest === 'string' ? current.digest : undefined;
+                    const rejectedCurrent = currentCallId === pending.rejectedCallId;
                     let confirmed = false;
-                    if (currentCallId !== undefined &&
-                        currentDigest !== undefined &&
-                        currentCallId === pending.rejectedCallId) {
+                    if (rejectedCurrent && currentDigest !== undefined) {
                         for (const event of sessionEvents(agent)) {
                             if (event.type !== 'tool/result' || event.data.message.isError === true)
                                 continue;
@@ -7245,7 +7394,7 @@ function installCheckpointTool(ctx, stateFor, config, effectiveDefaultOnPending)
                             }
                         }
                     }
-                    if (currentCallId === pending.rejectedCallId && !confirmed) {
+                    if (!confirmed && (rejectedCurrent || currentRead.status === 'absent')) {
                         if (typeof pending.record === 'string') {
                             const restorePath = `${recordPath}.recover.${randomUUID()}.tmp`;
                             await writeFile(restorePath, pending.record, 'utf8');
@@ -7260,6 +7409,12 @@ function installCheckpointTool(ctx, stateFor, config, effectiveDefaultOnPending)
                                     throw error;
                             }
                         }
+                    }
+                    // A rejected publish may have replaced the journal before its final
+                    // rename or receipt; restore the confirmed bytes before any reader
+                    // compares them. A successful publish keeps its new journal.
+                    if (!confirmed && pending.journal !== undefined) {
+                        await restoreAmendmentJournal(workspace, agent.session.id, pending.journal);
                     }
                     // A confirmed publish keeps its record; only the cleanup is retried.
                     try {
@@ -7360,10 +7515,27 @@ function installCheckpointTool(ctx, stateFor, config, effectiveDefaultOnPending)
                 }
                 previousRecord = undefined;
             }
+            // Capture the confirmed journal bytes before this call may replace them.
+            // The rollback record carries them so a failed publish can restore the
+            // journal on this call or the next one; they are never memory-only.
+            let confirmedJournal;
+            if (preparedJournal !== undefined) {
+                try {
+                    confirmedJournal = readFileSync(amendmentsPath(workspace, agent.session.id), 'utf8');
+                }
+                catch (error) {
+                    if (error.code !== 'ENOENT') {
+                        throw new Error(`work_checkpoint ${id} could not read the accepted-amendment journal at ${display}; no checkpoint was written, retry`);
+                    }
+                }
+            }
             if (!(await writeRecord(rollbackPath, {
                 version: 1,
                 rejectedCallId: callId,
                 record: previousRecord ?? null,
+                ...(preparedJournal === undefined
+                    ? {}
+                    : { journal: confirmedJournal === undefined ? null : confirmedJournal }),
             }))) {
                 throw new Error(`work_checkpoint ${id} could not preserve the previous record at ${display}; no checkpoint was written, retry`);
             }
@@ -7417,46 +7589,25 @@ function installCheckpointTool(ctx, stateFor, config, effectiveDefaultOnPending)
             // A cross-turn amendment's acceptance is kept beside the replaceable plan,
             // so a later same-turn checkpoint without decisions still settles it.
             for (const [askCallId, captured] of acceptedAnswers) {
-                const current = observedAnswerFor(agent, askCallId);
-                if (current === undefined ||
-                    current.seq !== captured.seq ||
-                    current.digest !== captured.digest) {
+                if (answerNoLongerCurrent(askCallId, captured)) {
                     try {
                         await unlink(stagedPath);
                     }
                     catch {
                         // The staged file was already absent.
                     }
-                    throw new Error(`work_checkpoint ${id} was answered again while it was being written at ${display}; no decision was recorded, retry the checkpoint with the new answer`);
-                }
-            }
-            // Keep the confirmed journal bytes until the publish lands; a failed
-            // rename or a late answer restores them with the previous record.
-            let confirmedJournal;
-            if (preparedJournal !== undefined) {
-                try {
-                    confirmedJournal = readFileSync(amendmentsPath(workspace, agent.session.id), 'utf8');
-                }
-                catch (error) {
-                    if (error.code !== 'ENOENT')
-                        throw error;
+                    throw new Error(`work_checkpoint ${id} was answered again or revoked while it was being written at ${display}; no decision was recorded, retry the checkpoint with the new answer`);
                 }
             }
             const restoreJournal = async () => {
                 if (preparedJournal === undefined)
                     return;
                 try {
-                    if (confirmedJournal === undefined) {
-                        await unlink(amendmentsPath(workspace, agent.session.id));
-                    }
-                    else {
-                        const temp = `${amendmentsPath(workspace, agent.session.id)}.restore.${randomUUID()}.tmp`;
-                        await writeFile(temp, confirmedJournal, 'utf8');
-                        await rename(temp, amendmentsPath(workspace, agent.session.id));
-                    }
+                    await restoreAmendmentJournal(workspace, agent.session.id, confirmedJournal === undefined ? null : confirmedJournal);
                 }
                 catch {
-                    // The health check holds the next call if the restore did not land.
+                    // The rollback copy holds the same bytes; the next call retries the
+                    // restore before comparing or publishing.
                 }
             };
             if (written &&
@@ -7495,10 +7646,7 @@ function installCheckpointTool(ctx, stateFor, config, effectiveDefaultOnPending)
             // result must not leave a published record for the earlier choice.
             if (published) {
                 for (const [askCallId, captured] of acceptedAnswers) {
-                    const current = observedAnswerFor(agent, askCallId);
-                    if (current === undefined ||
-                        current.seq !== captured.seq ||
-                        current.digest !== captured.digest) {
+                    if (answerNoLongerCurrent(askCallId, captured)) {
                         await restoreJournal();
                         // Restore the previous confirmed record; only a rollback with no
                         // predecessor deletes the turn file. A failed restore keeps the
@@ -7527,7 +7675,7 @@ function installCheckpointTool(ctx, stateFor, config, effectiveDefaultOnPending)
                                 // The rollback copy remains; the next call recovers it.
                             }
                         }
-                        throw new Error(`work_checkpoint ${id} was answered again during its final publish at ${display}; no decision was recorded, retry the checkpoint with the new answer`);
+                        throw new Error(`work_checkpoint ${id} was answered again or revoked during its final publish at ${display}; no decision was recorded, retry the checkpoint with the new answer`);
                     }
                 }
             }
@@ -7536,10 +7684,7 @@ function installCheckpointTool(ctx, stateFor, config, effectiveDefaultOnPending)
             // restore the predecessor (or keep the copy for the next retry).
             if (published) {
                 for (const [askCallId, captured] of acceptedAnswers) {
-                    const current = observedAnswerFor(agent, askCallId);
-                    if (current === undefined ||
-                        current.seq !== captured.seq ||
-                        current.digest !== captured.digest) {
+                    if (answerNoLongerCurrent(askCallId, captured)) {
                         await restoreJournal();
                         if (previousRecord !== undefined) {
                             const restorePath = `${path}.restore.${randomUUID()}.tmp`;
@@ -7564,7 +7709,7 @@ function installCheckpointTool(ctx, stateFor, config, effectiveDefaultOnPending)
                                 // The rollback copy remains for the next retry.
                             }
                         }
-                        throw new Error(`work_checkpoint ${id} was answered again during its publish cleanup at ${display}; no decision was recorded, retry the checkpoint with the new answer`);
+                        throw new Error(`work_checkpoint ${id} was answered again or revoked during its publish cleanup at ${display}; no decision was recorded, retry the checkpoint with the new answer`);
                     }
                 }
             }
@@ -8411,7 +8556,17 @@ function installCheckpointGate(ctx, config, stateFor) {
             const callId = latestCheckpointCallId(agent, turn);
             const receipt = callId === undefined ? undefined : verifiedCheckpointReceipt(agent, workspace, callId, turn);
             if (receipt !== undefined) {
-                plan = { ...plan, decisions: receiptDecisionsFor(receipt, epochNow, turn) };
+                plan = {
+                    ...plan,
+                    decisions: receiptDecisionsFor(receipt, epochNow, turn),
+                    decisionKeys: receiptDecisionKeysFor(receipt, epochNow, turn),
+                };
+            }
+            else if (callId !== undefined &&
+                // A read error is not an absent receipt: the submitted decisions were
+                // never authenticated, so they cannot satisfy the remedy.
+                checkpointReceiptUnreadable(workspace, agent.session.id, turn)) {
+                plan = { ...plan, decisions: [] };
             }
         }
         // A logged successful call is a checkpoint even if its arguments are
@@ -8439,7 +8594,7 @@ function installCheckpointGate(ctx, config, stateFor) {
         const bottleneck = plan.bottleneck;
         if (bottleneck === undefined)
             return;
-        if (!remedyMatched(evidence, bottleneck, id, workspace, workerVisible, plan.decisions)) {
+        if (!remedyMatched(evidence, bottleneck, id, workspace, workerVisible, plan.decisions, plan.decisionKeys)) {
             refuse(agent, budget, composeRemedyRequest(id, bottleneck, config.maxMessageChars, workspace, workerVisible), `goal-continuity: work checkpoint ${id} needs its bottleneck remedy`, `this turn closed without the ${bottleneck.action} remedy for bottleneck "${storedText(bottleneck.id, workspace, MAX_CHECKPOINT_PATH_CHARS)}" after the refusal cap`, signal);
             return;
         }
@@ -11197,10 +11352,14 @@ export function apply(ctx, config) {
                 const observed = observedAnswerFor(agent, callId);
                 return decisions.some((decision, position) => {
                     const key = keys[position];
-                    // The stored identity is clipped and redacted; the fixed-length key is
-                    // the authority that still names this complete ask and question.
-                    const names = key !== undefined
-                        ? key.askCallId === decisionIdentity(callId) && key.id === decisionIdentity(id)
+                    // A keyed receipt is matched only by its full ask+question pair; the
+                    // stored identity is clipped and redacted and can collide. Legacy
+                    // receipts without keys keep the display match.
+                    const keyedReceipt = checkpoint.receipt.decisionKeys !== undefined;
+                    const names = keyedReceipt
+                        ? key !== undefined &&
+                            key.askCallId === decisionIdentity(callId) &&
+                            key.id === decisionIdentity(id)
                         : decision.askCallId === callId && decision.id === id;
                     // A receipt bound to an observed answer covers only that exact answer;
                     // a later answer (or another one) means the pair was not confirmed.
@@ -11534,8 +11693,15 @@ export function apply(ctx, config) {
                 // returns a result text for a decision-less plan. Only a receipt that
                 // matches this call and its returned digest replaces the last plan.
                 const turn = typeof event.data.turn === 'number' ? event.data.turn : 0;
-                if (verifiedCheckpointReceipt(agent, workspace, callId, turn) === undefined)
+                if (verifiedCheckpointReceipt(agent, workspace, callId, turn) === undefined) {
+                    // A read error is not proof of absence: the last plan may still depend
+                    // on the ask, so keep the hold until a successful read or a new
+                    // independent plan replaces this record.
+                    if (checkpointReceiptUnreadable(workspace, agent.session.id, turn)) {
+                        latest = { unreadable: true };
+                    }
                     continue;
+                }
                 try {
                     const input = parseCheckpointInput(JSON.parse(event.data.arguments));
                     // A done plan has no live dependency; it must not inherit the previous
@@ -11559,6 +11725,9 @@ export function apply(ctx, config) {
         /** Whether the last successful plan still needs this ask's decision. */
         const planDependsOn = (callId, questionIds) => {
             const plan = lastSuccessfulPlan();
+            // An unreadable receipt cannot prove that the last plan does not depend.
+            if (plan?.unreadable === true)
+                return true;
             if (plan?.action !== 'user_decision' || plan.bottleneckId === undefined)
                 return false;
             return plan.bottleneckId === callId || questionIds.includes(plan.bottleneckId);
@@ -11977,13 +12146,18 @@ export function apply(ctx, config) {
             // recorded before the revocation may cover it.
             if (wait.revoked === true)
                 return true;
-            const covered = plan?.decisions?.some((decision) => decision.askCallId === wait.askCallId &&
-                (wait.questions.length === 0 || wait.questions.includes(decision.id)) &&
-                (decision.kind !== 'answered' || !journalUnreadable)) === true ||
-                plan?.decisionKeys?.some((key, index) => key.askCallId === decisionIdentity(wait.askCallId) &&
+            // When the receipt carries full-identity keys, only the exact key pair
+            // covers the wait; a clipped, redacted display id can collide with a
+            // different question and is never evidence.
+            const keyed = plan?.decisionKeys !== undefined;
+            const covered = (keyed
+                ? plan.decisionKeys.some((key, index) => key.askCallId === decisionIdentity(wait.askCallId) &&
                     (wait.questions.length === 0 ||
                         wait.questions.some((id) => key.id === decisionIdentity(id))) &&
-                    (plan.decisions?.[index]?.kind !== 'answered' || !journalUnreadable)) === true;
+                    (plan.decisions?.[index]?.kind !== 'answered' || !journalUnreadable))
+                : (plan?.decisions?.some((decision) => decision.askCallId === wait.askCallId &&
+                    (wait.questions.length === 0 || wait.questions.includes(decision.id)) &&
+                    (decision.kind !== 'answered' || !journalUnreadable)) ?? false)) === true;
             return !covered;
         });
         const stop = ask !== undefined

@@ -1157,6 +1157,10 @@ interface CheckpointDecisionRecord {
   readonly keyId?: string
   /** The stored full-identity hash of `askCallId`. */
   readonly keyAsk?: string
+  /** The observed answer event the answered receipt accepted. */
+  readonly answerSeq?: number
+  /** Whether the record carries full-identity keys: display matching is then forbidden. */
+  readonly keyed: boolean
 }
 
 /** The fixed-length identity the host stores beside a bounded decision id. */
@@ -1166,17 +1170,22 @@ function decisionKey(value: string): string {
 
 /** Whether a persisted decision names one complete ask call. */
 function namesAsk(decision: CheckpointDecisionRecord, askCallId: string): boolean {
-  return decision.askCallId === askCallId || decision.keyAsk === decisionKey(askCallId)
+  return decision.keyed
+    ? decision.keyAsk === decisionKey(askCallId)
+    : decision.askCallId === askCallId
 }
 
 /** Whether a persisted decision names one complete question id. */
 function namesQuestion(decision: CheckpointDecisionRecord, questionId: string): boolean {
-  return decision.id === questionId || decision.keyId === decisionKey(questionId)
+  return decision.keyed ? decision.keyId === decisionKey(questionId) : decision.id === questionId
 }
 
 function persistedDecisions(record: CheckpointCloseRecord): CheckpointDecisionRecord[] {
   if (!Array.isArray(record.decisions)) return []
   const keys = Array.isArray(record.decisionKeys) ? record.decisionKeys : []
+  // A record that carries decisionKeys is matched by the full pair only; the
+  // display ids are clipped and redacted and can collide across questions.
+  const keyed = Array.isArray(record.decisionKeys)
   return record.decisions.flatMap((entry, index) => {
     if (!isRecord(entry)) return []
     if (typeof entry.id !== 'string' || typeof entry.askCallId !== 'string') return []
@@ -1187,9 +1196,11 @@ function persistedDecisions(record: CheckpointCloseRecord): CheckpointDecisionRe
         id: entry.id,
         askCallId: entry.askCallId,
         kind: entry.kind,
+        keyed,
         ...(typeof entry.reversible === 'boolean' ? { reversible: entry.reversible } : {}),
         ...(isRecord(key) && typeof key.id === 'string' ? { keyId: key.id } : {}),
         ...(isRecord(key) && typeof key.askCallId === 'string' ? { keyAsk: key.askCallId } : {}),
+        ...(isRecord(key) && typeof key.answerSeq === 'number' ? { answerSeq: key.answerSeq } : {}),
       },
     ]
   })
@@ -1746,6 +1757,18 @@ export function checkpointCloseIssue(input: {
     readonly order: number
     readonly questionIds?: readonly string[]
   }[]
+  /**
+   * Every observed answer event of the goal, including one the reply filter
+   * removed, so a revocation can be ordered against the accepted answer rather
+   * than only against the checkpoint result.
+   */
+  readonly answerOrders?: readonly {
+    readonly askCallId: string
+    readonly order: number
+    /** The durable answer event sequence the receipt pins as `answerSeq`. */
+    readonly seq?: number
+    readonly questionIds?: readonly string[]
+  }[]
   /** Event order of the latest successful checkpoint result, for reply ordering. */
   readonly checkpointOrder?: number
   /** Timed asks of the current goal whose result is still pending. */
@@ -1915,12 +1938,44 @@ export function checkpointCloseIssue(input: {
     if (epochMismatch && !(recordedEpoch === undefined && input.epoch === undefined)) {
       return 'the checkpoint records an answered decision whose goal epoch no longer matches; write an amended work_checkpoint before the close'
     }
-    // A direct user message after the accepted checkpoint revokes the answer.
-    if (
-      input.lastDirectMessageSeq !== undefined &&
-      (input.checkpointOrder === undefined || input.lastDirectMessageSeq > input.checkpointOrder)
-    ) {
-      return 'the checkpoint records an answered decision revoked by a later direct user message; write an amended work_checkpoint before the close'
+    // A direct user message revokes an answered decision when it follows the
+    // observed answer event the receipt accepted. Comparing it with the
+    // checkpoint result alone misses a message that arrived during the final
+    // rename: the result lands after that message.
+    const answerEventOrder = (decision: CheckpointDecisionRecord): number | undefined => {
+      const named = (entry: {
+        readonly askCallId: string
+        readonly questionIds?: readonly string[]
+      }): boolean =>
+        namesAsk(decision, entry.askCallId) &&
+        (entry.questionIds === undefined ||
+          entry.questionIds.length === 0 ||
+          entry.questionIds.some((id) => namesQuestion(decision, id)))
+      const orders = (input.answerOrders ?? [])
+        .filter(named)
+        .map((entry) => ({ order: entry.order, seq: entry.seq }))
+      const replies = (input.questionReplies ?? [])
+        .filter(named)
+        .map((entry) => ({ order: entry.order, seq: undefined as number | undefined }))
+      const seen = orders.length > 0 ? orders : replies
+      if (seen.length === 0) return undefined
+      if (decision.answerSeq !== undefined) {
+        const pinned = seen.filter((entry) => entry.seq === decision.answerSeq)
+        if (pinned.length > 0) return Math.max(...pinned.map((entry) => entry.order))
+      }
+      return Math.max(...seen.map((entry) => entry.order))
+    }
+    const directSeq = input.lastDirectMessageSeq
+    if (directSeq !== undefined) {
+      const revoked = answeredDecisions.find((decision) => {
+        const order = answerEventOrder(decision)
+        return order === undefined
+          ? input.checkpointOrder === undefined || directSeq > input.checkpointOrder
+          : directSeq > order
+      })
+      if (revoked !== undefined) {
+        return 'the checkpoint records an answered decision revoked by a later direct user message; write an amended work_checkpoint before the close'
+      }
     }
   }
   // Every assumed decision is re-checked, not only the one the bottleneck names:
@@ -2281,6 +2336,12 @@ export function checkpointGateIssue(
     readonly questionReplies?: readonly {
       readonly askCallId: string
       readonly order: number
+      readonly questionIds?: readonly string[]
+    }[]
+    readonly answerOrders?: readonly {
+      readonly askCallId: string
+      readonly order: number
+      readonly seq?: number
       readonly questionIds?: readonly string[]
     }[]
     readonly checkpointOrder?: number
