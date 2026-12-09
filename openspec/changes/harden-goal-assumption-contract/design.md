@@ -107,7 +107,10 @@ this change.
   `tool/result` answer or a later `user-question-reply`. A re-ask that needs a fresh human answer is
   not eligible for automatic assumption: a `pending` result keeps the withholding until the human
   reply. A fresh ask for a skipped batch question links to the original call that owns that
-  question; the confirmed answer clears only that question's hold. The settled Telegram question
+  question; the confirmed answer clears only that question's hold. The skipped-question right is per
+  question: a fresh ask that repeats an answered question is denied, and a partial replacement covers
+  only the questions it repeats, so the original call keeps its other answers recordable. The settled
+  Telegram question
   path (`commitSettlement`) cannot accept a reply, so this is
   the supported way to obtain a fresh answer after the turn boundary.
 - **Pre-goal answered exception.** A genuine answered decision recorded before the first goal carries

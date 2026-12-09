@@ -1097,6 +1097,7 @@ describe('owned checkpoint decisions', () => {
         readonly recordVersion?: 1 | 2 | 3 | 'missing'
         readonly amendmentJournalState?: 'ok' | 'missing' | 'unreadable'
         readonly observedFormat2?: boolean
+        readonly omitObservation?: boolean
       } = {},
     ) => {
       const assumed = decisions.some((decision) => decision.kind === 'assumed')
@@ -1127,16 +1128,19 @@ describe('owned checkpoint decisions', () => {
           ...(epoch === undefined ? {} : { epoch }),
         },
         checkpointId: 'checkpoint-1-aaaaaaaa',
-        observations: [
-          {
-            toolName: 'work_checkpoint',
-            arguments: {},
-            ok: true,
-            seq: 1,
-            callId: 'call-cp',
-            detail: `Decision digest ${digest}; call call-cp.${options.observedFormat2 === true ? ' Format 2.' : ''}`,
-          },
-        ],
+        observations:
+          options.omitObservation === true
+            ? []
+            : [
+                {
+                  toolName: 'work_checkpoint',
+                  arguments: {},
+                  ok: true,
+                  seq: 1,
+                  callId: 'call-cp',
+                  detail: `Decision digest ${digest}; call call-cp.${options.observedFormat2 === true ? ' Format 2.' : ''}`,
+                },
+              ],
         bottleneckAge: 2,
         checkpointOrder: options.checkpointOrder ?? 2,
         questionReplies: options.questionReplies ?? [],
@@ -1196,6 +1200,17 @@ describe('owned checkpoint decisions', () => {
       }),
     ).toBeUndefined()
     expect(legacySeen).toBe(false)
+    // Without a confirmed old-format result the exception is ambiguous: the close
+    // has no provenance and must refuse rather than grant the fallback.
+    legacySeen = undefined
+    expect(
+      close(assumed, {
+        recordVersion: 1,
+        omitObservation: true,
+        assumptionActive: captureLegacy,
+      }),
+    ).toBeDefined()
+    expect(legacySeen).not.toBe(true)
     expect(close(assumed, { recordVersion: 3, assumptionActive: captureLegacy })).toBeUndefined()
     expect(legacySeen).toBe(false)
     expect(

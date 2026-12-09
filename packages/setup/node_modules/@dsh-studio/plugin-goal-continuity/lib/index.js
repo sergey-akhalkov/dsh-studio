@@ -1215,6 +1215,9 @@ function readDecisionGuard(workspace, goalId) {
             (entry.answerable === undefined || typeof entry.answerable === 'boolean') &&
             (entry.reask === undefined || typeof entry.reask === 'boolean') &&
             (entry.reaskPrior === undefined || typeof entry.reaskPrior === 'string') &&
+            (entry.reaskQuestionKeys === undefined ||
+                (Array.isArray(entry.reaskQuestionKeys) &&
+                    entry.reaskQuestionKeys.every((key) => typeof key === 'string' && /^[a-f0-9]{32}$/u.test(key)))) &&
             (entry.settledTurn === undefined ||
                 (typeof entry.settledTurn === 'number' && Number.isSafeInteger(entry.settledTurn))))
         : [];
@@ -1294,18 +1297,22 @@ function reserveDecisionGuard(ctx, agent, workspace, goalId, entry) {
                 !live &&
                 !answerTrustBroken(ctx, agent, observation.index, prior.askCallId);
             // A reply that skipped this question records no choice, so one fresh ask is
-            // the remedy for the unanswered id even while the original entry is open.
-            const skipped = (() => {
+            // the remedy for that unanswered id. The right is per question: a fresh ask
+            // that also repeats an answered question is not the skipped-question remedy.
+            const skippedRight = (() => {
+                if (entry.questionIds === undefined || entry.questionIds.length === 0)
+                    return false;
                 const outcome = askOutcomeFor(agent, prior.askCallId);
                 if (outcome?.kind !== 'answers')
                     return false;
                 const answered = new Set(outcome.answers
                     .filter((answer) => answer.selected.length > 0 || (answer.custom ?? '').trim() !== '')
                     .map((answer) => answer.id));
-                return askQuestionIdsForCall(agent, prior.askCallId).some((id) => !answered.has(id));
+                const skipped = askQuestionIdsForCall(agent, prior.askCallId).filter((id) => !answered.has(id));
+                return entry.questionIds.every((id) => skipped.includes(id));
             })();
             if (prior.phase !== 'outcome' || prior.answerable === true) {
-                if (!journalFinal && !skipped)
+                if (!journalFinal && !skippedRight)
                     return undefined;
                 prior.phase = 'outcome';
                 prior.answerable = false;
@@ -1317,7 +1324,7 @@ function reserveDecisionGuard(ctx, agent, workspace, goalId, entry) {
             // a skipped question records no choice, so its exact hold may be re-asked.
             const recorded = observation !== undefined &&
                 askQuestionIdsForCall(agent, prior.askCallId).some((id) => checkpointCoversAnswer(agent, workspace, prior.askCallId, id, observation.index));
-            if (!recorded && !journalFinal && !skipped)
+            if (!recorded && !journalFinal && !skippedRight)
                 return undefined;
             reaskPrior = prior.askCallId;
         }
@@ -1328,7 +1335,16 @@ function reserveDecisionGuard(ctx, agent, workspace, goalId, entry) {
         askCallId: entry.askCallId,
         ...(entry.bottleneckId === undefined ? {} : { bottleneckId: entry.bottleneckId }),
         phase: 'reserved',
-        ...(reaskPrior === undefined ? {} : { reask: true, reaskPrior }),
+        ...(reaskPrior === undefined
+            ? {}
+            : {
+                reask: true,
+                reaskPrior,
+                // A partial re-ask replaces only the questions it repeats.
+                ...(entry.questionIds === undefined || entry.questionIds.length === 0
+                    ? {}
+                    : { reaskQuestionKeys: entry.questionIds.map(decisionIdentity) }),
+            }),
         at: new Date().toISOString(),
     });
     return writeDecisionGuard(workspace, goalId, record)
@@ -1357,13 +1373,21 @@ function promoteDecisionGuard(workspace, goalId, askCallId, phase) {
  * the current authority for that question, so the settled call may not be
  * reused even after a newer checkpoint records the replacement's answer.
  */
-function openReplacementAsk(agent, workspace, goalId, askCallId) {
+function openReplacementAsk(agent, workspace, goalId, askCallId, questionId) {
+    const questionKey = questionId === undefined ? undefined : decisionIdentity(questionId);
     for (const entry of readDecisionGuard(workspace, goalId).entries) {
         if (entry.reask !== true || entry.reaskPrior !== askCallId)
             continue;
         // A reservation the journal never dispatched is not a confirmed re-ask.
         if (entry.phase === 'reserved' && askCallEventIndex(agent, entry.askCallId) < 0)
             continue;
+        // A partial re-ask replaces only the questions it repeats; the legacy entry
+        // without keys replaces the whole call.
+        if (questionKey !== undefined &&
+            Array.isArray(entry.reaskQuestionKeys) &&
+            !entry.reaskQuestionKeys.includes(questionKey)) {
+            continue;
+        }
         return entry.askCallId;
     }
     return undefined;
@@ -6043,9 +6067,24 @@ function readAcceptedAmendmentJournal(workspace, sessionId) {
     }
     return { status: 'ok', entries };
 }
-/** Whether the durable amendment journal is readable, absent, or unreadable. */
-function amendmentJournalStatus(workspace, sessionId) {
-    return readAcceptedAmendmentJournal(workspace, sessionId).status;
+/**
+ * The one integrity check for the journal: structure, digest, and sequence. A
+ * row whose sequence matches the observed answer while its digest names an older
+ * answer is a contradiction; every reader treats the whole ledger as unreadable.
+ */
+function amendmentJournalHealth(agent, workspace, sessionId) {
+    const journal = readAcceptedAmendmentJournal(workspace, sessionId);
+    if (journal.status !== 'ok')
+        return journal.status;
+    for (const entry of journal.entries) {
+        const observed = observedAnswerFor(agent, entry.askCallId);
+        if (observed !== undefined &&
+            observed.seq === entry.answerSeq &&
+            observed.digest !== entry.answerDigest) {
+            return 'invalid';
+        }
+    }
+    return 'ok';
 }
 function readAcceptedAmendments(workspace, sessionId) {
     const journal = readAcceptedAmendmentJournal(workspace, sessionId);
@@ -6063,7 +6102,7 @@ function recordAcceptedAmendments(workspace, sessionId, goalId, agent, decisions
         return true;
     // Never replace a journal that exists but cannot be read: that would drop the
     // acceptances already in it. The read below returns undefined in that case.
-    if (amendmentJournalStatus(workspace, sessionId) === 'invalid')
+    if (amendmentJournalHealth(agent, workspace, sessionId) === 'invalid')
         return false;
     const current = readAcceptedAmendments(workspace, sessionId);
     if (current === undefined)
@@ -6487,7 +6526,7 @@ function authenticateDecisions(ctx, agent, workspace, goal, decisions, config) {
             // A confirmed re-ask supersedes the call it repeats: only the current call
             // may record the decision while the replacement is still open.
             if (goal !== undefined) {
-                const replacement = openReplacementAsk(agent, workspace, goal.id, askCallId);
+                const replacement = openReplacementAsk(agent, workspace, goal.id, askCallId, decision.id);
                 if (replacement !== undefined) {
                     throw new Error(`work_checkpoint.${field}.askCallId names a call superseded by re-ask "${replacement}"; record the answer to the current call`);
                 }
@@ -6517,7 +6556,7 @@ function authenticateDecisions(ctx, agent, workspace, goal, decisions, config) {
                 }
                 // An unreadable ledger cannot confirm or refuse the replay. Fail closed and
                 // retry instead of recording the same answer twice or dropping coverage.
-                if (amendmentJournalStatus(workspace, agent.session.id) === 'invalid') {
+                if (amendmentJournalHealth(agent, workspace, agent.session.id) === 'invalid') {
                     throw new Error(`work_checkpoint.${field} cannot read the accepted-amendment journal; retry the checkpoint`);
                 }
                 if (checkpointCoversAnswer(agent, workspace, askCallId, decision.id, outcome.index, currentTurn)) {
@@ -6747,7 +6786,7 @@ function hostDecisionMerges(ctx, agent, goal, supplied, reviewWorkspace, config)
     const reaskDigests = new Set(guardEntries.filter((entry) => entry.reask === true).map((entry) => entry.decisionDigest));
     // A confirmed replacement ask is the current authority for its question; the
     // replaced call's answer must not be auto-merged behind the explicit check.
-    const replacedByOpenAsk = (askCallId) => openReplacementAsk(agent, reviewWorkspace, goal.id, askCallId) !== undefined;
+    const replacedByOpenAsk = (askCallId, questionId) => openReplacementAsk(agent, reviewWorkspace, goal.id, askCallId, questionId) !== undefined;
     for (const record of assumptionRecords(reviewWorkspace, agent.session.id)) {
         if (record.goalId !== goal.id || covered.has(record.askCallId))
             continue;
@@ -6811,7 +6850,7 @@ function hostDecisionMerges(ctx, agent, goal, supplied, reviewWorkspace, config)
     for (const entry of guardEntries) {
         if (entry.reask !== true || covered.has(entry.askCallId))
             continue;
-        if (entry.reaskPrior === undefined || replacedByOpenAsk(entry.askCallId))
+        if (entry.reaskPrior === undefined)
             continue;
         const outcome = askOutcomeFor(agent, entry.askCallId);
         if (outcome?.kind !== 'answers')
@@ -6823,6 +6862,9 @@ function hostDecisionMerges(ctx, agent, goal, supplied, reviewWorkspace, config)
         for (const answer of outcome.answers) {
             if (answer.selected.length === 0 && (answer.custom ?? '').trim() === '')
                 continue;
+            // A newer re-ask replaces only the questions it repeats.
+            if (replacedByOpenAsk(entry.askCallId, answer.id))
+                continue;
             merged.push(decisionForAnswer(entry.askCallId, answer));
         }
         covered.add(entry.askCallId);
@@ -6833,8 +6875,6 @@ function hostDecisionMerges(ctx, agent, goal, supplied, reviewWorkspace, config)
     for (const entry of guardEntries) {
         if (entry.reask === true || covered.has(entry.askCallId))
             continue;
-        if (replacedByOpenAsk(entry.askCallId))
-            continue;
         const outcome = askOutcomeFor(agent, entry.askCallId);
         if (outcome?.kind !== 'answers')
             continue;
@@ -6844,6 +6884,9 @@ function hostDecisionMerges(ctx, agent, goal, supplied, reviewWorkspace, config)
             continue;
         for (const answer of outcome.answers) {
             if (answer.selected.length === 0 && (answer.custom ?? '').trim() === '')
+                continue;
+            // A partial re-ask replaces only its questions; the other answers stay valid.
+            if (replacedByOpenAsk(entry.askCallId, answer.id))
                 continue;
             merged.push(decisionForAnswer(entry.askCallId, answer));
         }
@@ -7140,6 +7183,15 @@ function installCheckpointTool(ctx, stateFor, config, effectiveDefaultOnPending)
             // Stage the plan, commit the accepted-answer journal, then rename the plan
             // into place: a refused journal leaves the previous successful record.
             const stagedPath = `${path}.staged`;
+            // Capture the previous same-turn record before the staged publish replaces
+            // it, so a rolled-back final publish can restore it atomically.
+            let previousRecord;
+            try {
+                previousRecord = readFileSync(path, 'utf8');
+            }
+            catch {
+                previousRecord = undefined;
+            }
             const written = await writeRecord(stagedPath, {
                 version: 2,
                 checkpoint: id,
@@ -7245,11 +7297,30 @@ function installCheckpointTool(ctx, stateFor, config, effectiveDefaultOnPending)
                     if (current === undefined ||
                         current.seq !== captured.seq ||
                         current.digest !== captured.digest) {
-                        try {
-                            await unlink(path);
+                        // Restore the previous confirmed record; only a rollback with no
+                        // predecessor deletes the turn file.
+                        if (previousRecord === undefined) {
+                            try {
+                                await unlink(path);
+                            }
+                            catch {
+                                // The record was already absent.
+                            }
                         }
-                        catch {
-                            // The record was already absent.
+                        else {
+                            const restorePath = `${path}.restore.${randomUUID()}.tmp`;
+                            try {
+                                await writeFile(restorePath, previousRecord, 'utf8');
+                                await rename(restorePath, path);
+                            }
+                            catch {
+                                try {
+                                    await unlink(restorePath);
+                                }
+                                catch {
+                                    // The restore temporary was already absent.
+                                }
+                            }
                         }
                         throw new Error(`work_checkpoint ${id} was answered again during its final publish at ${display}; no decision was recorded, retry the checkpoint with the new answer`);
                     }
@@ -8269,7 +8340,7 @@ export function apply(ctx, config) {
                 return false;
             try {
                 const live = agent;
-                if (amendmentJournalStatus(stateWorkspaceFor(ctx, live), live.session.id) === 'invalid') {
+                if (amendmentJournalHealth(live, stateWorkspaceFor(ctx, live), live.session.id) === 'invalid') {
                     return false;
                 }
                 const observation = observedAnswerFor(live, askCallId);
@@ -8321,22 +8392,8 @@ export function apply(ctx, config) {
                 return 'ok';
             try {
                 const live = agent;
-                const journal = readAcceptedAmendmentJournal(stateWorkspaceFor(ctx, live), live.session.id);
-                if (journal.status === 'missing')
-                    return 'missing';
-                if (journal.status === 'invalid')
-                    return 'unreadable';
-                // A row whose sequence matches the current answer but whose digest is an
-                // older answer's is a contradiction; the journal cannot authenticate it.
-                for (const entry of journal.entries) {
-                    const observed = observedAnswerFor(live, entry.askCallId);
-                    if (observed !== undefined &&
-                        observed.seq === entry.answerSeq &&
-                        observed.digest !== entry.answerDigest) {
-                        return 'unreadable';
-                    }
-                }
-                return 'ok';
+                const status = amendmentJournalHealth(live, stateWorkspaceFor(ctx, live), live.session.id);
+                return status === 'ok' ? 'ok' : status === 'missing' ? 'missing' : 'unreadable';
             }
             catch {
                 return 'unreadable';
@@ -10778,7 +10835,7 @@ export function apply(ctx, config) {
         const questions = new Map();
         // An unreadable accepted-amendment journal proves no answer was accepted;
         // a saved checkpoint's answered decision must not lift the hold by itself.
-        const journalUnreadable = amendmentJournalStatus(workspace, agent.session.id) === 'invalid';
+        const journalUnreadable = amendmentJournalHealth(agent, workspace, agent.session.id) === 'invalid';
         const answers = new Map();
         const pending = new Map();
         const waits = [];
@@ -11638,7 +11695,7 @@ export function apply(ctx, config) {
             return goal === undefined ? undefined : currentEpoch(ctx, goal, stateWorkspace);
         }));
         // A covered first wait must not hide a second decision that is still unanswered.
-        const journalUnreadable = amendmentJournalStatus(stateWorkspace, agent.session.id) === 'invalid';
+        const journalUnreadable = amendmentJournalHealth(agent, stateWorkspace, agent.session.id) === 'invalid';
         const ask = unsettledAsks(agent, turn).find((wait) => {
             // A revoked recorded decision is a fresh-decision gate: no plan entry
             // recorded before the revocation may cover it.

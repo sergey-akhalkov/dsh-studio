@@ -10126,6 +10126,7 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
             | {
                 amendmentCoversFor?: (...args: unknown[]) => unknown
                 amendmentJournalStateFor?: (agent: unknown) => unknown
+                reaskLinksFor?: (agent: unknown) => unknown
               }
             | undefined
           try {
@@ -10149,6 +10150,8 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
             askCallId: string
             order: number
             questionIds: readonly string[]
+            /** The questions this reply actually answered; a skipped one is absent. */
+            answeredIds: readonly string[]
             turn: number
           }> = []
           /** The last successful checkpoint in each turn: its call and optional digest. */
@@ -10311,6 +10314,7 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
                   askCallId: callId,
                   order: index,
                   questionIds: askQuestionIdsByCall.get(callId) ?? answered,
+                  answeredIds: answered,
                   turn,
                 })
               }
@@ -10339,6 +10343,12 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
                     : textOf(event.data?.content),
                 ) ??
                 [],
+              answeredIds:
+                answerIdsOf(
+                  typeof event.data?.text === 'string'
+                    ? event.data.text
+                    : textOf(event.data?.content),
+                ) ?? [],
               turn,
             })
           }
@@ -10405,6 +10415,39 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
            * accepted amendment, or the durable acceptance the goal host keeps
            * beside a replaced turn file.
            */
+          let reaskLinks: readonly { priorAskCallId: string; askCallId: string }[] | undefined
+          /** The reply's call and the confirmed re-asks linked to it, transitively. */
+          const linkedCalls = (callId: string): readonly string[] => {
+            if (reaskLinks === undefined) {
+              let links: { priorAskCallId: string; askCallId: string }[] = []
+              try {
+                const raw = continuity?.reaskLinksFor?.(payload.agent)
+                if (Array.isArray(raw)) {
+                  links = raw.filter(
+                    (entry): entry is { priorAskCallId: string; askCallId: string } =>
+                      isRecord(entry) &&
+                      typeof entry.priorAskCallId === 'string' &&
+                      typeof entry.askCallId === 'string',
+                  )
+                }
+              } catch {
+                links = []
+              }
+              reaskLinks = links
+            }
+            const calls = [callId]
+            for (let pass = 0; pass < 8; pass += 1) {
+              let added = false
+              for (const link of reaskLinks) {
+                if (calls.includes(link.priorAskCallId) && !calls.includes(link.askCallId)) {
+                  calls.push(link.askCallId)
+                  added = true
+                }
+              }
+              if (!added) break
+            }
+            return calls
+          }
           const alreadySettled = (reply: {
             readonly askCallId: string
             readonly order: number
@@ -10427,8 +10470,8 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
             if (
               reply.questionIds.every((id) => {
                 try {
-                  return (
-                    continuity?.amendmentCoversFor?.(payload.agent, reply.askCallId, id) === true
+                  return linkedCalls(reply.askCallId).some(
+                    (call) => continuity?.amendmentCoversFor?.(payload.agent, call, id) === true,
                   )
                 } catch {
                   return false
@@ -10441,11 +10484,14 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
               const saved = savedAnswerKeys(turn)
               // An earlier checkpoint cannot settle a later answer event.
               if (saved === undefined || saved.order <= reply.order) continue
+              const calls = linkedCalls(reply.askCallId)
               if (
-                reply.questionIds.every(
-                  (id) =>
-                    saved.keys.has(`${reply.askCallId}\u0000${id}`) ||
-                    saved.keys.has(`${identity(reply.askCallId)}\u0000${identity(id)}`),
+                reply.questionIds.every((id) =>
+                  calls.some(
+                    (call) =>
+                      saved.keys.has(`${call}\u0000${id}`) ||
+                      saved.keys.has(`${identity(call)}\u0000${identity(id)}`),
+                  ),
                 )
               ) {
                 return true
@@ -10457,20 +10503,28 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
             ...(checkpointOrder === undefined ? {} : { checkpointOrder }),
             ...(lastDirectMessageSeq === undefined ? {} : { lastDirectMessageSeq }),
             replies: replies
-              .filter((reply) => !alreadySettled(reply))
-              // The supervisor releases a revoked answer unless the last plan
-              // still names it; the close applies the same per-question rule so
-              // a skipped sibling or a live dependency still holds.
-              .filter((reply) => {
+              .map((reply) => {
+                // A direct message revokes only the answered questions; skipped
+                // siblings stay required, and a revoked answered question stays
+                // only while the last plan still names it.
                 if (lastDirectMessageSeq === undefined || lastDirectMessageSeq <= reply.order) {
-                  return true
+                  return reply
                 }
-                return (
-                  lastPlan?.action === 'user_decision' &&
-                  lastPlan.id !== undefined &&
-                  (lastPlan.id === reply.askCallId || reply.questionIds.includes(lastPlan.id))
-                )
+                const plan = lastPlan?.action === 'user_decision' ? lastPlan : undefined
+                const keptAnswered =
+                  plan === undefined
+                    ? []
+                    : plan.id === reply.askCallId
+                      ? reply.answeredIds
+                      : reply.answeredIds.filter((id) => plan.id === id)
+                const skipped = reply.questionIds.filter((id) => !reply.answeredIds.includes(id))
+                return {
+                  ...reply,
+                  questionIds: [...new Set([...skipped, ...keptAnswered])],
+                }
               })
+              .filter((reply) => reply.questionIds.length > 0)
+              .filter((reply) => !alreadySettled(reply))
               .map(({ askCallId, order, questionIds }) => ({ askCallId, order, questionIds })),
           }
         })()
