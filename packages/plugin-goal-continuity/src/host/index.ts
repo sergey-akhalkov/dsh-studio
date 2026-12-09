@@ -10520,24 +10520,28 @@ function installLaneLifecycle(ctx: Context, stateFor: (agent: Agent) => AgentSta
         const resumed = pendingLaneResumes.get(handle)
         if (resumed !== undefined) {
           pendingLaneResumes.delete(handle)
-          state.laneRootChildren.set(handle, {
-            callId: resumed.callId,
-            session: resumed.session,
-            ...(resumed.store === undefined ? {} : { store: resumed.store }),
-            root: resumed.root,
-          })
-          state.retiredLaneRoots.delete(handle)
-          void (async () => {
-            await forgetRetiredRoot(await laneRootStoreRoot(workspace()), handle)
-          })().catch(() => undefined)
-          void markLaneRootLive(
-            workspace(),
-            resumed.callId,
-            handle,
-            resumed.session,
-            resumed.store,
-          ).catch(() => undefined)
-          return
+          // The resume map is module-wide while the start is one session's: a stale
+          // entry for another session's handle must not bind this session's child.
+          if (resumed.session === session()) {
+            state.laneRootChildren.set(handle, {
+              callId: resumed.callId,
+              session: resumed.session,
+              ...(resumed.store === undefined ? {} : { store: resumed.store }),
+              root: resumed.root,
+            })
+            state.retiredLaneRoots.delete(handle)
+            void (async () => {
+              await forgetRetiredRoot(await laneRootStoreRoot(workspace()), handle)
+            })().catch(() => undefined)
+            void markLaneRootLive(
+              workspace(),
+              resumed.callId,
+              handle,
+              resumed.session,
+              resumed.store,
+            ).catch(() => undefined)
+            return
+          }
         }
         if (state.retiredLaneChildren.has(handle)) return
         // Older hosts and tests still carry the call id as the run id.

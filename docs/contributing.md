@@ -53,6 +53,7 @@ rebuild (`git diff --exit-code` after `pnpm build`, plus `pnpm gen:check`).
 | `pnpm exec vitest run <file>`                 | One test file                                                                                                                         | focused work                                                                    |
 | `pnpm exec vitest run <file> -t "<name>"`     | One test by name in one file                                                                                                          | focused work                                                                    |
 | `pnpm check`                                  | The full local gate: `typecheck` -> `lint` -> `build` -> `test`                                                                       | an integration batch on its pinned revision, or the release gate                |
+| `pnpm validate`                               | The local aggregate: `check` -> `gen:check` -> `validate:repo`; the two standalone compatibility validators stay explicit             | an authorized release on the prepared tree                                      |
 | `pnpm test:runtime <file>`                    | Per-file Vitest runtime, slowest first, against the configured budget (the package script lands with this change)                     | a change touching a dominant suite                                              |
 | `pnpm validate:repo`                          | Static manifests, fragments, defaults, installer metadata copy, machine-path/secret scan, `AGENTS.md` budget                          | before commit                                                                   |
 | `pnpm validate:composition`                   | Installs `packages/setup` into a throwaway `ci` profile with the published DSH CLI and checks the composed `--dump-config`            | setup/plugin composition change                                                 |
@@ -91,8 +92,14 @@ starting another gate.
 `.github/workflows/release.yml` runs only on a push to `main`, a pull request, or manual dispatch, so
 a lane branch without a pull request gets no run and its local checks are its authority: the narrow
 checks for an intermediate commit and every lane handoff, shared-code and plugin-only alike. An
-authorized release runs `pnpm validate` on the prepared tree, whose `pnpm check` supplies the batch
-gate on that tree; a command the profile requires in the foreground wins over this cadence.
+authorized release runs `pnpm validate` plus `pnpm validate:composition` and `pnpm validate:installer`
+on the prepared tree, whose `pnpm check` supplies the batch gate on that tree; a command the profile
+requires in the foreground wins over this cadence.
+
+The full gate runs at the configured pool: leave `VITEST_MAX_WORKERS` unset so the repository's
+four-worker cap applies. A timing failure (a wait condition or a timeout in a timing-sensitive suite)
+goes back to that suite: rerun its file at the same cap with `--retry=0` to separate a suite
+regression from an interaction, fix the suite, and do not lower the worker cap.
 
 `pnpm test:runtime <file>` is the per-file Vitest runtime reporter: it prints seconds per file, slowest
 first, and succeeds only when Vitest exited 0, every requested file was measured, and every file is
@@ -112,6 +119,10 @@ the slowest paired run, still below the 600-second tool timeout. The optimized r
 `host-wiring.test.ts` 227.8/224.3 s, `git.test.ts` 71.4/57.7 s, `lane-gate.test.ts` 14.6/16.8 s,
 also inside the documented ±25 % tolerance. An earlier session recorded 310 s, 257 s, and 41 s;
 those figures are historical observations, not the budget basis.
+
+`pnpm typecheck` keeps its compiler state in the ignored `.tmp/tsconfig.check.tsbuildinfo`, separate
+from the `tsc -b` build metadata: 29.8 s from a cold cache and 7.7 s warm on the loaded host. A warm
+run still reports a newly introduced type error (8.5 s) and passes again after the fix (7.8 s).
 
 ## Create a new plugin package (the main task)
 
@@ -464,6 +475,8 @@ One version identifies the whole set; the tag must be exactly `v<version>`.
 pnpm release:prepare --version X.Y.Z
 pnpm build
 pnpm validate
+pnpm validate:composition
+pnpm validate:installer
 git diff --exit-code
 pnpm gen:check
 # commit version bump + regenerated setup manifest/vendored copies
@@ -475,8 +488,9 @@ Re-check `install.ps1` before tagging. It resolves the setup version from the ma
 newest `v*` tag at run time, so a normal release needs no version edit there; do not add a setup
 version constant. Include it in the release commit only when `dsh.json` changes (the
 `$DshEngineRange`, `$ShippedBundles`, `$RegistryBundles` values), when the installer behavior or
-options change, or when a new shipped/registry bundle enters the selection. `pnpm validate` already
-runs `validate:installer`; after the workflow is green, verify the live index (direct 200, every plugin
+options change, or when a new shipped/registry bundle enters the selection. `pnpm validate` does not
+run the two standalone validators, so the release above names them explicitly; after the workflow is
+green, verify the live index (direct 200, every plugin
 at the new version, pinned to the tag commit) and install that version from the live index into a
 throwaway profile, fresh and over the previous release. For `v2.0.0` the previous release is a legacy
 profile that the installer refuses by design: verify a fresh install plus the documented legacy
@@ -621,8 +635,9 @@ authorized release's `pnpm validate` supplies it on the prepared tree: see
   `irm <install.ps1-url> | iex`; an `exit` statement there terminates the user's PowerShell process,
   so the script ends normally on success and throws on failure. `validate:repo` rejects a bare
   `exit` in it.
-- **`pnpm validate` is not the full release check.** It does not catch stale committed build output;
-  run `pnpm build && git diff --exit-code` and `pnpm gen:check` before committing.
+- **`pnpm validate` is not the full release check.** It does not catch stale committed build output
+  and does not run `validate:composition` or `validate:installer`; run `pnpm build && git diff
+  --exit-code`, `pnpm gen:check`, and both standalone validators before committing.
 - **`market/` is generated and gitignored**; never commit it and never point `--output` at a checked-in
   directory (the generator wipes its output). The market artifact must be exactly `index.json` +
   `icons/` with `.svg` files only.

@@ -37,8 +37,9 @@ A release covers a batch. Implement every planned change with the scoped checks 
 authorized release, `pnpm validate` on the prepared release tree is the batch gate — its `pnpm check`
 covers the integrated revision, so the procedure adds no standalone full-gate run. Release once at
 the end, never once per change, so no time is spent waiting on a release that the next commit will
-replace. Run the gate in a quiet window (or single-worker) when the host is loaded: the 4-worker pool
-flakes on timing-sensitive suites and a red gate then costs more than the wait.
+replace. Run the gate with `VITEST_MAX_WORKERS` unset so the configured four-worker pool applies: a
+timing failure goes back to the suite that owns it (rerun the file at the same cap with `--retry=0`),
+not to a lower worker cap.
 
 1. Start from a clean, up-to-date `main`.
 2. Bump every package at once:

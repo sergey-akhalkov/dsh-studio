@@ -189,7 +189,7 @@ describe('cold resume', () => {
       cwd: '../wt-shared',
     })
     firstChild = first.child
-    harness.endWorker(first.child)
+    await harness.endWorker(first.child)
     const resumed = await harness.preExecute('send_message', {
       agent: 'worker-a',
       message: 'continue',
@@ -222,7 +222,7 @@ describe('cold resume after a second writer', () => {
     })
     expect((first.decision as { kind?: string }).kind).toBe('continue')
     firstChild = first.child
-    harness.endWorker(first.child)
+    await harness.endWorker(first.child)
     const second = await harness.workerStart('subagent', {
       description: `checkpoint-lane: ${id}/two. Take lane two.`,
       cwd: '../wt-shared',
@@ -408,7 +408,7 @@ describe('live handle and fingerprint', () => {
     await harness.turnStopping()
     // The live start covers its lane before the exit.
     expect(harness.steers).toHaveLength(0)
-    harness.endWorker(started.child)
+    await harness.endWorker(started.child)
     await harness.turnStopping()
     expect(harness.steers).toHaveLength(1)
   })
@@ -565,7 +565,7 @@ describe('lane mode and the worktree root', () => {
       cwd: '../wt-shared',
     })
     expect((first.decision as { kind?: string }).kind).toBe('continue')
-    harness.endWorker(first.child)
+    await harness.endWorker(first.child)
     const second = await harness.workerStart('subagent', {
       description: `checkpoint-lane: ${id}/two. Take lane two.`,
       cwd: '../wt-shared',
@@ -913,7 +913,7 @@ describe('review-round lifecycle regressions', () => {
       description: 'lane-tag: demo#1. Take lane one.',
       cwd: '../wt-second',
     })
-    harness.endWorker(first.child)
+    await harness.endWorker(first.child)
     const retry = await harness.workerStart('subagent', {
       description: 'lane-tag: demo#1. Take lane one.',
       cwd: '../wt-first',
@@ -1031,7 +1031,7 @@ it('binds a start whose provider run id is an independent UUID', async () => {
   remedy(harness)
   await harness.turnStopping()
   expect(harness.steers).toHaveLength(0)
-  harness.endWorker('child-b')
+  await harness.endWorker('child-b')
   await harness.turnStopping()
   expect(workerText(harness)).toContain('Unassigned lane positions: 2')
 })
@@ -1171,7 +1171,7 @@ it('does not resurrect a worker whose result arrives after its exit', async () =
     provider: 'spawn',
     local: true,
   })
-  harness.endWorker('child-late')
+  await harness.endWorker('child-late')
   harness.toolOutcome('subagent', 'call-late', { text: 'started child-late' })
   remedy(harness)
   await harness.turnStopping()
