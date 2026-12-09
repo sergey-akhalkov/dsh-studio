@@ -2,7 +2,7 @@
 
 This page carries the repository detail that [AGENTS.md](../AGENTS.md) summarizes. The fast path is
 capped at 16,000 bytes by `scripts/lib/workspace.ts` and enforced by `pnpm validate:repo`;
-`AGENTS.md` currently measures 15,987 bytes. Put new repository-wide detail here (or in an
+`AGENTS.md` currently measures 15,995 bytes. Put new repository-wide detail here (or in an
 existing page) rather than in `AGENTS.md`.
 
 ## Repository map: handwritten vs generated
@@ -217,8 +217,9 @@ Definition of done for a plugin change: `pnpm build` leaves `git diff` clean aft
 `pnpm gen:check` passes, the scoped checks pass (`pnpm exec biome check` on the touched files and
 `pnpm exec vitest run packages/plugin-<name>/test`), and `pnpm validate:repo` passes. The integration
 batch runs the full `pnpm check` on its pinned revision; a configured foreground command outranks
-this cadence. Also: new behavior is covered by a test, `locale/en.json` describes the plugin for the market
-card, and the root `README.md` plugin row reflects the plugin's current name, role, and behavior.
+this cadence. Also: new behavior is covered by a test, `locale/en.json` describes the plugin for the
+market card, and the root `README.md` plugin row reflects the plugin's current name, role, and
+behavior.
 
 ## Plugin development loop (link a workspace package)
 
