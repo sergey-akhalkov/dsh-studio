@@ -31,6 +31,15 @@ function jsonResponse(status, body) {
     return Response.json(body, { status });
 }
 function errorResponse(status, message, extra = {}) {
+    // A refreshed detail rechecks the live count after its last read; when it
+    // carries a refusal the adjacent confirmation belongs to the older count.
+    const detail = extra.detail;
+    if (detail?.refusal !== undefined &&
+        detail.confirmation === undefined &&
+        extra.confirmation !== undefined) {
+        const { confirmation: _confirmation, ...rest } = extra;
+        return jsonResponse(status, { error: detail.refusal, ...rest });
+    }
     return jsonResponse(status, { error: message, ...extra });
 }
 function errorText(error) {
@@ -104,7 +113,7 @@ async function changedCandidateResponse(candidate, host, workspace) {
     const currentAgents = host.liveAgentCountNow?.(workspace) ?? Number.POSITIVE_INFINITY;
     const row = planCandidate(candidate.facts, candidate.identity, host, currentAgents);
     return errorResponse(409, candidate.changedReason ?? 'The checkout changed during verification.', {
-        detail: await detailOf(row, candidate.facts, candidate.identity.baseCommit, null, liveTurnRefusal(currentAgents)),
+        detail: await guardedDetailOf(host, workspace, row, candidate.facts, candidate.identity.baseCommit, null, liveTurnRefusal(currentAgents)),
     });
 }
 /** The refreshed detail payload for a refusal that still has a current candidate read. */
@@ -112,7 +121,7 @@ async function refreshedDetail(candidate, host, workspace) {
     const agents = host.liveAgentCountNow?.(workspace) ?? Number.POSITIVE_INFINITY;
     const row = planCandidate(candidate.facts, candidate.identity, host, agents);
     return {
-        detail: await detailOf(row, candidate.facts, candidate.identity.baseCommit, null, liveTurnRefusal(agents)),
+        detail: await guardedDetailOf(host, workspace, row, candidate.facts, candidate.identity.baseCommit, null, liveTurnRefusal(agents)),
     };
 }
 /** Whether the Host can review and confirm a force delete for this row. */
@@ -277,6 +286,16 @@ function currentLiveRefusal(host, workspace) {
     }
     return liveTurnRefusal(host.liveAgentCountNow(workspace));
 }
+/** A turn that started, when the Host can establish the count; undefined otherwise. */
+function startedRefusal(host, workspace) {
+    if (host.liveAgentCountNow === undefined)
+        return undefined;
+    return liveTurnRefusal(host.liveAgentCountNow(workspace));
+}
+/** detailOf with the live count rechecked after its confirmation attempt. */
+function guardedDetailOf(host, workspace, row, facts, baseCommit, size = null, liveRefusal) {
+    return detailOf(row, facts, baseCommit, size, liveRefusal, () => startedRefusal(host, workspace));
+}
 async function confirmationOf(row, facts, baseCommit, git = {}) {
     const fingerprint = await worktreeFingerprint(facts, baseCommit, git);
     return {
@@ -307,7 +326,9 @@ async function confirmationAttempt(row, facts, baseCommit, git = {}) {
         return { refusal: errorText(error) };
     }
 }
-async function detailOf(row, facts, baseCommit, size = null, liveRefusal) {
+async function detailOf(row, facts, baseCommit, size = null, liveRefusal, 
+/** Rechecked after the confirmation attempt: a turn that started drops it. */
+startedGuard) {
     const payload = (confirmable) => ({
         worktree: wireRow(row, size, confirmable),
         commits: facts.unmerged,
@@ -323,6 +344,10 @@ async function detailOf(row, facts, baseCommit, size = null, liveRefusal) {
     if (row.safe)
         return payload(false);
     const attempt = await confirmationAttempt(row, facts, baseCommit);
+    const started = startedGuard?.();
+    if (started !== undefined) {
+        return { ...payload(false), refusal: started };
+    }
     if (attempt.confirmation !== undefined) {
         return { ...payload(true), confirmation: attempt.confirmation };
     }
@@ -378,7 +403,12 @@ async function workspaceFor(host, target) {
         if (found === undefined) {
             return { response: errorResponse(400, 'That workspace is not known in this host.') };
         }
-        return { workspace: found.workspace, commonDir: found.commonDir, commonId: found.commonId };
+        return {
+            workspace: found.workspace,
+            commonDir: found.commonDir,
+            commonId: found.commonId,
+            ...(found.knownPaths === undefined ? {} : { knownPaths: found.knownPaths }),
+        };
     }
     if (target.session === undefined || target.session === '') {
         return { response: errorResponse(400, 'A session id or workspace id is required.') };
@@ -449,7 +479,7 @@ export function createWorktreeRoutes(host) {
                     const liveAgents = await host.liveAgentCount(resolved.workspace);
                     const row = planCandidate(fresh.facts, fresh.identity, host, liveAgents);
                     const size = host.views?.cachedSizes(fresh.identity.commonDir, [row.path]).get(row.path) ?? null;
-                    return jsonResponse(200, await detailOf(row, fresh.facts, fresh.identity.baseCommit, size, fresh.changedReason ?? liveTurnRefusal(liveAgents)));
+                    return jsonResponse(200, await guardedDetailOf(host, resolved.workspace, row, fresh.facts, fresh.identity.baseCommit, size, fresh.changedReason ?? liveTurnRefusal(liveAgents)));
                 }
                 catch (error) {
                     return errorResponse(500, errorText(error));
@@ -549,7 +579,7 @@ export function createWorktreeRoutes(host) {
                     if (startedAgents !== undefined && startedAgents > 0) {
                         const refusal = liveTurnRefusal(startedAgents) ?? 'A turn started';
                         return errorResponse(409, refusal, {
-                            detail: await detailOf(planCandidate(fresh.facts, fresh.identity, host, startedAgents), fresh.facts, fresh.identity.baseCommit, null, refusal),
+                            detail: await guardedDetailOf(host, workspace, planCandidate(fresh.facts, fresh.identity, host, startedAgents), fresh.facts, fresh.identity.baseCommit, null, refusal),
                         });
                     }
                     const enrolledDir = resolved.commonDir ?? fresh.identity.commonDir;
@@ -568,7 +598,7 @@ export function createWorktreeRoutes(host) {
                     if (row.safe) {
                         if (confirm) {
                             return errorResponse(409, 'The worktree changed after the confirmation; review the refreshed details.', {
-                                detail: await detailOf(row, worktree, fresh.identity.baseCommit),
+                                detail: await guardedDetailOf(host, workspace, row, worktree, fresh.identity.baseCommit),
                             });
                         }
                         // No state read before this asynchronous lookup may authorize the
@@ -598,7 +628,7 @@ export function createWorktreeRoutes(host) {
                                 ...(attempt.confirmation === undefined
                                     ? {}
                                     : { confirmation: attempt.confirmation }),
-                                detail: await detailOf(currentRow, current.facts, current.identity.baseCommit, null, currentLiveRefusal),
+                                detail: await guardedDetailOf(host, workspace, currentRow, current.facts, current.identity.baseCommit, null, currentLiveRefusal),
                             });
                         }
                         try {
@@ -617,7 +647,7 @@ export function createWorktreeRoutes(host) {
                     const firstAttempt = await confirmationAttempt(row, worktree, fresh.identity.baseCommit, host.git ?? {});
                     if (firstAttempt.refusal !== undefined) {
                         return errorResponse(409, firstAttempt.refusal, {
-                            detail: await detailOf(row, worktree, fresh.identity.baseCommit),
+                            detail: await guardedDetailOf(host, workspace, row, worktree, fresh.identity.baseCommit),
                         });
                     }
                     const confirmation = firstAttempt.confirmation;
@@ -630,7 +660,7 @@ export function createWorktreeRoutes(host) {
                     const startedRefusal = countedAfterHash === undefined ? undefined : liveTurnRefusal(countedAfterHash);
                     if (startedRefusal !== undefined) {
                         return errorResponse(409, startedRefusal, {
-                            detail: await detailOf(row, worktree, fresh.identity.baseCommit, null, startedRefusal),
+                            detail: await guardedDetailOf(host, workspace, row, worktree, fresh.identity.baseCommit, null, startedRefusal),
                         });
                     }
                     if (!confirm) {
@@ -662,7 +692,7 @@ export function createWorktreeRoutes(host) {
                             ...(latestAttempt.confirmation === undefined
                                 ? {}
                                 : { confirmation: latestAttempt.confirmation }),
-                            detail: await detailOf(latestRow, latest.facts, latest.identity.baseCommit, null, latestLiveRefusal),
+                            detail: await guardedDetailOf(host, workspace, latestRow, latest.facts, latest.identity.baseCommit, null, latestLiveRefusal),
                         });
                     }
                     // Hashing is the last long read. Re-read the candidate after it so a
@@ -685,7 +715,7 @@ export function createWorktreeRoutes(host) {
                             ...(recheckAttempt.confirmation === undefined
                                 ? {}
                                 : { confirmation: recheckAttempt.confirmation }),
-                            detail: await detailOf(recheckRow, recheck.facts, recheck.identity.baseCommit),
+                            detail: await guardedDetailOf(host, workspace, recheckRow, recheck.facts, recheck.identity.baseCommit),
                         });
                     }
                     // A bounded status inventory after the hash proves that no path
@@ -724,7 +754,7 @@ export function createWorktreeRoutes(host) {
                             ...(settledAttempt.confirmation === undefined
                                 ? {}
                                 : { confirmation: settledAttempt.confirmation }),
-                            detail: await detailOf(settledRow, settled.facts, settled.identity.baseCommit),
+                            detail: await guardedDetailOf(host, workspace, settledRow, settled.facts, settled.identity.baseCommit),
                         });
                     }
                     // The fingerprint hashed the settled contents. A final full re-read
@@ -761,7 +791,7 @@ export function createWorktreeRoutes(host) {
                             ...(guardAttempt.confirmation === undefined
                                 ? {}
                                 : { confirmation: guardAttempt.confirmation }),
-                            detail: await detailOf(guardRow, guard.facts, guard.identity.baseCommit),
+                            detail: await guardedDetailOf(host, workspace, guardRow, guard.facts, guard.identity.baseCommit),
                         });
                     }
                     // A path created while the final fingerprint was hashed is not in that
@@ -789,7 +819,7 @@ export function createWorktreeRoutes(host) {
                             ...(finalAttempt.confirmation === undefined
                                 ? {}
                                 : { confirmation: finalAttempt.confirmation }),
-                            detail: await detailOf(finalRow, finalRead.facts, finalRead.identity.baseCommit),
+                            detail: await guardedDetailOf(host, workspace, finalRow, finalRead.facts, finalRead.identity.baseCommit),
                         });
                     }
                     // One final complete read after the fingerprint proves both the path
@@ -818,7 +848,7 @@ export function createWorktreeRoutes(host) {
                             ...(lastAttempt.confirmation === undefined
                                 ? {}
                                 : { confirmation: lastAttempt.confirmation }),
-                            detail: await detailOf(lastRow, lastRead.facts, lastRead.identity.baseCommit),
+                            detail: await guardedDetailOf(host, workspace, lastRow, lastRead.facts, lastRead.identity.baseCommit),
                         });
                     }
                     // No await may follow this synchronous live count before the removal.
@@ -886,7 +916,7 @@ export function createWorktreeRoutes(host) {
                     return errorResponse(501, 'Size measurement is not available in this host.');
                 }
                 try {
-                    const measured = await host.views.measure(resolved.workspace, body?.rescan === true, resolved.commonDir, resolved.commonId);
+                    const measured = await host.views.measure(resolved.workspace, body?.rescan === true, resolved.commonDir, resolved.commonId, resolved.knownPaths);
                     const sizes = [...measured]
                         .map(([path, size]) => ({ path, size }))
                         .sort((left, right) => left.path.localeCompare(right.path));
