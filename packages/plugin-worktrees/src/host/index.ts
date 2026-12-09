@@ -661,8 +661,10 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
           if (liveElsewhere) continue
           try {
             await lstat(path)
-          } catch {
-            continue
+          } catch (error) {
+            // Only a confirmed absence drops the exclusion: any other error
+            // still leaves a directory that may exist safely excluded.
+            if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue
           }
           excludes.push(path)
         }
@@ -953,7 +955,15 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
     async workspaceById(id) {
       const target = targetById(id)
       if (target === undefined) return undefined
-      const current = await options.readIdentity(target.identity.primary).catch(() => undefined)
+      // The identity check's own listing is a registration version: the later
+      // measurement compares it with its final read, so a tree it named and
+      // that read no longer has stays excluded.
+      const seen: { paths?: readonly string[] } = {}
+      const current = await options
+        .readIdentity(target.identity.primary, (checkouts) => {
+          seen.paths = checkouts.map((checkout) => checkout.path)
+        })
+        .catch(() => undefined)
       // A retained id is bound to the Git common directory it was enrolled
       // with: a path reused by another repository is refused before any
       // listing, review, sweep, or removal can target the replacement.
@@ -964,6 +974,7 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
         workspace: target.identity.primary,
         commonDir: target.identity.commonDir,
         commonId: target.commonId,
+        ...(seen.paths === undefined ? {} : { knownPaths: seen.paths }),
       }
     },
     async inventory(workspace, expected) {
@@ -1041,7 +1052,7 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
       }
       return overviewPayload(rows, currentTarget?.id ?? null)
     },
-    async measure(workspace, rescan, expectedCommonDir, expectedCommonId) {
+    async measure(workspace, rescan, expectedCommonDir, expectedCommonId, routePaths) {
       const target = await targetFor(workspace)
       if (expectedCommonDir !== undefined && target.identity.commonDir !== expectedCommonDir) {
         throw new Error('the workspace no longer resolves to its enrolled repository')
@@ -1108,7 +1119,11 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
       // The identity check at request start and the reconciliation just above are
       // earlier registration versions: a tree they named and this final listing
       // dropped is still excluded.
-      for (const path of [...(target.knownPaths ?? []), ...target.checkouts]) {
+      for (const path of [
+        ...(target.knownPaths ?? []),
+        ...target.checkouts,
+        ...(routePaths ?? []),
+      ]) {
         if (!verified.some((other) => samePath(other, path))) entry.vanished.add(path)
       }
       for (const checkout of registered) {
@@ -1179,18 +1194,21 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
         scope,
         ...(rescan ? { rescan: true } : {}),
         extraRoots: exclusions,
+        // The check runs before the write, so a stale walk never enters the
+        // cache even briefly.
+        accept: (path) => {
+          const used = boundsUsed.get(path)
+          const key = `${scope}\u0000${path}`
+          return used !== undefined && sizeBounds.get(key) === used && sizeEpoch === epoch
+        },
       })
-      // A measurement returned under bounds this request no longer holds belongs
-      // to an older registration version: it is not served, and a late write
-      // must not replace a newer measurement in the cache.
+      // The accept callback already refused a stale write; a mismatch here only
+      // withholds the served value, never deletes a newer record.
       const result = new Map<string, WireSize>()
       for (const [path, measurement] of measured) {
         const used = boundsUsed.get(path)
         const key = `${scope}\u0000${path}`
-        if (used === undefined || sizeBounds.get(key) !== used || sizeEpoch !== epoch) {
-          sizes.delete(path, scope)
-          continue
-        }
+        if (used === undefined || sizeBounds.get(key) !== used || sizeEpoch !== epoch) continue
         result.set(path, wireSize(measurement))
       }
       return result

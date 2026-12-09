@@ -116,6 +116,11 @@ describe('derived status', () => {
     expect(live.status).toBe('in use')
     expect(live.permanent).toBe(true)
     expect(live.reason).toContain('running a turn')
+    const detached = plan(facts('/repo/main/../wt-detached', { deep: false, detached: true }))
+    expect(detached.status).toBe('detached')
+    expect(detached.deep).toBe(false)
+    expect(detached.safe).toBe(false)
+    expect(detached.eligible).toBe(false)
   })
 
   it('keeps the full-row classification unchanged', () => {
