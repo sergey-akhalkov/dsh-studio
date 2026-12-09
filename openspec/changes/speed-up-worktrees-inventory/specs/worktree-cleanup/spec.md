@@ -133,10 +133,32 @@ repository, so the same pathname in another repository neither serves nor retire
 - **THEN** the next walk still excludes the old directory, and `/list` keeps the row hidden until a
   newer registration lists the tree as a working tree
 
+#### Scenario: A detached display row
+
+- **WHEN** the display snapshot of a detached checkout is planned for removal review
+- **THEN** the row keeps `detached` with `deep: false` and neither safe nor eligible
+
+#### Scenario: Refreshed confirmation after a turn started
+
+- **WHEN** a refreshed confirmation (or its nested detail) is built and a turn starts during its
+  last read
+- **THEN** the response drops the confirmation and reports the live-turn refusal
+
 #### Scenario: Late measurement result
 
 - **WHEN** the walk-bounds version changes while a size walk is running
-- **THEN** that walk's result is not stored or served
+- **THEN** that walk's result is not written to the cache and not served
+
+#### Scenario: Id-addressed size request
+
+- **WHEN** `/sizes` addresses the workspace by its Host-issued id and that check's listing names a nested
+  tree the final registration no longer has
+- **THEN** the walk opens no directory there and the parent counts only its own files
+
+#### Scenario: lstat cannot confirm absence
+
+- **WHEN** the deep read cannot inspect an excluded path for a reason other than absence
+- **THEN** it keeps the exclusion and the containing tree stays `deep: false`
 
 #### Scenario: Prunable first seen by the deep read
 

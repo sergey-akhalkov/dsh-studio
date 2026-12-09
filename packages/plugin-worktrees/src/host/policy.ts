@@ -302,6 +302,12 @@ export function planWorktree(
   if (facts.deep === false) {
     // A display row proves no deep safety fact. It is never safe or eligible;
     // every removal re-reads the candidate completely before it acts.
+    if (facts.checkout.detached) {
+      return row(
+        'detached',
+        deferredNote('a detached checkout has no branch that keeps its commits', facts),
+      )
+    }
     if (facts.merged === undefined) {
       return row(
         'unknown-base',

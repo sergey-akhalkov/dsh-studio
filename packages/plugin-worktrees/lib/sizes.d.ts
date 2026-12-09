@@ -75,6 +75,8 @@ export interface WorkspaceScanOptions {
     readonly extraRoots?: readonly string[];
     /** The repository the measurements belong to; the same path in another one stays separate. */
     readonly scope?: string;
+    /** A measurement is written to the cache only while this still returns true. */
+    readonly accept?: (path: string) => boolean;
 }
 /**
  * Measure every checkout of one workspace, reusing fresh cache entries unless

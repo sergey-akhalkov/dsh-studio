@@ -288,6 +288,8 @@ export interface WorkspaceScanOptions {
   readonly extraRoots?: readonly string[]
   /** The repository the measurements belong to; the same path in another one stays separate. */
   readonly scope?: string
+  /** A measurement is written to the cache only while this still returns true. */
+  readonly accept?: (path: string) => boolean
 }
 
 /**
@@ -319,6 +321,9 @@ export async function measureWorkspace(
       ...(options.maxFiles === undefined ? {} : { maxFiles: options.maxFiles }),
       ...(options.maxElapsedMs === undefined ? {} : { maxElapsedMs: options.maxElapsedMs }),
     })
+    // Bounds may have moved while the walk ran: such a result belongs to an
+    // older registration version and is not written at all.
+    if (options.accept !== undefined && !options.accept(checkout.path)) continue
     cache.set(checkout.path, measurement, scope)
     const display = cache.get(checkout.path, scope) ?? measurement
     measured.set(checkout.path, display)

@@ -47,11 +47,22 @@ import { measureCheckout } from '../src/host/sizes.ts'
 
 const temporary: string[] = []
 
+/** Test hook: make one lstat fail without changing the real filesystem. */
+let lstatFault: ((path: string) => Error | undefined) | undefined
+
 // Every filesystem walk opens a directory with `opendir`; a boundary test can
 // count the opens of one path instead of trusting the Git calls only.
 vi.mock('node:fs/promises', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs/promises')>()
-  return { ...actual, opendir: vi.fn(actual.opendir) }
+  return {
+    ...actual,
+    opendir: vi.fn(actual.opendir),
+    lstat: vi.fn((...args: Parameters<typeof actual.lstat>) => {
+      const error = lstatFault?.(String(args[0]))
+      if (error !== undefined) return Promise.reject(error)
+      return actual.lstat(...args)
+    }),
+  }
 })
 
 afterAll(async () => {
@@ -3958,6 +3969,150 @@ describe('cached inventory and focused reads', { timeout: 240_000 }, () => {
       expect(opensOf(lane)).toBe(0)
       expect(parent?.size.bytes).toBeGreaterThan(0)
     } finally {
+      host.dispose()
+    }
+  })
+
+  it('keeps an id-addressed size walk off a tree seen only by the id check', async () => {
+    const container = await mkdtemp(join(tmpdir(), 'worktrees-sizes-id-'))
+    temporary.push(container)
+    const root = join(container, 'repo')
+    await initRepo(root)
+    const nested = join(root, 'nested')
+    await mkdir(nested, { recursive: true })
+    await writeFile(join(nested, 'payload.bin'), 'x'.repeat(156_571), 'utf8')
+    const fake: CheckoutEntry = {
+      path: nested,
+      head: 'a'.repeat(40),
+      branch: 'lane-id',
+      detached: false,
+      bare: false,
+    }
+    let armed = false
+    let calls = 0
+    const host = hostFor({ root }, CONFIG, {
+      readIdentity: async (workspace, onCheckouts) => {
+        const checkouts = await listCheckouts(workspace)
+        let listed: readonly CheckoutEntry[] = checkouts
+        if (armed) {
+          calls += 1
+          if (calls === 1) listed = [...checkouts, fake]
+        }
+        onCheckouts?.(listed)
+        return resolveRepositoryIdentity(workspace, {}, checkouts)
+      },
+      readRepository: async (workspace, depth, seen, previousPaths) =>
+        readRepository(workspace, {
+          readDepth: depth,
+          ...(seen === undefined
+            ? {}
+            : {
+                expectCommonDir: seen.commonDir,
+                ...(seen.commonId === undefined ? {} : { expectCommonId: seen.commonId }),
+              }),
+          ...(previousPaths === undefined ? {} : { excludeWalkPaths: previousPaths }),
+        }),
+    })
+    const opensOf = (path: string): number =>
+      vi.mocked(opendir).mock.calls.filter(([opened]) => samePathList([String(opened)], path))
+        .length
+    try {
+      await host.enroll(root)
+      const routes = createWorktreeRoutes(host.routes)
+      const list = async (): Promise<ListPayload> =>
+        (await (await get(routes, WORKTREES_ROUTE, { session: 's1' })).json()) as ListPayload
+      // Settle the background refreshes the first list starts, so the armed
+      // counter below belongs to this request's identity checks.
+      await list()
+      while ((await list()).cache.state !== 'fresh') {
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      }
+      const overview = (await (
+        await get(routes, WORKTREE_OVERVIEW_ROUTE, { session: 's1' })
+      ).json()) as { workspaces: ReadonlyArray<{ id: string; primary: string }> }
+      const id = overview.workspaces.find((row) => samePathList([row.primary], root))?.id
+      expect(id).toBeDefined()
+      armed = true
+      calls = 0
+      const expected = await measureCheckout({ root, excludeRoots: [nested] })
+      vi.mocked(opendir).mockClear()
+      const sized = await post(routes, WORKTREE_SIZES_ROUTE, { workspace: id, rescan: true })
+      expect(sized.status).toBe(200)
+      const sizes = (await sized.json()) as {
+        sizes: ReadonlyArray<{ readonly path: string; readonly size: { readonly bytes: number } }>
+      }
+      const parent = sizes.sizes.find((entry) => samePathList([entry.path], root))
+      expect(opensOf(nested)).toBe(0)
+      expect(parent?.size.bytes).toBe(expected.bytes)
+    } finally {
+      host.dispose()
+    }
+  })
+
+  it('keeps an exclusion when lstat cannot confirm absence', async () => {
+    const container = await mkdtemp(join(tmpdir(), 'worktrees-lstat-eio-'))
+    temporary.push(container)
+    const root = join(container, 'repo')
+    await initRepo(root)
+    const bRoot = join(root, 'packages', 'nested')
+    await mkdir(bRoot, { recursive: true })
+    await initRepo(bRoot)
+    const lane = join(root, 'b-eio-lane')
+    const moved = join(container, 'b-eio-lane-now')
+    git(bRoot, ['worktree', 'add', '-q', '-b', 'lane-eio', lane])
+    await writeFile(join(lane, 'payload.bin'), 'x'.repeat(1_592), 'utf8')
+    let instant = Date.now()
+    const host = hostFor({ root }, CONFIG, {
+      now: () => instant,
+      readRepository: async (workspace, depth, seen, previousPaths) =>
+        readRepository(workspace, {
+          readDepth: depth,
+          ...(seen === undefined
+            ? {}
+            : {
+                expectCommonDir: seen.commonDir,
+                ...(seen.commonId === undefined ? {} : { expectCommonId: seen.commonId }),
+              }),
+          ...(previousPaths === undefined ? {} : { excludeWalkPaths: previousPaths }),
+        }),
+    })
+    const opensOf = (path: string): number =>
+      vi.mocked(opendir).mock.calls.filter(([opened]) => samePathList([String(opened)], path))
+        .length
+    const previousFault = lstatFault
+    try {
+      const routes = createWorktreeRoutes(host.routes)
+      const list = async (session: string): Promise<ListPayload> =>
+        (await (await get(routes, WORKTREES_ROUTE, { session })).json()) as ListPayload
+      await host.identify(bRoot)
+      await list('s1')
+      await list('s2')
+      while ((await list('s1')).cache.deepAt === null || (await list('s2')).cache.deepAt === null) {
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      }
+      git(bRoot, ['worktree', 'move', lane, moved])
+      await mkdir(lane, { recursive: true })
+      await writeFile(join(lane, 'old.txt'), 'x'.repeat(1_592), 'utf8')
+      // The old directory is still there, but the Host cannot confirm that.
+      lstatFault = (path) =>
+        samePathList([path], lane)
+          ? Object.assign(new Error('the path could not be inspected'), { code: 'EIO' })
+          : undefined
+      const beforeDeep = (await list('s1')).cache.deepAt
+      instant += 300_000
+      vi.mocked(opendir).mockClear()
+      await list('s1')
+      for (;;) {
+        const polled = await list('s1')
+        if (polled.cache.deepAt !== beforeDeep) break
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      }
+      const settled = await list('s1')
+      const parent = settled.worktrees.find((row) => samePathList([row.path], root))
+      expect(opensOf(lane)).toBe(0)
+      expect(parent?.deep).toBe(false)
+    } finally {
+      lstatFault = previousFault
       host.dispose()
     }
   })

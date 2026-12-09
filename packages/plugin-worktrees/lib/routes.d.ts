@@ -236,6 +236,7 @@ export interface WorktreeViews {
         workspace: string;
         commonDir: string;
         commonId: string;
+        knownPaths?: readonly string[];
     } | undefined>;
     /**
      * The workspace's cached inventory: the display snapshot's registration
@@ -251,7 +252,7 @@ export interface WorktreeViews {
     /** Every retained workspace with its cached sizes and category counts. */
     overview(currentWorkspace: string | undefined): Promise<OverviewPayload>;
     /** Measure one workspace's checkouts; a rescan bypasses a fresh cache. */
-    measure(workspace: string, rescan: boolean, expectedCommonDir?: string, expectedCommonId?: string): Promise<Map<string, WireSize>>;
+    measure(workspace: string, rescan: boolean, expectedCommonDir?: string, expectedCommonId?: string, knownPaths?: readonly string[]): Promise<Map<string, WireSize>>;
     /**
      * The cached sizes of the given paths in one repository; never scans. The
      * repository common directory scopes the cache, so a pathname reused by

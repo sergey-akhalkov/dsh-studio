@@ -268,6 +268,10 @@ export async function measureWorkspace(checkouts, cache, options = {}) {
             ...(options.maxFiles === undefined ? {} : { maxFiles: options.maxFiles }),
             ...(options.maxElapsedMs === undefined ? {} : { maxElapsedMs: options.maxElapsedMs }),
         });
+        // Bounds may have moved while the walk ran: such a result belongs to an
+        // older registration version and is not written at all.
+        if (options.accept !== undefined && !options.accept(checkout.path))
+            continue;
         cache.set(checkout.path, measurement, scope);
         const display = cache.get(checkout.path, scope) ?? measurement;
         measured.set(checkout.path, display);

@@ -292,7 +292,10 @@ export interface WorktreeViews {
    */
   workspaceById(
     id: string,
-  ): Promise<{ workspace: string; commonDir: string; commonId: string } | undefined>
+  ): Promise<
+    | { workspace: string; commonDir: string; commonId: string; knownPaths?: readonly string[] }
+    | undefined
+  >
   /**
    * The workspace's cached inventory: the display snapshot's registration
    * version with the newest deep facts merged onto it. A missing snapshot is
@@ -312,6 +315,7 @@ export interface WorktreeViews {
     rescan: boolean,
     expectedCommonDir?: string,
     expectedCommonId?: string,
+    knownPaths?: readonly string[],
   ): Promise<Map<string, WireSize>>
   /**
    * The cached sizes of the given paths in one repository; never scans. The
@@ -383,6 +387,19 @@ function errorResponse(
   message: string,
   extra: Record<string, unknown> = {},
 ): Response {
+  // A refreshed detail rechecks the live count after its last read; when it
+  // carries a refusal the adjacent confirmation belongs to the older count.
+  const detail = extra.detail as
+    | { readonly refusal?: string; readonly confirmation?: unknown }
+    | undefined
+  if (
+    detail?.refusal !== undefined &&
+    detail.confirmation === undefined &&
+    extra.confirmation !== undefined
+  ) {
+    const { confirmation: _confirmation, ...rest } = extra
+    return jsonResponse(status, { error: detail.refusal, ...rest })
+  }
   return jsonResponse(status, { error: message, ...extra })
 }
 
@@ -485,7 +502,9 @@ async function changedCandidateResponse(
     409,
     candidate.changedReason ?? 'The checkout changed during verification.',
     {
-      detail: await detailOf(
+      detail: await guardedDetailOf(
+        host,
+        workspace,
         row,
         candidate.facts,
         candidate.identity.baseCommit,
@@ -505,7 +524,9 @@ async function refreshedDetail(
   const agents = host.liveAgentCountNow?.(workspace) ?? Number.POSITIVE_INFINITY
   const row = planCandidate(candidate.facts, candidate.identity, host, agents)
   return {
-    detail: await detailOf(
+    detail: await guardedDetailOf(
+      host,
+      workspace,
       row,
       candidate.facts,
       candidate.identity.baseCommit,
@@ -716,6 +737,25 @@ function currentLiveRefusal(host: WorktreeRoutesHost, workspace: string): string
   return liveTurnRefusal(host.liveAgentCountNow(workspace))
 }
 
+/** A turn that started, when the Host can establish the count; undefined otherwise. */
+function startedRefusal(host: WorktreeRoutesHost, workspace: string): string | undefined {
+  if (host.liveAgentCountNow === undefined) return undefined
+  return liveTurnRefusal(host.liveAgentCountNow(workspace))
+}
+
+/** detailOf with the live count rechecked after its confirmation attempt. */
+function guardedDetailOf(
+  host: WorktreeRoutesHost,
+  workspace: string,
+  row: PlannedWorktree,
+  facts: WorktreeFacts,
+  baseCommit: string | undefined,
+  size: WireSize | null = null,
+  liveRefusal?: string,
+): Promise<DetailPayload> {
+  return detailOf(row, facts, baseCommit, size, liveRefusal, () => startedRefusal(host, workspace))
+}
+
 async function confirmationOf(
   row: PlannedWorktree,
   facts: WorktreeFacts,
@@ -767,6 +807,8 @@ async function detailOf(
   baseCommit: string | undefined,
   size: WireSize | null = null,
   liveRefusal?: string,
+  /** Rechecked after the confirmation attempt: a turn that started drops it. */
+  startedGuard?: () => string | undefined,
 ): Promise<DetailPayload> {
   const payload = (confirmable: boolean): DetailPayload => ({
     worktree: wireRow(row, size, confirmable),
@@ -781,6 +823,10 @@ async function detailOf(
   if (liveRefusal !== undefined) return { ...payload(false), refusal: liveRefusal }
   if (row.safe) return payload(false)
   const attempt = await confirmationAttempt(row, facts, baseCommit)
+  const started = startedGuard?.()
+  if (started !== undefined) {
+    return { ...payload(false), refusal: started }
+  }
   if (attempt.confirmation !== undefined) {
     return { ...payload(true), confirmation: attempt.confirmation }
   }
@@ -850,6 +896,7 @@ interface ResolvedWorkspace {
   readonly workspace: string
   readonly commonDir?: string
   readonly commonId?: string
+  readonly knownPaths?: readonly string[]
 }
 
 async function workspaceFor(
@@ -861,7 +908,12 @@ async function workspaceFor(
     if (found === undefined) {
       return { response: errorResponse(400, 'That workspace is not known in this host.') }
     }
-    return { workspace: found.workspace, commonDir: found.commonDir, commonId: found.commonId }
+    return {
+      workspace: found.workspace,
+      commonDir: found.commonDir,
+      commonId: found.commonId,
+      ...(found.knownPaths === undefined ? {} : { knownPaths: found.knownPaths }),
+    }
   }
   if (target.session === undefined || target.session === '') {
     return { response: errorResponse(400, 'A session id or workspace id is required.') }
@@ -961,7 +1013,9 @@ export function createWorktreeRoutes(host: WorktreeRoutesHost): FetchRoute[] {
             host.views?.cachedSizes(fresh.identity.commonDir, [row.path]).get(row.path) ?? null
           return jsonResponse(
             200,
-            await detailOf(
+            await guardedDetailOf(
+              host,
+              resolved.workspace,
               row,
               fresh.facts,
               fresh.identity.baseCommit,
@@ -1071,7 +1125,9 @@ export function createWorktreeRoutes(host: WorktreeRoutesHost): FetchRoute[] {
           if (startedAgents !== undefined && startedAgents > 0) {
             const refusal = liveTurnRefusal(startedAgents) ?? 'A turn started'
             return errorResponse(409, refusal, {
-              detail: await detailOf(
+              detail: await guardedDetailOf(
+                host,
+                workspace,
                 planCandidate(fresh.facts, fresh.identity, host, startedAgents),
                 fresh.facts,
                 fresh.identity.baseCommit,
@@ -1101,7 +1157,13 @@ export function createWorktreeRoutes(host: WorktreeRoutesHost): FetchRoute[] {
                 409,
                 'The worktree changed after the confirmation; review the refreshed details.',
                 {
-                  detail: await detailOf(row, worktree, fresh.identity.baseCommit),
+                  detail: await guardedDetailOf(
+                    host,
+                    workspace,
+                    row,
+                    worktree,
+                    fresh.identity.baseCommit,
+                  ),
                 },
               )
             }
@@ -1146,7 +1208,9 @@ export function createWorktreeRoutes(host: WorktreeRoutesHost): FetchRoute[] {
                   ...(attempt.confirmation === undefined
                     ? {}
                     : { confirmation: attempt.confirmation }),
-                  detail: await detailOf(
+                  detail: await guardedDetailOf(
+                    host,
+                    workspace,
                     currentRow,
                     current.facts,
                     current.identity.baseCommit,
@@ -1176,7 +1240,13 @@ export function createWorktreeRoutes(host: WorktreeRoutesHost): FetchRoute[] {
           )
           if (firstAttempt.refusal !== undefined) {
             return errorResponse(409, firstAttempt.refusal, {
-              detail: await detailOf(row, worktree, fresh.identity.baseCommit),
+              detail: await guardedDetailOf(
+                host,
+                workspace,
+                row,
+                worktree,
+                fresh.identity.baseCommit,
+              ),
             })
           }
           const confirmation = firstAttempt.confirmation
@@ -1193,7 +1263,9 @@ export function createWorktreeRoutes(host: WorktreeRoutesHost): FetchRoute[] {
             countedAfterHash === undefined ? undefined : liveTurnRefusal(countedAfterHash)
           if (startedRefusal !== undefined) {
             return errorResponse(409, startedRefusal, {
-              detail: await detailOf(
+              detail: await guardedDetailOf(
+                host,
+                workspace,
                 row,
                 worktree,
                 fresh.identity.baseCommit,
@@ -1251,7 +1323,9 @@ export function createWorktreeRoutes(host: WorktreeRoutesHost): FetchRoute[] {
                 ...(latestAttempt.confirmation === undefined
                   ? {}
                   : { confirmation: latestAttempt.confirmation }),
-                detail: await detailOf(
+                detail: await guardedDetailOf(
+                  host,
+                  workspace,
                   latestRow,
                   latest.facts,
                   latest.identity.baseCommit,
@@ -1296,7 +1370,13 @@ export function createWorktreeRoutes(host: WorktreeRoutesHost): FetchRoute[] {
                 ...(recheckAttempt.confirmation === undefined
                   ? {}
                   : { confirmation: recheckAttempt.confirmation }),
-                detail: await detailOf(recheckRow, recheck.facts, recheck.identity.baseCommit),
+                detail: await guardedDetailOf(
+                  host,
+                  workspace,
+                  recheckRow,
+                  recheck.facts,
+                  recheck.identity.baseCommit,
+                ),
               },
             )
           }
@@ -1365,7 +1445,13 @@ export function createWorktreeRoutes(host: WorktreeRoutesHost): FetchRoute[] {
                 ...(settledAttempt.confirmation === undefined
                   ? {}
                   : { confirmation: settledAttempt.confirmation }),
-                detail: await detailOf(settledRow, settled.facts, settled.identity.baseCommit),
+                detail: await guardedDetailOf(
+                  host,
+                  workspace,
+                  settledRow,
+                  settled.facts,
+                  settled.identity.baseCommit,
+                ),
               },
             )
           }
@@ -1422,7 +1508,13 @@ export function createWorktreeRoutes(host: WorktreeRoutesHost): FetchRoute[] {
                 ...(guardAttempt.confirmation === undefined
                   ? {}
                   : { confirmation: guardAttempt.confirmation }),
-                detail: await detailOf(guardRow, guard.facts, guard.identity.baseCommit),
+                detail: await guardedDetailOf(
+                  host,
+                  workspace,
+                  guardRow,
+                  guard.facts,
+                  guard.identity.baseCommit,
+                ),
               },
             )
           }
@@ -1475,7 +1567,13 @@ export function createWorktreeRoutes(host: WorktreeRoutesHost): FetchRoute[] {
                 ...(finalAttempt.confirmation === undefined
                   ? {}
                   : { confirmation: finalAttempt.confirmation }),
-                detail: await detailOf(finalRow, finalRead.facts, finalRead.identity.baseCommit),
+                detail: await guardedDetailOf(
+                  host,
+                  workspace,
+                  finalRow,
+                  finalRead.facts,
+                  finalRead.identity.baseCommit,
+                ),
               },
             )
           }
@@ -1525,7 +1623,13 @@ export function createWorktreeRoutes(host: WorktreeRoutesHost): FetchRoute[] {
                 ...(lastAttempt.confirmation === undefined
                   ? {}
                   : { confirmation: lastAttempt.confirmation }),
-                detail: await detailOf(lastRow, lastRead.facts, lastRead.identity.baseCommit),
+                detail: await guardedDetailOf(
+                  host,
+                  workspace,
+                  lastRow,
+                  lastRead.facts,
+                  lastRead.identity.baseCommit,
+                ),
               },
             )
           }
@@ -1597,6 +1701,7 @@ export function createWorktreeRoutes(host: WorktreeRoutesHost): FetchRoute[] {
             body?.rescan === true,
             resolved.commonDir,
             resolved.commonId,
+            resolved.knownPaths,
           )
           const sizes = [...measured]
             .map(([path, size]) => ({ path, size }))
