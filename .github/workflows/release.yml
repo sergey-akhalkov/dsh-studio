@@ -1,17 +1,17 @@
 name: release
 
 on:
+  pull_request:
   push:
-    tags: ["v*"]
+    branches: [main]
+  workflow_dispatch:
 
 concurrency:
-  group: release-pages
-  cancel-in-progress: false
+  group: ${{ github.ref == 'refs/heads/main' && 'release-main' || format('ci-{0}', github.ref) }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 jobs:
   versions:
@@ -44,9 +44,8 @@ jobs:
           versions=$(node scripts/ci-versions.ts)
           echo "versions=$versions" >> "$GITHUB_OUTPUT"
 
-  # The release gate: the same full check runs against the matrix resolved
-  # from the engines range. Publication depends on this job, so any failure
-  # leaves the previously deployed index in place.
+  # The only full gate. It validates the pushed commit, and the same run
+  # publishes when the setup version in that commit has no tag yet.
   validate:
     needs: versions
     runs-on: windows-latest
@@ -60,6 +59,8 @@ jobs:
         with:
           fetch-depth: 0
 
+      # 11.28.5: pnpm 11.9.0 can leave an install process alive after printing
+      # "Done in ..." (pnpm#13617), which hung the installer exercise on CI.
       - name: Install pnpm
         uses: pnpm/action-setup@v4
         with:
@@ -124,12 +125,56 @@ jobs:
           DSH_VERSION: ${{ matrix.dsh }}
         run: pnpm validate:installer
 
-  publish:
+  # A version whose tag exists was already released: this push only validates.
+  # The version bump in the pushed commit is the owner's release request.
+  gate:
     needs: validate
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      publish: ${{ steps.check.outputs.publish }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Read the setup version
+        id: version
+        run: |
+          version=$(node -p "require('./packages/setup/package.json').version")
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Publish only a version whose tag does not exist
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          tag="v${{ steps.version.outputs.version }}"
+          if gh api "repos/$GH_REPO/git/ref/tags/$tag" > /dev/null 2>&1; then
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+            echo "tag $tag already exists; validation only"
+          else
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+            echo "tag $tag is new; this push publishes"
+          fi
+
+  publish:
+    needs: gate
+    if: needs.gate.outputs.publish == 'true'
     runs-on: windows-latest
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
     steps:
       - name: Check out the full history
         uses: actions/checkout@v4
@@ -149,23 +194,6 @@ jobs:
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
-
-      - name: Confirm the tag names the setup version
-        run: >-
-          node -e "const v = require('./packages/setup/package.json').version;
-          if (process.env.GITHUB_REF_NAME !== 'v' + v) {
-          console.error('tag ' + process.env.GITHUB_REF_NAME + ' does not match setup version v' + v); process.exit(1) }"
-        env:
-          GITHUB_REF_NAME: ${{ github.ref_name }}
-
-      - name: Build committed runtime from sources
-        run: pnpm build
-
-      - name: Check the legacy-gate parity report
-        run: pnpm workflows:parity --check
-
-      - name: Reject committed runtime that differs from a fresh build
-        run: git diff --exit-code
 
       - name: Fetch the previously published index
         run: node scripts/fetch-previous-index.ts .tmp/previous-index.json
@@ -189,47 +217,48 @@ jobs:
 
   # The GitHub Release names the tag and its generated notes. It is created last, so a
   # failed gate or deployment publishes no Release; a rerun leaves an existing Release
-  # and its notes untouched. Only v2.0.0 carries the tracked migration note, because its
-  # identity rename retires the old install URL; the note is read from the tagged commit,
-  # appended to the API-generated notes, and created in one call so a retry cannot leave
-  # the Release without it.
+  # and its notes untouched. The tag is created here, on the validated commit. Only
+  # v2.0.0 carries the tracked migration note, because its identity rename retires the
+  # old install URL; the note is read from the pushed commit, appended to the
+  # API-generated notes, and created in one call so a retry cannot leave the Release
+  # without it.
   release:
-    needs: publish
+    needs: [gate, publish]
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - name: Check out the tagged commit for the tracked release note
+      - name: Check out the pushed commit for the tracked release note
         uses: actions/checkout@v4
 
-      - name: Create the GitHub Release for the tag
+      - name: Create the GitHub Release and its tag
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          TAG: ${{ github.ref_name }}
+          TAG: v${{ needs.gate.outputs.version }}
         run: |
           if gh release view "$TAG" > /dev/null 2>&1; then
             echo "the Release for $TAG already exists; leaving it unchanged"
           elif [ "$TAG" = "v2.0.0" ]; then
             gh api repos/$GH_REPO/releases/generate-notes -f tag_name=$TAG --jq .body > "$RUNNER_TEMP/generated-notes.md"
             cat "$RUNNER_TEMP/generated-notes.md" docs/release-notes/v2.0.0.md > "$RUNNER_TEMP/release-body.md"
-            gh release create "$TAG" --notes-file "$RUNNER_TEMP/release-body.md" --verify-tag
+            gh release create "$TAG" --notes-file "$RUNNER_TEMP/release-body.md" --target "$GITHUB_SHA"
           else
-            gh release create "$TAG" --generate-notes --verify-tag
+            gh release create "$TAG" --generate-notes --target "$GITHUB_SHA"
           fi
 
   # Closes the issues an archived change names with `Fixes #<n>`. It waits for both the
   # published index and the Release, so a partial release closes nothing; a rerun posts
   # no second comment.
   close-issues:
-    needs: [publish, release]
+    needs: [gate, release]
     runs-on: ubuntu-latest
     permissions:
       contents: read
       issues: write
     steps:
       # The window is previous tag .. tag, so the planner needs the tag history.
-      - name: Check out the tagged commit with its tags
+      - name: Check out the pushed commit with its tags
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
@@ -243,4 +272,4 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: node scripts/close-issues.ts --apply --version "$GITHUB_REF_NAME"
+        run: node scripts/close-issues.ts --apply --version "v${{ needs.gate.outputs.version }}"

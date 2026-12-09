@@ -619,24 +619,19 @@ describe('reviews:check --push', () => {
 })
 
 describe('CI approval audit', () => {
-  it('runs the audit with full history in both Windows workflows', async () => {
+  it('runs the audit with full history in the Windows release workflow', async () => {
     const root = join(import.meta.dirname, '..', '..')
-    for (const file of ['validate.yml', 'release.yml']) {
-      const text = await readFile(join(root, '.github', 'workflows', file), 'utf8')
-      const document = parse(text) as {
-        jobs?: Record<
-          string,
-          { steps?: Array<{ uses?: string; with?: Record<string, unknown>; run?: string }> }
-        >
-      }
-      const validate = document.jobs?.validate
-      expect(validate, file).toBeDefined()
-      const checkout = validate?.steps?.find((step) => step.uses === 'actions/checkout@v4')
-      expect(checkout?.with?.['fetch-depth'], file).toBe(0)
-      expect(
-        validate?.steps?.some((step) => step.run === 'pnpm reviews:check --all'),
-        file,
-      ).toBe(true)
+    const text = await readFile(join(root, '.github', 'workflows', 'release.yml'), 'utf8')
+    const document = parse(text) as {
+      jobs?: Record<
+        string,
+        { steps?: Array<{ uses?: string; with?: Record<string, unknown>; run?: string }> }
+      >
     }
+    const validate = document.jobs?.validate
+    expect(validate).toBeDefined()
+    const checkout = validate?.steps?.find((step) => step.uses === 'actions/checkout@v4')
+    expect(checkout?.with?.['fetch-depth']).toBe(0)
+    expect(validate?.steps?.some((step) => step.run === 'pnpm reviews:check --all')).toBe(true)
   })
 })

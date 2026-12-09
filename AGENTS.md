@@ -106,7 +106,7 @@ A checked task needs a committed `openspec/changes/<change>/reviews/<taskId>.jso
 With `archiveGate: true` the engine refuses `openspec archive` and archive moves until every checked
 task has one, and the audit prints the remedy. Run `pnpm reviews:check --change <name>` before
 archiving and `--all` before release; install the pre-push hook once per clone with
-`pnpm hooks:install` (both CI workflows run `--all`). See
+`pnpm hooks:install` (CI runs `--all`). See
 [docs/review-approval.md](docs/review-approval.md) and
 [docs/contributing.md](docs/contributing.md#review-approval-and-the-archive-gate).
 
@@ -130,9 +130,9 @@ never an alpha prerelease), so a DSH update inside the range needs no `dsh.json`
 
 ## 8. Release
 
-**A push to `main` is not a release request: release only when the owner asks.** Batch releases: verify each integration batch with one full gate on its pinned revision, then release once at the end, never per change. One version; the tag must be exactly `v<version>`:
+**A push without a new version is not a release request.** Batch releases: one full gate per integration batch on its pinned revision, one release at the end, never per change. One version; the pushed bump is the request and the tag is `v<version>`:
 `pnpm release:prepare --version X.Y.Z`, `pnpm build`, `pnpm validate`, `git diff --exit-code`,
-`pnpm gen:check`, commit the bump, tag, push.
+`pnpm gen:check`, commit, push; CI tags and publishes.
 Detail: [docs/releasing.md](docs/releasing.md).
 
 ## 9. Tests
@@ -146,12 +146,12 @@ Detail: [docs/contributing.md](docs/contributing.md#tests).
 
 ## 10. CI gate
 
-`.github/workflows/validate.yml` runs on `windows-latest` through build, generation drift, typecheck,
-lint, tests, and the three validators on a push to `main`, a PR, or dispatch; a lane
-branch without a pull request gets no run, so its local checks are authoritative — a narrow
-check per intermediate commit and lane handoff; one full `pnpm check` per integration batch on its
-pinned revision, or the release gate. Any failing step blocks the merge, and `release.yml` repeats the
-gate on tags. Matrix, step list, and local reproduction:
+`.github/workflows/release.yml` is the only CI workflow: a push to `main`, a PR, or dispatch runs
+build, drift, typecheck, lint, tests, and the three validators on `windows-latest`; a lane branch
+without a PR gets no run, so its local checks are authoritative — a narrow check per commit and
+handoff; one full `pnpm check` per integration batch on its pinned revision, or the release gate.
+A main push with an untagged version also publishes; any failing step blocks the merge or the release.
+Matrix, step list, and local reproduction:
 [docs/contributing.md](docs/contributing.md#ci-gate-what-blocks-a-merge).
 
 ## 11. Hard rules and gotchas

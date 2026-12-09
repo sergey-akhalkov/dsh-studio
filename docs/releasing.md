@@ -1,7 +1,8 @@
 # Releasing
 
-A push to `main` is not a release request: release only when the owner asks, and do not wait for CI
-when the local checks pass. The release below is the whole procedure for that ask.
+A push to `main` with an unchanged setup version is not a release request: bump the version in the
+pushed commit to release, and do not wait for CI when the local checks pass. The release below is the
+whole procedure for that ask.
 
 Each release publishes one artifact: the static plugin market directory (`index.json` plus icons)
 that the Discover tab reads. GitHub Pages serves it from the tagged commit, and every listed version
@@ -13,8 +14,8 @@ is pinned to that commit. The release also publishes the one-command installer a
 - The repository's **Settings → Pages** source is **GitHub Actions**.
 - Repository Actions permissions allow the workflow to deploy Pages (`pages: write`, `id-token:
   write` are declared in the workflow).
-- The `github-pages` environment's deployment branch and tag rules allow tags matching `v*`. Without
-  that rule the deploy step is rejected before it starts.
+- The `github-pages` environment's deployment branch and tag rules allow the `main` branch and tags
+  matching `v*`. Without that rule the deploy step is rejected before it starts.
 - The release workflow tests the newest published DSH version satisfying the `enginesDsh` range at
   run time, stable or rc. The range floor and the runtime add no matrix entry; a failed lookup fails
   the versions job. `scripts/ci-versions.ts` resolves the matrix, so the workflow does not duplicate
@@ -23,8 +24,8 @@ is pinned to that commit. The release also publishes the one-command installer a
 ## One set, one version
 
 All plugin packages and the setup bundle share one version, and the tag must be exactly
-`v<version>`. The release workflow refuses a tag that does not match `packages/setup/package.json`,
-so a stale version cannot be published under a new tag.
+`v<version>`. The release workflow tags the validated commit as `v<version>` from
+`packages/setup/package.json`, so a stale version cannot be published under a new tag.
 
 The installer resolves the newest version from the published index at run time, so it needs no
 per-release edit. Its standalone copy of the engines range and bundle list is checked against
@@ -64,15 +65,17 @@ flakes on timing-sensitive suites and a red gate then costs more than the wait.
 
 4. Commit the version bump together with the regenerated `packages/setup` manifest and vendored
    copies.
-5. Push the commit, tag it, and push the tag:
+5. Push the commit; this is the release request:
 
    ```sh
-   git tag vX.Y.Z
-   git push origin main vX.Y.Z
+   git push origin main
    ```
 
-6. Read the release workflow result. Validation runs for the matrix resolved from the `enginesDsh`
-   range, including the installer exercise, before the publish job starts. The publish job fetches
+   The same CI run validates the pushed commit and, because `v<version>` has no tag yet, tags it,
+   deploys Pages, creates the GitHub Release, and closes the fixed issues. Do not push a tag by hand.
+
+6. Read the release workflow result. The run that validated the commit publishes it, so there is no
+   second gate. The publish job fetches
    the previously published index, merges the new version into it, generates the market directory,
    and deploys that directory. The deployment step is last: any earlier failure leaves the
    previously published index untouched. The `release` job then creates the GitHub Release for the

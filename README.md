@@ -1,6 +1,6 @@
 # dsh-studio
 
-[![validate](https://github.com/sergey-akhalkov/dsh-studio/actions/workflows/validate.yml/badge.svg)](https://github.com/sergey-akhalkov/dsh-studio/actions/workflows/validate.yml)
+[![release](https://github.com/sergey-akhalkov/dsh-studio/actions/workflows/release.yml/badge.svg)](https://github.com/sergey-akhalkov/dsh-studio/actions/workflows/release.yml)
 ![DeepSeek Harness 0.2.2-rc.2](https://img.shields.io/badge/DeepSeek%20Harness-0.2.2--rc.2-blue)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 

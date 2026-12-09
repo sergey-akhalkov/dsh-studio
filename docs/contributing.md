@@ -88,7 +88,7 @@ after a passing gate needs the applicable check again; a verdict-only round chan
 nothing. A session asked about the same pinned commit reuses the running job handle instead of
 starting another gate.
 
-`.github/workflows/validate.yml` runs only on a push to `main`, a pull request, or manual dispatch, so
+`.github/workflows/release.yml` runs only on a push to `main`, a pull request, or manual dispatch, so
 a lane branch without a pull request gets no run and its local checks are its authority: the narrow
 checks for an intermediate commit and every lane handoff, shared-code and plugin-only alike. An
 authorized release runs `pnpm validate` on the prepared tree, whose `pnpm check` supplies the batch
@@ -514,13 +514,13 @@ fixtures compose them at runtime so `validate:repo` does not flag the test file.
 
 ## CI gate (what blocks a merge)
 
-`.github/workflows/validate.yml` (pull requests, pushes to `main`, manual) runs on `windows-latest`
-with Node 24, pnpm 11.28.5, and one matrix entry for the newest published version the `versions` job
-selects from `dsh.json` -> `enginesDsh` at run time (stable or rc; installs the published DSH CLI
-once outside the repo and exports `DSH_CLI`). The pnpm version is
-pinned (not just ranged) because pnpm 11.9.0 can leave an install process alive after printing
-`Done in ...` ([pnpm#13617](https://github.com/pnpm/pnpm/issues/13617)), which hung the installer
-exercise on CI; 11.28.5 is also the version DSH `0.2.1-rc.3` bundles. Steps, in order:
+`.github/workflows/release.yml` (pull requests, pushes to `main`, manual) is the only CI workflow. It
+runs on `windows-latest` with Node 24, pnpm 11.28.5, and one matrix entry for the newest published
+version the `versions` job selects from `dsh.json` -> `enginesDsh` at run time (stable or rc; installs
+the published DSH CLI once outside the repo and exports `DSH_CLI`). The pnpm version is pinned (not
+just ranged) because pnpm 11.9.0 can leave an install process alive after printing `Done in ...`
+([pnpm#13617](https://github.com/pnpm/pnpm/issues/13617)), which hung the installer exercise on CI;
+11.28.5 is also the version DSH `0.2.1-rc.3` bundles. Steps, in order:
 
 ```sh
 pnpm install --frozen-lockfile
@@ -535,10 +535,13 @@ pnpm validate:composition
 pnpm validate:installer
 ```
 
-Any failing step fails the job (the merge gate when branch protection requires this check).
-`release.yml` reruns the same gate on `v*` tags before publishing; its `publish` job does not repeat
-the checks, so the gate must stay green. Locally, reproduce the sequence above (the last two need
-network; the installer exercise needs Windows with PowerShell 7 as `pwsh`, or set `PWSH`).
+Any failing step fails the job (the merge gate when branch protection requires this check). A push to
+`main` then runs the `gate` job: when `packages/setup/package.json` names a version whose `v<version>`
+tag does not exist, the same run publishes the market, creates the GitHub Release, and closes the
+issues; an unchanged version validates only. The publish job does not repeat the build or the gate,
+and the `github-pages` environment allows the `main` branch and `v*` tags. Locally, reproduce the
+sequence above (the last two need network; the installer exercise needs Windows with PowerShell 7 as
+`pwsh`, or set `PWSH`).
 
 Those triggers are complete: a lane branch without a pull request gets no CI run, so its local
 handoff gate is the authority. The local cadence is one narrow check per intermediate commit and

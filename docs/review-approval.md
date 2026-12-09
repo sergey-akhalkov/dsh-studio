@@ -167,9 +167,9 @@ If a hook cannot find `pnpm`, determine the range, or read the evidence, it fail
 (`git commit --no-verify`, `git push --no-verify`): that bypass is visible only locally and the
 pre-push/CI audit still checks the committed tree, so it is a convenience, not an approval.
 
-Both CI workflows (`.github/workflows/validate.yml` and `release.yml`) run
-`pnpm reviews:check --all` on `windows-latest` with full git history and tags, so the merge gate
-catches an archive a `--no-verify` commit or push let through. The full local check is:
+The CI workflow (`.github/workflows/release.yml`) runs
+`pnpm reviews:check --all` on `windows-latest` with full git history and tags, so the merge and
+release gate catches an archive a `--no-verify` commit or push let through. The full local check is:
 
 ```sh
 pnpm reviews:check --all
