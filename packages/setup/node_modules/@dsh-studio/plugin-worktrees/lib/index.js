@@ -412,19 +412,53 @@ export function createWorktreeHost(options) {
                 const foreignVanished = [...inventories.values()]
                     .filter((other) => other !== entry)
                     .flatMap((other) => [...other.vanished]);
-                const facts = await readSnapshot(workspace, entry, 'full', [
+                // A path another repository's fresh registration confirms is a live
+                // nested checkout: excluding it would withhold the parent's deep facts.
+                // A physically absent path has nothing left to walk either.
+                const ownListing = shown.paths ?? [];
+                const foreignRegistered = [...targets.values()]
+                    .filter((target) => target.identity.commonDir !== entry.commonDir)
+                    .flatMap((target) => {
+                    const other = inventories.get(target.identity.commonDir);
+                    // A path the other record excludes is prunable or unconfirmed, not a
+                    // live nested checkout.
+                    return target.checkouts.filter((path) => ![...(other?.vanished ?? [])].some((known) => samePath(known, path)));
+                });
+                const excludes = [];
+                for (const path of [
                     ...knownPaths,
                     ...latestPaths,
                     ...entry.vanished,
                     ...foreignVanished,
                     // The identity check and the reconciliation just above are earlier
-                    // registration versions: readRepository filters these against its own
-                    // fresh listing, so a tree they named and the final one dropped is
-                    // still excluded.
-                    ...(shown.paths ?? []),
+                    // registration versions: a tree they named and the final one dropped
+                    // is still excluded.
+                    ...ownListing,
                     ...knownCheckouts,
-                ]);
+                ]) {
+                    const liveElsewhere = foreignRegistered.some((known) => samePath(known, path)) &&
+                        !ownListing.some((own) => samePath(own, path));
+                    if (liveElsewhere)
+                        continue;
+                    try {
+                        await lstat(path);
+                    }
+                    catch {
+                        continue;
+                    }
+                    excludes.push(path);
+                }
+                const facts = await readSnapshot(workspace, entry, 'full', excludes);
                 if (inventories.get(entry.commonDir) === entry) {
+                    // A path first marked prunable in this read is never a working tree:
+                    // keep it before the UI filter drops the row, so the next walk still
+                    // excludes its old directory.
+                    for (const worktree of facts.worktrees) {
+                        if (worktree.checkout.prunable === undefined)
+                            continue;
+                        entry.prunable.add(worktree.checkout.path);
+                        entry.vanished.add(worktree.checkout.path);
+                    }
                     entry.deep = { facts: withoutPrunable(facts), at: now() };
                 }
             }
@@ -862,6 +896,7 @@ export function createWorktreeHost(options) {
             // with: reusing it after a nested root appeared or vanished undercounts or
             // double-counts that subtree.
             const scope = target.identity.commonDir;
+            const boundsUsed = new Map();
             for (const checkout of checkouts) {
                 const inside = [];
                 for (const path of exclusions) {
@@ -872,6 +907,7 @@ export function createWorktreeHost(options) {
                 }
                 const bounds = inside.sort().join('\u0000');
                 const key = `${scope}\u0000${checkout.path}`;
+                boundsUsed.set(checkout.path, bounds);
                 if (sizeBounds.get(key) !== bounds) {
                     sizeBounds.set(key, bounds);
                     sizes.delete(checkout.path, scope);
@@ -884,16 +920,19 @@ export function createWorktreeHost(options) {
                 ...(rescan ? { rescan: true } : {}),
                 extraRoots: exclusions,
             });
-            // A registration version that changed while the walk ran moved the bounds:
-            // the result belongs to the old version, so it is not served.
-            if (sizeEpoch !== epoch) {
-                for (const path of checkouts)
-                    sizes.delete(path.path, scope);
-                return new Map();
-            }
+            // A measurement returned under bounds this request no longer holds belongs
+            // to an older registration version: it is not served, and a late write
+            // must not replace a newer measurement in the cache.
             const result = new Map();
-            for (const [path, measurement] of measured)
+            for (const [path, measurement] of measured) {
+                const used = boundsUsed.get(path);
+                const key = `${scope}\u0000${path}`;
+                if (used === undefined || sizeBounds.get(key) !== used || sizeEpoch !== epoch) {
+                    sizes.delete(path, scope);
+                    continue;
+                }
                 result.set(path, wireSize(measurement));
+            }
             return result;
         },
         cachedSizes(scope, paths) {
