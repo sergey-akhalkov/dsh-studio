@@ -623,7 +623,7 @@ describe('work checkpoint record', () => {
     workingTurn(harness)
     await harness.blockSessionDirectory()
     await expect(harness.checkpoint({ outcome: 'done', next: 'finish' })).rejects.toThrow(
-      /could not (read|preserve) the previous record/u,
+      /could not (read|preserve|recover)/u,
     )
     expect(await harness.tryReadRecord()).toBeUndefined()
     await harness.turnStopping()
@@ -653,9 +653,7 @@ describe('work checkpoint record', () => {
       next: 'execute the remedy',
     }
     await harness.blockSessionDirectory()
-    await expect(harness.checkpoint(amended)).rejects.toThrow(
-      /could not (read|preserve) the previous record/u,
-    )
+    await expect(harness.checkpoint(amended)).rejects.toThrow(/could not (read|preserve|recover)/u)
     expect(await harness.tryReadRecord()).toBeUndefined()
     await rm(dirname(harness.recordPath(1)), { recursive: true, force: true })
     const retried = await harness.checkpoint(amended)

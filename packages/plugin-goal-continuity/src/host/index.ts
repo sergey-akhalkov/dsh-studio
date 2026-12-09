@@ -4316,6 +4316,8 @@ function verifiedCheckpointReceipt(
           isRecord(entry) && typeof entry.id === 'string' && typeof entry.askCallId === 'string',
       )
     : undefined
+  const recordedJournalDigest =
+    typeof record.journalDigest === 'string' ? record.journalDigest : undefined
   if (
     checkpointDigestOf(
       record.checkpoint,
@@ -4325,6 +4327,7 @@ function verifiedCheckpointReceipt(
       epoch,
       recordedNext,
       recordedKeys,
+      recordedJournalDigest,
     ) !== digest
   ) {
     return undefined
@@ -8091,6 +8094,32 @@ function readAcceptedAmendmentJournal(
 }
 
 /**
+ * The canonical digest of the accepted rows. The successful checkpoint result
+ * records it, so a byte-perfect older journal copy no longer matches.
+ */
+function journalDigestOf(entries: readonly AcceptedAmendment[]): string {
+  return createHash('sha256').update(JSON.stringify(entries)).digest('hex')
+}
+
+/** The latest journal digest recorded by a successful checkpoint result. */
+function latestJournalMarker(agent: Agent): string | undefined {
+  const checkpointCalls = new Set<string>()
+  for (const event of sessionEvents(agent)) {
+    if (event.type === 'tool/call' && event.data.name === CHECKPOINT_TOOL) {
+      checkpointCalls.add(String(event.data.callId))
+    }
+  }
+  let marker: string | undefined
+  for (const event of sessionEvents(agent)) {
+    if (event.type !== 'tool/result' || event.data.message.isError === true) continue
+    if (!checkpointCalls.has(String(event.data.message.toolCallId))) continue
+    const found = /Journal digest ([a-f0-9]{64})/u.exec(toolResultText(event))
+    if (found?.[1] !== undefined) marker = found[1]
+  }
+  return marker
+}
+
+/**
  * The one integrity check for the journal: structure, digest, and sequence. A
  * row whose sequence matches the observed answer while its digest names an older
  * answer is a contradiction; every reader treats the whole ledger as unreadable.
@@ -8101,6 +8130,13 @@ function amendmentJournalHealth(
   sessionId: string,
 ): StateRecordStatus {
   const journal = readAcceptedAmendmentJournal(workspace, sessionId)
+  // The confirmed result pins the accepted journal; a restored older file (or a
+  // missing one) no longer matches and cannot replay an accepted answer.
+  const marker = latestJournalMarker(agent)
+  if (marker !== undefined) {
+    if (journal.status !== 'ok') return 'invalid'
+    if (journalDigestOf(journal.entries) !== marker) return 'invalid'
+  }
   if (journal.status !== 'ok') return journal.status
   for (const entry of journal.entries) {
     const observed = observedAnswerFor(agent, entry.askCallId)
@@ -8129,7 +8165,7 @@ function readAcceptedAmendments(
  * Persist every accepted answer of one successful checkpoint as one journal
  * write; a partial set would let a refused call leave half a decision behind.
  */
-function recordAcceptedAmendments(
+function acceptedAmendmentEntries(
   workspace: string,
   sessionId: string,
   goalId: string,
@@ -8138,13 +8174,13 @@ function recordAcceptedAmendments(
   answers: ReadonlyMap<string, { readonly seq: number; readonly digest: string }>,
   turn: number,
   callSeq: number | undefined,
-): boolean {
-  if (callSeq === undefined) return true
+): AcceptedAmendment[] | undefined {
+  if (callSeq === undefined) return undefined
   // Never replace a journal that exists but cannot be read: that would drop the
   // acceptances already in it. The read below returns undefined in that case.
-  if (amendmentJournalHealth(agent, workspace, sessionId) === 'invalid') return false
+  if (amendmentJournalHealth(agent, workspace, sessionId) === 'invalid') return undefined
   const current = readAcceptedAmendments(workspace, sessionId)
-  if (current === undefined) return false
+  if (current === undefined) return undefined
   const entries = [...current]
   for (const decision of decisions) {
     if (decision.kind !== 'answered') continue
@@ -8154,7 +8190,7 @@ function recordAcceptedAmendments(
     if (captured === undefined) continue
     // The answer must precede the checkpoint call that registers it; an answer
     // that arrives afterwards is not this call's acceptance.
-    if (captured.seq >= callSeq) return false
+    if (captured.seq >= callSeq) return undefined
     const questionKey = decisionIdentity(decision.id)
     const entry: AcceptedAmendment = {
       goalId,
@@ -8190,8 +8226,17 @@ function recordAcceptedAmendments(
   // applies per turn: a 33rd accepted answer in a later turn must still be
   // recorded, and evicting an old distinct answer would reopen its replay.
   if (entries.filter((existing) => existing.turn === turn).length > MAX_ACCEPTED_AMENDMENTS) {
-    return false
+    return undefined
   }
+  return entries
+}
+
+/** Persist one prepared acceptance set as a single atomic journal write. */
+function writeAcceptedAmendmentEntries(
+  workspace: string,
+  sessionId: string,
+  entries: AcceptedAmendment[],
+): boolean {
   return writeStateRecord(amendmentsPath(workspace, sessionId), {
     version: 1,
     entries,
@@ -9079,7 +9124,13 @@ function checkpointDigestOf(
   age?: { readonly bottleneckAge: number; readonly bottleneckChanged?: boolean },
   epoch?: GoalEpoch,
   next?: string,
-  decisionKeys?: readonly { readonly id: string; readonly askCallId: string }[],
+  decisionKeys?: readonly {
+    readonly id: string
+    readonly askCallId: string
+    readonly answerSeq?: number
+    readonly answerDigest?: string
+  }[],
+  journalDigest?: string,
 ): string {
   return createHash('sha256')
     .update(
@@ -9098,6 +9149,7 @@ function checkpointDigestOf(
         ...(epoch === undefined ? {} : { epoch }),
         ...(next === undefined ? {} : { next }),
         ...(decisionKeys === undefined ? {} : { decisionKeys }),
+        ...(journalDigest === undefined ? {} : { journalDigest }),
       }),
     )
     .digest('hex')
@@ -9365,6 +9417,90 @@ function installCheckpointTool(
       assertStoredIdsUnique(storedPlan)
       const remaining = derivedRemaining(storedPlan)
       const parallelComputed = computesParallel(lanes, workspace)
+      // Restore an unfinished rollback (including the previous turn's) before
+      // choosing the previous checkpoint, so revision, lane ages, and the
+      // bottleneck age read the confirmed record, not the rejected plan.
+      try {
+        const directory = checkpointDirectory(workspace, agent.session.id)
+        let backupNames: string[] = []
+        try {
+          backupNames = readdirSync(directory)
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+        }
+        for (const name of backupNames) {
+          if (!name.endsWith('.json.rollback')) continue
+          const backupPath = join(directory, name)
+          const recordPath = backupPath.slice(0, -'.rollback'.length)
+          let pending: unknown
+          try {
+            pending = JSON.parse(readFileSync(backupPath, 'utf8'))
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue
+            throw error
+          }
+          if (
+            !isRecord(pending) ||
+            pending.version !== 1 ||
+            typeof pending.rejectedCallId !== 'string'
+          ) {
+            throw new Error('malformed rollback copy')
+          }
+          let current: unknown
+          try {
+            current = JSON.parse(readFileSync(recordPath, 'utf8'))
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+          }
+          const currentCallId =
+            isRecord(current) && typeof current.callId === 'string' ? current.callId : undefined
+          const currentDigest =
+            isRecord(current) && typeof current.digest === 'string' ? current.digest : undefined
+          let confirmed = false
+          if (
+            currentCallId !== undefined &&
+            currentDigest !== undefined &&
+            currentCallId === pending.rejectedCallId
+          ) {
+            for (const event of sessionEvents(agent)) {
+              if (event.type !== 'tool/result' || event.data.message.isError === true) continue
+              if (String(event.data.message.toolCallId) !== currentCallId) continue
+              if (
+                /\bDecision digest ([a-f0-9]{64}); call\b/u.exec(toolResultText(event))?.[1] ===
+                currentDigest
+              ) {
+                confirmed = true
+                break
+              }
+            }
+          }
+          if (currentCallId === pending.rejectedCallId && !confirmed) {
+            if (typeof pending.record === 'string') {
+              const restorePath = `${recordPath}.recover.${randomUUID()}.tmp`
+              await writeFile(restorePath, pending.record, 'utf8')
+              await rename(restorePath, recordPath)
+            } else {
+              try {
+                await unlink(recordPath)
+              } catch (error) {
+                if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+              }
+            }
+          }
+          // A confirmed publish keeps its record; only the cleanup is retried.
+          try {
+            await unlink(backupPath)
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+              // The next call retries the deletion; the record stays confirmed.
+            }
+          }
+        }
+      } catch {
+        throw new Error(
+          `work_checkpoint ${id} could not recover a previous checkpoint record; no checkpoint was written, retry`,
+        )
+      }
       // The record for this turn holds the previous checkpoint while it exists,
       // so a periodic checkpoint inside one turn counts toward the age too.
       const previous = checkpointRecords(workspace, agent.session.id, turn, 1)[0]
@@ -9378,10 +9514,17 @@ function installCheckpointTool(
       const revision = (typeof previous?.revision === 'number' ? previous.revision : 0) + 1
       state.checkpointRevision = revision
       const decisionRecord = storedDecisions(authenticated, workspace)
-      const decisionKeys = authenticated.map((decision) => ({
-        id: decisionIdentity(decision.id),
-        askCallId: decisionIdentity(decision.askCallId),
-      }))
+      const decisionKeys = authenticated.map((decision) => {
+        const captured = acceptedAnswers.get(decision.askCallId)
+        return {
+          id: decisionIdentity(decision.id),
+          askCallId: decisionIdentity(decision.askCallId),
+          // The digest-signed receipt proves which observed answer it accepted.
+          ...(captured === undefined
+            ? {}
+            : { answerSeq: captured.seq, answerDigest: captured.digest }),
+        }
+      })
       // A contradictory late answer becomes the persisted next route; the
       // assumption's restored fixture must not be repeated. The route correction
       // applies only while the assumption has not already been superseded.
@@ -9407,6 +9550,27 @@ function installCheckpointTool(
       // The stored route and identity keys are part of the receipt digest, so a
       // route-only or key-only edit cannot keep the original digest valid.
       const storedNext = storedText(nextText, workspace, MAX_CHECKPOINT_NEXT_CHARS)
+      const callId = String(exec.callId)
+      const accepted = goal !== undefined && authenticated.some((item) => item.kind === 'answered')
+      const preparedJournal = accepted
+        ? acceptedAmendmentEntries(
+            workspace,
+            agent.session.id,
+            goal.id,
+            agent,
+            authenticated,
+            acceptedAnswers,
+            turn,
+            toolCallSequence(agent, callId),
+          )
+        : undefined
+      if (accepted && preparedJournal === undefined) {
+        throw new Error(
+          `work_checkpoint ${id} could not persist its accepted amendment at ${display}; no decision was recorded, retry the checkpoint`,
+        )
+      }
+      const journalDigest =
+        preparedJournal === undefined ? undefined : journalDigestOf(preparedJournal)
       const digest = checkpointDigestOf(
         id,
         revision,
@@ -9420,8 +9584,8 @@ function installCheckpointTool(
         epoch,
         storedNext,
         decisionKeys,
+        journalDigest,
       )
-      const callId = String(exec.callId)
       const previousStates = previous === undefined ? undefined : recordLaneStates(previous)
       const previousAges = previous === undefined ? undefined : recordLaneAges(previous)
       // A lane's unchanged count persists in the record, so a periodic checkpoint
@@ -9435,42 +9599,6 @@ function installCheckpointTool(
       // into place: a refused journal leaves the previous successful record.
       const stagedPath = `${path}.staged`
       const rollbackPath = `${path}.rollback`
-      // A predecessor preserved by a failed revert is restored before this call
-      // starts; only the rejected call's own plan triggers the recovery.
-      try {
-        const pending: unknown = JSON.parse(readFileSync(rollbackPath, 'utf8'))
-        if (
-          !isRecord(pending) ||
-          pending.version !== 1 ||
-          typeof pending.rejectedCallId !== 'string'
-        ) {
-          throw new Error('malformed rollback copy')
-        }
-        let currentCallId: string | undefined
-        try {
-          const current: unknown = JSON.parse(readFileSync(path, 'utf8'))
-          currentCallId =
-            isRecord(current) && typeof current.callId === 'string' ? current.callId : undefined
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
-        }
-        if (currentCallId === pending.rejectedCallId) {
-          const restorePath = `${path}.recover.${randomUUID()}.tmp`
-          if (typeof pending.record === 'string') {
-            await writeFile(restorePath, pending.record, 'utf8')
-            await rename(restorePath, path)
-          } else {
-            await unlink(path)
-          }
-        }
-        await unlink(rollbackPath)
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
-          throw new Error(
-            `work_checkpoint ${id} could not recover the previous record at ${display}; no checkpoint was written, retry`,
-          )
-        }
-      }
       // Capture the previous same-turn record before the staged publish replaces
       // it, so a rolled-back final publish can restore it atomically. Only an
       // absent record is "no predecessor"; any other read error aborts before
@@ -9519,10 +9647,8 @@ function installCheckpointTool(
         ...(epoch === undefined ? {} : { epoch }),
         // Hashes of the complete identities, so a clipped display id still
         // settles the exact decision it authenticates.
-        decisionKeys: authenticated.map((decision) => ({
-          id: decisionIdentity(decision.id),
-          askCallId: decisionIdentity(decision.askCallId),
-        })),
+        decisionKeys,
+        ...(journalDigest === undefined ? {} : { journalDigest }),
         ...(input.bottleneck === undefined
           ? {}
           : {
@@ -9578,18 +9704,8 @@ function installCheckpointTool(
       }
       if (
         written &&
-        goal !== undefined &&
-        authenticated.some((item) => item.kind === 'answered') &&
-        !recordAcceptedAmendments(
-          workspace,
-          agent.session.id,
-          goal.id,
-          agent,
-          authenticated,
-          acceptedAnswers,
-          turn,
-          toolCallSequence(agent, callId),
-        )
+        preparedJournal !== undefined &&
+        !writeAcceptedAmendmentEntries(workspace, agent.session.id, preparedJournal)
       ) {
         // A refused call must leave the previous successful plan in place.
         try {
@@ -9664,6 +9780,49 @@ function installCheckpointTool(
         }
       }
       if (published) await dropRollbackCopy()
+      // The cleanup is async; an answer that changes during it must not leave a
+      // successful result for the earlier choice. Recreate the rollback copy and
+      // restore the predecessor (or keep the copy for the next retry).
+      if (published) {
+        for (const [askCallId, captured] of acceptedAnswers) {
+          const current = observedAnswerFor(agent, askCallId)
+          if (
+            current === undefined ||
+            current.seq !== captured.seq ||
+            current.digest !== captured.digest
+          ) {
+            await writeRecord(rollbackPath, {
+              version: 1,
+              rejectedCallId: callId,
+              record: previousRecord ?? null,
+            })
+            if (previousRecord !== undefined) {
+              const restorePath = `${path}.restore.${randomUUID()}.tmp`
+              try {
+                await writeFile(restorePath, previousRecord, 'utf8')
+                await rename(restorePath, path)
+                await dropRollbackCopy()
+              } catch {
+                try {
+                  await unlink(restorePath)
+                } catch {
+                  // The restore temporary was already absent.
+                }
+              }
+            } else {
+              try {
+                await unlink(path)
+                await dropRollbackCopy()
+              } catch {
+                // The rollback copy remains for the next retry.
+              }
+            }
+            throw new Error(
+              `work_checkpoint ${id} was answered again during its publish cleanup at ${display}; no decision was recorded, retry the checkpoint with the new answer`,
+            )
+          }
+        }
+      }
       // The confirmed result records the accepted journal's digest, so a local
       // file rollback to an older copy is detectable against the session history.
       const bottleneck =
@@ -9675,7 +9834,7 @@ function installCheckpointTool(
         ? `Decision digest ${digest}; call ${callId}. Format 2.`
         : 'No decision digest: the record did not land.'
       const text = published
-        ? `${identity} Work checkpoint ${id} recorded at ${display}. ${decision}`
+        ? `${identity} Work checkpoint ${id} recorded at ${display}. ${decision}${journalDigest === undefined ? '' : ` Journal digest ${journalDigest}.`}`
         : `Work checkpoint ${id} could not write its local record at ${display}; the close gate still counts this checkpoint. ${decision} ${identity}`
       if (published && goal !== undefined) {
         const covered = new Map<string, Set<string>>()

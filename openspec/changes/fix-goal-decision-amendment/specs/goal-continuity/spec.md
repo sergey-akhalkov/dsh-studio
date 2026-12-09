@@ -96,6 +96,16 @@ The `work_checkpoint` tool SHALL merge a trusted host assumption for a pending a
 - **WHEN** the rollback restore itself fails
 - **THEN** the predecessor stays in the rollback copy, the rejected plan is not treated as confirmed, and the next call recovers the predecessor before publishing; the close holds meanwhile
 
+#### Scenario: A restored older journal copy cannot replay
+
+- **WHEN** a byte-perfect older `amendments.json` is restored after an accepted answer was confirmed
+- **THEN** the journal health fails against the digest pinned in the confirmed result, the replay is refused, and the close holds until recovery
+
+#### Scenario: A receipt names the accepted answer
+
+- **WHEN** a checkpoint records an answered decision
+- **THEN** its digest-signed decision key carries the question identity and the observed answer sequence/digest, and historical coverage requires that exact pair
+
 #### Scenario: An answer after the call registration is not accepted
 
 - **WHEN** the observed answer sequence is not before the checkpoint call sequence

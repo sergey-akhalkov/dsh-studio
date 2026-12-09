@@ -877,6 +877,9 @@ export function checkpointRecordDigest(record) {
         ...(epoch === undefined ? {} : { epoch }),
         ...(typeof record.next === 'string' ? { next: record.next } : {}),
         ...(Array.isArray(record.decisionKeys) ? { decisionKeys: record.decisionKeys } : {}),
+        ...(typeof record.journalDigest === 'string'
+            ? { journalDigest: record.journalDigest }
+            : {}),
     }))
         .digest('hex');
 }

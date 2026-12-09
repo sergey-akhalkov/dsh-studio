@@ -8571,7 +8571,7 @@ export function apply(ctx, config = {}) {
                                     const action = typeof raw.bottleneck.action === 'string' ? raw.bottleneck.action : undefined;
                                     const id = typeof raw.bottleneck.id === 'string' ? raw.bottleneck.id : undefined;
                                     const outcome = typeof raw.outcome === 'string' ? raw.outcome : undefined;
-                                    if (action !== undefined || id !== undefined) {
+                                    if (action !== undefined || id !== undefined || outcome === 'done') {
                                         checkpointPlanCalls.set(callId, {
                                             ...(action === undefined ? {} : { action }),
                                             ...(id === undefined ? {} : { id }),
