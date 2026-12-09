@@ -123,7 +123,7 @@ changes that are reported as an explicit exception. Without the marker, or with
 keeps its archive behavior. A malformed marker, an unreadable `tasks.md`/record, or a `taskRule` that
 is missing or not a kebab-case rule id refuses the archive with the cause (fail closed).
 
-The repository's own marker sets the `v4.0.0` cutoff: archives created before that tag are the
+The repository's own marker sets the `v5.0.0` cutoff: archives created before that tag are the
 reported historical baseline (their per-task coverage completed before the enforcement boundary),
 and every archive created after it is enforced. The `v0.12.0` grandfather entries remain as the
 explicit historical exception. [openspec-status.md](openspec-status.md) records the post-hoc

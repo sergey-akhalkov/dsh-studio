@@ -286,7 +286,7 @@ was written (2026-11-10). Read the entry's `proposal.md` and `design.md` for wha
 ## Review approval: the v0.12.0 exception and the pre-cutoff baseline
 
 The repository opts in to the archive approval gate with `openspec/review-approval.json`
-(`archiveGate: true`, `taskRule: task-review`, cutoff `v0.12.0`). `pnpm reviews:check --all` reports
+(`archiveGate: true`, `taskRule: task-review`, cutoff `v5.0.0`). `pnpm reviews:check --all` reports
 two accepted, non-enforced categories and enforces everything else:
 
 - **The v0.12.0 exception**: the three changes archived at the `v0.12.0` tag carry no per-task
@@ -298,15 +298,17 @@ two accepted, non-enforced categories and enforces everything else:
   `review-v0-12-0` (`6b4e4f9 fix: address v0.12.0 integration review findings`). The worktree
   evidence is not copied into this repository.
 - **The pre-cutoff historical baseline**: every archive whose first archive commit is an ancestor of
-  the `v0.12.0` tag is reported with its checked-task count and no retroactive records, and is not
-  enforced. `add-hindsight-memory` (25 checked tasks) is the most recent of these; the `--all` output
-  lists the whole baseline.
+  the `v5.0.0` tag is reported with its checked-task count and no retroactive records, and is not
+  enforced. The boundary moved from `v4.0.0` to `v5.0.0` with the 5.0.1 release, so the whole 4.x and
+  5.0.0 batch, including `add-recommended-autonomy` (17 checked tasks, whose later commits only added
+  approval records), is reported inside that baseline; the `--all` output lists the whole baseline.
 
 A change archived after the cutoff, or a later modification of any archive, is checked under the
-normal rule and fails without a portable task-review `PASS` for every checked task. The three
-v0.13.2 archives are post-cutoff and carry 24/24, 18/18, and 6/6 portable PASS records; later
-2026-10-29 archives, including `add-task-lane-guidance` (9/9), are checked under the same rule. The
-rule, the portable record, and the audit commands are in [review-approval.md](review-approval.md).
+normal rule and fails without a portable task-review `PASS` for every checked task. Archives inside
+the baseline that already carry full coverage (the v0.13.2 archives at 24/24, 18/18, and 6/6, the
+2026-10-29 `add-task-lane-guidance` at 9/9, and the 2026-12-06..09 batches) keep their records and
+report their PASS counts. The rule, the portable record, and the audit commands are in
+[review-approval.md](review-approval.md).
 
 ## Open owner follow-ups
 
