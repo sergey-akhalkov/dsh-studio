@@ -37,7 +37,7 @@ Repo package version: one version for all packages; `pnpm release:prepare` sets 
 ```sh
 pnpm install
 
-pnpm check                   # full gate: typecheck -> lint -> build -> test; release/shared-code only
+pnpm check                   # full gate: typecheck -> lint -> build -> test; per integration batch
 pnpm exec vitest run <file>  # narrow check for the touched paths on an intermediate commit
 pnpm test:runtime <file>          # per-file suite runtime against the budget
 pnpm gen:check               # generated YAML/manifest/vendored tree matches its sources
@@ -45,7 +45,7 @@ pnpm validate:repo
 pnpm dogfood                 # Windows: verify install.ps1 against a copy of the live desktop profile
 ```
 
-An intermediate commit and a plugin-only handoff run the narrow checks; one full `pnpm check` is the release gate.
+An intermediate commit and a lane handoff run the narrow checks; one full `pnpm check` covers an integration batch on its pinned revision.
 **Never build while a live review runs**: the dev host reloads the rebuilt plugin, interrupts its
 runs (`host process ended`), and drops the review gate. Batch fixes, build once, then review, and
 resume interrupted runs after any reload.
@@ -131,7 +131,7 @@ edit.
 
 ## 8. Release
 
-**A push to `main` is not a release request: release only when the owner asks.** Batch releases: verify all changes first, then one release at end, never per change. One version; the tag must be exactly `v<version>`:
+**A push to `main` is not a release request: release only when the owner asks.** Batch releases: verify each integration batch with one full gate on its pinned revision, then release once at the end, never per change. One version; the tag must be exactly `v<version>`:
 `pnpm release:prepare --version X.Y.Z`, `pnpm build`, `pnpm validate`, `git diff --exit-code`,
 `pnpm gen:check`, commit the bump, tag, push.
 Detail: [docs/releasing.md](docs/releasing.md).
@@ -150,9 +150,10 @@ Detail: [docs/contributing.md](docs/contributing.md#tests).
 `.github/workflows/validate.yml` runs on `windows-latest` through build, generation drift, typecheck,
 lint, tests, and the three validators on a push to `main`, a PR, or dispatch; a lane
 branch without a pull request gets no run, so its local checks are authoritative — a narrow
-check per intermediate commit, one full `pnpm check` for a shared-code handoff or the release gate. Any
-failing step blocks the merge, and `release.yml` repeats the gate on tags. Matrix, step list, and
-local reproduction: [docs/contributing.md](docs/contributing.md#ci-gate-what-blocks-a-merge).
+check per intermediate commit and lane handoff; one full `pnpm check` per integration batch on its
+pinned revision, or the release gate. Any failing step blocks the merge, and `release.yml` repeats the
+gate on tags. Matrix, step list, and local reproduction:
+[docs/contributing.md](docs/contributing.md#ci-gate-what-blocks-a-merge).
 
 ## 11. Hard rules and gotchas
 
