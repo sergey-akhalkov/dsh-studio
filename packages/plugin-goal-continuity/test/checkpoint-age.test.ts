@@ -371,14 +371,24 @@ describe('bottleneck age', () => {
     expect((await harness.readRecord(2)).bottleneckAge).toBe(1)
   })
 
-  it('ignores an unreadable previous record without failing the turn', async () => {
-    const harness = await create()
+  it('keeps the rollback copy and fails retryably when the previous record is unreadable', async () => {
+    const harness = await create({ config: { checkpoint: { bottleneckAge: 3 } } })
     harness.turnStart(1)
     await harness.checkpoint(plan())
+    const previous = await readFile(harness.recordPath(1), 'utf8')
+    const rollback = `${harness.recordPath(1)}.rollback`
     await writeFile(harness.recordPath(1), 'not json', 'utf8')
     harness.turnStart(2)
+    // The unreadable current record is not absence: the call keeps the rollback
+    // copy and fails with the retry remedy instead of deleting it.
+    await expect(harness.checkpoint(plan())).rejects.toThrow(
+      /could not recover a previous checkpoint record.*retry/u,
+    )
+    expect(await readFile(rollback, 'utf8')).toContain('rejectedCallId')
+    // A readable record confirms the predecessor; the recorded age is counted.
+    await writeFile(harness.recordPath(1), previous, 'utf8')
     await harness.checkpoint(plan())
-    expect((await harness.readRecord(2)).bottleneckAge).toBe(1)
+    expect((await harness.readRecord(2)).bottleneckAge).toBe(2)
     remedy(harness)
     await harness.turnStopping(2)
     expect(harness.steers).toHaveLength(0)

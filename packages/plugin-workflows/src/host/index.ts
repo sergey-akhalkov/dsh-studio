@@ -10121,6 +10121,12 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
           checkpointOrder?: number
           lastDirectMessageSeq?: number
           pendingAsks?: readonly string[]
+          answerOrders?: Array<{
+            askCallId: string
+            order: number
+            seq?: number
+            questionIds: readonly string[]
+          }>
           replies: Array<{ askCallId: string; order: number; questionIds: readonly string[] }>
         } => {
           let continuity:
@@ -10153,6 +10159,8 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
           const replies: Array<{
             askCallId: string
             order: number
+            /** The durable event sequence, matched to the receipt's answerSeq. */
+            seq?: number
             questionIds: readonly string[]
             /** The questions this reply actually answered; a skipped one is absent. */
             answeredIds: readonly string[]
@@ -10346,6 +10354,9 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
                 replies.push({
                   askCallId: callId,
                   order: index,
+                  ...(typeof (event as { seq?: unknown }).seq === 'number'
+                    ? { seq: (event as { seq: number }).seq }
+                    : {}),
                   questionIds: askQuestionIdsByCall.get(callId) ?? answered,
                   answeredIds: selectedIdsOf(textOf(event.data?.message?.content)) ?? [],
                   turn,
@@ -10371,6 +10382,9 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
             replies.push({
               askCallId: source.callId,
               order: index,
+              ...(typeof (event as { seq?: unknown }).seq === 'number'
+                ? { seq: (event as { seq: number }).seq }
+                : {}),
               questionIds:
                 askQuestionIdsByCall.get(source.callId) ??
                 answerIdsOf(
@@ -10423,19 +10437,24 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
               ) {
                 const keys = new Set<string>()
                 const decisionKeys = Array.isArray(record.decisionKeys) ? record.decisionKeys : []
+                // A keyed record matches only its full ask+question pair; the
+                // display ids are clipped and redacted and can collide.
+                const keyed = Array.isArray(record.decisionKeys)
                 for (const [position, entry] of record.decisions.entries()) {
                   if (!isRecord(entry) || entry.kind !== 'answered') continue
                   if (typeof entry.askCallId !== 'string' || typeof entry.id !== 'string') continue
-                  keys.add(`${entry.askCallId}\u0000${entry.id}`)
-                  // The fixed-length key still names a clipped ask or question id.
-                  const key = decisionKeys[position]
-                  if (
-                    isRecord(key) &&
-                    typeof key.id === 'string' &&
-                    typeof key.askCallId === 'string'
-                  ) {
-                    keys.add(`${key.askCallId}\u0000${key.id}`)
+                  if (keyed) {
+                    const key = decisionKeys[position]
+                    if (
+                      isRecord(key) &&
+                      typeof key.id === 'string' &&
+                      typeof key.askCallId === 'string'
+                    ) {
+                      keys.add(`${key.askCallId}\u0000${key.id}`)
+                    }
+                    continue
                   }
+                  keys.add(`${entry.askCallId}\u0000${entry.id}`)
                 }
                 saved = { keys, order: expected.order }
               }
@@ -10538,6 +10557,14 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
           return {
             ...(checkpointOrder === undefined ? {} : { checkpointOrder }),
             ...(lastDirectMessageSeq === undefined ? {} : { lastDirectMessageSeq }),
+            // Unfiltered answer events, so the close can order a revocation
+            // against the answer a receipt accepted.
+            answerOrders: replies.map((reply) => ({
+              askCallId: reply.askCallId,
+              order: reply.order,
+              ...(reply.seq === undefined ? {} : { seq: reply.seq }),
+              questionIds: reply.questionIds,
+            })),
             ...(pendingAskCalls.size === 0
               ? {}
               : (() => {
@@ -10658,6 +10685,9 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
             ).values(),
           ].flatMap((lanes) => [...lanes.values()]),
           questionReplies: replyEvidence.replies,
+          ...(replyEvidence.answerOrders === undefined
+            ? {}
+            : { answerOrders: replyEvidence.answerOrders }),
           ...(replyEvidence.pendingAsks === undefined
             ? {}
             : { pendingAsks: replyEvidence.pendingAsks }),
