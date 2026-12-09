@@ -62,8 +62,8 @@ repositories' registrations before its walk, so a cross-repository move is exclu
 request is the parent's list. Reconciliation compares the fresh registration with the union of every
 saved record (the target's last read, the display and deep snapshots, and the last size-verified list),
 keeps the `prunable` flag, and temporarily excludes a failed read's whole last-known set, so the parent
-stays `deep: false` until a read succeeds; a successful read clears the tombstone of each re-confirmed
-path, and only the roots whose walk bounds moved are re-measured.
+stays `deep: false` until a read succeeds; a successful registration read clears the tombstone of each re-confirmed
+path (a display snapshot never does), and only the roots whose walk bounds moved are re-measured.
 
 The display read covers registration, creation time, the branch commit time, ancestry and the
 unmerged commits, `status --untracked-files=all`, and changed-path activity. It issues no

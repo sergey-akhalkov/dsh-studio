@@ -138,6 +138,12 @@ repository, so the same pathname in another repository neither serves nor retire
 - **WHEN** the walk-bounds version changes while a size walk is running
 - **THEN** that walk's result is not stored or served
 
+#### Scenario: Stale neighbor display read lands during a request
+
+- **WHEN** another repository's display read started before its nested tree moved away, and it completes
+  while the parent's size request is between the confirmed exclusion and its walk
+- **THEN** the display snapshot does not clear that exclusion, and the request opens no directory there
+
 #### Scenario: Move visible at the final registration check
 
 - **WHEN** the registration changes exactly when the size request proves the repository identity

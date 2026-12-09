@@ -97,7 +97,9 @@ its own listing: a size walk compares it (and the reconciliation's paths) with t
 before the walk, and the deep read receives those earlier versions too, so a tree any of them named
 stays excluded. Prunable paths are stored in the repository record before the deep snapshot filters UI
 rows, so they stay excluded from both walks and hidden from `/list` and `/overview` until a newer
-registration lists the tree as a working tree again.
+registration lists the tree as a working tree again. A display snapshot never clears a tombstone: a
+neighbor display read started before the move cannot reopen the old directory, and a confirmed exclusion
+stays in place for the rest of the request until its walk finishes.
 
 A request answers from the newest snapshot. When the snapshot is older than its interval (display 30 s,
 deep 5 min, missing = stale) the request also starts one background refresh and returns at once.
@@ -246,7 +248,7 @@ Client -> /sizes                   -> cached display paths, verified against a f
   when its walk bounds moved, and a deep row measured against another base is not merged; a tree named
   only by the request's identity check stays out of the size walk and the deep read (containing tree
   `deep: false`), and a prunable-only record stays excluded and hidden until a newer registration
-  re-confirms the tree.
+  re-confirms the tree; a stale neighbor display read cannot clear a confirmed exclusion.
 - `sizes.test.ts`: two repositories do not serve or retire each other's measurement for one pathname.
 - `overview.test.ts`: a row without deep facts appears in the review category on the overview and in the
   list buckets.
