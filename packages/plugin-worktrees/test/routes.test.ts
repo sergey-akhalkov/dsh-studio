@@ -3893,6 +3893,75 @@ describe('cached inventory and focused reads', { timeout: 240_000 }, () => {
     }
   })
 
+  it('keeps a prunable path first seen only by the deep read out of the next walk', async () => {
+    const container = await mkdtemp(join(tmpdir(), 'worktrees-deep-prunable-'))
+    temporary.push(container)
+    const root = join(container, 'repo')
+    await initRepo(root)
+    let instant = Date.now()
+    let failDisplay = false
+    const host = hostFor({ root }, CONFIG, {
+      now: () => instant,
+      readRepository: async (workspace, depth, seen, previousPaths) => {
+        // The display refresh fails, so the deep read is the only source that
+        // sees the newly prunable path.
+        if (failDisplay && depth === 'display') throw new Error('the display read failed')
+        return readRepository(workspace, {
+          readDepth: depth,
+          ...(seen === undefined
+            ? {}
+            : {
+                expectCommonDir: seen.commonDir,
+                ...(seen.commonId === undefined ? {} : { expectCommonId: seen.commonId }),
+              }),
+          ...(previousPaths === undefined ? {} : { excludeWalkPaths: previousPaths }),
+        })
+      },
+    })
+    const opensOf = (path: string): number =>
+      vi.mocked(opendir).mock.calls.filter(([opened]) => samePathList([String(opened)], path))
+        .length
+    try {
+      const routes = createWorktreeRoutes(host.routes)
+      const list = async (): Promise<ListPayload> =>
+        (await (await get(routes, WORKTREES_ROUTE, { session: 's1' })).json()) as ListPayload
+      await list()
+      while ((await list()).cache.deepAt === null) {
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      }
+      // The display snapshot never sees the tree: it appears after this read and
+      // is prunable before the next one.
+      const lane = join(root, 'nested')
+      git(root, ['worktree', 'add', '-q', '-b', 'lane-deep-prune', lane])
+      await writeFile(join(lane, 'payload.bin'), 'x'.repeat(156_571), 'utf8')
+      await rm(join(lane, '.git'), { force: true })
+      failDisplay = true
+      instant += 300_000
+      const beforeDeep = (await list()).cache.deepAt
+      await list()
+      for (;;) {
+        const polled = await list()
+        if (polled.cache.deepAt !== beforeDeep) break
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      }
+      failDisplay = false
+      // Git drops the registration entirely; the deep read was the only source
+      // that saw the prunable path.
+      git(root, ['worktree', 'prune'])
+      vi.mocked(opendir).mockClear()
+      const sized = await post(routes, WORKTREE_SIZES_ROUTE, { session: 's1', rescan: true })
+      expect(sized.status).toBe(200)
+      const sizes = (await sized.json()) as {
+        sizes: ReadonlyArray<{ readonly path: string; readonly size: { readonly bytes: number } }>
+      }
+      const parent = sizes.sizes.find((entry) => samePathList([entry.path], root))
+      expect(opensOf(lane)).toBe(0)
+      expect(parent?.size.bytes).toBeGreaterThan(0)
+    } finally {
+      host.dispose()
+    }
+  })
+
   it('reads only the requested checkout on the review and removal routes', async () => {
     const { root, lane } = await confirmableLane('worktrees-focused-reads-')
     const neighbor = join(dirname(lane), 'lane-neighbor')

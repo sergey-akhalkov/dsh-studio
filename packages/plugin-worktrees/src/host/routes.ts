@@ -1664,6 +1664,19 @@ export function createWorktreeRoutes(host: WorktreeRoutesHost): FetchRoute[] {
           }
           const size =
             host.views?.cachedSizes(fresh.identity.commonDir, [row.path]).get(row.path) ?? null
+          // A turn that started after the last read must not receive the
+          // confirmation the earlier count allowed.
+          if (confirmation !== undefined) {
+            const startedAgents = host.liveAgentCountNow?.(resolved.workspace)
+            const startedRefusal =
+              startedAgents === undefined
+                ? 'The Host cannot establish a current live-agent count, so removal is refused'
+                : liveTurnRefusal(startedAgents)
+            if (startedRefusal !== undefined) {
+              confirmation = undefined
+              refusal = startedRefusal
+            }
+          }
           const payload: DiffPayload = {
             worktree: wireRow(row, size, confirmation !== undefined),
             base: fresh.identity.base ?? null,

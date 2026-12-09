@@ -63,7 +63,7 @@ request is the parent's list. Reconciliation compares the fresh registration wit
 saved record (the target's last read, the display and deep snapshots, and the last size-verified list),
 keeps the `prunable` flag, and temporarily excludes a failed read's whole last-known set, so the parent
 stays `deep: false` until a read succeeds; a successful registration read clears the tombstone of each re-confirmed
-path (a display snapshot never does), and only the roots whose walk bounds moved are re-measured.
+path (a display snapshot never does); the background deep read keeps a first-seen prunable path before the UI filter, and its exclusions drop a live nested checkout confirmed elsewhere and a physically absent path, so a live neighbor keeps the parent's deep facts. Only the roots whose walk bounds moved are re-measured, and a late result is checked per root before it is served.
 
 The display read covers registration, creation time, the branch commit time, ancestry and the
 unmerged commits, `status --untracked-files=all`, and changed-path activity. It issues no

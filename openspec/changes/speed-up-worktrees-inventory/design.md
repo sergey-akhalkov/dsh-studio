@@ -99,7 +99,10 @@ stays excluded. Prunable paths are stored in the repository record before the de
 rows, so they stay excluded from both walks and hidden from `/list` and `/overview` until a newer
 registration lists the tree as a working tree again. A display snapshot never clears a tombstone: a
 neighbor display read started before the move cannot reopen the old directory, and a confirmed exclusion
-stays in place for the rest of the request until its walk finishes.
+stays in place for the rest of the request until its walk finishes. The background deep read saves a path
+first marked prunable in its full result before the UI filter drops the row, and its exclusions keep a
+live nested checkout confirmed by another repository's registration (so the parent keeps its deep
+facts) while a physically absent old path no longer blocks the parent's full read.
 
 A request answers from the newest snapshot. When the snapshot is older than its interval (display 30 s,
 deep 5 min, missing = stale) the request also starts one background refresh and returns at once.
