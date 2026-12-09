@@ -1316,26 +1316,41 @@ function reserveDecisionGuard(ctx, agent, workspace, goalId, entry) {
     }
     // A re-ask must not reopen a question an open confirmed replacement already
     // owns. The exact-original branch above would otherwise miss that overlap
-    // when the whole group is repeated after a partial re-ask.
+    // when the whole group is repeated after a partial re-ask, and the newest
+    // replacement may itself sit behind an earlier one in the same chain.
     if (prior !== undefined) {
         const requestedIds = entry.questionIds ?? askQuestionIdsForCall(agent, prior.askCallId);
         if (requestedIds.length > 0) {
             const requestedKeys = new Set(requestedIds.map(decisionIdentity));
-            const overlaps = record.entries.some((existing) => {
-                if (existing.reask !== true || existing.reaskPrior !== prior?.askCallId)
+            const replacements = new Map();
+            for (const existing of record.entries) {
+                if (existing.reask !== true || existing.reaskPrior === undefined)
+                    continue;
+                const list = replacements.get(existing.reaskPrior) ?? [];
+                list.push(existing);
+                replacements.set(existing.reaskPrior, list);
+            }
+            const seen = new Set();
+            const overlaps = (callId) => {
+                if (seen.has(callId))
                     return false;
-                // A reservation the journal never dispatched is not a confirmed re-ask.
-                if (existing.phase === 'reserved' && askCallEventIndex(agent, existing.askCallId) < 0) {
-                    return false;
+                seen.add(callId);
+                for (const existing of replacements.get(callId) ?? []) {
+                    // A reservation the journal never dispatched is not a confirmed re-ask.
+                    const dispatched = existing.phase !== 'reserved' || askCallEventIndex(agent, existing.askCallId) >= 0;
+                    // A settled replacement no longer owns the question.
+                    const open = dispatched && !(existing.phase === 'outcome' && existing.answerable !== true);
+                    if (open &&
+                        (!Array.isArray(existing.reaskQuestionKeys) ||
+                            existing.reaskQuestionKeys.some((key) => requestedKeys.has(key)))) {
+                        return true;
+                    }
+                    if (overlaps(existing.askCallId))
+                        return true;
                 }
-                // A settled replacement no longer owns the question.
-                if (existing.phase === 'outcome' && existing.answerable !== true)
-                    return false;
-                if (!Array.isArray(existing.reaskQuestionKeys))
-                    return true;
-                return existing.reaskQuestionKeys.some((key) => requestedKeys.has(key));
-            });
-            if (overlaps)
+                return false;
+            };
+            if (overlaps(prior.askCallId))
                 return undefined;
         }
     }
@@ -3111,25 +3126,34 @@ function checkpointRecords(workspace, sessionId, latestTurn, limit) {
     return records;
 }
 /**
- * Whether one checkpoint receipt exists but cannot be read or parsed. Absence
- * (ENOENT) is not an error; every other failure is evidence the caller cannot
- * treat as "no record".
+ * Read the receipt of a known turn by its exact path. A directory listing error
+ * must not hide a readable receipt, and a read error is not absence.
  */
-function checkpointReceiptUnreadable(workspace, sessionId, turn) {
+function checkpointRecordAt(workspace, sessionId, turn) {
     let raw;
     try {
         raw = readFileSync(checkpointPathFor(workspace, sessionId, turn), 'utf8');
     }
     catch (error) {
-        return error.code !== 'ENOENT';
+        return error.code === 'ENOENT'
+            ? { status: 'absent' }
+            : { status: 'unreadable' };
     }
     try {
-        JSON.parse(raw);
-        return false;
+        const value = JSON.parse(raw);
+        return isRecord(value) ? { status: 'ok', record: value } : { status: 'unreadable' };
     }
     catch {
-        return true;
+        return { status: 'unreadable' };
     }
+}
+/**
+ * Whether one checkpoint receipt exists but cannot be read or parsed. Absence
+ * (ENOENT) is not an error; every other failure is evidence the caller cannot
+ * treat as "no record".
+ */
+function checkpointReceiptUnreadable(workspace, sessionId, turn) {
+    return checkpointRecordAt(workspace, sessionId, turn).status === 'unreadable';
 }
 /** The stored decision list, dropping malformed entries instead of trusting them. */
 function receiptDecisions(raw) {
@@ -3165,9 +3189,24 @@ function receiptDecisions(raw) {
  * continuation or releases a withholding.
  */
 function verifiedCheckpointReceipt(agent, workspace, callId, turn) {
-    const record = checkpointRecords(workspace, agent.session.id, turn, 1)[0];
-    if (record === undefined ||
-        record.callId !== callId ||
+    const read = checkpointReceiptRead(agent, workspace, callId, turn);
+    return read.status === 'confirmed' ? read.receipt : undefined;
+}
+/**
+ * Read the receipt of one known turn by its exact path and authenticate it. A
+ * directory listing error must not hide the receipt, and a readable record that
+ * fails its identity or digest check is never proof of absence.
+ */
+function checkpointReceiptRead(agent, workspace, callId, turn) {
+    const read = checkpointRecordAt(workspace, agent.session.id, turn);
+    if (read.status !== 'ok')
+        return read;
+    const receipt = authenticateCheckpointRecord(agent, read.record, callId, turn);
+    return receipt === undefined ? { status: 'unreadable' } : { status: 'confirmed', receipt };
+}
+/** The authentication half of `verifiedCheckpointReceipt`, on one read record. */
+function authenticateCheckpointRecord(agent, record, callId, turn) {
+    if (record.callId !== callId ||
         typeof record.checkpoint !== 'string' ||
         typeof record.revision !== 'number') {
         return undefined;
@@ -7364,6 +7403,134 @@ function installCheckpointTool(ctx, stateFor, config, effectiveDefaultOnPending)
                     recordPendingAssumption(ctx, agent, config, goal, askCallId, workspace, effectiveDefaultOnPending());
                 }
             }
+            const turn = openTurnNumber(agent);
+            if (turn === undefined)
+                throw new Error('work_checkpoint: no open turn to record');
+            const state = stateFor(agent);
+            beginStepTurn(state, turn);
+            state.checkpointStep = state.steps;
+            const id = checkpointIdFor(agent.session.id, turn);
+            const path = checkpointPathFor(workspace, agent.session.id, turn);
+            const display = displayCheckpointPath(workspace, path);
+            // Restore an unfinished rollback (including the previous turn's) before the
+            // first amendment check reads the accepted-amendment journal, and before
+            // choosing the previous checkpoint, so revision, lane ages, and the
+            // bottleneck age read the confirmed record, not the rejected plan. The
+            // rollback copy is the single recovery source for the record and the
+            // accepted-amendment journal; it is discarded only after the current
+            // record is identifiable as the confirmed result or the saved predecessor,
+            // or after the saved predecessors are restored.
+            try {
+                const directory = checkpointDirectory(workspace, agent.session.id);
+                let backupNames = [];
+                try {
+                    backupNames = readdirSync(directory);
+                }
+                catch (error) {
+                    if (error.code !== 'ENOENT')
+                        throw error;
+                }
+                for (const name of backupNames) {
+                    if (!name.endsWith('.json.rollback'))
+                        continue;
+                    const backupPath = join(directory, name);
+                    const recordPath = backupPath.slice(0, -'.rollback'.length);
+                    let pending;
+                    try {
+                        pending = JSON.parse(readFileSync(backupPath, 'utf8'));
+                    }
+                    catch (error) {
+                        if (error.code === 'ENOENT')
+                            continue;
+                        throw error;
+                    }
+                    if (!isRecord(pending) ||
+                        pending.version !== 1 ||
+                        typeof pending.rejectedCallId !== 'string' ||
+                        (pending.record !== null && typeof pending.record !== 'string') ||
+                        (pending.journal !== undefined &&
+                            pending.journal !== null &&
+                            typeof pending.journal !== 'string')) {
+                        throw new Error('malformed rollback copy');
+                    }
+                    const currentRead = readRollbackCurrent(recordPath);
+                    // An unreadable or unparseable current record is not absence: keep the
+                    // copy and fail this call retryably instead of deleting the only copy
+                    // of the confirmed predecessor.
+                    if (currentRead.status === 'invalid') {
+                        throw new Error('unreadable current checkpoint record');
+                    }
+                    let current;
+                    if (currentRead.status === 'ok')
+                        current = JSON.parse(currentRead.text);
+                    const currentCallId = isRecord(current) && typeof current.callId === 'string' ? current.callId : undefined;
+                    const currentDigest = isRecord(current) && typeof current.digest === 'string' ? current.digest : undefined;
+                    const rejectedCurrent = currentCallId === pending.rejectedCallId;
+                    // A record is confirmed only when a successful result returned its digest.
+                    let confirmed = false;
+                    if (currentDigest !== undefined) {
+                        for (const event of sessionEvents(agent)) {
+                            if (event.type !== 'tool/result' || event.data.message.isError === true)
+                                continue;
+                            if (String(event.data.message.toolCallId) !== currentCallId)
+                                continue;
+                            if (/\bDecision digest ([a-f0-9]{64}); call\b/u.exec(toolResultText(event))?.[1] ===
+                                currentDigest) {
+                                confirmed = true;
+                                break;
+                            }
+                        }
+                    }
+                    // The copy may be deleted only when the current record is identifiable
+                    // as a confirmed result or as the saved predecessor. A rejected publish
+                    // or an absent record restores the predecessor; any other readable
+                    // record is protected while the copy is the only confirmed predecessor.
+                    const savedPredecessor = typeof pending.record === 'string' &&
+                        currentRead.status === 'ok' &&
+                        currentRead.text === pending.record;
+                    if (!confirmed && !savedPredecessor) {
+                        if (rejectedCurrent || currentRead.status === 'absent') {
+                            if (typeof pending.record === 'string') {
+                                const restorePath = `${recordPath}.recover.${randomUUID()}.tmp`;
+                                await writeFile(restorePath, pending.record, 'utf8');
+                                await rename(restorePath, recordPath);
+                            }
+                            else {
+                                try {
+                                    await unlink(recordPath);
+                                }
+                                catch (error) {
+                                    if (error.code !== 'ENOENT')
+                                        throw error;
+                                }
+                            }
+                        }
+                        else if (typeof pending.record === 'string') {
+                            throw new Error('unidentified current checkpoint record');
+                        }
+                    }
+                    // A rejected publish may have replaced the journal before its final
+                    // rename or receipt; restore the confirmed bytes before any reader
+                    // compares them. A record that is itself a landed publish keeps its
+                    // own journal.
+                    const publishLanded = confirmed && !savedPredecessor;
+                    if (!publishLanded && pending.journal !== undefined) {
+                        await restoreAmendmentJournal(workspace, agent.session.id, pending.journal);
+                    }
+                    // A confirmed publish keeps its record; only the cleanup is retried.
+                    try {
+                        await unlink(backupPath);
+                    }
+                    catch (error) {
+                        if (error.code !== 'ENOENT') {
+                            // The next call retries the deletion; the record stays confirmed.
+                        }
+                    }
+                }
+            }
+            catch {
+                throw new Error(`work_checkpoint ${id} could not recover a previous checkpoint record; no checkpoint was written, retry`);
+            }
             const supplied = authenticateDecisions(ctx, agent, workspace, goal, input.decisions, config);
             const merged = goal === undefined ? [] : hostDecisionMerges(ctx, agent, goal, supplied, workspace, config);
             const authenticated = [...supplied, ...merged];
@@ -7422,15 +7589,6 @@ function installCheckpointTool(ctx, stateFor, config, effectiveDefaultOnPending)
                 workerToolVisible(ctx, agent)) {
                 throw new Error('work_checkpoint.bottleneck.action "lead_action" is refused when bottleneck.owner is not "lead"; use "worker_start" or "user_decision" instead');
             }
-            const turn = openTurnNumber(agent);
-            if (turn === undefined)
-                throw new Error('work_checkpoint: no open turn to record');
-            const state = stateFor(agent);
-            beginStepTurn(state, turn);
-            state.checkpointStep = state.steps;
-            const id = checkpointIdFor(agent.session.id, turn);
-            const path = checkpointPathFor(workspace, agent.session.id, turn);
-            const display = displayCheckpointPath(workspace, path);
             // A plan-bound lane inherits its heading's mode; an explicit mismatch is
             // refused before anything is recorded.
             const unresolvedUserDecision = input.outcome === 'continue' &&
@@ -7454,108 +7612,6 @@ function installCheckpointTool(ctx, stateFor, config, effectiveDefaultOnPending)
             assertStoredIdsUnique(storedPlan);
             const remaining = derivedRemaining(storedPlan);
             const parallelComputed = computesParallel(lanes, workspace);
-            // Restore an unfinished rollback (including the previous turn's) before
-            // choosing the previous checkpoint, so revision, lane ages, and the
-            // bottleneck age read the confirmed record, not the rejected plan. The
-            // rollback copy is the single recovery source for the record and the
-            // accepted-amendment journal; it is discarded only after the current
-            // record is confirmed or both predecessors are restored.
-            try {
-                const directory = checkpointDirectory(workspace, agent.session.id);
-                let backupNames = [];
-                try {
-                    backupNames = readdirSync(directory);
-                }
-                catch (error) {
-                    if (error.code !== 'ENOENT')
-                        throw error;
-                }
-                for (const name of backupNames) {
-                    if (!name.endsWith('.json.rollback'))
-                        continue;
-                    const backupPath = join(directory, name);
-                    const recordPath = backupPath.slice(0, -'.rollback'.length);
-                    let pending;
-                    try {
-                        pending = JSON.parse(readFileSync(backupPath, 'utf8'));
-                    }
-                    catch (error) {
-                        if (error.code === 'ENOENT')
-                            continue;
-                        throw error;
-                    }
-                    if (!isRecord(pending) ||
-                        pending.version !== 1 ||
-                        typeof pending.rejectedCallId !== 'string' ||
-                        (pending.record !== null && typeof pending.record !== 'string') ||
-                        (pending.journal !== undefined &&
-                            pending.journal !== null &&
-                            typeof pending.journal !== 'string')) {
-                        throw new Error('malformed rollback copy');
-                    }
-                    const currentRead = readRollbackCurrent(recordPath);
-                    // An unreadable or unparseable current record is not absence: keep the
-                    // copy and fail this call retryably instead of deleting the only copy
-                    // of the confirmed predecessor.
-                    if (currentRead.status === 'invalid') {
-                        throw new Error('unreadable current checkpoint record');
-                    }
-                    let current;
-                    if (currentRead.status === 'ok')
-                        current = JSON.parse(currentRead.text);
-                    const currentCallId = isRecord(current) && typeof current.callId === 'string' ? current.callId : undefined;
-                    const currentDigest = isRecord(current) && typeof current.digest === 'string' ? current.digest : undefined;
-                    const rejectedCurrent = currentCallId === pending.rejectedCallId;
-                    let confirmed = false;
-                    if (rejectedCurrent && currentDigest !== undefined) {
-                        for (const event of sessionEvents(agent)) {
-                            if (event.type !== 'tool/result' || event.data.message.isError === true)
-                                continue;
-                            if (String(event.data.message.toolCallId) !== currentCallId)
-                                continue;
-                            if (/\bDecision digest ([a-f0-9]{64}); call\b/u.exec(toolResultText(event))?.[1] ===
-                                currentDigest) {
-                                confirmed = true;
-                                break;
-                            }
-                        }
-                    }
-                    if (!confirmed && (rejectedCurrent || currentRead.status === 'absent')) {
-                        if (typeof pending.record === 'string') {
-                            const restorePath = `${recordPath}.recover.${randomUUID()}.tmp`;
-                            await writeFile(restorePath, pending.record, 'utf8');
-                            await rename(restorePath, recordPath);
-                        }
-                        else {
-                            try {
-                                await unlink(recordPath);
-                            }
-                            catch (error) {
-                                if (error.code !== 'ENOENT')
-                                    throw error;
-                            }
-                        }
-                    }
-                    // A rejected publish may have replaced the journal before its final
-                    // rename or receipt; restore the confirmed bytes before any reader
-                    // compares them. A successful publish keeps its new journal.
-                    if (!confirmed && pending.journal !== undefined) {
-                        await restoreAmendmentJournal(workspace, agent.session.id, pending.journal);
-                    }
-                    // A confirmed publish keeps its record; only the cleanup is retried.
-                    try {
-                        await unlink(backupPath);
-                    }
-                    catch (error) {
-                        if (error.code !== 'ENOENT') {
-                            // The next call retries the deletion; the record stays confirmed.
-                        }
-                    }
-                }
-            }
-            catch {
-                throw new Error(`work_checkpoint ${id} could not recover a previous checkpoint record; no checkpoint was written, retry`);
-            }
             // The record for this turn holds the previous checkpoint while it exists,
             // so a periodic checkpoint inside one turn counts toward the age too.
             const previous = checkpointRecords(workspace, agent.session.id, turn, 1)[0];
@@ -8685,7 +8741,11 @@ function installCheckpointGate(ctx, config, stateFor) {
                 plan = {
                     ...plan,
                     decisions: receiptDecisionsFor(receipt, epochNow, turn),
-                    decisionKeys: receiptDecisionKeysFor(receipt, epochNow, turn),
+                    // A keyless legacy receipt keeps the display-id match: an empty key
+                    // list would reject a decision the same receipt satisfies without keys.
+                    ...(receipt.decisionKeys === undefined
+                        ? {}
+                        : { decisionKeys: receiptDecisionKeysFor(receipt, epochNow, turn) }),
                 };
             }
             else if (callId !== undefined &&
@@ -11819,15 +11879,17 @@ export function apply(ctx, config) {
                 // returns a result text for a decision-less plan. Only a receipt that
                 // matches this call and its returned digest replaces the last plan.
                 const turn = typeof event.data.turn === 'number' ? event.data.turn : 0;
-                if (verifiedCheckpointReceipt(agent, workspace, callId, turn) === undefined) {
-                    // A read error is not proof of absence: the last plan may still depend
-                    // on the ask, so keep the hold until a successful read or a new
-                    // independent plan replaces this record.
-                    if (checkpointReceiptUnreadable(workspace, agent.session.id, turn)) {
-                        latest = { unreadable: true };
-                    }
+                // Read the known turn's receipt by its exact path: a directory listing
+                // error must not hide a readable receipt. A read error is not proof that
+                // the last plan does not depend on the ask, so it keeps the hold until a
+                // successful read or a new independent plan replaces this record.
+                const read = checkpointReceiptRead(agent, workspace, callId, turn);
+                if (read.status === 'unreadable') {
+                    latest = { unreadable: true };
                     continue;
                 }
+                if (read.status === 'absent')
+                    continue;
                 try {
                     const input = parseCheckpointInput(JSON.parse(event.data.arguments));
                     // A done plan has no live dependency; it must not inherit the previous

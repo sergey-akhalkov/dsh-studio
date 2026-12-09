@@ -393,4 +393,30 @@ describe('bottleneck age', () => {
     await harness.turnStopping(2)
     expect(harness.steers).toHaveLength(0)
   })
+
+  it('keeps the rollback copy when the current record has no checkpoint identity', async () => {
+    const harness = await create()
+    harness.turnStart(1)
+    await harness.checkpoint(plan())
+    // The second call leaves the only confirmed predecessor in the rollback copy.
+    await harness.checkpoint(plan({ owner: 'lane-docs' }))
+    const rollback = `${harness.recordPath(1)}.rollback`
+    const copyText = await readFile(rollback, 'utf8')
+    const copy = JSON.parse(copyText) as { record: string }
+    expect(typeof copy.record).toBe('string')
+    expect(typeof (JSON.parse(copy.record) as { callId?: string }).callId).toBe('string')
+    // A readable current record with no call id or digest is not the confirmed
+    // result and not the saved predecessor: it must keep the only good copy and
+    // fail the call retryably instead of deleting it.
+    await writeFile(harness.recordPath(1), '{}\n', 'utf8')
+    await expect(harness.checkpoint(plan())).rejects.toThrow(
+      /could not recover a previous checkpoint record.*retry/u,
+    )
+    expect(await readFile(rollback, 'utf8')).toBe(copyText)
+    expect(await readFile(harness.recordPath(1), 'utf8')).toBe('{}\n')
+    // A successful restore of the saved predecessor lets the next call proceed.
+    await writeFile(harness.recordPath(1), copy.record, 'utf8')
+    const retry = await harness.checkpoint(plan())
+    expect(retry.text).toContain('recorded')
+  })
 })

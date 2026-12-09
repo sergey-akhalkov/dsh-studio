@@ -29,6 +29,7 @@ const io = vi.hoisted(() => ({
   ledgerEio: false,
   reviewEio: false,
   recordReadEio: false,
+  receiptDirEio: false,
   renameBusy: 0,
   restoreBusy: 0,
   duringStagedCheckpoint: undefined as (() => void) | undefined,
@@ -38,25 +39,31 @@ const io = vi.hoisted(() => ({
 
 vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs')>()
+  const eio = (): never => {
+    const error = new Error('EIO: i/o error') as NodeJS.ErrnoException
+    error.code = 'EIO'
+    throw error
+  }
   const guarded = ((...args: unknown[]) => {
     const path = String(args[0]).replaceAll('\\', '/')
-    const fault = (): never => {
-      const error = new Error('EIO: i/o error') as NodeJS.ErrnoException
-      error.code = 'EIO'
-      throw error
-    }
-    if (io.ledgerEio && path.endsWith('/amendments.json')) fault()
-    if (io.reviewEio && path.includes('/block-review/') && path.endsWith('.json')) fault()
+    if (io.ledgerEio && path.endsWith('/amendments.json')) eio()
+    if (io.reviewEio && path.includes('/block-review/') && path.endsWith('.json')) eio()
     if (
       io.recordReadEio &&
       path.includes('/.dsh/work-checkpoints/') &&
       /\/\d+\.json$/u.test(path)
     ) {
-      fault()
+      eio()
     }
     return (actual.readFileSync as unknown as (...values: unknown[]) => unknown)(...args)
   }) as unknown as typeof actual.readFileSync
-  return { ...actual, readFileSync: guarded }
+  const guardedReaddir = ((...args: unknown[]) => {
+    const path = String(args[0]).replaceAll('\\', '/')
+    // A directory listing error must not hide the receipt at its known path.
+    if (io.receiptDirEio && path.includes('/.dsh/work-checkpoints/')) eio()
+    return (actual.readdirSync as unknown as (...values: unknown[]) => unknown)(...args)
+  }) as unknown as typeof actual.readdirSync
+  return { ...actual, readFileSync: guarded, readdirSync: guardedReaddir }
 })
 
 vi.mock('node:fs/promises', async (importOriginal) => {
@@ -125,6 +132,7 @@ afterEach(() => {
   io.ledgerEio = false
   io.reviewEio = false
   io.recordReadEio = false
+  io.receiptDirEio = false
   io.renameBusy = 0
   io.restoreBusy = 0
   io.duringStagedCheckpoint = undefined
@@ -1191,6 +1199,38 @@ describe('state-persistence invariants', () => {
     expect(countCalls(harness, 'resume')).toBe(1)
   })
 
+  it('keeps the dependent hold when the receipt directory cannot be listed', async () => {
+    const harness = createHarness()
+    await harness.flush()
+    const goal = setGoal(harness, { activation: 'disarmed' })
+    turnStart(harness, 1)
+    goalMessage(harness, goal, 1)
+    await harness.executeCheckpoint(planWith([]), { turn: 1 })
+    const callId = askCall(harness, ASK, {
+      answers: [{ id: DECISION_ID, selected: [DEFAULT_LABEL] }],
+    })
+    turnEnd(harness, COMPLETED, 1)
+    harness.emitStatus('idle')
+    await harness.flush()
+    expect(withholding(harness)).toMatchObject({ reason: 'user_decision', subject: callId })
+    turnStart(harness, 2)
+    goalMessage(harness, goal, 2)
+    directMessage(harness)
+    // The receipt directory cannot be listed, while the last dependent plan's
+    // file is readable at its known path. The plan still depends on the revoked
+    // answer, so the hold must stay and no resume may fire.
+    io.receiptDirEio = true
+    turnEnd(harness, COMPLETED, 2)
+    harness.emitStatus('idle')
+    await harness.flush()
+    expect(countCalls(harness, 'resume')).toBe(0)
+    expect(withholding(harness)).toMatchObject({ reason: 'user_decision' })
+    io.receiptDirEio = false
+    harness.emitStatus('idle')
+    await harness.flush()
+    expect(countCalls(harness, 'resume')).toBe(0)
+  })
+
   it('keeps the rollback copy when the current record cannot be read', async () => {
     const harness = createHarness()
     await harness.flush()
@@ -1234,7 +1274,7 @@ describe('state-persistence invariants', () => {
     expect(retry.text).toContain('recorded')
   })
 
-  it('restores the confirmed journal from the rollback copy after a failed restore', async () => {
+  it('restores the confirmed journal before a next-turn amendment retry', async () => {
     const { harness, goal, callId } = await openAnswer()
     turnStart(harness, 2)
     goalMessage(harness, goal, 2)
@@ -1264,9 +1304,15 @@ describe('state-persistence invariants', () => {
       | { amendmentJournalStateFor?: (agent: unknown) => unknown }
       | undefined
     expect(status?.amendmentJournalStateFor?.(harness.agent)).toBe('unreadable')
-    // The next call restores the confirmed journal from the rollback copy before
-    // comparing, so the same amendment can be retried.
-    const retry = await harness.executeCheckpoint(planWith([bDecision]), { turn: 2 })
+    // The retry happens in the next turn, where the cross-turn amendment check
+    // reads the journal first: the recovery must restore the confirmed journal
+    // and plan from the rollback copy before that check.
+    turnEnd(harness, COMPLETED, 2)
+    harness.emitStatus('idle')
+    await harness.flush()
+    turnStart(harness, 3)
+    goalMessage(harness, goal, 3)
+    const retry = await harness.executeCheckpoint(planWith([bDecision]), { turn: 3 })
     expect(retry.text).toContain('decisions: 1')
     expect(status?.amendmentJournalStateFor?.(harness.agent)).toBe('ok')
   })
