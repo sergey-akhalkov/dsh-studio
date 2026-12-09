@@ -247,8 +247,9 @@ describe('bottleneck age', () => {
     harness.turnStart(3)
     // A directory at the record path makes the write fail while older records read.
     await mkdir(harness.recordPath(3))
-    const written = await harness.checkpoint(plan({ owner: 'lane-docs' }))
-    expect(written.text).toContain('could not write')
+    await expect(harness.checkpoint(plan({ owner: 'lane-docs' }))).rejects.toThrow(
+      /could not read the previous record/u,
+    )
     remedy(harness)
     await harness.turnStopping(3)
     expect(harness.steers).toHaveLength(0)

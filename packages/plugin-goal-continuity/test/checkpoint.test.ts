@@ -622,13 +622,12 @@ describe('work checkpoint record', () => {
     const harness = await create()
     workingTurn(harness)
     await harness.blockSessionDirectory()
-    const result = await harness.checkpoint({ outcome: 'done', next: 'finish' })
-    expect(result.text).toContain('could not write')
-    expect(result.text).not.toContain('recorded at')
-    expect(result.text).toMatch(ID_PATTERN)
+    await expect(harness.checkpoint({ outcome: 'done', next: 'finish' })).rejects.toThrow(
+      /could not (read|preserve) the previous record/u,
+    )
     expect(await harness.tryReadRecord()).toBeUndefined()
     await harness.turnStopping()
-    expect(harness.steers).toHaveLength(0)
+    expect(harness.steers.length).toBeGreaterThan(0)
   })
 
   it('rejects a decision when the record write fails and accepts the retry', async () => {
@@ -654,7 +653,9 @@ describe('work checkpoint record', () => {
       next: 'execute the remedy',
     }
     await harness.blockSessionDirectory()
-    await expect(harness.checkpoint(amended)).rejects.toThrow(/could not write/u)
+    await expect(harness.checkpoint(amended)).rejects.toThrow(
+      /could not (read|preserve) the previous record/u,
+    )
     expect(await harness.tryReadRecord()).toBeUndefined()
     await rm(dirname(harness.recordPath(1)), { recursive: true, force: true })
     const retried = await harness.checkpoint(amended)

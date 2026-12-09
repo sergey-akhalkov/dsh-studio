@@ -1744,6 +1744,8 @@ export function checkpointCloseIssue(input: {
   }[]
   /** Event order of the latest successful checkpoint result, for reply ordering. */
   readonly checkpointOrder?: number
+  /** Timed asks of the current goal whose result is still pending. */
+  readonly pendingAsks?: readonly string[]
   /** The effective assumption policy; absent means unknown, so an assumption is not eligible. */
   readonly defaultOnPending?: boolean
   /**
@@ -1971,6 +1973,11 @@ export function checkpointCloseIssue(input: {
     ) {
       return 'the checkpoint records a stale checkpoint decision; the latest host-observed work_checkpoint does not match it, so call work_checkpoint again before the close'
     }
+  }
+  // A pending ask still holds the current goal; the close cannot release it on a
+  // plan that does not account for the unresolved question.
+  if ((input.pendingAsks ?? []).length > 0) {
+    return 'a question is still pending for the current goal; answer it or write an amended checkpoint before the close'
   }
   if (outcome !== 'continue') {
     // A done or satisfied plan is stale while any human answer lacks an
