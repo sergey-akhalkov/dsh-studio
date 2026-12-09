@@ -366,6 +366,8 @@ export declare function taskReviewCompletion(workspace: string, change: string, 
 } | undefined;
 /** Read the retro checkpoint record's own fields; a missing record defers to the step evidence. */
 export declare function readCheckpointRecord(workspace: string, checkpointPath: string): CheckpointCloseRecord | undefined;
+/** True when a receipt exists but cannot be read; an absent receipt is not unreadable. */
+export declare function checkpointReceiptUnreadable(workspace: string, checkpointPath: string): boolean;
 /** The owned checkpoint remedy/age issue for a close, when a record exists. */
 export declare function checkpointGateIssue(workspace: string, checkpointPath: string, observations: readonly CheckpointObservation[], bottleneckAge: number, options?: {
     readonly fresh?: boolean;

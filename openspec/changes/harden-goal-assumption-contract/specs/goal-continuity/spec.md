@@ -462,6 +462,16 @@ the close until an amended checkpoint.
 - **WHEN** a confirmed receipt names the question but not the reply's observed answer sequence/digest
 - **THEN** the close treats the question as uncovered and holds, while a receipt naming exactly that pair settles only that question
 
+#### Scenario: A confirmed receipt that cannot be read refuses the close
+
+- **WHEN** a previously confirmed receipt of the current turn exists but its read fails
+- **THEN** the close refuses with the unreadable receipt named, instead of counting an unverifiable plan; a missing receipt still defers to the step evidence
+
+#### Scenario: A pending ask covered by an active assumption does not block
+
+- **WHEN** a timed ask is still pending but the supervisor reports no held question for it because a re-verified assumed decision covers it
+- **THEN** the close does not demand an answer for that ask; only an ask the supervisor still holds keeps the close blocked
+
 #### Scenario: A revoked answer with no live dependency closes
 
 - **WHEN** a direct message revokes an answer and the last plan no longer names its question

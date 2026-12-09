@@ -186,7 +186,7 @@ describe('substantial-pause trigger', () => {
     remedy(harness)
     await harness.turnStopping()
     expect(harness.steers).toHaveLength(1)
-    expect(await harness.recordNames()).toEqual(['1.json'])
+    expect(await harness.recordNames()).toEqual(['1.json', '1.json.rollback'])
   })
 })
 

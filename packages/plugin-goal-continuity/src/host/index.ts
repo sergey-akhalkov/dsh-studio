@@ -4342,7 +4342,14 @@ function verifiedCheckpointReceipt(
         parsed.length = 0
         break
       }
-      parsed.push({ id: entry.id, askCallId: entry.askCallId })
+      parsed.push({
+        id: entry.id,
+        askCallId: entry.askCallId,
+        // The receipt proves which observed answer it accepted; keeping both
+        // fields lets every coverage check compare the exact pair.
+        ...(typeof entry.answerSeq === 'number' ? { answerSeq: entry.answerSeq } : {}),
+        ...(typeof entry.answerDigest === 'string' ? { answerDigest: entry.answerDigest } : {}),
+      })
     }
     if (parsed.length === decisions.length) decisionKeys = parsed
   }
@@ -9426,8 +9433,10 @@ function installCheckpointTool(
           let current: unknown
           try {
             current = JSON.parse(readFileSync(recordPath, 'utf8'))
-          } catch (error) {
-            if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+          } catch {
+            // An unreadable current record is not provable here; leave the copy
+            // for the next call instead of failing the turn.
+            current = undefined
           }
           const currentCallId =
             isRecord(current) && typeof current.callId === 'string' ? current.callId : undefined
@@ -9644,15 +9653,7 @@ function installCheckpointTool(
         session: storedText(agent.session.id, workspace),
       })
       let published = written
-      const dropRollbackCopy = async (): Promise<void> => {
-        try {
-          await unlink(rollbackPath)
-        } catch {
-          // The rollback copy was already absent or unreadable.
-        }
-      }
       if (!written && authenticated.length > 0) {
-        await dropRollbackCopy()
         // A decision is authenticated only by a persisted receipt; an unwritten
         // amendment must fail the tool call so the close gate cannot count it.
         throw new Error(
@@ -9673,10 +9674,33 @@ function installCheckpointTool(
           } catch {
             // The staged file was already absent.
           }
-          await dropRollbackCopy()
           throw new Error(
             `work_checkpoint ${id} was answered again while it was being written at ${display}; no decision was recorded, retry the checkpoint with the new answer`,
           )
+        }
+      }
+      // Keep the confirmed journal bytes until the publish lands; a failed
+      // rename or a late answer restores them with the previous record.
+      let confirmedJournal: string | undefined
+      if (preparedJournal !== undefined) {
+        try {
+          confirmedJournal = readFileSync(amendmentsPath(workspace, agent.session.id), 'utf8')
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+        }
+      }
+      const restoreJournal = async (): Promise<void> => {
+        if (preparedJournal === undefined) return
+        try {
+          if (confirmedJournal === undefined) {
+            await unlink(amendmentsPath(workspace, agent.session.id))
+          } else {
+            const temp = `${amendmentsPath(workspace, agent.session.id)}.restore.${randomUUID()}.tmp`
+            await writeFile(temp, confirmedJournal, 'utf8')
+            await rename(temp, amendmentsPath(workspace, agent.session.id))
+          }
+        } catch {
+          // The health check holds the next call if the restore did not land.
         }
       }
       if (
@@ -9690,7 +9714,6 @@ function installCheckpointTool(
         } catch {
           // The staged file was already absent.
         }
-        await dropRollbackCopy()
         throw new Error(
           `work_checkpoint ${id} could not persist its accepted amendment at ${display}; retry the checkpoint`,
         )
@@ -9705,7 +9728,7 @@ function installCheckpointTool(
             // The staged file was already absent.
           }
           published = false
-          await dropRollbackCopy()
+          await restoreJournal()
           // A plan without decisions still reports the failed write; any
           // authenticated decision must fail when its plan did not land.
           if (authenticated.length > 0) {
@@ -9725,13 +9748,13 @@ function installCheckpointTool(
             current.seq !== captured.seq ||
             current.digest !== captured.digest
           ) {
+            await restoreJournal()
             // Restore the previous confirmed record; only a rollback with no
             // predecessor deletes the turn file. A failed restore keeps the
             // rollback copy for the next call's recovery and holds the close.
             if (previousRecord === undefined) {
               try {
                 await unlink(path)
-                await dropRollbackCopy()
               } catch {
                 // The copy remains for the next retry.
               }
@@ -9740,7 +9763,6 @@ function installCheckpointTool(
               try {
                 await writeFile(restorePath, previousRecord, 'utf8')
                 await rename(restorePath, path)
-                await dropRollbackCopy()
               } catch {
                 try {
                   await unlink(restorePath)
@@ -9756,7 +9778,6 @@ function installCheckpointTool(
           }
         }
       }
-      if (published) await dropRollbackCopy()
       // The cleanup is async; an answer that changes during it must not leave a
       // successful result for the earlier choice. Recreate the rollback copy and
       // restore the predecessor (or keep the copy for the next retry).
@@ -9768,17 +9789,12 @@ function installCheckpointTool(
             current.seq !== captured.seq ||
             current.digest !== captured.digest
           ) {
-            await writeRecord(rollbackPath, {
-              version: 1,
-              rejectedCallId: callId,
-              record: previousRecord ?? null,
-            })
+            await restoreJournal()
             if (previousRecord !== undefined) {
               const restorePath = `${path}.restore.${randomUUID()}.tmp`
               try {
                 await writeFile(restorePath, previousRecord, 'utf8')
                 await rename(restorePath, path)
-                await dropRollbackCopy()
               } catch {
                 try {
                   await unlink(restorePath)
@@ -9789,7 +9805,6 @@ function installCheckpointTool(
             } else {
               try {
                 await unlink(path)
-                await dropRollbackCopy()
               } catch {
                 // The rollback copy remains for the next retry.
               }
@@ -9811,7 +9826,7 @@ function installCheckpointTool(
         ? `Decision digest ${digest}; call ${callId}. Format 2.`
         : 'No decision digest: the record did not land.'
       const text = published
-        ? `${identity} Work checkpoint ${id} recorded at ${display}. ${decision}${journalDigest === undefined ? '' : ` Journal digest ${journalDigest}.`}`
+        ? `${identity}${journalDigest === undefined ? '' : ` Journal digest ${journalDigest}.`} Work checkpoint ${id} recorded at ${display}. ${decision}`
         : `Work checkpoint ${id} could not write its local record at ${display}; the close gate still counts this checkpoint. ${decision} ${identity}`
       if (published && goal !== undefined) {
         const covered = new Map<string, Set<string>>()
@@ -14433,6 +14448,7 @@ export function apply(ctx: Context, config?: Config): void {
         const decisions = receiptDecisionsFor(checkpoint.receipt, epoch)
         const keys = receiptDecisionKeysFor(checkpoint.receipt, epoch)
         const legacyReceipt = checkpoint.receipt.legacy
+        const observed = observedAnswerFor(agent, callId)
         return decisions.some((decision, position) => {
           const key = keys[position]
           // The stored identity is clipped and redacted; the fixed-length key is
@@ -14441,8 +14457,16 @@ export function apply(ctx: Context, config?: Config): void {
             key !== undefined
               ? key.askCallId === decisionIdentity(callId) && key.id === decisionIdentity(id)
               : decision.askCallId === callId && decision.id === id
+          // A receipt bound to an observed answer covers only that exact answer;
+          // a later answer (or another one) means the pair was not confirmed.
+          const answerMatches =
+            key?.answerSeq === undefined ||
+            (observed !== undefined &&
+              observed.seq === key.answerSeq &&
+              observed.digest === key.answerDigest)
           return (
             names &&
+            answerMatches &&
             (decision.kind !== 'answered' || !journalUnreadable) &&
             (decision.kind !== 'assumed' ||
               (reviewStatus === 'ok' &&
