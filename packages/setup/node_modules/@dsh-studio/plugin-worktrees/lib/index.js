@@ -1260,16 +1260,25 @@ function createLiveAgentCounter(services, commonDirOf) {
         const bound = services();
         if (bound === undefined)
             return 1;
+        const snapshot = running(bound);
+        const cached = current(workspace, bound);
+        // Reuse a clearance while the running set is unchanged: `now` re-reads the
+        // directory of every cleared session synchronously and counts one that
+        // moved, so a stable set needs no repository lookup. A new session has no
+        // clearance and invalidates the cached set.
+        if (cached !== undefined && snapshot.every((agent) => cached.sessions.has(sessionKey(agent)))) {
+            return now(workspace);
+        }
         // A failed or superseded lookup must not reuse or publish a clearance.
         const token = generation + 1;
         generation = token;
         membership = undefined;
+        const sessions = new Set(snapshot.map(sessionKey));
         const publish = (elsewhere) => {
             if (services() !== bound || token !== generation)
                 return;
-            membership = { workspace, provider: bound, generation: token, elsewhere };
+            membership = { workspace, provider: bound, generation: token, elsewhere, sessions };
         };
-        const snapshot = running(bound);
         if (snapshot.length === 0) {
             publish(new Map());
             return 0;

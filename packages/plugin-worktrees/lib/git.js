@@ -113,6 +113,10 @@ const DEFAULT_MAX_CHANGED_FILES = 5_000;
 const DEFAULT_MAX_FLAGGED_FILES = 500;
 const DEFAULT_MAX_UNMERGED_COMMITS = 500;
 const DEFAULT_WORKTREE_CONCURRENCY = 4;
+// A display read pays no deep safety scan per checkout, so its shorthands
+// overlap more of Git's process startup. Bounded: the deep read, which walks
+// directories, keeps the smaller default.
+const DEFAULT_DISPLAY_WORKTREE_CONCURRENCY = 8;
 const DEFAULT_WORKTREE_TIMEOUT_MS = 60_000;
 function optionsWithDefaults(options) {
     return {
@@ -1293,6 +1297,10 @@ export async function readWorktree(checkout, identity, options = {}, signal, inv
     if (signal?.aborted) {
         return incompleteWorktreeFacts(checkout, 'the worktree read was cancelled', resolved.readDepth !== 'display');
     }
+    // A display row is advisory, so its status inventory runs alongside creation,
+    // commit time, and ancestry: one round trip per checkout instead of two. The
+    // full read keeps status after the deep scans that close its write windows.
+    const displayStatus = resolved.readDepth === 'display' ? readStatus(resolved, cwd, signal) : undefined;
     const [created, commit] = await Promise.all([
         creationMs(checkout, identity),
         readCommitTime(resolved, cwd, checkout.head),
@@ -1302,50 +1310,57 @@ export async function readWorktree(checkout, identity, options = {}, signal, inv
     let unmerged = [];
     let unmergedComplete = true;
     if (identity.baseCommit !== undefined) {
-        try {
-            const exit = await gitExit(resolved, ['merge-base', '--is-ancestor', checkout.head, identity.baseCommit], cwd);
-            if (exit === 0)
-                merged = true;
-            else if (exit === 1)
-                merged = false;
+        if (checkout.head === identity.baseCommit) {
+            // The base is an ancestor of itself; Git cannot report otherwise, so the
+            // command would only cost a process.
+            merged = true;
         }
-        catch {
-            // An ancestry read that could not finish stays unknown: kept, never removed.
-            merged = undefined;
-        }
-        if (merged === false) {
+        else {
             try {
-                const raw = await gitText(resolved, [
-                    'log',
-                    '--oneline',
-                    `--max-count=${String(resolved.maxUnmergedCommits + 1)}`,
-                    `${identity.baseCommit}..${checkout.head}`,
-                ], cwd);
-                const lines = raw
-                    .split('\n')
-                    .map((line) => line.trim())
-                    .filter((line) => line !== '');
-                if (lines.length > resolved.maxUnmergedCommits) {
-                    unmerged = lines.slice(0, resolved.maxUnmergedCommits);
-                    unmergedComplete = false;
-                }
-                else {
-                    unmerged = lines;
-                }
+                const exit = await gitExit(resolved, ['merge-base', '--is-ancestor', checkout.head, identity.baseCommit], cwd);
+                if (exit === 0)
+                    merged = true;
+                else if (exit === 1)
+                    merged = false;
             }
             catch {
-                unmergedComplete = false;
+                // An ancestry read that could not finish stays unknown: kept, never removed.
+                merged = undefined;
             }
+            if (merged === false) {
+                try {
+                    const raw = await gitText(resolved, [
+                        'log',
+                        '--oneline',
+                        `--max-count=${String(resolved.maxUnmergedCommits + 1)}`,
+                        `${identity.baseCommit}..${checkout.head}`,
+                    ], cwd);
+                    const lines = raw
+                        .split('\n')
+                        .map((line) => line.trim())
+                        .filter((line) => line !== '');
+                    if (lines.length > resolved.maxUnmergedCommits) {
+                        unmerged = lines.slice(0, resolved.maxUnmergedCommits);
+                        unmergedComplete = false;
+                    }
+                    else {
+                        unmerged = lines;
+                    }
+                }
+                catch {
+                    unmergedComplete = false;
+                }
+            }
+            // An ancestry read that could not finish cannot prove an empty commit list.
+            if (merged === undefined)
+                unmergedComplete = false;
         }
-        // An ancestry read that could not finish cannot prove an empty commit list.
-        if (merged === undefined)
-            unmergedComplete = false;
     }
-    if (resolved.readDepth === 'display') {
+    if (displayStatus !== undefined) {
         // The list read: creation, commit time, ancestry, and the status inventory.
         // Every deep safety fact stays unknown, so a removal re-reads this candidate
         // completely before it acts.
-        const status = await readStatus(resolved, cwd, signal);
+        const status = await displayStatus;
         const activity = await activityMsFor(cwd, status.changed.map((file) => file.path));
         const activityComplete = commit.complete && status.complete && activity.complete;
         const activityIssue = commit.issue ??
@@ -1903,8 +1918,14 @@ export async function readRepository(workspace, options = {}) {
     };
     await Promise.all(
     // A nonempty inventory always gets at least one worker: zero would leave
-    // every row as an unfinished read without issuing a single Git command.
-    Array.from({ length: Math.min(Math.max(1, resolved.worktreeConcurrency), checkouts.length) }, worker));
+    // every row as an unfinished read without issuing a single Git command. A
+    // display read runs wider because its per-checkout work is bounded and
+    // short; the deep read keeps the caller's (directory-walking) bound.
+    Array.from({
+        length: Math.min(Math.max(1, deep
+            ? resolved.worktreeConcurrency
+            : Math.max(resolved.worktreeConcurrency, DEFAULT_DISPLAY_WORKTREE_CONCURRENCY)), checkouts.length),
+    }, worker));
     const completeFacts = facts.map((entry, index) => {
         if (entry !== undefined)
             return entry;
@@ -2227,11 +2248,14 @@ function sameSafetySnapshot(left, right) {
  */
 export async function readCandidateWorktree(workspace, wantedPath, options = {}, signal, expectedCommonDir, expectedCommonId) {
     const resolved = optionsWithDefaults(options);
-    const identity = await resolveRepositoryIdentity(workspace, options);
-    const initialCommonId = await fileIdentity(identity.commonDir);
     // The caller may name the checkout in its short (8.3) or long form; both are
     // compared in their canonical form against the fresh inventory.
     const wanted = await canonicalPath(wantedPath);
+    // One fresh registration read supplies both the listing and the identity
+    // proof: a candidate read pays one repository-wide listing here, not two.
+    const before = await listCheckouts(workspace, options);
+    const identity = await resolveRepositoryIdentity(workspace, options, before);
+    const initialCommonId = await fileIdentity(identity.commonDir);
     // A request bound to an enrolled repository is refused before any candidate
     // read when the pathname now resolves to another repository or the identity
     // cannot be re-proven.
@@ -2241,8 +2265,24 @@ export async function readCandidateWorktree(workspace, wantedPath, options = {},
         (initialCommonId === undefined || initialCommonId !== expectedCommonId)) {
         return undefined;
     }
-    const before = await listCheckouts(workspace, options);
-    const beforePaths = await Promise.all(before.map(async (entry) => canonical(entry.path)));
+    // The same path is canonicalized once across the three registration reads.
+    // Only a resolved path is reused: a lexical fallback for a path that did not
+    // resolve early could resolve later and change containment.
+    const canonicalPaths = new Map();
+    const canonicalAll = (entries) => Promise.all(entries.map(async (checkout) => {
+        const known = canonicalPaths.get(checkout.path);
+        if (known !== undefined)
+            return known;
+        try {
+            const value = await realpath(checkout.path);
+            canonicalPaths.set(checkout.path, value);
+            return value;
+        }
+        catch {
+            return resolve(checkout.path);
+        }
+    }));
+    const beforePaths = await canonicalAll(before);
     const entryIndex = matchPathIndex(beforePaths, wanted);
     if (entryIndex === -1)
         return undefined;
@@ -2256,7 +2296,7 @@ export async function readCandidateWorktree(workspace, wantedPath, options = {},
     // that read must invalidate containment, and a changed head invalidates the
     // facts we just collected.
     const after = await listCheckouts(workspace, options);
-    const afterPaths = await Promise.all(after.map(async (checkout) => canonical(checkout.path)));
+    const afterPaths = await canonicalAll(after);
     const current = matchPathIndex(afterPaths, wanted);
     if (current === -1)
         return undefined;
@@ -2312,7 +2352,7 @@ export async function readCandidateWorktree(workspace, wantedPath, options = {},
     // after it so a detach, head move, or base-ref loss during that scan cannot
     // reuse the saved values; also bind the result to the expected repository.
     const last = await listCheckouts(workspace, options);
-    const lastPaths = await Promise.all(last.map(async (checkout) => canonical(checkout.path)));
+    const lastPaths = await canonicalAll(last);
     const lastIndex = matchPathIndex(lastPaths, wanted);
     if (lastIndex === -1)
         return undefined;
