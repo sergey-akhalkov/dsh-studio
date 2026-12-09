@@ -81,6 +81,11 @@ The `work_checkpoint` tool SHALL merge a trusted host assumption for a pending a
 - **WHEN** the owner changes the answer while the final record rename runs
 - **THEN** the published record is removed, the call fails with the retry remedy, and no acceptance for the earlier choice remains
 
+#### Scenario: A rolled-back repeat restores the previous record
+
+- **WHEN** the same turn already saved a confirmed checkpoint and a repeat publish rolls back after the answer changes
+- **THEN** the previous confirmed record is restored atomically; only a rollback with no predecessor leaves no record
+
 #### Scenario: A failed independent publish keeps the dependency
 
 - **WHEN** a dependent plan stands and a later independent plan fails its final publish without an authenticated decision
@@ -99,7 +104,7 @@ The `work_checkpoint` tool SHALL merge a trusted host assumption for a pending a
 #### Scenario: A row whose sequence contradicts the answer is unreadable
 
 - **WHEN** a journal row's `answerSeq` is not before its `callSeq`, or its sequence matches the current answer while its digest names an older one
-- **THEN** the journal is unreadable and the hold and close refusal stay
+- **THEN** the journal is unreadable to the supervisor and the close, and the hold and close refusal stay
 
 #### Scenario: A later turn records the next accepted answer
 

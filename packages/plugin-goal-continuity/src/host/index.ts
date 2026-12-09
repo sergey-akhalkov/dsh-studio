@@ -8027,9 +8027,29 @@ function readAcceptedAmendmentJournal(
   return { status: 'ok', entries }
 }
 
-/** Whether the durable amendment journal is readable, absent, or unreadable. */
-function amendmentJournalStatus(workspace: string, sessionId: string): StateRecordStatus {
-  return readAcceptedAmendmentJournal(workspace, sessionId).status
+/**
+ * The one integrity check for the journal: structure, digest, and sequence. A
+ * row whose sequence matches the observed answer while its digest names an older
+ * answer is a contradiction; every reader treats the whole ledger as unreadable.
+ */
+function amendmentJournalHealth(
+  agent: Agent,
+  workspace: string,
+  sessionId: string,
+): StateRecordStatus {
+  const journal = readAcceptedAmendmentJournal(workspace, sessionId)
+  if (journal.status !== 'ok') return journal.status
+  for (const entry of journal.entries) {
+    const observed = observedAnswerFor(agent, entry.askCallId)
+    if (
+      observed !== undefined &&
+      observed.seq === entry.answerSeq &&
+      observed.digest !== entry.answerDigest
+    ) {
+      return 'invalid'
+    }
+  }
+  return 'ok'
 }
 
 function readAcceptedAmendments(
@@ -8059,7 +8079,7 @@ function recordAcceptedAmendments(
   if (callSeq === undefined) return true
   // Never replace a journal that exists but cannot be read: that would drop the
   // acceptances already in it. The read below returns undefined in that case.
-  if (amendmentJournalStatus(workspace, sessionId) === 'invalid') return false
+  if (amendmentJournalHealth(agent, workspace, sessionId) === 'invalid') return false
   const current = readAcceptedAmendments(workspace, sessionId)
   if (current === undefined) return false
   const entries = [...current]
@@ -8593,7 +8613,7 @@ function authenticateDecisions(
         }
         // An unreadable ledger cannot confirm or refuse the replay. Fail closed and
         // retry instead of recording the same answer twice or dropping coverage.
-        if (amendmentJournalStatus(workspace, agent.session.id) === 'invalid') {
+        if (amendmentJournalHealth(agent, workspace, agent.session.id) === 'invalid') {
           throw new Error(
             `work_checkpoint.${field} cannot read the accepted-amendment journal; retry the checkpoint`,
           )
@@ -9345,6 +9365,14 @@ function installCheckpointTool(
       // Stage the plan, commit the accepted-answer journal, then rename the plan
       // into place: a refused journal leaves the previous successful record.
       const stagedPath = `${path}.staged`
+      // Capture the previous same-turn record before the staged publish replaces
+      // it, so a rolled-back final publish can restore it atomically.
+      let previousRecord: string | undefined
+      try {
+        previousRecord = readFileSync(path, 'utf8')
+      } catch {
+        previousRecord = undefined
+      }
       const written = await writeRecord(stagedPath, {
         version: 2,
         checkpoint: id,
@@ -9469,10 +9497,26 @@ function installCheckpointTool(
             current.seq !== captured.seq ||
             current.digest !== captured.digest
           ) {
-            try {
-              await unlink(path)
-            } catch {
-              // The record was already absent.
+            // Restore the previous confirmed record; only a rollback with no
+            // predecessor deletes the turn file.
+            if (previousRecord === undefined) {
+              try {
+                await unlink(path)
+              } catch {
+                // The record was already absent.
+              }
+            } else {
+              const restorePath = `${path}.restore.${randomUUID()}.tmp`
+              try {
+                await writeFile(restorePath, previousRecord, 'utf8')
+                await rename(restorePath, path)
+              } catch {
+                try {
+                  await unlink(restorePath)
+                } catch {
+                  // The restore temporary was already absent.
+                }
+              }
             }
             throw new Error(
               `work_checkpoint ${id} was answered again during its final publish at ${display}; no decision was recorded, retry the checkpoint with the new answer`,
@@ -10706,7 +10750,9 @@ export function apply(ctx: Context, config?: Config): void {
       if (typeof askCallId !== 'string' || typeof questionId !== 'string') return false
       try {
         const live = agent as Agent
-        if (amendmentJournalStatus(stateWorkspaceFor(ctx, live), live.session.id) === 'invalid') {
+        if (
+          amendmentJournalHealth(live, stateWorkspaceFor(ctx, live), live.session.id) === 'invalid'
+        ) {
           return false
         }
         const observation = observedAnswerFor(live, askCallId)
@@ -10766,22 +10812,8 @@ export function apply(ctx: Context, config?: Config): void {
       if (!resolved.enabled) return 'ok'
       try {
         const live = agent as Agent
-        const journal = readAcceptedAmendmentJournal(stateWorkspaceFor(ctx, live), live.session.id)
-        if (journal.status === 'missing') return 'missing'
-        if (journal.status === 'invalid') return 'unreadable'
-        // A row whose sequence matches the current answer but whose digest is an
-        // older answer's is a contradiction; the journal cannot authenticate it.
-        for (const entry of journal.entries) {
-          const observed = observedAnswerFor(live, entry.askCallId)
-          if (
-            observed !== undefined &&
-            observed.seq === entry.answerSeq &&
-            observed.digest !== entry.answerDigest
-          ) {
-            return 'unreadable'
-          }
-        }
-        return 'ok'
+        const status = amendmentJournalHealth(live, stateWorkspaceFor(ctx, live), live.session.id)
+        return status === 'ok' ? 'ok' : status === 'missing' ? 'missing' : 'unreadable'
       } catch {
         return 'unreadable'
       }
@@ -13996,7 +14028,8 @@ export function apply(ctx: Context, config?: Config): void {
     const questions = new Map<string, readonly string[]>()
     // An unreadable accepted-amendment journal proves no answer was accepted;
     // a saved checkpoint's answered decision must not lift the hold by itself.
-    const journalUnreadable = amendmentJournalStatus(workspace, agent.session.id) === 'invalid'
+    const journalUnreadable =
+      amendmentJournalHealth(agent, workspace, agent.session.id) === 'invalid'
     const answers = new Map<
       string,
       {
@@ -15047,7 +15080,8 @@ export function apply(ctx: Context, config?: Config): void {
       }),
     )
     // A covered first wait must not hide a second decision that is still unanswered.
-    const journalUnreadable = amendmentJournalStatus(stateWorkspace, agent.session.id) === 'invalid'
+    const journalUnreadable =
+      amendmentJournalHealth(agent, stateWorkspace, agent.session.id) === 'invalid'
     const ask = unsettledAsks(agent, turn).find((wait) => {
       // A revoked recorded decision is a fresh-decision gate: no plan entry
       // recorded before the revocation may cover it.

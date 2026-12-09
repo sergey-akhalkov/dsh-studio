@@ -66,6 +66,7 @@ At spec review, compare both active deltas, particularly “Assumption merge int
 - **No stale authority.** The journal binds an acceptance to the answer event authenticated at the call, fails the call when the answer changes during the plan write, and an earlier receipt cannot settle a later answer.
 - **Bounded growth without eviction.** One entry per distinct (ask, question) is required for replay refusal; the per-turn bound refuses an anomalous burst but never evicts an earlier accepted answer, so a later turn's answer stays recordable.
 - **Adoption.** Existing holds reconcile from the session journal and receipts; rollback to the previous plugin can reintroduce the later-turn refusal.
+- **Trust boundary.** The host owns the journal and checkpoint records, and the workspace can edit them: a row counts only when its sequence precedes the confirmed call, its digest matches the observed answer, and its checkpoint call returned success. A workspace-local edit can only fail closed (hold or replay refusal), never widen authority; the owner `/goal resume` acknowledgment stays a separate authenticated path.
 
 ## Migration Plan
 

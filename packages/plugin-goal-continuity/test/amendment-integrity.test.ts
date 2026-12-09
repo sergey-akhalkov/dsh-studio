@@ -789,6 +789,13 @@ describe('decision evidence integrity', () => {
       | undefined
     expect(status?.amendmentJournalStateFor?.(harness.agent)).toBe('unreadable')
     expect(status?.amendmentCoversFor?.(harness.agent, callId, DECISION_ID)).toBe(false)
+    // The supervisor applies the same integrity check: the later answer keeps
+    // its hold instead of being credited by the saved plan.
+    turnEnd(harness, COMPLETED, 2)
+    harness.emitStatus('idle')
+    await settle(harness)
+    expect(countCalls(harness, 'resume')).toBe(0)
+    expect(withholding(harness)).toMatchObject({ reason: 'user_decision' })
     turnStart(harness, 3)
     goalMessage(harness, goal, 3)
     await expect(
@@ -864,6 +871,40 @@ describe('decision evidence integrity', () => {
     expect(status?.amendmentCoversFor?.(harness.agent, callId, DECISION_ID)).toBe(false)
   })
 
+  it('restores the previous same-turn record when a repeat publish is rolled back', async () => {
+    const harness = createHarness()
+    await harness.flush()
+    const goal = setGoal(harness, { activation: 'disarmed' })
+    turnStart(harness, 1)
+    goalMessage(harness, goal, 1)
+    const first = await harness.executeCheckpoint(planWith([]), { turn: 1 })
+    expect(first.text).toContain('decisions: 0')
+    const sessionKey = createHash('sha256').update(String(harness.session.id)).digest('hex')
+    const recordPath = join(
+      harness.workspace,
+      '.dsh',
+      'work-checkpoints',
+      sessionKey.slice(0, 16),
+      '1.json',
+    )
+    const previous = readFileSync(recordPath, 'utf8')
+    const callId = askCall(harness, ASK, {
+      answers: [{ id: DECISION_ID, selected: [DEFAULT_LABEL] }],
+    })
+    io.duringFinalRename = () => {
+      lateAnswer(
+        harness,
+        callId,
+        JSON.stringify({ answers: [{ id: DECISION_ID, selected: ['Use the session context'] }] }),
+      )
+    }
+    await expect(
+      harness.executeCheckpoint(planWith([decision(callId)]), { turn: 1 }),
+    ).rejects.toThrow(/answered again/u)
+    // The first successful same-turn record survives the rolled-back repeat.
+    expect(readFileSync(recordPath, 'utf8')).toBe(previous)
+  })
+
   it('clears a skipped batch question after its confirmed re-ask', async () => {
     const harness = createHarness()
     await harness.flush()
@@ -897,6 +938,7 @@ describe('decision evidence integrity', () => {
     turnEnd(harness, COMPLETED, 1)
     harness.emitStatus('idle')
     await settle(harness)
+    expect(countCalls(harness, 'resume')).toBe(0)
     expect(withholding(harness)).toMatchObject({ reason: 'user_decision' })
     turnStart(harness, 2)
     goalMessage(harness, goal, 2)

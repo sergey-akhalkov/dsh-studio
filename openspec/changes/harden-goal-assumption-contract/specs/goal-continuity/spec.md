@@ -397,8 +397,9 @@ MUST NOT change.
 
 - **WHEN** a saved checkpoint's assumed decision has no readable question-review record
 - **THEN** the supervisor keeps the pending-decision hold and the close refuses
-- **AND** only the explicitly supported pre-v2 (version 1) marker keeps the receipt-only fallback;
-  an unknown or missing version needs verified review evidence
+- **AND** only the explicitly supported pre-v2 (version 1) marker with a confirmed old-format result
+  keeps the receipt-only fallback; an unknown version or an ambiguous record without that provenance
+  needs verified review evidence or a new checkpoint
 
 #### Scenario: Resumable plan stops nothing
 

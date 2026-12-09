@@ -1546,6 +1546,7 @@ describe('retro fresh checkpoint', () => {
       later = false,
       journalUnreadable = false,
       askSecond = false,
+      doneEmpty = false,
     ): Promise<string> => {
       const workspace = await tempWorkspace()
       const host = fakeHost(workspace, {
@@ -1565,6 +1566,20 @@ describe('retro fresh checkpoint', () => {
           }),
         )
         .digest('hex')
+      const doneDecisions = doneEmpty ? [] : decisions
+      const doneDigest = doneEmpty
+        ? (await import('node:crypto'))
+            .createHash('sha256')
+            .update(
+              JSON.stringify({
+                checkpointId: 'checkpoint-2-aaaaaaaa',
+                revision: 1,
+                decisions: [],
+                next: 'done',
+              }),
+            )
+            .digest('hex')
+        : digest
       // The saved turn-1 record must carry the digest its own call returned.
       const savedDecisions =
         ownCheckpoint === 'none' || ownCheckpoint === 'empty'
@@ -1681,7 +1696,9 @@ describe('retro fresh checkpoint', () => {
             message: {
               toolCallId: 'checkpoint-call',
               isError: false,
-              content: [{ type: 'text', text: `Decision digest ${digest}; call checkpoint-call.` }],
+              content: [
+                { type: 'text', text: `Decision digest ${doneDigest}; call checkpoint-call.` },
+              ],
             },
           },
         },
@@ -1745,7 +1762,7 @@ describe('retro fresh checkpoint', () => {
         },
         {
           isError: false,
-          content: [{ type: 'text', text: `Decision digest ${digest}; call checkpoint-call.` }],
+          content: [{ type: 'text', text: `Decision digest ${doneDigest}; call checkpoint-call.` }],
         },
       )
       await host.emit('agent/turn-stopping', { agent: host.agent, turn: 2 })
@@ -1770,9 +1787,9 @@ describe('retro fresh checkpoint', () => {
           outcome: 'done',
           turn: 2,
           callId: 'checkpoint-call',
-          digest,
+          digest: doneDigest,
           lanes: [],
-          decisions,
+          decisions: doneDecisions,
           next: 'done',
         })}\n`,
         'utf8',
@@ -1799,6 +1816,9 @@ describe('retro fresh checkpoint', () => {
     expect(await run('matched', false, true)).toContain('journal cannot be read')
     // A reply to only one of the ask's two questions does not close the set.
     expect(await run('matched', false, false, true)).toContain('authenticated amendment')
+    // A done close with empty decisions cannot settle the historical answer while
+    // the journal is unreadable; the saved receipt alone is refused.
+    expect(await run('matched', false, true, false, true)).toContain('authenticated amendment')
   })
 
   it('does not re-demand an amendment a verified later turn accepted', async () => {

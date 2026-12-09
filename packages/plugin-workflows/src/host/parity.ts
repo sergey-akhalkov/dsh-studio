@@ -1928,7 +1928,10 @@ export function checkpointCloseIssue(input: {
       .find((entry) => entry.ok && entry.toolName === 'work_checkpoint')
     const observedText =
       typeof observedCheckpoint?.detail === 'string' ? observedCheckpoint.detail : ''
-    const legacyCheckpoint = record.version === 1 && !/\bFormat 2\b/u.test(observedText)
+    const legacyCheckpoint =
+      record.version === 1 &&
+      observedCheckpoint !== undefined &&
+      !/\bFormat 2\b/u.test(observedText)
     const stale = assumedDecisions.find(
       (decision) =>
         !input.assumptionActive?.(decision.askCallId, decision.keyAsk, legacyCheckpoint),
