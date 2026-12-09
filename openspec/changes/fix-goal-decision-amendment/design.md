@@ -63,15 +63,19 @@ probe below failing is not a fix.
 A rejected publish has one recovery source: the `.rollback` record beside the turn file. It
 carries the previous plan bytes (or null) and, when the call replaced the journal, the previous
 confirmed journal bytes (or null; the field is absent when the call never touched the journal).
-Recovery restores both before any comparison or cleanup. A current record that cannot be read or
-parsed keeps the rollback copy and fails the call retryably. The copy is deleted only after the
-current record is confirmed by its successful result, or after the predecessor record and journal
-are restored. Confirmed journal bytes are never kept only in memory.
+Recovery restores both before the first amendment check that reads the journal and before any
+comparison or cleanup. A current record that cannot be read or parsed keeps the rollback copy and
+fails the call retryably, and so does a readable record that is neither the confirmed result nor
+the saved predecessor while the copy carries the only confirmed predecessor. The copy is deleted
+only after the current record is confirmed by its successful result or equals the saved
+predecessor, or after the predecessor record and journal are restored. Confirmed journal bytes are
+never kept only in memory.
 
 ### Hold invariant
 
 An absent checkpoint receipt is `ENOENT`; a read error is not absence. Every receipt and hold read
-distinguishes the two. A read error keeps the existing hold (an unreadable last plan, an
+distinguishes the two, and reads the receipt of a known turn at its exact path so a directory
+listing error cannot hide it. A read error keeps the existing hold (an unreadable last plan, an
 unpublished decision set) until a successful read or a new independent plan replaces the record.
 
 ### Answer validity
@@ -86,15 +90,16 @@ retry remedy. The workflows close compares the revocation order with the accepte
 
 When a receipt carries `decisionKeys`, a coverage check matches the full ask-call and question key
 pair and never the stored display strings. Display-id or text matching is reserved for legacy
-receipts without keys. The same identity rule binds a partial re-ask to the original pack: a
-repeated question must match the original by id, normalized text, and option set together, or it
-is a new ask and never a replacement that can settle the original's hold.
+receipts without keys, and the close passes keys only when the receipt carries the field. The same
+identity rule binds a partial re-ask to the original pack: a repeated question must match the
+original by id, normalized text, and option set together, or it is a new ask and never a
+replacement that can settle the original's hold.
 
 ### Re-ask overlap
 
 A re-ask, single question or whole group, is refused when any requested question overlaps an open
-confirmed replacement of the original call, even when the new ask matches the original group
-exactly.
+confirmed replacement in the replacement chain rooted at the original call, even when the new ask
+matches the original group exactly.
 
 ### Human-answer proof
 

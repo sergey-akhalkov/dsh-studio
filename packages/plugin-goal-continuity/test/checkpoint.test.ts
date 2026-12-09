@@ -893,6 +893,51 @@ describe('bottleneck owner rule', () => {
     expect(harness.steers).toHaveLength(0)
   })
 
+  it('accepts a confirmed decision from a keyless old receipt at the close', async () => {
+    const harness = await create({ availableTools: ['subagent'] })
+    harness.turnStart()
+    const callId = harness.toolCall('ask_user_question', {
+      questions: [{ id: 'guard-missing', question: 'which route?', options: [{ label: 'a' }] }],
+    })
+    harness.toolResult(
+      callId,
+      JSON.stringify({ answers: [{ id: 'guard-missing', selected: ['a'] }] }),
+    )
+    await harness.checkpoint({
+      ...plan({ owner: 'lead', action: 'user_decision' }),
+      decisions: [{ id: 'guard-missing', askCallId: callId, kind: 'answered', option: 'a' }],
+    })
+    // An older plugin wrote the receipt without the full-identity key list; its
+    // digest covers only the confirmed record fields. Rebuild that old shape and
+    // let the last successful result return the matching digest.
+    const record = await harness.readRecord()
+    const checkpointCallId = String(record.callId)
+    const digest = createHash('sha256')
+      .update(
+        JSON.stringify({
+          checkpointId: record.checkpoint,
+          revision: record.revision,
+          decisions: record.decisions,
+        }),
+      )
+      .digest('hex')
+    const legacy = {
+      version: 2,
+      checkpoint: record.checkpoint,
+      callId: checkpointCallId,
+      revision: record.revision,
+      decisions: record.decisions,
+      digest,
+    }
+    await writeFile(harness.recordPath(), `${JSON.stringify(legacy, null, 2)}\n`, 'utf8')
+    harness.toolResult(
+      checkpointCallId,
+      `Decision digest ${digest}; call ${checkpointCallId}. Format 2.`,
+    )
+    await harness.turnStopping()
+    expect(harness.steers).toHaveLength(0)
+  })
+
   it('does not accept a worker start for a worker-owned user_decision', async () => {
     const harness = await create({ availableTools: ['subagent'] })
     harness.turnStart()

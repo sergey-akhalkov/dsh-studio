@@ -1452,6 +1452,51 @@ it('refuses a whole-group re-ask that overlaps an open confirmed replacement', a
   }
 })
 
+it('refuses a whole-group re-ask after two consecutive replacements of one question', async () => {
+  const { harness, cleanup } = await BlockReviewHarness.create({ respond: () => operational() })
+  try {
+    roundTurn(harness)
+    const firstQuestion = {
+      id: 'first-mode',
+      question: 'Use the first mode?',
+      options: [{ label: 'a' }, { label: 'b' }],
+    }
+    const secondQuestion = {
+      id: 'second-mode',
+      question: 'Use the second mode?',
+      options: [{ label: 'c' }, { label: 'd' }],
+    }
+    const group = { questions: [firstQuestion, secondQuestion] }
+    const first = await harness.question(group)
+    expect(first.decision).toEqual({ kind: 'allow' })
+    harness.dispatchQuestion(first.callId, {
+      answers: [
+        { id: 'first-mode', selected: ['a'] },
+        { id: 'second-mode', selected: ['c'] },
+      ],
+    })
+    harness.directMessage('Withdraw that answer; wait for the other session.')
+    // The first replacement of the first question.
+    const firstReask = await harness.question({ questions: [firstQuestion] })
+    expect(firstReask.decision, JSON.stringify(firstReask.decision)).toEqual({ kind: 'allow' })
+    harness.dispatchQuestion(firstReask.callId, {
+      answers: [{ id: 'first-mode', selected: ['a'] }],
+    })
+    harness.directMessage('Withdraw that answer as well.')
+    // The second replacement of the same question and it stays open.
+    const secondReask = await harness.question({ questions: [firstQuestion] })
+    expect(secondReask.decision, JSON.stringify(secondReask.decision)).toEqual({ kind: 'allow' })
+    harness.dispatchQuestion(secondReask.callId, { pending: true, callId: secondReask.callId })
+    // The whole-group repeat matches the original ask exactly, but the open
+    // replacement at the end of the chain already owns the first question.
+    const whole = await harness.question(group)
+    expect(whole.decision).toMatchObject({ kind: 'deny' })
+    expect(JSON.stringify(whole.decision)).toContain('GOAL_DECISION_ALREADY_ASKED')
+  } finally {
+    await cleanup()
+  }
+})
+
 it('keeps the other confirmed answers of a call when the model records one', async () => {
   const { harness, cleanup } = await BlockReviewHarness.create({ respond: () => operational() })
   try {
