@@ -1,6 +1,6 @@
 {
   "name": "@dsh-studio/plugin-working-principles",
-  "version": "5.0.1",
+  "version": "5.1.0",
   "description": "First-party working contract, on by default, plus the working-principles, verify-change, instruction-budget, and interface-design skills",
   "license": "MIT",
   "icon": "./icon.svg",
