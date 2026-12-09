@@ -1,6 +1,6 @@
 {
   "name": "@dsh-studio/plugin-openspec",
-  "version": "5.1.0",
+  "version": "5.1.1",
   "description": "OpenSpec spec-driven workflow: the six core OpenSpec skills packaged on demand from a pinned upstream release, an always-on change-delegation rule that sends change research and authoring to the configured Codex route, plus a read-only right-sidebar panel for the workspace's active and archived changes, capability specs, specification history and git provenance, with the openspec CLI as a documented prerequisite",
   "license": "MIT",
   "icon": "./icon.svg",

@@ -1,6 +1,6 @@
 {
   "name": "@dsh-studio/plugin-admin-indicator",
-  "version": "5.1.0",
+  "version": "5.1.1",
   "description": "Windows administrator indicator for DeepSeek Harness Desktop: explains the OS privilege level next to the session permission control and creates the administrator desktop shortcut",
   "license": "MIT",
   "icon": "./icon.svg",
