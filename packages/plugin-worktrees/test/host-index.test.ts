@@ -8,6 +8,7 @@ import type { RepositoryFacts, RepositoryIdentity, WorktreeFacts } from '../src/
 import {
   defaultGitRunner,
   type GitRunner,
+  listCheckouts,
   readRepository,
   resolveRepositoryIdentity,
 } from '../src/host/git.ts'
@@ -1018,6 +1019,171 @@ describe('cached inventory', () => {
         return row?.changedFiles === 1
       }, 'the detected edit')
       expect(row?.deep).toBe(true)
+    } finally {
+      host.dispose()
+    }
+  })
+
+  it('never merges a deep snapshot from another base or without deep facts', async () => {
+    const primary = await newDirectory()
+    const identity = identityOf(primary)
+    const lane = join(primary, '..', 'lane-merge-guard')
+    const clock = new FakeClock(Date.now() + 60_000)
+    const displayRow: WorktreeFacts = {
+      ...displayWorktree(lane),
+      changed: [{ path: 'edited.txt', code: 'M', untracked: false }],
+    }
+    const displayFacts = (): RepositoryFacts =>
+      repository(primary, identity.commonDir, [displayRow])
+    let deepFacts = repository(primary, identity.commonDir, [worktree(lane)])
+    let fullReads = 0
+    let release = (): void => undefined
+    let gate = new Promise<void>((settle) => {
+      release = settle
+    })
+    const host = repositoryHost(identity, displayFacts(), {
+      now: () => clock.now(),
+      readRepository: async (_workspace, depth) => {
+        if (depth === 'display') return displayFacts()
+        fullReads += 1
+        await gate
+        return deepFacts
+      },
+    })
+    const routes = createWorktreeRoutes(host.routes)
+    const listed = async (): Promise<ListPayload> => listOf(routes)
+    try {
+      await listed()
+      await waitFor(() => fullReads === 1, 'the first deep read')
+      // Ancestry measured against another base cannot be merged onto this
+      // display version: the deep row must not replace the display row.
+      deepFacts = {
+        ...repository(primary, identity.commonDir, [worktree(lane)]),
+        base: 'release',
+        baseCommit: 'c'.repeat(40),
+      }
+      release()
+      await waitFor(async () => (await listed()).cache.deepAt !== null, 'the first deep snapshot')
+      let row = (await listed()).worktrees.find((entry) => entry.path === lane)
+      expect(row?.deep).toBe(false)
+      expect(row?.changedFiles).toBe(1)
+      expect(row?.safe).toBe(false)
+
+      const beforeDeep = (await listed()).cache.deepAt
+      await clock.advance(300_001)
+      gate = new Promise<void>((settle) => {
+        release = settle
+      })
+      // A row without deep facts is a skipped read, not a replacement: the
+      // display row keeps the edit the deep read never saw.
+      deepFacts = repository(primary, identity.commonDir, [
+        { ...displayWorktree(lane), changed: [] },
+      ])
+      await listed()
+      await waitFor(() => fullReads === 2, 'the second deep read')
+      release()
+      await waitFor(
+        async () => (await listed()).cache.deepAt !== beforeDeep,
+        'the second deep snapshot',
+      )
+      row = (await listed()).worktrees.find((entry) => entry.path === lane)
+      expect(row?.deep).toBe(false)
+      expect(row?.changedFiles).toBe(1)
+    } finally {
+      host.dispose()
+    }
+  })
+
+  it('clears a re-confirmed vanished path and keeps a still-absent one out', async () => {
+    const a = await newRepositoryWithLane()
+    const b = await newRepositoryWithLane()
+    // Two linked checkouts of B live inside A's working tree.
+    const returning = join(a.root, 'returning-lane')
+    const absent = join(a.root, 'absent-lane')
+    git(b.root, ['worktree', 'add', '-q', '-b', 'lane-returning', returning])
+    git(b.root, ['worktree', 'add', '-q', '-b', 'lane-absent', absent])
+    await writeFile(join(returning, 'r.txt'), 'r\n', 'utf8')
+    await writeFile(join(absent, 'a.txt'), 'a\n', 'utf8')
+    const returningNow = join(dirname(b.root), 'returning-now')
+    const absentNow = join(dirname(b.root), 'absent-now')
+    const clock = new FakeClock(Date.now() + 60_000)
+    const host = createWorktreeHost({
+      config: { staleDays: 7, sweepAt: '04:00', autoRemove: 'managed', minIdleMinutes: 0 },
+      now: () => clock.now(),
+      workspaceOf: () => undefined,
+      readIdentity: async (workspace, onCheckouts) => {
+        const checkouts = await listCheckouts(workspace)
+        onCheckouts?.(checkouts)
+        return resolveRepositoryIdentity(workspace, {}, checkouts)
+      },
+      readRepository: async (workspace, depth, expected, previousPaths) =>
+        readRepository(workspace, {
+          readDepth: depth,
+          ...(expected === undefined
+            ? {}
+            : {
+                expectCommonDir: expected.commonDir,
+                ...(expected.commonId === undefined ? {} : { expectCommonId: expected.commonId }),
+              }),
+          ...(previousPaths === undefined ? {} : { excludeWalkPaths: previousPaths }),
+        }),
+      liveAgentCount: async () => 0,
+      remove: async () => undefined,
+      reportRoot: join(a.root, '..', basename(a.root) + '-reports'),
+      startSchedules: false,
+    })
+    const inventory = (workspace: string) => host.routes.views.inventory(workspace)
+    const rowAt = async (workspace: string, path: string) =>
+      (await inventory(workspace)).facts.worktrees.find(
+        (facts) => gitPath(facts.checkout.path) === gitPath(path),
+      )
+    try {
+      await host.enroll(b.root)
+      await inventory(a.root)
+      await inventory(b.root)
+      await waitFor(async () => (await inventory(a.root)).cache.deepAt !== null, 'the A deep read')
+      await waitFor(async () => (await inventory(b.root)).cache.deepAt !== null, 'the B deep read')
+      expect((await rowAt(a.root, a.root))?.deep).toBe(true)
+      expect(await rowAt(b.root, returning)).toBeDefined()
+
+      // Both checkouts vanish: an ordinary directory stays at one old path and
+      // the other old path is removed entirely.
+      git(b.root, ['worktree', 'move', returning, returningNow])
+      await mkdir(returning, { recursive: true })
+      await writeFile(join(returning, 'ordinary.txt'), 'x'.repeat(64), 'utf8')
+      git(b.root, ['worktree', 'move', absent, absentNow])
+      await rm(absent, { recursive: true, force: true })
+
+      const beforeVanished = (await inventory(a.root)).cache.deepAt
+      await clock.advance(300_001)
+      await inventory(a.root)
+      await waitFor(
+        async () => (await inventory(a.root)).cache.deepAt !== beforeVanished,
+        'the A deep read after the move',
+      )
+      // A directory left at a dropped path is a tombstone: it keeps A's deep
+      // facts deferred until a newer registration re-confirms a working tree.
+      expect((await rowAt(a.root, a.root))?.deep).toBe(false)
+
+      // A working tree now exists at that path again: the tombstone is cleared,
+      // A keeps its deep facts, and the row/measurement return.
+      await rm(returning, { recursive: true, force: true })
+      git(b.root, ['worktree', 'add', '-q', '-b', 'lane-returned', returning])
+
+      const beforeReconfirmed = (await inventory(a.root)).cache.deepAt
+      await clock.advance(300_001)
+      await inventory(a.root)
+      await waitFor(
+        async () => (await inventory(a.root)).cache.deepAt !== beforeReconfirmed,
+        'the A deep read after the re-registration',
+      )
+      expect((await rowAt(a.root, a.root))?.deep).toBe(true)
+      await waitFor(async () => (await rowAt(b.root, absent)) === undefined, 'the dropped row')
+      expect(await rowAt(b.root, returning)).toBeDefined()
+      const measured = await host.routes.views.measure(b.root, true)
+      const measuredPaths = [...measured.keys()].map((path) => gitPath(path))
+      expect(measuredPaths).toContain(gitPath(returning))
+      expect(measuredPaths).not.toContain(gitPath(absent))
     } finally {
       host.dispose()
     }

@@ -264,4 +264,85 @@ describe('size retention and boundaries', () => {
     expect(measured.get(parent)?.bytes).toBe(100)
     expect(measured.get(parent)?.partial).toBe(false)
   })
+
+  it('skips a queued root whose bounds version changes mid-walk and refuses its late write', async () => {
+    const containerRoot = await container('worktrees-sizes-')
+    const first = join(containerRoot, 'first')
+    const second = join(containerRoot, 'second')
+    await file(join(first, 'first.txt'), 10)
+    await file(join(second, 'second.txt'), 20)
+
+    // The first walk flips the second root's version: the queued root must be
+    // skipped before its walk starts and never written or returned.
+    {
+      const versions = new Map([
+        [first, 0],
+        [second, 0],
+      ])
+      const cache = new SizeCache(() => 1_000)
+      const accepted: string[] = []
+      let flipped = false
+      let tick = 0
+      const measured = await measureWorkspace([{ path: first }, { path: second }], cache, {
+        scope: 'queued',
+        rescan: true,
+        now: () => {
+          if (!flipped) {
+            flipped = true
+            versions.set(second, 1)
+          }
+          tick += 1
+          return 1_000 + tick
+        },
+        shouldMeasure: (path) => versions.get(path) === 0,
+        accept: (path) => {
+          accepted.push(path)
+          return versions.get(path) === 0
+        },
+      })
+      expect(accepted).toContain(first)
+      expect(accepted).not.toContain(second)
+      expect(measured.has(first)).toBe(true)
+      expect(measured.has(second)).toBe(false)
+      expect(cache.raw(second, 'queued')).toBeUndefined()
+    }
+
+    // A version that changes during the queued root's own walk reaches accept;
+    // the finished measurement is refused instead of written.
+    {
+      const versions = new Map([
+        [first, 0],
+        [second, 0],
+      ])
+      const cache = new SizeCache(() => 1_000)
+      const accepted: string[] = []
+      let armed = false
+      let tick = 0
+      const measured = await measureWorkspace([{ path: first }, { path: second }], cache, {
+        scope: 'late',
+        rescan: true,
+        now: () => {
+          if (armed) {
+            armed = false
+            versions.set(second, 1)
+          }
+          tick += 1
+          return 1_000 + tick
+        },
+        shouldMeasure: (path) => {
+          const current = versions.get(path) === 0
+          if (path === second) armed = true
+          return current
+        },
+        accept: (path) => {
+          accepted.push(path)
+          return versions.get(path) === 0
+        },
+      })
+      expect(accepted).toContain(second)
+      expect(measured.has(first)).toBe(true)
+      expect(measured.has(second)).toBe(false)
+      expect(cache.raw(second, 'late')).toBeUndefined()
+    }
+  })
 })

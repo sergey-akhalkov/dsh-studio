@@ -4197,6 +4197,78 @@ describe('cached inventory and focused reads', { timeout: 240_000 }, () => {
     }
   })
 
+  it('spares a live nested checkout and drops a physically absent old path in the deep read', async () => {
+    const container = await mkdtemp(join(tmpdir(), 'worktrees-deep-exclusions-'))
+    temporary.push(container)
+    const root = join(container, 'repo')
+    await initRepo(root)
+    const bRoot = join(root, 'packages', 'nested')
+    await mkdir(bRoot, { recursive: true })
+    await initRepo(bRoot)
+    // Two linked checkouts of B live inside A's working tree.
+    const live = join(root, 'b-live-lane')
+    const moved = join(root, 'b-moved-lane')
+    git(bRoot, ['worktree', 'add', '-q', '-b', 'lane-live', live])
+    git(bRoot, ['worktree', 'add', '-q', '-b', 'lane-moved', moved])
+    await writeFile(join(live, 'live.txt'), 'live\n', 'utf8')
+    await writeFile(join(moved, 'moved.txt'), 'moved\n', 'utf8')
+    const movedNow = join(container, 'b-moved-now')
+    let instant = Date.now()
+    const host = hostFor({ root }, CONFIG, {
+      now: () => instant,
+      readRepository: async (workspace, depth, seen, previousPaths) =>
+        readRepository(workspace, {
+          readDepth: depth,
+          ...(seen === undefined
+            ? {}
+            : {
+                expectCommonDir: seen.commonDir,
+                ...(seen.commonId === undefined ? {} : { expectCommonId: seen.commonId }),
+              }),
+          ...(previousPaths === undefined ? {} : { excludeWalkPaths: previousPaths }),
+        }),
+    })
+    const opensOf = (path: string): number =>
+      vi.mocked(opendir).mock.calls.filter(([opened]) => samePathList([String(opened)], path))
+        .length
+    try {
+      const routes = createWorktreeRoutes(host.routes)
+      const list = async (session: string): Promise<ListPayload> =>
+        (await (await get(routes, WORKTREES_ROUTE, { session })).json()) as ListPayload
+      await host.identify(bRoot)
+      await list('s1')
+      await list('s2')
+      while ((await list('s1')).cache.deepAt === null || (await list('s2')).cache.deepAt === null) {
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      }
+      // Both checkouts are live elsewhere: sparing them keeps A's deep facts.
+      expect((await list('s1')).worktrees.find((row) => samePathList([row.path], root))?.deep).toBe(
+        true,
+      )
+
+      // One checkout moves away and its old directory is physically gone.
+      git(bRoot, ['worktree', 'move', moved, movedNow])
+      await rm(moved, { recursive: true, force: true })
+      const beforeDeep = (await list('s1')).cache.deepAt
+      instant += 300_001
+      vi.mocked(opendir).mockClear()
+      await list('s1')
+      for (;;) {
+        const polled = await list('s1')
+        if (polled.cache.deepAt !== beforeDeep) break
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      }
+      const settled = await list('s1')
+      const parent = settled.worktrees.find((row) => samePathList([row.path], root))
+      // The live checkout is spared from the exclusion and the absent old path
+      // is dropped by the ENOENT branch: neither withholds A's deep facts.
+      expect(parent?.deep).toBe(true)
+      expect(opensOf(moved)).toBe(0)
+    } finally {
+      host.dispose()
+    }
+  })
+
   it('reads only the requested checkout on the review and removal routes', async () => {
     const { root, lane } = await confirmableLane('worktrees-focused-reads-')
     const neighbor = join(dirname(lane), 'lane-neighbor')
