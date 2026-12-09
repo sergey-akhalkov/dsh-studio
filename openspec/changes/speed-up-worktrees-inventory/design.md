@@ -15,26 +15,48 @@ owner asked about.
 
 ## Measured on this machine
 
-Measured 2026-12-07 with the built `packages/plugin-worktrees/lib/**` and the real
-`defaultGitRunner`, from this change's worktree of the repository (228 registered checkouts). The
-shared machine was saturated during the run: total CPU stayed at 50–100% on four physical cores,
-other agent sessions ran Vitest suites concurrently, and one `git status` took 823 ms (about 20–50 ms
-when idle).
+Measured with the built `packages/plugin-worktrees/lib/**` and the real `defaultGitRunner`, from this
+change's worktree of the repository, with the same probe for every run: one cold list against an empty
+cache, two warm lists while the deep refresh runs, one complete candidate read for each named checkout,
+the detail route, and the deep refresh run to completion. The host is a shared four-core Windows
+machine; the external load (Defender, browser, other agent sessions) stayed high, and the load column is
+the mean/min/max of one-second total-CPU samples taken during the run.
 
-| Reading                                                                   | Measured                                 | Target   |
-| ------------------------------------------------------------------------- | ---------------------------------------- | -------- |
-| Cold list (one inline display read, `state: cold`)                        | 50.5 s                                   | ≤ 10 s   |
-| Warm list (stored display snapshot)                                       | 1.51 s                                   | ≤ 250 ms |
-| Candidate read, lean checkout (`wt-audit-backfill`, complete read)        | 81.5 s                                   | ≤ 3 s    |
-| Candidate read, checkout with a capped nested scan (`dsh-studio-lane-1`)  | 114.9 s                                  | ≤ 3 s    |
-| Deep refresh                                                              | 1 772 s (29.5 min); 228/228 rows deep    | finishes |
+| Reading (registered checkouts)                                     | 2026-12-07 (saturated) | 2026-12-09 before      | 2026-12-09 after       | Target   |
+| ------------------------------------------------------------------ | ---------------------- | ---------------------- | ---------------------- | -------- |
+| Rows / CPU load (avg / min / max)                                  | 228 / 50-100%          | 238 / 99.8% (83, 100)  | 239 / 96.4% (48, 100)  | quiet    |
+| Median `git rev-parse --git-dir` (one command)                     | 20-50 ms idle          | 181 ms                 | 73 ms                  | —        |
+| Cold list (one inline display read, `state: cold`)                 | 50.5 s                 | 109.8 s                | 40.0 s                 | ≤ 10 s   |
+| Warm list (stored display snapshot, deep refresh running)          | 1.51 s                 | 4.80 / 3.69 s          | 1.06 / 0.92 s          | ≤ 250 ms |
+| Candidate read, lean checkout (`wt-audit-backfill`, complete read) | 81.5 s                 | 43.5 s                 | 13.1 s                 | ≤ 3 s    |
+| Candidate read, capped nested scan (`dsh-studio-lane-1`)           | 114.9 s                | 52.7 s                 | 15.7 s                 | ≤ 3 s    |
+| Deep refresh                                                       | 1 772 s; 228/228 deep  | 829.6 s; 238/238 deep  | 461.9 s; 239/239 deep  | finishes |
 
-The cache behaves as designed: the cold request ran one display read inline and started the deep
-refresh, the later requests answered from the stores, the deep refresh shared its single in-flight
-read, and `deepAt` stayed stable after it landed. The absolute timing targets are not reproducible
-while the machine is loaded: the full read behind the deep refresh took 142.9 s when the change was
-designed and 1 772 s in this run (12.4×), and the display read pays the same per-Git-command
-slowdown. The timing acceptance needs a quiet machine.
+The raw wall time improved 2.7× cold, 4.5× warm, and 3.3× per candidate read, and the deep refresh
+still finished. The after window was also about 2.5× faster on a trivial Git command, so part of that
+gain is the window; the structural part shows in the command counts and the per-row split:
+
+- Cold: the display read runs eight workers (the deep read keeps four), starts `status` alongside
+  creation, commit time, and ancestry instead of after them, and skips the ancestry command when the
+  checkout is already at the base commit. The command count is nearly unchanged (755 before, 757
+  after with one more checkout), but the 239 `status` reads, 267 `log` calls (one commit time per row
+  plus the unmerged lists), and 237 `merge-base` calls now overlap per row instead of serializing.
+- Warm: the live-agent counter reuses a clearance while the running set is unchanged. The warm
+  request issued 6 Git commands before and 3 after (one `worktree list` plus two `rev-parse`), and
+  4.80 s / 3.69 s became 1.06 s / 0.92 s.
+- Candidate: one fresh registration listing now supplies the repository identity proof too, and the
+  candidate's canonical paths are reused across the registration reads. The read issued 36 Git
+  commands before and 35 after, but its non-Git wall time fell from about 25 s to about 5 s (the
+  before run canonicalized every checkout path four times); 43.5 s / 52.7 s became 13.1 s / 15.7 s.
+
+The absolute targets were not met in either 2026-12-09 run because the host never provided a quiet
+window. At 62% external CPU a bare `git worktree list` for these checkouts took 467-526 ms and one
+`rev-parse` 91-106 ms, so the warm request's required fresh registration proof alone is about 0.8 s;
+the cold and candidate paths are dominated by per-command latency (a `status` averaged 1.0 s in the
+after cold read, against the 20-50 ms idle figure used above). The deep refresh took 829.6 s before
+and 461.9 s after on the unchanged full read, which measures the window, not the change. The design's
+note stands: these timings must be accepted on a quiet machine; on this host the load alone is the
+remaining gap.
 
 ## Decision 1 — Two read depths instead of one
 
@@ -220,7 +242,11 @@ Client -> /sizes                   -> cached display paths, verified against a f
 - `git.test.ts`: a display read issues no `ls-files -v`, `ls-files -s`, `ls-tree`, `ls-files --others
   --ignored`, and no nested walk; a full read still issues each; the timed-out slot retention test stays
   green with the depth in the options object; a full read excludes a snapshot path the fresh
-  registration no longer lists and opens no directory there.
+  registration no longer lists and opens no directory there; a display read runs wider than the full
+  default and proves a checkout at the base commit without an ancestry command; a candidate read takes
+  one registration listing for its identity proof.
+- `host-index.test.ts` (live-agent counter): a clearance is reused while the running set is unchanged, a
+  cleared session that moves into the workspace counts again, and a new session invalidates the set.
 - `policy.test.ts`: a display fact set never yields `safe` or `eligible`; every protection the display
   read can still prove still refuses.
 - `host-index.test.ts`: with a controlled clock, a warm request returns without a read, a cold request

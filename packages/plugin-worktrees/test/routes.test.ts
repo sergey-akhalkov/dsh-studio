@@ -2185,9 +2185,9 @@ describe('cached inventory and focused reads', { timeout: 240_000 }, () => {
       calls.push({ cwd, args: [...args] })
       if (args[0] === 'worktree' && args.includes('-z')) {
         lists += 1
-        // The fourth listing is the final registration read before the route
+        // The third listing is the final registration read before the route
         // may report the candidate; the checkout becomes prunable exactly then.
-        if (lists === 4) {
+        if (lists === 3) {
           finalListIndex = calls.length - 1
           await rm(join(lane, '.git'), { force: true })
         }

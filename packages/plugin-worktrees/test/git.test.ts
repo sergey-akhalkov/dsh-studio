@@ -412,6 +412,44 @@ describe('read depth', () => {
       expect(await sameFixturePath(String(opened), oldPath)).toBe(false)
     }
   })
+
+  it('runs a display read wider than the full read default', async () => {
+    const root = await newRepo()
+    for (let index = 0; index < 10; index += 1) await laneFor(root, `display-wide-${index}`)
+    let active = 0
+    let peak = 0
+    const slow: GitRunner = async (args, cwd, options) => {
+      active += 1
+      peak = Math.max(peak, active)
+      try {
+        await new Promise((settle) => setTimeout(settle, 100))
+        return await defaultGitRunner(args, cwd, options)
+      } finally {
+        active -= 1
+      }
+    }
+    const repository = await readRepository(root, { run: slow, readDepth: 'display' })
+    expect(repository.worktrees.every((row) => row.statusComplete)).toBe(true)
+    // The display default is 8; the full read keeps its 4-worker default.
+    expect(peak).toBeGreaterThan(4)
+  })
+
+  it('proves ancestry without a command when the checkout is at the base commit', async () => {
+    const root = await newRepo()
+    const lane = await laneFor(root, 'at-base')
+    const commands: string[][] = []
+    const facts = await laneFacts(lane, {
+      readDepth: 'display',
+      run: (args, cwd, options) => {
+        commands.push([...args])
+        return defaultGitRunner(args, cwd, options)
+      },
+    })
+    expect(facts.merged).toBe(true)
+    expect(facts.unmerged).toEqual([])
+    expect(facts.unmergedComplete).toBe(true)
+    expect(commands.some((args) => args[0] === 'merge-base')).toBe(false)
+  })
 })
 
 describe('base resolution', () => {
@@ -1879,9 +1917,9 @@ describe('malformed bounded reads', () => {
     const runner: GitRunner = async (args, cwd, options) => {
       if (args[0] === 'worktree' && args.includes('-z')) {
         lists += 1
-        // The fourth list is the final registration read, after the full
+        // The third list is the final registration read, after the full
         // verification and before the final flagged snapshot.
-        if (lists === 4 && !edited) {
+        if (lists === 3 && !edited) {
           edited = true
           await writeFile(join(lane, 'flagged.txt'), 'edited during the final read\n', 'utf8')
         }
@@ -1896,6 +1934,21 @@ describe('malformed bounded reads', () => {
 })
 
 describe('candidate revalidation', { timeout: 240_000 }, () => {
+  it('pays one registration listing per phase, not one for the identity proof', async () => {
+    const root = await newRepo()
+    const lane = await laneFor(root, 'listing-count')
+    let lists = 0
+    const counting: GitRunner = async (args, cwd, options) => {
+      if (args[0] === 'worktree' && args.includes('-z')) lists += 1
+      return defaultGitRunner(args, cwd, options)
+    }
+    const candidate = await readCandidateWorktree(root, lane, { run: counting })
+    expect(candidate).toBeDefined()
+    // The fresh listing (which also proves the identity), the post-facts
+    // listing, and the final inventory.
+    expect(lists).toBe(3)
+  })
+
   it('does not report a candidate eligible when the base moves during the read', async () => {
     const root = await newRepo()
     const lane = await laneFor(root, 'base-move')
@@ -1975,8 +2028,9 @@ describe('candidate revalidation', { timeout: 240_000 }, () => {
     const detaching: GitRunner = async (args, cwd, options) => {
       if (args[0] === 'worktree' && args.includes('-z')) {
         lists += 1
-        // The final inventory sees a detached primary; no branch selects a base.
-        if (lists === 3) git(root, ['checkout', '-q', '--detach', 'HEAD'])
+        // The post-facts inventory sees a detached primary; no branch selects a
+        // base for the read that follows.
+        if (lists === 2) git(root, ['checkout', '-q', '--detach', 'HEAD'])
       }
       return defaultGitRunner(args, cwd, options)
     }
@@ -1994,8 +2048,9 @@ describe('candidate revalidation', { timeout: 240_000 }, () => {
     const committing: GitRunner = async (args, cwd, options) => {
       if (args[0] === 'worktree' && args.includes('-z')) {
         lists += 1
-        // A commit during the facts read changes the candidate's HEAD.
-        if (lists === 3) {
+        // A commit during the post-facts registration read changes the
+        // candidate's HEAD before the final registration and verification.
+        if (lists === 2) {
           await writeFile(join(lane, 'late.txt'), 'late\n', 'utf8')
           git(lane, ['add', 'late.txt'])
           git(lane, ['commit', '-qm', 'late work'])

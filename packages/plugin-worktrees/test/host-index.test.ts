@@ -538,8 +538,8 @@ describe('candidate refresh', () => {
   }, async () => {
     const { root, lane } = await newRepositoryWithLane()
     // The planning read uses the default runner; the candidate read is the
-    // recorded one: resolve, before, after. The final inventory is the 3rd.
-    const finalList = 3
+    // recorded one: before, after, last. The post-facts read is the 2nd.
+    const finalList = 2
     let lists = 0
     let mutated = false
     const recording: GitRunner = async (args, cwd, options) => {
@@ -730,6 +730,47 @@ describe('live-agent revalidation', () => {
       expect(payload.report.removed).toEqual([])
       expect(payload.report.kept.some((row) => row.status === 'in use')).toBe(true)
       expect(git(root, ['worktree', 'list', '--porcelain'])).toContain(gitPath(lane))
+    } finally {
+      plugin.dispose()
+    }
+  })
+  it('reuses a clearance until the running set or a session directory changes', async () => {
+    const { root } = await newRepositoryWithLane()
+    const other = (await newRepositoryWithLane()).root
+    let awayDirectory = other
+    let awayReads = 0
+    const away = { session: { id: 'away' }, status: 'running' }
+    const services: MockAgentServices = {
+      agents: {
+        list: () => [away],
+        get: (id) => (id === 's1' ? { session: { id: 's1' }, status: 'idle' } : undefined),
+      },
+      workingDirectory: {
+        get: (session) => {
+          const id = (session as { id?: string }).id
+          if (id === 's1') return root
+          if (id === 'away') {
+            awayReads += 1
+            return awayDirectory
+          }
+          throw new Error('the session is not known')
+        },
+      },
+    }
+    const plugin = mountPlugin(services)
+    try {
+      expect((await listOf(plugin.routes)).repo.liveAgents).toBe(0)
+      const afterFirst = awayReads
+      // The membership lookup plus the synchronous final check.
+      expect(afterFirst).toBe(3)
+      // The running set is unchanged, so the warm request re-checks the known
+      // directory once and performs no second membership lookup.
+      expect((await listOf(plugin.routes)).repo.liveAgents).toBe(0)
+      expect(awayReads - afterFirst).toBe(1)
+      // A cleared session that moved into this workspace counts again without
+      // waiting for a fresh membership snapshot.
+      awayDirectory = root
+      expect((await listOf(plugin.routes)).repo.liveAgents).toBe(1)
     } finally {
       plugin.dispose()
     }
