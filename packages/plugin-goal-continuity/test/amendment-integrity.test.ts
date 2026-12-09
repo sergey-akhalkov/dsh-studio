@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { goalContinuityStateDirectory } from '../lib/index.js'
@@ -30,6 +30,7 @@ const io = vi.hoisted(() => ({
   reviewEio: false,
   renameBusy: 0,
   duringStagedCheckpoint: undefined as (() => void) | undefined,
+  duringFinalRename: undefined as (() => void) | undefined,
 }))
 
 vi.mock('node:fs', async (importOriginal) => {
@@ -63,6 +64,15 @@ vi.mock('node:fs/promises', async (importOriginal) => {
       error.code = 'EBUSY'
       throw error
     }
+    const hook = io.duringFinalRename
+    if (
+      hook !== undefined &&
+      target.includes('/.dsh/work-checkpoints/') &&
+      !target.endsWith('.staged')
+    ) {
+      io.duringFinalRename = undefined
+      hook()
+    }
     return (actual.rename as unknown as (...values: unknown[]) => unknown)(from, to)
   }) as unknown as typeof actual.rename
   const guardedWriteFile = (async (path: unknown, data: unknown, ...rest: unknown[]) => {
@@ -87,6 +97,7 @@ afterEach(() => {
   io.reviewEio = false
   io.renameBusy = 0
   io.duringStagedCheckpoint = undefined
+  io.duringFinalRename = undefined
 })
 
 const COMPLETED = { kind: 'completed' }
@@ -174,6 +185,8 @@ function assumePending(harness: Harness, callId: string): void {
     } as never,
   )
 }
+
+/** One successful owner `/goal resume`: command run, armed transition, settlement. */
 
 function planWith(decisions: readonly Record<string, unknown>[]): Record<string, unknown> {
   return { ...CONTINUE_PLAN, decisions }
@@ -742,6 +755,47 @@ describe('decision evidence integrity', () => {
     expect(status?.amendmentCoversFor?.(harness.agent, 'ask-any', DECISION_ID)).toBe(false)
   })
 
+  it('treats a journal row whose sequence contradicts the answer as unreadable', async () => {
+    const { harness, goal, callId } = await openAnswer()
+    turnStart(harness, 2)
+    goalMessage(harness, goal, 2)
+    const accepted = await harness.executeCheckpoint(planWith([decision(callId)]), { turn: 2 })
+    expect(accepted.text).toContain('decisions: 1')
+    // A later reply to the same ask advances the observed answer sequence.
+    lateAnswer(
+      harness,
+      callId,
+      JSON.stringify({ answers: [{ id: DECISION_ID, selected: ['Use the session context'] }] }),
+    )
+    const laterSeq = (
+      harness.session.snapshotEvents() as unknown as Array<{ readonly seq?: number }>
+    ).at(-1)?.seq
+    if (laterSeq === undefined) throw new Error('later answer sequence missing')
+    const journalPath = join(
+      goalContinuityStateDirectory(harness.workspace, harness.session.id),
+      'amendments.json',
+    )
+    const journal = JSON.parse(readFileSync(journalPath, 'utf8')) as {
+      entries: Array<Record<string, unknown>>
+    }
+    if (journal.entries[0] === undefined) throw new Error('journal entry missing')
+    journal.entries[0].answerSeq = laterSeq
+    writeFileSync(journalPath, `${JSON.stringify(journal)}\n`, 'utf8')
+    const status = harness.ctx.get('goalContinuityStatus') as
+      | {
+          amendmentJournalStateFor?: (agent: unknown) => unknown
+          amendmentCoversFor?: (agent: unknown, askCallId: unknown, questionId: unknown) => unknown
+        }
+      | undefined
+    expect(status?.amendmentJournalStateFor?.(harness.agent)).toBe('unreadable')
+    expect(status?.amendmentCoversFor?.(harness.agent, callId, DECISION_ID)).toBe(false)
+    turnStart(harness, 3)
+    goalMessage(harness, goal, 3)
+    await expect(
+      harness.executeCheckpoint(planWith([decision(callId)]), { turn: 3 }),
+    ).rejects.toThrow(/journal|unreadable|retry/u)
+  })
+
   it('records the 33rd accepted answer in a later turn', async () => {
     const harness = createHarness()
     await harness.flush()
@@ -758,13 +812,13 @@ describe('decision evidence integrity', () => {
         .update(`old-question-${String(index)}`)
         .digest('hex')
         .slice(0, 32),
-      answerSeq: 1,
+      answerSeq: 0,
       answerDigest: createHash('sha256')
         .update(`old-answer-${String(index)}`)
         .digest('hex')
         .slice(0, 32),
       turn: 1,
-      callSeq: 0,
+      callSeq: 1,
       at: '',
     }))
     writeFileSync(journalPath, `${JSON.stringify({ version: 1, entries })}\n`, 'utf8')
@@ -775,5 +829,93 @@ describe('decision evidence integrity', () => {
     })
     const checkpoint = await harness.executeCheckpoint(planWith([decision(callId)]), { turn: 2 })
     expect(checkpoint.text).toContain('decisions: 1')
+  })
+
+  it('fails when the owner answers again during the final publish', async () => {
+    const harness = createHarness()
+    await harness.flush()
+    const goal = setGoal(harness, { activation: 'disarmed' })
+    turnStart(harness, 1)
+    goalMessage(harness, goal, 1)
+    const callId = askCall(harness, ASK, {
+      answers: [{ id: DECISION_ID, selected: [DEFAULT_LABEL] }],
+    })
+    io.duringFinalRename = () => {
+      lateAnswer(
+        harness,
+        callId,
+        JSON.stringify({ answers: [{ id: DECISION_ID, selected: ['Use the session context'] }] }),
+      )
+    }
+    await expect(
+      harness.executeCheckpoint(planWith([decision(callId)]), { turn: 1 }),
+    ).rejects.toThrow(/answered again|retry the checkpoint/iu)
+    const sessionKey = createHash('sha256').update(String(harness.session.id)).digest('hex')
+    expect(
+      existsSync(
+        join(harness.workspace, '.dsh', 'work-checkpoints', sessionKey.slice(0, 16), '1.json'),
+      ),
+    ).toBe(false)
+    const status = harness.ctx.get('goalContinuityStatus') as
+      | {
+          amendmentCoversFor?: (agent: unknown, askCallId: unknown, questionId: unknown) => unknown
+        }
+      | undefined
+    expect(status?.amendmentCoversFor?.(harness.agent, callId, DECISION_ID)).toBe(false)
+  })
+
+  it('clears a skipped batch question after its confirmed re-ask', async () => {
+    const harness = createHarness()
+    await harness.flush()
+    const goal = setGoal(harness, { activation: 'disarmed' })
+    turnStart(harness, 1)
+    goalMessage(harness, goal, 1)
+    const first = await harness.questionGate(
+      {
+        questions: [
+          { id: 'primary', question: 'primary?', options: [{ label: 'x' }] },
+          { id: 'backup', question: 'backup?', options: [{ label: 'y' }] },
+        ],
+      },
+      {
+        answers: [
+          { id: 'primary', selected: ['x'] },
+          { id: 'backup', selected: [] },
+        ],
+      },
+    )
+    expect(first.allowed).toBe(true)
+    // The answered half is recorded; only the skipped backup keeps its hold.
+    const primary = await harness.executeCheckpoint(
+      {
+        ...independentPlan(),
+        decisions: [{ id: 'primary', askCallId: first.callId, kind: 'answered', option: 'x' }],
+      },
+      { turn: 1 },
+    )
+    expect(primary.text).toContain('decisions: 1')
+    turnEnd(harness, COMPLETED, 1)
+    harness.emitStatus('idle')
+    await settle(harness)
+    expect(withholding(harness)).toMatchObject({ reason: 'user_decision' })
+    turnStart(harness, 2)
+    goalMessage(harness, goal, 2)
+    const reask = await harness.questionGate(
+      { questions: [{ id: 'backup', question: 'backup?', options: [{ label: 'y' }] }] },
+      { answers: [{ id: 'backup', selected: ['y'] }] },
+    )
+    expect(reask.allowed, JSON.stringify(reask.decision)).toBe(true)
+    const checkpoint = await harness.executeCheckpoint(
+      {
+        ...independentPlan(),
+        decisions: [{ id: 'backup', askCallId: reask.callId, kind: 'answered', option: 'y' }],
+      },
+      { turn: 2 },
+    )
+    expect(checkpoint.text).toContain('decisions: 1')
+    turnEnd(harness, COMPLETED, 2)
+    harness.emitStatus('idle')
+    await settle(harness)
+    expect(countCalls(harness, 'resume')).toBe(1)
   })
 })

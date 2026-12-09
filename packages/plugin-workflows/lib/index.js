@@ -8461,12 +8461,18 @@ export function apply(ctx, config = {}) {
                     return { replies: [] };
                 const checkpointCalls = new Set();
                 const askCalls = new Set();
+                // The question ids from the sent ask, so a reply that skips a sibling
+                // still proves the full question set the close must cover.
+                const askQuestionIdsByCall = new Map();
                 const replies = [];
                 /** The last successful checkpoint in each turn: its call and optional digest. */
                 const lastCheckpointByTurn = new Map();
                 let turn = 0;
                 let checkpointOrder;
                 let lastDirectMessageSeq;
+                /** The plan named by the last successful checkpoint call in this scan. */
+                let lastPlan;
+                const checkpointPlanCalls = new Map();
                 /** The text blocks of one message content array. */
                 const textOf = (content) => Array.isArray(content)
                     ? content
@@ -8497,6 +8503,25 @@ export function apply(ctx, config = {}) {
                         return undefined;
                     }
                 };
+                /** The question ids one sent `ask_user_question` arguments value names. */
+                const askedIdsOf = (raw) => {
+                    try {
+                        const value = typeof raw === 'string' ? JSON.parse(raw) : raw;
+                        if (typeof value !== 'object' ||
+                            value === null ||
+                            !Array.isArray(value.questions)) {
+                            return undefined;
+                        }
+                        return (value.questions ?? [])
+                            .map((entry) => typeof entry === 'object' && entry !== null
+                            ? entry.id
+                            : undefined)
+                            .filter((entry) => typeof entry === 'string');
+                    }
+                    catch {
+                        return undefined;
+                    }
+                };
                 // The goal-creation boundary limits which questions belong to this goal;
                 // checkpoint and direct-message order spans the whole session, so a goal
                 // created after a revocation cannot hide it from the close.
@@ -8516,10 +8541,34 @@ export function apply(ctx, config = {}) {
                     }
                     if (event?.type === 'tool/call') {
                         if (event.data?.name === 'work_checkpoint') {
-                            checkpointCalls.add(String(event.data.callId));
+                            const callId = String(event.data.callId);
+                            checkpointCalls.add(callId);
+                            try {
+                                const raw = typeof event.data.arguments === 'string'
+                                    ? JSON.parse(event.data.arguments)
+                                    : event.data.arguments;
+                                if (isRecord(raw) && isRecord(raw.bottleneck)) {
+                                    const action = typeof raw.bottleneck.action === 'string' ? raw.bottleneck.action : undefined;
+                                    const id = typeof raw.bottleneck.id === 'string' ? raw.bottleneck.id : undefined;
+                                    if (action !== undefined || id !== undefined) {
+                                        checkpointPlanCalls.set(callId, {
+                                            ...(action === undefined ? {} : { action }),
+                                            ...(id === undefined ? {} : { id }),
+                                        });
+                                    }
+                                }
+                            }
+                            catch {
+                                // An unreadable plan names no live dependency.
+                            }
                         }
                         else if (event.data?.name === 'ask_user_question' && index >= start) {
-                            askCalls.add(String(event.data.callId));
+                            const callId = String(event.data.callId);
+                            askCalls.add(callId);
+                            const asked = askedIdsOf(event.data?.arguments);
+                            if (asked !== undefined && asked.length > 0) {
+                                askQuestionIdsByCall.set(callId, asked);
+                            }
                         }
                         continue;
                     }
@@ -8527,6 +8576,7 @@ export function apply(ctx, config = {}) {
                         const callId = String(event.data?.message?.toolCallId);
                         if (event.data?.message?.isError !== true && checkpointCalls.has(callId)) {
                             checkpointOrder = index;
+                            lastPlan = checkpointPlanCalls.get(callId) ?? lastPlan;
                             const digest = /Decision digest ([a-f0-9]{64})/u.exec(textOf(event.data?.message?.content))?.[1];
                             // Replace the whole entry: a later call without a digest must not
                             // inherit the previous call's digest.
@@ -8543,7 +8593,12 @@ export function apply(ctx, config = {}) {
                             continue;
                         const answered = answerIdsOf(textOf(event.data?.message?.content));
                         if (answered !== undefined) {
-                            replies.push({ askCallId: callId, order: index, questionIds: answered, turn });
+                            replies.push({
+                                askCallId: callId,
+                                order: index,
+                                questionIds: askQuestionIdsByCall.get(callId) ?? answered,
+                                turn,
+                            });
                         }
                         continue;
                     }
@@ -8565,9 +8620,11 @@ export function apply(ctx, config = {}) {
                     replies.push({
                         askCallId: source.callId,
                         order: index,
-                        questionIds: answerIdsOf(typeof event.data?.text === 'string'
-                            ? event.data.text
-                            : textOf(event.data?.content)) ?? [],
+                        questionIds: askQuestionIdsByCall.get(source.callId) ??
+                            answerIdsOf(typeof event.data?.text === 'string'
+                                ? event.data.text
+                                : textOf(event.data?.content)) ??
+                            [],
                         turn,
                     });
                 }
@@ -8668,6 +8725,17 @@ export function apply(ctx, config = {}) {
                     ...(lastDirectMessageSeq === undefined ? {} : { lastDirectMessageSeq }),
                     replies: replies
                         .filter((reply) => !alreadySettled(reply))
+                        // The supervisor releases a revoked answer unless the last plan
+                        // still names it; the close applies the same per-question rule so
+                        // a skipped sibling or a live dependency still holds.
+                        .filter((reply) => {
+                        if (lastDirectMessageSeq === undefined || lastDirectMessageSeq <= reply.order) {
+                            return true;
+                        }
+                        return (lastPlan?.action === 'user_decision' &&
+                            lastPlan.id !== undefined &&
+                            (lastPlan.id === reply.askCallId || reply.questionIds.includes(lastPlan.id)));
+                    })
                         .map(({ askCallId, order, questionIds }) => ({ askCallId, order, questionIds })),
                 };
             })();

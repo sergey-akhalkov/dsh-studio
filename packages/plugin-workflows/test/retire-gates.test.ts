@@ -1096,6 +1096,7 @@ describe('owned checkpoint decisions', () => {
           | ((askCallId: string, askCallIdKey?: string, legacy?: boolean) => boolean)
         readonly recordVersion?: 1 | 2 | 3 | 'missing'
         readonly amendmentJournalState?: 'ok' | 'missing' | 'unreadable'
+        readonly observedFormat2?: boolean
       } = {},
     ) => {
       const assumed = decisions.some((decision) => decision.kind === 'assumed')
@@ -1133,7 +1134,7 @@ describe('owned checkpoint decisions', () => {
             ok: true,
             seq: 1,
             callId: 'call-cp',
-            detail: `Decision digest ${digest}; call call-cp.`,
+            detail: `Decision digest ${digest}; call call-cp.${options.observedFormat2 === true ? ' Format 2.' : ''}`,
           },
         ],
         bottleneckAge: 2,
@@ -1186,6 +1187,15 @@ describe('owned checkpoint decisions', () => {
     expect(legacySeen).toBe(false)
     expect(close(assumed, { recordVersion: 1, assumptionActive: captureLegacy })).toBeUndefined()
     expect(legacySeen).toBe(true)
+    // A confirmed new-format result prevents an edited v2 record from claiming v1.
+    expect(
+      close(assumed, {
+        recordVersion: 1,
+        observedFormat2: true,
+        assumptionActive: captureLegacy,
+      }),
+    ).toBeUndefined()
+    expect(legacySeen).toBe(false)
     expect(close(assumed, { recordVersion: 3, assumptionActive: captureLegacy })).toBeUndefined()
     expect(legacySeen).toBe(false)
     expect(

@@ -436,6 +436,16 @@ the close until an amended checkpoint.
 - **WHEN** one ask receives a later reply after a saved checkpoint and the close reads only that earlier receipt
 - **THEN** the close requires a checkpoint written after the later reply before it releases the lane
 
+#### Scenario: A reply to one sibling does not close the set
+
+- **WHEN** the sent ask named two questions and the reply answered only one, even if a checkpoint records that answer
+- **THEN** the close keeps the unanswered question open and does not release the dependent lane
+
+#### Scenario: A revoked answer with no live dependency closes
+
+- **WHEN** a direct message revokes an answer and the last plan no longer names its question
+- **THEN** the done close does not re-demand an amendment for the revoked answer
+
 #### Scenario: Ordinary resume preserves the epoch
 
 - **WHEN** the goal is resumed, its round count increments, or its round cap is extended
@@ -551,6 +561,11 @@ the guard until the first adoption; the replay records that limit.
 
 - **WHEN** a reply answered one sibling and skipped another question in the same ask
 - **THEN** one fresh ask for the skipped question is allowed and its reply releases that question
+
+#### Scenario: The skipped question's original hold clears
+
+- **WHEN** the fresh ask for the skipped question is answered and a checkpoint records that answer
+- **THEN** the original call's hold for that question clears and the other answered questions keep their coverage
 
 #### Scenario: Restart re-ask after an unrecorded answer
 

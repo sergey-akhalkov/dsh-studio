@@ -76,6 +76,11 @@ The `work_checkpoint` tool SHALL merge a trusted host assumption for a pending a
 - **WHEN** the owner answers a question again while the checkpoint's plan is being written
 - **THEN** the call records no acceptance for either stale identity, fails with the retry remedy, and the journal keeps only the authenticated answer
 
+#### Scenario: An answer arriving during the final publish fails the call
+
+- **WHEN** the owner changes the answer while the final record rename runs
+- **THEN** the published record is removed, the call fails with the retry remedy, and no acceptance for the earlier choice remains
+
 #### Scenario: A failed independent publish keeps the dependency
 
 - **WHEN** a dependent plan stands and a later independent plan fails its final publish without an authenticated decision
@@ -90,6 +95,11 @@ The `work_checkpoint` tool SHALL merge a trusted host assumption for a pending a
 
 - **WHEN** the accepted-amendment journal exists but cannot be read, including a damaged row or a non-array `entries` field
 - **THEN** the answer is not treated as settled even when a saved checkpoint carries it, the dependent work stays withheld, the close refuses, and a replay is refused until the journal recovers
+
+#### Scenario: A row whose sequence contradicts the answer is unreadable
+
+- **WHEN** a journal row's `answerSeq` is not before its `callSeq`, or its sequence matches the current answer while its digest names an older one
+- **THEN** the journal is unreadable and the hold and close refusal stay
 
 #### Scenario: A later turn records the next accepted answer
 

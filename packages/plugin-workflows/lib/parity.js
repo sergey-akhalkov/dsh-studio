@@ -1380,7 +1380,13 @@ export function checkpointCloseIssue(input) {
     // a sibling assumption with a revoked grant invalidates the whole decision set,
     // and an unreadable or absent review cannot confirm a current-format decision.
     if (input.assumptionActive !== undefined) {
-        const legacyCheckpoint = record.version === 1;
+        // The record version is not in the digest; only a confirmed old-format result
+        // (without the new-format marker) may claim the v1 receipt-only exception.
+        const observedCheckpoint = [...(input.observations ?? [])]
+            .reverse()
+            .find((entry) => entry.ok && entry.toolName === 'work_checkpoint');
+        const observedText = typeof observedCheckpoint?.detail === 'string' ? observedCheckpoint.detail : '';
+        const legacyCheckpoint = record.version === 1 && !/\bFormat 2\b/u.test(observedText);
         const stale = assumedDecisions.find((decision) => !input.assumptionActive?.(decision.askCallId, decision.keyAsk, legacyCheckpoint));
         if (stale !== undefined) {
             return `an assumed decision for ask ${stale.askCallId} no longer holds its grant, epoch, or trust; write an amended work_checkpoint with a fresh decision`;

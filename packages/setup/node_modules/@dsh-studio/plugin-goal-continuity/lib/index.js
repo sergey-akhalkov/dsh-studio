@@ -1260,6 +1260,21 @@ function reserveDecisionGuard(ctx, agent, workspace, goalId, entry) {
             break;
         }
     }
+    // A single question re-asked out of an original batch has a different digest;
+    // link it to the original call that owns that question so its skipped hold can
+    // be cleared by the confirmed answer.
+    if (prior === undefined && entry.questionIds !== undefined && entry.questionIds.length > 0) {
+        for (let index = record.entries.length - 1; index >= 0; index -= 1) {
+            const existing = record.entries[index];
+            const original = askQuestionIdsForCall(agent, existing.askCallId);
+            if (original.length <= entry.questionIds.length)
+                continue;
+            if (!entry.questionIds.every((id) => original.includes(id)))
+                continue;
+            prior = existing;
+            break;
+        }
+    }
     let reaskPrior;
     if (prior !== undefined) {
         // An answer the journal shows as revoked before it was recorded no longer
@@ -1278,20 +1293,8 @@ function reserveDecisionGuard(ctx, agent, workspace, goalId, entry) {
             const journalFinal = observation !== undefined &&
                 !live &&
                 !answerTrustBroken(ctx, agent, observation.index, prior.askCallId);
-            if (prior.phase !== 'outcome' || prior.answerable === true) {
-                if (!journalFinal)
-                    return undefined;
-                prior.phase = 'outcome';
-                prior.answerable = false;
-            }
-            // One whose answer settled in the current turn stays denied.
-            if (prior.settledTurn !== undefined && prior.settledTurn === entry.turn)
-                return undefined;
-            // A still-usable, unrecorded reply is amended in a checkpoint, not re-asked;
-            // a reply that skipped this question records no choice, so one fresh ask is
-            // the remedy for the unanswered id.
-            const recorded = observation !== undefined &&
-                askQuestionIdsForCall(agent, prior.askCallId).some((id) => checkpointCoversAnswer(agent, workspace, prior.askCallId, id, observation.index));
+            // A reply that skipped this question records no choice, so one fresh ask is
+            // the remedy for the unanswered id even while the original entry is open.
             const skipped = (() => {
                 const outcome = askOutcomeFor(agent, prior.askCallId);
                 if (outcome?.kind !== 'answers')
@@ -1301,6 +1304,19 @@ function reserveDecisionGuard(ctx, agent, workspace, goalId, entry) {
                     .map((answer) => answer.id));
                 return askQuestionIdsForCall(agent, prior.askCallId).some((id) => !answered.has(id));
             })();
+            if (prior.phase !== 'outcome' || prior.answerable === true) {
+                if (!journalFinal && !skipped)
+                    return undefined;
+                prior.phase = 'outcome';
+                prior.answerable = false;
+            }
+            // One whose answer settled in the current turn stays denied.
+            if (prior.settledTurn !== undefined && prior.settledTurn === entry.turn)
+                return undefined;
+            // A still-usable, unrecorded reply is amended in a checkpoint, not re-asked;
+            // a skipped question records no choice, so its exact hold may be re-asked.
+            const recorded = observation !== undefined &&
+                askQuestionIdsForCall(agent, prior.askCallId).some((id) => checkpointCoversAnswer(agent, workspace, prior.askCallId, id, observation.index));
             if (!recorded && !journalFinal && !skipped)
                 return undefined;
             reaskPrior = prior.askCallId;
@@ -2155,10 +2171,14 @@ function installBlockReview(ctx, config) {
                 return denyWith('The decision ledger is full of outstanding decisions; no reservation was evicted. Resolve or abandon an outstanding decision before asking another.', 'GOAL_DECISION_LEDGER_FULL', 'goal-question-review');
             }
             const askTurn = openTurnNumber(agent);
+            const askedQuestionIds = typeof exec.arguments === 'string'
+                ? askQuestionIds(exec.arguments)
+                : askQuestionIds(JSON.stringify(exec.arguments));
             const reserved = reserveDecisionGuard(ctx, agent, reviewWorkspace, goal.id, {
                 key,
                 decisionDigest,
                 askCallId: String(exec.callId),
+                ...(askedQuestionIds === undefined ? {} : { questionIds: askedQuestionIds }),
                 ...(bottleneckId === undefined ? {} : { bottleneckId }),
                 ...(askTurn === undefined ? {} : { turn: askTurn }),
             });
@@ -3078,6 +3098,10 @@ function verifiedCheckpointReceipt(agent, workspace, callId, turn) {
         ...(decisionKeys === undefined ? {} : { decisionKeys }),
         ...(epoch === undefined ? {} : { epoch }),
         turn,
+        // The record version is not in the digest; the confirmed result text binds
+        // the supported old format, so an edited v2 record cannot claim the v1
+        // receipt-only exception.
+        legacy: record.version === 1 && !/\bFormat 2\b/u.test(resultText),
     };
 }
 /**
@@ -3518,8 +3542,15 @@ function latestCheckpointPlan(agent, settledTurn, workspace, epoch, exactTurn = 
             continue;
         pending.delete(callId);
         // A refused call proves no plan; only a successful one may withhold or resume.
-        if (event.data.message.isError !== true)
+        if (event.data.message.isError !== true) {
+            // A decision-less plan whose final rename failed still returns a non-error
+            // result; its record did not land and must not replace the last plan.
+            const text = toolResultText(event);
+            if (/could not write its (?:local|final) record|No decision digest: the record did not land/u.test(text)) {
+                continue;
+            }
             last = call;
+        }
     }
     if (last === undefined)
         return undefined;
@@ -3559,7 +3590,7 @@ function latestCheckpointPlan(agent, settledTurn, workspace, epoch, exactTurn = 
                 : { bottleneckAction: input.bottleneck.action, bottleneckId: input.bottleneck.id }),
             ...(decisions.length === 0 ? {} : { decisions }),
             ...(decisionKeys.length === 0 ? {} : { decisionKeys }),
-            ...(receipt !== undefined && receipt.record.version === 1 ? { legacy: true } : {}),
+            ...(receipt !== undefined && receipt.legacy ? { legacy: true } : {}),
             recordedAt: last.time,
         };
     }
@@ -5971,7 +6002,10 @@ function readAcceptedAmendmentJournal(workspace, sessionId) {
             !Number.isSafeInteger(rawEntry.turn) ||
             typeof rawEntry.callSeq !== 'number' ||
             !Number.isSafeInteger(rawEntry.callSeq) ||
-            rawEntry.callSeq < 0) {
+            rawEntry.callSeq < 0 ||
+            // The accepted answer must precede the checkpoint call that recorded it;
+            // a later sequence is a contradiction, not a valid acceptance.
+            rawEntry.answerSeq >= rawEntry.callSeq) {
             return { status: 'invalid', entries: [] };
         }
         entries.push({
@@ -6100,9 +6134,15 @@ function acceptedAmendmentFor(agent, workspace, sessionId, askCallId, questionId
     // the writer refuses a replay until the journal recovers.
     if (entries === undefined)
         return false;
+    const observed = observedAnswerFor(agent, askCallId);
     return entries.some((entry) => entry.askCallId === askCallId &&
         entry.questionKey === questionKey &&
         (answerSeq === undefined || entry.answerSeq === answerSeq) &&
+        // The observed answer at that sequence must carry the journal's digest; a
+        // sequence that advanced while the digest stayed behind is a contradiction.
+        (observed === undefined ||
+            observed.seq !== entry.answerSeq ||
+            observed.digest === entry.answerDigest) &&
         (beforeSeq === undefined || entry.callSeq < beforeSeq) &&
         entry.turn < beforeTurn &&
         checkpointCallSucceeded(agent, entry.callSeq));
@@ -7175,12 +7215,30 @@ function installCheckpointTool(ctx, stateFor, config, effectiveDefaultOnPending)
                     }
                 }
             }
+            // An answer that arrives after the last pre-publish check but before the
+            // result must not leave a published record for the earlier choice.
+            if (published) {
+                for (const [askCallId, captured] of acceptedAnswers) {
+                    const current = observedAnswerFor(agent, askCallId);
+                    if (current === undefined ||
+                        current.seq !== captured.seq ||
+                        current.digest !== captured.digest) {
+                        try {
+                            await unlink(path);
+                        }
+                        catch {
+                            // The record was already absent.
+                        }
+                        throw new Error(`work_checkpoint ${id} was answered again during its final publish at ${display}; no decision was recorded, retry the checkpoint with the new answer`);
+                    }
+                }
+            }
             const bottleneck = input.bottleneck === undefined
                 ? 'none'
                 : `${storedText(input.bottleneck.id, workspace, MAX_CHECKPOINT_PATH_CHARS)} (${input.bottleneck.action})`;
             const decision = `${input.outcome}; ${storedPlan.length} lanes, ${remaining.length} remaining; ${parallelComputed ? 'parallel' : 'serial'}; bottleneck: ${bottleneck}; decisions: ${decisionRecord.length}; next: ${storedText(nextText, workspace, MAX_CHECKPOINT_NEXT_CHARS)}${blockedLanes.size === 0 ? '' : `; marked blocked: ${[...blockedLanes].join(', ')}`}`;
             const identity = published
-                ? `Decision digest ${digest}; call ${callId}.`
+                ? `Decision digest ${digest}; call ${callId}. Format 2.`
                 : 'No decision digest: the record did not land.';
             const text = published
                 ? `${identity} Work checkpoint ${id} recorded at ${display}. ${decision}`
@@ -8241,8 +8299,22 @@ export function apply(ctx, config) {
                 return 'ok';
             try {
                 const live = agent;
-                const status = amendmentJournalStatus(stateWorkspaceFor(ctx, live), live.session.id);
-                return status === 'ok' ? 'ok' : status === 'missing' ? 'missing' : 'unreadable';
+                const journal = readAcceptedAmendmentJournal(stateWorkspaceFor(ctx, live), live.session.id);
+                if (journal.status === 'missing')
+                    return 'missing';
+                if (journal.status === 'invalid')
+                    return 'unreadable';
+                // A row whose sequence matches the current answer but whose digest is an
+                // older answer's is a contradiction; the journal cannot authenticate it.
+                for (const entry of journal.entries) {
+                    const observed = observedAnswerFor(live, entry.askCallId);
+                    if (observed !== undefined &&
+                        observed.seq === entry.answerSeq &&
+                        observed.digest !== entry.answerDigest) {
+                        return 'unreadable';
+                    }
+                }
+                return 'ok';
             }
             catch {
                 return 'unreadable';
@@ -10775,7 +10847,7 @@ export function apply(ctx, config) {
             const covers = (checkpoint) => {
                 const decisions = receiptDecisionsFor(checkpoint.receipt, epoch);
                 const keys = receiptDecisionKeysFor(checkpoint.receipt, epoch);
-                const legacyReceipt = checkpoint.receipt.record.version === 1;
+                const legacyReceipt = checkpoint.receipt.legacy;
                 return decisions.some((decision, position) => {
                     const key = keys[position];
                     // The stored identity is clipped and redacted; the fixed-length key is
