@@ -67,10 +67,12 @@ The Hindsight phase, after the profile phase:
 1. verifies the DeepSeek key against `https://api.deepseek.com/models` and refuses a rejected key
    before changing anything;
 2. asks for the durable export directory (an empty folder, a new path, or an existing Git
-   repository) and an optional private Git remote, verifies push access with a `git push --dry-run`,
-   and writes the ACL-restricted `%USERPROFILE%\.dsh\hindsight-export.json`; an empty remote keeps
-   the export local, a non-empty plain directory is refused instead of being committed by accident,
-   and a failed push check refuses the setup;
+   repository) and an optional private Git remote only while no machine-local configuration exists;
+   a configured machine reuses `%USERPROFILE%\.dsh\hindsight-export.json` silently, and
+   `-ExportDir`/`-ExportRemote` override it; the phase verifies push access with a
+   `git push --dry-run` and writes the ACL-restricted file; an empty remote keeps the export local,
+   a non-empty plain directory is refused instead of being committed by accident, and a failed push
+   check refuses the setup;
 3. installs the pinned `hindsight-embed==1.1.0` tool with its `hindsight-api==1.1.0` runtime when
    they are missing or at another version, capping `httpx2<2.17` until the API passes a timeout
    type openai 3.61 accepts (2.17 rejects the `httpx.Timeout` the API builds);

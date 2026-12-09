@@ -1422,7 +1422,8 @@ function Resolve-ExportDirectory([string]$CurrentDirectory) {
     return Resolve-ExportPath $ExportDir
   }
   $default = if (-not [string]::IsNullOrWhiteSpace($CurrentDirectory)) { $CurrentDirectory } else { Join-Path $env:USERPROFILE 'hindsight-export' }
-  if (-not [Environment]::UserInteractive) {
+  # A saved configuration is used as it is; only the first setup asks.
+  if (-not [string]::IsNullOrWhiteSpace($CurrentDirectory) -or -not [Environment]::UserInteractive) {
     return Resolve-ExportPath $default
   }
   $answer = Read-Host ("Durable Hindsight export directory (local folder or Git repository) [{0}]" -f $default)
@@ -1520,7 +1521,7 @@ function Resolve-ExportRemoteAnswer([string]$Proposed, [string]$Answer) {
   return $trimmed
 }
 
-function Resolve-ExportRemote([string]$CurrentRemote, [string]$RepoOrigin) {
+function Resolve-ExportRemote([string]$CurrentRemote, [string]$RepoOrigin, [switch]$Configured) {
   if (-not [string]::IsNullOrWhiteSpace($ExportRemote)) {
     if ($ExportRemote.Trim() -eq '-') {
       return ''
@@ -1528,7 +1529,7 @@ function Resolve-ExportRemote([string]$CurrentRemote, [string]$RepoOrigin) {
     return $ExportRemote.Trim()
   }
   $proposed = if (-not [string]::IsNullOrWhiteSpace($CurrentRemote)) { $CurrentRemote } elseif (-not [string]::IsNullOrWhiteSpace($RepoOrigin)) { $RepoOrigin } else { '' }
-  if (-not [Environment]::UserInteractive) {
+  if ($Configured -or -not [Environment]::UserInteractive) {
     return $proposed
   }
   if ([string]::IsNullOrWhiteSpace($proposed)) {
@@ -2092,6 +2093,17 @@ function Invoke-HindsightSelfTest {
     }
   }
   Write-Ok 'Export remote prompt self-test passed'
+  $savedDirProbe = Join-Path $env:TEMP 'hindsight-export-reused-dir'
+  if ((Resolve-ExportDirectory $savedDirProbe) -ne [System.IO.Path]::GetFullPath($savedDirProbe)) {
+    throw 'Export directory reuse self-test failed.'
+  }
+  if ((Resolve-ExportRemote 'https://git.example.invalid/saved.git' 'https://git.example.invalid/origin.git' -Configured) -ne 'https://git.example.invalid/saved.git') {
+    throw 'Export remote reuse self-test failed.'
+  }
+  if ((Resolve-ExportRemote '' 'https://git.example.invalid/origin.git' -Configured) -ne 'https://git.example.invalid/origin.git') {
+    throw 'Export remote origin fallback self-test failed.'
+  }
+  Write-Ok 'Export configuration reuse self-test passed'
   $toolProbe = Join-Path $env:TEMP ('hindsight-tool-' + [guid]::NewGuid().ToString('N'))
   $binProbe = Join-Path $env:TEMP ('hindsight-bin-' + [guid]::NewGuid().ToString('N'))
   $userBinProbe = Join-Path $env:TEMP ('hindsight-userbin-' + [guid]::NewGuid().ToString('N'))
@@ -2228,10 +2240,11 @@ function Invoke-HindsightSetup {
     $configureExport = [Environment]::UserInteractive -or -not [string]::IsNullOrWhiteSpace($ExportDir) -or -not [string]::IsNullOrWhiteSpace($ExportRemote) -or (Test-Path -LiteralPath $ExportConfigPath)
     if ($configureExport) {
       Write-Step 'Configuring the durable memory export'
+      $configuredExport = -not [string]::IsNullOrWhiteSpace([string]$exportConfig['dir'])
       $exportDirectory = Resolve-ExportDirectory ([string]$exportConfig['dir'])
       $null = Assert-ExportDirectory $exportDirectory
       $repoOrigin = Get-ExportRepoOrigin $exportDirectory
-      $exportRemote = Resolve-ExportRemote ([string]$exportConfig['remote']) $repoOrigin
+      $exportRemote = Resolve-ExportRemote ([string]$exportConfig['remote']) $repoOrigin -Configured:$configuredExport
       if (-not [string]::IsNullOrWhiteSpace($exportRemote)) {
         if (-not (Test-ExportRemoteUrl $exportRemote)) {
           throw "The export remote is not a supported Git URL: $(Hide-RemoteSecret $exportRemote). Use https://, ssh://, git@host:path, or file://."
