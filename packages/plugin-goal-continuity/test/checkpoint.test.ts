@@ -351,7 +351,7 @@ describe('work checkpoint record', () => {
     expect(harness.recordPath()).toBe(
       join(harness.workspace, '.dsh', 'work-checkpoints', sessionKey, '1.json'),
     )
-    expect(await harness.recordNames()).toEqual(['1.json'])
+    expect(await harness.recordNames()).toEqual(['1.json', '1.json.rollback'])
   })
 
   it('bounds every free-text field', async () => {
@@ -445,7 +445,7 @@ describe('work checkpoint record', () => {
     expect(record.derivedRemaining).toEqual(['edit'])
     expect(record.checkpoint).toBe(id)
     // The merged host keeps one record per turn; the replacement is intentional.
-    expect(await harness.recordNames()).toEqual(['1.json'])
+    expect(await harness.recordNames()).toEqual(['1.json', '1.json.rollback'])
   })
 
   it('reads a legacy v1 record and writes v2 on the next checkpoint', async () => {

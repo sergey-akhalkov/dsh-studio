@@ -96,6 +96,11 @@ The `work_checkpoint` tool SHALL merge a trusted host assumption for a pending a
 - **WHEN** the rollback restore itself fails
 - **THEN** the predecessor stays in the rollback copy, the rejected plan is not treated as confirmed, and the next call recovers the predecessor before publishing; the close holds meanwhile
 
+#### Scenario: An answer during the publish cleanup fails the call
+
+- **WHEN** the owner changes the answer while the successful publish is deleting its rollback copy
+- **THEN** the checkpoint fails with the retry remedy and the previous confirmed record is restored (or the rollback copy is kept)
+
 #### Scenario: A restored older journal copy cannot replay
 
 - **WHEN** a byte-perfect older `amendments.json` is restored after an accepted answer was confirmed

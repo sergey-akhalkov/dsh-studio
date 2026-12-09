@@ -1658,11 +1658,30 @@ export function readCheckpointRecord(workspace, checkpointPath) {
         return undefined;
     }
 }
+/** True when a receipt exists but cannot be read; an absent receipt is not unreadable. */
+export function checkpointReceiptUnreadable(workspace, checkpointPath) {
+    try {
+        const raw = readFileSync(join(workspace, checkpointPath), 'utf8');
+        JSON.parse(raw);
+        return false;
+    }
+    catch (error) {
+        return error.code !== 'ENOENT';
+    }
+}
 /** The owned checkpoint remedy/age issue for a close, when a record exists. */
 export function checkpointGateIssue(workspace, checkpointPath, observations, bottleneckAge, options = {}) {
     const record = readCheckpointRecord(workspace, checkpointPath);
-    if (record === undefined)
+    if (record === undefined) {
+        // A previously confirmed receipt that exists but cannot be read is not an
+        // absent one: the close must refuse instead of counting an unverifiable plan.
+        if (checkpointReceiptUnreadable(workspace, checkpointPath)) {
+            return {
+                text: `the previously confirmed receipt "${checkpointPath}" is unreadable; restore it before the close`,
+            };
+        }
         return undefined;
+    }
     const checkpoint = typeof record.checkpoint === 'string'
         ? record.checkpoint
         : '';

@@ -33,6 +33,7 @@ const io = vi.hoisted(() => ({
   restoreBusy: 0,
   duringStagedCheckpoint: undefined as (() => void) | undefined,
   duringFinalRename: undefined as (() => void) | undefined,
+  duringCleanup: undefined as (() => void) | undefined,
 }))
 
 vi.mock('node:fs', async (importOriginal) => {
@@ -106,7 +107,18 @@ vi.mock('node:fs/promises', async (importOriginal) => {
     }
     return (actual.writeFile as unknown as (...values: unknown[]) => unknown)(path, data, ...rest)
   }) as unknown as typeof actual.writeFile
-  return { ...actual, rename: guarded, writeFile: guardedWriteFile }
+  const guardedUnlink = (async (path: unknown) => {
+    if (
+      io.duringCleanup !== undefined &&
+      String(path).replaceAll('\\\\', '/').endsWith('.rollback')
+    ) {
+      const hook = io.duringCleanup
+      io.duringCleanup = undefined
+      hook()
+    }
+    return (actual.unlink as unknown as (...values: unknown[]) => unknown)(path)
+  }) as unknown as typeof actual.unlink
+  return { ...actual, rename: guarded, writeFile: guardedWriteFile, unlink: guardedUnlink }
 })
 
 afterEach(() => {
@@ -981,7 +993,7 @@ describe('decision evidence integrity', () => {
     io.recordReadEio = true
     await expect(
       harness.executeCheckpoint(planWith([decision(callId)]), { turn: 1 }),
-    ).rejects.toThrow(/could not read the previous record/u)
+    ).rejects.toThrow(/could not (read the previous|recover a previous)/u)
     io.recordReadEio = false
     expect(readFileSync(recordPath, 'utf8')).toBe(previous)
   })
@@ -1024,7 +1036,40 @@ describe('decision evidence integrity', () => {
     // The next call recovers the predecessor before its own publish.
     const retry = await harness.executeCheckpoint(planWith([]), { turn: 1 })
     expect(retry.text).toContain('decisions: 0')
-    expect(existsSync(rollbackPath)).toBe(false)
+    // The copy stays until the next call's confirmed-scan cleanup.
+    expect(existsSync(rollbackPath)).toBe(true)
+  })
+
+  it('restores the confirmed journal when the final rename fails', async () => {
+    const { harness, goal, callId } = await openAnswer()
+    turnStart(harness, 2)
+    goalMessage(harness, goal, 2)
+    const accepted = await harness.executeCheckpoint(planWith([decision(callId)]), { turn: 2 })
+    expect(accepted.text).toContain('decisions: 1')
+    // B answers the same question; the publish fails after the journal write.
+    lateAnswer(
+      harness,
+      callId,
+      JSON.stringify({ answers: [{ id: DECISION_ID, selected: ['Use the session context'] }] }),
+    )
+    const bDecision = {
+      id: DECISION_ID,
+      askCallId: callId,
+      kind: 'answered',
+      option: 'Use the session context',
+    }
+    io.renameBusy = 1
+    await expect(harness.executeCheckpoint(planWith([bDecision]), { turn: 2 })).rejects.toThrow(
+      /final record/u,
+    )
+    io.renameBusy = 0
+    const status = harness.ctx.get('goalContinuityStatus') as
+      | { amendmentJournalStateFor?: (agent: unknown) => unknown }
+      | undefined
+    // The confirmed A journal is back, not the unconfirmed B row.
+    expect(status?.amendmentJournalStateFor?.(harness.agent)).toBe('ok')
+    const retry = await harness.executeCheckpoint(planWith([bDecision]), { turn: 2 })
+    expect(retry.text).toContain('decisions: 1')
   })
 
   it('clears a skipped batch question after its confirmed re-ask', async () => {

@@ -8790,7 +8790,24 @@ export function apply(ctx, config = {}) {
                 return {
                     ...(checkpointOrder === undefined ? {} : { checkpointOrder }),
                     ...(lastDirectMessageSeq === undefined ? {} : { lastDirectMessageSeq }),
-                    ...(pendingAskCalls.size === 0 ? {} : { pendingAsks: [...pendingAskCalls] }),
+                    ...(pendingAskCalls.size === 0
+                        ? {}
+                        : (() => {
+                            // Only a pending ask the supervisor still holds blocks the
+                            // close; an active assumed decision releases its questions.
+                            const held = [...pendingAskCalls].filter((callId) => {
+                                try {
+                                    const raw = continuity?.heldQuestionIdsFor?.(payload.agent, callId);
+                                    if (!Array.isArray(raw))
+                                        return true;
+                                    return raw.length > 0;
+                                }
+                                catch {
+                                    return true;
+                                }
+                            });
+                            return held.length === 0 ? {} : { pendingAsks: held };
+                        })()),
                     replies: replies
                         .map((reply) => {
                         // The supervisor's own per-question hold is the authority: a

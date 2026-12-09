@@ -84,7 +84,7 @@ describe('goal rounds', () => {
     await harness.turnStopping()
     // One checkpoint for the round: the close is allowed and no second request fires.
     expect(harness.steers).toHaveLength(1)
-    expect(await harness.recordNames()).toEqual(['1.json'])
+    expect(await harness.recordNames()).toEqual(['1.json', '1.json.rollback'])
     // The checkpoint never blocked, paused, completed, or resumed the goal.
     expect(harness.goalCalls).toEqual([])
   })
@@ -122,7 +122,7 @@ describe('goal rounds', () => {
     await harness.turnStopping(2)
     expect(harness.steers).toHaveLength(1)
     expect(harness.goalCalls).toEqual([])
-    expect(await harness.recordNames()).toEqual(['1.json'])
+    expect(await harness.recordNames()).toEqual(['1.json', '1.json.rollback'])
   })
 
   it('still runs the block review when the same turn proposes a block', async () => {
