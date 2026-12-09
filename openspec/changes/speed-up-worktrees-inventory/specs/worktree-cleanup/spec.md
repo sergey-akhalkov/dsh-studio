@@ -138,6 +138,18 @@ repository, so the same pathname in another repository neither serves nor retire
 - **WHEN** the walk-bounds version changes while a size walk is running
 - **THEN** that walk's result is not stored or served
 
+#### Scenario: Prunable first seen by the deep read
+
+- **WHEN** a nested path first becomes `prunable` in the deep read and Git later drops the registration,
+  with no size request in between
+- **THEN** the record keeps the path and the next walk opens no directory there
+
+#### Scenario: Deep read over a live nested checkout or an absent path
+
+- **WHEN** an exclusion names another repository's currently registered nested checkout, or a path that
+  no longer exists on disk
+- **THEN** it does not withhold the containing tree's deep facts
+
 #### Scenario: Stale neighbor display read lands during a request
 
 - **WHEN** another repository's display read started before its nested tree moved away, and it completes
