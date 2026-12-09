@@ -1337,7 +1337,14 @@ function main(): number {
             '-NoDesktopShortcut',
             '-NoHindsight',
           ])
-          expectRefused(result, legacyCase.fragments, legacyCase.label)
+          const refusal = expectRefused(result, legacyCase.fragments, legacyCase.label)
+          // The Desktop CLI is not always on PATH, so the printed removal must
+          // carry the resolved CLI path and stay runnable as-is.
+          if (!refusal.includes(`& '${fixture.stub}'`)) {
+            throw new Error(
+              `${legacyCase.label}: the refusal does not name the resolved CLI path\n${refusal.trim()}`,
+            )
+          }
           assertRefusalLeftProfileAlone(
             fixture.caseHome,
             fixture.caseProfile,

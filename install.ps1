@@ -2392,7 +2392,9 @@ try {
   $legacyBundles = @(Get-LegacySetupBundles $manifest)
   if ($legacyBundles.Count -gt 0) {
     $names = $legacyBundles -join ', '
-    $removals = @($legacyBundles | ForEach-Object { "dsh plugin --profile $Profile remove $_" }) -join '; '
+    # The Desktop CLI is not always on PATH: print the resolved path so the
+    # removal command pastes and runs as-is.
+    $removals = @($legacyBundles | ForEach-Object { "& '$DshCli' plugin --profile $Profile remove $_" }) -join '; '
     throw "Refusing the legacy dsh-setup profile ($names). This installer does not migrate the legacy identity and changed no file. Remove each legacy bundle first: $removals. Then rerun: $(Get-InstallerRerunCommand). Install either the full $SetupPackage or the matching @dsh-studio/plugin-* bundle, never both."
   }
   if ($Profile -eq 'desktop' -and -not $DryRun -and (Test-HarnessHosted)) {

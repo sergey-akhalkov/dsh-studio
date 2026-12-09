@@ -344,8 +344,10 @@ Harness for every profile-writing step and run the installer from an external Po
    ```
 
    Both runs stop before the plan or any profile write, name every legacy bundle, and print the
-   matching `dsh plugin --profile desktop remove …` commands. A mixed profile that already selects
-   `@dsh-studio/setup` is refused the same way: legacy detection takes precedence.
+   matching removal commands with the resolved CLI path
+   (`& '<dsh.cmd>' plugin --profile desktop remove …`), so they run even when `dsh` is not on `PATH`.
+   A mixed profile that already selects `@dsh-studio/setup` is refused the same way: legacy detection
+   takes precedence.
 
 3. **Rehearse on a throwaway copy.** Keep this work in one PowerShell window so the earlier variables
    stay in scope. Copy the same profile into a temporary Harness home as a profile named
