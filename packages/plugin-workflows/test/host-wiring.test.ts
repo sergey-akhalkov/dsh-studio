@@ -1545,6 +1545,7 @@ describe('retro fresh checkpoint', () => {
       ownCheckpoint: 'none' | 'empty' | 'unsigned' | 'stale-digest' | 'matched',
       later = false,
       journalUnreadable = false,
+      askSecond = false,
     ): Promise<string> => {
       const workspace = await tempWorkspace()
       const host = fakeHost(workspace, {
@@ -1596,7 +1597,20 @@ describe('retro fresh checkpoint', () => {
       })
       const events: Array<Record<string, unknown>> = [
         { type: 'turn/start', data: { turn: 1 } },
-        { type: 'tool/call', data: { name: 'ask_user_question', callId: 'ask-old' } },
+        {
+          type: 'tool/call',
+          data: {
+            name: 'ask_user_question',
+            callId: 'ask-old',
+            ...(askSecond
+              ? {
+                  arguments: JSON.stringify({
+                    questions: [{ id: 'old' }, { id: 'second' }],
+                  }),
+                }
+              : {}),
+          },
+        },
         answer('old', 'a'),
         ...(ownCheckpoint === 'none'
           ? []
@@ -1781,7 +1795,10 @@ describe('retro fresh checkpoint', () => {
     expect(await run('matched')).not.toContain('authenticated amendment')
     // A later answer to the same call is not settled by the earlier write.
     expect(await run('matched', true)).toContain('authenticated amendment')
-    // An unreadable acceptance journal keeps the historical answer open too.    expect(await run('matched', false, true)).toContain('journal cannot be read')
+    // An unreadable acceptance journal keeps the historical answer open too.
+    expect(await run('matched', false, true)).toContain('journal cannot be read')
+    // A reply to only one of the ask's two questions does not close the set.
+    expect(await run('matched', false, false, true)).toContain('authenticated amendment')
   })
 
   it('does not re-demand an amendment a verified later turn accepted', async () => {

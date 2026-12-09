@@ -86,9 +86,11 @@ this change.
   release the lane on its own. A saved receipt settles a reply only when the checkpoint's write
   order follows that reply's event; an earlier write cannot settle a later answer. The owner-resume
   acknowledgment covers only the questions whose reply carried a selection or custom text, so a
-  skipped sibling keeps its hold. A damaged journal row or a non-array `entries` field makes the
-  whole journal unreadable, never partially readable. A review or acceptance journal that exists but
-  cannot be read is
+  skipped sibling keeps its hold. The close reads the full question set from the sent ask, so a
+  reply that skips a sibling keeps it open; a revoked answer whose question the last plan no longer
+  names does not re-demand an amendment. A damaged journal row or a non-array `entries` field makes
+  the whole journal unreadable, never partially readable. A review or acceptance journal that exists
+  but cannot be read is
   never treated as absent: the hold stays and the close refuses until the record is readable, and
   the close carries the journal's read state separately from absence so a saved answered decision
   cannot lift the hold while the accepted-amendment evidence is unreadable. The supervisor and the
@@ -104,7 +106,9 @@ this change.
   exists; a live process amends instead. The reply may be the immediate
   `tool/result` answer or a later `user-question-reply`. A re-ask that needs a fresh human answer is
   not eligible for automatic assumption: a `pending` result keeps the withholding until the human
-  reply. The settled Telegram question path (`commitSettlement`) cannot accept a reply, so this is
+  reply. A fresh ask for a skipped batch question links to the original call that owns that
+  question; the confirmed answer clears only that question's hold. The settled Telegram question
+  path (`commitSettlement`) cannot accept a reply, so this is
   the supported way to obtain a fresh answer after the turn boundary.
 - **Pre-goal answered exception.** A genuine answered decision recorded before the first goal carries
   no epoch and is accepted for that first turn; it is not carried into the adopted goal's epoch. An
