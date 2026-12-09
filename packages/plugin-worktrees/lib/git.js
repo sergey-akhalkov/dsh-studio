@@ -399,11 +399,22 @@ async function gitlinkPathState(cwd, path) {
     }
 }
 async function canonical(path) {
-    try {
-        return await realpath(path);
-    }
-    catch {
-        return resolve(path);
+    // A vanished path keeps its canonical ancestry: a short (8.3) name and its
+    // long form must still compare equal after the leaf is gone.
+    let current = resolve(path);
+    const missing = [];
+    for (;;) {
+        try {
+            const real = await realpath(current);
+            return missing.length === 0 ? real : join(real, ...missing.reverse());
+        }
+        catch {
+            const parent = dirname(current);
+            if (parent === current)
+                return resolve(path);
+            missing.push(basename(current));
+            current = parent;
+        }
     }
 }
 /**
@@ -1853,8 +1864,13 @@ export async function readRepository(workspace, options = {}) {
     const listed = await listCheckouts(workspace, options);
     const checkouts = listed.filter((entry) => entry.prunable === undefined);
     const prunable = listed.filter((entry) => entry.prunable !== undefined);
-    const vanished = resolved.excludeWalkPaths.filter((path) => !listed.some((entry) => samePath(entry.path, path)));
-    const excludeWalkPaths = [...prunable.map((entry) => entry.path), ...vanished];
+    // A caller may name a path in its short (8.3) form while Git reports the long
+    // one; every exclusion is compared in its canonical form, or the walk it
+    // guards would happen anyway.
+    const excluded = await Promise.all(resolved.excludeWalkPaths.map((path) => canonical(path)));
+    const listedPaths = excluded.length === 0 ? [] : await Promise.all(listed.map((entry) => canonical(entry.path)));
+    const vanished = excluded.filter((path) => !listedPaths.some((entry) => samePath(entry, path)));
+    const excludeWalkPaths = await Promise.all([...prunable.map((entry) => entry.path), ...vanished].map((path) => canonical(path)));
     const identity = await resolveRepositoryIdentity(workspace, options, checkouts);
     // The caller's proved identity gates the walk: a replacement registered
     // between the caller's check and this listing is refused before any read.
@@ -1878,8 +1894,10 @@ export async function readRepository(workspace, options = {}) {
             let expired = false;
             // A prunable registration or a vanished snapshot path nested inside this
             // checkout means its subtree may now hold an unrelated directory: no git
-            // or filesystem read may run here, and the row keeps no deep claim.
-            if (excludeWalkPaths.some((path) => isInside(checkout.path, path))) {
+            // or filesystem read may run here, and the row keeps no deep claim. Both
+            // sides are canonical: a caller's alias names the same subtree.
+            const own = excludeWalkPaths.length === 0 ? undefined : await canonical(checkout.path);
+            if (own !== undefined && excludeWalkPaths.some((path) => isInside(own, path))) {
                 facts[index] = incompleteWorktreeFacts(checkout, 'a registration whose path is no longer a working tree is nested inside this checkout', false);
                 continue;
             }

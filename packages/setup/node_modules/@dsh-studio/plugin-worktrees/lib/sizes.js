@@ -1,6 +1,6 @@
 import { lstat, opendir } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
-import { samePath } from './git.js';
+import { canonicalPath, samePath } from './git.js';
 /** Defaults for one scan and the cache lifetime. */
 export const DEFAULT_MAX_SIZE_FILES = 20_000;
 export const DEFAULT_MAX_SIZE_ELAPSED_MS = 5_000;
@@ -40,7 +40,7 @@ export async function measureCheckout(options) {
     const started = now();
     const maxFiles = options.maxFiles ?? DEFAULT_MAX_SIZE_FILES;
     const maxElapsedMs = options.maxElapsedMs ?? DEFAULT_MAX_SIZE_ELAPSED_MS;
-    const excludedRoots = options.excludeRoots ?? [];
+    const excludedRoots = await Promise.all((options.excludeRoots ?? []).map((path) => canonicalPath(path)));
     const failed = (reason) => ({
         bytes: null,
         measuredAt: now(),
@@ -66,7 +66,12 @@ export async function measureCheckout(options) {
     if (rootBig === undefined)
         return failed('the checkout root could not be inspected');
     const pending = [
-        { path: options.root, dev: rootBig.dev, ino: rootBig.ino },
+        {
+            path: options.root,
+            compare: await canonicalPath(options.root),
+            dev: rootBig.dev,
+            ino: rootBig.ino,
+        },
     ];
     let files = 0;
     let bytes = 0;
@@ -123,17 +128,20 @@ export async function measureCheckout(options) {
                     break;
                 }
                 const absolute = join(current.path, entry.name);
+                // The walk keeps the caller's path form for I/O; the exclusion decisions
+                // compare canonical forms, or an alias (short 8.3, junction) misses.
+                const compare = join(current.compare, entry.name);
                 // Dirents for junctions may report both; the link check wins so a
                 // directory link is never descended into.
                 if (entry.isSymbolicLink())
                     continue;
                 if (entry.isDirectory()) {
-                    if (excluded(absolute, excludedRoots))
+                    if (excluded(compare, excludedRoots))
                         continue;
                     const childStats = await lstat(absolute, { bigint: true }).catch(() => undefined);
                     if (childStats === undefined || childStats.isSymbolicLink())
                         continue;
-                    pending.push({ path: absolute, dev: childStats.dev, ino: childStats.ino });
+                    pending.push({ path: absolute, compare, dev: childStats.dev, ino: childStats.ino });
                     continue;
                 }
                 if (!entry.isFile())

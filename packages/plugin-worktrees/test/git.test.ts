@@ -413,6 +413,31 @@ describe('read depth', () => {
     }
   })
 
+  it('keeps an aliased exclusion path out of the parent deep read', async ({ skip }) => {
+    const root = await newRepo()
+    await mkdir(join(root, 'nested'), { recursive: true })
+    const oldPath = join(root, 'nested', 'lane-alias')
+    git(root, ['worktree', 'add', '-q', '-b', 'lane-alias', oldPath])
+    const moved = join(root, '..', `${root.split(/[\\/]/u).pop() ?? 'repo'}-lane-alias-now`)
+    temporary.push(moved)
+    git(root, ['worktree', 'move', oldPath, moved])
+    await mkdir(oldPath, { recursive: true })
+    await writeFile(join(oldPath, 'ordinary.txt'), 'x'.repeat(512), 'utf8')
+    // The caller may name the vanished path through another path form (a short
+    // 8.3 name, a junction): the canonical target is what decides a skip.
+    const alias = join(root, '..', `${root.split(/[\\/]/u).pop() ?? 'repo'}-lane-alias-link`)
+    temporary.push(alias)
+    try {
+      await symlink(oldPath, alias, process.platform === 'win32' ? 'junction' : 'dir')
+    } catch {
+      skip()
+      return
+    }
+    const repository = await readRepository(root, { excludeWalkPaths: [alias] })
+    const parent = await rowAt(repository, root)
+    expect(parent?.deep).toBe(false)
+  })
+
   it('runs a display read wider than the full read default', async () => {
     const root = await newRepo()
     for (let index = 0; index < 10; index += 1) await laneFor(root, `display-wide-${index}`)

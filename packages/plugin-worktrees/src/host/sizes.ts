@@ -1,7 +1,7 @@
 import type { Dirent } from 'node:fs'
 import { lstat, opendir } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
-import { samePath } from './git.js'
+import { canonicalPath, samePath } from './git.js'
 
 /**
  * Bounded disk-usage measurement for linked checkouts.
@@ -74,7 +74,9 @@ export async function measureCheckout(options: SizeScanOptions): Promise<SizeMea
   const started = now()
   const maxFiles = options.maxFiles ?? DEFAULT_MAX_SIZE_FILES
   const maxElapsedMs = options.maxElapsedMs ?? DEFAULT_MAX_SIZE_ELAPSED_MS
-  const excludedRoots = options.excludeRoots ?? []
+  const excludedRoots = await Promise.all(
+    (options.excludeRoots ?? []).map((path) => canonicalPath(path)),
+  )
   const failed = (reason: string): SizeMeasurement => ({
     bytes: null,
     measuredAt: now(),
@@ -97,8 +99,13 @@ export async function measureCheckout(options: SizeScanOptions): Promise<SizeMea
   }
   const rootBig = await lstat(options.root, { bigint: true }).catch(() => undefined)
   if (rootBig === undefined) return failed('the checkout root could not be inspected')
-  const pending: Array<{ path: string; dev: bigint; ino: bigint }> = [
-    { path: options.root, dev: rootBig.dev, ino: rootBig.ino },
+  const pending: Array<{ path: string; compare: string; dev: bigint; ino: bigint }> = [
+    {
+      path: options.root,
+      compare: await canonicalPath(options.root),
+      dev: rootBig.dev,
+      ino: rootBig.ino,
+    },
   ]
   let files = 0
   let bytes = 0
@@ -108,7 +115,7 @@ export async function measureCheckout(options: SizeScanOptions): Promise<SizeMea
       stop = `the scan took longer than ${String(maxElapsedMs)} ms`
       break
     }
-    const current = pending.pop() as { path: string; dev: bigint; ino: bigint }
+    const current = pending.pop() as { path: string; compare: string; dev: bigint; ino: bigint }
     // A queued directory can be replaced between enumeration and opening; a
     // different object or a link is not the directory this scan queued.
     let currentStats: Awaited<ReturnType<typeof lstat>>
@@ -154,14 +161,17 @@ export async function measureCheckout(options: SizeScanOptions): Promise<SizeMea
           break
         }
         const absolute = join(current.path, entry.name)
+        // The walk keeps the caller's path form for I/O; the exclusion decisions
+        // compare canonical forms, or an alias (short 8.3, junction) misses.
+        const compare = join(current.compare, entry.name)
         // Dirents for junctions may report both; the link check wins so a
         // directory link is never descended into.
         if (entry.isSymbolicLink()) continue
         if (entry.isDirectory()) {
-          if (excluded(absolute, excludedRoots)) continue
+          if (excluded(compare, excludedRoots)) continue
           const childStats = await lstat(absolute, { bigint: true }).catch(() => undefined)
           if (childStats === undefined || childStats.isSymbolicLink()) continue
-          pending.push({ path: absolute, dev: childStats.dev, ino: childStats.ino })
+          pending.push({ path: absolute, compare, dev: childStats.dev, ino: childStats.ino })
           continue
         }
         if (!entry.isFile()) continue

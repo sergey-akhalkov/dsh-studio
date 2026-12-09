@@ -78,6 +78,24 @@ describe('bounded size scan', () => {
     expect(timed.reason).toContain('took longer than')
   })
 
+  it('stops at an excluded root named through another path form', async ({ skip }) => {
+    const containerRoot = await container('worktrees-sizes-')
+    const parent = join(containerRoot, 'parent')
+    const child = join(parent, 'nested', 'child')
+    await file(join(parent, 'parent.txt'), 100)
+    await file(join(child, 'child.txt'), 700)
+    const alias = join(containerRoot, 'child-alias')
+    try {
+      await symlink(child, alias, process.platform === 'win32' ? 'junction' : 'dir')
+    } catch {
+      skip()
+      return
+    }
+    const parentOnly = await measureCheckout({ root: parent, excludeRoots: [alias] })
+    expect(parentOnly.partial).toBe(false)
+    expect(parentOnly.bytes).toBe(100)
+  })
+
   it('stops a parent scan at another registered checkout root', async () => {
     const containerRoot = await container('worktrees-sizes-')
     const parent = join(containerRoot, 'parent')
