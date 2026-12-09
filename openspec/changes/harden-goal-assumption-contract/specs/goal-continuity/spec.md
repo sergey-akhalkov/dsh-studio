@@ -457,6 +457,11 @@ the close until an amended checkpoint.
 - **WHEN** a reply carries an empty selection for a sibling
 - **THEN** that sibling is not counted as answered, and its hold stays until a confirmed answer
 
+#### Scenario: A receipt of another answer gives no coverage
+
+- **WHEN** a confirmed receipt names the question but not the reply's observed answer sequence/digest
+- **THEN** the close treats the question as uncovered and holds, while a receipt naming exactly that pair settles only that question
+
 #### Scenario: A revoked answer with no live dependency closes
 
 - **WHEN** a direct message revokes an answer and the last plan no longer names its question

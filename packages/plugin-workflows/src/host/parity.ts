@@ -1129,6 +1129,7 @@ export interface CheckpointCloseRecord {
   readonly laneFingerprints?: unknown
   readonly decisions?: unknown
   readonly decisionKeys?: unknown
+  readonly journalDigest?: unknown
   readonly next?: unknown
   readonly bottleneckAge?: unknown
   readonly bottleneckChanged?: unknown
@@ -1238,6 +1239,9 @@ export function checkpointRecordDigest(record: CheckpointCloseRecord): string | 
         ...(epoch === undefined ? {} : { epoch }),
         ...(typeof record.next === 'string' ? { next: record.next } : {}),
         ...(Array.isArray(record.decisionKeys) ? { decisionKeys: record.decisionKeys } : {}),
+        ...(typeof record.journalDigest === 'string'
+          ? { journalDigest: record.journalDigest }
+          : {}),
       }),
     )
     .digest('hex')

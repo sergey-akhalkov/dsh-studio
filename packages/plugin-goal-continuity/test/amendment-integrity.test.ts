@@ -774,6 +774,40 @@ describe('decision evidence integrity', () => {
     expect(status?.amendmentCoversFor?.(harness.agent, 'ask-any', DECISION_ID)).toBe(false)
   })
 
+  it('refuses a replay after an older journal copy is restored', async () => {
+    const { harness, goal, callId } = await openAnswer()
+    const journalPath = join(
+      goalContinuityStateDirectory(harness.workspace, harness.session.id),
+      'amendments.json',
+    )
+    let older: string | undefined
+    try {
+      older = readFileSync(journalPath, 'utf8')
+    } catch {
+      older = undefined
+    }
+    turnStart(harness, 2)
+    goalMessage(harness, goal, 2)
+    const accepted = await harness.executeCheckpoint(planWith([decision(callId)]), { turn: 2 })
+    expect(accepted.text).toContain('decisions: 1')
+    await harness.executeCheckpoint(independentPlan(), { turn: 2 })
+    turnStart(harness, 3)
+    goalMessage(harness, goal, 3)
+    await expect(
+      harness.executeCheckpoint(planWith([decision(callId)]), { turn: 3 }),
+    ).rejects.toThrow(/already recorded/u)
+    // A byte-perfect older copy no longer matches the confirmed result marker.
+    if (older === undefined) rmSync(journalPath, { force: true })
+    else writeFileSync(journalPath, older, 'utf8')
+    const status = harness.ctx.get('goalContinuityStatus') as
+      | { amendmentJournalStateFor?: (agent: unknown) => unknown }
+      | undefined
+    expect(status?.amendmentJournalStateFor?.(harness.agent)).toBe('unreadable')
+    await expect(
+      harness.executeCheckpoint(planWith([decision(callId)]), { turn: 3 }),
+    ).rejects.toThrow(/journal|unreadable|retry/u)
+  })
+
   it('treats a journal row whose sequence contradicts the answer as unreadable', async () => {
     const { harness, goal, callId } = await openAnswer()
     turnStart(harness, 2)
