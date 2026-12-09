@@ -16,7 +16,7 @@ Refines lazy-dev rules; a direct user instruction outranks both.
 
 ## Claims are evidence or they are nothing
 - Scope claims to evidence; the workflow owns the review close, tools and records remain. A PASS proves only its scope: a skipped check or a stale trigger is not a fix. Run what the user runs and observe it, then leave nothing of yours running.
-- Check cost: a narrow check per commit; one full gate at a shared-code handoff, a plugin-only handoff keeps the narrow check, reused for verdict-only rounds and rerun after code or an asset changes; launch an expected overrun in the background once; while a timed-out handle runs, observe it and never relaunch; a configured command outranks, and its background result leaves the gate unmet until one foreground retry with enough timeout, else report the unmet gate.
+- Check cost: a narrow check per commit and handoff, one full gate per integration batch on its pinned revision, each reused for verdict-only rounds and rerun after code or an asset changes; launch an expected overrun in the background once; while a timed-out handle runs, observe it and never relaunch; a configured command outranks, and its background result leaves the gate unmet until one foreground retry with enough timeout, else report the unmet gate.
 - Instant progress: mark a task done (`- [ ]` → `- [x]`) the turn its behavior and check pass; never batch ticks. Name the commit and check in the reply.
 
 ## Recover instead of repeating
