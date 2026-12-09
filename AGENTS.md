@@ -125,9 +125,8 @@ the owner explicitly asks for local scope.
 
 Bump `enginesDsh` in `dsh.json`, `install.ps1`'s `$DshEngineRange`, every plugin's `engines.dsh`, and
 the client devDependencies together, then `pnpm gen`, `pnpm check`, and release. The range is the
-installer's only allowlist; CI derives its matrix at run time (range floor + runtime + newest
-published matching version), so a DSH update inside the range needs no `dsh.json`/`install.ps1`
-edit.
+installer's only allowlist; CI tests only the newest published version matching it (stable or rc;
+never an alpha prerelease), so a DSH update inside the range needs no `dsh.json`/`install.ps1` edit.
 
 ## 8. Release
 

@@ -15,9 +15,10 @@ is pinned to that commit. The release also publishes the one-command installer a
   write` are declared in the workflow).
 - The `github-pages` environment's deployment branch and tag rules allow tags matching `v*`. Without
   that rule the deploy step is rejected before it starts.
-- The release workflow tests the boundaries of the `enginesDsh` range at run time: the range floor,
-  the runtime, and the newest published DSH version satisfying the range. `scripts/ci-versions.ts`
-  resolves the matrix, so the workflow does not duplicate the range.
+- The release workflow tests the newest published DSH version satisfying the `enginesDsh` range at
+  run time, stable or rc. The range floor and the runtime add no matrix entry; a failed lookup fails
+  the versions job. `scripts/ci-versions.ts` resolves the matrix, so the workflow does not duplicate
+  the range.
 
 ## One set, one version
 

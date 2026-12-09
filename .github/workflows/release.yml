@@ -36,8 +36,8 @@ jobs:
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
-      # The matrix follows dsh.json -> enginesDsh at run time: the range floor,
-      # the runtime, and the newest published DSH version inside the range.
+      # The matrix follows dsh.json -> enginesDsh at run time: only the newest
+      # published DSH version inside the range (stable or rc; alpha never enters).
       - name: Resolve the DSH matrix from the engines range
         id: read
         run: |

@@ -444,9 +444,10 @@ Update all of these together:
 5. Run `pnpm gen`, `pnpm check`, and the full validation; release a new set version.
    Never patch or reuse an already-published tag.
 
-The CI matrix follows `dsh.json` -> `enginesDsh` at run time: `scripts/ci-versions.ts` resolves the
-range floor, the runtime, and the newest published DSH version satisfying the range. A DSH update
-inside the range needs no workflow edit. A release that drops a shipped optional bundle while some
+The CI matrix follows `dsh.json` -> `enginesDsh` at run time: `scripts/ci-versions.ts` selects only
+the newest published DSH version satisfying the range (stable or rc; alpha prereleases never enter),
+and a failed published-version lookup fails the versions job. A DSH update inside the range needs no
+workflow edit. A release that drops a shipped optional bundle while some
 version in the range still provides it needs no `dsh.json`/`install.ps1` list edit either: the
 installer keeps the union and warns when the installed DSH no longer provides one, while
 `pnpm validate:installer` queries the registry for each shipped bundle at `DSH_VERSION` (a 404 means
@@ -514,9 +515,9 @@ fixtures compose them at runtime so `validate:repo` does not flag the test file.
 ## CI gate (what blocks a merge)
 
 `.github/workflows/validate.yml` (pull requests, pushes to `main`, manual) runs on `windows-latest`
-with Node 24, pnpm 11.28.5, and one matrix entry per version the `versions` job resolves from
-`dsh.json` -> `enginesDsh` at run time (range floor, runtime, newest published matching version;
-installs the published DSH CLI once outside the repo and exports `DSH_CLI`). The pnpm version is
+with Node 24, pnpm 11.28.5, and one matrix entry for the newest published version the `versions` job
+selects from `dsh.json` -> `enginesDsh` at run time (stable or rc; installs the published DSH CLI
+once outside the repo and exports `DSH_CLI`). The pnpm version is
 pinned (not just ranged) because pnpm 11.9.0 can leave an install process alive after printing
 `Done in ...` ([pnpm#13617](https://github.com/pnpm/pnpm/issues/13617)), which hung the installer
 exercise on CI; 11.28.5 is also the version DSH `0.2.1-rc.3` bundles. Steps, in order:
