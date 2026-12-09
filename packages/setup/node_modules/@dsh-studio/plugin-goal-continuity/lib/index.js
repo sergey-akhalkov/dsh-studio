@@ -813,6 +813,31 @@ function readBoundedFile(path, max) {
         return '(missing)';
     }
 }
+/**
+ * Whether the turn containing one event opened with a direct user message. A
+ * direct user-goal turn dispatches its questions freely, so its ask has no
+ * decision-guard entry and the journal is the only merge evidence.
+ */
+function eventTurnOpenedByDirectUser(agent, eventIndex) {
+    const events = sessionEvents(agent);
+    let start = 0;
+    for (let index = eventIndex; index >= 0; index -= 1) {
+        if (events[index]?.type === 'turn/start') {
+            start = index;
+            break;
+        }
+    }
+    for (let index = start; index <= eventIndex; index += 1) {
+        const event = events[index];
+        if (event?.type !== 'user/message')
+            continue;
+        const kind = event.data.source.kind;
+        if (kind === 'runtime-context')
+            continue;
+        return kind === 'user' || kind === 'user-question-reply';
+    }
+    return false;
+}
 /** The current open turn's direct user messages and whether this is the exact goal round. */
 function openTurn(agent, goal) {
     const events = sessionEvents(agent);
@@ -1265,14 +1290,25 @@ function reserveDecisionGuard(ctx, agent, workspace, goalId, entry) {
     }
     // A single question re-asked out of an original batch has a different digest;
     // link it to the original call that owns that question so its skipped hold can
-    // be cleared by the confirmed answer.
+    // be cleared by the confirmed answer. The id alone is not identity: a
+    // different question that reuses a public id must not inherit the hold, so
+    // the normalized text and option set must agree too.
     if (prior === undefined && entry.questionIds !== undefined && entry.questionIds.length > 0) {
         for (let index = record.entries.length - 1; index >= 0; index -= 1) {
             const existing = record.entries[index];
-            const original = askQuestionIdsForCall(agent, existing.askCallId);
-            if (original.length <= entry.questionIds.length)
+            const original = askedQuestionsForCall(agent, existing.askCallId);
+            if (original === undefined)
                 continue;
-            if (!entry.questionIds.every((id) => original.includes(id)))
+            if (original.size <= entry.questionIds.length)
+                continue;
+            const sameQuestions = entry.questionIds.every((id) => {
+                const priorQuestion = original.get(id);
+                const repeatedQuestion = entry.questions?.get(id);
+                return (priorQuestion !== undefined &&
+                    repeatedQuestion !== undefined &&
+                    questionIdentityKey(priorQuestion) === questionIdentityKey(repeatedQuestion));
+            });
+            if (!sameQuestions)
                 continue;
             prior = existing;
             break;
@@ -2250,11 +2286,15 @@ function installBlockReview(ctx, config) {
             const askedQuestionIds = typeof exec.arguments === 'string'
                 ? askQuestionIds(exec.arguments)
                 : askQuestionIds(JSON.stringify(exec.arguments));
+            const askedDefinitions = typeof exec.arguments === 'string'
+                ? askedQuestions(exec.arguments)
+                : askedQuestions(JSON.stringify(exec.arguments));
             const reserved = reserveDecisionGuard(ctx, agent, reviewWorkspace, goal.id, {
                 key,
                 decisionDigest,
                 askCallId: String(exec.callId),
                 ...(askedQuestionIds === undefined ? {} : { questionIds: askedQuestionIds }),
+                ...(askedDefinitions === undefined ? {} : { questions: askedDefinitions }),
                 ...(bottleneckId === undefined ? {} : { bottleneckId }),
                 ...(askTurn === undefined ? {} : { turn: askTurn }),
             });
@@ -5848,6 +5888,9 @@ function askedQuestions(argumentsText) {
                 : undefined;
             questions.set(raw.id.trim(), {
                 id: raw.id.trim(),
+                ...(typeof raw.question === 'string' && raw.question.trim() !== ''
+                    ? { question: raw.question.trim() }
+                    : {}),
                 ...(options === undefined ? {} : { options }),
             });
         }
@@ -5856,6 +5899,29 @@ function askedQuestions(argumentsText) {
     catch {
         return undefined;
     }
+}
+/**
+ * The complete identity of one asked question: its id, normalized text, and
+ * option set. A re-ask is the same question only when all three agree; a
+ * different question that reuses a public id must not inherit its hold.
+ */
+function questionIdentityKey(question) {
+    return JSON.stringify({
+        id: question.id.trim(),
+        question: (question.question ?? '').trim().replace(/\s+/gu, ' ').toLowerCase(),
+        options: (question.options ?? []).map((option) => normalizedOption(option.label)).sort(),
+    });
+}
+/** The questions of one dispatched ask in the session log, by id. */
+function askedQuestionsForCall(agent, askCallId) {
+    for (const event of sessionEvents(agent)) {
+        if (event.type === 'tool/call' &&
+            event.data.name === ASK_USER_QUESTION_TOOL &&
+            String(event.data.callId) === askCallId) {
+            return askedQuestions(event.data.arguments);
+        }
+    }
+    return undefined;
 }
 /** The event's durable sequence; a legacy log without seq falls back to its position. */
 function eventSequenceOf(event, index) {
@@ -6896,6 +6962,10 @@ function decisionForAnswer(askCallId, answer) {
         at: new Date().toISOString(),
     };
 }
+/** The (ask call, question) pair one authenticated decision covers. */
+function decisionCoverageKey(askCallId, questionId) {
+    return `${askCallId}\u0000${questionId}`;
+}
 /** Every durable assumption record for this session, newest file order irrelevant. */
 function assumptionRecords(workspace, sessionId) {
     const directory = assumptionsDirectory(workspace, sessionId);
@@ -6960,7 +7030,12 @@ function dispatchedQuestionDigest(agent, askCallId) {
  */
 function hostDecisionMerges(ctx, agent, goal, supplied, reviewWorkspace, config) {
     const merged = [];
-    const covered = new Set(supplied.map((decision) => decision.askCallId));
+    // Coverage is per (ask call, question): an explicit entry for one answer must
+    // not skip the other confirmed answers of the same call. The record still
+    // carries one entry per question id, so a used id is never merged again from
+    // another call that reuses it.
+    const covered = new Set(supplied.map((decision) => decisionCoverageKey(decision.askCallId, decision.id)));
+    const usedIds = new Set(supplied.map((decision) => decision.id));
     const evidenceWorkspace = workspaceFor(ctx, agent);
     const currentTurn = openTurnNumber(agent);
     const guardEntries = readDecisionGuard(reviewWorkspace, goal.id).entries;
@@ -6971,7 +7046,9 @@ function hostDecisionMerges(ctx, agent, goal, supplied, reviewWorkspace, config)
     // replaced call's answer must not be auto-merged behind the explicit check.
     const replacedByOpenAsk = (askCallId, questionId) => openReplacementAsk(agent, reviewWorkspace, goal.id, askCallId, questionId) !== undefined;
     for (const record of assumptionRecords(reviewWorkspace, agent.session.id)) {
-        if (record.goalId !== goal.id || covered.has(record.askCallId))
+        if (record.goalId !== goal.id)
+            continue;
+        if (covered.has(decisionCoverageKey(record.askCallId, record.decisionId)))
             continue;
         if (replacedByOpenAsk(record.askCallId))
             continue;
@@ -7000,6 +7077,8 @@ function hostDecisionMerges(ctx, agent, goal, supplied, reviewWorkspace, config)
             const eligible = reviewAssumptionEligibility(ctx, goal, reviewWorkspace, evidenceWorkspace, review, config.assumptionPolicy);
             if (eligible === undefined || eligible.classification.default !== trusted.option)
                 continue;
+            // An assumption is never silently dropped: two separate assumptions that
+            // claim one question id are an anomaly the duplicate-id check must reject.
             merged.push({
                 id: trusted.decisionId,
                 askCallId: trusted.askCallId,
@@ -7008,7 +7087,7 @@ function hostDecisionMerges(ctx, agent, goal, supplied, reviewWorkspace, config)
                 reversible: true,
                 at: new Date().toISOString(),
             });
-            covered.add(record.askCallId);
+            covered.add(decisionCoverageKey(trusted.askCallId, trusted.decisionId));
             continue;
         }
         if (outcome?.kind !== 'answers')
@@ -7025,13 +7104,16 @@ function hostDecisionMerges(ctx, agent, goal, supplied, reviewWorkspace, config)
         // A skipped item records no choice; it must never release the lane.
         if (answer.selected.length === 0 && (answer.custom ?? '').trim() === '')
             continue;
+        if (usedIds.has(answer.id))
+            continue;
         merged.push(decisionForAnswer(record.askCallId, answer));
-        covered.add(record.askCallId);
+        usedIds.add(answer.id);
+        covered.add(decisionCoverageKey(record.askCallId, record.decisionId));
     }
     // A re-ask has no assumption record: merge its fresh answer from the journal
     // by its ask call id. Its reply is the supported way to answer a settled ask.
     for (const entry of guardEntries) {
-        if (entry.reask !== true || covered.has(entry.askCallId))
+        if (entry.reask !== true)
             continue;
         if (entry.reaskPrior === undefined)
             continue;
@@ -7045,18 +7127,22 @@ function hostDecisionMerges(ctx, agent, goal, supplied, reviewWorkspace, config)
         for (const answer of outcome.answers) {
             if (answer.selected.length === 0 && (answer.custom ?? '').trim() === '')
                 continue;
+            const pair = decisionCoverageKey(entry.askCallId, answer.id);
+            if (covered.has(pair) || usedIds.has(answer.id))
+                continue;
             // A newer re-ask replaces only the questions it repeats.
             if (replacedByOpenAsk(entry.askCallId, answer.id))
                 continue;
             merged.push(decisionForAnswer(entry.askCallId, answer));
+            usedIds.add(answer.id);
+            covered.add(pair);
         }
-        covered.add(entry.askCallId);
     }
     // A fresh reply to the original open ask is confirmed evidence even when its
     // review recorded no assumption (for example a user-only question): merge it
     // under the same call, turn, and revocation checks as the re-ask answer.
     for (const entry of guardEntries) {
-        if (entry.reask === true || covered.has(entry.askCallId))
+        if (entry.reask === true)
             continue;
         const outcome = askOutcomeFor(agent, entry.askCallId);
         if (outcome?.kind !== 'answers')
@@ -7068,12 +7154,52 @@ function hostDecisionMerges(ctx, agent, goal, supplied, reviewWorkspace, config)
         for (const answer of outcome.answers) {
             if (answer.selected.length === 0 && (answer.custom ?? '').trim() === '')
                 continue;
+            const pair = decisionCoverageKey(entry.askCallId, answer.id);
+            if (covered.has(pair) || usedIds.has(answer.id))
+                continue;
             // A partial re-ask replaces only its questions; the other answers stay valid.
             if (replacedByOpenAsk(entry.askCallId, answer.id))
                 continue;
             merged.push(decisionForAnswer(entry.askCallId, answer));
+            usedIds.add(answer.id);
+            covered.add(pair);
         }
-        covered.add(entry.askCallId);
+    }
+    // A direct user-goal turn dispatches its ask without the decision guard, so no
+    // registry entry names its call. The sent ask itself is the journal evidence:
+    // merge its fresh reply under the same turn, revocation, and replacement
+    // checks as a guarded ask, while the direct turn keeps its free dispatch.
+    const goalStart = goalLifetimeStart(agent, goal.id);
+    for (const [index, event] of sessionEvents(agent).entries()) {
+        if (event.type !== 'tool/call' || event.data.name !== ASK_USER_QUESTION_TOOL)
+            continue;
+        if (index < goalStart)
+            continue;
+        // Only a direct user-goal turn dispatches without the decision guard; a
+        // guarded ask is covered by the registry loops above.
+        if (!eventTurnOpenedByDirectUser(agent, index))
+            continue;
+        const askCallId = String(event.data.callId);
+        const outcome = askOutcomeFor(agent, askCallId);
+        if (outcome?.kind !== 'answers')
+            continue;
+        if (currentTurn === undefined || turnAtEvent(agent, outcome.index) !== currentTurn)
+            continue;
+        if (answerTrustBroken(ctx, agent, outcome.index, askCallId))
+            continue;
+        for (const answer of outcome.answers) {
+            if (answer.selected.length === 0 && (answer.custom ?? '').trim() === '')
+                continue;
+            const pair = decisionCoverageKey(askCallId, answer.id);
+            if (covered.has(pair) || usedIds.has(answer.id))
+                continue;
+            // A partial re-ask replaces only its questions; the other answers stay valid.
+            if (replacedByOpenAsk(askCallId, answer.id))
+                continue;
+            merged.push(decisionForAnswer(askCallId, answer));
+            usedIds.add(answer.id);
+            covered.add(pair);
+        }
     }
     return merged;
 }

@@ -1451,3 +1451,37 @@ it('refuses a whole-group re-ask that overlaps an open confirmed replacement', a
     await cleanup()
   }
 })
+
+it('keeps the other confirmed answers of a call when the model records one', async () => {
+  const { harness, cleanup } = await BlockReviewHarness.create({ respond: () => operational() })
+  try {
+    roundTurn(harness)
+    const call = await harness.question({
+      questions: [
+        { id: 'color', question: 'Which color?', options: [{ label: 'red' }, { label: 'blue' }] },
+        { id: 'size', question: 'Which size?', options: [{ label: 'small' }, { label: 'large' }] },
+      ],
+    })
+    expect(call.decision).toEqual({ kind: 'allow' })
+    // One reply answers both questions of the call.
+    harness.dispatchQuestion(call.callId, {
+      answers: [
+        { id: 'color', selected: ['red'] },
+        { id: 'size', selected: ['small'] },
+      ],
+    })
+    // The model records only the color; the host must still merge the size.
+    const checkpoint = await harness.checkpoint(
+      planWith([{ id: 'color', askCallId: call.callId, kind: 'answered', option: 'red' }]),
+    )
+    expect(checkpoint.text).toContain('decisions: 2')
+    expect((await harness.readCheckpoint(1)).decisions).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ id: 'color', kind: 'answered', option: 'red' }),
+        expect.objectContaining({ id: 'size', kind: 'answered', selected: ['small'] }),
+      ]),
+    )
+  } finally {
+    await cleanup()
+  }
+})

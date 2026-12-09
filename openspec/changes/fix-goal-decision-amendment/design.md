@@ -86,7 +86,9 @@ retry remedy. The workflows close compares the revocation order with the accepte
 
 When a receipt carries `decisionKeys`, a coverage check matches the full ask-call and question key
 pair and never the stored display strings. Display-id or text matching is reserved for legacy
-receipts without keys.
+receipts without keys. The same identity rule binds a partial re-ask to the original pack: a
+repeated question must match the original by id, normalized text, and option set together, or it
+is a new ask and never a replacement that can settle the original's hold.
 
 ### Re-ask overlap
 
@@ -98,7 +100,11 @@ exactly.
 
 A human answer counts only through an `answered` decision bound to the same observed answer event.
 An `assumed` receipt never blocks the later explicit `answered` record for that question, and an
-`answered` key that pins a different event does not cover the current one.
+`answered` key that pins a different event does not cover the current one. Coverage is per (ask
+call, question): an explicit entry for one answer does not exclude the host merge of the remaining
+confirmed answers of the same call. A fresh reply to an ask the current goal's journal records is
+merged under the same turn, revocation, and replacement checks even when a direct user-goal turn
+dispatched it outside the decision guard.
 
 ## Risks / Trade-offs
 

@@ -1399,4 +1399,126 @@ describe('question-identity invariants', () => {
     expect(withholding(harness)).toMatchObject({ reason: 'user_decision' })
     expect(JSON.stringify(withholding(harness))).toContain(secondId)
   })
+
+  it('keeps a skipped question open when another ask reuses its public id', async () => {
+    const harness = createHarness({ reviewVerdict: operational() })
+    await harness.flush()
+    const goal = setGoal(harness, { activation: 'disarmed' })
+    const planFor = (
+      bottleneckId: string,
+      decisions: readonly Record<string, unknown>[],
+    ): Record<string, unknown> => ({
+      outcome: 'continue',
+      verified: ['the answer was recorded'],
+      lanes: [{ id: 'main', owner: 'lead', scope: ['src'], state: 'running' }],
+      bottleneck: { id: bottleneckId, owner: 'lead', action: 'user_decision', blockingLanes: [] },
+      next: 'continue after the decision',
+      decisions,
+    })
+    const pack = {
+      questions: [
+        {
+          id: 'size',
+          question: 'What title size?',
+          options: [{ label: 'small' }, { label: 'large' }],
+        },
+        {
+          id: 'color',
+          question: 'What title color?',
+          options: [{ label: 'red' }, { label: 'blue' }],
+        },
+      ],
+    }
+    turnStart(harness, 1)
+    goalMessage(harness, goal, 1)
+    const original = await harness.questionGate(pack, {
+      answers: [
+        { id: 'size', selected: ['small'] },
+        { id: 'color', selected: [] },
+      ],
+    })
+    expect(original.allowed, JSON.stringify(original.decision)).toBe(true)
+    turnEnd(harness, COMPLETED, 1)
+    harness.emitStatus('idle')
+    await harness.flush()
+    expect(withholding(harness)).toMatchObject({ reason: 'user_decision' })
+    // Record the answered title size; the skipped title color keeps its hold.
+    turnStart(harness, 2)
+    goalMessage(harness, goal, 2)
+    const recordedSize = await harness.executeCheckpoint(
+      planFor('size', [
+        { id: 'size', askCallId: original.callId, kind: 'answered', option: 'small' },
+      ]),
+      { turn: 2 },
+    )
+    expect(recordedSize.text).toContain('decisions: 1')
+    const status = harness.ctx.get('goalContinuityStatus') as
+      | { heldQuestionIdsFor?: (agent: unknown, askCallId: unknown) => unknown }
+      | undefined
+    expect(status?.heldQuestionIdsFor?.(harness.agent, original.callId)).toEqual(['color'])
+    // A later footer-color question reuses the public id but is not the header
+    // color: its answer must not release the skipped question's hold.
+    turnStart(harness, 3)
+    goalMessage(harness, goal, 3)
+    const footer = await harness.questionGate(
+      {
+        questions: [
+          {
+            id: 'color',
+            question: 'What footer color?',
+            options: [{ label: 'red' }, { label: 'blue' }],
+          },
+        ],
+      },
+      { answers: [{ id: 'color', selected: ['red'] }] },
+    )
+    expect(footer.allowed, JSON.stringify(footer.decision)).toBe(true)
+    const recordedFooter = await harness.executeCheckpoint(
+      planFor('color', [
+        { id: 'color', askCallId: footer.callId, kind: 'answered', option: 'red' },
+      ]),
+      { turn: 3 },
+    )
+    expect(recordedFooter.text).toContain('decisions: 1')
+    expect(status?.heldQuestionIdsFor?.(harness.agent, original.callId)).toEqual(['color'])
+    turnEnd(harness, COMPLETED, 3)
+    harness.emitStatus('idle')
+    await harness.flush()
+    expect(countCalls(harness, 'resume')).toBe(0)
+    expect(withholding(harness)).toMatchObject({ reason: 'user_decision' })
+    expect(JSON.stringify(withholding(harness))).toContain('color')
+  })
+})
+
+describe('host-merge invariants', () => {
+  it('merges a fresh reply to a question asked from a direct user-goal turn', async () => {
+    const harness = createHarness()
+    await harness.flush()
+    const goal = setGoal(harness, { activation: 'disarmed' })
+    // A direct user-goal turn dispatches its question without the decision
+    // guard: no registry entry will name this call.
+    turnStart(harness, 1)
+    directMessage(harness)
+    const callId = askCall(harness, ASK, { pending: true })
+    turnEnd(harness, COMPLETED, 1)
+    harness.emitStatus('idle')
+    await harness.flush()
+    // The reply arrives in the next turn; the checkpoint must merge it from the
+    // session journal even though the ask was never guarded.
+    turnStart(harness, 2)
+    goalMessage(harness, goal, 2)
+    lateAnswer(
+      harness,
+      callId,
+      JSON.stringify({ answers: [{ id: DECISION_ID, selected: [DEFAULT_LABEL] }] }),
+    )
+    const merged = await harness.executeCheckpoint(planWith([]), { turn: 2 })
+    expect(merged.text).toContain('decisions: 1')
+    const record = JSON.parse(readFileSync(recordPathFor(harness, 2), 'utf8')) as {
+      decisions?: Array<Record<string, unknown>>
+    }
+    expect(record.decisions).toEqual([
+      expect.objectContaining({ id: DECISION_ID, askCallId: callId, kind: 'answered' }),
+    ])
+  })
 })
