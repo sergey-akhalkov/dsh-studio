@@ -67,9 +67,9 @@ Recovery restores both before the first amendment check that reads the journal a
 comparison or cleanup. A current record that cannot be read or parsed keeps the rollback copy and
 fails the call retryably, and so does a readable record that is neither the confirmed result nor
 the saved predecessor while the copy carries the only confirmed predecessor. The copy is deleted
-only after the current record is confirmed by its successful result or equals the saved
-predecessor, or after the predecessor record and journal are restored. Confirmed journal bytes are
-never kept only in memory.
+only after the current record is confirmed from its full receipt content and a matching successful
+result, or equals the saved predecessor, or after the predecessor record and journal are restored.
+Confirmed journal bytes are never kept only in memory.
 
 ### Hold invariant
 
