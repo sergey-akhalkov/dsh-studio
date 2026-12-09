@@ -137,6 +137,8 @@ export interface ListPayload {
 export interface InventoryTarget {
   readonly commonDir?: string
   readonly commonId?: string
+  /** Paths an earlier identity listing named; the deep read keeps them excluded. */
+  readonly knownPaths?: readonly string[]
 }
 
 /** The Host-side cache state and instants of one workspace's inventory. */
@@ -942,6 +944,7 @@ export function createWorktreeRoutes(host: WorktreeRoutesHost): FetchRoute[] {
               : await host.views.inventory(resolved.workspace, {
                   ...(resolved.commonDir === undefined ? {} : { commonDir: resolved.commonDir }),
                   ...(resolved.commonId === undefined ? {} : { commonId: resolved.commonId }),
+                  ...(resolved.knownPaths === undefined ? {} : { knownPaths: resolved.knownPaths }),
                 })
           if (inventory === undefined) {
             // A Host without the workspace registry still lists from one full

@@ -96,6 +96,8 @@ export interface ListPayload {
 export interface InventoryTarget {
     readonly commonDir?: string;
     readonly commonId?: string;
+    /** Paths an earlier identity listing named; the deep read keeps them excluded. */
+    readonly knownPaths?: readonly string[];
 }
 /** The Host-side cache state and instants of one workspace's inventory. */
 export interface InventoryCacheState {
