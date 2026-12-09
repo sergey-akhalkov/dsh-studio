@@ -751,6 +751,37 @@ describe('decision evidence integrity', () => {
     expect(withholding(harness)).toBeDefined()
   })
 
+  it('keeps a confirmed independent plan when a repeat publish fails', async () => {
+    const harness = createHarness()
+    await harness.flush()
+    const goal = setGoal(harness, { activation: 'disarmed' })
+    turnStart(harness, 1)
+    goalMessage(harness, goal, 1)
+    await harness.executeCheckpoint(planWith([]), { turn: 1 })
+    const callId = askCall(harness, ASK, {
+      answers: [{ id: DECISION_ID, selected: [DEFAULT_LABEL] }],
+    })
+    turnEnd(harness, COMPLETED, 1)
+    harness.emitStatus('idle')
+    await harness.flush()
+    expect(withholding(harness)).toMatchObject({ reason: 'user_decision', subject: callId })
+    turnStart(harness, 2)
+    goalMessage(harness, goal, 2)
+    directMessage(harness)
+    // The independent plan publishes and becomes the confirmed plan.
+    await harness.executeCheckpoint(independentPlan(), { turn: 2 })
+    // A repeat publish fails after its staged write: the confirmed record stays.
+    io.renameBusy = 1
+    const failed = await harness.executeCheckpoint(independentPlan(), { turn: 2 })
+    expect(failed.text).toMatch(/could not write its (?:local|final) record/u)
+    turnEnd(harness, COMPLETED, 2)
+    harness.emitStatus('idle')
+    await harness.flush()
+    // The failed call kept the previous receipt; it must not replace the
+    // confirmed independent plan with an unknown dependency.
+    expect(countCalls(harness, 'resume')).toBe(1)
+  })
+
   it('treats a damaged journal row as unreadable and refuses the replay', async () => {
     const { harness, goal, callId } = await openAnswer()
     turnStart(harness, 2)

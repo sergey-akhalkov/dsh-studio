@@ -733,6 +733,27 @@ describe('close gate', () => {
     expect(noticeText(harness.steers.at(-1) as never)).toContain('Work checkpoint required')
   })
 
+  it('keeps the stale-plan requirement when an amendment is rejected', async () => {
+    const harness = await create({ config: { checkpoint: { stepInterval: 5 } } })
+    workingTurn(harness)
+    await harness.checkpoint(SERIAL)
+    remedy(harness)
+    for (let step = 0; step < 5; step += 1) await harness.preStep()
+    // A rejected amendment must not refresh the close: an unknown ask cannot
+    // authenticate, so the stale plan still requires a new checkpoint.
+    const failed = await harness.failedCheckpoint({
+      ...SERIAL,
+      decisions: [
+        { id: 'guard-missing', askCallId: 'call-missing', kind: 'answered', option: 'a' },
+      ],
+    })
+    expect(failed).toContain('does not name an ask_user_question call')
+    await harness.turnStopping()
+    // One periodic steer for the interval and one close refusal for the stale plan.
+    expect(harness.steers).toHaveLength(2)
+    expect(noticeText(harness.steers.at(-1) as never)).toContain('Work checkpoint required')
+  })
+
   it('allows the close UNCHECKED after maxBlocks refusals', async () => {
     const harness = await create()
     workingTurn(harness)

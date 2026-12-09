@@ -414,6 +414,18 @@ describe('bottleneck age', () => {
     )
     expect(await readFile(rollback, 'utf8')).toBe(copyText)
     expect(await readFile(harness.recordPath(1), 'utf8')).toBe('{}\n')
+    // A damaged record that kept only the predecessor's call id and digest is
+    // still not the confirmed result: the receipt content is the authority.
+    const predecessor = JSON.parse(copy.record) as { callId: string; digest: string }
+    await writeFile(
+      harness.recordPath(1),
+      `${JSON.stringify({ callId: predecessor.callId, digest: predecessor.digest })}\n`,
+      'utf8',
+    )
+    await expect(harness.checkpoint(plan())).rejects.toThrow(
+      /could not recover a previous checkpoint record.*retry/u,
+    )
+    expect(await readFile(rollback, 'utf8')).toBe(copyText)
     // A successful restore of the saved predecessor lets the next call proceed.
     await writeFile(harness.recordPath(1), copy.record, 'utf8')
     const retry = await harness.checkpoint(plan())

@@ -2602,6 +2602,11 @@ function shellOutcomeOf(result) {
 }
 /** Tool the model calls to record its decision. */
 const CHECKPOINT_TOOL = 'work_checkpoint';
+/**
+ * A non-error checkpoint result that still reports its record never landed. The
+ * call keeps the previous receipt, so it must not replace the last plan.
+ */
+const FAILED_CHECKPOINT_RESULT = /could not write its (?:local|final) record|No decision digest: the record did not land/u;
 /** Tool whose successful result is a user answer, not a turn-closing event. */
 const ASK_USER_QUESTION_TOOL = 'ask_user_question';
 /** Local checkpoint records; machine-local scratch and never a tracked file. */
@@ -3729,10 +3734,8 @@ function latestCheckpointPlan(agent, settledTurn, workspace, epoch, exactTurn = 
         if (event.data.message.isError !== true) {
             // A decision-less plan whose final rename failed still returns a non-error
             // result; its record did not land and must not replace the last plan.
-            const text = toolResultText(event);
-            if (/could not write its (?:local|final) record|No decision digest: the record did not land/u.test(text)) {
+            if (FAILED_CHECKPOINT_RESULT.test(toolResultText(event)))
                 continue;
-            }
             last = call;
         }
     }
@@ -7408,7 +7411,6 @@ function installCheckpointTool(ctx, stateFor, config, effectiveDefaultOnPending)
                 throw new Error('work_checkpoint: no open turn to record');
             const state = stateFor(agent);
             beginStepTurn(state, turn);
-            state.checkpointStep = state.steps;
             const id = checkpointIdFor(agent.session.id, turn);
             const path = checkpointPathFor(workspace, agent.session.id, turn);
             const display = displayCheckpointPath(workspace, path);
@@ -7464,23 +7466,16 @@ function installCheckpointTool(ctx, stateFor, config, effectiveDefaultOnPending)
                     if (currentRead.status === 'ok')
                         current = JSON.parse(currentRead.text);
                     const currentCallId = isRecord(current) && typeof current.callId === 'string' ? current.callId : undefined;
-                    const currentDigest = isRecord(current) && typeof current.digest === 'string' ? current.digest : undefined;
                     const rejectedCurrent = currentCallId === pending.rejectedCallId;
-                    // A record is confirmed only when a successful result returned its digest.
-                    let confirmed = false;
-                    if (currentDigest !== undefined) {
-                        for (const event of sessionEvents(agent)) {
-                            if (event.type !== 'tool/result' || event.data.message.isError === true)
-                                continue;
-                            if (String(event.data.message.toolCallId) !== currentCallId)
-                                continue;
-                            if (/\bDecision digest ([a-f0-9]{64}); call\b/u.exec(toolResultText(event))?.[1] ===
-                                currentDigest) {
-                                confirmed = true;
-                                break;
-                            }
-                        }
-                    }
+                    const receiptTurn = Number(name.slice(0, -'.json.rollback'.length));
+                    if (!Number.isSafeInteger(receiptTurn))
+                        throw new Error('malformed rollback copy');
+                    // The receipt content is the authority, not the two identity fields: a
+                    // damaged record that kept only a confirmed callId and digest must not
+                    // count as the confirmed result.
+                    const confirmed = isRecord(current) &&
+                        currentCallId !== undefined &&
+                        authenticateCheckpointRecord(agent, current, currentCallId, receiptTurn) !== undefined;
                     // The copy may be deleted only when the current record is identifiable
                     // as a confirmed result or as the saved predecessor. A rejected publish
                     // or an absent record restores the predecessor; any other readable
@@ -7954,6 +7949,10 @@ function installCheckpointTool(ctx, stateFor, config, effectiveDefaultOnPending)
                     }
                 }
             }
+            // Anchor the close's freshness to a plan that actually landed: a rejected
+            // or failed amendment must not make a stale checkpoint look fresh.
+            if (published)
+                state.checkpointStep = state.steps;
             const output = { text: bound(text, MAX_CHECKPOINT_SUMMARY_CHARS) };
             return output;
         },
@@ -11862,10 +11861,10 @@ export function apply(ctx, config) {
         const lastSuccessfulPlan = () => {
             if (lastPlan !== undefined)
                 return lastPlan ?? undefined;
-            const successful = new Set();
+            const results = new Map();
             for (const event of events) {
                 if (event.type === 'tool/result' && event.data.message.isError !== true) {
-                    successful.add(String(event.data.message.toolCallId));
+                    results.set(String(event.data.message.toolCallId), toolResultText(event));
                 }
             }
             let latest;
@@ -11873,11 +11872,14 @@ export function apply(ctx, config) {
                 if (event.type !== 'tool/call' || event.data.name !== CHECKPOINT_TOOL)
                     continue;
                 const callId = String(event.data.callId);
-                if (!successful.has(callId))
+                const resultText = results.get(callId);
+                if (resultText === undefined)
                     continue;
                 // A non-error result is not a published plan: a failed final rename
-                // returns a result text for a decision-less plan. Only a receipt that
-                // matches this call and its returned digest replaces the last plan.
+                // returns a result text for a decision-less plan. Such a call kept the
+                // previous receipt, so it must not replace the last confirmed plan.
+                if (FAILED_CHECKPOINT_RESULT.test(resultText))
+                    continue;
                 const turn = typeof event.data.turn === 'number' ? event.data.turn : 0;
                 // Read the known turn's receipt by its exact path: a directory listing
                 // error must not hide a readable receipt. A read error is not proof that
