@@ -254,6 +254,10 @@ export async function measureWorkspace(checkouts, cache, options = {}) {
     const roots = [...checkouts.map((checkout) => checkout.path), ...(options.extraRoots ?? [])];
     const measured = new Map();
     for (const checkout of checkouts) {
+        // A registration version may have moved this root while earlier roots were
+        // walked: do not start (or reuse) a walk under outdated bounds.
+        if (options.shouldMeasure !== undefined && !options.shouldMeasure(checkout.path))
+            continue;
         if (options.rescan !== true && cache.isFresh(checkout.path, scope)) {
             const cached = cache.get(checkout.path, scope);
             if (cached !== undefined) {

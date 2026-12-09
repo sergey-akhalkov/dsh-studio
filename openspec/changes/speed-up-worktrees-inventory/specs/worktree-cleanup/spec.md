@@ -155,6 +155,18 @@ repository, so the same pathname in another repository neither serves nor retire
   tree the final registration no longer has
 - **THEN** the walk opens no directory there and the parent counts only its own files
 
+#### Scenario: A tree moved during the deep read
+
+- **WHEN** the identity check lists a nested tree the deep read's final registration no longer has
+- **THEN** the deep read saves it as vanished before publishing, and the next size walk opens no
+  directory there
+
+#### Scenario: A queued size walk after a move
+
+- **WHEN** one size request is still walking while another confirms a root vanished
+- **THEN** the vanished root's bounds version is invalidated, so the queued walk neither starts that
+  root nor writes its result
+
 #### Scenario: lstat cannot confirm absence
 
 - **WHEN** the deep read cannot inspect an excluded path for a reason other than absence

@@ -77,6 +77,8 @@ export interface WorkspaceScanOptions {
     readonly scope?: string;
     /** A measurement is written to the cache only while this still returns true. */
     readonly accept?: (path: string) => boolean;
+    /** A queued root is skipped when its bounds version changed before its walk. */
+    readonly shouldMeasure?: (path: string) => boolean;
 }
 /**
  * Measure every checkout of one workspace, reusing fresh cache entries unless
