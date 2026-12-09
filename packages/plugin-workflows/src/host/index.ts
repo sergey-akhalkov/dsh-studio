@@ -10128,6 +10128,7 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
                 amendmentCoversFor?: (...args: unknown[]) => unknown
                 amendmentJournalStateFor?: (agent: unknown) => unknown
                 reaskLinksFor?: (agent: unknown) => unknown
+                heldQuestionIdsFor?: (agent: unknown, askCallId: unknown) => unknown
               }
             | undefined
           try {
@@ -10540,6 +10541,20 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
             ...(pendingAskCalls.size === 0 ? {} : { pendingAsks: [...pendingAskCalls] }),
             replies: replies
               .map((reply) => {
+                // The supervisor's own per-question hold is the authority: a
+                // released answer (revoked or epoch-invalid) is not demanded.
+                try {
+                  const raw = continuity?.heldQuestionIdsFor?.(payload.agent, reply.askCallId)
+                  if (Array.isArray(raw)) {
+                    const held = raw.filter((id): id is string => typeof id === 'string')
+                    return {
+                      ...reply,
+                      questionIds: reply.questionIds.filter((id) => held.includes(id)),
+                    }
+                  }
+                } catch {
+                  // Fall through to the close's own best-effort revocation rule.
+                }
                 // A direct message revokes only the answered questions; skipped
                 // siblings stay required, and a revoked answered question stays
                 // only while the last plan still names it.
