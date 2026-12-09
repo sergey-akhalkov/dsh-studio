@@ -49,10 +49,10 @@ rebuild (`git diff --exit-code` after `pnpm build`, plus `pnpm gen:check`).
 | `pnpm dev`                                    | Run the development host: a `dev` profile plus the build watcher and the Web host it owns (`--plugin <name>` links one package)       | plugin development loop                                                         |
 | `pnpm typecheck`                              | `tsc -p tsconfig.check.json` (packages src+test, scripts, DOM/react libs)                                                             | any TS change                                                                   |
 | `pnpm lint` / `pnpm lint:fix` / `pnpm format` | Biome check / autofix / format                                                                                                        | before commit                                                                   |
-| `pnpm test`                                   | Vitest (all `packages/*/test/**` and `scripts/test/**`)                                                                               | a shared-code handoff, inside `pnpm check`                                      |
+| `pnpm test`                                   | Vitest (all `packages/*/test/**` and `scripts/test/**`)                                                                               | inside the integration-batch `pnpm check`                                       |
 | `pnpm exec vitest run <file>`                 | One test file                                                                                                                         | focused work                                                                    |
 | `pnpm exec vitest run <file> -t "<name>"`     | One test by name in one file                                                                                                          | focused work                                                                    |
-| `pnpm check`                                  | The full local gate: `typecheck` -> `lint` -> `build` -> `test`                                                                       | a shared-code handoff or the release gate                                       |
+| `pnpm check`                                  | The full local gate: `typecheck` -> `lint` -> `build` -> `test`                                                                       | an integration batch on its pinned revision, or the release gate                |
 | `pnpm test:runtime <file>`                    | Per-file Vitest runtime, slowest first, against the configured budget (the package script lands with this change)                     | a change touching a dominant suite                                              |
 | `pnpm validate:repo`                          | Static manifests, fragments, defaults, installer metadata copy, machine-path/secret scan, `AGENTS.md` budget                          | before commit                                                                   |
 | `pnpm validate:composition`                   | Installs `packages/setup` into a throwaway `ci` profile with the published DSH CLI and checks the composed `--dump-config`            | setup/plugin composition change                                                 |
@@ -71,19 +71,25 @@ Useful environment variables: `DSH_CLI` (CLI command to use instead of `pnpm dlx
 
 ### Verification cadence and measured baseline
 
-An intermediate commit and a plugin-only handoff run the narrow checks for the touched package or
-module: `pnpm exec biome check <touched-files>` (add `--write` to fix only those files) and
+An intermediate commit and a lane handoff run the narrow checks for the touched package or module:
+`pnpm exec biome check <touched-files>` (add `--write` to fix only those files) and
 `pnpm exec vitest run packages/plugin-<name>/test` (or `<file>`). `pnpm typecheck` is project-wide, so
 it belongs to the full gate rather than the narrow check; `pnpm lint:fix` rewrites every file and is
-not a narrow check. One full `pnpm check` is the shared-code and release gate (inside `pnpm validate`
-and repeated by CI) and runs earlier only when a change touches shared code (`scripts/**`, root
-configs, `packages/setup/**`) or a task explicitly requires it. A code or shipped-asset change after a
-passing gate needs a fresh gate; a verdict-only round changes neither and runs nothing.
+not a narrow check. One full `pnpm check` covers an integration batch on its pinned revision: the
+batch is every merge to `main`, including another session's, after the last passing batch through the
+commit the integrator pins, and a merge that lands after the pin awaits the next batch gate. The
+handoff names the pinned commit, its command, and its outcome; a green run verifies only that commit.
+A failed gate leaves the batch unverified, and the integrator reports the failing step, uses the
+narrow checks to tell an individual regression from an interaction, then obtains one full pass on the
+corrected revision. A code or shipped-asset change after a passing gate needs the applicable check
+again; a verdict-only round changes neither and runs nothing. A session asked about the same pinned
+commit reuses the running job handle instead of starting another gate.
 
 `.github/workflows/validate.yml` runs only on a push to `main`, a pull request, or manual dispatch, so
 a lane branch without a pull request gets no run and its local checks are its authority: the narrow
-checks for a plugin-only handoff and one full `pnpm check` for a shared-code handoff; the release gate
-is the local full run, and a command the profile requires in the foreground wins over this cadence.
+checks for an intermediate commit and every lane handoff, shared-code and plugin-only alike. An
+authorized release runs `pnpm validate` on the prepared tree, whose `pnpm check` supplies the batch
+gate on that tree; a command the profile requires in the foreground wins over this cadence.
 
 `pnpm test:runtime <file>` is the per-file Vitest runtime reporter: it prints seconds per file, slowest
 first, and succeeds only when Vitest exited 0, every requested file was measured, and every file is
@@ -190,7 +196,8 @@ Checklist:
    ```sh
    pnpm gen          # writes the plugin patch, setup patch/manifest, vendored copy
    pnpm build        # writes lib/index.js, lib/index.d.ts, lib/client.js
-   pnpm check
+   pnpm exec biome check <touched-files>
+   pnpm exec vitest run packages/plugin-<name>/test
    pnpm validate:repo
    ```
 
@@ -208,9 +215,9 @@ automatically; never hand-write or edit `lib/client.js`. Entry candidates in ord
 
 Definition of done for a plugin change: `pnpm build` leaves `git diff` clean after committing,
 `pnpm gen:check` passes, the scoped checks pass (`pnpm exec biome check` on the touched files and
-`pnpm exec vitest run packages/plugin-<name>/test`), and `pnpm validate:repo` passes. A shared-code
-handoff or the release runs the full `pnpm check`; a configured foreground command outranks either
-cadence. Also: new behavior is covered by a test, `locale/en.json` describes the plugin for the market
+`pnpm exec vitest run packages/plugin-<name>/test`), and `pnpm validate:repo` passes. The integration
+batch runs the full `pnpm check` on its pinned revision; a configured foreground command outranks
+this cadence. Also: new behavior is covered by a test, `locale/en.json` describes the plugin for the market
 card, and the root `README.md` plugin row reflects the plugin's current name, role, and behavior.
 
 ## Plugin development loop (link a workspace package)
@@ -529,9 +536,10 @@ the checks, so the gate must stay green. Locally, reproduce the sequence above (
 network; the installer exercise needs Windows with PowerShell 7 as `pwsh`, or set `PWSH`).
 
 Those triggers are complete: a lane branch without a pull request gets no CI run, so its local
-handoff gate is the authority. The local cadence is one narrow check per intermediate commit and a
-plugin-only handoff; a shared-code handoff or the release gate runs one full `pnpm check` on the
-revision it covers: see [Verification cadence](#verification-cadence-and-measured-baseline).
+handoff gate is the authority. The local cadence is one narrow check per intermediate commit and
+lane handoff; one full `pnpm check` covers each integration batch on its pinned revision, and an
+authorized release's `pnpm validate` supplies it on the prepared tree: see
+[Verification cadence](#verification-cadence-and-measured-baseline).
 
 ## Hard rules and gotchas
 
