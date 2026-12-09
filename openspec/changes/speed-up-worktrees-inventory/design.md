@@ -92,7 +92,7 @@ path known in only one of them is still excluded. A failed registration read tem
 whole last-known set, and a later successful read clears the tombstone of every path it re-confirms as a
 working tree. A changed reconciliation marks the size measurements whose walk bounds moved, and only
 those roots are re-measured; the bounds key is a sorted, de-duplicated set of normalized excluded paths,
-and a late result is discarded when the bounds version changed while it ran. The identity check keeps
+and a late result is validated against its per-root bounds before it is written, so it never enters the cache. Every refreshed 409 confirmation, its nested detail included, rechecks the live-agent count after its last read, and a detached display row keeps the detached status with `deep: false`; an id-addressed size request keeps the listing from its own identity check, and a deep read drops an exclusion only on a confirmed absence (ENOENT), never on a read error. The identity check keeps
 its own listing: a size walk compares it (and the reconciliation's paths) with the final registration
 before the walk, and the deep read receives those earlier versions too, so a tree any of them named
 stays excluded. Prunable paths are stored in the repository record before the deep snapshot filters UI
