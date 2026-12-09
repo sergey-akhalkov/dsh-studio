@@ -445,7 +445,7 @@ Update all of these together:
    Never patch or reuse an already-published tag.
 
 The CI matrix follows `dsh.json` -> `enginesDsh` at run time: `scripts/ci-versions.ts` selects only
-the newest published DSH version satisfying the range (stable or rc; alpha prereleases never enter),
+the newest published DSH version satisfying the range (stable or rc; other prereleases never enter),
 and a failed published-version lookup fails the versions job. A DSH update inside the range needs no
 workflow edit. A release that drops a shipped optional bundle while some
 version in the range still provides it needs no `dsh.json`/`install.ps1` list edit either: the

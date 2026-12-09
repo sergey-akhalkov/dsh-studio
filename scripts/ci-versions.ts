@@ -4,10 +4,10 @@ import { maxSatisfying, minVersion, prerelease } from 'semver'
 import { readDshVersions } from './lib/workspace.ts'
 
 /**
- * The DSH matrix: only the newest published version inside the range. DSH
- * publishes prereleases, which default semver range matching excludes; alpha
- * prereleases never enter the matrix, so the newest stable or rc is tested.
- * The range floor and the repository runtime add no entries.
+ * The DSH matrix: only the newest published version inside the range. The
+ * owner targets stable releases and rc prereleases; alpha, beta, and every
+ * other prerelease identifier never enter. The range floor and the repository
+ * runtime add no entries.
  */
 export function selectCiVersions(range: string, published: readonly string[]): string[] {
   let floor: ReturnType<typeof minVersion>
@@ -18,7 +18,10 @@ export function selectCiVersions(range: string, published: readonly string[]): s
   }
   if (floor === null) throw new Error(`invalid DSH engines range: ${range}`)
   const options = { includePrerelease: true }
-  const eligible = published.filter((version) => !(prerelease(version) ?? []).includes('alpha'))
+  const eligible = published.filter((version) => {
+    const parts = prerelease(version)
+    return parts === null || parts[0] === 'rc'
+  })
   const newest = maxSatisfying(eligible, range, options)
   if (newest === null) {
     throw new Error(`no published @deepseek-ai/dsh version satisfies the engines range: ${range}`)

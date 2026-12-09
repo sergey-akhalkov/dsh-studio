@@ -26,8 +26,15 @@ describe('selectCiVersions', () => {
     ])
   })
 
-  it('never selects an alpha prerelease', () => {
+  it('never selects a non-rc prerelease', () => {
     expect(selectCiVersions(RANGE, ['0.2.2-rc.4', '0.2.3-alpha.3'])).toEqual(['0.2.2-rc.4'])
+    expect(selectCiVersions(RANGE, ['0.2.2-rc.2', '0.2.3-beta.1'])).toEqual(['0.2.2-rc.2'])
+  })
+
+  it('fails when the only published candidate is a non-rc prerelease', () => {
+    expect(() => selectCiVersions(RANGE, ['0.2.3-beta.1'])).toThrow(
+      /no published @deepseek-ai\/dsh version satisfies/,
+    )
   })
 
   it('fails when no published version satisfies the range', () => {

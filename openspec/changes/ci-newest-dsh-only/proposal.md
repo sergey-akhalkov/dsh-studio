@@ -9,7 +9,7 @@ spends a runner on it. The owner asked that only the newest stable or rc version
 ## What Changes
 
 - The CI matrix SHALL select only the newest published DSH version satisfying `enginesDsh` (stable
-  or rc; never an alpha prerelease).
+  or rc; never alpha, beta, or another prerelease identifier).
 - The range floor and the repository runtime SHALL NOT add matrix entries.
 - A failed published-version lookup SHALL fail the versions job instead of falling back to a floor +
   runtime matrix.

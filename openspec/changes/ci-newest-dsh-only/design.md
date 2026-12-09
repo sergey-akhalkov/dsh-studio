@@ -3,9 +3,9 @@
 ## Decisions
 
 **One matrix entry.** `scripts/ci-versions.ts` returns only the newest published version satisfying
-the range. Prereleases are considered; alpha prereleases never enter. The range floor and the runtime
-are not boundaries: the installer still allows every in-range version, and the newest stable or rc is
-validated once.
+the range. Stable releases and rc prereleases are eligible; alpha, beta, and every other prerelease
+identifier never enter. The range floor and the runtime are not boundaries: the installer still
+allows every in-range version, and the newest stable or rc is validated once.
 
 **A failed lookup fails the job.** Without the newest version, validation would silently test no
 supported release. The versions job fails with the registry error, and publication stays blocked.

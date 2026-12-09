@@ -37,7 +37,7 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       # The matrix follows dsh.json -> enginesDsh at run time: only the newest
-      # published DSH version inside the range (stable or rc; alpha never enters).
+      # published DSH stable or rc version inside the range; other prereleases never enter.
       - name: Resolve the DSH matrix from the engines range
         id: read
         run: |
