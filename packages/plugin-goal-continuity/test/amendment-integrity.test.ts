@@ -1052,5 +1052,9 @@ describe('decision evidence integrity', () => {
     harness.emitStatus('idle')
     await settle(harness)
     expect(countCalls(harness, 'resume')).toBe(1)
+    // A repeated evaluation does not resume again.
+    harness.emitStatus('idle')
+    await settle(harness)
+    expect(countCalls(harness, 'resume')).toBe(1)
   })
 })

@@ -7380,6 +7380,8 @@ function installCheckpointTool(ctx, stateFor, config, effectiveDefaultOnPending)
             }
             if (published)
                 await dropRollbackCopy();
+            // The confirmed result records the accepted journal's digest, so a local
+            // file rollback to an older copy is detectable against the session history.
             const bottleneck = input.bottleneck === undefined
                 ? 'none'
                 : `${storedText(input.bottleneck.id, workspace, MAX_CHECKPOINT_PATH_CHARS)} (${input.bottleneck.action})`;
@@ -8452,6 +8454,22 @@ export function apply(ctx, config) {
             catch {
                 return 'unreadable';
             }
+        },
+        /**
+         * The questions of one ask the supervisor still holds. The close uses this
+         * per-answer result so a released answer (a revocation or a goal edit) is
+         * not demanded as an amendment at the done/user-decision close.
+         */
+        heldQuestionIdsFor: (agent, askCallId) => {
+            if (!resolved.enabled || typeof askCallId !== 'string')
+                return [];
+            const live = agent;
+            const turn = openTurnNumber(live) ?? settledTurnOf(live) ?? 0;
+            return [
+                ...new Set(unsettledAsks(live, turn, 'session')
+                    .filter((wait) => wait.askCallId === askCallId)
+                    .flatMap((wait) => wait.questions)),
+            ];
         },
     });
     if (!resolved.enabled)
