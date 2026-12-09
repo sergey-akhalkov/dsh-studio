@@ -1,9 +1,28 @@
 import { createHash } from 'node:crypto'
 import { rm, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { CheckpointHarness, type CheckpointHarnessOptions } from './checkpoint-harness.js'
 import { noticeText } from './harness.js'
+
+/** One test-only fault: fail the final checkpoint publish rename. */
+const io = vi.hoisted(() => ({ renameBusy: 0 }))
+
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>()
+  const guarded = (async (from: unknown, to: unknown) => {
+    // The final publish renames the staged plan into place; the rollback and the
+    // staged write are separate renames and must land first.
+    if (io.renameBusy > 0 && String(from).replaceAll('\\', '/').endsWith('.json.staged')) {
+      io.renameBusy -= 1
+      const error = new Error('EBUSY: resource busy') as NodeJS.ErrnoException
+      error.code = 'EBUSY'
+      throw error
+    }
+    return (actual.rename as unknown as (...values: unknown[]) => unknown)(from, to)
+  }) as unknown as typeof actual.rename
+  return { ...actual, rename: guarded }
+})
 
 /**
  * The work_checkpoint tool, its local record, the close gate, and the
@@ -47,6 +66,7 @@ const PARALLEL = {
 let cleanup: (() => Promise<void>) | undefined
 
 afterEach(async () => {
+  io.renameBusy = 0
   await cleanup?.()
   cleanup = undefined
 })
@@ -752,6 +772,23 @@ describe('close gate', () => {
     // One periodic steer for the interval and one close refusal for the stale plan.
     expect(harness.steers).toHaveLength(2)
     expect(noticeText(harness.steers.at(-1) as never)).toContain('Work checkpoint required')
+  })
+
+  it('closes after a warned checkpoint write failure', async () => {
+    const harness = await create()
+    workingTurn(harness)
+    io.renameBusy = 1
+    const warned = await harness.checkpoint({
+      outcome: 'done',
+      verified: ['shipped'],
+      next: 'report the result',
+    })
+    expect(warned.text).toContain('could not write its local record')
+    expect(warned.text).toContain('the close gate still counts this checkpoint')
+    await harness.turnStopping()
+    // The normally completed call counts for the close even though its record did
+    // not land; only a refused amendment may leave the close stale.
+    expect(harness.steers).toHaveLength(0)
   })
 
   it('allows the close UNCHECKED after maxBlocks refusals', async () => {
