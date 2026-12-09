@@ -4,7 +4,24 @@
 
 ### Requirement: Assumption merge into the checkpoint
 
-The `work_checkpoint` tool SHALL merge a trusted host assumption for a pending ask into `decisions` as an `assumed` entry when the model supplied none. A supplied `assumed` entry SHALL require the same trust. The tool SHALL accept an explicit first amendment for an outstanding, authenticated human reply the host observed in the turn it arrived, recorded in a later turn of the same active goal epoch. A journal-only, restored, or model-supplied answer the host did not observe arrive SHALL be refused. Automatic answer merges SHALL remain scoped to the turn that received the reply. The supervisor and close gate SHALL read the authenticated decisions in the successful checkpoint receipt.
+The `work_checkpoint` tool SHALL merge a host assumption for a pending ask into `decisions` as an
+`assumed` entry when the model supplied none, after the same check. The automatic merge SHALL apply
+the confirmed-replacement check in every branch: an answer to a call replaced by a confirmed re-ask
+is never merged, and only the current call is eligible. A model-supplied `assumed` entry
+SHALL require the same trusted host assumption; a human `answered` entry is accepted alone. The same turn, epoch, and revocation check
+SHALL apply to a model-supplied `answered` decision in the `work_checkpoint` call, not only to the
+host merge. A reply event SHALL be merged in the turn it is received for a still-open ask; an answer
+already merged in an earlier turn is not carried, and the dependent lane waits for a new reply event.
+A decision recorded in an earlier turn SHALL NOT be reused by the supervisor's read path; only a new
+`user-question-reply` event received in the current turn is a fresh answer. A fresh reply to the
+original open ask SHALL be merged in that turn even when its review recorded no assumption (for
+example a user-only question), under the same call, turn, and revocation checks. The one exception
+is the first explicit later-turn amendment of an outstanding human reply: the checkpoint MAY record
+that exact reply in a later turn of the same epoch only when the host observed the reply event in the
+turn it arrived, the answer is not already recorded, and the epoch is unchanged. A journal-only,
+restored, or model-supplied answer the host did not observe arrive SHALL be refused. The supervisor
+and the close gate SHALL read the authenticated decisions persisted by the successful checkpoint
+record, not only the call arguments.
 
 #### Scenario: Model-supplied assumed needs host trust
 
@@ -182,6 +199,25 @@ The `work_checkpoint` tool SHALL merge a trusted host assumption for a pending a
 
 - **WHEN** the first amendment fails to persist and the same human reply remains current
 - **THEN** the failed attempt gives no coverage and a successful retry can record the reply
+
+#### Scenario: Original open ask answer is merged
+
+- **WHEN** a checkpoint runs in the turn a human reply answers the original open ask and its review
+  recorded no assumption
+- **THEN** the answered decision is merged into the checkpoint under the same call, turn, and
+  revocation checks
+
+#### Scenario: Replaced call answer is not merged
+
+- **WHEN** a confirmed re-ask replaced the earlier call, the successor is still pending, and the
+  predecessor receives a reply in the current turn
+- **THEN** the host merge adds no decision for the predecessor and only the current call is eligible
+
+#### Scenario: Bare explicit amendment is rejected
+
+- **WHEN** the checkpoint supplies an `answered` decision for a reply present only in a restored or
+  seeded history and the host did not observe it arrive
+- **THEN** the entry is rejected and the lane waits for a fresh answer
 
 ## ADDED Requirements
 
