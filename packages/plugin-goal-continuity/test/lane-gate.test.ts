@@ -1,7 +1,8 @@
-import { cp, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { LANE_ROOTS_PATH, laneRootStoreRoot } from '../src/host/lane-roots.ts'
 import { CheckpointHarness, type CheckpointHarnessOptions } from './checkpoint-harness.js'
 import { noticeText } from './harness.js'
 
@@ -234,6 +235,73 @@ describe('cold resume after a second writer', () => {
     })
     expect((denied as { kind?: string }).kind).toBe('deny')
     expect((denied as { reason?: string }).reason).toContain('two writers would share one checkout')
+  })
+})
+
+describe('resume entries across sessions', () => {
+  it("keeps each session's pending resume when two sessions share one child handle", async () => {
+    const prepare = async (name: string): Promise<CheckpointHarness> => {
+      const harness = await create({
+        availableTools: ['subagent'],
+        sessionId: name,
+        resolveName: (resolved: string) => (resolved === 'worker-a' ? 'child-shared' : undefined),
+      })
+      harness.turnStart()
+      await harness.checkpoint(
+        plan([lane('one', 'lane-one', ['src/a.ts']), lane('two', 'lane-two', ['src/b.ts'])]),
+      )
+      const id = String((await harness.readRecord()).checkpoint)
+      const started = await harness.workerStart(
+        'subagent',
+        { description: `checkpoint-lane: ${id}/one. Take lane one.`, cwd: '../wt-shared' },
+        { child: 'child-shared' },
+      )
+      expect((started.decision as { kind?: string }).kind).toBe('continue')
+      await harness.endWorker('child-shared')
+      const resumed = await harness.preExecute('send_message', {
+        agent: 'worker-a',
+        message: 'continue',
+      })
+      expect((resumed as { kind?: string }).kind).toBe('continue')
+      return harness
+    }
+    const reservations = async (harness: CheckpointHarness): Promise<unknown[]> => {
+      const file = join(await laneRootStoreRoot(harness.workspace), LANE_ROOTS_PATH)
+      try {
+        const parsed = JSON.parse(await readFile(file, 'utf8')) as { reservations?: unknown[] }
+        return parsed.reservations ?? []
+      } catch {
+        return []
+      }
+    }
+    const resumeStart = (harness: CheckpointHarness, runId: string): void => {
+      // The resumed child's start consumes the pending resume; a fresh start would
+      // be denied by design while the reacquired root is still held.
+      harness.emitAgent('subagent/start', {
+        runId,
+        provider: 'spawn',
+        id: 'child-shared',
+        local: true,
+        parentSessionId: harness.session.id,
+      })
+    }
+
+    // Both sessions prepare the same child handle before either start arrives; the
+    // second prepare must not replace the first session's pending resume.
+    const a = await prepare('session-resume-a')
+    const b = await prepare('session-resume-b')
+    expect(await reservations(a)).toHaveLength(1)
+    expect(await reservations(b)).toHaveLength(1)
+
+    resumeStart(a, 'run-resume-a')
+    await a.endWorker('child-shared')
+    expect(await reservations(a)).toEqual([])
+    // Consuming A's entry left B's own pending resume intact.
+    expect(await reservations(b)).toHaveLength(1)
+
+    resumeStart(b, 'run-resume-b')
+    await b.endWorker('child-shared')
+    expect(await reservations(b)).toEqual([])
   })
 })
 

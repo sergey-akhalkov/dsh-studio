@@ -40,9 +40,9 @@ after 625 seconds when `serveFixtures` returned `http://127.0.0.1:/archives/a.tg
    suppression and review admission. Reproduce failures with other files in the same Vitest pool.
    Keep the global timeouts and retry setting. Use zero retries for focused stability checks. The
    checkpoint fixture also keeps production honest: the resume map in the goal-continuity handler is
-   module-wide while a start belongs to one session, so a resumed entry for another session's handle
-   must be dropped instead of binding this session's child; two sessions using the same child handle
-   must therefore leave the other session's binding untouched.
+   module-wide while a start belongs to one session, so it is keyed by session and child handle and a
+   start reads and removes only its own session's entry; two sessions that use the same child handle
+   therefore keep their own reacquired root.
 
 2. **Copy the repository before linking worktrees.** Start with `routes.test.ts`. Its `initRepo`
    creates the same committed tree as the existing branch-specific template in `git.test.ts`.
@@ -74,6 +74,15 @@ after 625 seconds when `serveFixtures` returned `http://127.0.0.1:/archives/a.tg
    File existence currently races the write. Atomic publication also prevents a partial but
    numerically valid port from being accepted.
 
+## Risk posture
+
+The goal-continuity start and exit handlers run in one process for every session that shares it, so
+the only cross-session state is the pending-resume map and the durable lane-root store. Losing a
+session's pending resume is a P1: the store still holds the reserved root and its owner's next start
+reclaims it. Handing one session's root to another session is a P0 and must be reproduced before it
+blocks a round. This change keys the map by session and child handle and leaves the store format
+unchanged; P1 findings about fixture documentation or measurement gaps are recorded and accepted
+instead of reopening a reviewed lane.
 ## Risks / Trade-offs
 
 - [A retry masks a timing failure] → Run affected files together at the configured cap several

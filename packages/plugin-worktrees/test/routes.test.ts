@@ -4781,6 +4781,13 @@ describe('cached inventory and focused reads', { timeout: 240_000 }, () => {
 
 describe('fixture isolation', () => {
   it("keeps one copy's tracked file, branch, and linked worktree out of its sibling and the template", async () => {
+    const heads = (root: string): string =>
+      git(root, ['for-each-ref', '--format=%(refname)', 'refs/heads']).trim()
+    const worktrees = (root: string): number =>
+      git(root, ['worktree', 'list', '--porcelain'])
+        .split('\n')
+        .filter((line) => line.startsWith('worktree ')).length
+
     const container = await mkdtemp(join(tmpdir(), 'worktrees-routes-isolation-'))
     temporary.push(container)
     const first = join(container, 'first')
@@ -4789,13 +4796,7 @@ describe('fixture isolation', () => {
     await writeFile(join(first, 'README.md'), 'edited\n', 'utf8')
     git(first, ['checkout', '-q', '-b', 'case-branch'])
     git(first, ['worktree', 'add', '-q', '-b', 'case-lane', join(container, 'case-lane')])
-
-    const heads = (root: string): string =>
-      git(root, ['for-each-ref', '--format=%(refname)', 'refs/heads']).trim()
-    const worktrees = (root: string): number =>
-      git(root, ['worktree', 'list', '--porcelain'])
-        .split('`n')
-        .filter((line) => line.startsWith('worktree ')).length
+    expect(worktrees(first)).toBe(2)
 
     // The template itself never sees the branch or the linked worktree.
     const template = await templateRepo()
