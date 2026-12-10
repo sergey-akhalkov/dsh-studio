@@ -1,0 +1,16 @@
+{
+  "rule": "task-review",
+  "change": "fix-goal-completion-involvement",
+  "scope": "task",
+  "taskId": "29185539e952e1ef",
+  "digest": "7804aad4388f23fba94af3b3c768b6c73827c9a0fce90cfac81393f66003c8d6",
+  "worktreeDigest": "8aea0466652d226db310043854f981ad8eef78f6d41f08efc2d30605502b873e",
+  "verdict": "PASS",
+  "findings": [],
+  "target": {
+    "provider": "spawn",
+    "model": "gpt-6.2-astra",
+    "reasoningEffort": "xhigh"
+  },
+  "time": "2026-12-10T19:44:42.290Z"
+}

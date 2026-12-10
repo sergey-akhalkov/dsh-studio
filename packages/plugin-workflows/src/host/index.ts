@@ -3680,16 +3680,16 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
       const sessionWrites = sessionToolCalls.get(input.session) ?? []
       const pendingChanges = attributedChangeNames(workspace, sessionWrites, input.turn)
       const sessionKey = `${workspace}\0${input.session}`
+      const known = involvedChangesBySession.get(sessionKey)
       // Merge before writing: a restarted host's persisted changes must not be
       // replaced by the one change this turn happened to touch. A failed read is
       // kept in memory but never written, so the next close retries the merge
       // instead of replacing the record with a partial set.
       const storedInvolvement =
-        conditionalDefinitions.length > 0 ? await readInvolvementResult(workspace, input.session) : []
-      const involvedSet = new Set([
-        ...(storedInvolvement ?? []),
-        ...(involvedChangesBySession.get(sessionKey) ?? []),
-      ])
+        conditionalDefinitions.length > 0 || known !== undefined
+          ? await readInvolvementResult(workspace, input.session)
+          : []
+      const involvedSet = new Set([...(storedInvolvement ?? []), ...(known ?? [])])
       if (pendingChanges.length > 0) {
         for (const change of pendingChanges) involvedSet.add(change)
         involvedChangesBySession.set(sessionKey, involvedSet)
@@ -3703,9 +3703,14 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
         }
         for (const change of pendingChanges) writes.changes.add(change)
         specWritesBySession.set(sessionKey, writes)
-        if (storedInvolvement !== undefined) {
-          await writeInvolvement(workspace, input.session, [...involvedSet])
-        }
+      }
+      // A later close with no new edit still flushes a merge deferred by a failed
+      // read, so the attribution cannot be lost at the next restart.
+      if (
+        storedInvolvement !== undefined &&
+        (pendingChanges.length > 0 || involvedSet.size !== storedInvolvement.length)
+      ) {
+        await writeInvolvement(workspace, input.session, [...involvedSet])
       }
       // A persisted involvement outlives the change's archive: an archived or
       // deleted change is not involved, so no conditional definition (the
