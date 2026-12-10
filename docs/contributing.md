@@ -129,10 +129,10 @@ A full `pnpm validate` pass on that loaded host took 1026.5 s: the test phase al
 
 ### Cached Git fixtures in the dominant suites
 
-`routes` (82 cases), `pane` (12), `acceptance` (8), `overview` (13), `diff` (16), and `review-host`
+`routes` (82 cases, 81 before the new isolation case), `pane` (12), `acceptance` (8), `overview` (13), `diff` (16), and `review-host`
 (42) now build one committed repository per fixture shape and copy it into a fresh case directory;
 every case creates its own linked worktrees inside the copy, and one `routes` case proves a tracked
-file, branch, and worktree change reaches neither its sibling nor a fresh copy. A paired benchmark in
+file, branch, and worktree change reaches neither its sibling nor a fresh copy. The seed differs by shape: `pane` and `overview` commit only `README.md`, `acceptance` adds `.gitignore`, `diff` adds `.gitignore` before its scenario files, and `review-host` seeds `.gitignore` plus the change files without a `README.md`. A paired benchmark in
 alternating order measures 514 ms for `git init` plus config, two files, and a commit against 41 ms
 for the copy: about 0.47 s saved per repeated fixture.
 
@@ -141,9 +141,12 @@ between the two `pnpm test:runtime` passes: `routes` 413.8 -> 568.1 s, `pane` 14
 `review-host` 79.2 -> 101.4 s, `acceptance` 66.4 -> 85.3 s, `diff` 53.0 -> 69.0 s, `overview`
 46.6 -> 67.5 s. `review-host` alone measured 68.3 s after the change, and an interleaved `diff` A/B
 measured 59.2 s and 50.6 s with the copy against 52.2 s with per-case `git init`, so the drift
-between passes exceeds the fixture saving. Both `routes` passes exceed the 360 s per-file budget on
-this host. `review-snapshot` and `scripts/test/reviews-check.test.ts` were inspected and left
-unchanged: each case builds a distinct history instead of repeating one shape.
+between passes exceeds the fixture saving. In one adjacent pair on the same host the converted suite took
+605.4 s (82 cases) against 628.4 s (81 cases) for the parent fixture, so the converted run saved about
+23 s, close to the ~28 s the fixture benchmark predicts; an earlier pair crossed busier windows
+(622.0/594.1 s converted against 526.2/464.3 s parent) where host load dominated. Both `routes`
+passes exceed the 360 s per-file budget on this host. `review-snapshot` and `scripts/test/reviews-check.test.ts` were inspected and left
+unchanged: both repeat a small base setup, but their per-case histories diverge immediately (changed files, branches, tags), so their conversion is a follow-up rather than part of this change.
 
 ## Create a new plugin package (the main task)
 

@@ -4790,12 +4790,27 @@ describe('fixture isolation', () => {
     git(first, ['checkout', '-q', '-b', 'case-branch'])
     git(first, ['worktree', 'add', '-q', '-b', 'case-lane', join(container, 'case-lane')])
 
+    const heads = (root: string): string =>
+      git(root, ['for-each-ref', '--format=%(refname)', 'refs/heads']).trim()
+    const worktrees = (root: string): number =>
+      git(root, ['worktree', 'list', '--porcelain'])
+        .split('`n')
+        .filter((line) => line.startsWith('worktree ')).length
+
+    // The template itself never sees the branch or the linked worktree.
+    const template = await templateRepo()
+    expect(heads(template)).toBe('refs/heads/main')
+    expect(worktrees(template)).toBe(1)
+    expect(git(template, ['status', '--porcelain'])).toBe('')
+    expect(await readFile(join(template, 'README.md'), 'utf8')).toBe('# fixture\n')
+
     const sibling = join(container, 'sibling')
     await initRepo(sibling)
     expect(git(sibling, ['status', '--porcelain'])).toBe('')
     expect(git(sibling, ['branch', '--show-current']).trim()).toBe('main')
     expect(git(sibling, ['rev-parse', 'HEAD']).trim()).toBe(committed)
-    expect(git(sibling, ['worktree', 'list', '--porcelain'])).not.toContain('case-lane')
+    expect(heads(sibling)).toBe('refs/heads/main')
+    expect(worktrees(sibling)).toBe(1)
 
     // A third copy is a fresh read of the template: the mutation reached neither.
     const fresh = join(container, 'fresh')
@@ -4803,5 +4818,7 @@ describe('fixture isolation', () => {
     expect(git(fresh, ['status', '--porcelain'])).toBe('')
     expect(git(fresh, ['branch', '--show-current']).trim()).toBe('main')
     expect(git(fresh, ['rev-parse', 'HEAD']).trim()).toBe(committed)
+    expect(heads(fresh)).toBe('refs/heads/main')
+    expect(worktrees(fresh)).toBe(1)
   })
 })

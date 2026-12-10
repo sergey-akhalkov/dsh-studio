@@ -27,7 +27,7 @@ after 625 seconds when `serveFixtures` returned `http://127.0.0.1:/archives/a.tg
 
 **Non-Goals:**
 
-- Changing product behavior, OpenSpec capabilities, dependencies, test discovery, or the DSH matrix.
+- Changing product behavior beyond the cross-session resume guard the timing failure exposes, OpenSpec`n  capabilities, dependencies, test discovery, or the DSH matrix.
 - Tuning Defender, changing Git precedence on `PATH`, or enforcing one gate at a time. These are
   owner-controlled machine choices.
 
@@ -38,7 +38,11 @@ after 625 seconds when `serveFixtures` returned `http://127.0.0.1:/archives/a.tg
    startup and admission completion observable in the test fixture, and exercise the capacity
    boundary with the smallest run set that proves it. Preserve the assertions for ordinary-run
    suppression and review admission. Reproduce failures with other files in the same Vitest pool.
-   Keep the global timeouts and retry setting. Use zero retries for focused stability checks.
+   Keep the global timeouts and retry setting. Use zero retries for focused stability checks. The
+   checkpoint fixture also keeps production honest: the resume map in the goal-continuity handler is
+   module-wide while a start belongs to one session, so a resumed entry for another session's handle
+   must be dropped instead of binding this session's child; two sessions using the same child handle
+   must therefore leave the other session's binding untouched.
 
 2. **Copy the repository before linking worktrees.** Start with `routes.test.ts`. Its `initRepo`
    creates the same committed tree as the existing branch-specific template in `git.test.ts`.
