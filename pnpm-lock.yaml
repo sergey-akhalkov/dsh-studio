@@ -139,6 +139,22 @@ importers:
         specifier: 0.2.2-rc.2
         version: 0.2.2-rc.2(55820de1a201fffa8f4bf12359771ba7)
 
+  packages/plugin-coordinator:
+    dependencies:
+      '@deepseek-ai/schemastery':
+        specifier: ~3.18.5
+        version: 3.18.5
+    devDependencies:
+      '@deepseek-ai/cordis':
+        specifier: 4.1.0
+        version: 4.1.0
+      '@deepseek-ai/dsh-client-ui-primitives':
+        specifier: 0.2.2-rc.2
+        version: 0.2.2-rc.2(@deepseek-ai/cordis@4.1.0)
+      '@deepseek-ai/dsh-llm':
+        specifier: 0.2.2-rc.2
+        version: 0.2.2-rc.2(@deepseek-ai/cordis@4.1.0)(@deepseek-ai/dsh-error@0.2.2-rc.2(@deepseek-ai/cordis@4.1.0))
+
   packages/plugin-dependencies:
     devDependencies:
       '@deepseek-ai/cordis':
