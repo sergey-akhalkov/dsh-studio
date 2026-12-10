@@ -16,8 +16,9 @@ import { registerWorkflowsContribution } from './workflows.js';
  * module never installs, downloads, or fetches it. The Web-only change-list
  * route runs the documented CLI on demand for the `/openspec-apply` picker;
  * the adapter note carried by every loaded skill states the prerequisite and
- * the project-local root/cleanup rules at the point of use, and the
- * task-lifecycle skills also carry the plugin-owned task-lane guidance.
+ * the project-local root/cleanup rules at the point of use, the task-lifecycle
+ * skills also carry the plugin-owned task-lane guidance, and `openspec-explore`
+ * carries the plugin-owned explore-handoff guidance.
  */
 /** Cordis plugin name, equal to the package name. */
 export const name = '@dsh-studio/plugin-openspec';
@@ -44,6 +45,7 @@ const OPENSPEC_PACKAGE = '@fission-ai/openspec';
 const packageDirectory = fileURLToPath(new URL('..', import.meta.url));
 const assetsDirectory = join(packageDirectory, 'assets', 'openspec');
 const guidanceFile = join(packageDirectory, 'assets', 'guidance', 'task-lanes.md');
+const exploreGuidanceFile = join(packageDirectory, 'assets', 'guidance', 'explore-handoff.md');
 const delegationFile = join(packageDirectory, 'assets', 'guidance', 'change-delegation.md');
 const lockFile = join(packageDirectory, 'openspec.lock.json');
 /** Skills whose loaded body carries the plugin-owned task-lane guidance. */
@@ -52,6 +54,8 @@ const GUIDANCE_SKILLS = new Set([
     'openspec-propose',
     'openspec-update-change',
 ]);
+/** Skill whose loaded body carries the plugin-owned explore-handoff guidance. */
+const EXPLORE_SKILL = 'openspec-explore';
 function isRecord(value) {
     return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -110,9 +114,9 @@ function registerDelegationSection(ctx) {
 }
 /** Refuse a lock that no longer contains every skill the guidance targets. */
 export function assertGuidanceTargets(skills) {
-    for (const skillName of GUIDANCE_SKILLS) {
+    for (const skillName of [...GUIDANCE_SKILLS, EXPLORE_SKILL]) {
         if (!skills.some((skill) => skill.name === skillName)) {
-            throw new Error(`${name}: task-lane guidance targets missing skill "${skillName}"`);
+            throw new Error(`${name}: guidance targets missing skill "${skillName}"`);
         }
     }
 }
@@ -143,7 +147,7 @@ function adapterNote(version) {
     ].join('\n');
 }
 /** Build the provider that lists the pinned candidates and reads their bodies on demand. */
-function createSkillProvider(lock, guidance) {
+function createSkillProvider(lock, guidance, exploreGuidance) {
     const invocation = { modelInvocable: true, userInvocable: true };
     const candidates = new Map();
     for (const record of lock.skills) {
@@ -175,7 +179,7 @@ function createSkillProvider(lock, guidance) {
                 provider: PROVIDER_NAME,
                 source: 'bundled',
                 resourceBase: resourceBase(file),
-                content: `${stripFrontmatter(raw)}${GUIDANCE_SKILLS.has(candidate.name) ? `\n\n${guidance}` : ''}${adapterNote(lock.version)}`,
+                content: `${stripFrontmatter(raw)}${GUIDANCE_SKILLS.has(candidate.name) ? `\n\n${guidance}` : ''}${candidate.name === EXPLORE_SKILL ? `\n\n${exploreGuidance}` : ''}${adapterNote(lock.version)}`,
             };
         },
     };
@@ -185,7 +189,8 @@ export function apply(ctx, config = {}) {
     const lock = readLock();
     assertGuidanceTargets(lock.skills);
     const guidance = readGuidance(guidanceFile);
-    ctx.skills.registerProvider(() => createSkillProvider(lock, guidance));
+    const exploreGuidance = readGuidance(exploreGuidanceFile);
+    ctx.skills.registerProvider(() => createSkillProvider(lock, guidance, exploreGuidance));
     if (config.alwaysOn !== false)
         registerDelegationSection(ctx);
     registerChangeRoute(ctx);

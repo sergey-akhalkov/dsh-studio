@@ -266,6 +266,8 @@ export interface ReviewChangeSet {
     readonly pathsTruncated: boolean;
     readonly patch: string;
     readonly patchTruncated: boolean;
+    /** Git marked a changed file as binary, so the textual patch omits its content. */
+    readonly binary: boolean;
     /** The current snapshot checkout, named when the patch is truncated. */
     readonly reviewCwd?: string;
 }
@@ -277,6 +279,8 @@ export interface FocusedReviewContext {
     readonly changes?: ReviewChangeSet;
     /** Why the diff is unavailable, named in the prompt. */
     readonly diffUnavailable?: string;
+    /** A whole-scope integration round: its PASS contract is stricter than the shared one. */
+    readonly integration?: boolean;
 }
 export interface ReviewPromptInput {
     readonly instruction: string;

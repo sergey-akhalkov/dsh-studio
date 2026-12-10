@@ -25,16 +25,20 @@ async function readPlan(workspace, change) {
 async function noteDigest(input) {
     return await worktreeDigest(input.workspace, input.runGit ?? defaultGit);
 }
-/** The active change names; the archive collection is not an active change. */
-export async function activeChangeNames(workspace) {
+/** The active change names; undefined when the directory exists but cannot be read. */
+export async function activeChangeNamesResult(workspace) {
     let names;
     try {
         names = await readdir(join(workspace, 'openspec', 'changes'));
     }
-    catch {
-        return new Set();
+    catch (error) {
+        return error.code === 'ENOENT' ? new Set() : undefined;
     }
     return new Set(names.filter((name) => CHANGE_NAME.test(name) && name !== 'archive'));
+}
+/** The active change names; the archive collection is not an active change. */
+export async function activeChangeNames(workspace) {
+    return (await activeChangeNamesResult(workspace)) ?? new Set();
 }
 /** The archived change names. `openspec archive` writes `<date>-<name>`, a supported manual move `<name>`. */
 export async function archivedChangeNames(workspace) {
@@ -1105,7 +1109,11 @@ export async function goalCompletionRefusal(input) {
     }
     if (!input.definitions.some((definition) => definition.id === 'task-review'))
         return undefined;
-    const names = [...(await input.involved())]
+    const involved = await input.involved();
+    if (involved === undefined) {
+        return 'goal completion refused: the session involvement could not be read; retry the call. The goal stays active.';
+    }
+    const names = [...involved]
         .filter((name) => CHANGE_NAME.test(name) && name !== 'archive')
         .sort();
     const gaps = [];

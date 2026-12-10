@@ -1,0 +1,285 @@
+---
+name: session-retro
+description: >
+  Session retrospective: turns evidence from completed repository sessions into
+  durable, testable process improvement issues. Opt-in weekly; one bounded Host
+  digest, one synthesis, at most three new issues per window. Needs the gh CLI
+  and the OpenSpec CLI.
+---
+
+# Session retrospective
+
+A run looks back at sessions that are already over and asks one question: where could an earlier
+intervention have prevented rework, a wrong turn, or avoidable token and elapsed-time cost? It writes
+at most three public issues, keeps an existing issue as the canonical home for a recurring idea, and
+closes an idea only after four fully observed windows without recurrence.
+
+It never implements a fix, never opens an OpenSpec change, never edits review policy, and never
+publishes a report anywhere. The owner controls activation and cadence.
+
+## When to use it
+
+Use it when the owner has created the weekly Harness task for this repository and the run starts in a
+fresh session, or when the owner explicitly asks for a retrospective window.
+
+Do not use it to fix an issue, triage the open backlog (that is `issue-triage`), review a change, or
+run interactively mid-task. One run is one window.
+
+## Preflight
+
+Run:
+
+```text
+node scripts/session-retro.ts preflight --json
+```
+
+Stop before any public write when it reports a failure, and print its one-line remedy verbatim. It
+verifies the repository identity, `gh` authentication, the OpenSpec root, the three labels `retro`,
+`retro:repeat`, and `retro:hot`, and returns the frozen window:
+
+- `ok`, `window: { from, to }`, `firstRun`, `pending`, and `processed` on success;
+- `{ ok: false, remedy }` on a missing prerequisite.
+
+The evidence tool `session_retro_evidence` must also be available in this session. If it is not,
+stop: the `dsh-studio-session-retro` row is disabled, and the owner enables it in the profile patch
+(`disabled: false`) and starts a fresh session.
+
+Nothing is written to GitHub and no repository file changes during preflight.
+
+## The window
+
+- The first run covers all retained eligible history. `from` is absent.
+- Every later run covers `[previous window's upper cutoff, now - 24 hours)`. A session whose last
+  activity is at or after `now - 24 hours` is too recent and belongs to the next window.
+- A failed or interrupted run keeps its pending window. `preflight` returns that same pending window;
+  never widen or move it on a retry.
+- A missed invocation extends the next window. It does not create extra quiet weeks.
+- Private progress lives under `.dsh/session-retro/`: cutoffs, the pending window, processed event
+  positions, and recent window boundaries. It never holds candidate text or an idea backlog; the
+  script deletes the plan file after a successful publication.
+
+## Evidence
+
+Call the tool once per window, passing `from` as `since`, `to` as `until`, and the `processed` map
+from preflight or the previous digest:
+
+```text
+session_retro_evidence(since: <from>, until: <to>, processed: <processed>)
+```
+
+The digest is the only session evidence you receive. It has these fields:
+
+- `window` — the frozen window;
+- `complete` and `gaps` — whether every source was readable and joinable;
+- `coverage` — per source (`sessions`, `reviews`, `checkpoints`, `changes`): examined, empty,
+  missing, unreadable, omitted;
+- `sessions` — selection counters, skipped inherited and processed events, recorded usage;
+- `ownerFeedback` — bounded direct-owner excerpts with an opaque session reference;
+- `injectedMessages` — non-owner messages counted, never quoted;
+- `findings` — review-finding classes with counts and one bounded example;
+- `checkpoints` — outcome, bottleneck action, remedy targets, and turn;
+- `changes` — active and archived changes with `Fixes`, active scope, and review completeness;
+- `processed` — event positions to pass on the next run;
+- `omitted` — examples dropped by the 32 KiB bound.
+
+Read it once. Do not search the session corpus yourself, do not ask for a transcript, and do not treat
+one finding class as a cause: `missing-test (142)` is not a proposal until the evidence shows the
+shared trigger, the intervention, and what could have caught it earlier.
+
+A partial digest does not stop positive evidence from supporting a recommendation. It does stop a
+quiet-window close: pass `fullyObserved: false` in the plan whenever `complete` is `false`.
+
+## Synthesis
+
+One synthesis over the whole digest. For each candidate, state:
+
+1. the observed breakdown and its downstream effect;
+2. the earliest practical intervention, its trigger, and the repository component it touches;
+3. an acceptance check — a fixture or action and its expected result — including the case that
+   previously escaped.
+
+Drop a candidate whose public facts cannot be established without local sessions, review records, or
+`.dsh` state: withhold it and report it privately. A finding class, a shared file, or a count alone
+never justifies a proposal; the evidence must show the cause the intervention addresses.
+
+Merge candidates with the same cause and intervention. Rank them by observed user impact,
+independent support, and avoidable rework. Use time or token figures only when the digest recorded
+them; label anything else as an expectation, not an observation.
+
+## Existing ideas and ownership
+
+Before synthesis writes anything public, read the canonical inventory:
+
+```text
+node scripts/session-retro.ts inventory --json
+```
+
+It returns every open and closed issue, including issues without `retro`, with labels, bodies, and
+comments. When `complete` is `false`, stop: a truncated inventory blocks every create.
+
+Match by hidden key and by meaning, across titles, bodies, and comments:
+
+- the hidden key is `<!-- dsh-studio:retro-key=<key> -->`; a different wording may keep the same key;
+- a match in an existing issue body **or comment** prevents creation; use that issue;
+- compare the cause, the intervention, and the acceptance condition; a shared broad class or file is
+  not a match;
+- a differently worded match keeps the canonical issue and key.
+
+Check active changes with `openspec list --json`, read each change's proposal and tasks, and resolve
+`Fixes #<n>` lines. A `Refs` line alone does not establish ownership.
+
+- A candidate an active change already covers is not created. When that change names a matching
+  issue in `Fixes #<n>`, post one marked `tracked in <change>` comment there for this window.
+- When the owning change has no matching issue that can receive the comment, report the ownership
+  privately and create no public destination. Creating a duplicate issue is forbidden.
+- When several active changes name the candidate ambiguously, withhold it.
+
+## The issue template
+
+Every new issue carries these five sections plus hidden markers. The script appends the markers; do
+not add them yourself.
+
+| Field            | Sufficient public content                                                                                                        |
+| ---------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| What             | The observed behavior, its consequence, and the intended behavior.                                                               |
+| Evidence         | Sanitized observations, their scope and counts, and a reproducible repository condition or a safe synthetic example.            |
+| Proposed change  | The earliest intervention, its trigger, and the affected repository component.                                                   |
+| Acceptance       | A fixture or action and its expected result, including the case that previously escaped.                                         |
+| Environment      | Relevant public versions, configuration assumptions, and tracked repository-relative paths.                                      |
+
+Use this skeleton:
+
+```markdown
+## What
+
+<observed behavior, consequence, intended behavior>
+
+## Evidence
+
+<scope and counts; a repository condition or a synthetic example>
+
+## Proposed change
+
+<earliest intervention, trigger, component>
+
+## Acceptance
+
+<fixture or action and expected result>
+
+## Environment
+
+<Node/pnpm/DSH versions and tracked repository-relative paths>
+```
+
+Every fact must be implementable and testable from the issue and the tracked repository alone. Name
+only paths that exist in the tracked checkout. Use synthetic examples for session material; never
+quote a real session or name a foreign project.
+
+## Unsafe or underspecified ideas
+
+Withhold a candidate instead of publishing when any of these is true:
+
+- the public facts require a session quote, a session identifier, an absolute machine path, a
+  credential or token, a foreign project name, or an untracked path;
+- the acceptance cannot be observed from the repository;
+- the cause or intervention is ambiguous, and resolving it would need private evidence.
+
+Report withheld candidates and the reason in the private run report. Sanitizing a candidate by
+deleting the facts needed to implement it is not publishing it.
+
+## Publication
+
+One repository-side entry point owns every public write:
+
+```text
+node scripts/session-retro.ts publish --plan .dsh/session-retro/plan.json
+```
+
+Write the plan file with the JSON shape the script documents. Every public create, comment, label,
+close, and reopen goes through this script; never call `gh issue create`, `gh issue comment`,
+`gh issue edit`, `gh issue close`, or `gh issue reopen` yourself.
+
+The script re-runs preflight, re-reads the whole inventory and active changes, validates the exact
+outgoing title, body, hidden markers, and comments with `scanMachinePaths`, `scanSecrets`, and the
+additional session-identifier, credential, absolute-path, traversal, untracked-path, and
+foreign-project rules, then applies one change at a time. A failed validation sends no write and
+prints only the failing rule, never the rejected value.
+
+Publication outcomes:
+
+- `created` — issues created in this window;
+- `commented`, `labeled`, `reopened`, `closed` — lifecycle actions, one per issue and window;
+- `withheld` — overflow, ambiguous ownership, or unverified public provenance;
+- `quiet` — per-issue quiet-window state.
+
+The script reads the stored issue and comment back after every write and compares them with the
+approved content. Only then does it record the window as successful. Replaying a completed window
+creates no issue and posts no second comment.
+
+## Recurrence and priority
+
+- The first observation opens or matches an issue labeled `retro`.
+- A second distinct observation window adds `retro:repeat` and one comment carrying the window marker
+  `<!-- dsh-studio:retro-window=<window> -->`.
+- The third distinct window also adds `retro:hot` and retains `retro:repeat`.
+- Several sessions in one window strengthen the evidence but count as one occurrence.
+- Each later recurrence contributes at most one comment per issue and window.
+- A closed issue that recurs is reopened with one marked evidence comment that records the new
+  occurrence and its earned labels.
+- Resolve recurrences before applying the three-create cap, and never create a second issue for an
+  idea that already has a canonical issue.
+
+## Quiet windows
+
+After four consecutive fully observed windows without recurrence, the run closes the open `retro`
+issue with one comment containing `retro:one-off` and records the quiet state privately.
+
+- Only a successful window with `fullyObserved: true` can establish a quiet absence.
+- An empty successful window counts as quiet when the digest is complete.
+- An interrupted run, a coverage gap, a missed scheduled invocation, or a window with incomplete
+  coverage cannot close an issue and does not count as a quiet window.
+- Replaying a window preserves its counts; it does not add another `retro:one-off` comment.
+
+## The cap and overflow
+
+At most three new issues per window, including retries. Count issues already created in the pending
+window against the cap. Process recurrences and lifecycle updates first, then the three highest-ranked
+new ideas. Report every remaining candidate privately; never create a fourth issue and never publish
+an overflow report.
+
+## Report
+
+End with a private report, not a public one:
+
+- the window (`from`, `to`, first run or pending retry) and the digest's coverage gaps;
+- the public actions the script performed, with issue numbers;
+- candidates withheld for safety, ambiguity, ownership, or the cap;
+- the quiet-window state and any issue due to close or reopen.
+
+One table with the action, issue number, labels, and reason is enough.
+
+## Recovery
+
+- A failed validation or write leaves the pending window in place. Fix the cause, then rerun
+  `publish` with the same plan; it reconciles what already landed.
+- An ambiguous `gh` create response may still have created the issue. Rerun; the inventory finds the
+  issue by its hidden key and window marker, and no second create is sent.
+- An interruption between a comment, a label, and a state update is reconciled on rerun: the window
+  marker prevents a duplicate comment, and the script adds the missing labels and corrects the state.
+- A stale publisher lock is a real overlap. Wait for the other run or stop it; do not delete the lock
+  while a publisher may still be alive. The script prints the exact lock path and the removal
+  command.
+- If the private progress is lost, GitHub retains the backlog and occurrence history. Rebuild coverage
+  from the retained corpus and collect four verifiable quiet windows before closing anything.
+
+## Safety
+
+- The only public write scope is retro issues and their comments, labels, and open/closed state in
+  `sergey-akhalkov/dsh-studio`.
+- Never create an OpenSpec change, implement a recommendation, publish a report elsewhere, or maintain
+  a local or Hindsight idea backlog.
+- Never put a session identifier, session quote, machine path, credential, token, foreign project
+  name, or untracked path into public content, including hidden HTML comments. The script validates
+  hidden markers too.
+- The owner controls activation and cadence. To stop future runs, disable the weekly Harness task and
+  the `dsh-studio-session-retro` row.

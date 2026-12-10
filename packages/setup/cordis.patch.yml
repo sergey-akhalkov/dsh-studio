@@ -12,6 +12,8 @@
       name: "@dsh-studio/plugin-answer-page"
     - id: dsh-studio-codex-subagent
       name: "@dsh-studio/plugin-codex-subagent"
+    - id: dsh-studio-coordinator
+      name: "@dsh-studio/plugin-coordinator"
     - id: dsh-studio-dependencies
       name: "@dsh-studio/plugin-dependencies"
     - id: dsh-studio-exploratory-testing
@@ -140,6 +142,9 @@
       name: "@dsh-studio/plugin-rust"
     - id: dsh-studio-serena-guidance
       name: "@dsh-studio/plugin-serena"
+    - id: dsh-studio-session-retro
+      name: "@dsh-studio/plugin-session-retro"
+      disabled: true
     - id: dsh-studio-settings
       name: "@dsh-studio/plugin-settings"
     - id: dsh-studio-telegram
@@ -397,6 +402,14 @@
     sweepAt: 04:00
     autoRemove: managed
     minIdleMinutes: 15
+- id: dsh-studio-coordinator
+  config:
+    quietPressurePercent: 60
+    immediatePressurePercent: 85
+    quietTurns: 40
+    idleMinutes: 120
+    consecutiveFailures: 2
+    answerMinutes: 30
 - id: dsh-studio-goal-continuity
   config:
     enabled: true

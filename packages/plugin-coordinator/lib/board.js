@@ -1,0 +1,323 @@
+/**
+ * The durable workspace board: manager generations, topics, decisions, and
+ * claims live in one Host storage domain, so a successor and a restarted Host
+ * read the same records. The board is an in-memory mirror of one open domain;
+ * every mutation persists before it becomes visible.
+ *
+ * Records are untrusted when they come back from storage: the declared table
+ * schemas validate every field before a record enters the board.
+ */
+/** Stable identity of the board domain. */
+export const BOARD_DOMAIN_NAME = 'dsh-studio-coordinator';
+export const BOARD_DOMAIN_VERSION = 1;
+function invalid(path, expected) {
+    throw new Error(`coordinator board record ${path} must be ${expected}`);
+}
+function stored(value, path) {
+    if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+        invalid(path, 'an object');
+    }
+    return value;
+}
+function text(value, path) {
+    if (typeof value !== 'string' || value === '')
+        invalid(path, 'a non-empty string');
+    return value;
+}
+function count(value, path, minimum, integer) {
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < minimum) {
+        invalid(path, `a number >= ${String(minimum)}`);
+    }
+    if (integer && !Number.isInteger(value))
+        invalid(path, 'an integer');
+    return value;
+}
+function flag(value, path) {
+    if (typeof value !== 'boolean')
+        invalid(path, 'a boolean');
+    return value;
+}
+function stringList(value, path) {
+    if (!Array.isArray(value))
+        invalid(path, 'an array of strings');
+    return value.map((entry, index) => text(entry, `${path}[${String(index)}]`));
+}
+function oneOf(value, path, allowed) {
+    if (typeof value !== 'string' || !allowed.includes(value)) {
+        invalid(path, `one of ${allowed.join(', ')}`);
+    }
+    return value;
+}
+const TOPIC_REASONS = ['decision', 'timeout', 'unavailable', 'failure'];
+function parseManager(value) {
+    const record = stored(value, 'managers');
+    return {
+        sessionId: text(record.sessionId, 'managers.sessionId'),
+        workspace: text(record.workspace, 'managers.workspace'),
+        number: count(record.number, 'managers.number', 1, true),
+        status: oneOf(record.status, 'managers.status', ['current', 'retired']),
+        roots: stringList(record.roots, 'managers.roots'),
+        generation: count(record.generation, 'managers.generation', 1, true),
+        openedAt: count(record.openedAt, 'managers.openedAt', 0, false),
+        lastActivityAt: count(record.lastActivityAt, 'managers.lastActivityAt', 0, false),
+        failures: count(record.failures, 'managers.failures', 0, true),
+        rotationPending: flag(record.rotationPending, 'managers.rotationPending'),
+    };
+}
+function parseTopic(value) {
+    const record = stored(value, 'topics');
+    return {
+        id: text(record.id, 'topics.id'),
+        workspace: text(record.workspace, 'topics.workspace'),
+        asker: text(record.asker, 'topics.asker'),
+        question: text(record.question, 'topics.question'),
+        ...(record.resource === undefined
+            ? {}
+            : { resource: text(record.resource, 'topics.resource') }),
+        participants: stringList(record.participants, 'topics.participants'),
+        openedAt: count(record.openedAt, 'topics.openedAt', 0, false),
+        status: oneOf(record.status, 'topics.status', ['open', 'closed']),
+        ...(record.reason === undefined
+            ? {}
+            : { reason: oneOf(record.reason, 'topics.reason', TOPIC_REASONS) }),
+        ...(record.outcome === undefined ? {} : { outcome: text(record.outcome, 'topics.outcome') }),
+        ...(record.holder === undefined ? {} : { holder: text(record.holder, 'topics.holder') }),
+        ...(record.decidedBy === undefined
+            ? {}
+            : { decidedBy: text(record.decidedBy, 'topics.decidedBy') }),
+        ...(record.closedAt === undefined
+            ? {}
+            : { closedAt: count(record.closedAt, 'topics.closedAt', 0, false) }),
+    };
+}
+function parseDecision(value) {
+    const record = stored(value, 'decisions');
+    return {
+        id: text(record.id, 'decisions.id'),
+        topicId: text(record.topicId, 'decisions.topicId'),
+        workspace: text(record.workspace, 'decisions.workspace'),
+        decidedBy: oneOf(record.decidedBy, 'decisions.decidedBy', ['coordinator', 'fallback']),
+        reason: oneOf(record.reason, 'decisions.reason', TOPIC_REASONS),
+        ...(record.coordinator === undefined
+            ? {}
+            : { coordinator: text(record.coordinator, 'decisions.coordinator') }),
+        ...(record.holder === undefined ? {} : { holder: text(record.holder, 'decisions.holder') }),
+        outcome: text(record.outcome, 'decisions.outcome'),
+        at: count(record.at, 'decisions.at', 0, false),
+    };
+}
+function parseClaim(value) {
+    const record = stored(value, 'claims');
+    if (!Array.isArray(record.claims))
+        invalid('claims.claims', 'an array of claims');
+    return {
+        workspace: text(record.workspace, 'claims.workspace'),
+        resource: text(record.resource, 'claims.resource'),
+        claims: record.claims.map((entry, index) => {
+            const claim = stored(entry, `claims.claims[${String(index)}]`);
+            return {
+                root: text(claim.root, `claims.claims[${String(index)}].root`),
+                at: count(claim.at, `claims.claims[${String(index)}].at`, 0, false),
+            };
+        }),
+        ...(record.holder === undefined ? {} : { holder: text(record.holder, 'claims.holder') }),
+        ...(record.leasedAt === undefined
+            ? {}
+            : { leasedAt: count(record.leasedAt, 'claims.leasedAt', 0, false) }),
+        state: oneOf(record.state, 'claims.state', ['held', 'unassigned']),
+    };
+}
+function parseMessage(value) {
+    const record = stored(value, 'messages');
+    return {
+        id: text(record.id, 'messages.id'),
+        topicId: text(record.topicId, 'messages.topicId'),
+        workspace: text(record.workspace, 'messages.workspace'),
+        author: text(record.author, 'messages.author'),
+        kind: oneOf(record.kind, 'messages.kind', ['question', 'outcome']),
+        text: text(record.text, 'messages.text'),
+        at: count(record.at, 'messages.at', 0, false),
+    };
+}
+/** The declared board domain; `defineDomain`-compatible without a DSH import. */
+export const BOARD_SPEC = {
+    name: BOARD_DOMAIN_NAME,
+    version: BOARD_DOMAIN_VERSION,
+    tables: {
+        managers: { valueSchema: { parse: parseManager } },
+        topics: { valueSchema: { parse: parseTopic } },
+        decisions: { valueSchema: { parse: parseDecision } },
+        claims: { valueSchema: { parse: parseClaim } },
+        messages: { valueSchema: { parse: parseMessage } },
+    },
+};
+const TABLE_NAMES = ['managers', 'topics', 'decisions', 'claims', 'messages'];
+/** Key one claim by its workspace and resource without ambiguity. */
+export function claimKey(workspace, resource) {
+    return JSON.stringify([workspace, resource]);
+}
+/** Bound one model-facing board line. */
+function bounded(line, max) {
+    return line.length <= max ? line : `${line.slice(0, Math.max(0, max - 1))}…`;
+}
+/** One readable board state for a workspace, bounded for a prompt context. */
+export class Board {
+    #managers = new Map();
+    #topics = new Map();
+    #decisions = new Map();
+    #claims = new Map();
+    #messages = new Map();
+    #domain;
+    constructor(domain) {
+        this.#domain = domain;
+    }
+    /** Open the domain and reconstruct the board from its persisted records. */
+    static async open(storage) {
+        const domain = await storage.open(BOARD_SPEC);
+        const board = new Board(domain);
+        try {
+            for (const [key, value] of domain.table('managers').entries()) {
+                board.#managers.set(key, parseManager(value));
+            }
+            for (const [key, value] of domain.table('topics').entries()) {
+                board.#topics.set(key, parseTopic(value));
+            }
+            for (const [key, value] of domain.table('decisions').entries()) {
+                board.#decisions.set(key, parseDecision(value));
+            }
+            for (const [key, value] of domain.table('claims').entries()) {
+                board.#claims.set(key, parseClaim(value));
+            }
+            for (const [key, value] of domain.table('messages').entries()) {
+                board.#messages.set(key, parseMessage(value));
+            }
+        }
+        catch (error) {
+            await domain.close().catch(() => undefined);
+            throw error;
+        }
+        return board;
+    }
+    /** The declared table names, in domain order. */
+    static get tables() {
+        return TABLE_NAMES;
+    }
+    /** Release the domain handle. */
+    async close() {
+        await this.#domain.close();
+    }
+    managers() {
+        return [...this.#managers.values()].sort((left, right) => left.number - right.number);
+    }
+    managerOf(sessionId) {
+        return this.#managers.get(sessionId);
+    }
+    managersFor(workspace) {
+        return this.managers().filter((manager) => manager.workspace === workspace);
+    }
+    currentManager(workspace) {
+        const current = this.managersFor(workspace).filter((manager) => manager.status === 'current');
+        return current.at(-1);
+    }
+    /** Current coordinator Session IDs across every workspace in this Host. */
+    currentManagerIds() {
+        return this.managers()
+            .filter((manager) => manager.status === 'current')
+            .map((manager) => manager.sessionId);
+    }
+    topics(workspace) {
+        const topics = [...this.#topics.values()].sort((left, right) => left.openedAt - right.openedAt);
+        return workspace === undefined
+            ? topics
+            : topics.filter((topic) => topic.workspace === workspace);
+    }
+    openTopics(workspace) {
+        return this.topics(workspace).filter((topic) => topic.status === 'open');
+    }
+    topic(id) {
+        return this.#topics.get(id);
+    }
+    decisions(workspace) {
+        const decisions = [...this.#decisions.values()].sort((left, right) => left.at - right.at);
+        return workspace === undefined
+            ? decisions
+            : decisions.filter((decision) => decision.workspace === workspace);
+    }
+    claim(workspace, resource) {
+        return this.#claims.get(claimKey(workspace, resource));
+    }
+    claims(workspace) {
+        return [...this.#claims.values()]
+            .filter((claim) => claim.workspace === workspace)
+            .sort((left, right) => left.resource.localeCompare(right.resource));
+    }
+    /** Persisted coordination messages, oldest first. */
+    messages(workspace) {
+        const messages = [...this.#messages.values()].sort((left, right) => left.at - right.at);
+        return workspace === undefined
+            ? messages
+            : messages.filter((message) => message.workspace === workspace);
+    }
+    messagesFor(topicId) {
+        return [...this.#messages.values()]
+            .filter((message) => message.topicId === topicId)
+            .sort((left, right) => left.at - right.at);
+    }
+    /** Every workspace the board has ever coordinated in this Host. */
+    workspaces() {
+        return [...new Set(this.managers().map((manager) => manager.workspace))];
+    }
+    async putManager(record) {
+        await this.#domain.table('managers').put(record.sessionId, parseManager(record));
+        this.#managers.set(record.sessionId, record);
+    }
+    async putTopic(record) {
+        await this.#domain.table('topics').put(record.id, parseTopic(record));
+        this.#topics.set(record.id, record);
+    }
+    async putDecision(record) {
+        await this.#domain.table('decisions').put(record.id, parseDecision(record));
+        this.#decisions.set(record.id, record);
+    }
+    async putClaim(record) {
+        const key = claimKey(record.workspace, record.resource);
+        await this.#domain.table('claims').put(key, parseClaim(record));
+        this.#claims.set(key, record);
+    }
+    async putMessage(record) {
+        await this.#domain.table('messages').put(record.id, parseMessage(record));
+        this.#messages.set(record.id, record);
+    }
+    /**
+     * The model-facing board for one workspace: the current manager, open topics
+     * with their original opening time, claims and holders, and recent decisions.
+     * Bounded so the coordinator prompt stays predictable.
+     */
+    render(workspace) {
+        const lines = [`Workspace: ${workspace}`];
+        const manager = this.currentManager(workspace);
+        if (manager === undefined) {
+            lines.push('Current coordinator: none');
+        }
+        else {
+            lines.push(`Current coordinator: Session ${manager.sessionId} (#${String(manager.number)}); coordinated roots: ${manager.roots.length === 0 ? 'none yet' : manager.roots.join(', ')}`);
+        }
+        const open = this.openTopics(workspace);
+        lines.push(`Open topics: ${String(open.length)}`);
+        for (const topic of open.slice(-10)) {
+            const resource = topic.resource === undefined ? '' : ` about ${topic.resource}`;
+            lines.push(`- ${topic.id} from ${topic.asker}${resource} opened ${new Date(topic.openedAt).toISOString()}: ${bounded(topic.question, 400)}`);
+        }
+        const claims = this.claims(workspace);
+        lines.push(`Resource claims: ${String(claims.length)}`);
+        for (const claim of claims.slice(0, 10)) {
+            lines.push(`- ${claim.resource}: ${claim.holder === undefined ? 'unassigned' : `held by ${claim.holder}`}; claimants: ${claim.claims.length === 0 ? 'none' : claim.claims.map((entry) => entry.root).join(', ')}`);
+        }
+        const decisions = this.decisions(workspace).slice(-10);
+        lines.push(`Recent decisions: ${String(decisions.length)}`);
+        for (const decision of decisions) {
+            lines.push(`- ${decision.topicId}: ${bounded(decision.outcome, 300)} (${decision.reason}; ${decision.decidedBy}${decision.coordinator === undefined ? '' : ` ${decision.coordinator}`})`);
+        }
+        return lines.join('\n');
+    }
+}

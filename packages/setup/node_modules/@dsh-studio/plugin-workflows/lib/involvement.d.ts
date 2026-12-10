@@ -13,3 +13,16 @@ export declare function readInvolvement(workspace: string, session: string): Pro
  */
 export declare function readInvolvementResult(workspace: string, session: string): Promise<readonly string[] | undefined>;
 export declare function writeInvolvement(workspace: string, session: string, changes: readonly string[]): Promise<void>;
+/** A session's known involved changes plus whether every source could be read. */
+export interface InvolvementSnapshot {
+    /** Every active change known from the in-memory set, the record, or a write. */
+    readonly changes: Set<string>;
+    /**
+     * Whether the persisted record and the active-change set were both readable.
+     * The goal guard refuses an incomplete snapshot; the turn-close gates keep the
+     * known changes so a failed read cannot skip them.
+     */
+    readonly complete: boolean;
+}
+/** Merge the involvement sources, distinguishing a failed read from an empty set. */
+export declare function involvementSnapshot(tracked: readonly string[], stored: readonly string[] | undefined, active: ReadonlySet<string> | undefined): InvolvementSnapshot;

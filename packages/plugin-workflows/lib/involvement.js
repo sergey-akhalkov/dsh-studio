@@ -50,3 +50,16 @@ export async function writeInvolvement(workspace, session, changes) {
         await unlink(temporary).catch(() => undefined);
     }
 }
+/** Merge the involvement sources, distinguishing a failed read from an empty set. */
+export function involvementSnapshot(tracked, stored, active) {
+    const changes = new Set(tracked);
+    if (stored !== undefined)
+        for (const change of stored)
+            changes.add(change);
+    if (active !== undefined) {
+        for (const change of [...changes])
+            if (!active.has(change))
+                changes.delete(change);
+    }
+    return { changes, complete: stored !== undefined && active !== undefined };
+}

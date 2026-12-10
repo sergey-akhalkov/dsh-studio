@@ -1729,6 +1729,10 @@ async function writeRecord(path, record) {
         return false;
     }
 }
+/** Checksum of the exact record bytes one rollback copy restores. */
+function receiptDigestOf(bytes) {
+    return createHash('sha256').update(bytes).digest('hex');
+}
 /**
  * Read the current record one rollback copy would restore. Absence is not an
  * error; a read or parse failure is, and must keep the rollback copy.
@@ -7456,6 +7460,15 @@ function installCheckpointTool(ctx, stateFor, config, effectiveDefaultOnPending)
                             typeof pending.journal !== 'string')) {
                         throw new Error('malformed rollback copy');
                     }
+                    const predecessorBytes = typeof pending.record === 'string' ? pending.record : undefined;
+                    // The copy is the only confirmed predecessor, so its exact bytes must
+                    // match the checksum saved with it. A copy that lost bytes is kept and
+                    // the call fails retryably instead of overwriting a confirmed record
+                    // the copy cannot prove it should replace.
+                    if (predecessorBytes !== undefined &&
+                        receiptDigestOf(predecessorBytes) !== pending.recordDigest) {
+                        throw new Error('unverified rollback copy');
+                    }
                     const currentRead = readRollbackCurrent(recordPath);
                     // An unreadable or unparseable current record is not absence: keep the
                     // copy and fail this call retryably instead of deleting the only copy
@@ -7481,7 +7494,6 @@ function installCheckpointTool(ctx, stateFor, config, effectiveDefaultOnPending)
                     // as a confirmed result or as the saved predecessor. A rejected publish
                     // or an absent record restores the predecessor; any other readable
                     // record is protected while the copy is the only confirmed predecessor.
-                    const predecessorBytes = typeof pending.record === 'string' ? pending.record : undefined;
                     const savedPredecessor = predecessorBytes !== undefined &&
                         currentRead.status === 'ok' &&
                         currentRead.text === predecessorBytes;
@@ -7735,6 +7747,7 @@ function installCheckpointTool(ctx, stateFor, config, effectiveDefaultOnPending)
                 version: 1,
                 rejectedCallId: callId,
                 record: previousRecord ?? null,
+                recordDigest: previousRecord === undefined ? null : receiptDigestOf(previousRecord),
                 ...(preparedJournal === undefined
                     ? {}
                     : { journal: confirmedJournal === undefined ? null : confirmedJournal }),

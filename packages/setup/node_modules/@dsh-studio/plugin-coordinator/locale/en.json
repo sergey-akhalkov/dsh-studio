@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Coordinator",
+    "description": "Workspace session coordinator: a live root can escalate a coordination question, one pinned root Session decides it from a durable board with claims and leases, and a quiet users icon marks that Session in the sidebar"
+  }
+}

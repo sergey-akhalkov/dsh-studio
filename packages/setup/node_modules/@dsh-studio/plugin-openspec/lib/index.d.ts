@@ -10,8 +10,9 @@ import type { Context } from '@deepseek-ai/cordis';
  * module never installs, downloads, or fetches it. The Web-only change-list
  * route runs the documented CLI on demand for the `/openspec-apply` picker;
  * the adapter note carried by every loaded skill states the prerequisite and
- * the project-local root/cleanup rules at the point of use, and the
- * task-lifecycle skills also carry the plugin-owned task-lane guidance.
+ * the project-local root/cleanup rules at the point of use, the task-lifecycle
+ * skills also carry the plugin-owned task-lane guidance, and `openspec-explore`
+ * carries the plugin-owned explore-handoff guidance.
  */
 /** Cordis plugin name, equal to the package name. */
 export declare const name = "@dsh-studio/plugin-openspec";

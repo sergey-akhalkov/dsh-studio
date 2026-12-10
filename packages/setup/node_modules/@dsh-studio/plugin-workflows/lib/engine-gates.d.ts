@@ -31,6 +31,8 @@ export interface GateDecision {
     /** The ready-to-paste remedy a steer prints; present on a refusal. */
     readonly steer?: string;
 }
+/** The active change names; undefined when the directory exists but cannot be read. */
+export declare function activeChangeNamesResult(workspace: string): Promise<Set<string> | undefined>;
 /** The active change names; the archive collection is not an active change. */
 export declare function activeChangeNames(workspace: string): Promise<Set<string>>;
 /** The archived change names. `openspec archive` writes `<date>-<name>`, a supported manual move `<name>`. */
@@ -182,10 +184,11 @@ export interface GoalGuardInput {
         readonly arguments?: unknown;
     };
     /**
-     * The active changes this session is involved in. Read only when the call is a
-     * goal completion and the task-review definition is installed.
+     * The active changes this session is involved in, or undefined when the
+     * involvement cannot be resolved. Read only when the call is a goal completion
+     * and the task-review definition is installed.
      */
-    readonly involved: () => Promise<ReadonlySet<string>>;
+    readonly involved: () => Promise<ReadonlySet<string> | undefined>;
 }
 /**
  * The goal-complete guard: completing a goal is refused while a change the

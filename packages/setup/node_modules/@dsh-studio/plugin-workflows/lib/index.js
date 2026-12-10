@@ -13,7 +13,7 @@ import { runWorkflowCommand } from './commands.js';
 import { buildConditionContext, conditionNeedsWorktree, evaluateConditions } from './condition.js';
 import { KNOWN_LEGACY_SOURCES, resolveOwnership, retryReviewDefinitionId, reviewIdentityOf, reviewStoreOf, workspaceDefinitionsDirectory, } from './definitions.js';
 import { listEditorDefinitions, readEditorDefinitionDocument, registerEditorRoutes, } from './editor-api.js';
-import { activeChangeNames, archivedChangeNames, codeChangedThisTurn, evaluateOwnedLaneGate, evaluateOwnedProgressGate, goalCompletionRefusal, laneFingerprint, PLAN_LANE_ID, pruneLaneDecisions, reviewRunSteer, reviewUnitSummary, reviewUnits, reviewUnitText, sectionCommandFits, sectionUnitIdentity, startTagsOf, taskTicksOf, } from './engine-gates.js';
+import { activeChangeNames, activeChangeNamesResult, archivedChangeNames, codeChangedThisTurn, evaluateOwnedLaneGate, evaluateOwnedProgressGate, goalCompletionRefusal, laneFingerprint, PLAN_LANE_ID, pruneLaneDecisions, reviewRunSteer, reviewUnitSummary, reviewUnits, reviewUnitText, sectionCommandFits, sectionUnitIdentity, startTagsOf, taskTicksOf, } from './engine-gates.js';
 import { evaluateEvent } from './evaluate.js';
 import { commandMatches, currentSpecDigest, ignoredWrite, lastCodeWriteAt, readWorkspaceFile, sameCheckDirectory, verifyEvidence, workspaceFilePresence, } from './evidence.js';
 import { adaptUserQuestions, OwnedCalls, requestMainStep, } from './executors.js';
@@ -23,7 +23,7 @@ import { defaultGit, implementationFingerprint, worktreeDigest } from './git.js'
 import { WorkflowHealth } from './health.js';
 import { HostAuth } from './host-auth.js';
 import { advanceIntake } from './intake.js';
-import { readInvolvement, readInvolvementResult, writeInvolvement } from './involvement.js';
+import { involvementSnapshot, readInvolvement, readInvolvementResult, writeInvolvement, } from './involvement.js';
 import { Journal, MAX_RECORD_BYTES, toolResultText, workflowsDirectory, } from './journal.js';
 import { LaneRootStoreError, laneRootOfChild, laneRootStoreRoot, linkedWorktreeRoot, markLaneRootLive, releaseLaneRoot, releaseLaneRootByChild, reserveLaneRoot, reserveLaneRootWhenFree, } from './lane-roots.js';
 import { writeProgressNote } from './notes.js';
@@ -3788,7 +3788,8 @@ export function apply(ctx, config = {}) {
                                 metrics.lastWriteAt !== undefined;
                             // Share the close's read-only collection: an involved sibling
                             // change with a shell-only implementation edit is evaluated too.
-                            const changes = await involvedChangesOf(activeWorkspace, sessionId, payload.turn);
+                            const changes = (await involvedChangesOf(activeWorkspace, sessionId, payload.turn))
+                                .changes;
                             for (const change of tickedChanges)
                                 changes.add(change);
                             const texts = [];
@@ -8026,7 +8027,10 @@ export function apply(ctx, config = {}) {
             const goalRefusal = await goalCompletionRefusal({
                 workspace,
                 definitions,
-                involved: () => involvedChangesOf(workspace, sessionId, turns.get(sessionId)),
+                involved: async () => {
+                    const snapshot = await involvedChangesOf(workspace, sessionId, turns.get(sessionId));
+                    return snapshot.complete ? snapshot.changes : undefined;
+                },
                 exec: {
                     name: exec.name,
                     ...(exec.arguments === undefined ? {} : { arguments: exec.arguments }),
@@ -8264,20 +8268,16 @@ export function apply(ctx, config = {}) {
      * The active changes a session is involved in at one close: its tracked
      * writes, the persisted involvement, and the changes its observed writes
      * name. A persisted involvement outlives the change's archive, so an archived
-     * change is not involved.
+     * change is not involved. `complete` is false when the record or the active
+     * set could not be read, so a fail-closed caller can retry instead of reading
+     * it as no involvement while the close gates keep the known changes.
      */
     const involvedChangesOf = async (workspace, session, turn) => {
-        const changes = new Set(involvedChangesBySession.get(`${workspace}\0${session}`) ?? []);
-        for (const change of await readInvolvement(workspace, session))
-            changes.add(change);
+        const tracked = new Set(involvedChangesBySession.get(`${workspace}\0${session}`) ?? []);
         for (const change of attributedChangeNames(workspace, sessionToolCalls.get(session) ?? [], turn)) {
-            changes.add(change);
+            tracked.add(change);
         }
-        const active = await activeChangeNames(workspace);
-        for (const change of [...changes])
-            if (!active.has(change))
-                changes.delete(change);
-        return changes;
+        return involvementSnapshot([...tracked], await readInvolvementResult(workspace, session), await activeChangeNamesResult(workspace));
     };
     /**
      * The engine-owned gate refusals for one turn close. Both gates are owned by
@@ -8287,7 +8287,7 @@ export function apply(ctx, config = {}) {
     const ownedGateRefusal = async (workspace, session, turn, agent) => {
         const calls = sessionToolCalls.get(session) ?? [];
         const metrics = turnMetrics.get(session);
-        const changes = await involvedChangesOf(workspace, session, turn);
+        const changes = (await involvedChangesOf(workspace, session, turn)).changes;
         if (changes.size === 0)
             return undefined;
         // An owned gate acts only when the tracked report certifies its replayed
@@ -9065,7 +9065,7 @@ export function apply(ctx, config = {}) {
                         // their due rows first so a lane settled since the last close does
                         // not linger in the panel as `due, not started`.
                         const closeChanges = [
-                            ...(await involvedChangesOf(workspace, sessionId, payload.turn)),
+                            ...(await involvedChangesOf(workspace, sessionId, payload.turn)).changes,
                         ].sort();
                         // Read every plan first: the cached rows must be updated synchronously
                         // afterwards, so a verdict that retires a row during these reads is
@@ -9634,7 +9634,7 @@ export function apply(ctx, config = {}) {
             // change. The change watcher can only name the session active at
             // delivery time, so a foreign change's run must never hold this close
             // (spec: "Session-scoped review triggers", "Foreign session not steered").
-            const involved = await involvedChangesOf(workspace, sessionId, payload.turn);
+            const involved = (await involvedChangesOf(workspace, sessionId, payload.turn)).changes;
             for (const run of ordered) {
                 if (stopped())
                     break;

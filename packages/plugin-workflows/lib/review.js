@@ -755,6 +755,8 @@ const GIT_TREE = /^[0-9a-f]{40}$/u;
 /** The complete prior-finding inventory, keyed by its stable id. Never truncated. */
 function previousFindingsBlock(previous) {
     const lines = ['## Previous findings', ''];
+    if (previous.length === 0)
+        lines.push('(none)');
     for (const entry of previous) {
         const finding = entry.finding;
         lines.push(`- ${entry.id} [${finding.severity}] (${finding.class}) ${finding.title}`, `  - Evidence: ${finding.evidence}`, `  - Fix: ${finding.fix}`);
@@ -842,7 +844,10 @@ export function renderReviewPrompt(input) {
     }
     lines.push('', "- Severity rubric. P0 (blocks) only with a reproducible test or a probe on the shipped code showing: lost or corrupted persisted state (run, approval, record), a gate or security bypass, a reviewer activation that contradicts a stop recorded in this process, or a crash on the main path. Anything else is at most P1 (limited blast radius, no data loss, no gate bypass). A theoretical interleaving without a reproduction is hardening, not a finding: mention it in prose. After a unit's third round only a new P0 with a reproduction blocks. If every finding is P1, return PASS and record those findings: FINDINGS is reserved for a P0.", '', 'Return exactly one fenced JSON block whose `digest` is the value above, `verdict` is `PASS` or `FINDINGS`, and `findings` lists only P0/P1 items with `class`, `title`, `evidence`, and `fix`. Prose outside that block is ignored.');
     if (input.focused !== undefined) {
-        lines.push('', 'This is a focused re-review: also return `previous` with exactly one `{ "id": "f1", "status": "closed" | "open" }` entry for every prior id listed above, and repeat each `open` prior id by exactly one finding carrying `previousId` with that id. A `closed` prior id must not be named by a finding.');
+        lines.push('', 'This is a focused re-review: also return `previous` with exactly one `{ "id": "f1", "status": "closed" | "open" }` entry for every prior id listed above (use `[]` when there are none), and repeat each `open` prior id by exactly one finding carrying `previousId` with that id. A `closed` prior id must not be named by a finding.');
+        if (input.focused.integration === true) {
+            lines.push('', 'This focused integration round is stricter than the shared rubric: return `PASS` only when every prior id is `closed` and `findings` is empty, including P1 observations. When a prior finding is still open or any new P0/P1 exists, return `FINDINGS` naming each open prior id or new finding. A `PASS` that leaves a prior id open or carries any finding is invalid output and writes no `PASS`.');
+        }
     }
     return lines.join('\n');
 }
@@ -1764,12 +1769,19 @@ function failureOutcome(record, error, failureClass, transient, retryAfterMs) {
         },
     };
 }
-function priorFindingsOf(value) {
-    if (!isRecord(value) || value.verdict !== 'FINDINGS')
+function priorFindingsOf(value, acceptPass) {
+    if (!isRecord(value))
+        return undefined;
+    const pass = value.verdict === 'PASS';
+    if (value.verdict !== 'FINDINGS' && !(acceptPass && pass))
         return undefined;
     if (typeof value.digest !== 'string')
         return undefined;
-    if (!Array.isArray(value.findings) || value.findings.length === 0)
+    if (!Array.isArray(value.findings))
+        return undefined;
+    // A FINDINGS record must carry at least one finding; a PASS may carry the
+    // remaining P1 observations or none at all.
+    if (!pass && value.findings.length === 0)
         return undefined;
     const findings = [];
     for (const raw of value.findings) {
@@ -1801,8 +1813,12 @@ function priorFindingsOf(value) {
             : {}),
     };
 }
-/** The unit's own latest record, when it is a FINDINGS record this change can focus. */
-async function priorFindingsFor(input) {
+/**
+ * The unit's own latest record when it can supply a focused comparison. A task
+ * or section review accepts only `FINDINGS`; an integration round also accepts
+ * a `PASS`, including one carrying P1 observations or none.
+ */
+async function priorFindingsFor(input, acceptPass = false) {
     const spec = input.step.review;
     if (spec === undefined)
         return undefined;
@@ -1827,19 +1843,27 @@ async function priorFindingsFor(input) {
         const taskId = input.prepared.section?.recordId ?? input.task?.id;
         if (spec.scope === 'task' && value.taskId !== taskId)
             return undefined;
-        return priorFindingsOf(value);
+        return priorFindingsOf(value, acceptPass);
     }
     catch {
         return undefined;
     }
 }
+/** Git's marker for a changed binary file whose content the textual patch omits. */
+const BINARY_CHANGE = /^(?:Binary files .* differ|GIT binary patch)$/mu;
 /** Bound the changed-path list and the patch; the prior inventory is never bounded. */
 function boundedChanges(fromTree, toTree, statuses, patch, reviewCwd) {
     const entries = statuses
         .split('\n')
         .map((line) => line.trimEnd())
         .filter((line) => line !== '');
+    // Git ends every patch line with a newline: the trailing empty split element
+    // is the terminator, not a line. Counting it would flag an exact-limit patch
+    // as truncated. The text is rebuilt without that terminator, never trimEnd()ed,
+    // so significant trailing whitespace on the last line survives.
     const lines = patch.split('\n');
+    if (lines[lines.length - 1] === '')
+        lines.pop();
     let used = 0;
     let bytes = 0;
     for (const line of lines) {
@@ -1854,8 +1878,9 @@ function boundedChanges(fromTree, toTree, statuses, patch, reviewCwd) {
         toTree,
         paths: entries.slice(0, MAX_CHANGED_PATHS),
         pathsTruncated: entries.length > MAX_CHANGED_PATHS,
-        patch: lines.slice(0, used).join('\n').trimEnd(),
+        patch: lines.slice(0, used).join('\n'),
         patchTruncated: used < lines.length,
+        binary: BINARY_CHANGE.test(patch),
         ...(reviewCwd === undefined ? {} : { reviewCwd }),
     };
 }
@@ -1899,14 +1924,58 @@ async function changesSince(input, priorTree) {
         };
     }
 }
-/** The focused prompt inputs when the unit's own latest record is a moved FINDINGS. */
+/**
+ * The focused prompt inputs when the unit's own latest authoritative record can
+ * supply a complete comparison. A task or section round needs a moved
+ * `FINDINGS`; a whole-scope `integration-review` round also accepts a moved
+ * `PASS` (with its P1 observations or an empty inventory) when the frozen plan
+ * and the complete tree diff prove the comparison accounts for the current
+ * inputs. Anything less is a full round.
+ */
 async function focusedAttempt(input, record) {
-    // Whole-spec reviews have no stored tree to diff, so they stay full reviews.
-    if (input.step.review?.scope !== 'task')
+    const spec = input.step.review;
+    if (spec === undefined)
         return undefined;
-    const prior = await priorFindingsFor(input);
+    const integration = spec.scope !== 'task' && reviewPhase(spec.scope, spec.phase) === 'integration';
+    // Whole-spec reviews have no stored tree to diff, so they stay full reviews.
+    if (spec.scope !== 'task' && !integration)
+        return undefined;
+    const prior = await priorFindingsFor(input, integration);
     if (prior === undefined || prior.digest === record.digest)
         return undefined;
+    if (integration) {
+        // A live-worktree fallback reviews inputs that can move during the round,
+        // and a pruned or missing frozen tree cannot prove the comparison.
+        if (input.prepared.reviewCwd === undefined || input.prepared.tree === undefined)
+            return undefined;
+        if (prior.reviewedTree === undefined)
+            return undefined;
+        // The active change artifacts are frozen outside the tree diff: the current
+        // frozen plan digest combined with the prior reviewed tree must reproduce
+        // the prior record's digest, or the plan (the review scope) moved.
+        const reproduced = reviewDigest({
+            scope: 'whole',
+            specDigest: input.prepared.specDigest,
+            tree: prior.reviewedTree,
+        });
+        if (reproduced !== prior.digest)
+            return undefined;
+        const built = await changesSince(input, prior.reviewedTree);
+        if (built.changes === undefined ||
+            built.changes.pathsTruncated ||
+            built.changes.patchTruncated ||
+            built.changes.binary) {
+            return undefined;
+        }
+        const previous = prior.findings.map((finding, index) => ({
+            id: `f${String(index + 1)}`,
+            finding,
+        }));
+        return {
+            ids: previous.map((entry) => entry.id),
+            context: { previous, changes: built.changes, integration: true },
+        };
+    }
     // A section whose covered set changed is a different review scope: a newly
     // checked task may have existed before the prior tree, so its defects stay
     // outside the focused diff and would be approved unread.
@@ -1989,7 +2058,12 @@ async function prepareAttempt(input, now) {
             record,
             prompt,
             preview,
-            ...(focused === undefined ? {} : { priorIds: focused.ids }),
+            ...(focused === undefined
+                ? {}
+                : {
+                    priorIds: focused.ids,
+                    focusedIntegration: focused.context.integration === true,
+                }),
         };
     }
     catch (error) {
@@ -2010,7 +2084,7 @@ function resultFailure(error, fallback) {
         ...(failure.retryAfterMs === undefined ? {} : { retryAfterMs: failure.retryAfterMs }),
     };
 }
-async function executeAttempt(input, record, prompt, priorIds, controller, stopped) {
+async function executeAttempt(input, record, prompt, priorIds, focusedIntegration, controller, stopped) {
     let child;
     // A frozen snapshot runs in its checkout; a live fallback runs where the
     // session works, not implicitly in the parent's directory.
@@ -2105,6 +2179,24 @@ async function executeAttempt(input, record, prompt, priorIds, controller, stopp
             },
         });
     }
+    // The shared parser permits a PASS with P1 observations and an open P1. A
+    // focused integration PASS must bind the new digest with every prior finding
+    // closed and zero findings; anything else is invalid output, never a PASS.
+    if (focusedIntegration && parsed.verdict === 'PASS') {
+        const open = (parsed.previous ?? []).filter((entry) => entry.status === 'open');
+        if (open.length > 0 || parsed.findings.length > 0) {
+            const named = open.map((entry) => entry.id);
+            return withThread({
+                record,
+                result: {
+                    kind: 'failure',
+                    error: `a focused integration PASS requires every prior finding closed and zero findings${named.length === 0 ? '' : `; prior finding(s) ${named.join(', ')} stayed open`}; return FINDINGS naming each open prior id or new finding, then re-run the review on the current digest`,
+                    failureClass: 'invalid-output',
+                    transient: false,
+                },
+            });
+        }
+    }
     // A frozen snapshot is authoritative: a write during the run belongs to the
     // next round and makes the record stale, never discards this verdict. The
     // mutation guard applies only to the live-worktree fallback.
@@ -2174,7 +2266,7 @@ export async function beginReviewAttempt(input) {
             reject(new Error('the review timed out after the configured review timeout'));
         }, input.timeoutMs);
     });
-    const result = executeAttempt(input, prepared.record, prepared.prompt, prepared.priorIds, controller, stopped)
+    const result = executeAttempt(input, prepared.record, prepared.prompt, prepared.priorIds, prepared.focusedIntegration === true, controller, stopped)
         .finally(() => {
         if (timer !== undefined)
             clearTimeout(timer);

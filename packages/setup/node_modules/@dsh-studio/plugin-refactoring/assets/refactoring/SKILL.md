@@ -70,6 +70,14 @@ project's own files and tools:
 - The project's lint, dependency, duplication, and mutation tools, when they already exist.
 - Specs, contracts, and docs: the requirements a boundary or a duplicate is supposed to honor.
 - The issue tracker and incident notes, when the project has them.
+- The project's review records: round findings, task-review verdicts, and the reproductions attached to
+  them. A fresh reproduction that reopens a P0 class in one area is evidence for D; the structural
+  decision it exposes is evidence for A. Cite the round identifier and the finding for each one.
+
+Review history is evidence, not a directory: a finding count or a merge-commit count sets no factor
+value by itself. When review records are unavailable or cannot establish a round's area, class, or
+fresh reproduction, record the evidence gap in `audit.md`, exclude the unsupported rounds from the
+count, and continue with the other sources.
 
 Record the baseline in `audit.md` (raw evidence appendix) and summarize every decision-relevant fact
 in `design.md`. A factor value without an evidence reference is not accepted: the candidate stays
@@ -96,6 +104,9 @@ values are judgment calls and must name their evidence.
 | R | verification risk | strong oracles, fast tests | no tests, hidden or dynamic behavior |
 | F | feasibility | reproducible, rollback exists | environment unavailable, no rollback |
 
+Fresh reproductions across rounds support D; the structural decision they expose supports A. A count
+of findings or rounds does not by itself set a factor value.
+
 ```text
 value = (H + 1) * (C + D + A + M) * (B + 1)
 cost  = (E + 1) * (R + F + 1)
@@ -111,8 +122,21 @@ fix, never a refactor on a red baseline.
 
 - Select the highest-ROI eligible candidate. Record the rejected candidates and why they lost.
 - Hard overrides outrank the score and are exempt from repeat exclusion: an active P0/P1 defect or
-  incident, a security or data risk, or a critical contract contradiction. Select a hard-override
-  path before any score-based candidate.
+  incident, a security or data risk, a critical contract contradiction, or fresh reproductions
+  reopening the same P0 class in the same area in three or more distinct review rounds. Select a
+  hard-override path before any score-based candidate, even when it repeats the previous cycle's area.
+  The user still approves or replaces the path.
+- Review-round counting: the host project's non-convergence policy sets the threshold when it defines
+  one; otherwise the threshold is three distinct rounds. Count a round once, only when its finding
+  carries a fresh reproduction that traces the failure to the same structural decision. A repeated
+  report adds no round; several findings in one round count once. Two qualifying rounds under the
+  default threshold leave ordinary selection in effect; when the host policy requires four qualifying
+  rounds, three leave ordinary selection in effect and a fourth distinct qualifying round triggers the
+  override. Rounds whose reproductions trace to independent causes do not accumulate even under one
+  label. Evaluate each area and each P0 class separately: findings that reach the threshold only by
+  combining classes or areas do not qualify. Incomplete review records do not qualify either; record
+  the evidence gap in `audit.md`. A qualifying path is a hard override and is presented ahead of
+  higher-scoring candidates.
 - Anti-repetition: exclude the previous cycle's area unless a hard override applies. When every
   candidate repeats, rotate the path class and the area.
 - WIP limit: one active audit A and one active, unclassified refactor B. Start no new audit while
@@ -135,14 +159,23 @@ delta spec. Its artifacts come from `templates.md` in this package:
 
 - `proposal.md` — why this audit now, scope, expected decision, non-goals.
 - `design.md` — audit method, sources, factor anchors, the full ROI register summary, selection and
-  rejected candidates, approval record, risks. This is the reviewed decision record.
+  rejected candidates, the effective review-round threshold and its source, approval record, risks.
+  This is the reviewed decision record.
 - `audit.md` — raw baseline evidence appendix: architecture map, churn and coupling tables, metrics,
   commands.
 - `brief.md` — project profile appendix: stack, commands, environments, contracts, criticality.
 - `findings/P-*.md` — one candidate path per file: evidence, the nine factor values, the score, the
-  proposed class, the target, the safety-net cost, and the risk. The whole-spec review reads these
-  records.
+  proposed class, the target, the safety-net cost, and the risk. A review-round path also carries
+  `Review signal` (the area, the P0 class, the qualifying rounds, and their finding references) and
+  `Class removal` (the decision the current structure permits and the proposed target).
+  The whole-spec review reads these records.
 - `tasks.md` — scan, register, user gate 1, create B or record the no-path decision, close.
+
+When a review-round override selects the path, `audit.md` cites the source findings, the selected
+`findings/P-<n>.md` records the area, the P0 class, each qualifying round identifier, its finding
+reference, and what its fresh reproduction demonstrates, and `design.md` records the effective
+threshold, its source (the default or the cited host policy), and the reason for selection before the
+path is presented for approval.
 
 The review-safe layout is deliberate: every decision-relevant fact lives in `proposal.md`,
 `design.md`, `tasks.md`, or a `findings/P-*.md` record. `audit.md` and `brief.md` hold the raw
@@ -169,6 +202,13 @@ artifacts come from `templates.md`:
 
 B names exactly one path and its scope. It states that no product behavior changes and names the
 oracles that prove it. No path approval means no `refactor-*` change.
+
+For a path selected under the review-round override, `design.md` links the recurring P0 class and the
+decision the current structure permits to the approved structural target, and the target MUST remove
+that decision through one invariant, a state model, or a structured input. A guard that handles the
+latest reproduction while leaving the same invalid decision possible is rejected and revised before
+the structural target is presented for approval. The verification contract names the class
+reproduction.
 
 ## Spec-less refactor change
 
@@ -265,6 +305,8 @@ Before B closes, all of the following are recorded:
 - The full suite is green.
 - The targeted measured metric improved without another metric regressing beyond its budget.
 - At least one automated ratchet guards the target architecture.
+- For a review-round path, the same automated ratchet and class reproduction fail on the old structure
+  for the original P0 class and pass on the target; the behavior oracles pass on both structures.
 - Rollback is verified or documented, and the knowledge capture is written.
 
 A ratchet is a dependency rule, a public API snapshot, a duplication threshold, a complexity
@@ -274,6 +316,14 @@ lint, test, or CI. A refactor that cannot leave a guard is either a pure move or
 Metrics are evidence, not goals: files or modules per representative change, cycles and boundary
 violations, duplicated tokens, build and test duration, defect-fix density. Coverage percentage and
 line count alone are not accepted.
+
+### Class-removal proof
+
+A review-round refactor proves the structural claim with one class reproduction and the same ratchet
+on both structures: the record shows the original P0 class failing on the old structure and passing on
+the target, and the behavior oracles passing on both. When either ratchet result is missing, the
+ratchet passes on the old structure, fails there for an unrelated reason, or fails on the target, the
+refactor records the missing proof and stays open.
 
 ## Ratchet baseline
 

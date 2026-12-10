@@ -1,0 +1,156 @@
+import type { UserMessage } from '@deepseek-ai/dsh-llm';
+import type { Board } from './board.js';
+import type { CoordinatorConfig } from './config.js';
+import { type CoordinatorScope } from './scope.js';
+/**
+ * Coordinator lifecycle over the durable board: root-only escalation, manager
+ * selection and rotation, autonomous decisions, lease updates, and fallback.
+ * All agent and storage access is injected so the Host wires the real services
+ * while tests drive the same rules with fakes.
+ */
+/** The Session facts the coordinator reads. */
+export interface HostSessionLike {
+    readonly id: string;
+    readonly header?: {
+        readonly parentSession?: string;
+        readonly origin?: string;
+    };
+}
+/** The Agent members the coordinator drives. */
+export interface HostAgentLike {
+    readonly session: HostSessionLike;
+    readonly status: 'idle' | 'running';
+    followup(message: UserMessage): void;
+    inject(message: UserMessage): void;
+}
+/** The agents service the coordinator needs. */
+export interface AgentServiceLike {
+    get(sessionId: string): HostAgentLike | undefined;
+    list(): readonly HostAgentLike[];
+    turnBoundaryOf(session: HostSessionLike): {
+        readonly lastTurn: number;
+    };
+    create(options: {
+        readonly sessionId: string;
+        readonly meta?: {
+            readonly cwd?: string;
+        };
+        readonly agentOptions?: AgentRouteOptions;
+        readonly setup?: (scope: CoordinatorScope) => void;
+    }): Promise<{
+        readonly agent: HostAgentLike;
+    }>;
+    resume(options: {
+        readonly resumeSessionId: string;
+        readonly agentOptions?: AgentRouteOptions;
+        readonly setup?: (scope: CoordinatorScope) => void;
+    }): Promise<{
+        readonly agent: HostAgentLike;
+    }>;
+}
+/** The subagent registry's root resolution. */
+export interface SubagentServiceLike {
+    rootOf(caller: HostAgentLike): HostAgentLike;
+}
+/** The working-directory service. */
+export interface WorkingDirectoryLike {
+    get(session: HostSessionLike): string;
+}
+/** The durable workspace registry members the coordinator reads. */
+export interface WorkspaceRegistryLike {
+    readonly archivedSessionIds?: readonly string[];
+    pinSession(sessionId: string): Promise<void>;
+}
+/** The title service's rename. */
+export interface SessionTitleLike {
+    rename(session: HostSessionLike, title: string): unknown;
+}
+/** The token meter's context pressure reading. */
+export interface TokenMeterLike {
+    contextPressure(session: HostSessionLike): {
+        readonly pressureTokens: number;
+        readonly contextWindow: number;
+    };
+}
+/** The route a new coordinator falls back to until its Session records a choice. */
+export interface AgentRouteOptions {
+    readonly provider?: string;
+    readonly model?: string;
+    readonly reasoningEffort?: string;
+}
+/** The Host's default model selection. */
+export interface AgentDefaultModelLike {
+    currentSelection(): {
+        readonly provider: string;
+        readonly model: string;
+        readonly reasoningEffort?: string;
+    };
+}
+export interface CoordinatorDeps {
+    readonly board: Board;
+    readonly config: CoordinatorConfig;
+    readonly agents: AgentServiceLike;
+    readonly subagents: SubagentServiceLike;
+    readonly workingDirectory: WorkingDirectoryLike;
+    readonly workspaceRegistry: WorkspaceRegistryLike;
+    readonly sessionTitle: SessionTitleLike;
+    readonly tokenMeter: TokenMeterLike;
+    readonly agentDefaultModel: AgentDefaultModelLike;
+    readonly now: () => number;
+    readonly log?: (message: string) => void;
+}
+export interface EscalationInput {
+    readonly question: string;
+    readonly resource?: string;
+}
+export interface EscalationOutcome {
+    readonly kind: 'declined' | 'no-peers' | 'escalated';
+    readonly text: string;
+    readonly topicId?: string;
+    readonly coordinator?: string;
+}
+export interface DecisionInput {
+    readonly topicId: string;
+    readonly holder?: string;
+    readonly outcome?: string;
+}
+export interface DecisionOutcome {
+    readonly settled: boolean;
+    readonly text: string;
+}
+/** Every published outcome carries the authority boundary with it. */
+export declare const AUTHORITY_LINE = "Coordination decisions are advisory and never authorize a destructive action; that approval remains with the acting Session.";
+/** The display label of a workspace directory. */
+export declare function workspaceLabel(workspace: string): string;
+export declare class Coordinator {
+    #private;
+    constructor(deps: CoordinatorDeps);
+    /** Current coordinator Session IDs across this Host. */
+    currentManagerIds(): string[];
+    /** Whether one Session is a current coordinator. */
+    isCoordinator(sessionId: string | undefined): boolean;
+    /**
+     * Escalate one coordination question from a live root. A lone root or a
+     * subagent never creates a manager or topic.
+     */
+    escalate(caller: HostAgentLike, input: EscalationInput): Promise<EscalationOutcome>;
+    /** Publish one coordinator decision: record, then lease, then notify. */
+    decide(caller: HostAgentLike, input: DecisionInput): Promise<DecisionOutcome>;
+    /**
+     * Evaluate deadlines and deferred rotations. Called by the Host timer and by
+     * tests with a controlled clock.
+     */
+    evaluate(): Promise<void>;
+    /**
+     * Record one coordinator turn outcome: a successful turn resets consecutive
+     * failures, an errored turn counts one and may rotate the manager immediately.
+     */
+    recordTurnResult(sessionId: string, failed: boolean): Promise<void>;
+    /**
+     * Mark one manager unavailable: its open topics close with the fallback and
+     * the generation retires. The next escalation creates a successor.
+     */
+    managerUnavailable(sessionId: string): Promise<void>;
+}
+/** Whether one raw coordinator tool argument names a known action. */
+export declare function coordinatorAction(value: unknown): 'escalate' | 'decide' | undefined;

@@ -1,0 +1,176 @@
+/**
+ * The durable workspace board: manager generations, topics, decisions, and
+ * claims live in one Host storage domain, so a successor and a restarted Host
+ * read the same records. The board is an in-memory mirror of one open domain;
+ * every mutation persists before it becomes visible.
+ *
+ * Records are untrusted when they come back from storage: the declared table
+ * schemas validate every field before a record enters the board.
+ */
+/** One table of an opened storage domain. */
+export interface StorageTableLike<V> {
+    get(key: string): V | undefined;
+    entries(): IterableIterator<[string, V]>;
+    put(key: string, value: V): Promise<void>;
+}
+/** One opened domain handle. */
+export interface StorageDomainLike {
+    table(name: string): StorageTableLike<unknown>;
+    close(): Promise<void>;
+}
+/** A declared table schema, as the domain facility validates it. */
+export interface StorageTableSpecLike {
+    readonly valueSchema: {
+        parse(value: unknown): unknown;
+    };
+}
+/** The storage-domain facility's open seam. */
+export interface StorageServiceLike {
+    open(spec: {
+        readonly name: string;
+        readonly version: number;
+        readonly tables: Readonly<Record<string, StorageTableSpecLike>>;
+    }): Promise<StorageDomainLike>;
+}
+/** Stable identity of the board domain. */
+export declare const BOARD_DOMAIN_NAME = "dsh-studio-coordinator";
+export declare const BOARD_DOMAIN_VERSION = 1;
+export interface ManagerRecord {
+    sessionId: string;
+    workspace: string;
+    number: number;
+    status: 'current' | 'retired';
+    roots: string[];
+    generation: number;
+    openedAt: number;
+    lastActivityAt: number;
+    failures: number;
+    rotationPending: boolean;
+}
+export type TopicReason = 'decision' | 'timeout' | 'unavailable' | 'failure';
+export interface TopicRecord {
+    id: string;
+    workspace: string;
+    asker: string;
+    question: string;
+    resource?: string;
+    participants: string[];
+    openedAt: number;
+    status: 'open' | 'closed';
+    reason?: TopicReason;
+    outcome?: string;
+    holder?: string;
+    decidedBy?: string;
+    closedAt?: number;
+}
+export interface DecisionRecord {
+    id: string;
+    topicId: string;
+    workspace: string;
+    decidedBy: 'coordinator' | 'fallback';
+    reason: TopicReason;
+    coordinator?: string;
+    holder?: string;
+    outcome: string;
+    at: number;
+}
+export interface ClaimRecord {
+    workspace: string;
+    resource: string;
+    claims: Array<{
+        root: string;
+        at: number;
+    }>;
+    holder?: string;
+    leasedAt?: number;
+    state: 'held' | 'unassigned';
+}
+/** One persisted coordination message: the question or a published outcome. */
+export interface MessageRecord {
+    id: string;
+    topicId: string;
+    workspace: string;
+    author: string;
+    kind: 'question' | 'outcome';
+    text: string;
+    at: number;
+}
+declare function parseManager(value: unknown): ManagerRecord;
+declare function parseTopic(value: unknown): TopicRecord;
+declare function parseDecision(value: unknown): DecisionRecord;
+declare function parseClaim(value: unknown): ClaimRecord;
+declare function parseMessage(value: unknown): MessageRecord;
+/** The declared board domain; `defineDomain`-compatible without a DSH import. */
+export declare const BOARD_SPEC: {
+    readonly name: "dsh-studio-coordinator";
+    readonly version: 1;
+    readonly tables: {
+        readonly managers: {
+            readonly valueSchema: {
+                readonly parse: typeof parseManager;
+            };
+        };
+        readonly topics: {
+            readonly valueSchema: {
+                readonly parse: typeof parseTopic;
+            };
+        };
+        readonly decisions: {
+            readonly valueSchema: {
+                readonly parse: typeof parseDecision;
+            };
+        };
+        readonly claims: {
+            readonly valueSchema: {
+                readonly parse: typeof parseClaim;
+            };
+        };
+        readonly messages: {
+            readonly valueSchema: {
+                readonly parse: typeof parseMessage;
+            };
+        };
+    };
+};
+/** Key one claim by its workspace and resource without ambiguity. */
+export declare function claimKey(workspace: string, resource: string): string;
+/** One readable board state for a workspace, bounded for a prompt context. */
+export declare class Board {
+    #private;
+    private constructor();
+    /** Open the domain and reconstruct the board from its persisted records. */
+    static open(storage: StorageServiceLike): Promise<Board>;
+    /** The declared table names, in domain order. */
+    static get tables(): readonly string[];
+    /** Release the domain handle. */
+    close(): Promise<void>;
+    managers(): ManagerRecord[];
+    managerOf(sessionId: string): ManagerRecord | undefined;
+    managersFor(workspace: string): ManagerRecord[];
+    currentManager(workspace: string): ManagerRecord | undefined;
+    /** Current coordinator Session IDs across every workspace in this Host. */
+    currentManagerIds(): string[];
+    topics(workspace?: string): TopicRecord[];
+    openTopics(workspace: string): TopicRecord[];
+    topic(id: string): TopicRecord | undefined;
+    decisions(workspace?: string): DecisionRecord[];
+    claim(workspace: string, resource: string): ClaimRecord | undefined;
+    claims(workspace: string): ClaimRecord[];
+    /** Persisted coordination messages, oldest first. */
+    messages(workspace?: string): MessageRecord[];
+    messagesFor(topicId: string): MessageRecord[];
+    /** Every workspace the board has ever coordinated in this Host. */
+    workspaces(): string[];
+    putManager(record: ManagerRecord): Promise<void>;
+    putTopic(record: TopicRecord): Promise<void>;
+    putDecision(record: DecisionRecord): Promise<void>;
+    putClaim(record: ClaimRecord): Promise<void>;
+    putMessage(record: MessageRecord): Promise<void>;
+    /**
+     * The model-facing board for one workspace: the current manager, open topics
+     * with their original opening time, claims and holders, and recent decisions.
+     * Bounded so the coordinator prompt stays predictable.
+     */
+    render(workspace: string): string;
+}
+export {};
