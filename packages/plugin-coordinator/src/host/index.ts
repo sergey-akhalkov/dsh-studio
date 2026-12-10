@@ -1,5 +1,5 @@
 import type { Context } from '@deepseek-ai/cordis'
-import { type Board, Board as BoardClass, type StorageServiceLike } from './board.js'
+import { type Board, Board as BoardClass, defaultHostId, type StorageServiceLike } from './board.js'
 import { Config, type CoordinatorConfig, resolveConfig } from './config.js'
 import {
   type AgentDefaultModelLike,
@@ -105,6 +105,8 @@ interface ApplyServices extends CoordinatorHostServices {
 export interface CoordinatorHostOptions extends CoordinatorHostServices {
   readonly config: CoordinatorConfig
   readonly now: () => number
+  /** Stable Host profile identity; omitted uses the running profile. */
+  readonly hostId?: string
   readonly log?: (message: string) => void
 }
 
@@ -122,7 +124,7 @@ export interface CoordinatorHost {
 export async function openCoordinatorHost(
   options: CoordinatorHostOptions,
 ): Promise<CoordinatorHost> {
-  const board = await BoardClass.open(options.storageDomain)
+  const board = await BoardClass.open(options.storageDomain, options.hostId ?? defaultHostId())
   const coordinator = new CoordinatorLifecycle({
     board,
     config: options.config,
@@ -136,6 +138,9 @@ export async function openCoordinatorHost(
     now: options.now,
     ...(options.log === undefined ? {} : { log: options.log }),
   })
+  // A manager already live when the plugin loads (an ordinary chat resumed it
+  // before the row mounted) gets its role and guard before it can be handed work.
+  for (const agent of options.agents.list()) coordinator.adopt(agent)
   return { board, coordinator }
 }
 
@@ -355,6 +360,12 @@ export async function apply(rawCtx: Context, config?: unknown): Promise<void> {
   ctx.effect(() => () => {
     void board.close()
   })
+
+  // A manager resumed by ordinary chat arrives as a new Agent: compose its
+  // coordinator role and guard here, before it can be handed a topic.
+  ctx.on('agent/created', ((payload: { agent?: HostAgentLike }) => {
+    if (payload.agent !== undefined) coordinator.adopt(payload.agent)
+  }) as (...args: never[]) => void)
 
   tools.register(coordinatorToolDefinition(coordinator))
 

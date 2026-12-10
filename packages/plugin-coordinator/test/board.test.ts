@@ -1,6 +1,15 @@
 import { describe, expect, it } from 'vitest'
-import { BOARD_DOMAIN_NAME, BOARD_DOMAIN_VERSION, Board, claimKey } from '../src/host/board.ts'
+import {
+  BOARD_DOMAIN_NAME,
+  BOARD_DOMAIN_VERSION,
+  Board,
+  boardDomainName,
+  claimKey,
+  defaultHostId,
+} from '../src/host/board.ts'
 import { createHarness, FakeStorageDomain, START, WORKSPACE } from './host-harness.ts'
+
+const HOST = 'desktop'
 
 const manager = {
   sessionId: 'coordinator-1',
@@ -27,16 +36,21 @@ const topic = {
 }
 
 describe('durable coordinator board', () => {
-  it('declares the named storage domain and its tables', () => {
+  it('declares one named storage domain per Host profile and its tables', () => {
     expect(BOARD_DOMAIN_NAME).toBe('dsh-studio-coordinator')
     expect(BOARD_DOMAIN_VERSION).toBe(1)
+    expect(boardDomainName('desktop')).toBe('dsh-studio-coordinator-desktop')
+    expect(boardDomainName('Web')).toBe('dsh-studio-coordinator-web')
+    expect(boardDomainName('')).toBe('dsh-studio-coordinator')
+    expect(defaultHostId({ DSH_PROFILE: 'web' })).toBe('web')
+    expect(defaultHostId({})).toBe('default')
     expect([...Board.tables]).toEqual(['managers', 'topics', 'decisions', 'claims', 'messages'])
     expect(claimKey('/work/repo', 'parser')).toBe(JSON.stringify(['/work/repo', 'parser']))
   })
 
   it('reconstructs managers, topics, decisions, and leases with fresh Host state', async () => {
     const storage = new FakeStorageDomain()
-    const first = await Board.open(storage)
+    const first = await Board.open(storage, HOST)
     await first.putManager(manager)
     await first.putTopic(topic)
     await first.putDecision({
@@ -73,7 +87,7 @@ describe('durable coordinator board', () => {
     await first.close()
 
     // A second open is a fresh Host process reading the persisted records.
-    const second = await Board.open(storage)
+    const second = await Board.open(storage, HOST)
     expect(second.currentManager(WORKSPACE)).toEqual(manager)
     expect(second.openTopics(WORKSPACE)).toEqual([topic])
     expect(second.decisions(WORKSPACE)).toHaveLength(1)
@@ -95,7 +109,7 @@ describe('durable coordinator board', () => {
 
   it('separates current managers, open topics, and closed outcomes', async () => {
     const storage = new FakeStorageDomain()
-    const board = await Board.open(storage)
+    const board = await Board.open(storage, HOST)
     await board.putManager(manager)
     await board.putManager({ ...manager, sessionId: 'coordinator-0', number: 2, status: 'retired' })
     await board.putTopic(topic)

@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { basename } from 'node:path'
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
-import type { Board, ClaimRecord, DecisionRecord, ManagerRecord, TopicRecord } from './board.js'
+import type { Board, DecisionRecord, ManagerRecord, TopicRecord } from './board.js'
 import type { CoordinatorConfig } from './config.js'
 import { deliverNotice } from './notices.js'
 import { type CoordinatorScope, installCoordinatorScope } from './scope.js'
@@ -27,6 +27,8 @@ export interface HostSessionLike {
 export interface HostAgentLike {
   readonly session: HostSessionLike
   readonly status: 'idle' | 'running'
+  /** The Agent's own scope, when the Host exposes it to a resumed Session. */
+  readonly ctx?: CoordinatorScope
   followup(message: UserMessage): void
   inject(message: UserMessage): void
 }
@@ -176,9 +178,13 @@ interface ManagerSelection {
 export class Coordinator {
   readonly #deps: CoordinatorDeps
   readonly #locks = new Map<string, Promise<unknown>>()
+  readonly #scoped = new WeakSet<object>()
+  readonly #notified = new Set<string>()
+  readonly #startedAt: number
 
   constructor(deps: CoordinatorDeps) {
     this.#deps = deps
+    this.#startedAt = deps.now()
   }
 
   /** Current coordinator Session IDs across this Host. */
@@ -249,16 +255,66 @@ export class Coordinator {
     return workspace
   }
 
-  /** The setup callback that installs the coordinator prompt and guard. */
-  #setupFor(workspace: string, number: number): (scope: CoordinatorScope) => void {
+  /** The setup callback that installs the coordinator prompt and guard once per Agent scope. */
+  #scopeFor(workspace: string, number: number): (scope: CoordinatorScope) => void {
     const label = workspaceLabel(workspace)
     return (scope) => {
+      if (this.#scoped.has(scope)) return
+      this.#scoped.add(scope)
       installCoordinatorScope(scope, {
         workspace,
         workspaceLabel: label,
         number,
         boardText: () => this.#deps.board.render(workspace),
       })
+    }
+  }
+
+  /** Put the coordinator role on an Agent the plugin did not create this time. */
+  #installScope(manager: ManagerRecord, agent: HostAgentLike): void {
+    if (agent.ctx === undefined) return
+    this.#scopeFor(manager.workspace, manager.number)(agent.ctx)
+  }
+
+  /**
+   * Compose the coordinator role on an Agent that appeared outside this
+   * plugin's create/resume calls: a saved manager resumed by ordinary chat, or
+   * a manager already live when the plugin loads. Any other Session receives a
+   * recorded outcome it missed while its Agent was away.
+   */
+  adopt(agent: HostAgentLike): void {
+    const manager = this.#deps.board.managerOf(agent.session.id)
+    if (manager !== undefined) {
+      if (manager.status === 'current') this.#installScope(manager, agent)
+      return
+    }
+    this.#deliverPending(agent)
+  }
+
+  /** Deliver this Host run's recorded outcome once to a Session that just appeared. */
+  #deliverPending(agent: HostAgentLike): void {
+    const sessionId = agent.session.id
+    let workspace: string
+    try {
+      workspace = this.#deps.workingDirectory.get(agent.session)
+    } catch {
+      return
+    }
+    for (const topic of this.#deps.board.topics(workspace)) {
+      if (topic.status !== 'closed' || !topic.participants.includes(sessionId)) continue
+      const key = `${topic.id}\u0000${sessionId}`
+      if (this.#notified.has(key)) continue
+      const outcome = this.#deps.board
+        .messagesFor(topic.id)
+        .filter((message) => message.kind === 'outcome')
+        .at(-1)
+      if (outcome === undefined || outcome.at < this.#startedAt) continue
+      this.#notified.add(key)
+      deliverNotice(
+        agent,
+        `Coordination topic ${topic.id} was settled: ${outcome.text}\n${AUTHORITY_LINE}`,
+        'Coordination outcome',
+      )
     }
   }
 
@@ -331,7 +387,10 @@ export class Coordinator {
   }
 
   /** Create one fresh manager generation with the next coordinator number. */
-  async #createManager(workspace: string): Promise<ManagerSelection> {
+  async #createManager(
+    workspace: string,
+    inheritedRoots: readonly string[] = [],
+  ): Promise<ManagerSelection> {
     const number = (this.#deps.board.managersFor(workspace).at(-1)?.number ?? 0) + 1
     const sessionId = `session-${randomUUID()}`
     let agent: HostAgentLike
@@ -340,7 +399,7 @@ export class Coordinator {
         sessionId,
         meta: { cwd: workspace },
         agentOptions: this.#agentRoute(),
-        setup: this.#setupFor(workspace, number),
+        setup: this.#scopeFor(workspace, number),
       })
       agent = handle.agent
     } catch (error) {
@@ -369,7 +428,7 @@ export class Coordinator {
       workspace,
       number,
       status: 'current',
-      roots: [],
+      roots: [...new Set(inheritedRoots)],
       generation: number,
       openedAt,
       lastActivityAt: openedAt,
@@ -382,7 +441,12 @@ export class Coordinator {
 
   /** Retire one generation and create its successor; the board is the handover. */
   async #succeed(manager: ManagerRecord, handover: boolean): Promise<ManagerSelection> {
-    const successor = await this.#createManager(manager.workspace)
+    // A successor inherits the roots of the topics still open at the turnover,
+    // so the generation-turnover trigger keeps working for the new generation.
+    const inheritedRoots = this.#deps.board
+      .openTopics(manager.workspace)
+      .flatMap((topic) => topic.participants)
+    const successor = await this.#createManager(manager.workspace, inheritedRoots)
     await this.#deps.board.putManager({ ...manager, status: 'retired' })
     if (handover) {
       deliverNotice(
@@ -405,32 +469,36 @@ export class Coordinator {
       manager = undefined
     }
     if (manager !== undefined) {
-      const live = this.#deps.agents.get(manager.sessionId)
-      if (live !== undefined) {
-        const immediate = this.#immediateDue(manager, live)
-        const quiet = immediate || this.#quietDue(manager, live)
-        const open = this.#deps.board.openTopics(workspace).length
-        if (immediate || (quiet && open === 0)) return await this.#succeed(manager, open > 0)
-        if (quiet && !manager.rotationPending) {
-          manager = { ...manager, rotationPending: true }
-          await this.#deps.board.putManager(manager)
+      let agent = this.#deps.agents.get(manager.sessionId)
+      if (agent === undefined) {
+        try {
+          const handle = await this.#deps.agents.resume({
+            resumeSessionId: manager.sessionId,
+            agentOptions: this.#agentRoute(),
+            setup: this.#scopeFor(workspace, manager.number),
+          })
+          agent = handle.agent
+        } catch (error) {
+          this.#log(
+            `coordinator: ${manager.sessionId} could not resume (${error instanceof Error ? error.message : String(error)})`,
+          )
+          await this.#closeOpenTopics(manager, 'unavailable')
+          await this.#deps.board.putManager({ ...manager, status: 'retired' })
+          return await this.#createManager(workspace)
         }
-        return { manager, agent: live }
       }
-      try {
-        const handle = await this.#deps.agents.resume({
-          resumeSessionId: manager.sessionId,
-          agentOptions: this.#agentRoute(),
-          setup: this.#setupFor(workspace, manager.number),
-        })
-        return { manager, agent: handle.agent }
-      } catch (error) {
-        this.#log(
-          `coordinator: ${manager.sessionId} could not resume (${error instanceof Error ? error.message : String(error)})`,
-        )
-        await this.#closeOpenTopics(manager, 'unavailable')
-        await this.#deps.board.putManager({ ...manager, status: 'retired' })
+      this.#installScope(manager, agent)
+      // A manager resumed by ordinary chat still gets its role and guard, and
+      // its pressure, turn, idle, and turnover thresholds are re-applied here.
+      const immediate = this.#immediateDue(manager, agent)
+      const quiet = immediate || this.#quietDue(manager, agent)
+      const open = this.#deps.board.openTopics(workspace).length
+      if (immediate || (quiet && open === 0)) return await this.#succeed(manager, open > 0)
+      if (quiet && !manager.rotationPending) {
+        manager = { ...manager, rotationPending: true }
+        await this.#deps.board.putManager(manager)
       }
+      return { manager, agent }
     }
     return await this.#createManager(workspace)
   }
@@ -455,14 +523,26 @@ export class Coordinator {
     })
   }
 
-  /** Deliver one outcome or notice to the topic's participating roots. */
+  /** Whether one live Agent is still in the topic's workspace. */
+  #inWorkspace(agent: HostAgentLike, workspace: string): boolean {
+    try {
+      return this.#deps.workingDirectory.get(agent.session) === workspace
+    } catch {
+      return false
+    }
+  }
+
+  /** Deliver one outcome or notice once to the topic's participating live roots. */
   #notifyParticipants(topic: TopicRecord, text: string, summary: string): void {
     let delivered = 0
     for (const sessionId of topic.participants) {
       if (delivered >= MAX_NOTICE_ROOTS) break
       if (this.#isManager(sessionId)) continue
+      const key = `${topic.id}\u0000${sessionId}`
+      if (this.#notified.has(key)) continue
       const agent = this.#deps.agents.get(sessionId)
-      if (agent === undefined) continue
+      if (agent === undefined || !this.#inWorkspace(agent, topic.workspace)) continue
+      this.#notified.add(key)
       deliverNotice(agent, text, summary)
       delivered += 1
     }
@@ -498,36 +578,41 @@ export class Coordinator {
     if (peers.length === 0) return { kind: 'no-peers', text: 'no peers' }
     const question = requireText(input.question, 'question')
     const resource = optionalText(input.resource, 'resource', 300)
-    const selected = await this.#withLock(workspace, () => this.#selectManagerLocked(workspace))
-    const openedAt = this.#deps.now()
-    const participants = [caller.session.id, ...peers.map((peer) => peer.session.id)].filter(
-      (sessionId, index, all) => all.indexOf(sessionId) === index,
-    )
-    if (resource !== undefined) await this.#recordClaim(workspace, resource, caller.session.id)
-    const topic: TopicRecord = {
-      id: `topic-${randomUUID()}`,
-      workspace,
-      asker: caller.session.id,
-      question,
-      ...(resource === undefined ? {} : { resource }),
-      participants,
-      openedAt,
-      status: 'open',
-    }
-    await this.#deps.board.putManager({
-      ...selected.manager,
-      roots: [...new Set([...selected.manager.roots, ...participants])],
-      lastActivityAt: openedAt,
-    })
-    await this.#deps.board.putTopic(topic)
-    await this.#deps.board.putMessage({
-      id: `message-${randomUUID()}`,
-      topicId: topic.id,
-      workspace,
-      author: caller.session.id,
-      kind: 'question',
-      text: question,
-      at: openedAt,
+    // Selection and the claim it may race on are one serialized block: two
+    // simultaneous first escalations share one manager and keep both claims.
+    const { selected, topic } = await this.#withLock(workspace, async () => {
+      const selected = await this.#selectManagerLocked(workspace)
+      const openedAt = this.#deps.now()
+      const participants = [caller.session.id, ...peers.map((peer) => peer.session.id)].filter(
+        (sessionId, index, all) => all.indexOf(sessionId) === index,
+      )
+      if (resource !== undefined) await this.#recordClaim(workspace, resource, caller.session.id)
+      const topic: TopicRecord = {
+        id: `topic-${randomUUID()}`,
+        workspace,
+        asker: caller.session.id,
+        question,
+        ...(resource === undefined ? {} : { resource }),
+        participants,
+        openedAt,
+        status: 'open',
+      }
+      await this.#deps.board.putManager({
+        ...selected.manager,
+        roots: [...new Set([...selected.manager.roots, ...participants])],
+        lastActivityAt: openedAt,
+      })
+      await this.#deps.board.putTopic(topic)
+      await this.#deps.board.putMessage({
+        id: `message-${randomUUID()}`,
+        topicId: topic.id,
+        workspace,
+        author: caller.session.id,
+        kind: 'question',
+        text: question,
+        at: openedAt,
+      })
+      return { selected, topic }
     })
     deliverNotice(
       selected.agent,
@@ -562,100 +647,6 @@ export class Coordinator {
     return `${holder} holds ${topic.resource} for this turn; the other roots continue without it. Write scope is unchanged.`
   }
 
-  /** Publish one coordinator decision: record, then lease, then notify. */
-  async decide(caller: HostAgentLike, input: DecisionInput): Promise<DecisionOutcome> {
-    const manager = this.#deps.board.managerOf(caller.session.id)
-    if (manager === undefined || manager.status !== 'current') {
-      return { settled: false, text: 'Only the current coordinator can publish a decision.' }
-    }
-    const topicId = requireText(input.topicId, 'topicId', 200)
-    const topic = this.#deps.board.topic(topicId)
-    if (topic === undefined || topic.workspace !== manager.workspace) {
-      return { settled: false, text: `Topic ${topicId} is not on this coordinator's board.` }
-    }
-    // A late answer never replaces a recorded outcome.
-    if (topic.status !== 'open') {
-      return {
-        settled: false,
-        text: `Topic ${topicId} is already settled; the recorded outcome stands.`,
-      }
-    }
-    const requestedHolder = optionalText(input.holder, 'holder', 200)
-    if (requestedHolder !== undefined && topic.resource === undefined) {
-      return {
-        settled: false,
-        text: 'A holder can only be named for a topic that disputes a resource.',
-      }
-    }
-    const claim =
-      topic.resource === undefined
-        ? undefined
-        : this.#deps.board.claim(topic.workspace, topic.resource)
-    if (
-      requestedHolder !== undefined &&
-      claim !== undefined &&
-      claim.holder !== requestedHolder &&
-      !claim.claims.some((entry) => entry.root === requestedHolder)
-    ) {
-      return {
-        settled: false,
-        text: `${requestedHolder} has no claim on ${topic.resource ?? 'this resource'}.`,
-      }
-    }
-    const holder = requestedHolder ?? claim?.holder
-    const outcome =
-      optionalText(input.outcome, 'outcome', 1000) ?? this.#decisionOutcome(topic, holder)
-    const at = this.#deps.now()
-    const decision: DecisionRecord = {
-      id: `decision-${randomUUID()}`,
-      topicId: topic.id,
-      workspace: topic.workspace,
-      decidedBy: 'coordinator',
-      reason: 'decision',
-      coordinator: manager.sessionId,
-      ...(holder === undefined ? {} : { holder }),
-      outcome,
-      at,
-    }
-    await this.#deps.board.putDecision(decision)
-    if (claim !== undefined) {
-      await this.#deps.board.putClaim({
-        ...claim,
-        ...(holder === undefined ? {} : { holder, leasedAt: at }),
-        state: holder === undefined ? 'unassigned' : 'held',
-      })
-    }
-    await this.#deps.board.putTopic({
-      ...topic,
-      status: 'closed',
-      reason: 'decision',
-      outcome,
-      ...(holder === undefined ? {} : { holder }),
-      decidedBy: manager.sessionId,
-      closedAt: at,
-    })
-    await this.#deps.board.putMessage({
-      id: `message-${randomUUID()}`,
-      topicId: topic.id,
-      workspace: topic.workspace,
-      author: manager.sessionId,
-      kind: 'outcome',
-      text: outcome,
-      at,
-    })
-    await this.#deps.board.putManager({ ...manager, failures: 0, lastActivityAt: at })
-    this.#notifyParticipants(
-      topic,
-      `Coordination topic ${topic.id} was decided: ${outcome}\n${AUTHORITY_LINE}`,
-      'Coordination decision',
-    )
-    await this.#withLock(manager.workspace, () => this.#rotateIfQuiet(manager.workspace))
-    return {
-      settled: true,
-      text: `Recorded outcome for topic ${topic.id}: ${outcome}\n${AUTHORITY_LINE}`,
-    }
-  }
-
   /** The state-quo fallback outcome for one reason. */
   #fallbackOutcome(topic: TopicRecord, holder: string | undefined, reason: string): string {
     const why =
@@ -673,65 +664,214 @@ export class Coordinator {
     return `${why}; ${holder} keeps ${topic.resource} and the other roots continue without it. Write scope is unchanged.`
   }
 
-  /** Close one open topic by fallback, keeping the holder and the status quo. */
-  async #closeTopicFallback(
-    topic: TopicRecord,
-    reason: 'timeout' | 'unavailable' | 'failure',
-  ): Promise<void> {
-    const current = this.#deps.board.topic(topic.id)
-    if (current === undefined || current.status !== 'open') return
-    const at = this.#deps.now()
-    const claim: ClaimRecord | undefined =
-      current.resource === undefined
+  /** One published outcome, in the tool-result form. */
+  #outcomeText(decision: DecisionRecord): string {
+    return decision.decidedBy === 'fallback'
+      ? `Recorded fallback outcome for topic ${decision.topicId}: ${decision.outcome}\n${AUTHORITY_LINE}`
+      : `Recorded outcome for topic ${decision.topicId}: ${decision.outcome}\n${AUTHORITY_LINE}`
+  }
+
+  /**
+   * Publish one coordinator decision. The whole close runs under the workspace
+   * lock, like rotation, so the status, the current manager, the deadline, and
+   * any outcome saved by an interrupted close are read inside one critical
+   * section.
+   */
+  async decide(caller: HostAgentLike, input: DecisionInput): Promise<DecisionOutcome> {
+    const manager = this.#deps.board.managerOf(caller.session.id)
+    if (manager === undefined || manager.status !== 'current') {
+      return { settled: false, text: 'Only the current coordinator can publish a decision.' }
+    }
+    const topicId = requireText(input.topicId, 'topicId', 200)
+    const topic = this.#deps.board.topic(topicId)
+    if (topic === undefined || topic.workspace !== manager.workspace) {
+      return { settled: false, text: `Topic ${topicId} is not on this coordinator's board.` }
+    }
+    const requestedHolder = optionalText(input.holder, 'holder', 200)
+    if (requestedHolder !== undefined && topic.resource === undefined) {
+      return {
+        settled: false,
+        text: 'A holder can only be named for a topic that disputes a resource.',
+      }
+    }
+    const requestedOutcome = optionalText(input.outcome, 'outcome', 1000)
+    const result = await this.#withLock(manager.workspace, () =>
+      this.#closeTopicLocked(topicId, {
+        kind: 'decision',
+        managerId: manager.sessionId,
+        ...(requestedHolder === undefined ? {} : { holder: requestedHolder }),
+        ...(requestedOutcome === undefined ? {} : { outcome: requestedOutcome }),
+      }),
+    )
+    await this.#withLock(manager.workspace, () => this.#rotateIfQuiet(manager.workspace))
+    return result
+  }
+
+  /**
+   * Finish an open topic from an outcome that was already recorded: a write
+   * interrupted between the decision and the topic/lease/message steps is
+   * resumed from that record instead of recording a second outcome.
+   */
+  async #finishClose(topic: TopicRecord, decision: DecisionRecord): Promise<void> {
+    const claim =
+      topic.resource === undefined
         ? undefined
-        : this.#deps.board.claim(current.workspace, current.resource)
-    const holder = claim?.holder
-    const outcome = this.#fallbackOutcome(current, holder, reason)
+        : this.#deps.board.claim(topic.workspace, topic.resource)
     if (claim !== undefined) {
       await this.#deps.board.putClaim({
         ...claim,
-        state: claim.holder === undefined ? 'unassigned' : 'held',
+        ...(decision.holder === undefined
+          ? {}
+          : { holder: decision.holder, leasedAt: decision.at }),
+        state: decision.holder === undefined ? 'unassigned' : 'held',
       })
     }
-    await this.#deps.board.putDecision({
-      id: `decision-${randomUUID()}`,
-      topicId: current.id,
-      workspace: current.workspace,
-      decidedBy: 'fallback',
-      reason,
-      ...(holder === undefined ? {} : { holder }),
-      outcome,
-      at,
-    })
     await this.#deps.board.putTopic({
-      ...current,
+      ...topic,
       status: 'closed',
-      reason,
-      outcome,
-      ...(holder === undefined ? {} : { holder }),
-      decidedBy: 'fallback',
-      closedAt: at,
+      reason: decision.reason,
+      outcome: decision.outcome,
+      ...(decision.holder === undefined ? {} : { holder: decision.holder }),
+      decidedBy:
+        decision.decidedBy === 'fallback' ? 'fallback' : (decision.coordinator ?? 'fallback'),
+      closedAt: decision.at,
     })
-    await this.#deps.board.putMessage({
-      id: `message-${randomUUID()}`,
-      topicId: current.id,
-      workspace: current.workspace,
-      author: 'fallback',
-      kind: 'outcome',
-      text: outcome,
-      at,
-    })
+    const recorded = this.#deps.board
+      .messagesFor(topic.id)
+      .some((message) => message.kind === 'outcome')
+    if (!recorded) {
+      await this.#deps.board.putMessage({
+        id: `message-${randomUUID()}`,
+        topicId: topic.id,
+        workspace: topic.workspace,
+        author:
+          decision.decidedBy === 'fallback' ? 'fallback' : (decision.coordinator ?? 'fallback'),
+        kind: 'outcome',
+        text: decision.outcome,
+        at: decision.at,
+      })
+    }
     this.#notifyParticipants(
-      current,
-      `Coordination topic ${current.id} was settled by fallback: ${outcome}\n${AUTHORITY_LINE}`,
-      'Coordination fallback outcome',
+      topic,
+      decision.decidedBy === 'fallback'
+        ? `Coordination topic ${topic.id} was settled by fallback: ${decision.outcome}\n${AUTHORITY_LINE}`
+        : `Coordination topic ${topic.id} was decided: ${decision.outcome}\n${AUTHORITY_LINE}`,
+      decision.decidedBy === 'fallback' ? 'Coordination fallback outcome' : 'Coordination decision',
     )
   }
 
-  /** Close every open topic of one workspace with one fallback reason. */
+  /** Record one fallback outcome and finish its topic; the caller holds the lock. */
+  async #recordFallbackLocked(
+    topic: TopicRecord,
+    reason: 'timeout' | 'unavailable' | 'failure',
+  ): Promise<DecisionRecord> {
+    const claim =
+      topic.resource === undefined
+        ? undefined
+        : this.#deps.board.claim(topic.workspace, topic.resource)
+    const holder = claim?.holder
+    const decision: DecisionRecord = {
+      id: `decision-${randomUUID()}`,
+      topicId: topic.id,
+      workspace: topic.workspace,
+      decidedBy: 'fallback',
+      reason,
+      ...(holder === undefined ? {} : { holder }),
+      outcome: this.#fallbackOutcome(topic, holder, reason),
+      at: this.#deps.now(),
+    }
+    await this.#deps.board.putDecision(decision)
+    await this.#finishClose(topic, decision)
+    return decision
+  }
+
+  /** Close one topic once. Every caller holds the workspace lock. */
+  async #closeTopicLocked(
+    topicId: string,
+    request:
+      | {
+          readonly kind: 'decision'
+          readonly managerId: string
+          readonly holder?: string
+          readonly outcome?: string
+        }
+      | { readonly kind: 'fallback'; readonly reason: 'timeout' | 'unavailable' | 'failure' },
+  ): Promise<DecisionOutcome> {
+    const topic = this.#deps.board.topic(topicId)
+    if (topic === undefined) {
+      return { settled: false, text: `Topic ${topicId} is not on this coordinator's board.` }
+    }
+    if (topic.status !== 'open') {
+      return {
+        settled: false,
+        text: `Topic ${topic.id} is already settled; the recorded outcome stands.`,
+      }
+    }
+    const saved = this.#deps.board.decisionFor(topic.id)
+    if (saved !== undefined) {
+      await this.#finishClose(topic, saved)
+      return { settled: saved.decidedBy === 'coordinator', text: this.#outcomeText(saved) }
+    }
+    if (request.kind === 'fallback') {
+      const decision = await this.#recordFallbackLocked(topic, request.reason)
+      return { settled: false, text: this.#outcomeText(decision) }
+    }
+    const manager = this.#deps.board.currentManager(topic.workspace)
+    if (manager === undefined || manager.sessionId !== request.managerId) {
+      return {
+        settled: false,
+        text: 'Only the current coordinator can publish a decision for this topic.',
+      }
+    }
+    if (this.#deps.now() - topic.openedAt >= this.#deps.config.answerMinutes * 60_000) {
+      // At or after the deadline only the timeout outcome is persisted, even
+      // when the decision reached this lock first.
+      const timeout = await this.#recordFallbackLocked(topic, 'timeout')
+      return {
+        settled: false,
+        text: `Topic ${topic.id} reached its answer deadline; ${this.#outcomeText(timeout)}`,
+      }
+    }
+    const claim =
+      topic.resource === undefined
+        ? undefined
+        : this.#deps.board.claim(topic.workspace, topic.resource)
+    if (
+      request.holder !== undefined &&
+      claim !== undefined &&
+      claim.holder !== request.holder &&
+      !claim.claims.some((entry) => entry.root === request.holder)
+    ) {
+      return {
+        settled: false,
+        text: `${request.holder} has no claim on ${topic.resource ?? 'this resource'}.`,
+      }
+    }
+    const holder = request.holder ?? claim?.holder
+    const at = this.#deps.now()
+    const decision: DecisionRecord = {
+      id: `decision-${randomUUID()}`,
+      topicId: topic.id,
+      workspace: topic.workspace,
+      decidedBy: 'coordinator',
+      reason: 'decision',
+      coordinator: manager.sessionId,
+      ...(holder === undefined ? {} : { holder }),
+      outcome: request.outcome ?? this.#decisionOutcome(topic, holder),
+      at,
+    }
+    await this.#deps.board.putDecision(decision)
+    await this.#finishClose(topic, decision)
+    // The manager record is written inside the same serialized close, from the
+    // generation that was current when this topic was settled.
+    await this.#deps.board.putManager({ ...manager, failures: 0, lastActivityAt: at })
+    return { settled: true, text: this.#outcomeText(decision) }
+  }
+
+  /** Close every open topic of one workspace with one fallback reason. Caller holds the lock. */
   async #closeOpenTopics(manager: ManagerRecord, reason: 'unavailable' | 'failure'): Promise<void> {
     for (const topic of this.#deps.board.openTopics(manager.workspace)) {
-      await this.#closeTopicFallback(topic, reason)
+      await this.#closeTopicLocked(topic.id, { kind: 'fallback', reason })
     }
   }
 
@@ -750,48 +890,80 @@ export class Coordinator {
     }
   }
 
+  /** Resume a manager that disappeared with work outstanding, or settle its topics. */
+  async #recoverMissingManager(workspace: string, sessionId: string): Promise<void> {
+    const manager = this.#deps.board.currentManager(workspace)
+    if (manager === undefined || manager.sessionId !== sessionId) return
+    if (this.#deps.agents.get(sessionId) !== undefined) return
+    if (this.#deps.board.openTopics(workspace).length === 0) return
+    try {
+      const handle = await this.#deps.agents.resume({
+        resumeSessionId: sessionId,
+        agentOptions: this.#agentRoute(),
+        setup: this.#scopeFor(workspace, manager.number),
+      })
+      this.#installScope(manager, handle.agent)
+    } catch (error) {
+      this.#log(
+        `coordinator: ${sessionId} could not resume with work outstanding (${error instanceof Error ? error.message : String(error)})`,
+      )
+      await this.#closeOpenTopics(manager, 'unavailable')
+      await this.#deps.board.putManager({ ...manager, status: 'retired' })
+    }
+  }
+
   /**
-   * Evaluate deadlines and deferred rotations. Called by the Host timer and by
-   * tests with a controlled clock.
+   * Evaluate interrupted closes, deadlines, and deferred rotations. Called by
+   * the Host timer and by tests with a controlled clock.
    */
   async evaluate(): Promise<void> {
-    const now = this.#deps.now()
+    const deadline = this.#deps.config.answerMinutes * 60_000
     for (const topic of this.#deps.board.topics()) {
       if (topic.status !== 'open') continue
-      if (now - topic.openedAt >= this.#deps.config.answerMinutes * 60_000) {
-        await this.#closeTopicFallback(topic, 'timeout')
-      }
+      await this.#withLock(topic.workspace, async () => {
+        const current = this.#deps.board.topic(topic.id)
+        if (current === undefined) return
+        // A close interrupted after its outcome was saved finishes from it.
+        const saved = this.#deps.board.decisionFor(current.id)
+        if (saved !== undefined) {
+          if (current.status === 'open') await this.#finishClose(current, saved)
+          return
+        }
+        if (current.status !== 'open') return
+        if (this.#deps.now() - current.openedAt < deadline) return
+        await this.#closeTopicLocked(current.id, { kind: 'fallback', reason: 'timeout' })
+      })
     }
     for (const workspace of this.#deps.board.workspaces()) {
       const manager = this.#deps.board.currentManager(workspace)
       if (manager === undefined) continue
-      const live = this.#deps.agents.get(manager.sessionId)
-      if (live === undefined) continue
-      const open = this.#deps.board.openTopics(workspace).length
-      const immediate = this.#immediateDue(manager, live)
-      const quiet = this.#quietDue(manager, live)
-      if (quiet && open > 0 && !manager.rotationPending) {
-        // Defer the quiet point: rotation happens when the last topic closes.
-        await this.#deps.board.putManager({ ...manager, rotationPending: true })
+      if (this.#deps.agents.get(manager.sessionId) === undefined) {
+        await this.#withLock(workspace, () =>
+          this.#recoverMissingManager(workspace, manager.sessionId),
+        )
       }
-      if (!immediate && !(quiet && open === 0) && !(manager.rotationPending && open === 0)) continue
+      const current = this.#deps.board.currentManager(workspace)
+      if (current === undefined) continue
+      const live = this.#deps.agents.get(current.sessionId)
+      if (live === undefined) continue
       await this.#withLock(workspace, async () => {
-        const current = this.#deps.board.currentManager(workspace)
-        if (current === undefined || current.sessionId !== manager.sessionId) return
-        const agent = this.#deps.agents.get(current.sessionId)
+        const now = this.#deps.board.currentManager(workspace)
+        if (now === undefined || now.sessionId !== current.sessionId) return
+        const agent = this.#deps.agents.get(now.sessionId)
         if (agent === undefined) return
-        const openNow = this.#deps.board.openTopics(workspace).length
-        if (
-          !this.#immediateDue(current, agent) &&
-          !(openNow === 0 && (quiet || current.rotationPending))
-        ) {
-          return
+        const open = this.#deps.board.openTopics(workspace).length
+        const immediate = this.#immediateDue(now, agent)
+        const quiet = this.#quietDue(now, agent)
+        if (quiet && open > 0 && !now.rotationPending) {
+          // Defer the quiet point: rotation happens when the last topic closes.
+          await this.#deps.board.putManager({ ...now, rotationPending: true })
         }
+        if (!immediate && !(quiet && open === 0) && !(now.rotationPending && open === 0)) return
         try {
-          await this.#succeed(current, openNow > 0)
+          await this.#succeed(now, open > 0)
         } catch (error) {
           this.#log(
-            `coordinator: the rotation of ${current.sessionId} failed (${error instanceof Error ? error.message : String(error)})`,
+            `coordinator: the rotation of ${now.sessionId} failed (${error instanceof Error ? error.message : String(error)})`,
           )
         }
       })
@@ -800,46 +972,37 @@ export class Coordinator {
 
   /**
    * Record one coordinator turn outcome: a successful turn resets consecutive
-   * failures, an errored turn counts one and may rotate the manager immediately.
+   * failures and refreshes activity, a failed turn settles the manager's open
+   * topics with the failure fallback and may rotate the manager immediately.
    */
   async recordTurnResult(sessionId: string, failed: boolean): Promise<void> {
     const manager = this.#deps.board.managerOf(sessionId)
     if (manager === undefined || manager.status !== 'current') return
-    if (!failed) {
-      if (manager.failures !== 0) {
-        await this.#deps.board.putManager({
-          ...manager,
-          failures: 0,
-          lastActivityAt: this.#deps.now(),
-        })
-      }
-      await this.#withLock(manager.workspace, () => this.#rotateIfQuiet(manager.workspace))
-      return
-    }
-    const updated: ManagerRecord = {
-      ...manager,
-      failures: manager.failures + 1,
-      lastActivityAt: this.#deps.now(),
-    }
-    await this.#deps.board.putManager(updated)
-    if (updated.failures < this.#deps.config.consecutiveFailures) return
     await this.#withLock(manager.workspace, async () => {
       const current = this.#deps.board.managerOf(sessionId)
-      if (
-        current === undefined ||
-        current.status !== 'current' ||
-        current.failures < this.#deps.config.consecutiveFailures
-      ) {
+      if (current === undefined || current.status !== 'current') return
+      const at = this.#deps.now()
+      if (!failed) {
+        await this.#deps.board.putManager({ ...current, failures: 0, lastActivityAt: at })
+        await this.#rotateIfQuiet(current.workspace)
         return
       }
+      const updated: ManagerRecord = {
+        ...current,
+        failures: current.failures + 1,
+        lastActivityAt: at,
+      }
+      await this.#deps.board.putManager(updated)
+      // A manager whose turn errored cannot answer its outstanding topics.
+      await this.#closeOpenTopics(updated, 'failure')
+      if (updated.failures < this.#deps.config.consecutiveFailures) return
       try {
-        await this.#succeed(current, true)
+        await this.#succeed(updated, false)
       } catch (error) {
         this.#log(
-          `coordinator: ${current.sessionId} failed twice and could not be replaced (${error instanceof Error ? error.message : String(error)})`,
+          `coordinator: ${updated.sessionId} failed twice and could not be replaced (${error instanceof Error ? error.message : String(error)})`,
         )
-        await this.#closeOpenTopics(current, 'failure')
-        await this.#deps.board.putManager({ ...current, status: 'retired' })
+        await this.#deps.board.putManager({ ...updated, status: 'retired' })
       }
     })
   }

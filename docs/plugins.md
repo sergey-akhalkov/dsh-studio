@@ -506,9 +506,10 @@ serialized per workspace, so two simultaneous first escalations settle on one co
 A quiet point is zero open topics. When a manager reaches the quiet pressure, turn, or idle threshold,
 or when none of its coordinated roots is live (generation turnover), rotation waits for the board to
 close its open topics; when the board already has none, it turns over immediately. The hard pressure
-threshold and the consecutive-failure threshold rotate immediately, including with topics open. The
-successor is a fresh pinned root with the next number that reads the durable board, including open
-topics, decisions, and lease holders; the predecessor's transcript is not copied. Retirement leaves
+threshold rotates immediately, including with topics open; the consecutive-failure threshold retires
+a manager whose failed turn has already settled its topics. The successor is a fresh pinned root with
+the next number that reads the durable board, including open topics, decisions, and lease holders;
+the predecessor's transcript is not copied. Retirement leaves
 the predecessor readable, does not archive it, and a retired manager can no longer publish an outcome.
 
 **Autonomous decisions.** The coordinator's scoped prompt carries the board on every model step and
@@ -525,13 +526,14 @@ never authorizes a destructive action: approval stays with the acting Session's 
 path, and the outcome notice says so.
 
 **Fallback.** At 30 minutes unanswered, or as soon as the manager is unavailable (it cannot resume) or
-fails twice consecutively, the plugin settles the topic itself without waiting for the user. The
+a coordinator turn fails, the plugin settles the topic itself without waiting for the user. The
 current holder keeps the resource or the resource stays unassigned on a tie, write scope cannot
 expand, the reason is recorded once, and the affected roots receive the same notice the coordinator
 would have sent; a late answer is refused. An unanswered topic uses its original opening time, so a
-Host restart applies an already-due deadline. The board lives in the `dsh-studio-coordinator` storage
-domain with manager, topic, message, decision, and claim records; a restart reconstructs it before
-the first selection or deadline evaluation.
+Host restart applies an already-due deadline. The board lives in a per-Host storage domain
+(`dsh-studio-coordinator-<profile>`, stable across that Host's restarts) with manager, topic,
+message, decision, and claim records; a restart reconstructs it before the first selection or
+deadline evaluation, and a Host with another profile sharing the same Harness home never sees it.
 
 **Sidebar mark.** An idle current coordinator's row shows one 14 px users-outline icon in the shell's
 existing 16 px leading cell, in `var(--dsw-alias-label-tertiary)`, with the accessible name and tooltip
