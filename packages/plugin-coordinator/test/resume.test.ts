@@ -99,10 +99,14 @@ describe('user constraint in the coordinator chat', () => {
     // an ordinary user message, not as a coordinator notice or a question reply.
     const constraint = 'Assign the parser to root-a; it owns that module.'
     manager.user(constraint)
-    expect(manager.chat).toEqual([constraint])
-    for (const notice of manager.notices()) {
-      expect(textOf(notice)).not.toContain(constraint)
-    }
+    // The constraint and the plugin's topic notice both enter the coordinator's
+    // next turn; only the notice carries the coordinator source.
+    const input = manager.takeTurnInput()
+    const userMessages = input.filter((message) => message.source === undefined)
+    expect(userMessages.map((message) => textOf(message))).toEqual([constraint])
+    const notices = input.filter((message) => message.source?.kind === 'coordinator')
+    expect(notices.length).toBeGreaterThan(0)
+    for (const notice of notices) expect(textOf(notice)).not.toContain(constraint)
     const scope = harness.agents.scopes.get(manager.session.id)
     expect(scope?.guardDenial('ask_user_question')).toBe(COORDINATOR_QUESTION_REFUSAL)
 

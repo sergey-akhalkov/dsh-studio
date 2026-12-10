@@ -52,6 +52,24 @@ describe('manager disappearance', () => {
     expect(harness.board.currentManager(WORKSPACE)?.sessionId).toBe(managerId)
   })
 
+  it('never resumes a manager the user archived', async () => {
+    const harness = await createHarness()
+    const a = harness.root('root-a')
+    harness.root('root-b')
+    const first = await harness.escalate(a, 'Who builds the parser?', 'parser')
+    const managerId = first.coordinator ?? ''
+    harness.workspaceRegistry.archivedSessionIds.push(managerId)
+    harness.agents.live.delete(managerId)
+    await harness.coordinator.evaluate()
+    expect(harness.agents.resumed).toEqual([])
+    expect(harness.board.managerOf(managerId)?.status).toBe('retired')
+    expect(harness.board.topic(first.topicId ?? '')).toMatchObject({
+      status: 'closed',
+      reason: 'unavailable',
+    })
+    expect(harness.board.currentManager(WORKSPACE)).toBeUndefined()
+  })
+
   it('settles its topics when the vanished manager cannot resume', async () => {
     const harness = await createHarness()
     const a = harness.root('root-a')
@@ -85,11 +103,36 @@ describe('late delivery and delivery scope', () => {
     })
     const late = new FakeAgent('root-a')
     harness.agents.add(late)
-    harness.coordinator.adopt(late)
+    await harness.coordinator.adopt(late)
     expect(late.notices()).toHaveLength(1)
     expect(textOf(late.notices()[0])).toContain('root-a builds the parser')
     // Only once, even if the Agent is announced again.
-    harness.coordinator.adopt(late)
+    await harness.coordinator.adopt(late)
+    expect(late.notices()).toHaveLength(1)
+  })
+
+  it('keeps a pending outcome across two restarts and delivers it once', async () => {
+    const harness = await createHarness()
+    const a = harness.root('root-a')
+    harness.root('root-b')
+    const first = await harness.escalate(a, 'Who builds the parser?', 'parser')
+    const manager = harness.agents.get(first.coordinator ?? '')
+    // The asker is away when the outcome is recorded, and the Host restarts twice.
+    harness.agents.live.delete('root-a')
+    await harness.decide(manager as never, first.topicId ?? '', {
+      holder: 'root-a',
+      outcome: 'root-a builds the parser',
+    })
+    const second = await harness.restart(START + 1000)
+    const third = await second.restart(START + 2000)
+
+    // The asker joins only after the second restart.
+    const late = new FakeAgent('root-a')
+    third.agents.add(late)
+    await third.coordinator.adopt(late)
+    expect(late.notices()).toHaveLength(1)
+    expect(textOf(late.notices()[0])).toContain('root-a builds the parser')
+    await third.coordinator.adopt(late)
     expect(late.notices()).toHaveLength(1)
   })
 

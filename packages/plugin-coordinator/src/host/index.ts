@@ -1,5 +1,11 @@
 import type { Context } from '@deepseek-ai/cordis'
-import { type Board, Board as BoardClass, defaultHostId, type StorageServiceLike } from './board.js'
+import {
+  type Board,
+  Board as BoardClass,
+  DEFAULT_HOST_ID,
+  profileHostId,
+  type StorageServiceLike,
+} from './board.js'
 import { Config, type CoordinatorConfig, resolveConfig } from './config.js'
 import {
   type AgentDefaultModelLike,
@@ -105,7 +111,7 @@ interface ApplyServices extends CoordinatorHostServices {
 export interface CoordinatorHostOptions extends CoordinatorHostServices {
   readonly config: CoordinatorConfig
   readonly now: () => number
-  /** Stable Host profile identity; omitted uses the running profile. */
+  /** Stable Host profile identity; omitted uses the default identity. */
   readonly hostId?: string
   readonly log?: (message: string) => void
 }
@@ -124,7 +130,7 @@ export interface CoordinatorHost {
 export async function openCoordinatorHost(
   options: CoordinatorHostOptions,
 ): Promise<CoordinatorHost> {
-  const board = await BoardClass.open(options.storageDomain, options.hostId ?? defaultHostId())
+  const board = await BoardClass.open(options.storageDomain, options.hostId ?? DEFAULT_HOST_ID)
   const coordinator = new CoordinatorLifecycle({
     board,
     config: options.config,
@@ -140,7 +146,13 @@ export async function openCoordinatorHost(
   })
   // A manager already live when the plugin loads (an ordinary chat resumed it
   // before the row mounted) gets its role and guard before it can be handed work.
-  for (const agent of options.agents.list()) coordinator.adopt(agent)
+  for (const agent of options.agents.list()) {
+    await coordinator.adopt(agent).catch((error: unknown) => {
+      options.log?.(
+        `coordinator: the pending outcome of ${agent.session.id} could not be delivered (${error instanceof Error ? error.message : String(error)})`,
+      )
+    })
+  }
   return { board, coordinator }
 }
 
@@ -341,6 +353,9 @@ export async function apply(rawCtx: Context, config?: unknown): Promise<void> {
   const services = hostServices(ctx)
   if (services === undefined) return
   const resolved: CoordinatorConfig = resolveConfig(config)
+  // The launcher's profile names this Host: two profiles sharing one storage
+  // home must not see each other's board, and DSH_PROFILE is not authoritative.
+  const profile = ctx.get('profileContext') as { readonly name?: unknown } | undefined
   const { tools, ...hostServicesOnly } = services
   let host: CoordinatorHost
   try {
@@ -348,6 +363,7 @@ export async function apply(rawCtx: Context, config?: unknown): Promise<void> {
       ...hostServicesOnly,
       config: resolved,
       now: () => Date.now(),
+      hostId: profileHostId(profile),
       log: (message) => ctx.logger?.warn?.(message),
     })
   } catch (error) {
@@ -364,7 +380,12 @@ export async function apply(rawCtx: Context, config?: unknown): Promise<void> {
   // A manager resumed by ordinary chat arrives as a new Agent: compose its
   // coordinator role and guard here, before it can be handed a topic.
   ctx.on('agent/created', ((payload: { agent?: HostAgentLike }) => {
-    if (payload.agent !== undefined) coordinator.adopt(payload.agent)
+    if (payload.agent === undefined) return
+    void coordinator.adopt(payload.agent).catch((error: unknown) => {
+      ctx.logger?.warn?.(
+        `coordinator: the pending outcome of ${payload.agent?.session.id ?? 'a Session'} could not be delivered (${error instanceof Error ? error.message : String(error)})`,
+      )
+    })
   }) as (...args: never[]) => void)
 
   tools.register(coordinatorToolDefinition(coordinator))

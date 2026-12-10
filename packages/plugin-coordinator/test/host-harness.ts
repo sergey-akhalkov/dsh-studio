@@ -38,8 +38,8 @@ export class FakeAgent implements HostAgentLike {
   ctx?: FakeScope
   readonly followups: UserMessage[] = []
   readonly injections: UserMessage[] = []
-  /** Messages the user typed into this Agent's ordinary chat. */
-  readonly chat: string[] = []
+  /** The messages this Agent's next turn starts with, as the Session's input. */
+  readonly inputs: UserMessage[] = []
 
   constructor(
     sessionId: string,
@@ -52,15 +52,27 @@ export class FakeAgent implements HostAgentLike {
 
   followup(message: UserMessage): void {
     this.followups.push(message)
+    this.inputs.push(message)
   }
 
   inject(message: UserMessage): void {
     this.injections.push(message)
   }
 
-  /** One user-authored chat message, as the stock chat would deliver it. */
-  user(text: string): void {
-    this.chat.push(text)
+  /** One user-authored chat message, as the stock chat delivers it to the next turn. */
+  user(text: string): UserMessage {
+    const message = {
+      id: `user-${String(this.inputs.length)}`,
+      role: 'user',
+      content: [{ type: 'text' as const, text }],
+    } as unknown as UserMessage
+    this.inputs.push(message)
+    return message
+  }
+
+  /** Consume the next turn's input, like the first step of a turn does. */
+  takeTurnInput(): UserMessage[] {
+    return this.inputs.splice(0)
   }
 
   /** Every delivered notice, whichever delivery path the agent's status chose. */
@@ -285,8 +297,11 @@ export class FakeStorageDomain implements StorageServiceLike {
     let unit = this.units.get(spec.name)
     if (unit === undefined) {
       unit = { tables: new Map() }
-      for (const name of Object.keys(spec.tables)) unit.tables.set(name, new Map())
       this.units.set(spec.name, unit)
+    }
+    // A reopened unit accepts a table added by a newer spec.
+    for (const name of Object.keys(spec.tables)) {
+      if (!unit.tables.has(name)) unit.tables.set(name, new Map())
     }
     const tables = unit.tables
     const schemas = spec.tables
@@ -312,6 +327,7 @@ export class FakeStorageDomain implements StorageServiceLike {
             }
             records.set(key, schema.valueSchema.parse(value))
           },
+          delete: async (key: string) => records.delete(key),
         }
       },
       close: () => Promise.resolve(),

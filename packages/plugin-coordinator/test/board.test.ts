@@ -5,7 +5,7 @@ import {
   Board,
   boardDomainName,
   claimKey,
-  defaultHostId,
+  profileHostId,
 } from '../src/host/board.ts'
 import { createHarness, FakeStorageDomain, START, WORKSPACE } from './host-harness.ts'
 
@@ -42,10 +42,65 @@ describe('durable coordinator board', () => {
     expect(boardDomainName('desktop')).toBe('dsh-studio-coordinator-desktop')
     expect(boardDomainName('Web')).toBe('dsh-studio-coordinator-web')
     expect(boardDomainName('')).toBe('dsh-studio-coordinator')
-    expect(defaultHostId({ DSH_PROFILE: 'web' })).toBe('web')
-    expect(defaultHostId({})).toBe('default')
-    expect([...Board.tables]).toEqual(['managers', 'topics', 'decisions', 'claims', 'messages'])
+    expect(profileHostId({ name: 'web' })).toBe('web')
+    expect(profileHostId({ name: '  ' })).toBe('default')
+    expect(profileHostId(undefined)).toBe('default')
+    expect([...Board.tables]).toEqual([
+      'managers',
+      'topics',
+      'decisions',
+      'claims',
+      'messages',
+      'deliveries',
+    ])
     expect(claimKey('/work/repo', 'parser')).toBe(JSON.stringify(['/work/repo', 'parser']))
+  })
+
+  it('adopts the pre-profile dsh-studio-coordinator board once', async () => {
+    const storage = new FakeStorageDomain()
+    const legacy = await Board.open(storage, '')
+    await legacy.putManager(manager)
+    await legacy.putTopic(topic)
+    await legacy.putClaim({
+      workspace: WORKSPACE,
+      resource: 'parser',
+      claims: [{ root: 'root-b', at: START }],
+      holder: 'root-b',
+      leasedAt: START + 1000,
+      state: 'held',
+    })
+    await legacy.putMessage({
+      id: 'message-legacy',
+      topicId: topic.id,
+      workspace: WORKSPACE,
+      author: 'root-a',
+      kind: 'question',
+      text: topic.question,
+      at: START,
+    })
+    await legacy.close()
+
+    const desktop = await Board.open(storage, 'desktop')
+    expect(desktop.currentManager(WORKSPACE)).toEqual(manager)
+    expect(desktop.topic(topic.id)).toEqual(topic)
+    expect(desktop.claim(WORKSPACE, 'parser')).toMatchObject({
+      holder: 'root-b',
+      leasedAt: START + 1000,
+      state: 'held',
+    })
+    expect(desktop.messagesFor(topic.id)).toHaveLength(1)
+    await desktop.close()
+
+    // A second profile sharing the storage never adopts the same legacy board.
+    const web = await Board.open(storage, 'web')
+    expect(web.managers()).toHaveLength(0)
+    expect(web.topics()).toHaveLength(0)
+    await web.close()
+
+    const reopened = await Board.open(storage, 'desktop')
+    expect(reopened.currentManager(WORKSPACE)).toEqual(manager)
+    expect(reopened.topic(topic.id)).toEqual(topic)
+    await reopened.close()
   })
 
   it('reconstructs managers, topics, decisions, and leases with fresh Host state', async () => {

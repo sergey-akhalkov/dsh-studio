@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import type { FakeAgent, Harness } from './host-harness.ts'
-import { createHarness, START, WORKSPACE } from './host-harness.ts'
+import type { Harness } from './host-harness.ts'
+import { createHarness, FakeAgent, START, WORKSPACE } from './host-harness.ts'
 
 /**
  * The close races and recovery: one topic closes once under the workspace lock,
@@ -11,6 +11,16 @@ import { createHarness, START, WORKSPACE } from './host-harness.ts'
 
 const MINUTE = 60_000
 const DEADLINE = 30 * MINUTE
+
+function textOf(message: { content: readonly unknown[] } | undefined): string {
+  return (message?.content ?? [])
+    .map((block) =>
+      typeof block === 'object' && block !== null && 'text' in block
+        ? String((block as { text: unknown }).text)
+        : '',
+    )
+    .join('')
+}
 
 interface Opened {
   readonly harness: Harness
@@ -160,5 +170,89 @@ describe('recoverable close', () => {
     expect(restarted.board.decisions().filter((entry) => entry.reason === 'timeout')).toHaveLength(
       0,
     )
+  })
+
+  it('keeps the topic open on a failed outcome-message write and delivers once after restart', async () => {
+    const { harness, manager, topicId } = await openParserTopic()
+    harness.storage.failPutOnce('messages')
+    await expect(
+      harness.decide(manager, topicId, { holder: 'root-a', outcome: 'root-a builds the parser' }),
+    ).rejects.toThrow('interrupted')
+    // The decision is saved and the topic is still open, so recovery can finish it.
+    expect(harness.board.decisions()).toHaveLength(1)
+    expect(harness.board.topic(topicId)?.status).toBe('open')
+    expect(
+      harness.board.messagesFor(topicId).filter((message) => message.kind === 'outcome'),
+    ).toHaveLength(0)
+    harness.agents.live.delete('root-a')
+    harness.agents.live.delete('root-b')
+
+    const restarted = await harness.restart(START + 1000)
+    await restarted.coordinator.evaluate()
+    expect(restarted.board.topic(topicId)).toMatchObject({
+      status: 'closed',
+      reason: 'decision',
+      outcome: 'root-a builds the parser',
+    })
+    expect(
+      restarted.board.messagesFor(topicId).filter((message) => message.kind === 'outcome'),
+    ).toHaveLength(1)
+
+    // The asker joins after the recovery and receives exactly one outcome.
+    const late = new FakeAgent('root-a')
+    restarted.agents.add(late)
+    await restarted.coordinator.adopt(late)
+    expect(late.notices()).toHaveLength(1)
+    expect(textOf(late.notices()[0])).toContain('root-a builds the parser')
+    await restarted.coordinator.adopt(late)
+    expect(late.notices()).toHaveLength(1)
+  })
+
+  it('does not let an older recovered decision take a newer holder lease', async () => {
+    const harness = await createHarness()
+    const a = harness.root('root-a')
+    const b = harness.root('root-b')
+    const first = await harness.escalate(a, 'Who builds the parser?', 'parser')
+    const second = await harness.escalate(b, 'Who reviews the parser?', 'parser')
+    const manager = harness.agents.get(first.coordinator ?? '')
+    if (manager === undefined) throw new Error('the coordinator agent is not live')
+
+    harness.storage.failPutOnce('topics')
+    await expect(
+      harness.decide(manager, first.topicId ?? '', {
+        holder: 'root-a',
+        outcome: 'root-a builds the parser',
+      }),
+    ).rejects.toThrow('interrupted')
+    harness.clock.advance(1000)
+    const newer = await harness.decide(manager, second.topicId ?? '', {
+      holder: 'root-b',
+      outcome: 'root-b reviews the parser',
+    })
+    expect(newer.settled).toBe(true)
+    expect(harness.board.claim(WORKSPACE, 'parser')).toMatchObject({
+      holder: 'root-b',
+      leasedAt: START + 1000,
+      state: 'held',
+    })
+
+    // Recovery finishes the older topic with its own outcome, not a new lease.
+    await harness.coordinator.evaluate()
+    expect(harness.board.topic(first.topicId ?? '')).toMatchObject({
+      status: 'closed',
+      reason: 'decision',
+      outcome: 'root-a builds the parser',
+    })
+    expect(harness.board.claim(WORKSPACE, 'parser')).toMatchObject({
+      holder: 'root-b',
+      leasedAt: START + 1000,
+      state: 'held',
+    })
+
+    const reopened = await harness.restart(START + 2000)
+    expect(reopened.board.claim(WORKSPACE, 'parser')).toMatchObject({
+      holder: 'root-b',
+      leasedAt: START + 1000,
+    })
   })
 })
