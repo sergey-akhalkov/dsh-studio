@@ -142,9 +142,10 @@ Suite-level paired runs on one host window, converted against the parent fixture
 `reviews-check` 24.1 vs 31.3 (34), and an interleaved `diff` pair measured
 59.2/50.6 s against 52.2 s where the drift cancelled the difference. Earlier unpaired passes drifted
 by up to 35 % (`routes` 413.8 -> 568.1 s), which is why only paired windows count as evidence; `routes`
-stays over the 360 s per-file budget on this host in both versions. `review-snapshot` (50 cases) and `scripts/test/reviews-check.test.ts` (34) also copy one
-configured repository now: only their base configuration repeated, so the saving is small, and each
-case still writes its own history in the copy.
+stays over the 360 s per-file budget on this host in both versions. `review-snapshot` (50 cases) and `scripts/test/reviews-check.test.ts` (34) copy prepared trees
+too: `review-snapshot` caches a repository without commits and a committed signature tree, while
+`reviews-check` caches a configured base and a pre-cutoff history (one archive commit, the `v1.0.0`
+tag, and a fresh-history variant); each case writes only its own tail in the copy.
 
 ## Create a new plugin package (the main task)
 

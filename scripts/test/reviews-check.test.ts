@@ -146,45 +146,57 @@ async function writePass(
   )
 }
 
-/** The pre-cutoff history once; every case copies it and adds only its own tail. */
-let historyTemplate: Promise<string> | undefined
+/** One prepared history per shape; every case copies its own template. */
+const historyTemplates = new Map<'base' | 'fresh', Promise<string>>()
 
-function baseHistory(): Promise<string> {
-  historyTemplate ??= (async () => {
-    const root = await mkdtemp(join(tmpdir(), 'dsh-reviews-git-history-'))
-    templateRoots.push(root)
-    git(root, ['init', '-q', '-b', 'main'])
-    git(root, ['config', 'user.email', 'review-test@example.invalid'])
-    git(root, ['config', 'user.name', 'Review Test'])
-    git(root, ['config', 'commit.gpgsign', 'false'])
-    await writeMarker(root)
-    const oldDir = await writeArchive(root, '2026-10-01-old-change', [{ text: 'Old one' }])
-    await writeFile(join(oldDir, 'notes.md'), '# archived notes\n', 'utf8')
-    await writeArchive(root, '2026-10-02-exception-change', [{ text: 'Exception one' }])
-    await commit(root, 'archive the pre-cutoff changes')
-    git(root, ['tag', 'v1.0.0'])
-    return root
-  })().catch((error: unknown) => {
+async function buildHistory(shape: 'base' | 'fresh'): Promise<string> {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-reviews-git-history-'))
+  templateRoots.push(root)
+  git(root, ['init', '-q', '-b', 'main'])
+  git(root, ['config', 'user.email', 'review-test@example.invalid'])
+  git(root, ['config', 'user.name', 'Review Test'])
+  git(root, ['config', 'commit.gpgsign', 'false'])
+  await writeMarker(root)
+  const oldDir = await writeArchive(root, '2026-10-01-old-change', [{ text: 'Old one' }])
+  await writeFile(join(oldDir, 'notes.md'), '# archived notes\n', 'utf8')
+  await writeArchive(root, '2026-10-02-exception-change', [{ text: 'Exception one' }])
+  await commit(root, 'archive the pre-cutoff changes')
+  git(root, ['tag', 'v1.0.0'])
+  if (shape === 'fresh') {
+    await writeArchive(root, '2026-10-10-fresh-change', [{ text: 'Fresh one' }])
+    await commit(root, 'archive the fresh change')
+  }
+  return root
+}
+
+function baseHistory(shape: 'base' | 'fresh'): Promise<string> {
+  const cached = historyTemplates.get(shape)
+  if (cached !== undefined) return cached
+  const built = buildHistory(shape).catch((error: unknown) => {
     // A transient setup failure must not poison every later case.
-    historyTemplate = undefined
+    historyTemplates.delete(shape)
     throw error
   })
-  return historyTemplate
+  historyTemplates.set(shape, built)
+  return built
 }
 
 async function historyFixture(options: { fresh?: boolean } = {}) {
+  const fresh = options.fresh !== false
   const root = await mkdtemp(join(tmpdir(), 'dsh-reviews-git-'))
   cleanups.push(async () => {
     await rm(root, { recursive: true, force: true })
   })
-  await cp(await baseHistory(), root, { recursive: true, preserveTimestamps: true })
-  const cutoff = git(root, ['rev-parse', 'HEAD']).trim()
-  let freshDir: string | undefined
-  let freshCommit: string | undefined
-  if (options.fresh !== false) {
-    freshDir = await writeArchive(root, '2026-10-10-fresh-change', [{ text: 'Fresh one' }])
-    freshCommit = await commit(root, 'archive the fresh change')
-  }
+  await cp(await baseHistory(fresh ? 'fresh' : 'base'), root, {
+    recursive: true,
+    preserveTimestamps: true,
+  })
+  // The cutoff is the tag, which stays fixed in both shapes.
+  const cutoff = git(root, ['rev-parse', 'v1.0.0^{commit}']).trim()
+  const freshDir = fresh
+    ? join(root, 'openspec', 'changes', 'archive', '2026-10-10-fresh-change')
+    : undefined
+  const freshCommit = fresh ? git(root, ['rev-parse', 'HEAD']).trim() : undefined
   return { root, cutoff, freshDir, freshCommit }
 }
 
