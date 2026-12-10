@@ -1474,9 +1474,15 @@ export function apply(ctx, config = {}) {
      */
     const rememberInvolvement = async (workspace, session, change) => {
         const key = `${workspace}\0${session}`;
+        const stored = await readInvolvementResult(workspace, session);
+        // A failed read must not replace the persisted record with a partial set; the
+        // caller retries instead.
+        if (stored === undefined) {
+            throw new Error('the session involvement record could not be read; no attribution was written. Retry the call.');
+        }
         const changes = new Set(involvedChangesBySession.get(key) ?? []);
-        for (const stored of await readInvolvement(workspace, session))
-            changes.add(stored);
+        for (const changeName of stored)
+            changes.add(changeName);
         changes.add(change);
         involvedChangesBySession.set(key, changes);
         await writeInvolvement(workspace, session, [...changes]);
@@ -2818,10 +2824,12 @@ export function apply(ctx, config = {}) {
             const pendingChanges = attributedChangeNames(workspace, sessionWrites, input.turn);
             const sessionKey = `${workspace}\0${input.session}`;
             // Merge before writing: a restarted host's persisted changes must not be
-            // replaced by the one change this turn happened to touch.
-            const storedInvolvement = conditionalDefinitions.length > 0 ? await readInvolvement(workspace, input.session) : [];
+            // replaced by the one change this turn happened to touch. A failed read is
+            // kept in memory but never written, so the next close retries the merge
+            // instead of replacing the record with a partial set.
+            const storedInvolvement = conditionalDefinitions.length > 0 ? await readInvolvementResult(workspace, input.session) : [];
             const involvedSet = new Set([
-                ...storedInvolvement,
+                ...(storedInvolvement ?? []),
                 ...(involvedChangesBySession.get(sessionKey) ?? []),
             ]);
             if (pendingChanges.length > 0) {
@@ -2839,7 +2847,9 @@ export function apply(ctx, config = {}) {
                 for (const change of pendingChanges)
                     writes.changes.add(change);
                 specWritesBySession.set(sessionKey, writes);
-                await writeInvolvement(workspace, input.session, [...involvedSet]);
+                if (storedInvolvement !== undefined) {
+                    await writeInvolvement(workspace, input.session, [...involvedSet]);
+                }
             }
             // A persisted involvement outlives the change's archive: an archived or
             // deleted change is not involved, so no conditional definition (the
