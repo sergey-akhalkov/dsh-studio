@@ -124,8 +124,9 @@ those figures are historical observations, not the budget basis.
 from the `tsc -b` build metadata: 29.8 s from a cold cache and 7.7 s warm on the loaded host. A warm
 run still reports a newly introduced type error (8.5 s) and passes again after the fix (7.8 s).
 
-A full `pnpm validate` pass on that loaded host took 1026.5 s: the test phase alone was 999.6 s for
-284 files and 6121 cases at the configured pool, and `routes.test.ts` was the slowest file at 883.7 s.
+The pinned integration pass on that loaded host took 829.9 s (test phase 794.05 s) for 285 files and
+6125 cases at the configured pool; an earlier pass on a 284-file tree took 1026.5 s, and
+`routes.test.ts` remains the slowest file at 883.7 s under pool contention.
 
 ### Cached Git fixtures in the dominant suites
 
