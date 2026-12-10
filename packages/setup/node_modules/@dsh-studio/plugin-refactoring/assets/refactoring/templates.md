@@ -382,7 +382,7 @@ Rollback: `<how to revert safely, verified or documented>`
 
 - [ ] 4.1 Land the ratchet in the project's existing check, with the baseline when violations exist.
 - [ ] 4.2 Run the verification contract: oracles, empty contract diff, budget, full suite, metrics,
-      and the class-removal proof.
+      and, for a path selected by the review-round rule, the class-removal proof.
 - [ ] 4.3 Record the rollback, the oracle rewrites, and the discovered defects as separate changes.
 
 ## 5. Close (planning only)

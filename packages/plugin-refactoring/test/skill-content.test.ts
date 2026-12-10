@@ -277,12 +277,14 @@ describe('refactoring templates', () => {
       'P0 class',
       'Qualifying rounds',
       'round identifier — finding reference',
+      'what its fresh reproduction demonstrates',
       'Class removal',
       'Decision the current structure permits',
       'Proposed structural target',
     ]) {
       expect(block, field).toContain(field)
     }
+    expect(block).toContain('- Area:')
   })
 
   it('records the effective review-round threshold before path approval in A design', () => {
@@ -325,6 +327,14 @@ describe('refactoring templates', () => {
     ]) {
       expect(block, field).toContain(field)
     }
+    // Each row names the outcome for the original class, so a swapped row is caught.
+    const lines = block.split('\n')
+    const old = lines.find((line) => line.startsWith('| Old structure'))
+    const target = lines.find((line) => line.startsWith('| Target'))
+    expect(old).toContain('fails')
+    expect(old).not.toContain('passes')
+    expect(target).toContain('passes')
+    expect(target).not.toContain('fails')
   })
 
   it('ships the refactor B task plan with every phase', () => {
