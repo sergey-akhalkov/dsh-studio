@@ -1,0 +1,270 @@
+import { existsSync, readFileSync } from 'node:fs'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import { afterEach, describe, expect, it } from 'vitest'
+
+const packageDir = fileURLToPath(new URL('..', import.meta.url))
+const skillAsset = readFileSync(join(packageDir, 'assets', 'session-retro', 'SKILL.md'), 'utf8')
+
+interface SkillCandidateShape {
+  name: string
+  description: string
+  provider: string
+  source: string
+  rank: number
+  resourceBase?: { kind: string; path: string }
+  locator?: unknown
+}
+
+interface SkillDefinitionShape {
+  name: string
+  description: string
+  content: string
+}
+
+interface SkillProviderShape {
+  name: string
+  list: () => Promise<SkillCandidateShape[]>
+  get: (
+    candidate: SkillCandidateShape,
+    options: { signal?: AbortSignal },
+  ) => Promise<SkillDefinitionShape | undefined>
+}
+
+interface ToolShape {
+  name: string
+  description: string
+  parameters: {
+    type?: string
+    properties?: Record<string, unknown>
+    required?: string[]
+    additionalProperties?: unknown
+  }
+  execute: (args: unknown, exec: unknown) => Promise<unknown>
+}
+
+interface FakeContext {
+  skills: { registerProvider: (create: () => SkillProviderShape) => void }
+  tools: { register: (definition: ToolShape) => void }
+  readonly sessionQueryReads: number
+}
+
+interface PluginModule {
+  name: string
+  inject: string[]
+  apply: (ctx: FakeContext) => void
+}
+
+async function loadPlugin(): Promise<PluginModule> {
+  const file = join(packageDir, 'lib', 'index.js')
+  if (!existsSync(file)) throw new Error('run `pnpm build` before this test')
+  return (await import(pathToFileURL(file).href)) as unknown as PluginModule
+}
+
+function createContext(): {
+  ctx: FakeContext
+  providers: SkillProviderShape[]
+  tools: ToolShape[]
+} {
+  const providers: SkillProviderShape[] = []
+  const tools: ToolShape[] = []
+  let reads = 0
+  const ctx = {
+    skills: {
+      registerProvider(create: () => SkillProviderShape): void {
+        providers.push(create())
+      },
+    },
+    tools: {
+      register(definition: ToolShape): void {
+        tools.push(definition)
+      },
+    },
+    // Reading the service at registration would prove any evidence access; the
+    // tool resolves it lazily on execution instead.
+    get sessionQuery(): never {
+      reads += 1
+      throw new Error('sessionQuery must not be read during registration')
+    },
+    get sessionQueryReads(): number {
+      return reads
+    },
+  }
+  return { ctx, providers, tools }
+}
+
+/** Read `description` from the asset frontmatter as one collapsed line. */
+function frontmatterDescription(asset: string): string {
+  const block = /^---\n([\s\S]*?)\n---\n/u.exec(asset)?.[1] ?? ''
+  const raw = /^description:\s*>\s*\n([\s\S]*)$/mu.exec(block)?.[1] ?? ''
+  return raw
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0)
+    .join(' ')
+}
+
+const collapse = (text: string): string => text.split(/\s+/).filter(Boolean).join(' ')
+
+/** The adapter note the provider appends after the asset body; pinned on purpose. */
+const ADAPTER_NOTE = [
+  '',
+  '',
+  '---',
+  '',
+  'DeepSeek Harness adapter: this skill ships inside @dsh-studio/plugin-session-retro as first-party guidance for this Harness; it is not pinned upstream text. It runs `gh`, the `openspec` CLI, and `scripts/session-retro.ts` from the verified checkout.',
+].join('\n')
+
+const cleanups: Array<() => Promise<void>> = []
+
+afterEach(async () => {
+  while (cleanups.length > 0) {
+    const cleanup = cleanups.pop()
+    if (cleanup !== undefined) await cleanup()
+  }
+})
+
+async function tempRepo(): Promise<string> {
+  const root = await mkdtemp(join(tmpdir(), 'session-retro-provider-'))
+  cleanups.push(async () => {
+    await rm(root, { recursive: true, force: true })
+  })
+  return root
+}
+
+describe('session-retro plugin', () => {
+  it('exports the package identity and injects the declared services', async () => {
+    const plugin = await loadPlugin()
+    expect(plugin.name).toBe('@dsh-studio/plugin-session-retro')
+    expect(plugin.inject).toEqual(['sessionQuery', 'skills', 'tools'])
+  })
+
+  it('lists one candidate at the bundled rank with its own asset directory', async () => {
+    const plugin = await loadPlugin()
+    const { ctx, providers } = createContext()
+    plugin.apply(ctx)
+
+    expect(providers).toHaveLength(1)
+    const provider = providers[0]
+    expect(provider?.name).toBe('dsh-studio-session-retro')
+    const candidates = await provider?.list()
+    expect(candidates).toHaveLength(1)
+    expect(candidates?.[0]).toMatchObject({
+      name: 'session-retro',
+      provider: 'dsh-studio-session-retro',
+      source: 'bundled',
+      rank: 600,
+      invocation: { modelInvocable: true, userInvocable: true },
+      resourceBase: { kind: 'directory' },
+    })
+    expect(candidates?.[0]?.resourceBase?.path.replaceAll('\\', '/')).toMatch(
+      /assets\/session-retro$/u,
+    )
+    expect(String(candidates?.[0]?.locator).replaceAll('\\', '/')).toMatch(
+      /assets\/session-retro\/SKILL\.md$/u,
+    )
+  })
+
+  it('keeps the catalog description identical to the asset frontmatter', async () => {
+    const plugin = await loadPlugin()
+    const { ctx, providers } = createContext()
+    plugin.apply(ctx)
+    const candidate = (await providers[0]?.list())?.[0]
+    expect(collapse(candidate?.description ?? '')).toBe(
+      collapse(frontmatterDescription(skillAsset)),
+    )
+  })
+
+  it('loads the body followed exactly by the adapter note', async () => {
+    const plugin = await loadPlugin()
+    const { ctx, providers } = createContext()
+    plugin.apply(ctx)
+    const provider = providers[0]
+    const candidate = (await provider?.list())?.[0]
+    expect(provider).toBeDefined()
+    expect(candidate).toBeDefined()
+    if (provider === undefined || candidate === undefined) return
+
+    const definition = await provider.get(candidate, {})
+    expect(definition?.name).toBe('session-retro')
+    expect(definition).toMatchObject({ invocation: { modelInvocable: true, userInvocable: true } })
+    expect(definition?.content.startsWith(skillAsset)).toBe(true)
+    // Exactly the body plus the adapter note: dropping or appending anything fails here.
+    expect(definition?.content.slice(skillAsset.length)).toBe(ADAPTER_NOTE)
+  })
+
+  it('returns nothing for a name it does not ship', async () => {
+    const plugin = await loadPlugin()
+    const { ctx, providers } = createContext()
+    plugin.apply(ctx)
+    const provider = providers[0]
+    if (provider === undefined) return
+    const definition = await provider.get(
+      { name: 'other', description: '', provider: 'x', source: 'bundled', rank: 600 },
+      {},
+    )
+    expect(definition).toBeUndefined()
+  })
+
+  it('registers one evidence tool with the documented schema', async () => {
+    const plugin = await loadPlugin()
+    const { ctx, tools } = createContext()
+    plugin.apply(ctx)
+
+    expect(tools).toHaveLength(1)
+    const tool = tools[0]
+    expect(tool?.name).toBe('session_retro_evidence')
+    expect(tool?.parameters).toMatchObject({
+      type: 'object',
+      additionalProperties: false,
+    })
+    expect(Object.keys(tool?.parameters.properties ?? {}).sort()).toEqual([
+      'processed',
+      'since',
+      'until',
+    ])
+    expect(tool?.parameters.required).toBeUndefined()
+    expect(tool?.description).toContain('Never returns a transcript')
+    expect(String(tool?.description)).toContain('session coverage')
+  })
+
+  it('reads no evidence during registration and no tool runs on apply', async () => {
+    const plugin = await loadPlugin()
+    const { ctx } = createContext()
+    plugin.apply(ctx)
+    expect(ctx.sessionQueryReads).toBe(0)
+  })
+
+  it('reads evidence only when the tool executes', async () => {
+    const plugin = await loadPlugin()
+    const { ctx, tools } = createContext()
+    plugin.apply(ctx)
+    const tool = tools[0]
+    if (tool === undefined) return
+    const root = await tempRepo()
+    const query = {
+      listSessions: async () => [],
+      listEvents: async () => [],
+      readSession: async () => {
+        throw new Error('no snapshots')
+      },
+    }
+    // The real service is replaced for this execution only; registration kept
+    // the lazy lookup, which is what this case proves.
+    Object.defineProperty(ctx, 'sessionQuery', { value: query, configurable: true })
+    const result = (await tool.execute(
+      { until: '2026-12-08T00:00:00.000Z' },
+      { agent: { session: { header: { cwd: root } } } },
+    )) as { digest: string }
+    const digest = JSON.parse(result.digest) as {
+      window: { to: string }
+      coverage: unknown[]
+      sessions: { examined: number }
+    }
+    expect(digest.window.to).toBe('2026-12-08T00:00:00.000Z')
+    expect(digest.coverage).toHaveLength(4)
+    expect(digest.sessions.examined).toBe(0)
+  })
+})

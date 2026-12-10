@@ -22,6 +22,7 @@
     { "path": "./packages/plugin-rtk" },
     { "path": "./packages/plugin-rust" },
     { "path": "./packages/plugin-serena" },
+    { "path": "./packages/plugin-session-retro" },
     { "path": "./packages/plugin-telegram" },
     { "path": "./packages/plugin-settings" },
     { "path": "./packages/plugin-workflows" },

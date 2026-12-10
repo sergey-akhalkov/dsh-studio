@@ -239,6 +239,12 @@
 # values.
 - id: dsh-studio-telegram
   disabled: true
+# Session retrospective is opt-in: the row mounts disabled, so neither the
+# `session-retro` skill nor its evidence tool is listed until the owner enables
+# the row. Enabling it starts no scan, timer, or GitHub call; the first
+# invocation asks the owner to provision the retro labels and the weekly task.
+- id: dsh-studio-session-retro
+  disabled: true
 # The workflows engine owns the checkpoint, review, work-progress, lane and
 # verification closes in this release. The verify definition has no shipped
 # commands until a profile configures them.

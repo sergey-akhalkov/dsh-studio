@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="Session retrospective">
+  <path d="M15 39a17 17 0 1 0 5-16" fill="none" stroke="#3b5bdb" stroke-width="3" stroke-linecap="round"/>
+  <path d="M14 12v12h12" fill="none" stroke="#3b5bdb" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M27 26l5 5 9-10" fill="none" stroke="#3b5bdb" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
