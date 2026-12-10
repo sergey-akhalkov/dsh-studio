@@ -260,12 +260,11 @@ repository, so the same pathname in another repository neither serves nor retire
 
 ### Requirement: One registration version per response
 
-A response SHALL merge the newest deep facts onto one registration version. A checkout the deep snapshot
-does not cover SHALL be shown with `deep: false`, and `/list` and `/overview` SHALL return the same set.
-A prunable registration SHALL be a sweep-plan row only: `/list` and `/overview` SHALL NOT publish a
-checkout whose path is no longer a working tree in any cache state, and a deep row without deep facts
-SHALL NOT replace the display row it does not cover. A display snapshot newer than the deep snapshot
-SHALL contribute its status inventory, so a detected edit is not hidden by older deep facts.
+A response SHALL merge the newest deep facts onto one registration version and show a checkout the deep
+snapshot does not cover with `deep: false`, with `/list` and `/overview` returning the same set. A prunable
+registration SHALL be a sweep-plan row only: neither route publishes a checkout whose path is no longer a
+working tree, and a deep row SHALL NOT replace a display row it does not cover. A newer display snapshot
+SHALL contribute its status inventory, so an edit is not hidden.
 
 #### Scenario: New registration during a refresh
 
