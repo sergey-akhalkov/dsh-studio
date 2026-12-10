@@ -1,0 +1,16 @@
+{
+  "rule": "task-review",
+  "change": "harden-goal-assumption-contract",
+  "scope": "task",
+  "taskId": "33906cf0347cbb4a",
+  "digest": "cf082cf25955773c0f8eef7647a1a1eb7c2290651539dd218911e43d950a9851",
+  "worktreeDigest": "bd5fad3fe6e221b79376ed7ee0b992bd1ced75e66297926db67c2d8037f7940d",
+  "verdict": "PASS",
+  "findings": [],
+  "target": {
+    "provider": "spawn",
+    "model": "gpt-6.2-astra",
+    "reasoningEffort": "xhigh"
+  },
+  "time": "2026-12-10T21:03:09.175Z"
+}
