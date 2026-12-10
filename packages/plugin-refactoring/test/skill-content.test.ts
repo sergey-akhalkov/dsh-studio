@@ -116,6 +116,29 @@ describe('refactoring skill content', () => {
     )
   })
 
+  it('removes the recurring class decision in refactor B', () => {
+    expect(prose).toContain(
+      'links the recurring P0 class and the decision the current structure permits to the approved structural target',
+    )
+    expect(prose).toContain(
+      'remove that decision through one invariant, a state model, or a structured input',
+    )
+    expect(prose).toContain(
+      'A guard that handles the latest reproduction while leaving the same invalid decision possible is rejected and revised',
+    )
+    expect(prose).toContain('The verification contract names the class reproduction')
+  })
+
+  it('requires the class-removal ratchet on both structures and records a missing proof', () => {
+    expect(prose).toContain(
+      'the same automated ratchet and class reproduction fail on the old structure for the original P0 class and pass on the target',
+    )
+    expect(prose).toContain('the behavior oracles pass on both structures')
+    expect(prose).toContain(
+      'When either ratchet result is missing, the ratchet passes on the old structure, fails there for an unrelated reason, or fails on the target, the refactor records the missing proof and stays open',
+    )
+  })
+
   it('requires a ratchet and its baseline', () => {
     expect(prose).toContain('At least one automated ratchet guards the target architecture')
     expect(skill).toContain('## Ratchet baseline')
@@ -274,6 +297,34 @@ describe('refactoring templates', () => {
       expect(block, field).toContain(field)
     }
     expect(block.indexOf('Review-round override')).toBeLessThan(block.indexOf('Approval decision'))
+  })
+
+  it('carries the class removal and class reproduction into B design', () => {
+    const block = templateBlock('## B: design.md')
+    for (const field of [
+      'Class removal',
+      'Recurring P0 class',
+      'Decision the current structure permits',
+      'Removed by',
+      'single invariant, state model, or structured input',
+      'Guard refused',
+      'Class reproduction',
+    ]) {
+      expect(block, field).toContain(field)
+    }
+  })
+
+  it('records the class-removal proof on both structures and a missing proof', () => {
+    const block = templateBlock('## B: verification and ratchet record')
+    for (const field of [
+      'Class-removal proof',
+      'Old structure',
+      'Target',
+      'Behavior oracles on both structures',
+      'Missing proof',
+    ]) {
+      expect(block, field).toContain(field)
+    }
   })
 
   it('ships the refactor B task plan with every phase', () => {

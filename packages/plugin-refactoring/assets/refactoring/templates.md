@@ -286,6 +286,13 @@ changes no product behavior.
 
 `<the structure after the refactor>`
 
+## Class removal
+
+- Recurring P0 class: `<class and area, with the audit evidence>`
+- Decision the current structure permits: `<the inference or missing structure that admits the class>`
+- Removed by: `<the single invariant, state model, or structured input that removes the decision>`
+- Guard refused: `<the guard that handled only the latest reproduction, and why it leaves the decision open>`
+
 ## Mikado graph
 
 | Step | Preparatory | Depends on | Reverse edge |
@@ -322,6 +329,7 @@ Rollback: `<how to revert safely, verified or documented>`
 ## Verification contract
 
 - Oracles: `<test names that must pass>`
+- Class reproduction: `<the class-specific check, and the old structure where it must fail>`
 - Public contract diff: `<the API/CLI/config/data/DB surface checked, expected empty>`
 - Performance budget: `<metric and limit>`
 - Full suite: `<command>`
@@ -373,7 +381,8 @@ Rollback: `<how to revert safely, verified or documented>`
 ## 4. Ratchet and verification (owns the project's lint/test/CI configuration)
 
 - [ ] 4.1 Land the ratchet in the project's existing check, with the baseline when violations exist.
-- [ ] 4.2 Run the verification contract: oracles, empty contract diff, budget, full suite, metrics.
+- [ ] 4.2 Run the verification contract: oracles, empty contract diff, budget, full suite, metrics,
+      and the class-removal proof.
 - [ ] 4.3 Record the rollback, the oracle rewrites, and the discovered defects as separate changes.
 
 ## 5. Close (planning only)
@@ -450,6 +459,16 @@ Rollback: `<how to revert safely, verified or documented>`
 - Guardrail metrics: `<before -> after, budget>`
 - Rollback verified or documented: `<how>`
 - Oracle rewrites justified: `<which oracle and why>`
+
+## Class-removal proof
+
+| Structure | Result for the original P0 class | Evidence |
+| --- | --- | --- |
+| Old structure | `<fails: yes/no>` | `<command and output>` |
+| Target | `<passes: yes/no>` | `<command and output>` |
+
+- Behavior oracles on both structures: `<command and result>`
+- Missing proof: `<none, or the missing or contradictory result that keeps the change open>`
 
 ## Ratchet landed
 
