@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Session retrospective",
+    "description": "Opt-in weekly retrospective: an on-demand Host evidence tool reduces completed repository sessions, review records, checkpoints, and change artifacts into one bounded digest, and one synthesis turns it into publication-safe process improvement issues labeled retro with a three-create cap. Disabled by default; enabling it makes the skill available and starts no scan. Needs the gh CLI and the OpenSpec CLI."
+  }
+}

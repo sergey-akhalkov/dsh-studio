@@ -249,6 +249,73 @@ only its own draft directory. The run needs an authenticated `gh` and the `opens
 with one line naming the remedy when either is missing. Acceptance evidence:
 [issue-triage-acceptance.md](issue-triage-acceptance.md).
 
+## Session retrospective
+
+[`packages/plugin-session-retro`](../packages/plugin-session-retro) is the opt-in weekly
+retrospective. Its Host module registers the `session-retro` skill (bundled rank 600, model- and
+user-invocable) and one on-demand `session_retro_evidence` tool, both with
+`assets/session-retro/` as the resource base. The setup ships the `dsh-studio-session-retro` row
+**disabled**; enabling it makes the skill and tool available and starts no scan, timer, or GitHub
+call. Disabling it again removes both and costs nothing per step.
+
+**Activation and prerequisites.** Set `disabled: false` on the `dsh-studio-session-retro` row in the
+profile's `cordis.patch.yml`, then start a fresh session. The run needs an authenticated `gh`
+(`gh auth status`), the `openspec` CLI with a root in the checkout (`openspec list --json` returns a
+`root` object), and the three labels `retro`, `retro:repeat`, and `retro:hot`. Create each missing
+label once with `gh label create <name> --description "Session retrospective"`. The
+`node scripts/session-retro.ts preflight --json` step checks all of these and prints one remedy
+without writing anything to GitHub.
+
+**The weekly run.** The owner creates one weekly new-session Harness task for this checkout with the
+prompt `Run the session-retro skill in this repository.` The first run covers retained eligible
+history; every later run covers `[previous cutoff, run time - 24 hours)`. A session is eligible only
+after 24 hours without activity, and a run that failed or was interrupted reuses its pending window
+instead of moving the cutoff. The task and the row are the only schedule: nothing in the setup
+installs a timer.
+
+**Evidence and publication.** The skill calls `session_retro_evidence` once with the frozen window
+and the processed positions. The Host returns one digest bounded at 32 KiB: explicit coverage per
+source, bounded direct-owner excerpts, review-finding counts, checkpoints, and change context. It
+never returns a transcript. One synthesis then reads the canonical inventory
+(`node scripts/session-retro.ts inventory --json`, every open and closed issue with comments) and the
+active changes from `openspec list --json`, matches by hidden key and by meaning, and proposes at most
+three new issues. Recurrences resolve first: the second distinct window adds `retro:repeat`, the third
+adds `retro:hot`, and one comment per issue and window carries
+`<!-- dsh-studio:retro-window=<window> -->`. A closed issue that recurs is reopened with that comment.
+
+**Publication gate and recovery.** Every public write goes through the checked script:
+`node scripts/session-retro.ts publish --plan .dsh/session-retro/plan.json`. It re-runs preflight,
+re-reads the whole inventory and active changes before any create, validates the exact outgoing
+title, body, hidden markers, and comments with the repository's path and credential scanners plus
+session-identifier, quote, traversal, untracked-path, and foreign-project rules, then applies one
+change at a time. Each write is read back and compared with the approved content; only then is the
+window recorded as successful. The private state under `.dsh/session-retro/` holds the cutoffs, the
+pending window, processed event positions, and quiet-window state; it holds no candidate text, and
+the script deletes the plan file after success.
+
+Recovery is a rerun with the same plan: the issue markers make a lost create response, a comment
+posted before its labels, and a label or state update before its comment reconcilable without a
+duplicate. A publisher lock means another invocation is live; wait, or after confirming no publisher
+is running remove the file the diagnostic names and retry. If the private progress is lost, GitHub
+retains the backlog and occurrence history; rebuild coverage from the retained corpus before closing
+anything.
+
+**Quiet windows and the cap.** After four consecutive fully observed windows without recurrence the
+run closes the open `retro` issue with one `retro:one-off` comment. An interrupted run, a coverage
+gap, or an incomplete window does not count; an empty but complete window does. At most three new
+issues are created per window, including retries, and overflow or withheld candidates are reported
+only in the private run report. The only public write scope is retro issues and their comments,
+labels, and open/closed state in `sergey-akhalkov/dsh-studio`.
+
+**How to stop.** Clear or delete the weekly Harness task and set the row back to `disabled: true`.
+Existing issues keep their evidence and history.
+
+Coverage lives in [`packages/plugin-session-retro/test`](../packages/plugin-session-retro/test) and
+[`scripts/test/session-retro.test.ts`](../scripts/test/session-retro.test.ts): the window and digest
+against a fake session-query service, the skill text, and the publication plan against an in-memory
+`gh` stub (pagination, comment-only and closed matches, `Fixes` versus `Refs`, the create cap,
+recurrence labels, quiet closes, replay, a lost create response, and an interrupted write).
+
 ## Goal continuity
 
 [`packages/plugin-goal-continuity`](../packages/plugin-goal-continuity) is the Host-only supervisor

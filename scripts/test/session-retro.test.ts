@@ -1,0 +1,927 @@
+import { existsSync } from 'node:fs'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+import {
+  type Command,
+  type CommandResult,
+  defaultPlanFile,
+  loadProgress,
+  lockFile,
+  main,
+  type PendingWindow,
+  type Plan,
+  type Progress,
+  progressFile,
+  publishPlan,
+  sanitizePublic,
+  saveProgress,
+  windowFor,
+} from '../session-retro.ts'
+
+const NOW = Date.parse('2026-12-08T12:00:00.000Z')
+const DAY = 24 * 60 * 60 * 1000
+const REPOSITORY = 'sergey-akhalkov/dsh-studio'
+
+const cleanups: Array<() => Promise<void>> = []
+
+afterEach(async () => {
+  while (cleanups.length > 0) {
+    const cleanup = cleanups.pop()
+    if (cleanup !== undefined) await cleanup()
+  }
+})
+
+async function tempRepo(): Promise<string> {
+  const root = await mkdtemp(join(tmpdir(), 'session-retro-script-'))
+  cleanups.push(async () => {
+    await rm(root, { recursive: true, force: true })
+  })
+  await mkdir(join(root, 'openspec', 'changes'), { recursive: true })
+  return root
+}
+
+async function writeRepoFile(root: string, path: string, content: string): Promise<void> {
+  const file = join(root, path)
+  await mkdir(dirname(file), { recursive: true })
+  await writeFile(file, content, 'utf8')
+}
+
+interface FakeIssue {
+  number: number
+  title: string
+  state: 'OPEN' | 'CLOSED'
+  labels: string[]
+  body: string
+  comments: string[]
+}
+
+function ok(text: string): CommandResult {
+  return { status: 0, stdout: text, stderr: '' }
+}
+
+function failed(text = 'stub failure'): CommandResult {
+  return { status: 1, stdout: '', stderr: text }
+}
+
+/** An in-memory `gh` that records every invocation and persists mutations. */
+class FakeGitHub {
+  readonly calls: Array<{ program: string; args: string[] }> = []
+  readonly issues: FakeIssue[] = []
+  labels = ['retro', 'retro:repeat', 'retro:hot']
+  pageSize = 100
+  nextNumber = 100
+  lostCreateResponse = false
+  apiFailure = false
+  authOk = true
+  repoName = REPOSITORY
+  changes: string[] = []
+  tracked: string[] = ['README.md', 'scripts/x.ts', 'docs/plugins.md']
+
+  readonly command: Command = (program, args) => {
+    this.calls.push({ program, args: [...args] })
+    return this.handle(program, args)
+  }
+
+  handle(program: string, args: readonly string[]): CommandResult {
+    if (program === 'git' && args[0] === 'ls-files') return ok(this.tracked.join('\n'))
+    if (program === 'openspec' && args[0] === 'list') {
+      return ok(
+        JSON.stringify({
+          root: { path: 'root' },
+          changes: this.changes.map((name) => ({ name })),
+        }),
+      )
+    }
+    if (program !== 'gh') return failed(`unsupported program ${program}`)
+    const [group, action, ...rest] = args
+    if (group === 'repo' && action === 'view') {
+      return ok(JSON.stringify({ nameWithOwner: this.repoName }))
+    }
+    if (group === 'auth' && action === 'status') {
+      return this.authOk ? ok('Logged in') : failed('not logged in')
+    }
+    if (group === 'label' && action === 'list') {
+      return ok(JSON.stringify(this.labels.map((name) => ({ name }))))
+    }
+    if (group === 'api' && action === '--paginate') {
+      if (this.apiFailure) return failed('api unavailable')
+      const pages: unknown[][] = []
+      for (let index = 0; index < this.issues.length; index += this.pageSize) {
+        pages.push(
+          this.issues.slice(index, index + this.pageSize).map((issue) => ({
+            number: issue.number,
+            title: issue.title,
+            state: issue.state.toLowerCase(),
+            labels: issue.labels.map((name) => ({ name })),
+            body: issue.body,
+          })),
+        )
+      }
+      return ok(JSON.stringify(pages))
+    }
+    if (group === 'issue' && action === 'view') {
+      const issue = this.issue(Number(rest[0]))
+      if (issue === undefined) return failed(`no issue ${rest[0] ?? ''}`)
+      return ok(
+        JSON.stringify({
+          number: issue.number,
+          title: issue.title,
+          state: issue.state,
+          labels: issue.labels.map((name) => ({ name })),
+          body: issue.body,
+          comments: issue.comments.map((body) => ({ body })),
+        }),
+      )
+    }
+    if (group === 'issue' && action === 'create') {
+      const title = option(rest, '--title') ?? ''
+      const body = option(rest, '--body') ?? ''
+      const labels = optionAll(rest, '--label')
+      const number = this.nextNumber
+      this.nextNumber += 1
+      this.issues.push({ number, title, state: 'OPEN', labels, body, comments: [] })
+      // A lost response simulates a create that landed but whose client saw an error.
+      if (this.lostCreateResponse) return failed('connection reset')
+      return ok(`https://github.com/${REPOSITORY}/issues/${String(number)}`)
+    }
+    if (group === 'issue' && action === 'comment') {
+      const issue = this.issue(Number(rest[0]))
+      const body = option(rest, '--body') ?? ''
+      if (issue !== undefined) issue.comments.push(body)
+      return ok(`https://github.com/${REPOSITORY}/issues/${rest[0] ?? ''}#issuecomment-1`)
+    }
+    if (group === 'issue' && action === 'edit') {
+      const issue = this.issue(Number(rest[0]))
+      if (issue !== undefined) issue.labels.push(...optionAll(rest, '--add-label'))
+      return ok('edited')
+    }
+    if (group === 'issue' && action === 'close') {
+      const issue = this.issue(Number(rest[0]))
+      if (issue !== undefined) issue.state = 'CLOSED'
+      return ok('closed')
+    }
+    if (group === 'issue' && action === 'reopen') {
+      const issue = this.issue(Number(rest[0]))
+      if (issue !== undefined) issue.state = 'OPEN'
+      return ok('reopened')
+    }
+    return failed(`unsupported gh ${args.join(' ')}`)
+  }
+
+  issue(number: number): FakeIssue | undefined {
+    return this.issues.find((entry) => entry.number === number)
+  }
+
+  seed(fields: Partial<FakeIssue> & { number: number }): FakeIssue {
+    const issue: FakeIssue = {
+      title: 'Existing retro idea',
+      state: 'OPEN',
+      labels: ['retro'],
+      body: '',
+      comments: [],
+      ...fields,
+    }
+    this.issues.push(issue)
+    return issue
+  }
+
+  mutations(): Array<{ program: string; args: string[] }> {
+    return this.calls.filter(
+      (call) =>
+        call.program === 'gh' &&
+        call.args[0] === 'issue' &&
+        ['create', 'comment', 'edit', 'close', 'reopen'].includes(call.args[1] ?? ''),
+    )
+  }
+
+  creates(): Array<{ program: string; args: string[] }> {
+    return this.mutations().filter((call) => call.args[1] === 'create')
+  }
+}
+
+function option(args: readonly string[], name: string): string | undefined {
+  const index = args.indexOf(name)
+  return index === -1 ? undefined : args[index + 1]
+}
+
+function optionAll(args: readonly string[], name: string): string[] {
+  const values: string[] = []
+  for (let index = 0; index < args.length; index += 1) {
+    if (args[index] === name && args[index + 1] !== undefined) values.push(args[index + 1] ?? '')
+  }
+  return values
+}
+
+function firstWindow(): PendingWindow {
+  const to = new Date(NOW - DAY).toISOString()
+  return { from: null, to, id: `start..${to}` }
+}
+
+function windowAfter(previous: PendingWindow, now: number): PendingWindow {
+  const to = new Date(now - DAY).toISOString()
+  return { from: previous.to, to, id: `${previous.to}..${to}` }
+}
+
+async function writePlan(root: string, plan: Plan): Promise<string> {
+  const file = defaultPlanFile(root)
+  await mkdir(dirname(file), { recursive: true })
+  await writeFile(file, `${JSON.stringify(plan, null, 2)}\n`, 'utf8')
+  return file
+}
+
+function safeCandidate(key: string, rank: number): Plan['candidates'][number] {
+  return {
+    key,
+    rank,
+    title: `Add an acceptance fixture for ${key}`,
+    body: [
+      '## What',
+      '',
+      'A review finding was treated as a cause before the design named its trigger.',
+      '',
+      '## Evidence',
+      '',
+      'One observed window; the design missed the profile shape and the review repeated it.',
+      '',
+      '## Proposed change',
+      '',
+      "Add the missed shape to the design's acceptance fixture.",
+      '',
+      '## Acceptance',
+      '',
+      'The fixture fails before the design change and passes after it.',
+      '',
+      '## Environment',
+      '',
+      'DSH 0.2.2-rc.2; the repository checkout.',
+    ].join('\n'),
+  }
+}
+
+function planFor(
+  window: { from: string | null; to: string },
+  candidates: Plan['candidates'],
+  options: {
+    fullyObserved?: boolean
+    processed?: Record<string, number>
+    withheld?: string[]
+  } = {},
+): Plan {
+  return {
+    window: { from: window.from, to: window.to },
+    fullyObserved: options.fullyObserved ?? true,
+    ...(options.processed === undefined ? {} : { processed: options.processed }),
+    candidates,
+    ...(options.withheld === undefined ? {} : { withheld: options.withheld }),
+  }
+}
+
+function runPublish(
+  fake: FakeGitHub,
+  root: string,
+  planFile: string,
+  now = NOW,
+): { result?: ReturnType<typeof publishPlan>; error?: Error } {
+  try {
+    return { result: publishPlan({ root, planFile, command: fake.command, now }) }
+  } catch (error) {
+    return { error: error as Error }
+  }
+}
+
+function outLines(): { lines: string[]; out: (line: string) => void } {
+  const lines: string[] = []
+  return { lines, out: (line) => lines.push(line) }
+}
+
+describe('session-retro sanitizer', () => {
+  const tracked = new Set([
+    'scripts/x.ts',
+    'docs/plugins.md',
+    'packages/plugin-session-retro/SKILL.md',
+  ])
+  const windowsPath = ['C', ':', '\\', 'Users', '\\', 'Someone', '\\', 'repo.ts'].join('')
+  const homePath = ['/', 'home', '/', 'someone', '/', 'private-project', '/', 'notes.md'].join('')
+  const sessionId = ['123e4567', 'e89b', '12d3', 'a456', '426614174000'].join('-')
+  const token = ['ghp', '_', 'abcdefghijklmnopqrst'].join('')
+
+  it('accepts ordinary content with a tracked repository-relative path', () => {
+    expect(sanitizePublic('See `scripts/x.ts` and `docs/plugins.md`.', { tracked })).toEqual([])
+  })
+
+  it('reports every prohibited data class without echoing its value', () => {
+    const cases: Array<{ content: string; rule: string }> = [
+      { content: `An example at ${windowsPath}`, rule: 'machine path' },
+      { content: `Read ${homePath} for the example`, rule: 'machine path' },
+      { content: 'Rooted at /etc/session-retro.conf', rule: 'absolute path' },
+      { content: 'See ../outside/notes.md', rule: 'path traversal' },
+      { content: `Session ${sessionId} failed.`, rule: 'session identifier' },
+      { content: `<!-- hidden ${sessionId} -->`, rule: 'session identifier' },
+      { content: `> ${'quoted session text '.repeat(20)}`, rule: 'session quote' },
+      { content: `Use ${token} for the API.`, rule: 'credential or token value' },
+      {
+        content: ['-----BEGIN', 'OPENSSH', 'PRIVATE KEY-----'].join(' '),
+        rule: 'credential',
+      },
+      {
+        content: 'See packages/plugin-session-retro/src/host/missing.ts',
+        rule: 'untracked path reference',
+      },
+      { content: 'Compare other-org/foreign-repo for the pattern.', rule: 'foreign project name' },
+      { content: '   ', rule: 'empty content' },
+    ]
+    for (const entry of cases) {
+      const rules = sanitizePublic(entry.content, { tracked }).map((issue) => issue.rule)
+      expect(rules.join('; '), entry.rule).toContain(entry.rule)
+      // The diagnostic names the rule only; never the rejected value.
+      expect(rules.join(' ')).not.toContain('Someone')
+      expect(rules.join(' ')).not.toContain('abcdefghijklmnopqrst')
+      expect(rules.join(' ')).not.toContain(sessionId)
+    }
+  })
+
+  it('reports an untracked reference that hides inside an HTML comment', () => {
+    const rules = sanitizePublic('<!-- see packages/missing/file.ts -->', { tracked }).map(
+      (issue) => issue.rule,
+    )
+    expect(rules).toContain('untracked path reference')
+  })
+})
+
+describe('session-retro preflight and inventory', () => {
+  it('stops with one remedy before any public write when a label is missing', async () => {
+    const root = await tempRepo()
+    const fake = new FakeGitHub()
+    fake.labels = ['retro']
+    const { lines, out } = outLines()
+    const errors: string[] = []
+    const code = main(['preflight', '--json'], {
+      root,
+      command: fake.command,
+      now: NOW,
+      out,
+      err: (line) => errors.push(line),
+    })
+    expect(code).toBe(2)
+    expect(errors.join(' ')).toContain('missing retro labels (retro:repeat, retro:hot)')
+    expect(fake.mutations()).toEqual([])
+    expect(lines).toEqual([])
+  })
+
+  it('stops when the repository identity or authentication is wrong', async () => {
+    const root = await tempRepo()
+    const wrongRepo = new FakeGitHub()
+    wrongRepo.repoName = 'someone/elsewhere'
+    const errors: string[] = []
+    expect(
+      main(['preflight'], {
+        root,
+        command: wrongRepo.command,
+        now: NOW,
+        err: (line) => errors.push(line),
+      }),
+    ).toBe(2)
+    expect(errors.join(' ')).toContain('must target sergey-akhalkov/dsh-studio')
+
+    const unauthenticated = new FakeGitHub()
+    unauthenticated.authOk = false
+    expect(
+      main(['preflight'], {
+        root,
+        command: unauthenticated.command,
+        now: NOW,
+        err: (line) => errors.push(line),
+      }),
+    ).toBe(2)
+    expect(errors.join(' ')).toContain('gh is not authenticated')
+  })
+
+  it('freezes the window and reuses the same pending window on a retry', async () => {
+    const root = await tempRepo()
+    const fake = new FakeGitHub()
+    const first = outLines()
+    expect(
+      main(['preflight', '--json'], {
+        root,
+        command: fake.command,
+        now: NOW,
+        out: first.out,
+        err: () => undefined,
+      }),
+    ).toBe(0)
+    const payload = JSON.parse(first.lines[0] ?? '{}') as {
+      window: PendingWindow
+      firstRun: boolean
+      pending: boolean
+    }
+    expect(payload.firstRun).toBe(true)
+    expect(payload.pending).toBe(false)
+    expect(payload.window).toEqual(firstWindow())
+
+    const second = outLines()
+    expect(
+      main(['preflight', '--json'], {
+        root,
+        command: fake.command,
+        now: NOW + 7 * DAY,
+        out: second.out,
+        err: () => undefined,
+      }),
+    ).toBe(0)
+    const retry = JSON.parse(second.lines[0] ?? '{}') as { window: PendingWindow; pending: boolean }
+    expect(retry.pending).toBe(true)
+    expect(retry.window).toEqual(firstWindow())
+  })
+
+  it('reads every inventory page and preserves an incomplete inventory as a failure', async () => {
+    const root = await tempRepo()
+    const fake = new FakeGitHub()
+    fake.pageSize = 2
+    for (let number = 1; number <= 5; number += 1) {
+      fake.seed({ number, title: `Issue ${String(number)}`, body: '' })
+    }
+    const lines: string[] = []
+    expect(
+      main(['inventory', '--json'], {
+        root,
+        command: fake.command,
+        now: NOW,
+        out: (line) => lines.push(line),
+        err: () => undefined,
+      }),
+    ).toBe(0)
+    const payload = JSON.parse(lines[0] ?? '{}') as { complete: boolean; issues: unknown[] }
+    expect(payload.complete).toBe(true)
+    expect(payload.issues).toHaveLength(5)
+
+    const broken = new FakeGitHub()
+    broken.apiFailure = true
+    const errors: string[] = []
+    expect(
+      main(['inventory', '--json'], {
+        root,
+        command: broken.command,
+        now: NOW,
+        out: () => undefined,
+        err: (line) => errors.push(line),
+      }),
+    ).toBe(1)
+    expect(errors.join(' ')).toContain('inventory is incomplete')
+  })
+})
+
+describe('session-retro publication', () => {
+  it('creates one issue through the sanitizer with hidden markers and an exact read-back', async () => {
+    const root = await tempRepo()
+    const fake = new FakeGitHub()
+    const plan = planFor(firstWindow(), [safeCandidate('idea-create-1', 1)])
+    const planFile = await writePlan(root, plan)
+    const { result, error } = runPublish(fake, root, planFile)
+    expect(error).toBeUndefined()
+    expect(result?.created).toHaveLength(1)
+    expect(fake.creates()).toHaveLength(1)
+    const issue = fake.issues[0]
+    expect(issue?.labels).toEqual(['retro'])
+    expect(issue?.body).toContain('<!-- dsh-studio:retro-key=idea-create-1 -->')
+    expect(issue?.body).toContain(`<!-- dsh-studio:retro-window=${firstWindow().id} -->`)
+    expect(existsSync(planFile)).toBe(false)
+
+    const progress = JSON.parse(await readFile(progressFile(root), 'utf8')) as Progress
+    expect(progress.pending).toBeUndefined()
+    expect(progress.lastCutoff).toBe(firstWindow().to)
+    expect(progress.recentWindows.at(-1)?.fullyObserved).toBe(true)
+    // The public call surface is the repository, auth, labels, inventory, and issues.
+    const groups = new Set(
+      fake.calls.filter((call) => call.program === 'gh').map((call) => call.args[0]),
+    )
+    for (const group of groups) expect(['repo', 'auth', 'label', 'api', 'issue']).toContain(group)
+  })
+
+  it('sends no write when a hidden marker carries a session identifier', async () => {
+    const root = await tempRepo()
+    const fake = new FakeGitHub()
+    const sessionId = ['123e4567', 'e89b', '12d3', 'a456', '426614174000'].join('-')
+    const candidate = {
+      ...safeCandidate('idea-unsafe-1', 1),
+      body: `${safeCandidate('idea-unsafe-1', 1).body ?? ''}\n\n<!-- note ${sessionId} -->`,
+    }
+    const planFile = await writePlan(root, planFor(firstWindow(), [candidate]))
+    const { error } = runPublish(fake, root, planFile)
+    expect(error?.message).toContain('session identifier')
+    expect(error?.message).not.toContain(sessionId)
+    expect(fake.mutations()).toEqual([])
+    expect(existsSync(planFile)).toBe(true)
+    expect(JSON.parse(await readFile(progressFile(root), 'utf8')).pending).toBeDefined()
+  })
+
+  it('blocks contaminated title, body, and comment variants before the write endpoint', async () => {
+    const sessionId = ['123e4567', 'e89b', '12d3', 'a456', '426614174000'].join('-')
+
+    const titleRoot = await tempRepo()
+    const titleFake = new FakeGitHub()
+    const titlePlan = planFor(firstWindow(), [
+      { ...safeCandidate('idea-title-001', 1), title: `Retro ${sessionId}` },
+    ])
+    const titleRun = runPublish(titleFake, titleRoot, await writePlan(titleRoot, titlePlan))
+    expect(titleRun.error?.message).toContain('title rejected')
+    expect(titleFake.mutations()).toEqual([])
+
+    const bodyRoot = await tempRepo()
+    const bodyFake = new FakeGitHub()
+    const bodyPlan = planFor(firstWindow(), [
+      {
+        ...safeCandidate('idea-body-0001', 1),
+        body: `${safeCandidate('idea-body-0001', 1).body ?? ''}\n\n${['ghp', '_', 'abcdefghijklmnopqrst'].join('')}`,
+      },
+    ])
+    const bodyRun = runPublish(bodyFake, bodyRoot, await writePlan(bodyRoot, bodyPlan))
+    expect(bodyRun.error?.message).toContain('credential or token value')
+    expect(bodyFake.mutations()).toEqual([])
+
+    const commentRoot = await tempRepo()
+    const commentFake = new FakeGitHub()
+    commentFake.seed({
+      number: 21,
+      labels: ['retro'],
+      body: '<!-- dsh-studio:retro-key=idea-comment-02 -->',
+    })
+    const commentPlan = planFor(firstWindow(), [
+      {
+        key: 'idea-comment-02',
+        rank: 1,
+        comment: `A recurrence quoting a session ${sessionId}.`,
+      },
+    ])
+    const commentRun = runPublish(
+      commentFake,
+      commentRoot,
+      await writePlan(commentRoot, commentPlan),
+    )
+    expect(commentRun.error?.message).toContain('comment rejected')
+    expect(commentFake.mutations()).toEqual([])
+  })
+
+  it('caps creates at three, ranks the candidates, and reports the overflow privately', async () => {
+    const root = await tempRepo()
+    const fake = new FakeGitHub()
+    const candidates = [
+      safeCandidate('idea-cap-0001', 2),
+      safeCandidate('idea-cap-0002', 1),
+      safeCandidate('idea-cap-0003', 4),
+      safeCandidate('idea-cap-0004', 3),
+    ]
+    const planFile = await writePlan(root, planFor(firstWindow(), candidates))
+    const { result } = runPublish(fake, root, planFile)
+    expect(fake.creates()).toHaveLength(3)
+    expect(result?.created).toHaveLength(3)
+    expect(result?.withheld).toEqual([
+      { key: 'idea-cap-0003', reason: 'beyond the 3-create ceiling for this window' },
+    ])
+    // The two highest-ranked and the fourth-ranked-by-elimination fill the cap.
+    expect(fake.issues.map((issue) => issue.title)).toEqual([
+      'Add an acceptance fixture for idea-cap-0002',
+      'Add an acceptance fixture for idea-cap-0001',
+      'Add an acceptance fixture for idea-cap-0004',
+    ])
+  })
+
+  it('replays a created window without a second create and keeps the ceiling', async () => {
+    const root = await tempRepo()
+    const fake = new FakeGitHub()
+    const plan = planFor(firstWindow(), [
+      safeCandidate('idea-replay-1', 1),
+      safeCandidate('idea-replay-2', 2),
+      safeCandidate('idea-replay-3', 3),
+      safeCandidate('idea-replay-4', 4),
+    ])
+    const planFile = await writePlan(root, plan)
+    expect(runPublish(fake, root, planFile).error).toBeUndefined()
+    expect(fake.creates()).toHaveLength(3)
+
+    // Simulate the success path not committing: the window stays pending.
+    const progress = loadProgress(progressFile(root))
+    const pending = firstWindow()
+    const replayProgress: Progress = { ...progress, pending }
+    saveProgress(progressFile(root), replayProgress)
+    await writePlan(root, plan)
+    const replay = runPublish(fake, root, planFile)
+    expect(replay.error).toBeUndefined()
+    expect(fake.creates()).toHaveLength(3)
+    expect(replay.result?.reconciled).toHaveLength(3)
+    expect(replay.result?.created).toEqual([])
+  })
+
+  it('records a recurrence, raises priority, and reopens a closed issue once per window', async () => {
+    const root = await tempRepo()
+    const fake = new FakeGitHub()
+    const firstPlanFile = await writePlan(
+      root,
+      planFor(firstWindow(), [safeCandidate('idea-repeat-1', 1)]),
+    )
+    expect(runPublish(fake, root, firstPlanFile).error).toBeUndefined()
+    const issue = fake.issues[0]
+    if (issue === undefined) throw new Error('the first window created no issue')
+
+    const second = windowAfter(firstWindow(), NOW + 7 * DAY)
+    issue.state = 'CLOSED'
+    const secondPlanFile = await writePlan(
+      root,
+      planFor(second, [
+        {
+          key: 'idea-repeat-1',
+          rank: 1,
+          comment: 'The same trigger repeated in a later window with new evidence.',
+        },
+      ]),
+    )
+    const replayProgress = loadProgress(progressFile(root))
+    saveProgress(progressFile(root), { ...replayProgress, pending: second })
+    const secondRun = runPublish(fake, root, secondPlanFile, NOW + 7 * DAY)
+    expect(secondRun.error).toBeUndefined()
+    expect(fake.creates()).toHaveLength(1)
+    expect(issue.comments).toHaveLength(1)
+    expect(issue.comments[0]).toContain(`<!-- dsh-studio:retro-window=${second.id} -->`)
+    expect(issue.labels).toEqual(['retro', 'retro:repeat'])
+    expect(issue.state).toBe('OPEN')
+
+    const third = windowAfter(second, NOW + 14 * DAY)
+    const thirdPlanFile = await writePlan(
+      root,
+      planFor(third, [{ key: 'idea-repeat-1', rank: 1, comment: 'A third independent window.' }]),
+    )
+    saveProgress(progressFile(root), { ...loadProgress(progressFile(root)), pending: third })
+    expect(runPublish(fake, root, thirdPlanFile, NOW + 14 * DAY).error).toBeUndefined()
+    expect(issue.labels).toEqual(['retro', 'retro:repeat', 'retro:hot'])
+    expect(issue.comments).toHaveLength(2)
+
+    // Replaying the third window posts no second comment and adds no label twice.
+    saveProgress(progressFile(root), { ...loadProgress(progressFile(root)), pending: third })
+    await writePlan(
+      root,
+      planFor(third, [{ key: 'idea-repeat-1', rank: 1, comment: 'A third independent window.' }]),
+    )
+    const replay = runPublish(fake, root, thirdPlanFile, NOW + 14 * DAY)
+    expect(replay.error).toBeUndefined()
+    expect(issue.comments).toHaveLength(2)
+    expect(issue.labels).toEqual(['retro', 'retro:repeat', 'retro:hot'])
+  })
+
+  it('uses a comment-only match and a closed canonical issue instead of creating a duplicate', async () => {
+    const root = await tempRepo()
+    const fake = new FakeGitHub()
+    const issue = fake.seed({
+      number: 5,
+      state: 'CLOSED',
+      labels: [],
+      body: 'An idea with no marker in the body.',
+      comments: ['<!-- dsh-studio:retro-key=idea-comment-1 -->'],
+    })
+    const planFile = await writePlan(
+      root,
+      planFor(firstWindow(), [
+        { key: 'idea-comment-1', rank: 1, comment: 'The idea recurred with new evidence.' },
+      ]),
+    )
+    const { result, error } = runPublish(fake, root, planFile)
+    expect(error).toBeUndefined()
+    expect(fake.creates()).toEqual([])
+    expect(result?.commented).toEqual([5])
+    expect(result?.reopened).toEqual([5])
+    expect(issue.comments).toHaveLength(2)
+    expect(issue.labels).toEqual(['retro'])
+    expect(issue.state).toBe('OPEN')
+  })
+
+  it('applies retro before recording, then comments on an unlabeled match', async () => {
+    const root = await tempRepo()
+    const fake = new FakeGitHub()
+    const issue = fake.seed({
+      number: 7,
+      labels: [],
+      body: '<!-- dsh-studio:retro-key=idea-unlabeled-1 -->',
+    })
+    const planFile = await writePlan(
+      root,
+      planFor(firstWindow(), [
+        { key: 'idea-unlabeled-1', rank: 1, comment: 'A fresh occurrence.' },
+      ]),
+    )
+    expect(runPublish(fake, root, planFile).error).toBeUndefined()
+    expect(issue.labels).toEqual(['retro'])
+    expect(issue.comments).toHaveLength(1)
+    const labelCall = fake.mutations().findIndex((call) => call.args[1] === 'edit')
+    const commentCall = fake.mutations().findIndex((call) => call.args[1] === 'comment')
+    expect(labelCall).toBeGreaterThanOrEqual(0)
+    expect(labelCall).toBeLessThan(commentCall)
+  })
+
+  it('comments on the Fixes owner, ignores a Refs-only line, and withholds unlinked ownership', async () => {
+    const root = await tempRepo()
+    await writeRepoFile(
+      root,
+      'openspec/changes/tracked-change/proposal.md',
+      '# Proposal\n\nFixes #7\nRefs #8\n',
+    )
+    await writeRepoFile(root, 'openspec/changes/tracked-change/tasks.md', '# Tasks\n')
+    const fake = new FakeGitHub()
+    fake.changes = ['tracked-change']
+    const seven = fake.seed({
+      number: 7,
+      labels: ['retro'],
+      body: '<!-- dsh-studio:retro-key=idea-owned-1 -->',
+    })
+    const eight = fake.seed({ number: 8, labels: ['retro'], body: '' })
+    const planFile = await writePlan(
+      root,
+      planFor(firstWindow(), [
+        {
+          key: 'idea-owned-1',
+          rank: 1,
+          owningChange: 'tracked-change',
+          comment: 'The active change owns this intervention.',
+        },
+      ]),
+    )
+    expect(runPublish(fake, root, planFile).error).toBeUndefined()
+    expect(seven.comments).toHaveLength(1)
+    expect(seven.comments[0]).toContain('tracked in tracked-change')
+    expect(eight.comments).toHaveLength(0)
+    expect(fake.creates()).toEqual([])
+
+    // A change that only mentions the idea in Refs owns nothing.
+    await writeRepoFile(root, 'openspec/changes/refs-only/proposal.md', '# Proposal\n\nRefs #8\n')
+    await writeRepoFile(root, 'openspec/changes/refs-only/tasks.md', '')
+    fake.changes.push('refs-only')
+    const pending = windowFor(loadProgress(progressFile(root)), NOW + 7 * DAY)
+    saveProgress(progressFile(root), { ...loadProgress(progressFile(root)), pending })
+    const refsPlan = await writePlan(
+      root,
+      planFor(pending, [
+        {
+          key: 'idea-refs-only-1',
+          rank: 1,
+          owningChange: 'refs-only',
+          comment: 'This should not be published.',
+        },
+      ]),
+    )
+    const refsRun = runPublish(fake, root, refsPlan, NOW + 7 * DAY)
+    expect(refsRun.error).toBeUndefined()
+    expect(refsRun.result?.commented).toEqual([])
+    expect(JSON.stringify(refsRun.result?.withheld)).toContain(
+      'names no matching issue through Fixes',
+    )
+    expect(eight.comments).toHaveLength(0)
+  })
+
+  it('closes an issue after four fully observed quiet windows with one one-off comment', async () => {
+    const root = await tempRepo()
+    const fake = new FakeGitHub()
+    const issue = fake.seed({
+      number: 11,
+      labels: ['retro'],
+      body: '<!-- dsh-studio:retro-key=idea-quiet-1 -->',
+    })
+    const window = firstWindow()
+    const progress: Progress = {
+      version: 1,
+      processed: {},
+      quiet: { 11: { windows: ['window-1', 'window-2', 'window-3'] } },
+      recentWindows: [],
+      pending: window,
+    }
+    saveProgress(progressFile(root), progress)
+    const planFile = await writePlan(root, planFor(window, []))
+    const { result, error } = runPublish(fake, root, planFile)
+    expect(error).toBeUndefined()
+    expect(result?.closed).toEqual([11])
+    expect(issue.state).toBe('CLOSED')
+    expect(issue.comments).toHaveLength(1)
+    expect(issue.comments[0]).toContain('retro:one-off')
+    expect(issue.comments[0]).toContain(`<!-- dsh-studio:retro-window=${window.id} -->`)
+
+    // A replay after the comment but before the close reconciles without a duplicate.
+    issue.state = 'OPEN'
+    const replayProgress = loadProgress(progressFile(root))
+    saveProgress(progressFile(root), {
+      ...replayProgress,
+      pending: window,
+      quiet: { 11: { windows: ['window-1', 'window-2', 'window-3'] } },
+    })
+    const replayPlanFile = await writePlan(root, planFor(window, []))
+    const replay = runPublish(fake, root, replayPlanFile)
+    expect(replay.error).toBeUndefined()
+    expect(issue.comments).toHaveLength(1)
+    expect(issue.state).toBe('CLOSED')
+  })
+
+  it('does not count a gap as a quiet window and resets the streak', async () => {
+    const root = await tempRepo()
+    const fake = new FakeGitHub()
+    const issue = fake.seed({ number: 12, labels: ['retro'], body: '' })
+    const window = firstWindow()
+    saveProgress(progressFile(root), {
+      version: 1,
+      processed: {},
+      quiet: { 12: { windows: ['window-1', 'window-2', 'window-3'] } },
+      recentWindows: [],
+      pending: window,
+    })
+    const planFile = await writePlan(root, planFor(window, [], { fullyObserved: false }))
+    const { result } = runPublish(fake, root, planFile)
+    expect(result?.closed).toEqual([])
+    expect(issue.state).toBe('OPEN')
+    expect(issue.comments).toHaveLength(0)
+    expect(result?.quiet['12']).toEqual([])
+    const progress = JSON.parse(await readFile(progressFile(root), 'utf8')) as Progress
+    expect(progress.recentWindows.at(-1)?.fullyObserved).toBe(false)
+  })
+
+  it('refuses an overlapping invocation and writes nothing', async () => {
+    const root = await tempRepo()
+    const fake = new FakeGitHub()
+    const planFile = await writePlan(
+      root,
+      planFor(firstWindow(), [safeCandidate('idea-lock-0001', 1)]),
+    )
+    await mkdir(join(root, '.dsh', 'session-retro'), { recursive: true })
+    await writeFile(lockFile(root), '{"pid":1}\n', 'utf8')
+    const { error } = runPublish(fake, root, planFile)
+    expect(error?.message).toContain('publisher holds the lock')
+    expect(error?.message).toContain(lockFile(root))
+    expect(fake.mutations()).toEqual([])
+    expect(existsSync(planFile)).toBe(true)
+  })
+
+  it('reconciles a lost create response without a second create', async () => {
+    const root = await tempRepo()
+    const fake = new FakeGitHub()
+    fake.lostCreateResponse = true
+    const planFile = await writePlan(
+      root,
+      planFor(firstWindow(), [safeCandidate('idea-lost-0001', 1)]),
+    )
+    const first = runPublish(fake, root, planFile)
+    expect(first.error?.message).toContain('create response')
+    expect(fake.issues).toHaveLength(1)
+    expect(fake.creates()).toHaveLength(1)
+
+    fake.lostCreateResponse = false
+    const replay = runPublish(fake, root, planFile)
+    expect(replay.error).toBeUndefined()
+    expect(fake.creates()).toHaveLength(1)
+    expect(replay.result?.reconciled).toEqual([100])
+  })
+
+  it('reconciles a comment that landed before its labels and state update', async () => {
+    const root = await tempRepo()
+    const fake = new FakeGitHub()
+    const window = firstWindow()
+    const issue = fake.seed({
+      number: 13,
+      state: 'CLOSED',
+      labels: [],
+      body: '<!-- dsh-studio:retro-key=idea-partial-1 -->',
+      comments: [
+        `Recovered recurrence.\n\n<!-- dsh-studio:retro-key=idea-partial-1 -->\n<!-- dsh-studio:retro-window=${window.id} -->\n`,
+      ],
+    })
+    saveProgress(progressFile(root), {
+      version: 1,
+      processed: {},
+      quiet: {},
+      recentWindows: [],
+      pending: window,
+    })
+    const planFile = await writePlan(
+      root,
+      planFor(window, [{ key: 'idea-partial-1', rank: 1, comment: 'Recovered recurrence.' }]),
+    )
+    const { error } = runPublish(fake, root, planFile)
+    expect(error).toBeUndefined()
+    expect(issue.comments).toHaveLength(1)
+    expect(issue.labels).toEqual(['retro'])
+    expect(issue.state).toBe('OPEN')
+  })
+
+  it('reuses a pending window after a missed invocation instead of manufacturing weeks', async () => {
+    const root = await tempRepo()
+    const fake = new FakeGitHub()
+    const window = firstWindow()
+    saveProgress(progressFile(root), {
+      version: 1,
+      processed: {},
+      quiet: {},
+      recentWindows: [],
+      pending: window,
+    })
+    const planFile = await writePlan(root, planFor(window, []))
+    const { error } = runPublish(fake, root, planFile, NOW + 7 * DAY)
+    expect(error).toBeUndefined()
+    const progress = JSON.parse(await readFile(progressFile(root), 'utf8')) as Progress
+    expect(progress.recentWindows.at(-1)?.to).toBe(window.to)
+    expect(progress.lastCutoff).toBe(window.to)
+  })
+})

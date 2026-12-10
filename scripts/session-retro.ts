@@ -1,0 +1,1488 @@
+/**
+ * Session retrospective publication.
+ *
+ * Inputs and outcomes
+ * -------------------
+ * `preflight` verifies the repository identity, `gh` authentication, the
+ * OpenSpec root, and the three retro labels, then returns the frozen window
+ * (`{ from, to }`) and the processed positions. `inventory` returns the whole
+ * open-and-closed issue corpus with bodies and comments. `publish --plan <file>`
+ * validates the exact outgoing content, applies the plan's creates, comments,
+ * labels, and state changes with read-back, records quiet windows, and commits
+ * the private progress.
+ *
+ * Private state lives under `.dsh/session-retro/` and holds cutoffs, the pending
+ * window, processed event positions, quiet-window state, and recent successful
+ * windows. It holds no candidate text; the plan file is deleted after a
+ * successful publication.
+ *
+ * Recovery
+ * --------
+ * A failure leaves the pending window and the plan in place; fix the cause and
+ * rerun `publish` with the same plan. Inventory markers reconcile a created issue
+ * whose response was lost, a comment posted before a label or state update, and
+ * a label or state changed before its comment. A publisher lock means another
+ * invocation is live: wait for it, or after confirming no publisher is running,
+ * remove the lock file the diagnostic names and retry.
+ */
+
+import { spawnSync } from 'node:child_process'
+import {
+  closeSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs'
+import { dirname, join, resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
+import { parseFixes } from './close-issues.ts'
+import { scanMachinePaths, scanSecrets } from './lib/scan.ts'
+
+const USAGE = 'usage: session-retro <preflight|inventory|publish> [--plan <file>] [--json]'
+
+/** The only public write target. */
+export const REPOSITORY = 'sergey-akhalkov/dsh-studio'
+
+/** Labels preflight requires and publication applies. */
+export const REQUIRED_LABELS = ['retro', 'retro:repeat', 'retro:hot'] as const
+
+/** A session must be idle this long before its activity is eligible. */
+const IDLE_WINDOW_MS = 24 * 60 * 60 * 1000
+
+/** New issues allowed per window, including retries. */
+export const MAX_CREATES = 3
+
+/** Consecutive fully observed windows that close an issue. */
+export const QUIET_WINDOWS = 4
+
+/** Private state directory, relative to the repository root. */
+export const PROGRESS_DIRECTORY = join('.dsh', 'session-retro')
+
+/** Recent successful windows kept in the private progress. */
+const RECENT_WINDOWS = 8
+
+/** Pages the issue inventory asks the API for. */
+const INVENTORY_PER_PAGE = 100
+
+/** The virtual filename the sanitizer reports; never a machine path. */
+const SANITIZER_FILE = 'session-retro-public.md'
+
+export interface CommandResult {
+  status: number | null
+  stdout: string
+  stderr: string
+}
+
+export type Command = (command: string, args: readonly string[]) => CommandResult
+
+const spawn: Command = (command, args) => {
+  const result = spawnSync(command, [...args], { encoding: 'utf8' })
+  return { status: result.status, stdout: result.stdout ?? '', stderr: result.stderr ?? '' }
+}
+
+/** One failure with the exit code the CLI reports. */
+export class RetroError extends Error {
+  constructor(
+    message: string,
+    readonly exitCode = 1,
+  ) {
+    super(message)
+  }
+}
+
+function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
+function detailOf(result: CommandResult): string {
+  const detail = result.stderr.trim()
+  return detail === '' ? `exit ${String(result.status ?? 'none')}` : collapseDetail(detail)
+}
+
+function collapseDetail(value: string): string {
+  return value.replace(/\s+/gu, ' ').slice(0, 300)
+}
+
+function call(command: Command, program: string, args: readonly string[]): CommandResult {
+  return command(program, args)
+}
+
+function gh(command: Command, ...args: string[]): string {
+  const result = call(command, 'gh', args)
+  if (result.status !== 0) {
+    throw new RetroError(`gh ${args[0] ?? ''} failed: ${detailOf(result)}`)
+  }
+  return result.stdout
+}
+
+/** Normalize content for read-back comparison: only line endings and trailing space differ. */
+function normalizedContent(value: string): string {
+  return value.replaceAll('\r\n', '\n').trimEnd()
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+// ---------------------------------------------------------------------------
+// Private progress
+// ---------------------------------------------------------------------------
+
+/** The frozen eligibility window reused by retries. */
+export interface PendingWindow {
+  readonly from: string | null
+  readonly to: string
+  readonly id: string
+}
+
+/** Quiet-window state for one issue. */
+export interface QuietState {
+  windows: string[]
+  lastRecurrenceWindow?: string
+}
+
+/** Private operational progress; never candidate text. */
+export interface Progress {
+  version: 1
+  lastCutoff?: string
+  pending?: PendingWindow
+  processed: Record<string, number>
+  quiet: Record<string, QuietState>
+  recentWindows: Array<{
+    id: string
+    from: string | null
+    to: string
+    fullyObserved: boolean
+    at: string
+  }>
+}
+
+/** Empty progress for a first installation. */
+export function emptyProgress(): Progress {
+  return { version: 1, processed: {}, quiet: {}, recentWindows: [] }
+}
+
+/** Absolute progress file path under one checkout. */
+export function progressFile(root: string): string {
+  return resolve(root, PROGRESS_DIRECTORY, 'progress.json')
+}
+
+/** Absolute publisher lock path under one checkout. */
+export function lockFile(root: string): string {
+  return resolve(root, PROGRESS_DIRECTORY, 'publisher.lock')
+}
+
+/** Absolute default plan path under one checkout. */
+export function defaultPlanFile(root: string): string {
+  return resolve(root, PROGRESS_DIRECTORY, 'plan.json')
+}
+
+/** Read private progress; malformed state is reported, never silently reset. */
+export function loadProgress(file: string): Progress {
+  if (!existsSync(file)) return emptyProgress()
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(readFileSync(file, 'utf8'))
+  } catch {
+    throw new RetroError(
+      `the private progress is unreadable: ${file}; remove it to rebuild coverage from the retained corpus`,
+    )
+  }
+  if (!isRecord(parsed)) {
+    throw new RetroError(
+      `the private progress is malformed: ${file}; remove it to rebuild coverage from the retained corpus`,
+    )
+  }
+  const processed: Record<string, number> = {}
+  if (isRecord(parsed.processed)) {
+    for (const [session, seq] of Object.entries(parsed.processed)) {
+      if (typeof seq === 'number' && Number.isSafeInteger(seq) && seq >= 0) processed[session] = seq
+    }
+  }
+  const quiet: Record<string, QuietState> = {}
+  if (isRecord(parsed.quiet)) {
+    for (const [issue, value] of Object.entries(parsed.quiet)) {
+      if (!isRecord(value)) continue
+      const windows = Array.isArray(value.windows)
+        ? value.windows.filter((entry): entry is string => typeof entry === 'string')
+        : []
+      quiet[issue] = {
+        windows,
+        ...(typeof value.lastRecurrenceWindow === 'string'
+          ? { lastRecurrenceWindow: value.lastRecurrenceWindow }
+          : {}),
+      }
+    }
+  }
+  const pending = isRecord(parsed.pending) ? readPending(parsed.pending) : undefined
+  const recentWindows = Array.isArray(parsed.recentWindows)
+    ? parsed.recentWindows.flatMap((entry) => {
+        if (!isRecord(entry)) return []
+        const id = typeof entry.id === 'string' ? entry.id : undefined
+        const to = typeof entry.to === 'string' ? entry.to : undefined
+        if (id === undefined || to === undefined) return []
+        return [
+          {
+            id,
+            from: typeof entry.from === 'string' ? entry.from : null,
+            to,
+            fullyObserved: entry.fullyObserved === true,
+            at: typeof entry.at === 'string' ? entry.at : '',
+          },
+        ]
+      })
+    : []
+  return {
+    version: 1,
+    ...(typeof parsed.lastCutoff === 'string' ? { lastCutoff: parsed.lastCutoff } : {}),
+    ...(pending === undefined ? {} : { pending }),
+    processed,
+    quiet,
+    recentWindows: recentWindows.slice(-RECENT_WINDOWS),
+  }
+}
+
+function readPending(value: Record<string, unknown>): PendingWindow | undefined {
+  if (typeof value.to !== 'string' || typeof value.id !== 'string') return undefined
+  return {
+    from: typeof value.from === 'string' ? value.from : null,
+    to: value.to,
+    id: value.id,
+  }
+}
+
+/** Write private progress atomically. */
+export function saveProgress(file: string, progress: Progress): void {
+  mkdirSync(dirname(file), { recursive: true })
+  const temporary = `${file}.${String(process.pid)}.tmp`
+  writeFileSync(temporary, `${JSON.stringify(progress, null, 2)}\n`, 'utf8')
+  renameSync(temporary, file)
+}
+
+/** The stable id of one eligibility window. */
+export function windowId(from: string | null, to: string): string {
+  return `${from ?? 'start'}..${to}`
+}
+
+/**
+ * Reuse the pending window on a retry, otherwise freeze `run time - 24 hours`
+ * as the upper cutoff and the previous successful cutoff as the lower one.
+ */
+export function windowFor(progress: Progress, now: number): PendingWindow {
+  if (progress.pending !== undefined) return progress.pending
+  const to = new Date(now - IDLE_WINDOW_MS).toISOString()
+  const from = progress.lastCutoff ?? null
+  return { from, to, id: windowId(from, to) }
+}
+
+/** One publisher at a time per checkout. */
+function acquireLock(root: string, now: number): string {
+  const file = lockFile(root)
+  mkdirSync(dirname(file), { recursive: true })
+  try {
+    const descriptor = openSync(file, 'wx')
+    writeFileSync(descriptor, `${JSON.stringify({ pid: process.pid, at: now })}\n`)
+    closeSync(descriptor)
+    return file
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') {
+      throw new RetroError(`cannot create the publisher lock ${file}: ${messageOf(error)}`)
+    }
+    throw new RetroError(
+      `another publisher holds the lock ${file}; wait for it to finish, or after confirming no publisher is running remove that file and retry`,
+    )
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Preflight
+// ---------------------------------------------------------------------------
+
+/** Public preflight facts. */
+export interface Prerequisites {
+  readonly window: PendingWindow
+  readonly firstRun: boolean
+  readonly pending: boolean
+  readonly processed: Readonly<Record<string, number>>
+}
+
+/** One preflight failure and its one-line remedy. */
+export type PreflightResult =
+  | { ok: true; prerequisites: Prerequisites }
+  | { ok: false; remedy: string }
+
+/** Verify the repository, authentication, OpenSpec root, and labels before any write. */
+export function preflight(command: Command, root: string, now: number): PreflightResult {
+  const repo = call(command, 'gh', ['repo', 'view', '--json', 'nameWithOwner'])
+  if (repo.status !== 0) {
+    return {
+      ok: false,
+      remedy: `repository identity: run this from the ${REPOSITORY} checkout with a working gh CLI (${detailOf(repo)})`,
+    }
+  }
+  let nameWithOwner = ''
+  try {
+    const parsed: unknown = JSON.parse(repo.stdout)
+    if (isRecord(parsed) && typeof parsed.nameWithOwner === 'string') {
+      nameWithOwner = parsed.nameWithOwner
+    }
+  } catch {
+    // A malformed identity response is a preflight failure, reported below.
+  }
+  if (nameWithOwner !== REPOSITORY) {
+    return {
+      ok: false,
+      remedy: `repository identity: this run must target ${REPOSITORY}; the checkout reports "${nameWithOwner}"`,
+    }
+  }
+  if (call(command, 'gh', ['auth', 'status']).status !== 0) {
+    return {
+      ok: false,
+      remedy: 'gh is not authenticated: run `gh auth login`, then rerun the retrospective.',
+    }
+  }
+  const changes = call(command, 'openspec', ['list', '--json'])
+  let hasRoot = false
+  try {
+    const parsed: unknown = JSON.parse(changes.stdout)
+    hasRoot =
+      changes.status === 0 && isRecord(parsed) && parsed.root !== null && parsed.root !== undefined
+  } catch {
+    hasRoot = false
+  }
+  if (!hasRoot) {
+    return {
+      ok: false,
+      remedy:
+        'no OpenSpec root: run `openspec init --tools none` in the checkout, then rerun the retrospective.',
+    }
+  }
+  const labels = call(command, 'gh', ['label', 'list', '--limit', '500', '--json', 'name'])
+  let present = new Set<string>()
+  if (labels.status === 0) {
+    try {
+      const parsed: unknown = JSON.parse(labels.stdout)
+      if (Array.isArray(parsed)) {
+        present = new Set(
+          parsed.flatMap((entry) =>
+            isRecord(entry) && typeof entry.name === 'string' ? [entry.name] : [],
+          ),
+        )
+      }
+    } catch {
+      present = new Set()
+    }
+  }
+  const missing = REQUIRED_LABELS.filter((label) => !present.has(label))
+  if (missing.length > 0) {
+    return {
+      ok: false,
+      remedy: `missing retro labels (${missing.join(', ')}): create each with \`gh label create <name> --description "Session retrospective"\`, then rerun the retrospective.`,
+    }
+  }
+  const progress = loadProgress(progressFile(root))
+  const window = windowFor(progress, now)
+  return {
+    ok: true,
+    prerequisites: {
+      window,
+      firstRun: window.from === null,
+      pending: progress.pending !== undefined,
+      processed: { ...progress.processed },
+    },
+  }
+}
+
+/** Run preflight and persist the frozen pending window only after it passes. */
+export function prepareWindow(
+  command: Command,
+  root: string,
+  now: number,
+): { window: PendingWindow; progress: Progress } {
+  const result = preflight(command, root, now)
+  if (result.ok === false) throw new RetroError(result.remedy, 2)
+  const file = progressFile(root)
+  const progress = loadProgress(file)
+  const pending = progress.pending ?? result.prerequisites.window
+  if (progress.pending === undefined) {
+    progress.pending = pending
+    saveProgress(file, progress)
+  }
+  return { window: pending, progress }
+}
+
+// ---------------------------------------------------------------------------
+// Inventory and active changes
+// ---------------------------------------------------------------------------
+
+/** One issue with the fields publication reads. */
+export interface Issue {
+  readonly number: number
+  readonly title: string
+  readonly state: 'open' | 'closed'
+  readonly labels: readonly string[]
+  readonly body: string
+  readonly comments: readonly string[]
+}
+
+/** The whole issue corpus. */
+export interface Inventory {
+  readonly issues: readonly Issue[]
+}
+
+function parseIssueView(text: string): Issue {
+  const parsed: unknown = JSON.parse(text)
+  if (!isRecord(parsed)) throw new RetroError('gh issue view returned a non-object')
+  const number = parsed.number
+  if (typeof number !== 'number' || !Number.isSafeInteger(number)) {
+    throw new RetroError('gh issue view returned no issue number')
+  }
+  const labels = Array.isArray(parsed.labels)
+    ? parsed.labels.flatMap((label) =>
+        isRecord(label) && typeof label.name === 'string' ? [label.name] : [],
+      )
+    : []
+  const comments = Array.isArray(parsed.comments)
+    ? parsed.comments.flatMap((comment) =>
+        isRecord(comment) && typeof comment.body === 'string' ? [comment.body] : [],
+      )
+    : []
+  const state = typeof parsed.state === 'string' ? parsed.state.toUpperCase() : 'OPEN'
+  return {
+    number,
+    title: typeof parsed.title === 'string' ? parsed.title : '',
+    state: state === 'CLOSED' ? 'closed' : 'open',
+    labels,
+    body: typeof parsed.body === 'string' ? parsed.body : '',
+    comments,
+  }
+}
+
+/** Read one issue with its comments; every mutation reads this snapshot. */
+export function readIssue(command: Command, number: number): Issue {
+  return parseIssueView(
+    gh(
+      command,
+      'issue',
+      'view',
+      String(number),
+      '--json',
+      'number,title,state,labels,body,comments',
+    ),
+  )
+}
+
+/**
+ * Read the complete open-and-closed inventory, including issues without
+ * `retro`. A page that cannot be listed or an issue that cannot be viewed makes
+ * the whole inventory incomplete, so no create is allowed.
+ */
+export function readInventory(command: Command): Inventory {
+  const query = `repos/${REPOSITORY}/issues?state=all&per_page=${String(INVENTORY_PER_PAGE)}&sort=created&direction=asc`
+  const result = call(command, 'gh', ['api', '--paginate', '--slurp', query])
+  if (result.status !== 0) {
+    throw new RetroError(`inventory is incomplete: ${detailOf(result)}; check gh auth and retry`, 1)
+  }
+  let pages: unknown
+  try {
+    pages = JSON.parse(result.stdout)
+  } catch {
+    throw new RetroError('inventory is incomplete: the issue list is not valid JSON')
+  }
+  if (!Array.isArray(pages)) {
+    throw new RetroError('inventory is incomplete: the issue list has no pages')
+  }
+  const numbers: number[] = []
+  const seen = new Set<number>()
+  for (const page of pages) {
+    if (!Array.isArray(page)) {
+      throw new RetroError('inventory is incomplete: one issue page is not a list')
+    }
+    for (const entry of page) {
+      if (!isRecord(entry) || typeof entry.number !== 'number') {
+        throw new RetroError('inventory is incomplete: one issue page lacks issue numbers')
+      }
+      // The issues endpoint also lists pull requests; they are not retro issues.
+      if (entry.pull_request !== undefined) continue
+      if (seen.has(entry.number)) continue
+      seen.add(entry.number)
+      numbers.push(entry.number)
+    }
+  }
+  const issues = numbers.map((number) => {
+    try {
+      return readIssue(command, number)
+    } catch (error) {
+      throw new RetroError(
+        `inventory is incomplete: issue #${String(number)} could not be read (${messageOf(error)})`,
+      )
+    }
+  })
+  return { issues }
+}
+
+/** One active change's declared ownership and scope. */
+export interface ActiveChange {
+  readonly name: string
+  readonly fixes: readonly number[]
+  readonly scope: readonly string[]
+}
+
+/** Read active changes, their `Fixes #<n>` lines, and the paths their tasks name. */
+export function readActiveChanges(command: Command, root: string): readonly ActiveChange[] {
+  const result = call(command, 'openspec', ['list', '--json'])
+  if (result.status !== 0) {
+    throw new RetroError(`active changes are unreadable: ${detailOf(result)}`, 2)
+  }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(result.stdout)
+  } catch {
+    throw new RetroError('active changes are unreadable: openspec list is not valid JSON', 2)
+  }
+  if (!isRecord(parsed) || parsed.root === null || parsed.root === undefined) {
+    throw new RetroError(
+      'no OpenSpec root: run `openspec init --tools none` in the checkout, then rerun the retrospective.',
+      2,
+    )
+  }
+  const listed = Array.isArray(parsed.changes) ? parsed.changes : []
+  const changes: ActiveChange[] = []
+  for (const entry of listed) {
+    if (!isRecord(entry) || typeof entry.name !== 'string') continue
+    const directory = join(root, 'openspec', 'changes', entry.name)
+    let proposal: string
+    try {
+      proposal = readFileSync(join(directory, 'proposal.md'), 'utf8')
+    } catch {
+      throw new RetroError(
+        `active-change ownership is unreadable: openspec/changes/${entry.name}/proposal.md could not be read`,
+      )
+    }
+    let tasks = ''
+    try {
+      tasks = readFileSync(join(directory, 'tasks.md'), 'utf8')
+    } catch {
+      // A change without tasks still owns its Fixes lines.
+    }
+    changes.push({ name: entry.name, fixes: parseFixes(proposal), scope: taskScope(tasks) })
+  }
+  return changes
+}
+
+/** Repository-relative paths a tasks file names in code spans. */
+function taskScope(tasks: string): string[] {
+  const paths = new Set<string>()
+  for (const match of tasks.matchAll(/`([^`\n]+)`/gu)) {
+    const value = match[1]?.trim() ?? ''
+    if (value === '' || value.includes(' ') || value.length > 120) continue
+    if (!/^(?:packages|scripts|docs|openspec|\.github|\.githooks)\//u.test(value)) continue
+    if (value.includes('..') || value.includes('://')) continue
+    paths.add(value)
+  }
+  return [...paths].sort()
+}
+
+/** Every tracked path, used to reject an untracked reference. */
+export function readTrackedFiles(command: Command): Set<string> {
+  const result = call(command, 'git', ['ls-files'])
+  if (result.status !== 0) {
+    throw new RetroError(`cannot read the tracked file list: ${detailOf(result)}`)
+  }
+  return new Set(
+    result.stdout
+      .split(/\r?\n/u)
+      .map((line) => line.trim().replaceAll('\\', '/'))
+      .filter((line) => line !== ''),
+  )
+}
+
+// ---------------------------------------------------------------------------
+// Sanitizer
+// ---------------------------------------------------------------------------
+
+/** Why one public content candidate is rejected; never the rejected value. */
+export interface SanitizerIssue {
+  readonly rule: string
+}
+
+/** Inputs that make a path reference trackable. */
+export interface SanitizeOptions {
+  readonly tracked: ReadonlySet<string>
+}
+
+const SAFE_SLASH_PAIRS = new Set([
+  'and/or',
+  'either/or',
+  'he/she',
+  'input/output',
+  'yes/no',
+  'on/off',
+  'tcp/ip',
+  'ci/cd',
+])
+
+const KNOWN_PATH_ROOT =
+  /^(?:packages|scripts|docs|openspec|market|\.github|\.githooks|\.agents|node_modules)\//u
+const KNOWN_FILE_EXTENSION =
+  /\.(?:ts|tsx|js|mjs|cjs|json|yml|yaml|md|svg|ps1|txt|lock|toml|css|html)$/iu
+const UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/iu
+const TOKEN_VALUE =
+  /\b(?:ghp_|gho_|ghu_|ghs_|github_pat_|sk-)[A-Za-z0-9_-]{8,}|\bBearer\s+[A-Za-z0-9._~+/=-]{8,}|\b(?:api[_-]?key|token|secret|password)\s*[:=]\s*[A-Za-z0-9._~+/=-]{8,}/iu
+
+/** Index a tracked file set for path and directory lookups. */
+function trackedIndex(tracked: ReadonlySet<string>): {
+  files: ReadonlySet<string>
+  directories: ReadonlySet<string>
+} {
+  const directories = new Set<string>()
+  for (const path of tracked) {
+    const parts = path.split('/')
+    for (let index = 1; index < parts.length; index += 1) {
+      directories.add(parts.slice(0, index).join('/'))
+    }
+  }
+  return { files: tracked, directories }
+}
+
+function isTrackedReference(value: string, index: ReturnType<typeof trackedIndex>): boolean {
+  const token = value.replace(/[),.;:!?]+$/u, '').replace(/\/+$/u, '')
+  return index.files.has(token) || index.directories.has(token)
+}
+
+/**
+ * Validate the exact public content before it reaches `gh`. The machine-path
+ * and secret scanners are the repository's own; the remaining rules cover
+ * session identifiers, quoted session text, credentials, absolute and
+ * traversing paths, untracked references, and foreign project names. Only the
+ * failing rule is returned, never the value.
+ */
+export function sanitizePublic(content: string, options: SanitizeOptions): SanitizerIssue[] {
+  const issues = new Set<string>()
+  if (content.trim() === '') issues.add('empty content')
+  for (const problem of scanMachinePaths([{ path: SANITIZER_FILE, content }])) {
+    const kind = problem.message.split(':')[0] ?? 'machine path'
+    issues.add(`machine path (${kind.trim()})`)
+  }
+  for (const problem of scanSecrets([{ path: SANITIZER_FILE, content }])) {
+    const kind = problem.message.includes('private key')
+      ? 'private key material'
+      : 'credential file name'
+    issues.add(`credential (${kind})`)
+  }
+  if (UUID.test(content) || /\bsession[_-]?id\s*[:=]\s*\S/iu.test(content)) {
+    issues.add('session identifier')
+  }
+  if (/^(?:>\s).{240,}$/mu.test(content))
+    issues.add('session quote (blockquote over 240 characters)')
+  if (TOKEN_VALUE.test(content)) issues.add('credential or token value')
+  if (/(?:^|[\s(])(?:[A-Za-z]:[\\/]|~[\\/])/u.test(content)) issues.add('absolute path')
+  if (/(?:^|[\s(])\/(?:home|Users|tmp|var|etc|opt|root|mnt|workspace)\//u.test(content)) {
+    issues.add('absolute path')
+  }
+  if (/(?:^|[\s(\\/])\.\.(?:[\\/]|$)/u.test(content)) issues.add('path traversal')
+
+  const index = trackedIndex(options.tracked)
+  const tokenPattern = /(?<![A-Za-z0-9_.@:/+-])([A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)+)/gu
+  for (const match of content.matchAll(tokenPattern)) {
+    const token = match[1] ?? ''
+    if (token === '' || isTrackedReference(token, index)) continue
+    if (token === REPOSITORY) continue
+    const safePair = SAFE_SLASH_PAIRS.has(token.toLowerCase())
+    if (safePair) continue
+    const [left = '', right = ''] = token.split('/')
+    const hasLetter = /[A-Za-z]/u.test(left) || /[A-Za-z]/u.test(right)
+    if (!hasLetter) continue
+    if (
+      KNOWN_PATH_ROOT.test(token) ||
+      KNOWN_FILE_EXTENSION.test(token) ||
+      token.split('/').length > 2
+    ) {
+      issues.add('untracked path reference')
+      continue
+    }
+    // One slash with a word on each side is an owner/repository reference; the
+    // only allowed one is this repository, checked above.
+    if (
+      /^[A-Za-z][A-Za-z0-9-]*$/u.test(left) &&
+      /^[A-Za-z][A-Za-z0-9.-]*$/u.test(right) &&
+      !KNOWN_FILE_EXTENSION.test(token)
+    ) {
+      issues.add('foreign project name')
+    }
+  }
+  return [...issues]
+    .map((rule) => ({ rule }))
+    .sort((left, right) => left.rule.localeCompare(right.rule))
+}
+
+/** Throw when public content fails the sanitizer; the diagnostic names only the rule. */
+function requirePublicContent(content: string, options: SanitizeOptions, subject: string): void {
+  const issues = sanitizePublic(content, options)
+  if (issues.length === 0) return
+  throw new RetroError(
+    `${subject} rejected by the publication sanitizer: ${issues.map((issue) => issue.rule).join('; ')}`,
+  )
+}
+
+// ---------------------------------------------------------------------------
+// Plan
+// ---------------------------------------------------------------------------
+
+/** One candidate the synthesis proposes. */
+export interface PlanCandidate {
+  readonly key: string
+  readonly rank: number
+  readonly title?: string
+  readonly body?: string
+  readonly comment?: string
+  readonly match?: number
+  readonly owningChange?: string
+}
+
+/** The exact plan the synthesis writes for one window. */
+export interface Plan {
+  readonly window: { readonly from: string | null; readonly to: string }
+  readonly fullyObserved: boolean
+  readonly processed?: Readonly<Record<string, number>>
+  readonly candidates: readonly PlanCandidate[]
+  readonly withheld?: readonly string[]
+}
+
+function optionalString(record: Record<string, unknown>, field: string): string | undefined {
+  const value = record[field]
+  if (value === undefined) return undefined
+  if (typeof value !== 'string' || value.trim() === '') {
+    throw new RetroError(`the plan's "${field}" must be a non-empty string`)
+  }
+  return value
+}
+
+/** Validate the plan shape; malformed content never reaches a public write. */
+export function parsePlan(text: string): Plan {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(text)
+  } catch {
+    throw new RetroError('the plan is not valid JSON')
+  }
+  if (!isRecord(parsed)) throw new RetroError('the plan must be a JSON object')
+  if (!isRecord(parsed.window)) throw new RetroError('the plan needs a "window" object')
+  const from = parsed.window.from ?? null
+  if (from !== null && typeof from !== 'string') {
+    throw new RetroError('the plan\'s "window.from" must be a string or null')
+  }
+  const to = parsed.window.to
+  if (typeof to !== 'string' || to.trim() === '') {
+    throw new RetroError('the plan\'s "window.to" must be a non-empty string')
+  }
+  if (typeof parsed.fullyObserved !== 'boolean') {
+    throw new RetroError('the plan needs a boolean "fullyObserved"')
+  }
+  if (!Array.isArray(parsed.candidates)) {
+    throw new RetroError('the plan needs a "candidates" list')
+  }
+  const candidates: PlanCandidate[] = []
+  const keys = new Set<string>()
+  for (const entry of parsed.candidates) {
+    if (!isRecord(entry)) throw new RetroError('every candidate must be an object')
+    const key = optionalString(entry, 'key')
+    if (key === undefined || !/^[A-Za-z0-9][A-Za-z0-9._-]{7,79}$/u.test(key)) {
+      throw new RetroError('every candidate needs a stable "key" of 8-80 safe characters')
+    }
+    if (keys.has(key)) throw new RetroError(`the plan repeats candidate key "${key}"`)
+    keys.add(key)
+    const rank = entry.rank
+    if (typeof rank !== 'number' || !Number.isSafeInteger(rank) || rank < 1) {
+      throw new RetroError(`candidate "${key}" needs a positive integer "rank"`)
+    }
+    const match = entry.match
+    if (
+      match !== undefined &&
+      (typeof match !== 'number' || !Number.isSafeInteger(match) || match < 1)
+    ) {
+      throw new RetroError(`candidate "${key}" has an invalid "match" issue number`)
+    }
+    const candidate: PlanCandidate = {
+      key,
+      rank,
+      ...(optionalString(entry, 'title') === undefined
+        ? {}
+        : { title: optionalString(entry, 'title') }),
+      ...(optionalString(entry, 'body') === undefined
+        ? {}
+        : { body: optionalString(entry, 'body') }),
+      ...(optionalString(entry, 'comment') === undefined
+        ? {}
+        : { comment: optionalString(entry, 'comment') }),
+      ...(match === undefined ? {} : { match }),
+      ...(optionalString(entry, 'owningChange') === undefined
+        ? {}
+        : { owningChange: optionalString(entry, 'owningChange') }),
+    }
+    const creates = candidate.title !== undefined && candidate.body !== undefined
+    const updates = candidate.comment !== undefined
+    if (!creates && !updates) {
+      throw new RetroError(
+        `candidate "${key}" needs a title and body for a create, or a comment for an existing issue`,
+      )
+    }
+    if ((candidate.match !== undefined || candidate.owningChange !== undefined) && !updates) {
+      throw new RetroError(`candidate "${key}" matches existing work and needs a "comment"`)
+    }
+    candidates.push(candidate)
+  }
+  const processed: Record<string, number> = {}
+  if (parsed.processed !== undefined) {
+    if (!isRecord(parsed.processed))
+      throw new RetroError('the plan\'s "processed" must be an object')
+    for (const [session, seq] of Object.entries(parsed.processed)) {
+      if (typeof seq !== 'number' || !Number.isSafeInteger(seq) || seq < 0) {
+        throw new RetroError('every "processed" value must be a non-negative integer')
+      }
+      processed[session] = seq
+    }
+  }
+  const withheld = Array.isArray(parsed.withheld)
+    ? parsed.withheld.filter((entry): entry is string => typeof entry === 'string')
+    : []
+  return {
+    window: { from, to },
+    fullyObserved: parsed.fullyObserved,
+    ...(parsed.processed === undefined ? {} : { processed }),
+    candidates,
+    withheld,
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Markers
+// ---------------------------------------------------------------------------
+
+const KEY_MARKER = /<!-- dsh-studio:retro-key=([A-Za-z0-9._-]+) -->/gu
+const WINDOW_MARKER = /<!-- dsh-studio:retro-window=([^\s>]+) -->/gu
+
+/** The hidden stable key marker. */
+export function keyMarker(key: string): string {
+  return `<!-- dsh-studio:retro-key=${key} -->`
+}
+
+/** The hidden observation-window marker. */
+export function windowMarker(id: string): string {
+  return `<!-- dsh-studio:retro-window=${id} -->`
+}
+
+function markerValues(content: string, pattern: RegExp): string[] {
+  return [...content.matchAll(new RegExp(pattern.source, pattern.flags))].map(
+    (match) => match[1] ?? '',
+  )
+}
+
+/** Every issue text block that a marker or comment lookup reads. */
+function issueTexts(issue: Issue): string[] {
+  return [issue.body, ...issue.comments]
+}
+
+/** The stable keys an issue already carries, from its body and comments. */
+function issueKeys(issue: Issue): Set<string> {
+  const keys = new Set<string>()
+  for (const text of issueTexts(issue)) {
+    for (const key of markerValues(text, KEY_MARKER)) keys.add(key)
+  }
+  return keys
+}
+
+/** Distinct observed windows an issue already carries. */
+function issueWindows(issue: Issue): Set<string> {
+  const windows = new Set<string>()
+  for (const text of issueTexts(issue)) {
+    for (const id of markerValues(text, WINDOW_MARKER)) windows.add(id)
+  }
+  return windows
+}
+
+/** The priority labels earned by a number of distinct windows. */
+function priorityLabels(windows: number): string[] {
+  const labels = ['retro']
+  if (windows >= 2) labels.push('retro:repeat')
+  if (windows >= 3) labels.push('retro:hot')
+  return labels
+}
+
+/** Append the hidden markers to one public content block. */
+function withMarkers(content: string, key: string, window: string): string {
+  return `${content.trimEnd()}\n\n${keyMarker(key)}\n${windowMarker(window)}\n`
+}
+
+/** Append only the window marker to a script-generated lifecycle comment. */
+function withWindowMarker(content: string, window: string): string {
+  return `${content.trimEnd()}\n\n${windowMarker(window)}\n`
+}
+
+// ---------------------------------------------------------------------------
+// Publication
+// ---------------------------------------------------------------------------
+
+/** What one publication performed. */
+export interface PublishResult {
+  readonly window: PendingWindow
+  readonly fullyObserved: boolean
+  readonly created: readonly number[]
+  readonly commented: readonly number[]
+  readonly labeled: ReadonlyArray<{ issue: number; labels: readonly string[] }>
+  readonly reopened: readonly number[]
+  readonly closed: readonly number[]
+  readonly reconciled: readonly number[]
+  readonly withheld: ReadonlyArray<{ key?: string; reason: string }>
+  readonly quiet: Readonly<Record<string, readonly string[]>>
+}
+
+/** Inputs for one publication. */
+export interface PublishOptions {
+  readonly root: string
+  readonly planFile: string
+  readonly command: Command
+  readonly now: number
+}
+
+interface PublishState {
+  readonly progress: Progress
+  readonly window: PendingWindow
+  readonly tracked: ReadonlySet<string>
+  readonly inventory: readonly Issue[]
+  readonly changes: readonly ActiveChange[]
+  readonly plan: Plan
+  readonly created: number[]
+  readonly commented: number[]
+  readonly labeled: Array<{ issue: number; labels: readonly string[] }>
+  readonly reopened: number[]
+  readonly closed: number[]
+  readonly reconciled: number[]
+  readonly withheld: Array<{ key?: string; reason: string }>
+  readonly touched: Set<number>
+}
+
+function ensureLabels(
+  command: Command,
+  state: PublishState,
+  issueNumber: number,
+  labels: readonly string[],
+): void {
+  const issue = readIssue(command, issueNumber)
+  const missing = labels.filter((label) => !issue.labels.includes(label))
+  if (missing.length === 0) return
+  for (const label of missing) {
+    gh(command, 'issue', 'edit', String(issueNumber), '--add-label', label)
+  }
+  const readBack = readIssue(command, issueNumber)
+  const absent = labels.filter((label) => !readBack.labels.includes(label))
+  if (absent.length > 0) {
+    throw new RetroError(
+      `read-back failed: issue #${String(issueNumber)} lacks ${absent.join(', ')}`,
+    )
+  }
+  state.labeled.push({ issue: issueNumber, labels: missing })
+}
+
+function commentOnce(
+  command: Command,
+  state: PublishState,
+  issueNumber: number,
+  body: string,
+): boolean {
+  const current = readIssue(command, issueNumber)
+  if (current.comments.some((comment) => comment.includes(windowMarker(state.window.id)))) {
+    return false
+  }
+  gh(command, 'issue', 'comment', String(issueNumber), '--body', body)
+  const readBack = readIssue(command, issueNumber)
+  const expected = normalizedContent(body)
+  if (!readBack.comments.some((comment) => normalizedContent(comment) === expected)) {
+    throw new RetroError(
+      `read-back failed: the comment on issue #${String(issueNumber)} is missing`,
+    )
+  }
+  state.commented.push(issueNumber)
+  return true
+}
+
+function closeIssue(command: Command, state: PublishState, issueNumber: number): void {
+  if (readIssue(command, issueNumber).state === 'closed') return
+  gh(command, 'issue', 'close', String(issueNumber), '--reason', 'completed')
+  const readBack = readIssue(command, issueNumber)
+  if (readBack.state !== 'closed') {
+    throw new RetroError(`read-back failed: issue #${String(issueNumber)} is still open`)
+  }
+  state.closed.push(issueNumber)
+}
+
+function reopenIssue(command: Command, state: PublishState, issueNumber: number): void {
+  if (readIssue(command, issueNumber).state === 'open') return
+  gh(command, 'issue', 'reopen', String(issueNumber))
+  const readBack = readIssue(command, issueNumber)
+  if (readBack.state !== 'open') {
+    throw new RetroError(`read-back failed: issue #${String(issueNumber)} is still closed`)
+  }
+  state.reopened.push(issueNumber)
+}
+
+/** The generated comment that closes a quiet issue. */
+export function oneOffComment(): string {
+  return [
+    'No recurrence in four consecutive fully observed retrospective windows. Closing as a one-off; a later recurrence reopens this issue with the new evidence.',
+    '',
+    'retro:one-off',
+  ].join('\n')
+}
+
+/** Find the one canonical issue a hidden key names; ambiguity is a hard failure. */
+function issuesWithKey(inventory: readonly Issue[], key: string): Issue[] {
+  return inventory.filter((issue) => issueKeys(issue).has(key))
+}
+
+/** Create one issue, read it back, and verify the approved payload. */
+function createIssue(command: Command, state: PublishState, candidate: PlanCandidate): number {
+  if (candidate.title === undefined || candidate.body === undefined) {
+    throw new RetroError(`candidate "${candidate.key}" has no create content`)
+  }
+  const body = withMarkers(candidate.body, candidate.key, state.window.id)
+  requirePublicContent(
+    candidate.title,
+    { tracked: state.tracked },
+    `candidate "${candidate.key}" title`,
+  )
+  requirePublicContent(body, { tracked: state.tracked }, `candidate "${candidate.key}" body`)
+  const result = call(command, 'gh', [
+    'issue',
+    'create',
+    '--title',
+    candidate.title,
+    '--body',
+    body,
+    '--label',
+    'retro',
+  ])
+  if (result.status !== 0) {
+    throw new RetroError(
+      `the create response for candidate "${candidate.key}" was not a success (${detailOf(result)}); the window stays pending, rerun to reconcile`,
+    )
+  }
+  const number = Number(/\/issues\/(\d+)(?:\/|$)/u.exec(result.stdout.trim())?.[1] ?? Number.NaN)
+  if (!Number.isSafeInteger(number) || number < 1) {
+    throw new RetroError(
+      `the create response for candidate "${candidate.key}" named no issue; the window stays pending, rerun to reconcile`,
+    )
+  }
+  const readBack = readIssue(command, number)
+  if (normalizedContent(readBack.body) !== normalizedContent(body)) {
+    throw new RetroError(
+      `read-back failed: issue #${String(number)} does not carry the approved body`,
+    )
+  }
+  if (!readBack.labels.includes('retro')) {
+    throw new RetroError(`read-back failed: issue #${String(number)} is missing the retro label`)
+  }
+  state.created.push(number)
+  state.touched.add(number)
+  state.progress.quiet[String(number)] = { windows: [] }
+  return number
+}
+
+/** Reconcile an issue already created by this pending window. */
+function reconcileCreated(
+  command: Command,
+  state: PublishState,
+  issue: Issue,
+  candidate: PlanCandidate,
+): void {
+  if (candidate.title !== undefined && candidate.body !== undefined) {
+    const expected = withMarkers(candidate.body, candidate.key, state.window.id)
+    requirePublicContent(
+      candidate.title,
+      { tracked: state.tracked },
+      `candidate "${candidate.key}" title`,
+    )
+    requirePublicContent(expected, { tracked: state.tracked }, `candidate "${candidate.key}" body`)
+    if (normalizedContent(issue.body) !== normalizedContent(expected)) {
+      throw new RetroError(
+        `reconciliation failed: issue #${String(issue.number)} does not carry the approved body from the interrupted create`,
+      )
+    }
+  }
+  ensureLabels(command, state, issue.number, ['retro'])
+  state.reconciled.push(issue.number)
+  state.touched.add(issue.number)
+}
+
+/** Comment on an existing canonical issue, apply its labels, and reopen it when it recurs. */
+function recurOnIssue(
+  command: Command,
+  state: PublishState,
+  issue: Issue,
+  candidate: PlanCandidate,
+  ownedBy: ActiveChange | undefined,
+): void {
+  if (candidate.comment === undefined) {
+    throw new RetroError(
+      `candidate "${candidate.key}" matches issue #${String(issue.number)} but has no comment`,
+    )
+  }
+  const prefix = ownedBy === undefined ? '' : `tracked in ${ownedBy.name}\n\n`
+  const body = withMarkers(`${prefix}${candidate.comment}`, candidate.key, state.window.id)
+  requirePublicContent(body, { tracked: state.tracked }, `candidate "${candidate.key}" comment`)
+
+  const windows = issueWindows(issue)
+  windows.add(state.window.id)
+  const labels = priorityLabels(windows.size)
+  ensureLabels(command, state, issue.number, labels)
+  commentOnce(command, state, issue.number, body)
+  reopenIssue(command, state, issue.number)
+  state.progress.quiet[String(issue.number)] = { windows: [] }
+  state.touched.add(issue.number)
+}
+
+/** Apply quiet accounting and close issues that completed four quiet windows. */
+function applyQuietWindows(command: Command, state: PublishState): void {
+  if (!state.plan.fullyObserved) {
+    // A coverage gap breaks the consecutive streak; nothing can be closed.
+    for (const key of Object.keys(state.progress.quiet)) state.progress.quiet[key] = { windows: [] }
+    return
+  }
+  for (const issue of state.inventory) {
+    if (issue.state !== 'open' || !issue.labels.includes('retro')) continue
+    if (state.touched.has(issue.number)) continue
+    const current = state.progress.quiet[String(issue.number)] ?? { windows: [] }
+    if (!current.windows.includes(state.window.id)) current.windows.push(state.window.id)
+    if (current.windows.length < QUIET_WINDOWS) {
+      state.progress.quiet[String(issue.number)] = current
+      continue
+    }
+    const body = withWindowMarker(oneOffComment(), state.window.id)
+    requirePublicContent(
+      body,
+      { tracked: state.tracked },
+      `close comment for issue #${String(issue.number)}`,
+    )
+    // A replay may find the comment already stored; the close still reconciles.
+    commentOnce(command, state, issue.number, body)
+    closeIssue(command, state, issue.number)
+    state.progress.quiet[String(issue.number)] = { windows: [] }
+    state.reconciled.push(issue.number)
+  }
+}
+
+/**
+ * Apply one plan: validate prerequisites, exact content, dedupe, ownership,
+ * cap, priority, quiet windows, and read-back, then commit private progress.
+ */
+export function publishPlan(options: PublishOptions): PublishResult {
+  const lock = acquireLock(options.root, options.now)
+  try {
+    const { window, progress } = prepareWindow(options.command, options.root, options.now)
+    let plan: Plan
+    try {
+      plan = parsePlan(readFileSync(options.planFile, 'utf8'))
+    } catch (error) {
+      if (error instanceof RetroError) throw error
+      throw new RetroError(`the plan could not be read: ${options.planFile}`)
+    }
+    if (plan.window.to !== window.to || plan.window.from !== window.from) {
+      throw new RetroError(
+        `the plan window (${plan.window.from ?? 'start'}..${plan.window.to}) does not match the pending window (${window.id}); rerun preflight and rebuild the plan`,
+      )
+    }
+    const inventory = readInventory(options.command).issues
+    const changes = readActiveChanges(options.command, options.root)
+    const tracked = readTrackedFiles(options.command)
+
+    const state: PublishState = {
+      progress,
+      window,
+      tracked,
+      inventory,
+      changes,
+      plan,
+      created: [],
+      commented: [],
+      labeled: [],
+      reopened: [],
+      closed: [],
+      reconciled: [],
+      withheld: [],
+      touched: new Set<number>(),
+    }
+
+    // Issues this pending window already created count against the cap even
+    // when the create response was lost. Only the issue body can prove a create;
+    // a recurrence comment carries the same window marker but is not a create.
+    const createdInWindow = inventory.filter(
+      (issue) =>
+        markerValues(issue.body, WINDOW_MARKER).includes(window.id) && issueKeys(issue).size > 0,
+    )
+    for (const issue of createdInWindow) state.touched.add(issue.number)
+
+    const candidates = [...plan.candidates].sort(
+      (left, right) => left.rank - right.rank || left.key.localeCompare(right.key),
+    )
+    const creates: PlanCandidate[] = []
+    for (const candidate of candidates) {
+      const keyed = issuesWithKey(inventory, candidate.key)
+      if (keyed.length > 1) {
+        state.withheld.push({ key: candidate.key, reason: 'several issues carry this stable key' })
+        continue
+      }
+      let canonical: Issue | undefined = keyed[0]
+      let ownedBy: ActiveChange | undefined
+      if (candidate.owningChange !== undefined) {
+        ownedBy = changes.find((change) => change.name === candidate.owningChange)
+        if (ownedBy === undefined) {
+          state.withheld.push({
+            key: candidate.key,
+            reason: `owning change "${candidate.owningChange}" is not active`,
+          })
+          continue
+        }
+        if (ownedBy.fixes.length === 0) {
+          state.withheld.push({
+            key: candidate.key,
+            reason: `owning change "${ownedBy.name}" names no matching issue through Fixes`,
+          })
+          continue
+        }
+        if (candidate.match !== undefined) {
+          if (!ownedBy.fixes.includes(candidate.match)) {
+            state.withheld.push({
+              key: candidate.key,
+              reason: `owning change "${ownedBy.name}" does not name issue #${String(candidate.match)}`,
+            })
+            continue
+          }
+          canonical = inventory.find((issue) => issue.number === candidate.match)
+        } else if (ownedBy.fixes.length > 1) {
+          state.withheld.push({
+            key: candidate.key,
+            reason: `owning change "${ownedBy.name}" names several issues; ownership is ambiguous`,
+          })
+          continue
+        } else {
+          const fix = ownedBy.fixes[0]
+          canonical =
+            fix === undefined ? undefined : inventory.find((issue) => issue.number === fix)
+        }
+      }
+      if (canonical === undefined && candidate.match !== undefined) {
+        canonical = inventory.find((issue) => issue.number === candidate.match)
+        if (canonical === undefined) {
+          state.withheld.push({
+            key: candidate.key,
+            reason: `declared match #${String(candidate.match)} is not in the inventory`,
+          })
+          continue
+        }
+      }
+      if (canonical !== undefined) {
+        const keys = issueKeys(canonical)
+        if (keys.size > 0 && !keys.has(candidate.key)) {
+          state.withheld.push({
+            key: candidate.key,
+            reason: `issue #${String(canonical.number)} carries a different stable key`,
+          })
+          continue
+        }
+        const createdHere = markerValues(canonical.body, WINDOW_MARKER).includes(window.id)
+        if (createdHere && candidate.owningChange === undefined) {
+          // Replay of a create whose response was lost: reconcile, never duplicate.
+          reconcileCreated(options.command, state, canonical, candidate)
+          continue
+        }
+        try {
+          recurOnIssue(options.command, state, canonical, candidate, ownedBy)
+        } catch (error) {
+          if (error instanceof RetroError) throw error
+          throw new RetroError(messageOf(error))
+        }
+        continue
+      }
+      creates.push(candidate)
+    }
+    const remaining = Math.max(0, MAX_CREATES - createdInWindow.length)
+    for (const candidate of creates) {
+      if (state.created.length >= remaining) {
+        state.withheld.push({
+          key: candidate.key,
+          reason: `beyond the ${String(MAX_CREATES)}-create ceiling for this window`,
+        })
+        continue
+      }
+      createIssue(options.command, state, candidate)
+    }
+
+    applyQuietWindows(options.command, state)
+
+    // Commit only after every public read-back succeeded.
+    const next: Progress = {
+      ...progress,
+      lastCutoff: window.to,
+      processed: { ...progress.processed, ...(plan.processed ?? {}) },
+      quiet: { ...progress.quiet },
+      recentWindows: [
+        ...progress.recentWindows,
+        {
+          id: window.id,
+          from: window.from,
+          to: window.to,
+          fullyObserved: plan.fullyObserved,
+          at: new Date(options.now).toISOString(),
+        },
+      ].slice(-RECENT_WINDOWS),
+    }
+    delete next.pending
+    saveProgress(progressFile(options.root), next)
+    rmSync(options.planFile, { force: true })
+
+    const quiet: Record<string, readonly string[]> = {}
+    for (const [issue, value] of Object.entries(next.quiet)) quiet[issue] = value.windows
+    return {
+      window,
+      fullyObserved: plan.fullyObserved,
+      created: state.created,
+      commented: state.commented,
+      labeled: state.labeled,
+      reopened: state.reopened,
+      closed: state.closed,
+      reconciled: state.reconciled,
+      withheld: [...state.withheld, ...(plan.withheld ?? []).map((reason) => ({ reason }))],
+      quiet,
+    }
+  } finally {
+    try {
+      const value: unknown = JSON.parse(readFileSync(lock, 'utf8'))
+      const owner = isRecord(value) ? value.pid : undefined
+      // Remove only the lock this publisher owns; a replaced lock belongs to another run.
+      if (owner === undefined || owner === process.pid) unlinkSync(lock)
+    } catch {
+      // A missing lock means the owned lock file was already removed.
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// CLI
+// ---------------------------------------------------------------------------
+
+export interface MainOptions {
+  root?: string
+  command?: Command
+  now?: number
+  out?: (line: string) => void
+  err?: (line: string) => void
+}
+
+interface ParsedArguments {
+  mode: 'preflight' | 'inventory' | 'publish'
+  plan?: string
+  json: boolean
+}
+
+function parseArguments(argv: readonly string[]): ParsedArguments {
+  const mode = argv[0]
+  if (mode !== 'preflight' && mode !== 'inventory' && mode !== 'publish') {
+    throw new RetroError(USAGE, 2)
+  }
+  let plan: string | undefined
+  let json = false
+  for (let index = 1; index < argv.length; index += 1) {
+    const flag = argv[index]
+    if (flag === '--json') {
+      json = true
+      continue
+    }
+    if (flag === '--plan') {
+      const value = argv[index + 1]
+      if (value === undefined || value.trim() === '' || value.startsWith('--')) {
+        throw new RetroError(`--plan needs a file path\n${USAGE}`, 2)
+      }
+      plan = value
+      index += 1
+      continue
+    }
+    throw new RetroError(`unknown argument: ${flag}\n${USAGE}`, 2)
+  }
+  if (mode === 'publish' && plan === undefined) {
+    throw new RetroError(`publish needs --plan <file>\n${USAGE}`, 2)
+  }
+  return { mode, ...(plan === undefined ? {} : { plan }), json }
+}
+
+export function main(argv: readonly string[], options: MainOptions = {}): number {
+  const out = options.out ?? console.log
+  const err = options.err ?? console.error
+  const command = options.command ?? spawn
+  const root = options.root ?? process.cwd()
+  const now = options.now ?? Date.now()
+  try {
+    const parsed = parseArguments(argv)
+    if (parsed.mode === 'preflight') {
+      const result = preflight(command, root, now)
+      if (result.ok === false) {
+        err(`session-retro: ${result.remedy}`)
+        return 2
+      }
+      const file = progressFile(root)
+      const progress = loadProgress(file)
+      if (progress.pending === undefined) {
+        progress.pending = result.prerequisites.window
+        saveProgress(file, progress)
+      }
+      if (parsed.json) {
+        out(
+          JSON.stringify({
+            ok: true,
+            window: result.prerequisites.window,
+            firstRun: result.prerequisites.firstRun,
+            pending: result.prerequisites.pending,
+            processed: result.prerequisites.processed,
+          }),
+        )
+      } else {
+        out(
+          `window: ${result.prerequisites.window.from ?? 'start'}..${result.prerequisites.window.to}`,
+        )
+        out(`first run: ${String(result.prerequisites.firstRun)}`)
+      }
+      return 0
+    }
+    if (parsed.mode === 'inventory') {
+      const inventory = readInventory(command)
+      if (parsed.json) {
+        out(JSON.stringify({ complete: true, issues: inventory.issues }, null, 2))
+      } else {
+        for (const issue of inventory.issues) {
+          out(`#${String(issue.number)} [${issue.state}] ${issue.title}`)
+        }
+      }
+      return 0
+    }
+    const planFile = parsed.plan === undefined ? defaultPlanFile(root) : resolve(root, parsed.plan)
+    if (!existsSync(planFile)) {
+      err(`session-retro: the plan file does not exist: ${planFile}`)
+      return 1
+    }
+    const result = publishPlan({ root, planFile, command, now })
+    out(JSON.stringify(result, null, 2))
+    return 0
+  } catch (error) {
+    const retro = error instanceof RetroError ? error : new RetroError(messageOf(error))
+    err(`session-retro: ${retro.message}`)
+    return retro.exitCode
+  }
+}
+
+if (process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  process.exitCode = main(process.argv.slice(2))
+}
