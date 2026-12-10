@@ -1,0 +1,16 @@
+{
+  "rule": "task-review",
+  "change": "enable-agent-teamwork-default",
+  "scope": "task",
+  "taskId": "0ef7c9e1408e5fab",
+  "digest": "a897158adbaf1916f5ca740dc97ab8e1436b3c40318b7ac20f96887f6db622a1",
+  "worktreeDigest": "f5ef84948cc351e2274b97429f34a8d3a17f295af044256b03d424b653c97e71",
+  "verdict": "PASS",
+  "findings": [],
+  "target": {
+    "provider": "spawn",
+    "model": "gpt-6.2-astra",
+    "reasoningEffort": "xhigh"
+  },
+  "time": "2026-12-10T23:33:19.587Z"
+}

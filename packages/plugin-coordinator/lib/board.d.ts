@@ -12,6 +12,7 @@ export interface StorageTableLike<V> {
     get(key: string): V | undefined;
     entries(): IterableIterator<[string, V]>;
     put(key: string, value: V): Promise<void>;
+    delete(key: string): Promise<boolean>;
 }
 /** One opened domain handle. */
 export interface StorageDomainLike {
@@ -35,8 +36,12 @@ export interface StorageServiceLike {
 /** Stable identity of the board domain. */
 export declare const BOARD_DOMAIN_NAME = "dsh-studio-coordinator";
 export declare const BOARD_DOMAIN_VERSION = 1;
-/** The Host profile that owns this process's board. */
-export declare function defaultHostId(env?: NodeJS.ProcessEnv): string;
+/** Identity used when the launcher supplies no profile name. */
+export declare const DEFAULT_HOST_ID = "default";
+/** The running profile name DSH supplies through `profileContext` at Host registration. */
+export declare function profileHostId(profile: {
+    readonly name?: unknown;
+} | undefined): string;
 /**
  * One Host profile's domain: distinct Hosts sharing a Harness home never see
  * each other's managers, while the same Host profile recovers its board after
@@ -93,6 +98,14 @@ export interface ClaimRecord {
     leasedAt?: number;
     state: 'held' | 'unassigned';
 }
+/** One recipient's not-yet-delivered outcome; `deliveredAt` marks a completed send. */
+export interface DeliveryRecord {
+    topicId: string;
+    sessionId: string;
+    workspace: string;
+    at: number;
+    deliveredAt?: number;
+}
 /** One persisted coordination message: the question or a published outcome. */
 export interface MessageRecord {
     id: string;
@@ -108,6 +121,9 @@ declare function parseTopic(value: unknown): TopicRecord;
 declare function parseDecision(value: unknown): DecisionRecord;
 declare function parseClaim(value: unknown): ClaimRecord;
 declare function parseMessage(value: unknown): MessageRecord;
+declare function parseDelivery(value: unknown): DeliveryRecord;
+/** Key one pending delivery by its topic and recipient without ambiguity. */
+export declare function deliveryKey(topicId: string, sessionId: string): string;
 /** The declared board domain; `defineDomain`-compatible without a DSH import. */
 export declare const BOARD_SPEC: {
     readonly name: "dsh-studio-coordinator";
@@ -138,6 +154,11 @@ export declare const BOARD_SPEC: {
                 readonly parse: typeof parseMessage;
             };
         };
+        readonly deliveries: {
+            readonly valueSchema: {
+                readonly parse: typeof parseDelivery;
+            };
+        };
     };
 };
 /** Key one claim by its workspace and resource without ambiguity. */
@@ -165,10 +186,17 @@ export declare class Board {
     /** The first recorded outcome for one topic; a close interrupted after it can finish from it. */
     decisionFor(topicId: string): DecisionRecord | undefined;
     claim(workspace: string, resource: string): ClaimRecord | undefined;
-    claims(workspace: string): ClaimRecord[];
+    /** Claims of one workspace, or every claim when no workspace is named. */
+    claims(workspace?: string): ClaimRecord[];
     /** Persisted coordination messages, oldest first. */
     messages(workspace?: string): MessageRecord[];
     messagesFor(topicId: string): MessageRecord[];
+    /** One recipient's delivery record for a topic. */
+    delivery(topicId: string, sessionId: string): DeliveryRecord | undefined;
+    /** Deliveries still awaiting a send for one recipient, oldest first. */
+    pendingDeliveries(sessionId: string): DeliveryRecord[];
+    /** Every delivery record, for adoption of a legacy board. */
+    deliveries(): DeliveryRecord[];
     /** Every workspace the board has ever coordinated in this Host. */
     workspaces(): string[];
     putManager(record: ManagerRecord): Promise<void>;
@@ -176,6 +204,9 @@ export declare class Board {
     putDecision(record: DecisionRecord): Promise<void>;
     putClaim(record: ClaimRecord): Promise<void>;
     putMessage(record: MessageRecord): Promise<void>;
+    putDelivery(record: DeliveryRecord): Promise<void>;
+    /** Copy every record of an empty profile's predecessor board into this one. */
+    adopt(source: Board): Promise<void>;
     /**
      * The model-facing board for one workspace: the current manager, open topics
      * with their original opening time, claims and holders, and recent decisions.

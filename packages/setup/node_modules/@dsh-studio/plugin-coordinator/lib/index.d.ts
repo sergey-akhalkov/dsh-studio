@@ -36,7 +36,7 @@ export interface CoordinatorHostServices {
 export interface CoordinatorHostOptions extends CoordinatorHostServices {
     readonly config: CoordinatorConfig;
     readonly now: () => number;
-    /** Stable Host profile identity; omitted uses the running profile. */
+    /** Stable Host profile identity; omitted uses the default identity. */
     readonly hostId?: string;
     readonly log?: (message: string) => void;
 }

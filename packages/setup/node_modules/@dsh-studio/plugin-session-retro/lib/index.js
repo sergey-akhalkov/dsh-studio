@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { collectEvidence } from './evidence.js';
+import { collectEvidence, serializeDigest } from './evidence.js';
 /**
  * Session-retro plugin: registers the opt-in `session-retro` skill and one
  * on-demand evidence tool. Registration starts no scan, timer, GitHub call, or
@@ -108,16 +108,22 @@ function workspaceOf(exec) {
 const OUTPUT = {
     schema: {
         type: 'object',
-        properties: { digest: { type: 'string' } },
-        required: ['digest'],
+        properties: { digest: { type: 'string' }, processed: { type: 'string' } },
+        required: ['digest', 'processed'],
         additionalProperties: false,
     },
-    render: (_args, value) => [
-        {
-            type: 'text',
-            text: isRecord(value) && typeof value.digest === 'string' ? value.digest : String(value),
-        },
-    ],
+    render: (_args, value) => {
+        const output = isRecord(value) ? value : {};
+        const digest = typeof output.digest === 'string' ? output.digest : String(value);
+        const blocks = [{ type: 'text', text: digest }];
+        if (typeof output.processed === 'string') {
+            blocks.push({
+                type: 'text',
+                text: `processed (write into the plan):\n${output.processed}`,
+            });
+        }
+        return blocks;
+    },
 };
 /**
  * Build the one evidence tool. It is a thin wrapper over `collectEvidence`, so
@@ -126,7 +132,7 @@ const OUTPUT = {
 export function buildEvidenceTool(query) {
     return {
         name: EVIDENCE_TOOL,
-        description: 'Collect the bounded evidence digest for one session-retrospective window. Returns session coverage counters, direct owner-message excerpts (redacted and truncated), review-finding classes, checkpoints, change context, coverage gaps, and processed event positions. Never returns a transcript. Call once per window; do not call it during registration.',
+        description: 'Collect the bounded evidence digest for one session-retrospective window. Returns session coverage counters, direct owner-message excerpts (redacted and truncated), tool-error counts, review-finding classes with bounded examples, checkpoints, change context, coverage gaps, and the event positions to write into the plan. Never returns a transcript. Call once per window; do not call it during registration.',
         parameters: {
             type: 'object',
             properties: {
@@ -153,13 +159,16 @@ export function buildEvidenceTool(query) {
             const since = isoArgument(args, 'since');
             const until = isoArgument(args, 'until') ?? Date.now() - IDLE_WINDOW_MS;
             const processed = processedArgument(args);
-            const digest = await collectEvidence(query(), {
+            const evidence = await collectEvidence(query(), {
                 repoRoot: workspaceOf(exec),
                 until,
                 ...(since === undefined ? {} : { since }),
                 ...(processed === undefined ? {} : { processed }),
             });
-            return { digest: JSON.stringify(digest, null, 2) };
+            return {
+                digest: serializeDigest(evidence.digest),
+                processed: JSON.stringify(evidence.processed, null, 2),
+            };
         },
     };
 }

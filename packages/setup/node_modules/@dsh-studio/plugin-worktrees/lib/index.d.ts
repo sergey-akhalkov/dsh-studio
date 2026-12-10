@@ -32,7 +32,12 @@ export interface WorktreeHostOptions {
         readonly commonId?: string;
     }, 
     /** Paths an older snapshot knew; the fresh registration decides which vanished. */
-    previousPaths?: readonly string[]) => Promise<RepositoryFacts>;
+    previousPaths?: readonly string[], 
+    /**
+     * False aborts a deep walk whose registration bounds moved after its final
+     * listing; the Host repeats it with the newer exclusions.
+     */
+    walkCurrent?: () => boolean) => Promise<RepositoryFacts>;
     /** The repository's checkout paths; tests inject the fake repository's list. */
     readonly readCheckouts?: (primary: string) => Promise<readonly string[]>;
     /** Agents executing a turn in the workspace right now. */

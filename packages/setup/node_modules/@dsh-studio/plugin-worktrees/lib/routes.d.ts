@@ -248,9 +248,10 @@ export interface WorktreeViews {
     inventory(workspace: string, expected?: InventoryTarget): Promise<InventoryAnswer>;
     /**
      * Drop the display snapshot of a repository a removal just changed, so the
-     * next list shows the new registration instead of the removed row.
+     * next list shows the new registration instead of the removed row. A removed
+     * root path retires that root's measurement and walk bounds at once.
      */
-    invalidateDisplay?(commonDir: string): void;
+    invalidateDisplay?(commonDir: string, removedPath?: string): void;
     /** Every retained workspace with its cached sizes and category counts. */
     overview(currentWorkspace: string | undefined): Promise<OverviewPayload>;
     /** Measure one workspace's checkouts; a rescan bypasses a fresh cache. */

@@ -1507,6 +1507,9 @@ export async function readNestedCheckouts(
         continue
       }
     }
+    // A bounds change during the marker probe excludes this directory too: the
+    // walk must stop before opening it, not after the read completes.
+    if (isCurrent?.() === false) throw new WalkStaleError()
     let directory: AsyncIterable<NestedDirectoryEntry>
     try {
       directory = await openDirectory(current.absolute)

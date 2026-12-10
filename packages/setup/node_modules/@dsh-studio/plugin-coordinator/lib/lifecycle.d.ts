@@ -106,7 +106,7 @@ export interface EscalationInput {
     readonly resource?: string;
 }
 export interface EscalationOutcome {
-    readonly kind: 'declined' | 'no-peers' | 'escalated';
+    readonly kind: 'declined' | 'no-peers' | 'escalated' | 'unavailable';
     readonly text: string;
     readonly topicId?: string;
     readonly coordinator?: string;
@@ -137,7 +137,7 @@ export declare class Coordinator {
      * a manager already live when the plugin loads. Any other Session receives a
      * recorded outcome it missed while its Agent was away.
      */
-    adopt(agent: HostAgentLike): void;
+    adopt(agent: HostAgentLike): Promise<void>;
     /**
      * Escalate one coordination question from a live root. A lone root or a
      * subagent never creates a manager or topic.

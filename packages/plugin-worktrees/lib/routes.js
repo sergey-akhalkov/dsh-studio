@@ -638,7 +638,7 @@ export function createWorktreeRoutes(host) {
                         catch (error) {
                             return errorResponse(409, errorText(error));
                         }
-                        host.views?.invalidateDisplay?.(current.identity.commonDir);
+                        host.views?.invalidateDisplay?.(current.identity.commonDir, currentRow.path);
                         return jsonResponse(200, {
                             ok: true,
                             path: currentRow.path,
@@ -861,7 +861,7 @@ export function createWorktreeRoutes(host) {
                     if (afterHashRefusal !== undefined)
                         return errorResponse(409, afterHashRefusal);
                     await host.remove(guard.identity.primary, candidatePath, true);
-                    host.views?.invalidateDisplay?.(guard.identity.commonDir);
+                    host.views?.invalidateDisplay?.(guard.identity.commonDir, candidatePath);
                     return jsonResponse(200, {
                         ok: true,
                         path: candidatePath,

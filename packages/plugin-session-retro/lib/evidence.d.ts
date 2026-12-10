@@ -12,15 +12,19 @@
  * - `sessions` — selection counters, skipped inherited/processed events, usage;
  * - `ownerFeedback` — bounded direct-owner excerpts with an opaque session ref;
  * - `injectedMessages` — non-owner user messages, counted but never quoted;
- * - `findings` — review-finding classes with counts and one bounded example;
- * - `checkpoints` — outcome, bottleneck action, remedy targets, and turn;
+ * - `toolErrors` — failed tool calls linked by call id, summarized per tool;
+ * - `findings` — review-finding classes with counts and bounded distinct examples;
+ * - `checkpoints` — session ref, outcome, bottleneck action, remedy targets, turn;
  * - `changes` — active/archived changes with fixes, scope, review completeness;
- * - `processed` — session id to highest examined seq, for the next window;
  * - `omitted` — examples dropped by the 32 KiB bound, per list;
  * - `gaps` — concrete reasons the window cannot prove a quiet absence.
  *
- * Every read is sized before it is opened and every snapshot is reduced before
- * the next one starts, so no full transcript is retained.
+ * The result also carries `processed`, the event positions the next run needs.
+ * It is returned beside the digest and never counted inside its 32 KiB bound,
+ * which is measured on the exact indented JSON string the tool returns.
+ *
+ * Every read is sized before it is opened and every snapshot is reduced inside
+ * the read handler, so no full transcript is retained.
  */
 import type { SessionId } from '@deepseek-ai/dsh-session';
 import type { SessionEventRecord, SessionLogSnapshot, SessionRecord } from '@deepseek-ai/dsh-session-query';
@@ -43,6 +47,8 @@ export interface SourceCoverage {
     readonly unreadable: number;
     /** Items withheld to keep the digest inside its bound. */
     readonly omitted: number;
+    /** Checkpoint records that cannot be bound to a session, turn, and window. */
+    readonly unbound?: number;
 }
 /** Selection counters for the session corpus. */
 export interface SessionCoverage {
@@ -72,15 +78,34 @@ export interface OwnerFeedback {
     readonly text: string;
     readonly truncated?: true;
 }
+/** One bounded review-finding example with its evidence and proposed fix. */
+export interface FindingExample {
+    readonly title?: string;
+    readonly evidence?: string;
+    readonly fix?: string;
+}
 /** One review-finding class and its occurrence count. */
 export interface FindingClass {
     readonly class: string;
     readonly count: number;
-    /** One bounded example title, never a full finding body. */
-    readonly example?: string;
+    /** Bounded, distinct examples; never a full finding body. */
+    readonly examples: readonly FindingExample[];
+}
+/** Failed tool calls, linked by call id and summarized per tool. */
+export interface ToolErrorSummary {
+    readonly total: number;
+    /** Bounded per-tool counts, sorted by count then name. */
+    readonly byTool: ReadonlyArray<{
+        readonly tool: string;
+        readonly count: number;
+    }>;
+    /** Failures whose call id names no observed call. */
+    readonly unattributed: number;
 }
 /** One checkpoint's attributable facts. */
 export interface CheckpointEvidence {
+    /** Opaque per-run session reference, matching `ownerFeedback.session`. */
+    readonly session: string;
     readonly outcome: 'done' | 'continue';
     readonly turn: number;
     readonly bottleneck?: string;
@@ -109,10 +134,10 @@ export interface EvidenceDigest {
     readonly sessions: SessionCoverage;
     readonly ownerFeedback: readonly OwnerFeedback[];
     readonly injectedMessages: number;
+    readonly toolErrors: ToolErrorSummary;
     readonly findings: readonly FindingClass[];
     readonly checkpoints: readonly CheckpointEvidence[];
     readonly changes: readonly ChangeEvidence[];
-    readonly processed: Readonly<Record<string, number>>;
     readonly omitted: {
         readonly ownerFeedback: number;
         readonly findings: number;
@@ -120,6 +145,12 @@ export interface EvidenceDigest {
         readonly changes: number;
     };
     readonly gaps: readonly string[];
+}
+/** One collection result: the bounded digest and the positions outside it. */
+export interface Evidence {
+    readonly digest: EvidenceDigest;
+    /** Session id to highest examined seq, for the plan; never part of the bound. */
+    readonly processed: Readonly<Record<string, number>>;
 }
 /** Inputs that define one collection run. */
 export interface EvidenceOptions {
@@ -135,9 +166,11 @@ export interface EvidenceOptions {
 }
 /** Default combined serialized bound, in bytes. */
 export declare const DIGEST_MAX_BYTES: number;
+/** The exact string the evidence tool returns; the 32 KiB bound measures it. */
+export declare function serializeDigest(digest: EvidenceDigest): string;
 /**
- * Collect one bounded evidence digest. The window is `[since, until)` over a
- * session's last activity; a complete session has no open turn, and an explicit
- * foreign cwd outranks its parent's workspace.
+ * Collect one bounded evidence digest and the event positions for the plan. The
+ * window is `[since, until)` over a session's last activity; a complete session
+ * has no open turn, and an explicit foreign cwd outranks its parent's workspace.
  */
-export declare function collectEvidence(query: SessionQuery, options: EvidenceOptions): Promise<EvidenceDigest>;
+export declare function collectEvidence(query: SessionQuery, options: EvidenceOptions): Promise<Evidence>;

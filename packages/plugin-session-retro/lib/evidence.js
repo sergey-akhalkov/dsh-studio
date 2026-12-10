@@ -12,16 +12,21 @@
  * - `sessions` — selection counters, skipped inherited/processed events, usage;
  * - `ownerFeedback` — bounded direct-owner excerpts with an opaque session ref;
  * - `injectedMessages` — non-owner user messages, counted but never quoted;
- * - `findings` — review-finding classes with counts and one bounded example;
- * - `checkpoints` — outcome, bottleneck action, remedy targets, and turn;
+ * - `toolErrors` — failed tool calls linked by call id, summarized per tool;
+ * - `findings` — review-finding classes with counts and bounded distinct examples;
+ * - `checkpoints` — session ref, outcome, bottleneck action, remedy targets, turn;
  * - `changes` — active/archived changes with fixes, scope, review completeness;
- * - `processed` — session id to highest examined seq, for the next window;
  * - `omitted` — examples dropped by the 32 KiB bound, per list;
  * - `gaps` — concrete reasons the window cannot prove a quiet absence.
  *
- * Every read is sized before it is opened and every snapshot is reduced before
- * the next one starts, so no full transcript is retained.
+ * The result also carries `processed`, the event positions the next run needs.
+ * It is returned beside the digest and never counted inside its 32 KiB bound,
+ * which is measured on the exact indented JSON string the tool returns.
+ *
+ * Every read is sized before it is opened and every snapshot is reduced inside
+ * the read handler, so no full transcript is retained.
  */
+import { createHash } from 'node:crypto';
 import { readdir, readFile, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 /** Default combined serialized bound, in bytes. */
@@ -36,6 +41,12 @@ const EVENT_CONCURRENCY = 8;
 const OWNER_EXCERPT_CHARS = 280;
 /** Bound for the example title of one finding class, in characters. */
 const FINDING_EXAMPLE_CHARS = 160;
+/** Bound for one example's evidence and fix, in characters each. */
+const FINDING_DETAIL_CHARS = 200;
+/** Distinct examples kept per finding class. */
+const FINDING_EXAMPLES_PER_CLASS = 3;
+/** Distinct tools named in the tool-error summary. */
+const TOOL_ERROR_TOOLS = 8;
 /** Bound for one checkpoint remedy string, in characters. */
 const REMEDY_CHARS = 160;
 /** A record file larger than this is counted as unreadable instead of parsed. */
@@ -145,16 +156,22 @@ async function readJsonRecord(file) {
         return undefined;
     }
 }
-/** Whether every started turn ended; a settled session has no open turn. */
-function settled(events) {
-    let open = 0;
-    for (const event of events) {
-        if (event.type === 'turn/start')
-            open += 1;
-        else if (event.type === 'turn/end')
-            open = Math.max(0, open - 1);
+/**
+ * Whether the session's own turn events, after its inherited fork prefix, end
+ * on a close. The inherited prefix belongs to the parent session; checking its
+ * turn boundaries would mark a settled resumed session as open, or hide its own
+ * open turn behind the prefix's balance.
+ */
+function settledOwn(events, inherited) {
+    let open = false;
+    for (let index = Math.max(0, inherited); index < events.length; index += 1) {
+        const type = events[index]?.type;
+        if (type === 'turn/start')
+            open = true;
+        else if (type === 'turn/end')
+            open = false;
     }
-    return open === 0;
+    return !open;
 }
 /**
  * The workspace a session belongs to. An explicitly recorded cwd wins over
@@ -177,6 +194,15 @@ function resolvedWorkspace(record, byId, repoRoot) {
     }
     return { foreign: false, unresolved: true };
 }
+/** The call identity and failure flag of one `tool/result` event. */
+function toolResultFailure(data) {
+    const message = isRecord(data.message) ? data.message : undefined;
+    const source = isRecord(message?.source) ? message.source : undefined;
+    const callId = text(source?.callId) ?? text(message?.toolCallId);
+    if (!(message?.isError === true || data.error !== undefined))
+        return { failed: false };
+    return { callId, failed: true };
+}
 /** The text blocks of one user-message event. */
 function userMessageText(data) {
     if (!Array.isArray(data.content))
@@ -191,6 +217,9 @@ function userMessageText(data) {
 function reduceSnapshot(snapshot, processedSeq, options) {
     const inherited = Math.max(0, Math.trunc(Number(snapshot.inheritedEventCount)));
     const owner = [];
+    const toolErrors = new Map();
+    const calls = new Map();
+    let unattributedToolErrors = 0;
     let injected = 0;
     let usageTotal = 0;
     let usageRecorded = false;
@@ -239,6 +268,22 @@ function reduceSnapshot(snapshot, processedSeq, options) {
                 usageRecorded = true;
             }
         }
+        else if (event.type === 'tool/call') {
+            const callId = text(data.callId);
+            const tool = text(data.name);
+            if (callId !== undefined && tool !== undefined)
+                calls.set(callId, tool);
+        }
+        else if (event.type === 'tool/result') {
+            const failure = toolResultFailure(data);
+            if (!failure.failed)
+                continue;
+            const tool = failure.callId === undefined ? undefined : calls.get(failure.callId);
+            if (tool === undefined)
+                unattributedToolErrors += 1;
+            else
+                toolErrors.set(tool, (toolErrors.get(tool) ?? 0) + 1);
+        }
     }
     return {
         owner,
@@ -247,6 +292,8 @@ function reduceSnapshot(snapshot, processedSeq, options) {
         usageRecorded,
         inheritedSkipped,
         processedSkipped,
+        toolErrors,
+        unattributedToolErrors,
         maxSeq,
     };
 }
@@ -271,7 +318,14 @@ function parseReview(record) {
         if (findingClass === undefined || !FINDING_CLASS.test(findingClass))
             continue;
         const title = text(finding.title);
-        findings.push({ class: findingClass, ...(title === undefined ? {} : { title }) });
+        const evidence = text(finding.evidence);
+        const fix = text(finding.fix);
+        findings.push({
+            class: findingClass,
+            ...(title === undefined ? {} : { title }),
+            ...(evidence === undefined ? {} : { evidence }),
+            ...(fix === undefined ? {} : { fix }),
+        });
     }
     const digest = text(record.digest);
     const taskId = text(record.taskId);
@@ -304,14 +358,17 @@ function reviewInWindow(record, since, until) {
         return false;
     return true;
 }
-/** Count checked tasks in a tasks.md body. */
-function checkedTaskCount(tasks) {
-    let count = 0;
-    for (const line of tasks.split(/\r?\n/u)) {
-        if (/^\s*- \[[xX]\] /u.test(line))
-            count += 1;
+/**
+ * The checked task ids of a tasks.md body. The 16-hex id matches the workflows
+ * engine's `taskIdOf`: sha256 of the whitespace-normalized numbered task text.
+ */
+function checkedTaskIds(tasks) {
+    const ids = [];
+    for (const match of tasks.matchAll(/^\s*-\s*\[[xX]\]\s+(\d+(?:\.\d+)*)\s+(\S.*?)\s*$/gmu)) {
+        const body = (match[2] ?? '').replace(/\s+/gu, ' ').trim();
+        ids.push(createHash('sha256').update(body).digest('hex').slice(0, 16));
     }
-    return count;
+    return ids;
 }
 /** Repository-relative paths the tasks name in code spans. */
 function taskScope(tasks) {
@@ -352,7 +409,7 @@ async function listChanges(repoRoot) {
     ];
 }
 /** Read every review record, checkpoint, and change artifact the window covers. */
-async function collectRecordFacts(repoRoot, since, until, gaps) {
+async function collectRecordFacts(repoRoot, since, until, gaps, sessionRefs) {
     const reviewFiles = [];
     for (const file of await listJsonFiles(repoPath(repoRoot, '.dsh', 'workflows', 'records'))) {
         reviewFiles.push(repoPath(repoRoot, '.dsh', 'workflows', 'records', file));
@@ -392,10 +449,29 @@ async function collectRecordFacts(repoRoot, since, until, gaps) {
     const classCounts = new Map();
     for (const review of fresh) {
         for (const finding of review.findings) {
-            const entry = classCounts.get(finding.class) ?? { count: 0 };
+            const entry = classCounts.get(finding.class) ?? {
+                count: 0,
+                examples: [],
+                seen: new Set(),
+            };
             entry.count += 1;
-            if (entry.example === undefined && finding.title !== undefined) {
-                entry.example = bound(finding.title, FINDING_EXAMPLE_CHARS).text;
+            const example = {
+                ...(finding.title === undefined
+                    ? {}
+                    : { title: bound(finding.title, FINDING_EXAMPLE_CHARS).text }),
+                ...(finding.evidence === undefined
+                    ? {}
+                    : { evidence: bound(finding.evidence, FINDING_DETAIL_CHARS).text }),
+                ...(finding.fix === undefined
+                    ? {}
+                    : { fix: bound(finding.fix, FINDING_DETAIL_CHARS).text }),
+            };
+            const identity = [example.title, example.evidence, example.fix].join('\u0000');
+            if (Object.keys(example).length > 0 &&
+                !entry.seen.has(identity) &&
+                entry.examples.length < FINDING_EXAMPLES_PER_CLASS) {
+                entry.seen.add(identity);
+                entry.examples.push(example);
             }
             classCounts.set(finding.class, entry);
         }
@@ -404,7 +480,7 @@ async function collectRecordFacts(repoRoot, since, until, gaps) {
         .map(([name, entry]) => ({
         class: name,
         count: entry.count,
-        ...(entry.example === undefined ? {} : { example: entry.example }),
+        examples: entry.examples,
     }))
         .sort((left, right) => right.count - left.count || left.class.localeCompare(right.class));
     const passTasksByChange = new Map();
@@ -434,18 +510,20 @@ async function collectRecordFacts(repoRoot, since, until, gaps) {
             if (error.code !== 'ENOENT')
                 changesUnreadable += 1;
         }
-        const checkedTasks = checkedTaskCount(tasks);
-        const passed = passTasksByChange.get(change.name)?.size ?? 0;
+        const checkedIds = checkedTaskIds(tasks);
+        const passed = passTasksByChange.get(change.name) ?? new Set();
         // Completeness is expected of active work; an archived change keeps its
-        // historical context and is not a window coverage gap.
-        const missing = change.state === 'active' ? Math.max(0, checkedTasks - passed) : 0;
+        // historical context and is not a window coverage gap. Comparing the current
+        // checked ids with the PASS task ids catches a stale PASS whose count matches.
+        const covered = checkedIds.filter((id) => passed.has(id)).length;
+        const missing = change.state === 'active' ? checkedIds.length - covered : 0;
         missingReviewRecords += missing;
         const fixes = [...proposal.matchAll(/^Fixes #(\d+)$/gmu)].map((match) => Number(match[1]));
         changes.push({
             name: change.name,
             state: change.state,
-            checkedTasks,
-            reviewRecords: passed,
+            checkedTasks: checkedIds.length,
+            reviewRecords: covered,
             missingReviewRecords: missing,
             fixes: [...new Set(fixes)].sort((left, right) => left - right),
             scope: change.state === 'active' ? taskScope(tasks) : [],
@@ -456,6 +534,7 @@ async function collectRecordFacts(repoRoot, since, until, gaps) {
     }
     const checkpoints = [];
     let checkpointsUnreadable = 0;
+    let checkpointsUnbound = 0;
     for (const file of await listJsonFiles(repoPath(repoRoot, '.dsh', 'work-checkpoints'))) {
         const record = await readJsonRecord(repoPath(repoRoot, '.dsh', 'work-checkpoints', file));
         if (record === undefined) {
@@ -463,9 +542,26 @@ async function collectRecordFacts(repoRoot, since, until, gaps) {
             continue;
         }
         const outcome = record.outcome;
-        const turn = number(record.turn);
-        if ((outcome !== 'done' && outcome !== 'continue') || turn === undefined) {
+        if (outcome !== 'done' && outcome !== 'continue') {
             checkpointsUnreadable += 1;
+            continue;
+        }
+        const turn = number(record.turn);
+        const time = text(record.time);
+        const at = time === undefined ? Number.NaN : Date.parse(time);
+        const session = text(record.session);
+        const ref = session === undefined ? undefined : sessionRefs.get(session);
+        // A checkpoint is fresh evidence only when its record binds a session this
+        // window read, a turn, and a time inside the window. Older records without
+        // that binding are counted separately, never treated as fresh observations.
+        if (turn === undefined ||
+            !Number.isSafeInteger(turn) ||
+            turn < 1 ||
+            ref === undefined ||
+            Number.isNaN(at) ||
+            (since !== undefined && at < since) ||
+            at >= until) {
+            checkpointsUnbound += 1;
             continue;
         }
         const bottleneck = isRecord(record.bottleneck) ? record.bottleneck : undefined;
@@ -475,6 +571,7 @@ async function collectRecordFacts(repoRoot, since, until, gaps) {
         const action = text(bottleneck?.action);
         const remedy = targets.length === 0 ? undefined : bound(targets.join(', '), REMEDY_CHARS).text;
         checkpoints.push({
+            session: ref,
             outcome,
             turn,
             ...(action === undefined ? {} : { bottleneck: action }),
@@ -484,7 +581,9 @@ async function collectRecordFacts(repoRoot, since, until, gaps) {
     if (checkpointsUnreadable > 0) {
         gaps.push(`${String(checkpointsUnreadable)} checkpoint record(s) unreadable`);
     }
-    checkpoints.sort((left, right) => left.turn - right.turn || left.outcome.localeCompare(right.outcome));
+    checkpoints.sort((left, right) => left.session.localeCompare(right.session) ||
+        left.turn - right.turn ||
+        left.outcome.localeCompare(right.outcome));
     return {
         findings,
         reviews: {
@@ -507,173 +606,113 @@ async function collectRecordFacts(repoRoot, since, until, gaps) {
         checkpoints,
         checkpointsCoverage: {
             source: 'checkpoints',
-            examined: checkpoints.length + checkpointsUnreadable,
-            empty: checkpoints.length === 0 && checkpointsUnreadable === 0,
+            examined: checkpoints.length + checkpointsUnreadable + checkpointsUnbound,
+            empty: checkpoints.length === 0 && checkpointsUnreadable === 0 && checkpointsUnbound === 0,
             missing: 0,
             unreadable: checkpointsUnreadable,
+            unbound: checkpointsUnbound,
             omitted: 0,
         },
         gaps,
     };
 }
-/** Serialized UTF-8 size of one digest candidate. */
-function digestBytes(digest) {
-    return Buffer.byteLength(JSON.stringify(digest), 'utf8');
+/** The exact string the evidence tool returns; the 32 KiB bound measures it. */
+export function serializeDigest(digest) {
+    return JSON.stringify(digest, null, 2);
 }
-/**
- * Add items one by one while the serialized digest stays inside the bound. The
- * reserve keeps room for the `omitted` counters, which grow as items are
- * dropped; coverage counters are written before any example is allocated.
- */
-function fitItems(digest, target, items, maxBytes) {
-    let omitted = 0;
-    for (const item of items) {
-        target.push(item);
-        if (digestBytes(digest) > maxBytes - 256) {
-            target.pop();
-            omitted += 1;
-        }
-    }
-    return omitted;
+/** Serialized UTF-8 size of one digest candidate, as the tool returns it. */
+function digestBytes(digest) {
+    return Buffer.byteLength(serializeDigest(digest), 'utf8');
+}
+/** Every example list holds fresh observations except archived change context. */
+function isFreshChange(item) {
+    return isRecord(item) && item.state === 'active';
+}
+/** A fresh-observation predicate that keeps every item. */
+function fresh() {
+    return true;
+}
+/** The bounded tool-failure summary: total, top tools, and unlinked failures. */
+function toolErrorSummary(byTool, unattributed) {
+    const tools = [...byTool.entries()].sort((left, right) => right[1] - left[1] || left[0].localeCompare(right[0]));
+    return {
+        total: tools.reduce((sum, [, count]) => sum + count, unattributed),
+        byTool: tools.slice(0, TOOL_ERROR_TOOLS).map(([tool, count]) => ({ tool, count })),
+        unattributed,
+    };
 }
 /** Build one digest with explicit empty sources and a bounded example set. */
-function assembleDigest(window, sessions, reduced, facts, processed, gaps, maxBytes, sessionCoverage) {
+function assembleDigest(window, sessions, reduced, facts, gaps, maxBytes, sessionCoverage) {
     const ownerFeedback = [];
     const findings = [];
     const checkpoints = [];
     const changes = [];
-    let base = {
+    const omitted = { ownerFeedback: 0, findings: 0, checkpoints: 0, changes: 0 };
+    let freshDropped = 0;
+    const lists = [
+        { list: ownerFeedback, name: 'ownerFeedback', items: reduced.owner, fresh },
+        { list: findings, name: 'findings', items: facts.findings, fresh },
+        { list: checkpoints, name: 'checkpoints', items: facts.checkpoints, fresh },
+        // Archived changes are retained context; trimming one is not a lost fresh
+        // observation, so it never marks the window incomplete.
+        { list: changes, name: 'changes', items: facts.changes, fresh: isFreshChange },
+    ];
+    const build = () => ({
         window,
-        complete: gaps.length === 0,
+        complete: gaps.length === 0 && freshDropped === 0,
         coverage: [
-            { ...sessionCoverage, omitted: 0 },
-            { ...facts.reviews, omitted: 0 },
-            { ...facts.checkpointsCoverage, omitted: 0 },
-            { ...facts.changesCoverage, omitted: 0 },
+            { ...sessionCoverage, omitted: omitted.ownerFeedback },
+            { ...facts.reviews, omitted: omitted.findings },
+            { ...facts.checkpointsCoverage, omitted: omitted.checkpoints },
+            { ...facts.changesCoverage, omitted: omitted.changes },
         ],
         sessions,
         ownerFeedback,
         injectedMessages: reduced.injected,
+        toolErrors: reduced.toolErrors,
         findings,
         checkpoints,
         changes,
-        processed,
-        omitted: { ownerFeedback: 0, findings: 0, checkpoints: 0, changes: 0 },
-        gaps,
-    };
-    const ownerOmitted = fitItems(base, ownerFeedback, reduced.owner, maxBytes);
-    const findingOmitted = fitItems(base, findings, facts.findings, maxBytes);
-    const checkpointOmitted = fitItems(base, checkpoints, facts.checkpoints, maxBytes);
-    const changeOmitted = fitItems(base, changes, facts.changes, maxBytes);
-    base = {
-        ...base,
-        omitted: {
-            ownerFeedback: ownerOmitted,
-            findings: findingOmitted,
-            checkpoints: checkpointOmitted,
-            changes: changeOmitted,
-        },
-        coverage: [
-            { ...sessionCoverage, omitted: ownerOmitted },
-            { ...facts.reviews, omitted: findingOmitted },
-            { ...facts.checkpointsCoverage, omitted: checkpointOmitted },
-            { ...facts.changesCoverage, omitted: changeOmitted },
-        ],
-    };
-    // The reserve is generous; a pathological gap list still must not cross the
-    // hard bound, so drop trailing examples until it fits.
-    const lists = [
-        { list: ownerFeedback, name: 'ownerFeedback' },
-        { list: findings, name: 'findings' },
-        { list: checkpoints, name: 'checkpoints' },
-        { list: changes, name: 'changes' },
-    ];
-    while (digestBytes(base) > maxBytes) {
-        const candidate = lists.find((entry) => entry.list.length > 0);
-        if (candidate === undefined)
-            break;
-        candidate.list.pop();
-        base = {
-            ...base,
-            omitted: { ...base.omitted, [candidate.name]: base.omitted[candidate.name] + 1 },
-        };
-    }
-    // `complete` was computed before the bound dropped examples. A dropped
-    // observation could be the recurrence that keeps a quiet window from closing,
-    // so the window is incomplete and names the gap.
-    const dropped = base.omitted.ownerFeedback +
-        base.omitted.findings +
-        base.omitted.checkpoints +
-        base.omitted.changes;
-    if (dropped === 0)
-        return base;
-    return {
-        ...base,
-        complete: false,
-        gaps: [
-            ...base.gaps,
-            `${String(dropped)} repeat-relevant example(s) were dropped to keep the digest inside its bound; the window cannot prove a quiet absence`,
-        ],
-    };
-}
-/** An empty digest used when the corpus itself cannot be listed. */
-function unreadableCorpusDigest(window, maxBytes) {
-    return assembleDigest(window, {
-        examined: 0,
-        sameWorkspace: 0,
-        eligible: 0,
-        read: 0,
-        excludedForeignCwd: 0,
-        excludedUnresolvedScope: 0,
-        excludedTooRecent: 0,
-        excludedBeforeWindow: 0,
-        excludedOpenTurn: 0,
-        unreadable: 1,
-        empty: 0,
-        inheritedEventsSkipped: 0,
-        processedEventsSkipped: 0,
-    }, { owner: [], injected: 0 }, {
-        findings: [],
-        reviews: {
-            source: 'reviews',
-            examined: 0,
-            empty: true,
-            missing: 0,
-            unreadable: 0,
-            omitted: 0,
-        },
-        changes: [],
-        changesCoverage: {
-            source: 'changes',
-            examined: 0,
-            empty: true,
-            missing: 0,
-            unreadable: 0,
-            omitted: 0,
-        },
-        checkpoints: [],
-        checkpointsCoverage: {
-            source: 'checkpoints',
-            examined: 0,
-            empty: true,
-            missing: 0,
-            unreadable: 0,
-            omitted: 0,
-        },
-        gaps: ['session corpus is unreadable; no window coverage can be established'],
-    }, {}, ['session corpus is unreadable; no window coverage can be established'], maxBytes, {
-        source: 'sessions',
-        examined: 0,
-        empty: true,
-        missing: 0,
-        unreadable: 1,
-        omitted: 0,
+        omitted: { ...omitted },
+        gaps: freshDropped === 0
+            ? [...gaps]
+            : [
+                ...gaps,
+                `${String(freshDropped)} fresh observation(s) were dropped to keep the digest inside its bound; the window cannot prove a quiet absence`,
+            ],
     });
+    // Allocate space in list order, measuring the exact returned string including
+    // the omission counters that grow as items are dropped.
+    for (const entry of lists) {
+        for (const item of entry.items) {
+            entry.list.push(item);
+            if (digestBytes(build()) > maxBytes) {
+                entry.list.pop();
+                omitted[entry.name] += 1;
+                if (entry.fresh(item))
+                    freshDropped += 1;
+            }
+        }
+    }
+    // A counter update or the added gap line can push the digest back over the
+    // bound; trim trailing examples until the final string fits.
+    let digest = build();
+    while (digestBytes(digest) > maxBytes) {
+        const entry = lists.find((candidate) => candidate.list.length > 0);
+        if (entry === undefined)
+            break;
+        const item = entry.list.pop();
+        omitted[entry.name] += 1;
+        if (item !== undefined && entry.fresh(item))
+            freshDropped += 1;
+        digest = build();
+    }
+    return digest;
 }
 /**
- * Collect one bounded evidence digest. The window is `[since, until)` over a
- * session's last activity; a complete session has no open turn, and an explicit
- * foreign cwd outranks its parent's workspace.
+ * Collect one bounded evidence digest and the event positions for the plan. The
+ * window is `[since, until)` over a session's last activity; a complete session
+ * has no open turn, and an explicit foreign cwd outranks its parent's workspace.
  */
 export async function collectEvidence(query, options) {
     if (!Number.isFinite(options.until))
@@ -685,12 +724,15 @@ export async function collectEvidence(query, options) {
         firstRun: options.since === undefined,
     };
     const gaps = [];
-    let records;
+    let records = [];
+    let corpusUnreadable = false;
     try {
         records = await query.listSessions();
     }
     catch {
-        return unreadableCorpusDigest(window, maxBytes);
+        // The file sources are still readable; report the corpus gap and keep going.
+        corpusUnreadable = true;
+        gaps.push('session corpus is unreadable; no session window coverage can be established');
     }
     const byId = new Map(records.map((record) => [String(record.header.id), record]));
     const sameWorkspace = [];
@@ -719,15 +761,15 @@ export async function collectEvidence(query, options) {
             return { record, events: undefined };
         }
     });
-    let unreadable = 0;
+    let eventsUnreadable = 0;
     let empty = 0;
     let tooRecent = 0;
     let beforeWindow = 0;
     let openTurn = 0;
-    const eligible = [];
+    const candidates = [];
     for (const entry of eventReads) {
         if (entry.events === undefined) {
-            unreadable += 1;
+            eventsUnreadable += 1;
             continue;
         }
         if (entry.events.length === 0) {
@@ -743,60 +785,85 @@ export async function collectEvidence(query, options) {
             beforeWindow += 1;
             continue;
         }
-        if (!settled(entry.events)) {
+        // A seeded session's inherited prefix is only known from its snapshot, so
+        // its own last turn is checked after the snapshot is read.
+        if (entry.record.header.isSeeded !== true && !settledOwn(entry.events, 0)) {
             openTurn += 1;
             continue;
         }
-        eligible.push({ record: entry.record, last });
+        candidates.push({ record: entry.record, last });
     }
-    eligible.sort((left, right) => left.last - right.last ||
+    candidates.sort((left, right) => left.last - right.last ||
         String(left.record.header.id).localeCompare(String(right.record.header.id)));
-    if (unreadable > 0)
-        gaps.push(`${String(unreadable)} session event log(s) unreadable`);
+    if (eventsUnreadable > 0)
+        gaps.push(`${String(eventsUnreadable)} session event log(s) unreadable`);
     const owner = [];
+    const toolErrors = new Map();
+    const sessionRefs = new Map();
+    let unattributedToolErrors = 0;
     let injected = 0;
     let usageSessions = 0;
     let usageTokens = 0;
     let inheritedSkipped = 0;
     let processedSkipped = 0;
     let read = 0;
-    const processed = { ...(options.processed ?? {}) };
-    for (let start = 0; start < eligible.length; start += SESSION_BATCH) {
-        const batch = eligible.slice(start, start + SESSION_BATCH);
-        const snapshots = await mapLimit(batch, SNAPSHOT_CONCURRENCY, async (entry) => {
+    let eligible = 0;
+    let snapshotsUnreadable = 0;
+    const processed = {};
+    for (let start = 0; start < candidates.length; start += SESSION_BATCH) {
+        const batch = candidates.slice(start, start + SESSION_BATCH);
+        const reductions = await mapLimit(batch, SNAPSHOT_CONCURRENCY, async (entry, index) => {
             try {
-                return { entry, snapshot: await query.readSession(entry.record.header.id) };
+                const snapshot = await query.readSession(entry.record.header.id);
+                // Reduce inside the read handler so only the bounded facts, never the
+                // full snapshots of a whole batch, stay in memory.
+                const ref = `s${String(start + index + 1)}`;
+                const reduced = reduceSnapshot(snapshot, options.processed?.[String(entry.record.header.id)] ?? -1, { repoRoot: options.repoRoot, ref });
+                const settled = settledOwn(snapshot.events, snapshot.inheritedEventCount);
+                return { entry, ref, reduced, settled };
             }
             catch {
-                return { entry, snapshot: undefined };
+                return { entry, reduced: undefined, settled: false };
             }
         });
-        for (const result of snapshots) {
-            if (result.snapshot === undefined) {
-                unreadable += 1;
+        for (const result of reductions) {
+            if (result.reduced === undefined) {
+                snapshotsUnreadable += 1;
                 continue;
             }
             read += 1;
-            const reduced = reduceSnapshot(result.snapshot, options.processed?.[String(result.entry.record.header.id)] ?? -1, { repoRoot: options.repoRoot, ref: `s${String(read)}` });
-            owner.push(...reduced.owner);
-            injected += reduced.injected;
-            inheritedSkipped += reduced.inheritedSkipped;
-            processedSkipped += reduced.processedSkipped;
-            if (reduced.usageRecorded) {
-                usageSessions += 1;
-                usageTokens += reduced.usageTotal;
+            if (!result.settled) {
+                openTurn += 1;
+                continue;
             }
-            processed[String(result.entry.record.header.id)] = Math.max(processed[String(result.entry.record.header.id)] ?? 0, reduced.maxSeq);
+            eligible += 1;
+            const sessionId = String(result.entry.record.header.id);
+            sessionRefs.set(sessionId, result.ref);
+            owner.push(...result.reduced.owner);
+            injected += result.reduced.injected;
+            inheritedSkipped += result.reduced.inheritedSkipped;
+            processedSkipped += result.reduced.processedSkipped;
+            for (const [tool, count] of result.reduced.toolErrors) {
+                toolErrors.set(tool, (toolErrors.get(tool) ?? 0) + count);
+            }
+            unattributedToolErrors += result.reduced.unattributedToolErrors;
+            if (result.reduced.usageRecorded) {
+                usageSessions += 1;
+                usageTokens += result.reduced.usageTotal;
+            }
+            processed[sessionId] = Math.max(processed[sessionId] ?? 0, result.reduced.maxSeq);
         }
     }
-    if (unreadable > 0)
-        gaps.push(`${String(unreadable)} session snapshot(s) unreadable`);
+    if (snapshotsUnreadable > 0) {
+        gaps.push(`${String(snapshotsUnreadable)} session snapshot(s) unreadable`);
+    }
     owner.sort((left, right) => left.at.localeCompare(right.at) || left.session.localeCompare(right.session));
-    const facts = await collectRecordFacts(options.repoRoot, options.since, options.until, gaps);
+    const facts = await collectRecordFacts(options.repoRoot, options.since, options.until, gaps, sessionRefs);
+    const unreadable = (corpusUnreadable ? 1 : 0) + eventsUnreadable + snapshotsUnreadable;
     const sessions = {
         examined: records.length,
         sameWorkspace: sameWorkspace.length,
-        eligible: eligible.length,
+        eligible,
         read,
         excludedForeignCwd: foreign,
         excludedUnresolvedScope: unresolved,
@@ -811,12 +878,13 @@ export async function collectEvidence(query, options) {
             ? {}
             : { usage: { sessions: usageSessions, totalTokens: usageTokens } }),
     };
-    return assembleDigest(window, sessions, { owner, injected }, facts, processed, gaps, maxBytes, {
+    const digest = assembleDigest(window, sessions, { owner, injected, toolErrors: toolErrorSummary(toolErrors, unattributedToolErrors) }, facts, gaps, maxBytes, {
         source: 'sessions',
         examined: records.length,
-        empty: records.length === 0,
+        empty: records.length === 0 && !corpusUnreadable,
         missing: 0,
         unreadable,
         omitted: 0,
     });
+    return { digest, processed };
 }

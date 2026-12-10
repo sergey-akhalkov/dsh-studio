@@ -44,6 +44,7 @@ import {
   resolveRepositoryIdentity,
   sameFilesystemEntry,
   type WorktreeFacts,
+  WalkStaleError,
 } from '../src/host/git.ts'
 import { planWorktree } from '../src/host/policy.ts'
 
@@ -802,6 +803,33 @@ describe('nested checkouts', () => {
     const result = await readNestedCheckouts('root', openDirectory, async () => false)
     expect(result.checkouts).toEqual(['child'])
     expect(result.complete).toBe(true)
+  })
+
+  it('aborts before opening a directory when the bounds change during the marker probe', async () => {
+    async function* entries(items: Array<{ name: string; isDirectory: () => boolean }>) {
+      for (const item of items) yield item
+    }
+    let current = true
+    const opened: string[] = []
+    const openDirectory = async (path: string) => {
+      opened.push(path)
+      if (path === 'root') return entries([{ name: 'child', isDirectory: () => true }])
+      throw new Error('the stale walk must not open the child directory')
+    }
+    const walk = readNestedCheckouts(
+      'root',
+      openDirectory,
+      async () => {
+        current = false
+        return false
+      },
+      async () => false,
+      undefined,
+      [],
+      () => current,
+    )
+    await expect(walk).rejects.toThrow(WalkStaleError)
+    expect(opened).toEqual(['root'])
   })
 
   it('records a case-variant marker resolved by the filesystem', async () => {

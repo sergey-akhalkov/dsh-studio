@@ -1,4 +1,4 @@
-import { Board as BoardClass, defaultHostId } from './board.js';
+import { Board as BoardClass, DEFAULT_HOST_ID, profileHostId, } from './board.js';
 import { Config, resolveConfig } from './config.js';
 import { Coordinator as CoordinatorLifecycle, coordinatorAction, } from './lifecycle.js';
 import { COORDINATOR_SESSIONS_PATH, coordinatorIdsFor, MAX_LOOKUP_SESSIONS, } from './session-lookup.js';
@@ -35,7 +35,7 @@ const ROUTE_METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'];
  * caller.
  */
 export async function openCoordinatorHost(options) {
-    const board = await BoardClass.open(options.storageDomain, options.hostId ?? defaultHostId());
+    const board = await BoardClass.open(options.storageDomain, options.hostId ?? DEFAULT_HOST_ID);
     const coordinator = new CoordinatorLifecycle({
         board,
         config: options.config,
@@ -51,8 +51,11 @@ export async function openCoordinatorHost(options) {
     });
     // A manager already live when the plugin loads (an ordinary chat resumed it
     // before the row mounted) gets its role and guard before it can be handed work.
-    for (const agent of options.agents.list())
-        coordinator.adopt(agent);
+    for (const agent of options.agents.list()) {
+        await coordinator.adopt(agent).catch((error) => {
+            options.log?.(`coordinator: the pending outcome of ${agent.session.id} could not be delivered (${error instanceof Error ? error.message : String(error)})`);
+        });
+    }
     return { board, coordinator };
 }
 /** The tool's canonical one-text output. */
@@ -223,6 +226,9 @@ export async function apply(rawCtx, config) {
     if (services === undefined)
         return;
     const resolved = resolveConfig(config);
+    // The launcher's profile names this Host: two profiles sharing one storage
+    // home must not see each other's board, and DSH_PROFILE is not authoritative.
+    const profile = ctx.get('profileContext');
     const { tools, ...hostServicesOnly } = services;
     let host;
     try {
@@ -230,6 +236,7 @@ export async function apply(rawCtx, config) {
             ...hostServicesOnly,
             config: resolved,
             now: () => Date.now(),
+            hostId: profileHostId(profile),
             log: (message) => ctx.logger?.warn?.(message),
         });
     }
@@ -244,8 +251,11 @@ export async function apply(rawCtx, config) {
     // A manager resumed by ordinary chat arrives as a new Agent: compose its
     // coordinator role and guard here, before it can be handed a topic.
     ctx.on('agent/created', ((payload) => {
-        if (payload.agent !== undefined)
-            coordinator.adopt(payload.agent);
+        if (payload.agent === undefined)
+            return;
+        void coordinator.adopt(payload.agent).catch((error) => {
+            ctx.logger?.warn?.(`coordinator: the pending outcome of ${payload.agent?.session.id ?? 'a Session'} could not be delivered (${error instanceof Error ? error.message : String(error)})`);
+        });
     }));
     tools.register(coordinatorToolDefinition(coordinator));
     // A coordinator turn outcome feeds the consecutive-failure threshold.

@@ -7,13 +7,16 @@
  * Records are untrusted when they come back from storage: the declared table
  * schemas validate every field before a record enters the board.
  */
+var _a;
 /** Stable identity of the board domain. */
 export const BOARD_DOMAIN_NAME = 'dsh-studio-coordinator';
 export const BOARD_DOMAIN_VERSION = 1;
-/** The Host profile that owns this process's board. */
-export function defaultHostId(env = process.env) {
-    const profile = env.DSH_PROFILE?.trim();
-    return profile === undefined || profile === '' ? 'default' : profile;
+/** Identity used when the launcher supplies no profile name. */
+export const DEFAULT_HOST_ID = 'default';
+/** The running profile name DSH supplies through `profileContext` at Host registration. */
+export function profileHostId(profile) {
+    const name = typeof profile?.name === 'string' ? profile.name.trim() : '';
+    return name === '' ? DEFAULT_HOST_ID : name;
 }
 /**
  * One Host profile's domain: distinct Hosts sharing a Harness home never see
@@ -157,6 +160,22 @@ function parseMessage(value) {
         at: count(record.at, 'messages.at', 0, false),
     };
 }
+function parseDelivery(value) {
+    const record = stored(value, 'deliveries');
+    return {
+        topicId: text(record.topicId, 'deliveries.topicId'),
+        sessionId: text(record.sessionId, 'deliveries.sessionId'),
+        workspace: text(record.workspace, 'deliveries.workspace'),
+        at: count(record.at, 'deliveries.at', 0, false),
+        ...(record.deliveredAt === undefined
+            ? {}
+            : { deliveredAt: count(record.deliveredAt, 'deliveries.deliveredAt', 0, false) }),
+    };
+}
+/** Key one pending delivery by its topic and recipient without ambiguity. */
+export function deliveryKey(topicId, sessionId) {
+    return JSON.stringify([topicId, sessionId]);
+}
 /** The declared board domain; `defineDomain`-compatible without a DSH import. */
 export const BOARD_SPEC = {
     name: BOARD_DOMAIN_NAME,
@@ -167,9 +186,10 @@ export const BOARD_SPEC = {
         decisions: { valueSchema: { parse: parseDecision } },
         claims: { valueSchema: { parse: parseClaim } },
         messages: { valueSchema: { parse: parseMessage } },
+        deliveries: { valueSchema: { parse: parseDelivery } },
     },
 };
-const TABLE_NAMES = ['managers', 'topics', 'decisions', 'claims', 'messages'];
+const TABLE_NAMES = ['managers', 'topics', 'decisions', 'claims', 'messages', 'deliveries'];
 /** Key one claim by its workspace and resource without ambiguity. */
 export function claimKey(workspace, resource) {
     return JSON.stringify([workspace, resource]);
@@ -185,14 +205,16 @@ export class Board {
     #decisions = new Map();
     #claims = new Map();
     #messages = new Map();
+    #deliveries = new Map();
     #domain;
     constructor(domain) {
         this.#domain = domain;
     }
     /** Open one Host profile's domain and reconstruct the board from its records. */
     static async open(storage, hostId) {
-        const domain = await storage.open({ ...BOARD_SPEC, name: boardDomainName(hostId) });
-        const board = new Board(domain);
+        const name = boardDomainName(hostId);
+        const domain = await storage.open({ ...BOARD_SPEC, name });
+        const board = new _a(domain);
         try {
             for (const [key, value] of domain.table('managers').entries()) {
                 board.#managers.set(key, parseManager(value));
@@ -209,12 +231,62 @@ export class Board {
             for (const [key, value] of domain.table('messages').entries()) {
                 board.#messages.set(key, parseMessage(value));
             }
+            for (const [key, value] of domain.table('deliveries').entries()) {
+                board.#deliveries.set(key, parseDelivery(value));
+            }
+            // A board written before profile-scoped domains has no profile of its own:
+            // the first profile that starts with an empty board adopts it, then clears
+            // the source so another profile sharing the storage cannot adopt it too.
+            if (name !== BOARD_DOMAIN_NAME && board.#isEmpty())
+                await board.#adoptLegacy(storage);
         }
         catch (error) {
             await domain.close().catch(() => undefined);
             throw error;
         }
         return board;
+    }
+    /** Whether this board holds no record at all. */
+    #isEmpty() {
+        return (this.#managers.size === 0 &&
+            this.#topics.size === 0 &&
+            this.#decisions.size === 0 &&
+            this.#claims.size === 0 &&
+            this.#messages.size === 0 &&
+            this.#deliveries.size === 0);
+    }
+    /** Copy the pre-profile board into this empty domain and retire the source. */
+    async #adoptLegacy(storage) {
+        let legacy;
+        try {
+            legacy = await _a.open(storage, '');
+        }
+        catch {
+            return;
+        }
+        try {
+            if (legacy.#isEmpty())
+                return;
+            await this.adopt(legacy);
+            await legacy.#clear();
+        }
+        finally {
+            await legacy.close();
+        }
+    }
+    /** Delete every record of this board, for the legacy source after adoption. */
+    async #clear() {
+        for (const name of TABLE_NAMES) {
+            const table = this.#domain.table(name);
+            for (const [key] of [...table.entries()])
+                await table.delete(key);
+        }
+        this.#managers.clear();
+        this.#topics.clear();
+        this.#decisions.clear();
+        this.#claims.clear();
+        this.#messages.clear();
+        this.#deliveries.clear();
     }
     /** The declared table names, in domain order. */
     static get tables() {
@@ -274,9 +346,10 @@ export class Board {
     claim(workspace, resource) {
         return this.#claims.get(claimKey(workspace, resource));
     }
+    /** Claims of one workspace, or every claim when no workspace is named. */
     claims(workspace) {
         return [...this.#claims.values()]
-            .filter((claim) => claim.workspace === workspace)
+            .filter((claim) => workspace === undefined || claim.workspace === workspace)
             .sort((left, right) => left.resource.localeCompare(right.resource));
     }
     /** Persisted coordination messages, oldest first. */
@@ -290,6 +363,20 @@ export class Board {
         return [...this.#messages.values()]
             .filter((message) => message.topicId === topicId)
             .sort((left, right) => left.at - right.at);
+    }
+    /** One recipient's delivery record for a topic. */
+    delivery(topicId, sessionId) {
+        return this.#deliveries.get(deliveryKey(topicId, sessionId));
+    }
+    /** Deliveries still awaiting a send for one recipient, oldest first. */
+    pendingDeliveries(sessionId) {
+        return [...this.#deliveries.values()]
+            .filter((record) => record.sessionId === sessionId && record.deliveredAt === undefined)
+            .sort((left, right) => left.at - right.at);
+    }
+    /** Every delivery record, for adoption of a legacy board. */
+    deliveries() {
+        return [...this.#deliveries.values()];
     }
     /** Every workspace the board has ever coordinated in this Host. */
     workspaces() {
@@ -315,6 +402,26 @@ export class Board {
     async putMessage(record) {
         await this.#domain.table('messages').put(record.id, parseMessage(record));
         this.#messages.set(record.id, record);
+    }
+    async putDelivery(record) {
+        const key = deliveryKey(record.topicId, record.sessionId);
+        await this.#domain.table('deliveries').put(key, parseDelivery(record));
+        this.#deliveries.set(key, record);
+    }
+    /** Copy every record of an empty profile's predecessor board into this one. */
+    async adopt(source) {
+        for (const record of source.managers())
+            await this.putManager(record);
+        for (const record of source.topics())
+            await this.putTopic(record);
+        for (const record of source.decisions())
+            await this.putDecision(record);
+        for (const record of source.claims())
+            await this.putClaim(record);
+        for (const record of source.messages())
+            await this.putMessage(record);
+        for (const record of source.deliveries())
+            await this.putDelivery(record);
     }
     /**
      * The model-facing board for one workspace: the current manager, open topics
@@ -349,3 +456,4 @@ export class Board {
         return lines.join('\n');
     }
 }
+_a = Board;

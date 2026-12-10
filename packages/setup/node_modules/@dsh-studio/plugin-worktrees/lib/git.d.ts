@@ -33,6 +33,14 @@ export declare class GitCommandError extends Error {
 export declare class GitTimeoutError extends Error {
     constructor(message: string);
 }
+/**
+ * A deep walk whose registration bounds moved before it opened the next
+ * directory. Its registration version is older than the caller's, so the read
+ * is abandoned and the caller repeats it with the newer exclusions.
+ */
+export declare class WalkStaleError extends Error {
+    constructor();
+}
 /** The production runner: spawn git, stream stdout, enforce the optional byte cap. */
 export declare function defaultGitRunner(args: readonly string[], cwd: string, options?: GitCallOptions): Promise<GitResult>;
 /** Tuning for one repository read. */
@@ -63,6 +71,12 @@ export interface GitOptions {
      * is excluded.
      */
     readonly excludeWalkPaths?: readonly string[];
+    /**
+     * Whether the caller's registration bounds are still current. A deep walk
+     * checks this after its final listing and before every directory it opens; a
+     * stale walk is abandoned so the caller can repeat it with newer exclusions.
+     */
+    readonly isWalkCurrent?: () => boolean;
     /** The repository the caller proved; a replacement is refused before any read. */
     readonly expectCommonDir?: string;
     readonly expectCommonId?: string;
@@ -259,7 +273,7 @@ export interface NestedDirectoryEntry {
  * included. Bounded: a scan that hits a cap or cannot read a directory proves
  * nothing about the rest, so it reports incomplete instead of clear.
  */
-export declare function readNestedCheckouts(root: string, openDirectory?: (path: string) => Promise<AsyncIterable<NestedDirectoryEntry>>, markerExists?: (path: string) => Promise<boolean>, sameEntry?: (left: string, right: string) => Promise<boolean | undefined>, signal?: AbortSignal, exclude?: readonly string[]): Promise<{
+export declare function readNestedCheckouts(root: string, openDirectory?: (path: string) => Promise<AsyncIterable<NestedDirectoryEntry>>, markerExists?: (path: string) => Promise<boolean>, sameEntry?: (left: string, right: string) => Promise<boolean | undefined>, signal?: AbortSignal, exclude?: readonly string[], isCurrent?: () => boolean): Promise<{
     checkouts: string[];
     complete: boolean;
     issue?: string;
