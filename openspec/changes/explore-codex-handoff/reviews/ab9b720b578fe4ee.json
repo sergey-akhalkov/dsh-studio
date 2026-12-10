@@ -1,0 +1,16 @@
+{
+  "rule": "task-review",
+  "change": "explore-codex-handoff",
+  "scope": "task",
+  "taskId": "ab9b720b578fe4ee",
+  "digest": "c500d5a9d3485581f2cf119370ba7f421c96d23e792f2713f67a684a6b3e93c1",
+  "worktreeDigest": "990c6ea57659335d3d12e1f2b1f8aedb92da40ba999ed79bb1babdc2c5f4fc54",
+  "verdict": "PASS",
+  "findings": [],
+  "target": {
+    "provider": "spawn",
+    "model": "gpt-6.2-astra",
+    "reasoningEffort": "xhigh"
+  },
+  "time": "2026-12-10T16:48:56.273Z"
+}

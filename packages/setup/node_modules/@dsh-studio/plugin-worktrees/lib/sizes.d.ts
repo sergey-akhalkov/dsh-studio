@@ -40,7 +40,11 @@ export declare class SizeCache {
     private readonly latest;
     private readonly complete;
     constructor(now?: () => number, freshMs?: number);
-    /** One repository's path: the same pathname in another repository stays apart. */
+    /**
+     * One repository's path: the same pathname in another repository stays apart.
+     * Both halves fold the platform path form, so a case-only respelling of a
+     * registered root is the same measurement.
+     */
     private key;
     /**
      * The value to display: a partial rescan retains the last complete bytes and

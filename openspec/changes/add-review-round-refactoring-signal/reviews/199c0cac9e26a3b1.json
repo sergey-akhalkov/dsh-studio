@@ -1,0 +1,16 @@
+{
+  "rule": "task-review",
+  "change": "add-review-round-refactoring-signal",
+  "scope": "task",
+  "taskId": "199c0cac9e26a3b1",
+  "digest": "79f9a4dcb9c70fe56f0064c36cbd3d83392481a1944138df2745aafc3b247d0b",
+  "worktreeDigest": "42244c58550785f535df3dad26b5fb4d463aab0ff25671fbc0693cb50a2ba8c8",
+  "verdict": "PASS",
+  "findings": [],
+  "target": {
+    "provider": "spawn",
+    "model": "gpt-6.2-astra",
+    "reasoningEffort": "xhigh"
+  },
+  "time": "2026-12-10T16:37:24.780Z"
+}

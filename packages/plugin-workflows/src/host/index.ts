@@ -9957,11 +9957,24 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
     )) {
       tracked.add(change)
     }
-    return involvementSnapshot(
-      [...tracked],
-      await readInvolvementResult(workspace, session),
-      await activeChangeNamesResult(workspace),
-    )
+    const stored = await readInvolvementResult(workspace, session)
+    const active = await activeChangeNamesResult(workspace)
+    const snapshot = involvementSnapshot([...tracked], stored, active)
+    if (active !== undefined) return snapshot
+    // The active list is unreadable: keep a name only while its own change
+    // directory still exists, so an archived name from a stale record cannot
+    // demand work from the close gates. The snapshot stays incomplete, so the
+    // goal guard still refuses it.
+    const known = new Set<string>()
+    for (const change of snapshot.changes) {
+      try {
+        await stat(join(workspace, 'openspec', 'changes', change))
+        known.add(change)
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') known.add(change)
+      }
+    }
+    return { changes: known, complete: false }
   }
 
   /**

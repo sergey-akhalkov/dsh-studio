@@ -34,6 +34,8 @@ Give `GoalGuardInput` a callback returning `Promise<ReadonlySet<string> | undefi
 
 Eagerly awaiting the set at the call site would read involvement on unrelated tool calls. Moving the applicability checks into the listener as well would give the host and guard two copies of the same rule.
 
+When the active-change directory cannot be enumerated, the resolver keeps a persisted name only while that change's own directory still exists. That preserves the turn-close gates' existing scope for an archived name in a stale record, while the snapshot stays incomplete so the goal guard still refuses.
+
 ### Limit plan reads and refusals to the resolved set
 
 Iterate valid active change names from the callback. Read `tasks.md` only for those names. Keep the existing checked-line detection and `taskReviewCoverage` call so malformed checked tasks, missing portable approvals, and their remedies retain the existing treatment.
