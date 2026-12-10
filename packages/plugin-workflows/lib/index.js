@@ -2325,8 +2325,11 @@ export function apply(ctx, config = {}) {
     /** Children that ended before their tagged call could be joined. */
     const retiredLaneChildren = new Set();
     const retiredLaneRuns = new Set();
-    /** The verified root each writer held when it ended, and the session it belonged to. */
-    const retiredLaneRoots = new Map();
+    /** A retired handle is remembered with the session that owned it. */
+    const retiredLaneChild = (session, handle) => retiredLaneChildren.has(`${session}\u0000${handle}`);
+    const retiredLaneTokens = (session) => new Set([...retiredLaneChildren]
+        .filter((key) => key.startsWith(`${session}\u0000`))
+        .map((key) => key.slice(key.indexOf('\u0000') + 1)));
     /** A live child is addressed by its owning session and handle. */
     const laneChildKey = (session, handle) => `${session}\u0000${handle}`;
     /** Roots a permitted cold resume reacquired, consumed by its scoped start. */
@@ -3956,7 +3959,8 @@ export function apply(ctx, config = {}) {
                 if (pending !== undefined) {
                     const resultText = `${toolResultText(result)}\n${JSON.stringify(result.value ?? '')}`.slice(0, 20_000);
                     const tokens = new Set(resultText.split(/[^A-Za-z0-9_-]+/u).filter((token) => token !== ''));
-                    if ([...tokens].some((token) => retiredLaneChildren.has(token) || retiredLaneRuns.has(token))) {
+                    const retiredHere = retiredLaneTokens(sessionId);
+                    if ([...tokens].some((token) => retiredHere.has(token) || retiredLaneRuns.has(token))) {
                         const queue = pendingLaneStarts.get(sessionId) ?? [];
                         const left = queue.filter((entry) => entry.callId !== callId);
                         if (left.length === 0)
@@ -3972,7 +3976,7 @@ export function apply(ctx, config = {}) {
                     }
                     const direct = [...observedLaneChildren.values()].find((entry) => entry.parentSessionId === sessionId &&
                         (tokens.has(entry.handle) || tokens.has(entry.runId)) &&
-                        !retiredLaneChildren.has(entry.handle));
+                        !retiredLaneChild(sessionId, entry.handle));
                     if (direct !== undefined) {
                         completeLaneStart(sessionId, pending, direct.handle, workspace);
                     }
@@ -4003,7 +4007,7 @@ export function apply(ctx, config = {}) {
                         const current = (pendingLaneStarts.get(sessionId) ?? []).find((entry) => entry.callId === callId);
                         if (current === undefined)
                             return;
-                        if (resolved !== undefined && retiredLaneChildren.has(resolved)) {
+                        if (resolved !== undefined && retiredLaneChild(sessionId, resolved)) {
                             const queue = pendingLaneStarts.get(sessionId) ?? [];
                             const left = queue.filter((entry) => entry.callId !== callId);
                             if (left.length === 0)
@@ -4021,7 +4025,7 @@ export function apply(ctx, config = {}) {
                             const observed = observedLaneChildren.get(resolved);
                             if (observed !== undefined &&
                                 observed.parentSessionId === sessionId &&
-                                !retiredLaneChildren.has(observed.handle)) {
+                                !retiredLaneChild(sessionId, observed.handle)) {
                                 completeLaneStart(sessionId, current, observed.handle, workspace);
                             }
                             else {
@@ -4031,7 +4035,7 @@ export function apply(ctx, config = {}) {
                         }
                         const observed = [...observedLaneChildren.values()].find((entry) => entry.parentSessionId === sessionId &&
                             (tokens.has(entry.handle) || tokens.has(entry.runId)) &&
-                            !retiredLaneChildren.has(entry.handle));
+                            !retiredLaneChild(sessionId, entry.handle));
                         if (observed !== undefined) {
                             completeLaneStart(sessionId, current, observed.handle, workspace);
                         }
@@ -4270,7 +4274,6 @@ export function apply(ctx, config = {}) {
                             ...(resumed.store === undefined ? {} : { store: resumed.store }),
                             root: resumed.root,
                         });
-                        retiredLaneRoots.delete(handle);
                         const resumedWorkspace = workspaceFor(services, agent.session);
                         if (resumedWorkspace !== undefined) {
                             void (async () => {
@@ -4282,7 +4285,7 @@ export function apply(ctx, config = {}) {
                         }
                         return;
                     }
-                    if (retiredLaneChildren.has(handle))
+                    if (retiredLaneChild(session, handle))
                         return;
                     const queue = pendingLaneStarts.get(session) ?? [];
                     // Older hosts and tests still carry the call id as the run id.
@@ -4328,7 +4331,6 @@ export function apply(ctx, config = {}) {
                                 (await laneRootOfChild(workspace, handle, String(agent.session.id)));
                             let saved = durableRoot === undefined;
                             if (durableRoot !== undefined) {
-                                retiredLaneRoots.set(handle, { root: durableRoot, session });
                                 saved = await rememberRetiredRoot(await laneRootStoreRoot(workspace), handle, durableRoot, String(agent.session.id));
                             }
                             // Release once, by the exiting run's call id. A child-scoped
@@ -4343,9 +4345,9 @@ export function apply(ctx, config = {}) {
                             }
                         })().catch(() => undefined);
                     }
-                    retiredLaneChildren.add(handle);
+                    retiredLaneChildren.add(`${session}\u0000${handle}`);
                     if (String(info.runId) !== '')
-                        retiredLaneRuns.add(String(info.runId));
+                        retiredLaneRuns.add(`${session}\u0000${String(info.runId)}`);
                     observedLaneChildren.delete(handle);
                     for (const pending of [...(pendingLaneStarts.get(session) ?? [])]) {
                         const key = `${session}\u0000${pending.callId}`;
@@ -8030,23 +8032,23 @@ export function apply(ctx, config = {}) {
                 if (target !== undefined && laneRootChildren.has(laneChildKey(senderSession, target))) {
                     return await next();
                 }
-                const remembered = target === undefined ? undefined : retiredLaneRoots.get(target);
-                let root = remembered?.root;
+                let root;
                 let unreadable = false;
-                // The settled record carries its owner session: a neighbour agent of the
-                // same tree must reach the same deny as the parent that created the child.
-                // Ambiguous or unreadable records refuse the resume instead of guessing.
-                let guardSession = remembered?.session ?? String(agent.session.id);
-                if (root === undefined && target !== undefined && guardWorkspace !== undefined) {
+                // The durable record is the authority: this session's own record first, then
+                // the sender's active reservation, and only then another session's record
+                // for the same handle (ambiguous or unreadable records refuse the resume).
+                let guardSession = String(agent.session.id);
+                if (target !== undefined && guardWorkspace !== undefined) {
                     const storeRoot = await laneRootStoreRoot(guardWorkspace);
-                    // A parent resumes its own child first; any other agent of the tree reads
-                    // the record's owner, so both name one settled root.
                     const own = await retiredRootOf(storeRoot, target, guardSession);
                     if (own.status === 'root') {
                         root = own.root;
                     }
                     else if (own.status === 'unreadable') {
                         unreadable = true;
+                    }
+                    else if ((await laneRootOfChild(storeRoot, target, guardSession)) !== undefined) {
+                        return await next();
                     }
                     else {
                         const lookup = await retiredRootOfChild(storeRoot, target);

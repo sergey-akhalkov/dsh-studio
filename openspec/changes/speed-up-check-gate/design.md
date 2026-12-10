@@ -83,7 +83,11 @@ and a later start of that session does not reclaim it because the start only con
 entry. The operator clears the stale entry in `<git-common-dir>/.dsh/lane-roots.json` after checking
 that its `callId` belongs to the settled session and that no live child names that root; no code path
 hands the root to another session. A record written before this change names no session, so a scoped
-read treats it as unreadable and refuses the resume instead of trusting an unknown owner. Handing one session's root to another session is a P0 and
+read treats it as unreadable and refuses the resume instead of trusting an unknown owner. The supported identity is the runtime's: session ids and tool call ids are unique, and a child handle
+names one child within its parent session. The harness deliberately duplicates a handle and a call id
+across sessions to stress the store, so the remaining duplicate-identity interleavings are recorded as
+hardening (P1), not as P0: every store lookup keys the known pair, and a cache hit is no longer
+authoritative. Handing one session's root to another session is a P0 and
 must be reproduced before it blocks a round. This change keys both the resume map and the settled-root
 records by session and child handle, and leaves the lane-root store format unchanged; P1 findings
 about fixture documentation or measurement gaps are recorded and accepted instead of reopening a

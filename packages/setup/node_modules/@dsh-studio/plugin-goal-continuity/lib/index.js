@@ -8450,21 +8450,21 @@ function installLaneRootGuard(ctx, stateFor) {
                     const remembered = target === undefined ? undefined : state.retiredLaneRoots.get(target);
                     let root = remembered;
                     let unreadable = false;
-                    // The record belongs to the session that owns the addressed child, not to
-                    // the sender: another agent of the tree may send the message.
-                    // The durable record names its owner, so the parent and any other agent of
-                    // the tree resolve the same settled root instead of the sender's session.
+                    // This session's own record first, then its live reservation, and only then
+                    // another session's record for the same handle: the durable data proves the
+                    // owner, and ambiguous or unreadable records refuse the resume.
                     let guardSession = String(agent.session.id);
                     if (root === undefined && target !== undefined && guardWorkspace !== undefined) {
                         const storeRoot = await laneRootStoreRoot(guardWorkspace);
-                        // A parent resumes its own child first; any other agent of the tree reads
-                        // the record's owner, so both name one settled root.
                         const own = await retiredRootOf(storeRoot, target, guardSession);
                         if (own.status === 'root') {
                             root = own.root;
                         }
                         else if (own.status === 'unreadable') {
                             unreadable = true;
+                        }
+                        else if ((await laneRootOfChild(storeRoot, target, guardSession)) !== undefined) {
+                            return next();
                         }
                         else {
                             const lookup = await retiredRootOfChild(storeRoot, target);
@@ -8624,7 +8624,7 @@ function installLaneRootGuard(ctx, stateFor) {
             // The call id identifies the start; a neighbour's failed send must not release
             // a child that a different session already bound.
             const started = [...state.laneRootChildren].some(([, reserved]) => reserved.callId === callId);
-            if (!started) {
+            if (pending !== undefined && !started) {
                 void releaseLaneRoot(workspaceFor(ctx, exec.agent), callId, String(exec.agent.session.id), pending?.store).catch(() => undefined);
             }
             for (const [key, resumed] of [...pendingLaneResumes]) {
