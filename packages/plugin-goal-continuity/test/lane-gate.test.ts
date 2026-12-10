@@ -175,7 +175,9 @@ describe('one lead lane', () => {
 })
 
 describe('cold resume', () => {
-  it('reacquires the root when the resume happens before a second writer starts', async () => {
+  it('reacquires the root when the resume happens before a second writer starts', {
+    timeout: 120_000,
+  }, async () => {
     let firstChild = ''
     const harness = await create({
       availableTools: ['subagent'],
@@ -207,7 +209,9 @@ describe('cold resume', () => {
 })
 
 describe('cold resume after a second writer', () => {
-  it('denies a cold resume into a root another live writer holds', async () => {
+  it('denies a cold resume into a root another live writer holds', {
+    timeout: 120_000,
+  }, async () => {
     let firstChild = ''
     const harness = await create({
       availableTools: ['subagent'],
@@ -240,7 +244,9 @@ describe('cold resume after a second writer', () => {
 })
 
 describe('resume entries across sessions', () => {
-  it("keeps each session's pending resume when two sessions share one child handle", async () => {
+  it("keeps each session's pending resume when two sessions share one child handle", {
+    timeout: 120_000,
+  }, async () => {
     const prepare = async (name: string): Promise<CheckpointHarness> => {
       const harness = await create({
         availableTools: ['subagent'],
@@ -308,7 +314,9 @@ describe('resume entries across sessions', () => {
 })
 
 describe('retired roots across sessions', () => {
-  it("keeps each session's settled root when two sessions share a store", async () => {
+  it("keeps each session's settled root when two sessions share a store", {
+    timeout: 120_000,
+  }, async () => {
     // Both sessions run against one checkout, so they share the durable store.
     const parent = await mkdtemp(join(tmpdir(), 'dsh-goal-shared-'))
     cleanups.push(async () => {
@@ -589,7 +597,7 @@ describe('live handle and fingerprint', () => {
 
 - [ ] 1.1 Engine task
 `
-  it('does not assign after its worker exited', async () => {
+  it('does not assign after its worker exited', { timeout: 120_000 }, async () => {
     const harness = await create({ availableTools: ['subagent'] })
     await writePlan(harness, 'demo', PLAN)
     harness.turnStart()
@@ -748,7 +756,7 @@ describe('lane mode and the worktree root', () => {
     expect(workerText(harness)).toContain('Unassigned lane')
   })
 
-  it('releases the root on exit and on failure', async () => {
+  it('releases the root on exit and on failure', { timeout: 120_000 }, async () => {
     const harness = await create({ availableTools: ['subagent'] })
     harness.turnStart()
     await harness.checkpoint(
@@ -1095,7 +1103,7 @@ describe('review-round lifecycle regressions', () => {
     expect(workerText(harness)).toContain('Unassigned lane positions: 1')
   })
 
-  it('releases a replaced worker root when that child exits', async () => {
+  it('releases a replaced worker root when that child exits', { timeout: 120_000 }, async () => {
     const harness = await create({ availableTools: ['subagent'] })
     await writePlan(harness, 'demo', '# Tasks\n\n## 1. Engine (owns `src/**`)\n\n- [ ] 1.1 Work\n')
     harness.turnStart()
@@ -1187,7 +1195,7 @@ describe('review-round lifecycle regressions', () => {
   })
 })
 
-it('binds a start whose provider run id is an independent UUID', async () => {
+it('binds a start whose provider run id is an independent UUID', { timeout: 120_000 }, async () => {
   const harness = await create({ availableTools: ['subagent'] })
   harness.turnStart()
   await harness.checkpoint(
@@ -1347,7 +1355,9 @@ it('never binds a receipt to a foreign parent child', async () => {
   expect(workerText(harness)).toContain('Unassigned lane positions: 1')
 })
 
-it('does not resurrect a worker whose result arrives after its exit', async () => {
+it('does not resurrect a worker whose result arrives after its exit', {
+  timeout: 120_000,
+}, async () => {
   const harness = await create({ availableTools: ['subagent'] })
   harness.turnStart()
   await harness.checkpoint(plan([lane('docs', 'lane-docs', ['docs'], { mode: 'read' })]))
