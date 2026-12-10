@@ -291,6 +291,18 @@
     autoRemove: managed
     minIdleMinutes: 15
 
+# The workspace coordinator: one pinned root Session per workspace generation
+# decides escalated coordination questions from a durable board. A
+# configuration patch replaces the whole object, so every threshold is restated.
+- id: dsh-studio-coordinator
+  config:
+    quietPressurePercent: 60
+    immediatePressurePercent: 85
+    quietTurns: 40
+    idleMinutes: 120
+    consecutiveFailures: 2
+    answerMinutes: 30
+
 # The retired gates are switched off only for the setup bundle; standalone
 # plugin installs keep their legacy enforcement. The notice-only `periodic`
 # switch keeps the bounded mid-turn request under the workflows close gate.

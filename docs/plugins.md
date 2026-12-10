@@ -481,6 +481,71 @@ once, and runs nothing. The row `dsh-studio-goal-continuity` and the accepted re
 attributes the checkpoint request through the `goal-continuity` source kind and the tool call through
 a `tool: work_checkpoint` match.
 
+## Session coordinator
+
+[`packages/plugin-coordinator`](../packages/plugin-coordinator) is a Host and Client bundle mounted as
+row `dsh-studio-coordinator`. It gives live root Sessions that share one workspace a common place to
+settle a coordination question, without asking the user to arbitrate. Everything is local to one Host
+process: Desktop and a separately running web daemon each coordinate only the Sessions they can see.
+
+**Escalation.** A live root calls the `coordinator` tool with `action: "escalate"`, the question, and
+an optional disputed resource, then keeps working; the tool result names the coordinator Session and
+the topic and the outcome arrives later as a coordination notice. The plugin resolves the workspace
+from the caller's working directory and counts live parentless roots in that workspace and Host,
+excluding every manager Session. A lone root gets `no peers` and the plugin creates no manager and no
+topic. A subagent, or any caller whose root is not itself, is declined with a pointer to its root.
+Sessions in another workspace or another Host never count as peers, produce a notice, or share the
+lease table.
+
+**Lifecycle.** The first eligible escalation creates one ordinary, parentless root Session with
+`ctx.agents.create`, titled `Coordinator · <workspace> · #N`, pins it, and records it as the current
+manager. Later escalations reuse a live manager or resume it with `ctx.agents.resume`. A manager the
+user archived is excluded and a successor with the next number takes over. Manager selection is
+serialized per workspace, so two simultaneous first escalations settle on one coordinator.
+
+A quiet point is zero open topics. When a manager reaches the quiet pressure, turn, or idle threshold,
+or when none of its coordinated roots is live (generation turnover), rotation waits for the board to
+close its open topics; when the board already has none, it turns over immediately. The hard pressure
+threshold and the consecutive-failure threshold rotate immediately, including with topics open. The
+successor is a fresh pinned root with the next number that reads the durable board, including open
+topics, decisions, and lease holders; the predecessor's transcript is not copied. Retirement leaves
+the predecessor readable, does not archive it, and a retired manager can no longer publish an outcome.
+
+**Autonomous decisions.** The coordinator's scoped prompt carries the board on every model step and
+tells it to decide and publish without asking the user. Its scoped `tools.guard` denies
+`ask_user_question` for that agent only. The coordinator publishes with
+`action: "decide"`, the `topicId`, an optional `holder`, and a short `outcome`; the plugin records the
+decision, applies the lease outcome, closes the topic, and only then notifies the participating roots.
+A message the user types into the coordinator's own chat is an ordinary user message and an external
+constraint; the coordinator continues without requesting a reply. A late or repeated decision cannot
+replace a recorded outcome.
+
+**Authority.** Decisions are advisory except for the plugin's own lease table. A coordination decision
+never authorizes a destructive action: approval stays with the acting Session's ordinary approval
+path, and the outcome notice says so.
+
+**Fallback.** At 30 minutes unanswered, or as soon as the manager is unavailable (it cannot resume) or
+fails twice consecutively, the plugin settles the topic itself without waiting for the user. The
+current holder keeps the resource or the resource stays unassigned on a tie, write scope cannot
+expand, the reason is recorded once, and the affected roots receive the same notice the coordinator
+would have sent; a late answer is refused. An unanswered topic uses its original opening time, so a
+Host restart applies an already-due deadline. The board lives in the `dsh-studio-coordinator` storage
+domain with manager, topic, message, decision, and claim records; a restart reconstructs it before
+the first selection or deadline evaluation.
+
+**Sidebar mark.** An idle current coordinator's row shows one 14 px users-outline icon in the shell's
+existing 16 px leading cell, in `var(--dsw-alias-label-tertiary)`, with the accessible name and tooltip
+`Coordinator session`. The mark has no background, badge, or title prefix; the shell's stock running
+spinner replaces the whole leading seat while the Session works, and an ordinary Session with a
+similar title keeps its own state dot. The Client learns the identity by batching row Session IDs to the
+read route `/api/coordinator/sessions` and matching the returned IDs, never by parsing titles.
+
+**Configuration.** The setup row ships `quietPressurePercent: 60`, `immediatePressurePercent: 85`,
+`quietTurns: 40`, `idleMinutes: 120`, `consecutiveFailures: 2`, and `answerMinutes: 30`. These are the
+owner defaults in `packages/setup/defaults.yml`; a profile patch replaces the whole object, so it must
+restate every value it wants to keep. Disabling the row restores stock behavior and keeps existing
+coordinator chats and board records readable.
+
 ## Session notifications
 
 [`packages/plugin-notifications`](../packages/plugin-notifications) is a client-only bundle mounted as
