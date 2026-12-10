@@ -3,11 +3,7 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import {
-  forgetRetiredRoot,
-  rememberRetiredRoot,
-  retiredRootOf,
-} from '../src/host/retired-roots.ts'
+import { forgetRetiredRoot, rememberRetiredRoot, retiredRootOf } from '../src/host/retired-roots.ts'
 
 const LEGACY_DIR = join('.dsh', 'workflows', 'retired-lane-roots')
 const cleanups: Array<() => Promise<void>> = []
@@ -40,7 +36,9 @@ describe('settled-root records', () => {
     })
 
     await forgetRetiredRoot(workspace, 'child-shared', 'session-a')
-    expect(await retiredRootOf(workspace, 'child-shared', 'session-a')).toEqual({ status: 'missing' })
+    expect(await retiredRootOf(workspace, 'child-shared', 'session-a')).toEqual({
+      status: 'missing',
+    })
     expect(await retiredRootOf(workspace, 'child-shared', 'session-b')).toEqual({
       status: 'root',
       root: 'tree-b',
