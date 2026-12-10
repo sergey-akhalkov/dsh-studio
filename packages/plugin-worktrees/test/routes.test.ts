@@ -231,6 +231,7 @@ interface HostForOptions {
     depth: 'display' | 'full',
     expected?: { readonly commonDir: string; readonly commonId?: string },
     previousPaths?: readonly string[],
+    walkCurrent?: () => boolean,
   ) => Promise<RepositoryFacts>
   readonly readIdentity?: (
     workspace: string,
@@ -5006,7 +5007,7 @@ describe('cached inventory and focused reads', { timeout: 240_000 }, () => {
         }),
     })
     const routes = createWorktreeRoutes(host.routes)
-    let freshLaneBytes: number | undefined
+    let freshLaneBytes: number | null | undefined
     let held = false
     const hold = async (path: string): Promise<void> => {
       if (held || !samePathList([path], lane)) return
@@ -5184,6 +5185,367 @@ describe('cached inventory and focused reads', { timeout: 240_000 }, () => {
       }
     },
   )
+
+  it('aborts an active deep walk when an id check records a tree before its listing', async () => {
+    const container = await mkdtemp(join(tmpdir(), 'worktrees-deep-abort-'))
+    temporary.push(container)
+    const root = join(container, 'repo')
+    await initRepo(root)
+    const nested = join(root, 'nested')
+    await mkdir(nested, { recursive: true })
+    await writeFile(join(nested, 'payload.bin'), 'x'.repeat(156_571), 'utf8')
+    const fake: CheckoutEntry = {
+      path: nested,
+      head: 'a'.repeat(40),
+      branch: 'lane-deep-abort',
+      detached: false,
+      bare: false,
+    }
+    const { commonDir, commonId } = await resolveRepositoryIdentity(root)
+    const expected = { commonDir, ...(commonId === undefined ? {} : { commonId }) }
+    let instant = Date.now()
+    let idCheck = false
+    let holdNext = false
+    let held = false
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const host = hostFor({ root }, CONFIG, {
+      now: () => instant,
+      readIdentity: async (workspace, onCheckouts) => {
+        const checkouts = await listCheckouts(workspace)
+        // Only the id request's own check sees the nested tree; the walk's
+        // final listing does not name it.
+        const listed = idCheck && onCheckouts !== undefined ? [...checkouts, fake] : checkouts
+        onCheckouts?.(listed)
+        return resolveRepositoryIdentity(workspace, {}, checkouts)
+      },
+      readRepository: async (workspace, depth, seen, previousPaths, walkCurrent) => {
+        if (depth === 'full' && holdNext && !held) {
+          held = true
+          // The id request lands while this read has fixed its exclusions and
+          // still awaits the listing that decides its walk roots.
+          await gate
+        }
+        return readRepository(workspace, {
+          readDepth: depth,
+          ...(seen === undefined
+            ? {}
+            : {
+                expectCommonDir: seen.commonDir,
+                ...(seen.commonId === undefined ? {} : { expectCommonId: seen.commonId }),
+              }),
+          ...(previousPaths === undefined ? {} : { excludeWalkPaths: previousPaths }),
+          ...(walkCurrent === undefined ? {} : { isWalkCurrent: walkCurrent }),
+        })
+      },
+    })
+    const opensOf = (path: string): number =>
+      vi.mocked(opendir).mock.calls.filter(([opened]) => samePathList([String(opened)], path))
+        .length
+    try {
+      await host.enroll(root)
+      const inventory = async () => host.routes.views.inventory(root, expected)
+      await inventory()
+      while ((await inventory()).cache.state !== 'fresh') {
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      }
+      const overview = await host.routes.views.overview(root)
+      const id = overview.workspaces.find((row) => samePathList([row.primary], root))?.id
+      expect(id).toBeDefined()
+      const beforeDeep = (await inventory()).cache.deepAt
+      instant += 300_000
+      holdNext = true
+      vi.mocked(opendir).mockClear()
+      const stale = inventory()
+      await waitFor(() => held, 'the held deep read')
+      idCheck = true
+      expect(await host.routes.views.workspaceById(id as string)).toBeDefined()
+      idCheck = false
+      release()
+      await stale
+      for (;;) {
+        const polled = await inventory()
+        if (polled.cache.state === 'fresh' && polled.cache.deepAt !== beforeDeep) break
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      }
+      const settled = await inventory()
+      const parent = settled.facts.worktrees.find((row) => samePathList([row.checkout.path], root))
+      // The stale walk never opened the old directory; the repeat excluded it.
+      expect(opensOf(nested)).toBe(0)
+      expect(parent?.deep).toBe(false)
+    } finally {
+      release()
+      host.dispose()
+    }
+  })
+
+  it('keeps a stale deep listing out of the repeat walk and the size walk', async () => {
+    const container = await mkdtemp(join(tmpdir(), 'worktrees-deep-repeat-'))
+    temporary.push(container)
+    const root = join(container, 'repo')
+    await initRepo(root)
+    const nested = join(root, 'nested')
+    const extra = join(root, 'extra')
+    await mkdir(nested, { recursive: true })
+    await mkdir(extra, { recursive: true })
+    await writeFile(join(nested, 'payload.bin'), 'x'.repeat(156_571), 'utf8')
+    await writeFile(join(extra, 'payload.bin'), 'x'.repeat(1_592), 'utf8')
+    const nestedEntry: CheckoutEntry = {
+      path: nested,
+      head: 'a'.repeat(40),
+      branch: 'lane-deep-repeat',
+      detached: false,
+      bare: false,
+    }
+    const extraEntry: CheckoutEntry = {
+      path: extra,
+      head: 'b'.repeat(40),
+      branch: 'lane-deep-extra',
+      detached: false,
+      bare: false,
+    }
+    let instant = Date.now()
+    let phase: 'idle' | 'deep' | 'id' = 'idle'
+    let holdNext = false
+    let held = false
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const host = hostFor({ root }, CONFIG, {
+      now: () => instant,
+      readIdentity: async (workspace, onCheckouts) => {
+        const checkouts = await listCheckouts(workspace)
+        let listed: readonly CheckoutEntry[] = checkouts
+        if (onCheckouts !== undefined) {
+          // The background check alone sees the nested tree; the id request
+          // alone sees the second path that moves the walk bounds.
+          if (phase === 'deep') listed = [...checkouts, nestedEntry]
+          else if (phase === 'id') listed = [...checkouts, extraEntry]
+        }
+        onCheckouts?.(listed)
+        return resolveRepositoryIdentity(workspace, {}, checkouts)
+      },
+      readRepository: async (workspace, depth, seen, previousPaths, walkCurrent) => {
+        if (depth === 'full' && holdNext && !held) {
+          held = true
+          await gate
+        }
+        return readRepository(workspace, {
+          readDepth: depth,
+          ...(seen === undefined
+            ? {}
+            : {
+                expectCommonDir: seen.commonDir,
+                ...(seen.commonId === undefined ? {} : { expectCommonId: seen.commonId }),
+              }),
+          ...(previousPaths === undefined ? {} : { excludeWalkPaths: previousPaths }),
+          ...(walkCurrent === undefined ? {} : { isWalkCurrent: walkCurrent }),
+        })
+      },
+    })
+    const opensOf = (path: string): number =>
+      vi.mocked(opendir).mock.calls.filter(([opened]) => samePathList([String(opened)], path))
+        .length
+    try {
+      await host.enroll(root)
+      const inventory = async () => host.routes.views.inventory(root)
+      await inventory()
+      while ((await inventory()).cache.state !== 'fresh') {
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      }
+      const overview = await host.routes.views.overview(root)
+      const id = overview.workspaces.find((row) => samePathList([row.primary], root))?.id
+      expect(id).toBeDefined()
+      const beforeDeep = (await inventory()).cache.deepAt
+      instant += 300_000
+      holdNext = true
+      phase = 'deep'
+      vi.mocked(opendir).mockClear()
+      const stale = inventory()
+      await waitFor(() => held, 'the held deep read')
+      phase = 'id'
+      expect(await host.routes.views.workspaceById(id as string)).toBeDefined()
+      phase = 'idle'
+      release()
+      await stale
+      for (;;) {
+        const polled = await inventory()
+        if (polled.cache.state === 'fresh' && polled.cache.deepAt !== beforeDeep) break
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      }
+      const settled = await inventory()
+      const parent = settled.facts.worktrees.find((row) => samePathList([row.checkout.path], root))
+      // The repeat reconciles the first check's listing and never opens a path
+      // it alone named.
+      expect(opensOf(nested)).toBe(0)
+      expect(opensOf(extra)).toBe(0)
+      expect(parent?.deep).toBe(false)
+
+      // The size walk excludes both vanished paths instead of counting the
+      // ordinary directories left at their old paths.
+      const expectedBytes = await measureCheckout({ root, excludeRoots: [nested, extra] })
+      expect(expectedBytes.bytes).not.toBeNull()
+      vi.mocked(opendir).mockClear()
+      const sized = await post(createWorktreeRoutes(host.routes), WORKTREE_SIZES_ROUTE, {
+        session: 's1',
+        rescan: true,
+      })
+      expect(sized.status).toBe(200)
+      const sizes = (await sized.json()) as {
+        sizes: ReadonlyArray<{ readonly path: string; readonly size: { readonly bytes: number } }>
+      }
+      const measured = sizes.sizes.find((entry) => samePathList([entry.path], root))
+      expect(opensOf(nested)).toBe(0)
+      expect(opensOf(extra)).toBe(0)
+      expect(measured?.size.bytes).toBe(expectedBytes.bytes)
+    } finally {
+      release()
+      host.dispose()
+    }
+  })
+
+  it('keeps a request-check path when a later enrollment replaces the recorded listing', async () => {
+    const container = await mkdtemp(join(tmpdir(), 'worktrees-checked-kept-'))
+    temporary.push(container)
+    const root = join(container, 'repo')
+    await initRepo(root)
+    const nested = join(root, 'nested')
+    await mkdir(nested, { recursive: true })
+    await writeFile(join(nested, 'payload.bin'), 'x'.repeat(156_571), 'utf8')
+    const fake: CheckoutEntry = {
+      path: nested,
+      head: 'a'.repeat(40),
+      branch: 'lane-checked-kept',
+      detached: false,
+      bare: false,
+    }
+    let instant = Date.now()
+    let phase: 'idle' | 'seen' | 'refresh' = 'idle'
+    let holdRefresh = false
+    let held = false
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const host = hostFor({ root }, CONFIG, {
+      now: () => instant,
+      readIdentity: async (workspace, onCheckouts) => {
+        const checkouts = await listCheckouts(workspace)
+        // The workspace registration and the id request both see the nested
+        // tree; the refresh's own check lists only the current registration.
+        const listed =
+          phase === 'seen' && onCheckouts !== undefined ? [...checkouts, fake] : checkouts
+        if (phase === 'refresh' && onCheckouts !== undefined && holdRefresh && !held) {
+          held = true
+          await gate
+        }
+        onCheckouts?.(listed)
+        return resolveRepositoryIdentity(workspace, {}, checkouts)
+      },
+      readRepository: async (workspace, depth, seen, previousPaths, walkCurrent) =>
+        readRepository(workspace, {
+          readDepth: depth,
+          ...(seen === undefined
+            ? {}
+            : {
+                expectCommonDir: seen.commonDir,
+                ...(seen.commonId === undefined ? {} : { expectCommonId: seen.commonId }),
+              }),
+          ...(previousPaths === undefined ? {} : { excludeWalkPaths: previousPaths }),
+          ...(walkCurrent === undefined ? {} : { isWalkCurrent: walkCurrent }),
+        }),
+    })
+    const opensOf = (path: string): number =>
+      vi.mocked(opendir).mock.calls.filter(([opened]) => samePathList([String(opened)], path))
+        .length
+    try {
+      await host.enroll(root)
+      await host.routes.views.inventory(root)
+      while ((await host.routes.views.inventory(root)).cache.state !== 'fresh') {
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      }
+      const overview = await host.routes.views.overview(root)
+      const id = overview.workspaces.find((row) => samePathList([row.primary], root))?.id
+      expect(id).toBeDefined()
+      phase = 'seen'
+      await host.enroll(root)
+      // The id request records the path it saw; the enrollment listing already
+      // named it, so only its own record keeps it alive.
+      expect(await host.routes.views.workspaceById(id as string)).toBeDefined()
+      const beforeDeep = (await host.routes.views.inventory(root)).cache.deepAt
+      instant += 300_000
+      phase = 'refresh'
+      holdRefresh = true
+      vi.mocked(opendir).mockClear()
+      const stale = host.routes.views.inventory(root)
+      await waitFor(() => held, 'the held identity check')
+      phase = 'idle'
+      // A repeated enrollment lists the tree no more and replaces knownPaths.
+      await host.enroll(root)
+      release()
+      await stale
+      for (;;) {
+        const polled = await host.routes.views.inventory(root)
+        if (polled.cache.state === 'fresh' && polled.cache.deepAt !== beforeDeep) break
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      }
+      const settled = await host.routes.views.inventory(root)
+      const parent = settled.facts.worktrees.find((row) => samePathList([row.checkout.path], root))
+      expect(opensOf(nested)).toBe(0)
+      expect(parent?.deep).toBe(false)
+    } finally {
+      release()
+      host.dispose()
+    }
+  })
+
+  it('retires a removed root so a queued size walk never opens its old directory', async () => {
+    const { root, lane } = await mergedLane('worktrees-sizes-removed-queued-')
+    const { commonDir } = await resolveRepositoryIdentity(root)
+    const host = hostFor({ root })
+    const routes = createWorktreeRoutes(host.routes)
+    const opensOf = (path: string): number =>
+      vi.mocked(opendir).mock.calls.filter(([opened]) => samePathList([String(opened)], path))
+        .length
+    let held = false
+    let removal: Response | undefined
+    const holdOpenedParent = async (path: string): Promise<void> => {
+      if (held || !samePathList([path], root)) return
+      held = true
+      // The parent walk is paused with the lane still queued; an ordinary
+      // directory then sits at the lane's old path after /remove returned 200.
+      removal = await post(routes, WORKTREE_REMOVE_ROUTE, { session: 's1', path: lane })
+      vi.mocked(opendir).mockClear()
+      await mkdir(lane, { recursive: true })
+      await writeFile(join(lane, 'stray.bin'), 'x'.repeat(7_921), 'utf8')
+    }
+    try {
+      await host.enroll(root)
+      // Settle the display and deep snapshots first, so the only walk the size
+      // request starts is its own: the parent root holds while the lane queues.
+      await host.routes.views.inventory(root)
+      while ((await host.routes.views.inventory(root)).cache.state !== 'fresh') {
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      }
+      opendirHold = holdOpenedParent
+      vi.mocked(opendir).mockClear()
+      const sized = await post(routes, WORKTREE_SIZES_ROUTE, { session: 's1', rescan: true })
+      expect(sized.status).toBe(200)
+      expect(removal?.status).toBe(200)
+      const sizes = (await sized.json()) as {
+        sizes: ReadonlyArray<{ readonly path: string }>
+      }
+      expect(opensOf(lane)).toBe(0)
+      expect(sizes.sizes.some((entry) => samePathList([entry.path], lane))).toBe(false)
+      expect(host.routes.views.cachedSizes(commonDir, [lane]).size).toBe(0)
+    } finally {
+      opendirHold = undefined
+      host.dispose()
+    }
+  })
 })
 
 describe('fixture isolation', () => {
