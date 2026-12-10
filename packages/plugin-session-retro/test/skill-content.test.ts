@@ -57,7 +57,9 @@ describe('session-retro skill content', () => {
     expect(prose).toContain(
       'session_retro_evidence(since: <window.from>, until: <window.to>, processed: <preflight processed>)',
     )
-    expect(prose).toContain("The digest's own `processed` map is not an input")
+    expect(prose).toContain(
+      'The tool returns the bounded digest and, beside it, the `processed` map',
+    )
     expect(prose).toContain('The digest is the only session evidence you receive')
     expect(prose).toContain('Read it once.')
     expect(prose).toContain('Do not search the session corpus yourself')
@@ -65,7 +67,7 @@ describe('session-retro skill content', () => {
     expect(prose).toContain('`complete` and `gaps`')
     expect(prose).toContain('per source (`sessions`, `reviews`, `checkpoints`, `changes`)')
     expect(prose).toContain('only aggregate counts, repository facts, and a synthetic')
-    expect(prose).toContain('never put any blockquote in public content')
+    expect(prose).toContain('The script rejects any paired quotation')
   })
 
   it('requires one synthesis and refuses a finding class as a proposal', () => {
@@ -150,7 +152,7 @@ describe('session-retro skill content', () => {
       'Every public create, comment, label, close, and reopen goes through this script',
     )
     expect(prose).toContain('never call `gh issue create`')
-    expect(prose).toContain("Put the digest's `processed` map in the plan")
+    expect(prose).toContain('Put the `processed` map in the plan')
     expect(prose).toContain(
       'refuses a create whose body lacks a non-empty What, Evidence, Proposed change, Acceptance, or Environment section',
     )

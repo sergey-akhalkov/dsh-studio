@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -8,7 +9,13 @@ import type {
   SessionRecord,
 } from '@deepseek-ai/dsh-session-query'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { collectEvidence, DIGEST_MAX_BYTES, type SessionQuery } from '../src/host/evidence.ts'
+import {
+  collectEvidence,
+  DIGEST_MAX_BYTES,
+  type EvidenceDigest,
+  type SessionQuery,
+  serializeDigest,
+} from '../src/host/evidence.ts'
 
 const SECOND = 1000
 const MINUTE = 60 * SECOND
@@ -66,6 +73,17 @@ function turnEnd(time: number) {
   return event('turn/end', time, { turn: 1, reason: { kind: 'completed' } })
 }
 
+function toolCall(name: string, callId: string, time: number) {
+  return event('tool/call', time, { name, callId, arguments: '{}' })
+}
+
+function toolResult(callId: string | undefined, failed: boolean, time: number) {
+  return event('tool/result', time, {
+    ...(callId === undefined ? {} : { message: { source: { callId } } }),
+    ...(failed ? { error: { name: 'tool-error' } } : {}),
+  })
+}
+
 function record(id: string, cwd: string | undefined, parentSession?: string): SessionRecord {
   return {
     header: {
@@ -109,19 +127,26 @@ class FakeQuery implements SessionQuery {
   private readonly snapshots: ReadonlyMap<string, SessionLogSnapshot>
   private readonly delayMs: number
   private readonly unreadableSnapshots: ReadonlySet<string>
+  private readonly listSessionsFails: boolean
 
   constructor(
     sessions: readonly SessionRecord[],
     snapshots: ReadonlyMap<string, SessionLogSnapshot>,
-    options: { delayMs?: number; unreadableSnapshots?: readonly string[] } = {},
+    options: {
+      delayMs?: number
+      unreadableSnapshots?: readonly string[]
+      listSessionsFails?: boolean
+    } = {},
   ) {
     this.sessions = sessions
     this.snapshots = snapshots
     this.delayMs = options.delayMs ?? 0
     this.unreadableSnapshots = new Set(options.unreadableSnapshots ?? [])
+    this.listSessionsFails = options.listSessionsFails ?? false
   }
 
   async listSessions(): Promise<SessionRecord[]> {
+    if (this.listSessionsFails) throw new Error('corpus unreadable')
     return [...this.sessions]
   }
 
@@ -155,13 +180,30 @@ class FakeQuery implements SessionQuery {
 
 function queryOf(
   entries: Array<{ record: SessionRecord; snapshot: SessionLogSnapshot }>,
-  options: { delayMs?: number; unreadableSnapshots?: readonly string[] } = {},
+  options: {
+    delayMs?: number
+    unreadableSnapshots?: readonly string[]
+    listSessionsFails?: boolean
+  } = {},
 ): FakeQuery {
   return new FakeQuery(
     entries.map((entry) => entry.record),
     new Map(entries.map((entry) => [String(entry.record.header.id), entry.snapshot])),
     options,
   )
+}
+
+/** The workflows engine's task id: sha256 of the normalized numbered task text. */
+function taskIdOf(text: string): string {
+  return createHash('sha256').update(text.replace(/\s+/gu, ' ').trim()).digest('hex').slice(0, 16)
+}
+
+/** The bounded digest from one collection; the processed map is tested separately. */
+async function digestOf(
+  query: SessionQuery,
+  options: Parameters<typeof collectEvidence>[1],
+): Promise<EvidenceDigest> {
+  return (await collectEvidence(query, options)).digest
 }
 
 describe('session retrospective window selection', () => {
@@ -177,7 +219,7 @@ describe('session retrospective window selection', () => {
         ]),
       },
     ])
-    const digest = await collectEvidence(query, { repoRoot: root, until: CUTOFF })
+    const digest = await digestOf(query, { repoRoot: root, until: CUTOFF })
 
     expect(digest.window).toEqual({
       from: null,
@@ -202,6 +244,24 @@ describe('session retrospective window selection', () => {
     expect(digest.gaps).toEqual([])
   })
 
+  it('returns only the event positions this window examined', async () => {
+    const root = await tempRepo()
+    const evidence = await collectEvidence(
+      queryOf([
+        {
+          record: record('root', root),
+          snapshot: snapshot('root', [
+            turnStart(CUTOFF - 2 * HOUR),
+            userMessage('owner', CUTOFF - 2 * HOUR),
+            turnEnd(CUTOFF - 1 * HOUR),
+          ]),
+        },
+      ]),
+      { repoRoot: root, until: CUTOFF, processed: { stale: 9 } },
+    )
+    expect(evidence.processed).toEqual({ root: 3 })
+  })
+
   it('excludes a session exactly at the cutoff and includes it in the next window', async () => {
     const root = await tempRepo()
     const entries = [
@@ -221,11 +281,11 @@ describe('session retrospective window selection', () => {
         ]),
       },
     ]
-    const first = await collectEvidence(queryOf(entries), { repoRoot: root, until: CUTOFF })
+    const first = await digestOf(queryOf(entries), { repoRoot: root, until: CUTOFF })
     expect(first.sessions.excludedTooRecent).toBe(1)
     expect(first.sessions.eligible).toBe(1)
 
-    const second = await collectEvidence(queryOf(entries), {
+    const second = await digestOf(queryOf(entries), {
       repoRoot: root,
       since: CUTOFF,
       until: CUTOFF + 7 * DAY,
@@ -269,7 +329,7 @@ describe('session retrospective window selection', () => {
         ]),
       },
     ])
-    const digest = await collectEvidence(query, { repoRoot: root, until: CUTOFF })
+    const digest = await digestOf(query, { repoRoot: root, until: CUTOFF })
 
     expect(digest.ownerFeedback.map((entry) => entry.text).sort()).toEqual(['child', 'root'])
     expect(digest.sessions).toMatchObject({
@@ -285,7 +345,7 @@ describe('session retrospective window selection', () => {
 
   it('inherits a missing cwd from the parent but never overrides an explicit foreign cwd', async () => {
     const root = await tempRepo()
-    const digest = await collectEvidence(
+    const digest = await digestOf(
       queryOf([
         { record: record('root', root), snapshot: snapshot('root', [turnEnd(CUTOFF - 1 * HOUR)]) },
         {
@@ -320,13 +380,14 @@ describe('session retrospective window selection', () => {
       userMessage('RESUMED NEW TEXT', CUTOFF - 2 * HOUR),
       turnEnd(CUTOFF - 1 * HOUR),
     ])
-    const digest = await collectEvidence(
+    const evidence = await collectEvidence(
       queryOf([
         { record: record('seeded', root), snapshot: inherited },
         { record: record('resumed', root), snapshot: processed },
       ]),
       { repoRoot: root, until: CUTOFF, processed: { resumed: 2 } },
     )
+    const digest = evidence.digest
 
     const texts = digest.ownerFeedback.map((entry) => entry.text)
     expect(texts).toContain('NEW OWN TEXT')
@@ -335,12 +396,14 @@ describe('session retrospective window selection', () => {
     expect(texts).not.toContain('OLD PROCESSED TEXT')
     expect(digest.sessions.inheritedEventsSkipped).toBe(2)
     expect(digest.sessions.processedEventsSkipped).toBe(2)
-    expect(digest.processed.seeded).toBeGreaterThan(0)
+    expect(evidence.processed.seeded).toBeGreaterThan(0)
+    // The processed map is returned beside the bounded digest, not inside it.
+    expect(JSON.stringify(digest)).not.toContain('"processed"')
   })
 
   it('keeps direct owner text and counts injected messages without quoting them', async () => {
     const root = await tempRepo()
-    const digest = await collectEvidence(
+    const digest = await digestOf(
       queryOf([
         {
           record: record('root', root),
@@ -356,6 +419,73 @@ describe('session retrospective window selection', () => {
     expect(digest.ownerFeedback.map((entry) => entry.text)).toEqual(['owner words'])
     expect(digest.injectedMessages).toBe(1)
     expect(JSON.stringify(digest)).not.toContain('injected notice')
+  })
+
+  it('checks the last own turn after the inherited prefix', async () => {
+    const root = await tempRepo()
+    const digest = await digestOf(
+      queryOf([
+        {
+          record: record('settled', root, 'parent'),
+          snapshot: snapshot(
+            'settled',
+            [
+              turnStart(CUTOFF - 5 * HOUR),
+              turnEnd(CUTOFF - 4 * HOUR),
+              turnStart(CUTOFF - 3 * HOUR),
+              userMessage('own settled text', CUTOFF - 3 * HOUR),
+              turnEnd(CUTOFF - 2 * HOUR),
+            ],
+            3,
+          ),
+        },
+        {
+          record: record('open', root, 'parent'),
+          snapshot: snapshot(
+            'open',
+            [
+              turnStart(CUTOFF - 5 * HOUR),
+              turnEnd(CUTOFF - 4 * HOUR),
+              userMessage('own open text', CUTOFF - 3 * HOUR),
+              turnStart(CUTOFF - 3 * HOUR),
+            ],
+            2,
+          ),
+        },
+      ]),
+      { repoRoot: root, until: CUTOFF },
+    )
+    expect(digest.ownerFeedback.map((entry) => entry.text)).toEqual(['own settled text'])
+    expect(digest.sessions.excludedOpenTurn).toBe(1)
+    expect(digest.sessions.eligible).toBe(1)
+  })
+
+  it('links tool failures by call id and keeps a bounded per-tool summary', async () => {
+    const root = await tempRepo()
+    const events = [
+      toolCall('edit', 'call-1', CUTOFF - 9 * HOUR),
+      toolResult('call-1', true, CUTOFF - 8 * HOUR),
+      toolCall('edit', 'call-2', CUTOFF - 8 * HOUR),
+      toolResult('call-2', true, CUTOFF - 7 * HOUR),
+      toolCall('read', 'call-3', CUTOFF - 7 * HOUR),
+      toolResult('call-3', false, CUTOFF - 6 * HOUR),
+      toolResult('call-lost', true, CUTOFF - 5 * HOUR),
+      turnEnd(CUTOFF - 1 * HOUR),
+    ]
+    for (let index = 0; index < 10; index += 1) {
+      events.push(
+        toolCall(`tool-${String(index)}`, `bounded-${String(index)}`, CUTOFF - 4 * HOUR),
+        toolResult(`bounded-${String(index)}`, true, CUTOFF - 4 * HOUR),
+      )
+    }
+    const digest = await digestOf(
+      queryOf([{ record: record('root', root), snapshot: snapshot('root', events) }]),
+      { repoRoot: root, until: CUTOFF },
+    )
+    expect(digest.toolErrors.total).toBe(13)
+    expect(digest.toolErrors.unattributed).toBe(1)
+    expect(digest.toolErrors.byTool).toHaveLength(8)
+    expect(digest.toolErrors.byTool[0]).toEqual({ tool: 'edit', count: 2 })
   })
 })
 
@@ -392,7 +522,7 @@ describe('session retrospective record joins', () => {
     await writeRepoFile(
       root,
       'openspec/changes/change-a/tasks.md',
-      '# Tasks\n\n- [x] 1. Edit `scripts/x.ts`\n- [x] 2. Add `packages/y/src/index.ts`\n- [ ] 3. Later\n',
+      '# Tasks\n\n- [x] 1.1 Edit `scripts/x.ts`\n- [x] 1.2 Add `packages/y/src/index.ts`\n- [ ] 2.1 Later\n',
     )
     const finding = review({
       verdict: 'FINDINGS',
@@ -412,6 +542,8 @@ describe('session retrospective record joins', () => {
       root,
       '.dsh/work-checkpoints/0123456789abcdef/1.json',
       `${JSON.stringify({
+        session: 'root',
+        time: PARSE_TIME,
         outcome: 'continue',
         turn: 1,
         lanes: [],
@@ -435,14 +567,24 @@ describe('session retrospective record joins', () => {
         ]),
       },
     ])
-    const digest = await collectEvidence(query, { repoRoot: root, until: CUTOFF })
+    const digest = await digestOf(query, { repoRoot: root, until: CUTOFF })
 
     // The committed and local copies share the same identity, so the class counts once.
     expect(digest.findings).toEqual([
-      { class: 'missing-test', count: 1, example: 'No test for the retry path' },
+      {
+        class: 'missing-test',
+        count: 1,
+        examples: [{ title: 'No test for the retry path', evidence: 'e', fix: 'f' }],
+      },
     ])
     expect(digest.checkpoints).toEqual([
-      { outcome: 'continue', turn: 1, bottleneck: 'lead_action', remedy: 'scripts/x.ts' },
+      {
+        session: 's1',
+        outcome: 'continue',
+        turn: 1,
+        bottleneck: 'lead_action',
+        remedy: 'scripts/x.ts',
+      },
     ])
     const active = digest.changes.find((change) => change.name === 'change-a')
     expect(active).toMatchObject({
@@ -460,7 +602,7 @@ describe('session retrospective record joins', () => {
     expect(digest.coverage.find((source) => source.source === 'reviews')?.missing).toBe(2)
 
     // Deterministic ordering: a second collection returns the same digest.
-    const again = await collectEvidence(
+    const again = await digestOf(
       queryOf([
         {
           record: record('root', root),
@@ -475,17 +617,21 @@ describe('session retrospective record joins', () => {
     expect(again).toEqual(digest)
   })
 
-  it('establishes complete coverage when every checked task has a PASS record', async () => {
+  it('establishes complete coverage when every checked task id has a PASS record', async () => {
     const root = await tempRepo()
     await writeRepoFile(root, 'openspec/changes/change-a/proposal.md', '# Proposal\n')
     await writeRepoFile(
       root,
       'openspec/changes/change-a/tasks.md',
-      '# Tasks\n\n- [x] 1. Add a test\n',
+      '# Tasks\n\n- [x] 1.1 Add a test\n',
     )
-    await writeRepoFile(root, 'openspec/changes/change-a/reviews/t1.json', review({}))
+    await writeRepoFile(
+      root,
+      'openspec/changes/change-a/reviews/pass.json',
+      review({ taskId: taskIdOf('Add a test') }),
+    )
 
-    const digest = await collectEvidence(queryOf([]), { repoRoot: root, until: CUTOFF })
+    const digest = await digestOf(queryOf([]), { repoRoot: root, until: CUTOFF })
     expect(digest.complete).toBe(true)
     expect(digest.gaps).toEqual([])
     expect(digest.changes.find((change) => change.name === 'change-a')).toMatchObject({
@@ -493,6 +639,32 @@ describe('session retrospective record joins', () => {
       reviewRecords: 1,
       missingReviewRecords: 0,
     })
+  })
+
+  it('does not let a PASS count that matches the checked-task count hide different task ids', async () => {
+    const root = await tempRepo()
+    await writeRepoFile(root, 'openspec/changes/change-a/proposal.md', '# Proposal\n')
+    await writeRepoFile(
+      root,
+      'openspec/changes/change-a/tasks.md',
+      '# Tasks\n\n- [x] 1.1 Add a test\n',
+    )
+    // The record passes a task that is not in the current tasks.md; a count
+    // comparison would accept it, the id comparison does not.
+    await writeRepoFile(
+      root,
+      'openspec/changes/change-a/reviews/stale.json',
+      review({ taskId: taskIdOf('An older edited task') }),
+    )
+
+    const digest = await digestOf(queryOf([]), { repoRoot: root, until: CUTOFF })
+    expect(digest.complete).toBe(false)
+    expect(digest.changes.find((change) => change.name === 'change-a')).toMatchObject({
+      checkedTasks: 1,
+      reviewRecords: 0,
+      missingReviewRecords: 1,
+    })
+    expect(digest.gaps.join(' ')).toContain('checked task(s) have no readable review record')
   })
 
   it('reports unreadable sources as explicit coverage gaps', async () => {
@@ -504,12 +676,123 @@ describe('session retrospective record joins', () => {
       '{"outcome":"bogus"}',
     )
 
-    const digest = await collectEvidence(queryOf([]), { repoRoot: root, until: CUTOFF })
+    const digest = await digestOf(queryOf([]), { repoRoot: root, until: CUTOFF })
     expect(digest.complete).toBe(false)
     expect(digest.coverage.find((source) => source.source === 'reviews')?.unreadable).toBe(1)
     expect(digest.coverage.find((source) => source.source === 'checkpoints')?.unreadable).toBe(1)
     expect(digest.gaps.join(' ')).toContain('review record(s) unreadable')
     expect(digest.gaps.join(' ')).toContain('checkpoint record(s) unreadable')
+  })
+
+  it('keeps reading the file sources when the session corpus cannot be listed', async () => {
+    const root = await tempRepo()
+    await writeRepoFile(root, 'openspec/changes/change-a/proposal.md', '# Proposal\n')
+    await writeRepoFile(root, 'openspec/changes/change-a/tasks.md', '# Tasks\n\n- [ ] 1.1 Later\n')
+    await writeRepoFile(
+      root,
+      'openspec/changes/change-a/reviews/fresh.json',
+      review({
+        verdict: 'FINDINGS',
+        findings: [{ class: 'missing-test', title: 'Still counted' }],
+      }),
+    )
+
+    const digest = await digestOf(queryOf([], { listSessionsFails: true }), {
+      repoRoot: root,
+      until: CUTOFF,
+    })
+    expect(digest.findings.map((finding) => finding.class)).toEqual(['missing-test'])
+    expect(digest.changes.map((change) => change.name)).toEqual(['change-a'])
+    expect(digest.complete).toBe(false)
+    expect(digest.gaps.join(' ')).toContain('session corpus is unreadable')
+    expect(digest.sessions.unreadable).toBe(1)
+    expect(digest.coverage.find((source) => source.source === 'sessions')).toMatchObject({
+      examined: 0,
+      empty: false,
+      unreadable: 1,
+    })
+  })
+
+  it('binds a checkpoint to a session, turn, and window and counts unbound records', async () => {
+    const root = await tempRepo()
+    const checkpoint = (fields: Record<string, unknown>): string =>
+      `${JSON.stringify({
+        outcome: 'continue',
+        turn: 2,
+        next: 'n',
+        bottleneck: { action: 'lead_action', targets: ['scripts/x.ts'] },
+        ...fields,
+      })}\n`
+    const since = CUTOFF - DAY
+    await writeRepoFile(
+      root,
+      '.dsh/work-checkpoints/bound/1.json',
+      checkpoint({ session: 'root', time: '2026-12-07T10:00:00.000Z' }),
+    )
+    // No session, an unread session, and a time before the window cannot bind.
+    await writeRepoFile(root, '.dsh/work-checkpoints/no-session/1.json', checkpoint({}))
+    await writeRepoFile(
+      root,
+      '.dsh/work-checkpoints/other-session/1.json',
+      checkpoint({ session: 'elsewhere', time: PARSE_TIME }),
+    )
+    await writeRepoFile(
+      root,
+      '.dsh/work-checkpoints/old/1.json',
+      checkpoint({ session: 'root', time: '2026-11-01T00:00:00.000Z' }),
+    )
+
+    const digest = await digestOf(
+      queryOf([
+        {
+          record: record('root', root),
+          snapshot: snapshot('root', [turnEnd(CUTOFF - 1 * HOUR)]),
+        },
+      ]),
+      { repoRoot: root, since, until: CUTOFF },
+    )
+    expect(digest.checkpoints).toEqual([
+      {
+        session: 's1',
+        outcome: 'continue',
+        turn: 2,
+        bottleneck: 'lead_action',
+        remedy: 'scripts/x.ts',
+      },
+    ])
+    expect(digest.coverage.find((source) => source.source === 'checkpoints')).toMatchObject({
+      examined: 4,
+      unbound: 3,
+      unreadable: 0,
+      empty: false,
+    })
+  })
+
+  it('keeps bounded distinct finding examples with their evidence and fix', async () => {
+    const root = await tempRepo()
+    await writeRepoFile(
+      root,
+      'openspec/changes/change-a/reviews/examples.json',
+      review({
+        verdict: 'FINDINGS',
+        findings: [
+          { class: 'missing-test', title: 'A', evidence: 'EA', fix: 'FA' },
+          { class: 'missing-test', title: 'B', evidence: 'EB', fix: 'FB' },
+          { class: 'missing-test', title: 'A', evidence: 'EA', fix: 'FA' },
+          { class: 'missing-test', title: 'C', evidence: 'EC', fix: 'FC' },
+          { class: 'missing-test', title: 'D', evidence: 'ED', fix: 'FD' },
+        ],
+      }),
+    )
+
+    const digest = await digestOf(queryOf([]), { repoRoot: root, until: CUTOFF })
+    const finding = digest.findings[0]
+    expect(finding?.count).toBe(5)
+    expect(finding?.examples).toEqual([
+      { title: 'A', evidence: 'EA', fix: 'FA' },
+      { title: 'B', evidence: 'EB', fix: 'FB' },
+      { title: 'C', evidence: 'EC', fix: 'FC' },
+    ])
   })
 })
 
@@ -524,7 +807,7 @@ describe('session retrospective bounds', () => {
       ]),
     }))
     const query = queryOf(entries, { delayMs: 2 })
-    const digest = await collectEvidence(query, { repoRoot: root, until: CUTOFF })
+    const digest = await digestOf(query, { repoRoot: root, until: CUTOFF })
     expect(query.snapshotReads).toHaveLength(40)
     expect(query.maxConcurrentReads).toBe(2)
     expect(digest.sessions.read).toBe(40)
@@ -542,24 +825,66 @@ describe('session retrospective bounds', () => {
         ),
       ),
     }))
-    const digest = await collectEvidence(queryOf(entries), { repoRoot: root, until: CUTOFF })
-    const bytes = Buffer.byteLength(JSON.stringify(digest), 'utf8')
-    expect(bytes).toBeLessThanOrEqual(DIGEST_MAX_BYTES)
+    const evidence = await collectEvidence(queryOf(entries), { repoRoot: root, until: CUTOFF })
+    const digest = evidence.digest
+    // The bound is measured on the exact indented JSON the tool returns.
+    const returned = serializeDigest(digest)
+    expect(returned.startsWith('{\n')).toBe(true)
+    expect(Buffer.byteLength(returned, 'utf8')).toBeLessThanOrEqual(DIGEST_MAX_BYTES)
     expect(digest.omitted.ownerFeedback).toBeGreaterThan(0)
     expect(digest.coverage.find((source) => source.source === 'sessions')?.omitted).toBeGreaterThan(
       0,
     )
     expect(digest.ownerFeedback.length).toBeLessThan(600)
+    // Positions stay outside the bounded digest; only examined sessions appear.
+    expect(Object.keys(evidence.processed)).toHaveLength(10)
+    expect(returned).not.toContain('"processed"')
     // A dropped example could have been the recurrence that keeps a quiet window
     // open, so the window is not complete even though every source was readable.
     expect(digest.complete).toBe(false)
-    expect(digest.gaps.join(' ')).toContain('dropped to keep the digest inside its bound')
+    expect(digest.gaps.join(' ')).toContain('fresh observation(s) were dropped')
+  })
+
+  it('marks the window incomplete only when a fresh observation was dropped', async () => {
+    const archivedRoot = await tempRepo()
+    for (let index = 0; index < 40; index += 1) {
+      await writeRepoFile(
+        archivedRoot,
+        `openspec/changes/archive/2026-11-01-old-${String(index)}/proposal.md`,
+        `# Proposal\n\nFixes #${String(index + 1)}\n`,
+      )
+    }
+    const archived = await digestOf(queryOf([]), {
+      repoRoot: archivedRoot,
+      until: CUTOFF,
+      maxDigestBytes: 2200,
+    })
+    expect(archived.omitted.changes).toBeGreaterThan(0)
+    expect(archived.complete).toBe(true)
+    expect(archived.gaps).toEqual([])
+
+    const activeRoot = await tempRepo()
+    for (let index = 0; index < 40; index += 1) {
+      await writeRepoFile(
+        activeRoot,
+        `openspec/changes/now-${String(index)}/proposal.md`,
+        '# Proposal\n',
+      )
+    }
+    const active = await digestOf(queryOf([]), {
+      repoRoot: activeRoot,
+      until: CUTOFF,
+      maxDigestBytes: 2200,
+    })
+    expect(active.omitted.changes).toBeGreaterThan(0)
+    expect(active.complete).toBe(false)
+    expect(active.gaps.join(' ')).toContain('fresh observation(s) were dropped')
   })
 
   it('never returns a full transcript and truncates an oversized owner message', async () => {
     const root = await tempRepo()
     const fullText = `BEGIN ${'private detail '.repeat(500)}END`
-    const digest = await collectEvidence(
+    const digest = await digestOf(
       queryOf([
         {
           record: record('root', root),
@@ -579,7 +904,7 @@ describe('session retrospective bounds', () => {
 
   it('reports an unreadable snapshot as a gap instead of claiming quiet coverage', async () => {
     const root = await tempRepo()
-    const digest = await collectEvidence(
+    const digest = await digestOf(
       queryOf(
         [
           {

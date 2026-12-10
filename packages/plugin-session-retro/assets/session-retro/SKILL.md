@@ -74,22 +74,25 @@ that preflight returned:
 session_retro_evidence(since: <window.from>, until: <window.to>, processed: <preflight processed>)
 ```
 
-The digest's own `processed` map is not an input: write it into the plan, where publication records
-the positions this window examined.
+The tool returns the bounded digest and, beside it, the `processed` map. Neither is an input: the
+tool input took preflight's map. Write `processed` into the plan, where publication records the
+positions this window examined.
 
-The digest is the only session evidence you receive. It has these fields:
+The digest is the only session evidence you receive. It is indented JSON bounded at 32 KiB,
+excluding the separately returned positions. It has these fields:
 
 - `window` — the frozen window;
 - `complete` and `gaps` — whether every source was readable and joinable;
 - `coverage` — per source (`sessions`, `reviews`, `checkpoints`, `changes`): examined, empty,
-  missing, unreadable, omitted;
+  missing, unreadable, omitted, and, for checkpoints, unbound records;
 - `sessions` — selection counters, skipped inherited and processed events, recorded usage;
 - `ownerFeedback` — bounded direct-owner excerpts with an opaque session reference;
 - `injectedMessages` — non-owner messages counted, never quoted;
-- `findings` — review-finding classes with counts and one bounded example;
-- `checkpoints` — outcome, bottleneck action, remedy targets, and turn;
+- `toolErrors` — failed tool calls linked by call id, with a bounded per-tool count;
+- `findings` — review-finding classes with counts and bounded distinct examples carrying evidence
+  and fix;
+- `checkpoints` — session reference, outcome, bottleneck action, remedy targets, and turn;
 - `changes` — active and archived changes with `Fixes`, active scope, and review completeness;
-- `processed` — event positions to write into the plan for the next run;
 - `omitted` — examples dropped by the 32 KiB bound.
 
 Read it once. Do not search the session corpus yourself, do not ask for a transcript, and do not treat
@@ -97,8 +100,9 @@ one finding class as a cause: `missing-test (142)` is not a proposal until the e
 shared trigger, the intervention, and what could have caught it earlier.
 
 The public Evidence section may contain only aggregate counts, repository facts, and a synthetic
-example. Never put a session quote in it, and never put any blockquote in public content: a quote has
-no verifiable public provenance, so the script rejects it regardless of length.
+example. Never put a session quote in it. The script rejects any paired quotation — straight or
+curly, in prose or in a blockquote, however short — because a quote has no verifiable public
+provenance; use a paraphrase or a backticked synthetic label instead.
 
 A partial digest does not stop positive evidence from supporting a recommendation. It does stop a
 quiet-window close: pass `fullyObserved: false` in the plan whenever `complete` is `false`.
@@ -196,7 +200,7 @@ A complete synthetic example — aggregates, a repository condition, and a synth
 ## What
 
 The dependency panel renders a blank range cell when a package manifest declares no Node runtime
-window, so a reader cannot tell "no declared window" from "not loaded".
+window, so a reader cannot tell an undeclared window from an unloaded panel.
 
 ## Evidence
 
@@ -205,13 +209,13 @@ synthetic condition: a manifest without an `engines.node` field renders the blan
 
 ## Proposed change
 
-Render "not declared" when the manifest has no `engines.node` field; the change belongs in
+Render `not declared` when the manifest has no `engines.node` field; the change belongs in
 `packages/plugin-dependencies/src/client/page.tsx`, where the row's range cell is rendered.
 
 ## Acceptance
 
 The fixture `packages/plugin-dependencies/test/acceptance.test.ts` gains a manifest without an
-`engines.node` field and expects "not declared"; the fixture fails before the change and passes after
+`engines.node` field and expects `not declared`; the fixture fails before the change and passes after
 it.
 
 ## Environment
@@ -241,7 +245,7 @@ node scripts/session-retro.ts publish --plan .dsh/session-retro/plan.json
 
 Write the plan file with the JSON shape the script documents. Every public create, comment, label,
 close, and reopen goes through this script; never call `gh issue create`, `gh issue comment`,
-`gh issue edit`, `gh issue close`, or `gh issue reopen` yourself. Put the digest's `processed` map in
+`gh issue edit`, `gh issue close`, or `gh issue reopen` yourself. Put the `processed` map in
 the plan; the tool input took preflight's map instead.
 
 The script refuses a create whose body lacks a non-empty What, Evidence, Proposed change, Acceptance,
@@ -330,10 +334,10 @@ One table with the action, issue number, labels, and reason is enough.
   `sergey-akhalkov/dsh-studio`.
 - Never create an OpenSpec change, implement a recommendation, publish a report elsewhere, or maintain
   a local or Hindsight idea backlog.
-- Never put a session identifier, a session quote, a blockquote, an absolute path, a machine path, a
-  credential, a token, a foreign project name, or an untracked path — including a bare root-level
-  file name — into public content, including hidden HTML comments. A quote has no verifiable public
-  provenance, so the script rejects every blockquote, however short. The script validates hidden
-  markers too.
+- Never put a session identifier, a session quote, an absolute path, a machine path, a credential, a
+  token, a foreign project name, or an untracked path — including a bare root-level file name — into
+  public content, including hidden HTML comments. A quote has no verifiable public provenance, so the
+  script rejects every paired quotation, wherever it appears and however short. The script validates
+  hidden markers too.
 - The owner controls activation and cadence. To stop future runs, disable the weekly Harness task and
   the `dsh-studio-session-retro` row.
