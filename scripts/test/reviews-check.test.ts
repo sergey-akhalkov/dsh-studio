@@ -1,9 +1,9 @@
 import { spawnSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import { cp, mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterAll, afterEach, describe, expect, it } from 'vitest'
 import { parse } from 'yaml'
 import { taskIdOf } from '../../packages/plugin-workflows/src/shared/approval.ts'
 import { auditActive, auditAll, auditPush, auditStaged, readMarker } from '../reviews-check.ts'
@@ -53,15 +53,40 @@ function git(cwd: string, args: string[]): string {
   return result.stdout
 }
 
+/** Template roots outlive every case; the per-case cleanup must not remove them. */
+const templateRoots: string[] = []
+let template: Promise<string> | undefined
+
+afterAll(async () => {
+  for (const root of templateRoots.splice(0)) {
+    await rm(root, { recursive: true, force: true }).catch(() => undefined)
+  }
+})
+
+/** Build one configured repository once; every case copies it instead of reinitializing. */
+function templateRepo(): Promise<string> {
+  template ??= (async () => {
+    const root = await mkdtemp(join(tmpdir(), 'dsh-reviews-git-template-'))
+    templateRoots.push(root)
+    git(root, ['init', '-q', '-b', 'main'])
+    git(root, ['config', 'user.email', 'review-test@example.invalid'])
+    git(root, ['config', 'user.name', 'Review Test'])
+    git(root, ['config', 'commit.gpgsign', 'false'])
+    return root
+  })().catch((error: unknown) => {
+    // A transient setup failure must not poison every later case.
+    template = undefined
+    throw error
+  })
+  return template
+}
+
 async function initRepo(): Promise<string> {
   const root = await mkdtemp(join(tmpdir(), 'dsh-reviews-git-'))
   cleanups.push(async () => {
     await rm(root, { recursive: true, force: true })
   })
-  git(root, ['init', '-q', '-b', 'main'])
-  git(root, ['config', 'user.email', 'review-test@example.invalid'])
-  git(root, ['config', 'user.name', 'Review Test'])
-  git(root, ['config', 'commit.gpgsign', 'false'])
+  await cp(await templateRepo(), root, { recursive: true, preserveTimestamps: true })
   return root
 }
 

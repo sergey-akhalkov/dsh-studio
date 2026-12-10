@@ -136,17 +136,14 @@ file, branch, and worktree change reaches neither its sibling nor a fresh copy. 
 alternating order measures 514 ms for `git init` plus config, two files, and a commit against 41 ms
 for the copy: about 0.47 s saved per repeated fixture.
 
-Suite-level before/after seconds on this shared host are not comparable, because the load drifted
-between the two `pnpm test:runtime` passes: `routes` 413.8 -> 568.1 s, `pane` 143.2 -> 219.1 s,
-`review-host` 79.2 -> 101.4 s, `acceptance` 66.4 -> 85.3 s, `diff` 53.0 -> 69.0 s, `overview`
-46.6 -> 67.5 s. `review-host` alone measured 68.3 s after the change, and an interleaved `diff` A/B
-measured 59.2 s and 50.6 s with the copy against 52.2 s with per-case `git init`, so the drift
-between passes exceeds the fixture saving. In one adjacent pair on the same host the converted suite took
-605.4 s (82 cases) against 628.4 s (81 cases) for the parent fixture, so the converted run saved about
-23 s, close to the ~28 s the fixture benchmark predicts; an earlier pair crossed busier windows
-(622.0/594.1 s converted against 526.2/464.3 s parent) where host load dominated. Both `routes`
-passes exceed the 360 s per-file budget on this host. `review-snapshot` and `scripts/test/reviews-check.test.ts` were inspected and left
-unchanged: both repeat a small base setup, but their per-case histories diverge immediately (changed files, branches, tags), so their conversion is a follow-up rather than part of this change.
+Suite-level paired runs on one host window, converted against the parent fixture with `--retry=0`:
+`routes` 605.4 vs 628.4 s (82 vs 81 cases), `pane` 139.7 vs 146.0 (12), `acceptance` 61.6 vs 64.4 (8),
+`overview` 45.6 vs 47.9 (13), `review-host` 70.8 vs 81.3 (42), and an interleaved `diff` pair measured
+59.2/50.6 s against 52.2 s where the drift cancelled the difference. Earlier unpaired passes drifted
+by up to 35 % (`routes` 413.8 -> 568.1 s), which is why only paired windows count as evidence; `routes`
+stays over the 360 s per-file budget on this host in both versions. `review-snapshot` (50 cases) and `scripts/test/reviews-check.test.ts` (34) also copy one
+configured repository now: only their base configuration repeated, so the saving is small, and each
+case still writes its own history in the copy.
 
 ## Create a new plugin package (the main task)
 
