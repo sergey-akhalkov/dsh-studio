@@ -30,7 +30,7 @@ Directory enumeration alone cannot distinguish sessions. Reading only `readInvol
 
 ### Resolve the set only after the guard applies
 
-Give `GoalGuardInput` a callback returning `Promise<ReadonlySet<string>>`. Call it once, after checking the tool name, the arguments' `action`, and the installed `task-review` definition. An empty set yields no refusal.
+Give `GoalGuardInput` a callback returning `Promise<ReadonlySet<string> | undefined>`. Call it once, after checking the tool name, the arguments' `action`, and the installed `task-review` definition. An empty set yields no refusal. `undefined` means the resolver could not read the persisted involvement record or the active-change set, so the guard refuses with a retryable message instead of reading the failure as confirmed non-involvement. The resolver returns the known changes together with that completeness flag: the turn-close gates keep the known changes so a failed read never skips an already known change, and only the goal guard requires the complete result.
 
 Eagerly awaiting the set at the call site would read involvement on unrelated tool calls. Moving the applicability checks into the listener as well would give the host and guard two copies of the same rule.
 

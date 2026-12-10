@@ -70,3 +70,29 @@ export async function writeInvolvement(
     await unlink(temporary).catch(() => undefined)
   }
 }
+
+/** A session's known involved changes plus whether every source could be read. */
+export interface InvolvementSnapshot {
+  /** Every active change known from the in-memory set, the record, or a write. */
+  readonly changes: Set<string>
+  /**
+   * Whether the persisted record and the active-change set were both readable.
+   * The goal guard refuses an incomplete snapshot; the turn-close gates keep the
+   * known changes so a failed read cannot skip them.
+   */
+  readonly complete: boolean
+}
+
+/** Merge the involvement sources, distinguishing a failed read from an empty set. */
+export function involvementSnapshot(
+  tracked: readonly string[],
+  stored: readonly string[] | undefined,
+  active: ReadonlySet<string> | undefined,
+): InvolvementSnapshot {
+  const changes = new Set(tracked)
+  if (stored !== undefined) for (const change of stored) changes.add(change)
+  if (active !== undefined) {
+    for (const change of [...changes]) if (!active.has(change)) changes.delete(change)
+  }
+  return { changes, complete: stored !== undefined && active !== undefined }
+}

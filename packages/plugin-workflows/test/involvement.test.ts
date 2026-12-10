@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
+  involvementSnapshot,
   readInvolvement,
   readInvolvementResult,
   writeInvolvement,
@@ -48,5 +49,33 @@ describe('session involvement', () => {
       'utf8',
     )
     expect(await readInvolvementResult(root, 'session-broken')).toBeUndefined()
+  })
+
+  it('keeps the known changes when a source cannot be read', () => {
+    const active = new Set(['auth', 'billing'])
+    expect(involvementSnapshot(['auth'], ['billing'], active)).toEqual({
+      changes: new Set(['auth', 'billing']),
+      complete: true,
+    })
+    expect(involvementSnapshot(['auth'], undefined, active)).toEqual({
+      changes: new Set(['auth']),
+      complete: false,
+    })
+    expect(involvementSnapshot(['auth'], ['billing'], undefined)).toEqual({
+      changes: new Set(['auth', 'billing']),
+      complete: false,
+    })
+  })
+
+  it('treats a missing record and a parsed directory as a confirmed empty set', () => {
+    expect(involvementSnapshot([], [], new Set())).toEqual({
+      changes: new Set(),
+      complete: true,
+    })
+    // An archived or otherwise inactive name is filtered when the set is known.
+    expect(involvementSnapshot(['auth'], ['gone'], new Set(['auth']))).toEqual({
+      changes: new Set(['auth']),
+      complete: true,
+    })
   })
 })

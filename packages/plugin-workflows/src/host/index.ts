@@ -102,7 +102,13 @@ import { defaultGit, implementationFingerprint, worktreeDigest } from './git.js'
 import { WorkflowHealth } from './health.js'
 import { HostAuth } from './host-auth.js'
 import { advanceIntake } from './intake.js'
-import { readInvolvement, readInvolvementResult, writeInvolvement } from './involvement.js'
+import {
+  type InvolvementSnapshot,
+  involvementSnapshot,
+  readInvolvement,
+  readInvolvementResult,
+  writeInvolvement,
+} from './involvement.js'
 import {
   Journal,
   type JournalInput,
@@ -4787,9 +4793,8 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
                   metrics.lastWriteAt !== undefined
                 // Share the close's read-only collection: an involved sibling
                 // change with a shell-only implementation edit is evaluated too.
-                const changes =
-                  (await involvedChangesOf(activeWorkspace, sessionId, payload.turn)) ??
-                  new Set<string>()
+                const changes = (await involvedChangesOf(activeWorkspace, sessionId, payload.turn))
+                  .changes
                 for (const change of tickedChanges) changes.add(change)
                 const texts: string[] = []
                 for (const change of [...changes].sort()) {
@@ -9682,7 +9687,10 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
         const goalRefusal = await goalCompletionRefusal({
           workspace,
           definitions,
-          involved: () => involvedChangesOf(workspace, sessionId, turns.get(sessionId)),
+          involved: async () => {
+      const snapshot = await involvedChangesOf(workspace, sessionId, turns.get(sessionId))
+      return snapshot.complete ? snapshot.changes : undefined
+    },
           exec: {
             name: exec.name,
             ...(exec.arguments === undefined ? {} : { arguments: exec.arguments }),
@@ -9930,30 +9938,30 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
    * The active changes a session is involved in at one close: its tracked
    * writes, the persisted involvement, and the changes its observed writes
    * name. A persisted involvement outlives the change's archive, so an archived
-   * change is not involved. Undefined when the involvement or the active set
-   * cannot be resolved, so a fail-closed caller can retry instead of reading it
-   * as no involvement.
+   * change is not involved. `complete` is false when the record or the active
+   * set could not be read, so a fail-closed caller can retry instead of reading
+   * it as no involvement while the close gates keep the known changes.
    */
   const involvedChangesOf = async (
     workspace: string,
     session: string,
     turn: number | undefined,
-  ): Promise<Set<string> | undefined> => {
-    const changes = new Set<string>(involvedChangesBySession.get(`${workspace}\0${session}`) ?? [])
-    const stored = await readInvolvementResult(workspace, session)
-    if (stored === undefined) return undefined
-    for (const change of stored) changes.add(change)
+  ): Promise<InvolvementSnapshot> => {
+    const tracked = new Set<string>(
+      involvedChangesBySession.get(`${workspace}\0${session}`) ?? [],
+    )
     for (const change of attributedChangeNames(
       workspace,
       sessionToolCalls.get(session) ?? [],
       turn,
     )) {
-      changes.add(change)
+      tracked.add(change)
     }
-    const active = await activeChangeNamesResult(workspace)
-    if (active === undefined) return undefined
-    for (const change of [...changes]) if (!active.has(change)) changes.delete(change)
-    return changes
+    return involvementSnapshot(
+      [...tracked],
+      await readInvolvementResult(workspace, session),
+      await activeChangeNamesResult(workspace),
+    )
   }
 
   /**
@@ -9969,7 +9977,7 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
   ): Promise<string | undefined> => {
     const calls = sessionToolCalls.get(session) ?? []
     const metrics = turnMetrics.get(session)
-    const changes = (await involvedChangesOf(workspace, session, turn)) ?? new Set<string>()
+    const changes = (await involvedChangesOf(workspace, session, turn)).changes
     if (changes.size === 0) return undefined
     // An owned gate acts only when the tracked report certifies its replayed
     // cases; an uncertified gate refuses the close instead of passing silently.
@@ -10898,7 +10906,7 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
               // their due rows first so a lane settled since the last close does
               // not linger in the panel as `due, not started`.
               const closeChanges = [
-                ...((await involvedChangesOf(workspace, sessionId, payload.turn)) ?? []),
+                ...(await involvedChangesOf(workspace, sessionId, payload.turn)).changes,
               ].sort()
               // Read every plan first: the cached rows must be updated synchronously
               // afterwards, so a verdict that retires a row during these reads is
@@ -11543,8 +11551,7 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
         // change. The change watcher can only name the session active at
         // delivery time, so a foreign change's run must never hold this close
         // (spec: "Session-scoped review triggers", "Foreign session not steered").
-        const involved =
-          (await involvedChangesOf(workspace, sessionId, payload.turn)) ?? new Set<string>()
+        const involved = (await involvedChangesOf(workspace, sessionId, payload.turn)).changes
         for (const run of ordered) {
           if (stopped()) break
           const current = advanced.get(run.id)

@@ -16,7 +16,7 @@ When `task-review` is installed, the goal-completion guard SHALL refuse `update_
 
 #### Scenario: A missing involvement record is a confirmed empty set
 
-- **WHEN** a session requests goal completion, it has never written an involvement record, and no current turn attributed a change to it
+- **WHEN** a session requests goal completion, it has never written an involvement record, no current turn attributed a change to it, and the active-change directory was read successfully
 - **THEN** the guard treats the session as uninvolved and allows the call to proceed
 
 #### Scenario: An unrelated change is awaiting review
