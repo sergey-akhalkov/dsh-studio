@@ -598,7 +598,23 @@ function assembleDigest(window, sessions, reduced, facts, processed, gaps, maxBy
             omitted: { ...base.omitted, [candidate.name]: base.omitted[candidate.name] + 1 },
         };
     }
-    return base;
+    // `complete` was computed before the bound dropped examples. A dropped
+    // observation could be the recurrence that keeps a quiet window from closing,
+    // so the window is incomplete and names the gap.
+    const dropped = base.omitted.ownerFeedback +
+        base.omitted.findings +
+        base.omitted.checkpoints +
+        base.omitted.changes;
+    if (dropped === 0)
+        return base;
+    return {
+        ...base,
+        complete: false,
+        gaps: [
+            ...base.gaps,
+            `${String(dropped)} repeat-relevant example(s) were dropped to keep the digest inside its bound; the window cannot prove a quiet absence`,
+        ],
+    };
 }
 /** An empty digest used when the corpus itself cannot be listed. */
 function unreadableCorpusDigest(window, maxBytes) {

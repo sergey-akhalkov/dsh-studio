@@ -182,6 +182,10 @@
   config:
     default: standard
     selectedDefault: cordis
+- id: agent-team
+  config:
+    defaultEnabled: true
+    maxTasks: 256
 - id: dsh-studio-codex-subagent
   config:
     model: gpt-6.2-astra

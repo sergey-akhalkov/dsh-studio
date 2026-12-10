@@ -10,6 +10,24 @@
 /** Stable identity of the board domain. */
 export const BOARD_DOMAIN_NAME = 'dsh-studio-coordinator';
 export const BOARD_DOMAIN_VERSION = 1;
+/** The Host profile that owns this process's board. */
+export function defaultHostId(env = process.env) {
+    const profile = env.DSH_PROFILE?.trim();
+    return profile === undefined || profile === '' ? 'default' : profile;
+}
+/**
+ * One Host profile's domain: distinct Hosts sharing a Harness home never see
+ * each other's managers, while the same Host profile recovers its board after
+ * a restart.
+ */
+export function boardDomainName(hostId) {
+    const safe = hostId
+        .toLowerCase()
+        .replace(/[^a-z0-9_-]+/g, '-')
+        .replace(/^-+|-+$/g, '')
+        .slice(0, 64);
+    return safe === '' ? BOARD_DOMAIN_NAME : `${BOARD_DOMAIN_NAME}-${safe}`;
+}
 function invalid(path, expected) {
     throw new Error(`coordinator board record ${path} must be ${expected}`);
 }
@@ -171,9 +189,9 @@ export class Board {
     constructor(domain) {
         this.#domain = domain;
     }
-    /** Open the domain and reconstruct the board from its persisted records. */
-    static async open(storage) {
-        const domain = await storage.open(BOARD_SPEC);
+    /** Open one Host profile's domain and reconstruct the board from its records. */
+    static async open(storage, hostId) {
+        const domain = await storage.open({ ...BOARD_SPEC, name: boardDomainName(hostId) });
         const board = new Board(domain);
         try {
             for (const [key, value] of domain.table('managers').entries()) {
@@ -242,6 +260,16 @@ export class Board {
         return workspace === undefined
             ? decisions
             : decisions.filter((decision) => decision.workspace === workspace);
+    }
+    /** The first recorded outcome for one topic; a close interrupted after it can finish from it. */
+    decisionFor(topicId) {
+        let found;
+        for (const decision of this.#decisions.values()) {
+            if (decision.topicId !== topicId || (found !== undefined && decision.at >= found.at))
+                continue;
+            found = decision;
+        }
+        return found;
     }
     claim(workspace, resource) {
         return this.#claims.get(claimKey(workspace, resource));

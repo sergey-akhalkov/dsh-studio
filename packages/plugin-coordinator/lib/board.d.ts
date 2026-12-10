@@ -35,6 +35,14 @@ export interface StorageServiceLike {
 /** Stable identity of the board domain. */
 export declare const BOARD_DOMAIN_NAME = "dsh-studio-coordinator";
 export declare const BOARD_DOMAIN_VERSION = 1;
+/** The Host profile that owns this process's board. */
+export declare function defaultHostId(env?: NodeJS.ProcessEnv): string;
+/**
+ * One Host profile's domain: distinct Hosts sharing a Harness home never see
+ * each other's managers, while the same Host profile recovers its board after
+ * a restart.
+ */
+export declare function boardDomainName(hostId: string): string;
 export interface ManagerRecord {
     sessionId: string;
     workspace: string;
@@ -138,8 +146,8 @@ export declare function claimKey(workspace: string, resource: string): string;
 export declare class Board {
     #private;
     private constructor();
-    /** Open the domain and reconstruct the board from its persisted records. */
-    static open(storage: StorageServiceLike): Promise<Board>;
+    /** Open one Host profile's domain and reconstruct the board from its records. */
+    static open(storage: StorageServiceLike, hostId: string): Promise<Board>;
     /** The declared table names, in domain order. */
     static get tables(): readonly string[];
     /** Release the domain handle. */
@@ -154,6 +162,8 @@ export declare class Board {
     openTopics(workspace: string): TopicRecord[];
     topic(id: string): TopicRecord | undefined;
     decisions(workspace?: string): DecisionRecord[];
+    /** The first recorded outcome for one topic; a close interrupted after it can finish from it. */
+    decisionFor(topicId: string): DecisionRecord | undefined;
     claim(workspace: string, resource: string): ClaimRecord | undefined;
     claims(workspace: string): ClaimRecord[];
     /** Persisted coordination messages, oldest first. */

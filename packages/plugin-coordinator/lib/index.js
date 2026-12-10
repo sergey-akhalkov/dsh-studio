@@ -1,4 +1,4 @@
-import { Board as BoardClass } from './board.js';
+import { Board as BoardClass, defaultHostId } from './board.js';
 import { Config, resolveConfig } from './config.js';
 import { Coordinator as CoordinatorLifecycle, coordinatorAction, } from './lifecycle.js';
 import { COORDINATOR_SESSIONS_PATH, coordinatorIdsFor, MAX_LOOKUP_SESSIONS, } from './session-lookup.js';
@@ -35,7 +35,7 @@ const ROUTE_METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'];
  * caller.
  */
 export async function openCoordinatorHost(options) {
-    const board = await BoardClass.open(options.storageDomain);
+    const board = await BoardClass.open(options.storageDomain, options.hostId ?? defaultHostId());
     const coordinator = new CoordinatorLifecycle({
         board,
         config: options.config,
@@ -49,6 +49,10 @@ export async function openCoordinatorHost(options) {
         now: options.now,
         ...(options.log === undefined ? {} : { log: options.log }),
     });
+    // A manager already live when the plugin loads (an ordinary chat resumed it
+    // before the row mounted) gets its role and guard before it can be handed work.
+    for (const agent of options.agents.list())
+        coordinator.adopt(agent);
     return { board, coordinator };
 }
 /** The tool's canonical one-text output. */
@@ -237,6 +241,12 @@ export async function apply(rawCtx, config) {
     ctx.effect(() => () => {
         void board.close();
     });
+    // A manager resumed by ordinary chat arrives as a new Agent: compose its
+    // coordinator role and guard here, before it can be handed a topic.
+    ctx.on('agent/created', ((payload) => {
+        if (payload.agent !== undefined)
+            coordinator.adopt(payload.agent);
+    }));
     tools.register(coordinatorToolDefinition(coordinator));
     // A coordinator turn outcome feeds the consecutive-failure threshold.
     ctx.on('session/event', ((session, event) => {

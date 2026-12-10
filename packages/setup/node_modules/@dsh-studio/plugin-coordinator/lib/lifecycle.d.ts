@@ -20,6 +20,8 @@ export interface HostSessionLike {
 export interface HostAgentLike {
     readonly session: HostSessionLike;
     readonly status: 'idle' | 'running';
+    /** The Agent's own scope, when the Host exposes it to a resumed Session. */
+    readonly ctx?: CoordinatorScope;
     followup(message: UserMessage): void;
     inject(message: UserMessage): void;
 }
@@ -130,20 +132,33 @@ export declare class Coordinator {
     /** Whether one Session is a current coordinator. */
     isCoordinator(sessionId: string | undefined): boolean;
     /**
+     * Compose the coordinator role on an Agent that appeared outside this
+     * plugin's create/resume calls: a saved manager resumed by ordinary chat, or
+     * a manager already live when the plugin loads. Any other Session receives a
+     * recorded outcome it missed while its Agent was away.
+     */
+    adopt(agent: HostAgentLike): void;
+    /**
      * Escalate one coordination question from a live root. A lone root or a
      * subagent never creates a manager or topic.
      */
     escalate(caller: HostAgentLike, input: EscalationInput): Promise<EscalationOutcome>;
-    /** Publish one coordinator decision: record, then lease, then notify. */
+    /**
+     * Publish one coordinator decision. The whole close runs under the workspace
+     * lock, like rotation, so the status, the current manager, the deadline, and
+     * any outcome saved by an interrupted close are read inside one critical
+     * section.
+     */
     decide(caller: HostAgentLike, input: DecisionInput): Promise<DecisionOutcome>;
     /**
-     * Evaluate deadlines and deferred rotations. Called by the Host timer and by
-     * tests with a controlled clock.
+     * Evaluate interrupted closes, deadlines, and deferred rotations. Called by
+     * the Host timer and by tests with a controlled clock.
      */
     evaluate(): Promise<void>;
     /**
      * Record one coordinator turn outcome: a successful turn resets consecutive
-     * failures, an errored turn counts one and may rotate the manager immediately.
+     * failures and refreshes activity, a failed turn settles the manager's open
+     * topics with the failure fallback and may rotate the manager immediately.
      */
     recordTurnResult(sessionId: string, failed: boolean): Promise<void>;
     /**
