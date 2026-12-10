@@ -5,7 +5,8 @@
  * -------------------
  * `preflight` verifies the repository identity, `gh` authentication, the
  * OpenSpec root, and the three retro labels, then returns the frozen window
- * (`{ from, to }`) and the processed positions. `inventory` returns the whole
+ * (`{ from, to }`) and the processed positions; it freezes that window in the
+ * private progress under the publisher lock. `inventory` returns the whole
  * open-and-closed issue corpus with bodies and comments. `publish --plan <file>`
  * validates the exact outgoing content, applies the plan's creates, comments,
  * labels, and state changes with read-back, records quiet windows, and commits
@@ -69,6 +70,9 @@ const RECENT_WINDOWS = 8
 /** Pages the issue inventory asks the API for. */
 const INVENTORY_PER_PAGE = 100
 
+/** Upper bound on inventory pages, so a misbehaving API cannot loop forever. */
+const MAX_INVENTORY_PAGES = 100
+
 /** The virtual filename the sanitizer reports; never a machine path. */
 const SANITIZER_FILE = 'session-retro-public.md'
 
@@ -80,18 +84,35 @@ export interface CommandResult {
 
 export type Command = (command: string, args: readonly string[]) => CommandResult
 
+/** Quote one argument for the `cmd.exe /c` line an npm-installed `openspec` shim needs. */
+function windowsArgument(value: string): string {
+  return `"${value.replaceAll('"', '""')}"`
+}
+
+/**
+ * The process launcher. On Windows an npm-installed `openspec` is a `cmd.exe`
+ * shim that cannot be spawned directly, so the CLI is resolved through the
+ * command processor the same way `packages/plugin-openspec` does.
+ */
 const spawn: Command = (command, args) => {
-  const result = spawnSync(command, [...args], { encoding: 'utf8' })
+  const result =
+    process.platform === 'win32' && command === 'openspec'
+      ? spawnSync(
+          process.env.ComSpec ?? 'cmd.exe',
+          ['/d', '/s', '/c', ['openspec', ...args.map(windowsArgument)].join(' ')],
+          { encoding: 'utf8', windowsHide: true, windowsVerbatimArguments: true },
+        )
+      : spawnSync(command, [...args], { encoding: 'utf8', windowsHide: true })
   return { status: result.status, stdout: result.stdout ?? '', stderr: result.stderr ?? '' }
 }
 
 /** One failure with the exit code the CLI reports. */
 export class RetroError extends Error {
-  constructor(
-    message: string,
-    readonly exitCode = 1,
-  ) {
+  readonly exitCode: number
+
+  constructor(message: string, exitCode = 1) {
     super(message)
+    this.exitCode = exitCode
   }
 }
 
@@ -299,6 +320,28 @@ function acquireLock(root: string, now: number): string {
   }
 }
 
+/** Remove the publisher lock this run owns; a replaced lock belongs to another run. */
+function releaseLock(lock: string): void {
+  try {
+    const value: unknown = JSON.parse(readFileSync(lock, 'utf8'))
+    const owner = isRecord(value) ? value.pid : undefined
+    // Remove only the lock this publisher owns; a replaced lock belongs to another run.
+    if (owner === undefined || owner === process.pid) unlinkSync(lock)
+  } catch {
+    // A missing lock means the owned lock file was already removed.
+  }
+}
+
+/** Run one synchronously bounded operation while holding the single-publisher lock. */
+function withLock<T>(root: string, now: number, run: () => T): T {
+  const lock = acquireLock(root, now)
+  try {
+    return run()
+  } finally {
+    releaseLock(lock)
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Preflight
 // ---------------------------------------------------------------------------
@@ -316,8 +359,14 @@ export type PreflightResult =
   | { ok: true; prerequisites: Prerequisites }
   | { ok: false; remedy: string }
 
-/** Verify the repository, authentication, OpenSpec root, and labels before any write. */
-export function preflight(command: Command, root: string, now: number): PreflightResult {
+/** One failed prerequisite check. */
+type CheckResult = { ok: true } | { ok: false; remedy: string }
+
+const NO_OPENSPEC_ROOT_REMEDY =
+  'no OpenSpec root: run `openspec init --tools none` in the checkout, then rerun the retrospective.'
+
+/** Verify the repository identity, authentication, OpenSpec root, and labels. */
+function checkPrerequisites(command: Command): CheckResult {
   const repo = call(command, 'gh', ['repo', 'view', '--json', 'nameWithOwner'])
   if (repo.status !== 0) {
     return {
@@ -347,20 +396,31 @@ export function preflight(command: Command, root: string, now: number): Prefligh
     }
   }
   const changes = call(command, 'openspec', ['list', '--json'])
-  let hasRoot = false
+  let listed: Record<string, unknown> | undefined
   try {
     const parsed: unknown = JSON.parse(changes.stdout)
-    hasRoot =
-      changes.status === 0 && isRecord(parsed) && parsed.root !== null && parsed.root !== undefined
+    if (isRecord(parsed)) listed = parsed
   } catch {
-    hasRoot = false
+    listed = undefined
   }
-  if (!hasRoot) {
+  if (changes.status !== 0) {
+    // The CLI itself reports a missing root with a null root on a non-zero exit.
+    if (listed !== undefined && listed.root === null) {
+      return { ok: false, remedy: NO_OPENSPEC_ROOT_REMEDY }
+    }
     return {
       ok: false,
-      remedy:
-        'no OpenSpec root: run `openspec init --tools none` in the checkout, then rerun the retrospective.',
+      remedy: `the OpenSpec CLI could not run: install it with \`npm install -g @fission-ai/openspec\`, then rerun the retrospective (${detailOf(changes)})`,
     }
+  }
+  if (listed === undefined) {
+    return {
+      ok: false,
+      remedy: `openspec list returned unreadable output: run \`openspec list --json\` in the checkout and fix the CLI before retrying (${detailOf(changes)})`,
+    }
+  }
+  if (listed.root === null || listed.root === undefined) {
+    return { ok: false, remedy: NO_OPENSPEC_ROOT_REMEDY }
   }
   const labels = call(command, 'gh', ['label', 'list', '--limit', '500', '--json', 'name'])
   let present = new Set<string>()
@@ -385,35 +445,57 @@ export function preflight(command: Command, root: string, now: number): Prefligh
       remedy: `missing retro labels (${missing.join(', ')}): create each with \`gh label create <name> --description "Session retrospective"\`, then rerun the retrospective.`,
     }
   }
-  const progress = loadProgress(progressFile(root))
-  const window = windowFor(progress, now)
-  return {
-    ok: true,
-    prerequisites: {
-      window,
-      firstRun: window.from === null,
-      pending: progress.pending !== undefined,
-      processed: { ...progress.processed },
-    },
-  }
+  return { ok: true }
 }
 
-/** Run preflight and persist the frozen pending window only after it passes. */
+/**
+ * Read the private progress once and freeze its pending window. The caller holds
+ * the publisher lock, so no publish can change the progress between the read and
+ * the write.
+ */
+function freezeWindow(
+  root: string,
+  now: number,
+): { window: PendingWindow; progress: Progress; pending: boolean } {
+  const file = progressFile(root)
+  const progress = loadProgress(file)
+  const window = windowFor(progress, now)
+  const pending = progress.pending !== undefined
+  if (!pending) {
+    progress.pending = window
+    saveProgress(file, progress)
+  }
+  return { window, progress, pending }
+}
+
+/** Verify the prerequisites and freeze the window under the publisher lock. */
+export function preflight(command: Command, root: string, now: number): PreflightResult {
+  const check = checkPrerequisites(command)
+  if (check.ok === false) return check
+  return withLock(root, now, () => {
+    const { window, progress, pending } = freezeWindow(root, now)
+    return {
+      ok: true as const,
+      prerequisites: {
+        window,
+        firstRun: window.from === null,
+        pending,
+        processed: { ...progress.processed },
+      },
+    }
+  })
+}
+
+/** Run preflight for publication; the caller already holds the publisher lock. */
 export function prepareWindow(
   command: Command,
   root: string,
   now: number,
 ): { window: PendingWindow; progress: Progress } {
-  const result = preflight(command, root, now)
-  if (result.ok === false) throw new RetroError(result.remedy, 2)
-  const file = progressFile(root)
-  const progress = loadProgress(file)
-  const pending = progress.pending ?? result.prerequisites.window
-  if (progress.pending === undefined) {
-    progress.pending = pending
-    saveProgress(file, progress)
-  }
-  return { window: pending, progress }
+  const check = checkPrerequisites(command)
+  if (check.ok === false) throw new RetroError(check.remedy, 2)
+  const { window, progress } = freezeWindow(root, now)
+  return { window, progress }
 }
 
 // ---------------------------------------------------------------------------
@@ -479,40 +561,50 @@ export function readIssue(command: Command, number: number): Issue {
 
 /**
  * Read the complete open-and-closed inventory, including issues without
- * `retro`. A page that cannot be listed or an issue that cannot be viewed makes
- * the whole inventory incomplete, so no create is allowed.
+ * `retro`, one page at a time so a long history never crosses one process's
+ * output buffer. A page that cannot be listed or an issue that cannot be
+ * viewed makes the whole inventory incomplete, so no create is allowed.
  */
 export function readInventory(command: Command): Inventory {
-  const query = `repos/${REPOSITORY}/issues?state=all&per_page=${String(INVENTORY_PER_PAGE)}&sort=created&direction=asc`
-  const result = call(command, 'gh', ['api', '--paginate', '--slurp', query])
-  if (result.status !== 0) {
-    throw new RetroError(`inventory is incomplete: ${detailOf(result)}; check gh auth and retry`, 1)
-  }
-  let pages: unknown
-  try {
-    pages = JSON.parse(result.stdout)
-  } catch {
-    throw new RetroError('inventory is incomplete: the issue list is not valid JSON')
-  }
-  if (!Array.isArray(pages)) {
-    throw new RetroError('inventory is incomplete: the issue list has no pages')
-  }
   const numbers: number[] = []
   const seen = new Set<number>()
-  for (const page of pages) {
-    if (!Array.isArray(page)) {
+  for (let page = 1; ; page += 1) {
+    if (page > MAX_INVENTORY_PAGES) {
+      throw new RetroError(
+        `inventory is incomplete: more than ${String(MAX_INVENTORY_PAGES)} issue pages; check gh auth and retry`,
+      )
+    }
+    const query = `repos/${REPOSITORY}/issues?state=all&per_page=${String(INVENTORY_PER_PAGE)}&sort=created&direction=asc&page=${String(page)}`
+    // Only the number and the pull-request flag are needed here; the body of
+    // every issue is read one at a time below.
+    const result = call(command, 'gh', ['api', '--jq', '[.[] | {number, pull_request}]', query])
+    if (result.status !== 0) {
+      throw new RetroError(
+        `inventory is incomplete: ${detailOf(result)}; check gh auth and retry`,
+        1,
+      )
+    }
+    let entries: unknown
+    try {
+      entries = JSON.parse(result.stdout)
+    } catch {
+      throw new RetroError('inventory is incomplete: one issue page is not valid JSON')
+    }
+    if (!Array.isArray(entries)) {
       throw new RetroError('inventory is incomplete: one issue page is not a list')
     }
-    for (const entry of page) {
+    for (const entry of entries) {
       if (!isRecord(entry) || typeof entry.number !== 'number') {
         throw new RetroError('inventory is incomplete: one issue page lacks issue numbers')
       }
-      // The issues endpoint also lists pull requests; they are not retro issues.
-      if (entry.pull_request !== undefined) continue
+      // The issues endpoint also lists pull requests; jq reports their
+      // `pull_request` object and an issue's null.
+      if (entry.pull_request !== undefined && entry.pull_request !== null) continue
       if (seen.has(entry.number)) continue
       seen.add(entry.number)
       numbers.push(entry.number)
     }
+    if (entries.length < INVENTORY_PER_PAGE) break
   }
   const issues = numbers.map((number) => {
     try {
@@ -536,20 +628,22 @@ export interface ActiveChange {
 /** Read active changes, their `Fixes #<n>` lines, and the paths their tasks name. */
 export function readActiveChanges(command: Command, root: string): readonly ActiveChange[] {
   const result = call(command, 'openspec', ['list', '--json'])
-  if (result.status !== 0) {
-    throw new RetroError(`active changes are unreadable: ${detailOf(result)}`, 2)
-  }
   let parsed: unknown
   try {
     parsed = JSON.parse(result.stdout)
   } catch {
-    throw new RetroError('active changes are unreadable: openspec list is not valid JSON', 2)
+    parsed = undefined
   }
-  if (!isRecord(parsed) || parsed.root === null || parsed.root === undefined) {
-    throw new RetroError(
-      'no OpenSpec root: run `openspec init --tools none` in the checkout, then rerun the retrospective.',
-      2,
-    )
+  // The CLI reports a missing root as a null root, with or without a zero exit;
+  // every other non-zero exit is a CLI launch or execution failure.
+  if (isRecord(parsed) && parsed.root === null) {
+    throw new RetroError(NO_OPENSPEC_ROOT_REMEDY, 2)
+  }
+  if (result.status !== 0) {
+    throw new RetroError(`active changes are unreadable: ${detailOf(result)}`, 2)
+  }
+  if (!isRecord(parsed) || parsed.root === undefined) {
+    throw new RetroError('active changes are unreadable: openspec list is not valid JSON', 2)
   }
   const listed = Array.isArray(parsed.changes) ? parsed.changes : []
   const changes: ActiveChange[] = []
@@ -632,8 +726,20 @@ const KNOWN_PATH_ROOT =
 const KNOWN_FILE_EXTENSION =
   /\.(?:ts|tsx|js|mjs|cjs|json|yml|yaml|md|svg|ps1|txt|lock|toml|css|html)$/iu
 const UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/iu
+/** GitHub token and authorization-header values. */
 const TOKEN_VALUE =
-  /\b(?:ghp_|gho_|ghu_|ghs_|github_pat_|sk-)[A-Za-z0-9_-]{8,}|\bBearer\s+[A-Za-z0-9._~+/=-]{8,}|\b(?:api[_-]?key|token|secret|password)\s*[:=]\s*[A-Za-z0-9._~+/=-]{8,}/iu
+  /\b(?:ghp_|gho_|ghu_|ghs_|github_pat_|sk-)[A-Za-z0-9_-]{8,}|\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/iu
+/** A credential field assignment in JSON (`"password": "..."`) or in prose (`password: ...`). */
+const CREDENTIAL_VALUE =
+  /\b(?:api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|token|secret|password|passwd)\b["']?\s*[:=]\s*["']?[^\s"',;]{1,}/iu
+/** An absolute path, with the markup or sentence boundary that may precede it. */
+const ABSOLUTE_PATH = /(?:^|[\s`([{"'<>])(?:[A-Za-z]:[\\/]|~[\\/]|\/(?=[A-Za-z0-9._~-]))/u
+/** A `..` path segment, with the markup or sentence boundary that may precede it. */
+const PATH_TRAVERSAL = /(?:^|[\s`([{"'<>\\/])\.\.(?:[\\/]|$)/u
+/** Root-level file names in ordinary Markdown: one extension, no slash. */
+const ROOT_FILE = /(?<![A-Za-z0-9_.@:/+-])([A-Za-z][A-Za-z0-9_.-]*\.[A-Za-z0-9]+)/gu
+/** Runtime names that end in a file extension but name no repository file. */
+const PRODUCT_NAMES = new Set(['node.js'])
 
 /** Index a tracked file set for path and directory lookups. */
 function trackedIndex(tracked: ReadonlySet<string>): {
@@ -650,17 +756,36 @@ function trackedIndex(tracked: ReadonlySet<string>): {
   return { files: tracked, directories }
 }
 
+function trackedToken(value: string): string {
+  return value.replace(/[),.;:!?]+$/u, '').replace(/\/+$/u, '')
+}
+
 function isTrackedReference(value: string, index: ReturnType<typeof trackedIndex>): boolean {
-  const token = value.replace(/[),.;:!?]+$/u, '').replace(/\/+$/u, '')
+  const token = trackedToken(value)
   return index.files.has(token) || index.directories.has(token)
+}
+
+/** The contents of every inline code span; markup is where a path usually hides. */
+function inlineCode(content: string): string[] {
+  return [...content.matchAll(/`([^`\n]+)`/gu)].map((match) => (match[1] ?? '').trim())
+}
+
+/**
+ * A code span that refers to a file or directory rather than to a command,
+ * flag, or URL. Path separators and a known file extension are the evidence.
+ */
+function isFileReference(value: string): boolean {
+  if (value === '' || /\s/u.test(value) || value.includes('://')) return false
+  return KNOWN_PATH_ROOT.test(value) || KNOWN_FILE_EXTENSION.test(value) || value.includes('/')
 }
 
 /**
  * Validate the exact public content before it reaches `gh`. The machine-path
  * and secret scanners are the repository's own; the remaining rules cover
- * session identifiers, quoted session text, credentials, absolute and
- * traversing paths, untracked references, and foreign project names. Only the
- * failing rule is returned, never the value.
+ * session identifiers, any quote with unverified provenance, credentials in
+ * JSON or prose, absolute and traversing paths (also inside inline code),
+ * untracked file references, and foreign project names. Only the failing rule
+ * is returned, never the value.
  */
 export function sanitizePublic(content: string, options: SanitizeOptions): SanitizerIssue[] {
   const issues = new Set<string>()
@@ -678,16 +803,33 @@ export function sanitizePublic(content: string, options: SanitizeOptions): Sanit
   if (UUID.test(content) || /\bsession[_-]?id\s*[:=]\s*\S/iu.test(content)) {
     issues.add('session identifier')
   }
-  if (/^(?:>\s).{240,}$/mu.test(content))
-    issues.add('session quote (blockquote over 240 characters)')
-  if (TOKEN_VALUE.test(content)) issues.add('credential or token value')
-  if (/(?:^|[\s(])(?:[A-Za-z]:[\\/]|~[\\/])/u.test(content)) issues.add('absolute path')
-  if (/(?:^|[\s(])\/(?:home|Users|tmp|var|etc|opt|root|mnt|workspace)\//u.test(content)) {
-    issues.add('absolute path')
+  // A blockquote is quoted session text with no verifiable public provenance.
+  if (/^\s{0,3}>/mu.test(content)) issues.add('session quote (unverified provenance)')
+  if (TOKEN_VALUE.test(content) || CREDENTIAL_VALUE.test(content)) {
+    issues.add('credential or token value')
   }
-  if (/(?:^|[\s(\\/])\.\.(?:[\\/]|$)/u.test(content)) issues.add('path traversal')
+  if (ABSOLUTE_PATH.test(content)) issues.add('absolute path')
+  if (PATH_TRAVERSAL.test(content)) issues.add('path traversal')
 
   const index = trackedIndex(options.tracked)
+  for (const span of inlineCode(content)) {
+    if (/^(?:[A-Za-z]:[\\/]|~[\\/]|\/)/u.test(span)) {
+      issues.add('absolute path')
+      continue
+    }
+    if (/(?:^|[\\/])\.\.(?:[\\/]|$)/u.test(span)) {
+      issues.add('path traversal')
+      continue
+    }
+    if (
+      isFileReference(span) &&
+      span !== REPOSITORY &&
+      !SAFE_SLASH_PAIRS.has(span.toLowerCase()) &&
+      !isTrackedReference(span, index)
+    ) {
+      issues.add('untracked path reference')
+    }
+  }
   const tokenPattern = /(?<![A-Za-z0-9_.@:/+-])([A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)+)/gu
   for (const match of content.matchAll(tokenPattern)) {
     const token = match[1] ?? ''
@@ -715,6 +857,13 @@ export function sanitizePublic(content: string, options: SanitizeOptions): Sanit
     ) {
       issues.add('foreign project name')
     }
+  }
+  // A bare root-level file name in ordinary Markdown is a reference too.
+  for (const match of content.matchAll(ROOT_FILE)) {
+    const token = trackedToken(match[1] ?? '')
+    if (token === '' || !KNOWN_FILE_EXTENSION.test(token)) continue
+    if (PRODUCT_NAMES.has(token.toLowerCase()) || isTrackedReference(token, index)) continue
+    issues.add('untracked path reference')
   }
   return [...issues]
     .map((rule) => ({ rule }))
@@ -789,24 +938,27 @@ export function parsePlan(text: string): Plan {
   }
   const candidates: PlanCandidate[] = []
   const keys = new Set<string>()
-  for (const entry of parsed.candidates) {
-    if (!isRecord(entry)) throw new RetroError('every candidate must be an object')
+  for (const [position, entry] of parsed.candidates.entries()) {
+    // Diagnostics identify a candidate by its plan position or a schema field,
+    // never by its key: a key is candidate text too.
+    const label = `candidate #${String(position + 1)}`
+    if (!isRecord(entry)) throw new RetroError(`${label} must be an object`)
     const key = optionalString(entry, 'key')
     if (key === undefined || !/^[A-Za-z0-9][A-Za-z0-9._-]{7,79}$/u.test(key)) {
-      throw new RetroError('every candidate needs a stable "key" of 8-80 safe characters')
+      throw new RetroError(`${label} needs a stable "key" of 8-80 safe characters`)
     }
-    if (keys.has(key)) throw new RetroError(`the plan repeats candidate key "${key}"`)
+    if (keys.has(key)) throw new RetroError(`the plan repeats a candidate key at ${label}`)
     keys.add(key)
     const rank = entry.rank
     if (typeof rank !== 'number' || !Number.isSafeInteger(rank) || rank < 1) {
-      throw new RetroError(`candidate "${key}" needs a positive integer "rank"`)
+      throw new RetroError(`${label} needs a positive integer "rank"`)
     }
     const match = entry.match
     if (
       match !== undefined &&
       (typeof match !== 'number' || !Number.isSafeInteger(match) || match < 1)
     ) {
-      throw new RetroError(`candidate "${key}" has an invalid "match" issue number`)
+      throw new RetroError(`${label} has an invalid "match" issue number`)
     }
     const candidate: PlanCandidate = {
       key,
@@ -829,11 +981,11 @@ export function parsePlan(text: string): Plan {
     const updates = candidate.comment !== undefined
     if (!creates && !updates) {
       throw new RetroError(
-        `candidate "${key}" needs a title and body for a create, or a comment for an existing issue`,
+        `${label} needs a title and body for a create, or a comment for an existing issue`,
       )
     }
     if ((candidate.match !== undefined || candidate.owningChange !== undefined) && !updates) {
-      throw new RetroError(`candidate "${key}" matches existing work and needs a "comment"`)
+      throw new RetroError(`${label} matches existing work and needs a "comment"`)
     }
     candidates.push(candidate)
   }
@@ -897,11 +1049,25 @@ function issueKeys(issue: Issue): Set<string> {
   return keys
 }
 
-/** Distinct observed windows an issue already carries. */
+/** The one-off comment text; its window marker proves a close, not an observation. */
+const ONE_OFF_TEXT = 'retro:one-off'
+
+/** Whether one comment is the script's quiet-window close, not an observation. */
+function isLifecycleComment(text: string): boolean {
+  return text.includes(ONE_OFF_TEXT)
+}
+
+/**
+ * Distinct observation windows an issue already carries. A close comment's
+ * window marker records that the issue was quiet; it must never raise the
+ * recurrence labels as if the idea had been observed again.
+ */
 function issueWindows(issue: Issue): Set<string> {
   const windows = new Set<string>()
-  for (const text of issueTexts(issue)) {
-    for (const id of markerValues(text, WINDOW_MARKER)) windows.add(id)
+  for (const id of markerValues(issue.body, WINDOW_MARKER)) windows.add(id)
+  for (const comment of issue.comments) {
+    if (isLifecycleComment(comment)) continue
+    for (const id of markerValues(comment, WINDOW_MARKER)) windows.add(id)
   }
   return windows
 }
@@ -996,12 +1162,19 @@ function commentOnce(
   body: string,
 ): boolean {
   const current = readIssue(command, issueNumber)
-  if (current.comments.some((comment) => comment.includes(windowMarker(state.window.id)))) {
-    return false
+  const expected = normalizedContent(body)
+  const marker = windowMarker(state.window.id)
+  const marked = current.comments.filter((comment) => comment.includes(marker))
+  if (marked.length > 0) {
+    // A marker alone only proves some comment landed. The recovery replay is
+    // accepted only when one marked comment carries the full approved text.
+    if (marked.some((comment) => normalizedContent(comment) === expected)) return false
+    throw new RetroError(
+      `reconciliation failed: issue #${String(issueNumber)} carries a marked comment with different text than the approved one`,
+    )
   }
   gh(command, 'issue', 'comment', String(issueNumber), '--body', body)
   const readBack = readIssue(command, issueNumber)
-  const expected = normalizedContent(body)
   if (!readBack.comments.some((comment) => normalizedContent(comment) === expected)) {
     throw new RetroError(
       `read-back failed: the comment on issue #${String(issueNumber)} is missing`,
@@ -1045,18 +1218,53 @@ function issuesWithKey(inventory: readonly Issue[], key: string): Issue[] {
   return inventory.filter((issue) => issueKeys(issue).has(key))
 }
 
+/** The five public sections every created issue must carry. */
+const REQUIRED_SECTIONS = ['What', 'Evidence', 'Proposed change', 'Acceptance', 'Environment']
+
+/** Level-2 section bodies of one Markdown document, keyed by lower-case heading. */
+function sectionBodies(content: string): Map<string, string> {
+  const sections = new Map<string, string[]>()
+  let name: string | undefined
+  let lines: string[] = []
+  const flush = (): void => {
+    if (name !== undefined) sections.set(name, lines)
+  }
+  for (const line of content.split(/\r?\n/u)) {
+    const heading = /^##\s+(.+?)\s*$/u.exec(line)
+    if (heading !== null) {
+      flush()
+      name = (heading[1] ?? '').toLowerCase()
+      lines = []
+      continue
+    }
+    if (name !== undefined) lines.push(line)
+  }
+  flush()
+  return new Map([...sections].map(([key, value]) => [key, value.join('\n').trim()]))
+}
+
+/** Refuse a create body that omits or empties one of the five public sections. */
+function requirePublicationSections(content: string): void {
+  const bodies = sectionBodies(content)
+  const missing = REQUIRED_SECTIONS.filter(
+    (section) => (bodies.get(section.toLowerCase()) ?? '') === '',
+  )
+  if (missing.length > 0) {
+    throw new RetroError(
+      `the candidate body needs a non-empty ${missing.map((section) => `"${section}"`).join(', ')} section; every created issue carries What, Evidence, Proposed change, Acceptance, and Environment`,
+    )
+  }
+}
+
 /** Create one issue, read it back, and verify the approved payload. */
 function createIssue(command: Command, state: PublishState, candidate: PlanCandidate): number {
   if (candidate.title === undefined || candidate.body === undefined) {
-    throw new RetroError(`candidate "${candidate.key}" has no create content`)
+    throw new RetroError('the candidate has no create content')
   }
   const body = withMarkers(candidate.body, candidate.key, state.window.id)
-  requirePublicContent(
-    candidate.title,
-    { tracked: state.tracked },
-    `candidate "${candidate.key}" title`,
-  )
-  requirePublicContent(body, { tracked: state.tracked }, `candidate "${candidate.key}" body`)
+  requirePublicationSections(candidate.body)
+  requirePublicContent(candidate.title, { tracked: state.tracked }, 'the candidate title')
+  requirePublicContent(body, { tracked: state.tracked }, 'the candidate body')
   const result = call(command, 'gh', [
     'issue',
     'create',
@@ -1069,16 +1277,21 @@ function createIssue(command: Command, state: PublishState, candidate: PlanCandi
   ])
   if (result.status !== 0) {
     throw new RetroError(
-      `the create response for candidate "${candidate.key}" was not a success (${detailOf(result)}); the window stays pending, rerun to reconcile`,
+      `the create response for the candidate ranked ${String(candidate.rank)} was not a success (${detailOf(result)}); the window stays pending, rerun to reconcile`,
     )
   }
   const number = Number(/\/issues\/(\d+)(?:\/|$)/u.exec(result.stdout.trim())?.[1] ?? Number.NaN)
   if (!Number.isSafeInteger(number) || number < 1) {
     throw new RetroError(
-      `the create response for candidate "${candidate.key}" named no issue; the window stays pending, rerun to reconcile`,
+      `the create response for the candidate ranked ${String(candidate.rank)} named no issue; the window stays pending, rerun to reconcile`,
     )
   }
   const readBack = readIssue(command, number)
+  if (normalizedContent(readBack.title) !== normalizedContent(candidate.title)) {
+    throw new RetroError(
+      `read-back failed: issue #${String(number)} does not carry the approved title`,
+    )
+  }
   if (normalizedContent(readBack.body) !== normalizedContent(body)) {
     throw new RetroError(
       `read-back failed: issue #${String(number)} does not carry the approved body`,
@@ -1102,12 +1315,14 @@ function reconcileCreated(
 ): void {
   if (candidate.title !== undefined && candidate.body !== undefined) {
     const expected = withMarkers(candidate.body, candidate.key, state.window.id)
-    requirePublicContent(
-      candidate.title,
-      { tracked: state.tracked },
-      `candidate "${candidate.key}" title`,
-    )
-    requirePublicContent(expected, { tracked: state.tracked }, `candidate "${candidate.key}" body`)
+    requirePublicationSections(candidate.body)
+    requirePublicContent(candidate.title, { tracked: state.tracked }, 'the candidate title')
+    requirePublicContent(expected, { tracked: state.tracked }, 'the candidate body')
+    if (normalizedContent(issue.title) !== normalizedContent(candidate.title)) {
+      throw new RetroError(
+        `reconciliation failed: issue #${String(issue.number)} does not carry the approved title from the interrupted create`,
+      )
+    }
     if (normalizedContent(issue.body) !== normalizedContent(expected)) {
       throw new RetroError(
         `reconciliation failed: issue #${String(issue.number)} does not carry the approved body from the interrupted create`,
@@ -1128,13 +1343,11 @@ function recurOnIssue(
   ownedBy: ActiveChange | undefined,
 ): void {
   if (candidate.comment === undefined) {
-    throw new RetroError(
-      `candidate "${candidate.key}" matches issue #${String(issue.number)} but has no comment`,
-    )
+    throw new RetroError(`the candidate matching issue #${String(issue.number)} needs a comment`)
   }
   const prefix = ownedBy === undefined ? '' : `tracked in ${ownedBy.name}\n\n`
   const body = withMarkers(`${prefix}${candidate.comment}`, candidate.key, state.window.id)
-  requirePublicContent(body, { tracked: state.tracked }, `candidate "${candidate.key}" comment`)
+  requirePublicContent(body, { tracked: state.tracked }, 'the candidate comment')
 
   const windows = issueWindows(issue)
   windows.add(state.window.id)
@@ -1263,6 +1476,13 @@ export function publishPlan(options: PublishOptions): PublishResult {
             continue
           }
           canonical = inventory.find((issue) => issue.number === candidate.match)
+          if (canonical === undefined) {
+            state.withheld.push({
+              key: candidate.key,
+              reason: `declared match #${String(candidate.match)} is not in the inventory`,
+            })
+            continue
+          }
         } else if (ownedBy.fixes.length > 1) {
           state.withheld.push({
             key: candidate.key,
@@ -1270,9 +1490,18 @@ export function publishPlan(options: PublishOptions): PublishResult {
           })
           continue
         } else {
+          // Ownership is confirmed. With no public issue to receive the
+          // comment, the owning change stays the only destination: create nothing.
           const fix = ownedBy.fixes[0]
           canonical =
             fix === undefined ? undefined : inventory.find((issue) => issue.number === fix)
+          if (fix === undefined || canonical === undefined) {
+            state.withheld.push({
+              key: candidate.key,
+              reason: `owning change "${ownedBy.name}" names issue #${String(fix)}, which is not in the inventory`,
+            })
+            continue
+          }
         }
       }
       if (canonical === undefined && candidate.match !== undefined) {
@@ -1360,14 +1589,7 @@ export function publishPlan(options: PublishOptions): PublishResult {
       quiet,
     }
   } finally {
-    try {
-      const value: unknown = JSON.parse(readFileSync(lock, 'utf8'))
-      const owner = isRecord(value) ? value.pid : undefined
-      // Remove only the lock this publisher owns; a replaced lock belongs to another run.
-      if (owner === undefined || owner === process.pid) unlinkSync(lock)
-    } catch {
-      // A missing lock means the owned lock file was already removed.
-    }
+    releaseLock(lock)
   }
 }
 
@@ -1433,12 +1655,8 @@ export function main(argv: readonly string[], options: MainOptions = {}): number
         err(`session-retro: ${result.remedy}`)
         return 2
       }
-      const file = progressFile(root)
-      const progress = loadProgress(file)
-      if (progress.pending === undefined) {
-        progress.pending = result.prerequisites.window
-        saveProgress(file, progress)
-      }
+      // preflight has already frozen the pending window from a single, locked
+      // progress snapshot; the response is that same snapshot, never a reread.
       if (parsed.json) {
         out(
           JSON.stringify({

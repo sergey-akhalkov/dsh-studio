@@ -33,18 +33,24 @@ Run:
 node scripts/session-retro.ts preflight --json
 ```
 
-Stop before any public write when it reports a failure, and print its one-line remedy verbatim. It
-verifies the repository identity, `gh` authentication, the OpenSpec root, the three labels `retro`,
+Stop before any public write when it reports a failure, and print its one-line remedy verbatim. A
+failed prerequisite prints to stderr and exits `2`; a successful preflight prints JSON (or the
+two-line summary) to stdout and exits `0`; any other operational failure prints to stderr and exits
+`1`. Never read a failure as a window.
+
+It verifies the repository identity, `gh` authentication, the OpenSpec root, the three labels `retro`,
 `retro:repeat`, and `retro:hot`, and returns the frozen window:
 
-- `ok`, `window: { from, to }`, `firstRun`, `pending`, and `processed` on success;
-- `{ ok: false, remedy }` on a missing prerequisite.
+- `ok`, `window: { from, to }`, `firstRun`, `pending`, and `processed` in the success JSON;
+- a one-line remedy on stderr when a prerequisite is missing.
 
 The evidence tool `session_retro_evidence` must also be available in this session. If it is not,
 stop: the `dsh-studio-session-retro` row is disabled, and the owner enables it in the profile patch
 (`disabled: false`) and starts a fresh session.
 
-Nothing is written to GitHub and no repository file changes during preflight.
+Preflight writes nothing to GitHub and no tracked file, but it freezes the pending window in the
+private progress (`.dsh/session-retro/progress.json`). Rerunning it returns that same window, not a
+new one.
 
 ## The window
 
@@ -60,12 +66,16 @@ Nothing is written to GitHub and no repository file changes during preflight.
 
 ## Evidence
 
-Call the tool once per window, passing `from` as `since`, `to` as `until`, and the `processed` map
-from preflight or the previous digest:
+Call the tool once per window. On the first run omit `since`, because `window.from` is null; on every
+later run pass `window.from` as `since`. Always pass `window.to` as `until` and the `processed` map
+that preflight returned:
 
 ```text
-session_retro_evidence(since: <from>, until: <to>, processed: <processed>)
+session_retro_evidence(since: <window.from>, until: <window.to>, processed: <preflight processed>)
 ```
+
+The digest's own `processed` map is not an input: write it into the plan, where publication records
+the positions this window examined.
 
 The digest is the only session evidence you receive. It has these fields:
 
@@ -79,12 +89,16 @@ The digest is the only session evidence you receive. It has these fields:
 - `findings` — review-finding classes with counts and one bounded example;
 - `checkpoints` — outcome, bottleneck action, remedy targets, and turn;
 - `changes` — active and archived changes with `Fixes`, active scope, and review completeness;
-- `processed` — event positions to pass on the next run;
+- `processed` — event positions to write into the plan for the next run;
 - `omitted` — examples dropped by the 32 KiB bound.
 
 Read it once. Do not search the session corpus yourself, do not ask for a transcript, and do not treat
 one finding class as a cause: `missing-test (142)` is not a proposal until the evidence shows the
 shared trigger, the intervention, and what could have caught it earlier.
+
+The public Evidence section may contain only aggregate counts, repository facts, and a synthetic
+example. Never put a session quote in it, and never put any blockquote in public content: a quote has
+no verifiable public provenance, so the script rejects it regardless of length.
 
 A partial digest does not stop positive evidence from supporting a recommendation. It does stop a
 quiet-window close: pass `fullyObserved: false` in the plan whenever `complete` is `false`.
@@ -120,7 +134,8 @@ comments. When `complete` is `false`, stop: a truncated inventory blocks every c
 Match by hidden key and by meaning, across titles, bodies, and comments:
 
 - the hidden key is `<!-- dsh-studio:retro-key=<key> -->`; a different wording may keep the same key;
-- a match in an existing issue body **or comment** prevents creation; use that issue;
+- a match in an existing issue body **or comment** — a comment-only match — prevents creation; use
+  that issue;
 - compare the cause, the intervention, and the acceptance condition; a shared broad class or file is
   not a match;
 - a differently worded match keeps the canonical issue and key.
@@ -175,6 +190,35 @@ Every fact must be implementable and testable from the issue and the tracked rep
 only paths that exist in the tracked checkout. Use synthetic examples for session material; never
 quote a real session or name a foreign project.
 
+A complete synthetic example — aggregates, a repository condition, and a synthetic fixture only:
+
+```markdown
+## What
+
+The dependency panel renders a blank range cell when a package manifest declares no Node runtime
+window, so a reader cannot tell "no declared window" from "not loaded".
+
+## Evidence
+
+Two completed windows and three review findings of class `missing-test` name the same trigger. The
+synthetic condition: a manifest without an `engines.node` field renders the blank cell.
+
+## Proposed change
+
+Render "not declared" when the manifest has no `engines.node` field; the change belongs in
+`packages/plugin-dependencies/src/client/page.tsx`, where the row's range cell is rendered.
+
+## Acceptance
+
+The fixture `packages/plugin-dependencies/test/acceptance.test.ts` gains a manifest without an
+`engines.node` field and expects "not declared"; the fixture fails before the change and passes after
+it.
+
+## Environment
+
+DSH 0.2.2-rc.2, Node 24.18.1, pnpm 11.28.5; all named paths are tracked in the repository.
+```
+
 ## Unsafe or underspecified ideas
 
 Withhold a candidate instead of publishing when any of these is true:
@@ -197,11 +241,13 @@ node scripts/session-retro.ts publish --plan .dsh/session-retro/plan.json
 
 Write the plan file with the JSON shape the script documents. Every public create, comment, label,
 close, and reopen goes through this script; never call `gh issue create`, `gh issue comment`,
-`gh issue edit`, `gh issue close`, or `gh issue reopen` yourself.
+`gh issue edit`, `gh issue close`, or `gh issue reopen` yourself. Put the digest's `processed` map in
+the plan; the tool input took preflight's map instead.
 
-The script re-runs preflight, re-reads the whole inventory and active changes, validates the exact
-outgoing title, body, hidden markers, and comments with `scanMachinePaths`, `scanSecrets`, and the
-additional session-identifier, credential, absolute-path, traversal, untracked-path, and
+The script refuses a create whose body lacks a non-empty What, Evidence, Proposed change, Acceptance,
+or Environment section, re-runs preflight, re-reads the whole inventory and active changes, validates
+the exact outgoing title, body, hidden markers, and comments with `scanMachinePaths`, `scanSecrets`,
+and the additional session-identifier, credential, absolute-path, traversal, untracked-path, and
 foreign-project rules, then applies one change at a time. A failed validation sends no write and
 prints only the failing rule, never the rejected value.
 
@@ -212,9 +258,15 @@ Publication outcomes:
 - `withheld` — overflow, ambiguous ownership, or unverified public provenance;
 - `quiet` — per-issue quiet-window state.
 
-The script reads the stored issue and comment back after every write and compares them with the
-approved content. Only then does it record the window as successful. Replaying a completed window
-creates no issue and posts no second comment.
+The script reads the stored issue and comment back after every write and compares the full stored
+title, body, and marked comment text with the approved plan; a difference keeps the plan and the
+pending window instead of recording the window as successful. Replaying a completed window creates no
+issue and posts no second comment.
+
+After the script reports success, read each created issue once and verify that all five sections are
+complete, that the acceptance check runs from the issue and the tracked checkout alone, and that no
+fact depends on a local session or `.dsh` state. Report a gap in the private report; never edit the
+issue with `gh` to repair it.
 
 ## Recurrence and priority
 
@@ -278,8 +330,10 @@ One table with the action, issue number, labels, and reason is enough.
   `sergey-akhalkov/dsh-studio`.
 - Never create an OpenSpec change, implement a recommendation, publish a report elsewhere, or maintain
   a local or Hindsight idea backlog.
-- Never put a session identifier, session quote, machine path, credential, token, foreign project
-  name, or untracked path into public content, including hidden HTML comments. The script validates
-  hidden markers too.
+- Never put a session identifier, a session quote, a blockquote, an absolute path, a machine path, a
+  credential, a token, a foreign project name, or an untracked path — including a bare root-level
+  file name — into public content, including hidden HTML comments. A quote has no verifiable public
+  provenance, so the script rejects every blockquote, however short. The script validates hidden
+  markers too.
 - The owner controls activation and cadence. To stop future runs, disable the weekly Harness task and
   the `dsh-studio-session-retro` row.

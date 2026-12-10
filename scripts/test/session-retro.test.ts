@@ -1,7 +1,9 @@
+import { spawnSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
   type Command,
@@ -55,6 +57,7 @@ interface FakeIssue {
   labels: string[]
   body: string
   comments: string[]
+  pullRequest?: boolean
 }
 
 function ok(text: string): CommandResult {
@@ -78,6 +81,10 @@ class FakeGitHub {
   repoName = REPOSITORY
   changes: string[] = []
   tracked: string[] = ['README.md', 'scripts/x.ts', 'docs/plugins.md']
+  /** Text appended to the stored title, simulating a mutated public title. */
+  storedTitleSuffix = ''
+  /** How `openspec list` fails, when it does. */
+  openspecFailure: 'missing-cli' | 'no-root' | undefined
 
   readonly command: Command = (program, args) => {
     this.calls.push({ program, args: [...args] })
@@ -87,6 +94,12 @@ class FakeGitHub {
   handle(program: string, args: readonly string[]): CommandResult {
     if (program === 'git' && args[0] === 'ls-files') return ok(this.tracked.join('\n'))
     if (program === 'openspec' && args[0] === 'list') {
+      if (this.openspecFailure === 'missing-cli') {
+        return { status: null, stdout: '', stderr: 'spawn openspec ENOENT' }
+      }
+      if (this.openspecFailure === 'no-root') {
+        return { status: 1, stdout: JSON.stringify({ root: null, changes: [] }), stderr: 'no root' }
+      }
       return ok(
         JSON.stringify({
           root: { path: 'root' },
@@ -105,21 +118,18 @@ class FakeGitHub {
     if (group === 'label' && action === 'list') {
       return ok(JSON.stringify(this.labels.map((name) => ({ name }))))
     }
-    if (group === 'api' && action === '--paginate') {
+    if (group === 'api' && action === '--jq') {
       if (this.apiFailure) return failed('api unavailable')
-      const pages: unknown[][] = []
-      for (let index = 0; index < this.issues.length; index += this.pageSize) {
-        pages.push(
-          this.issues.slice(index, index + this.pageSize).map((issue) => ({
-            number: issue.number,
-            title: issue.title,
-            state: issue.state.toLowerCase(),
-            labels: issue.labels.map((name) => ({ name })),
-            body: issue.body,
-          })),
-        )
-      }
-      return ok(JSON.stringify(pages))
+      // One page per call; the jq projection the script asks for carries only
+      // the number and the pull-request flag, never an issue body.
+      const query = rest[1] ?? ''
+      const page = Number(/[?&]page=(\d+)/u.exec(query)?.[1] ?? '1')
+      const start = (page - 1) * this.pageSize
+      const entries = this.issues.slice(start, start + this.pageSize).map((issue) => ({
+        number: issue.number,
+        pull_request: issue.pullRequest === true ? {} : null,
+      }))
+      return ok(JSON.stringify(entries))
     }
     if (group === 'issue' && action === 'view') {
       const issue = this.issue(Number(rest[0]))
@@ -141,7 +151,14 @@ class FakeGitHub {
       const labels = optionAll(rest, '--label')
       const number = this.nextNumber
       this.nextNumber += 1
-      this.issues.push({ number, title, state: 'OPEN', labels, body, comments: [] })
+      this.issues.push({
+        number,
+        title: `${title}${this.storedTitleSuffix}`,
+        state: 'OPEN',
+        labels,
+        body,
+        comments: [],
+      })
       // A lost response simulates a create that landed but whose client saw an error.
       if (this.lostCreateResponse) return failed('connection reset')
       return ok(`https://github.com/${REPOSITORY}/issues/${String(number)}`)
@@ -298,17 +315,26 @@ function outLines(): { lines: string[]; out: (line: string) => void } {
 
 describe('session-retro sanitizer', () => {
   const tracked = new Set([
+    'README.md',
     'scripts/x.ts',
     'docs/plugins.md',
     'packages/plugin-session-retro/SKILL.md',
   ])
   const windowsPath = ['C', ':', '\\', 'Users', '\\', 'Someone', '\\', 'repo.ts'].join('')
   const homePath = ['/', 'home', '/', 'someone', '/', 'private-project', '/', 'notes.md'].join('')
+  const absolutePath = ['', 'tmp', 'someone', 'private', 'notes.md'].join('/')
+  const password = ['hunter2', 'correct', 'horse'].join('')
   const sessionId = ['123e4567', 'e89b', '12d3', 'a456', '426614174000'].join('-')
   const token = ['ghp', '_', 'abcdefghijklmnopqrst'].join('')
 
   it('accepts ordinary content with a tracked repository-relative path', () => {
     expect(sanitizePublic('See `scripts/x.ts` and `docs/plugins.md`.', { tracked })).toEqual([])
+    expect(sanitizePublic('See README.md for the install steps.', { tracked })).toEqual([])
+    // Markup does not turn a safe word pair or this repository's own owner/name
+    // into an untracked path.
+    expect(
+      sanitizePublic('Use `input/output` and `sergey-akhalkov/dsh-studio`.', { tracked }),
+    ).toEqual([])
   })
 
   it('reports every prohibited data class without echoing its value', () => {
@@ -316,11 +342,18 @@ describe('session-retro sanitizer', () => {
       { content: `An example at ${windowsPath}`, rule: 'machine path' },
       { content: `Read ${homePath} for the example`, rule: 'machine path' },
       { content: 'Rooted at /etc/session-retro.conf', rule: 'absolute path' },
+      { content: `See \`${absolutePath}\` for details.`, rule: 'absolute path' },
       { content: 'See ../outside/notes.md', rule: 'path traversal' },
       { content: `Session ${sessionId} failed.`, rule: 'session identifier' },
       { content: `<!-- hidden ${sessionId} -->`, rule: 'session identifier' },
       { content: `> ${'quoted session text '.repeat(20)}`, rule: 'session quote' },
+      { content: '> Please stop rewriting unrelated files.', rule: 'session quote' },
       { content: `Use ${token} for the API.`, rule: 'credential or token value' },
+      {
+        content: `{"password": "${password}"}`,
+        rule: 'credential or token value',
+      },
+      { content: `The stored password: ${password}`, rule: 'credential or token value' },
       {
         content: ['-----BEGIN', 'OPENSSH', 'PRIVATE KEY-----'].join(' '),
         rule: 'credential',
@@ -329,6 +362,7 @@ describe('session-retro sanitizer', () => {
         content: 'See packages/plugin-session-retro/src/host/missing.ts',
         rule: 'untracked path reference',
       },
+      { content: 'See retro-notes.md for the details.', rule: 'untracked path reference' },
       { content: 'Compare other-org/foreign-repo for the pattern.', rule: 'foreign project name' },
       { content: '   ', rule: 'empty content' },
     ]
@@ -339,6 +373,8 @@ describe('session-retro sanitizer', () => {
       expect(rules.join(' ')).not.toContain('Someone')
       expect(rules.join(' ')).not.toContain('abcdefghijklmnopqrst')
       expect(rules.join(' ')).not.toContain(sessionId)
+      expect(rules.join(' ')).not.toContain(password)
+      expect(rules.join(' ')).not.toContain(absolutePath)
     }
   })
 
@@ -435,13 +471,88 @@ describe('session-retro preflight and inventory', () => {
     expect(retry.window).toEqual(firstWindow())
   })
 
+  it('distinguishes a missing OpenSpec CLI from a missing OpenSpec root', async () => {
+    const root = await tempRepo()
+    const missingCli = new FakeGitHub()
+    missingCli.openspecFailure = 'missing-cli'
+    const missingErrors: string[] = []
+    expect(
+      main(['preflight', '--json'], {
+        root,
+        command: missingCli.command,
+        now: NOW,
+        out: () => undefined,
+        err: (line) => missingErrors.push(line),
+      }),
+    ).toBe(2)
+    expect(missingErrors.join(' ')).toContain('the OpenSpec CLI could not run')
+    expect(missingErrors.join(' ')).toContain('npm install -g @fission-ai/openspec')
+    expect(missingErrors.join(' ')).not.toContain('no OpenSpec root')
+
+    const noRoot = new FakeGitHub()
+    noRoot.openspecFailure = 'no-root'
+    const noRootErrors: string[] = []
+    expect(
+      main(['preflight', '--json'], {
+        root,
+        command: noRoot.command,
+        now: NOW,
+        out: () => undefined,
+        err: (line) => noRootErrors.push(line),
+      }),
+    ).toBe(2)
+    expect(noRootErrors.join(' ')).toContain('no OpenSpec root')
+  })
+
+  it('races no live publisher: preflight needs the same lock as publish', async () => {
+    const root = await tempRepo()
+    const fake = new FakeGitHub()
+    await mkdir(join(root, '.dsh', 'session-retro'), { recursive: true })
+    await writeFile(lockFile(root), '{"pid":1}\n', 'utf8')
+    const errors: string[] = []
+    const code = main(['preflight', '--json'], {
+      root,
+      command: fake.command,
+      now: NOW,
+      out: () => undefined,
+      err: (line) => errors.push(line),
+    })
+    // A preflight that cannot take the lock must not read or rewrite the
+    // progress a publisher is finishing.
+    expect(code).toBe(1)
+    expect(errors.join(' ')).toContain('publisher holds the lock')
+    expect(existsSync(progressFile(root))).toBe(false)
+    expect(fake.mutations()).toEqual([])
+  })
+
+  it('runs preflight under plain Node without a TypeScript transform', async () => {
+    const root = await tempRepo()
+    const script = fileURLToPath(new URL('../session-retro.ts', import.meta.url))
+    const result = spawnSync(process.execPath, [script, 'preflight', '--json'], {
+      cwd: root,
+      encoding: 'utf8',
+      timeout: 60_000,
+      // An empty PATH keeps the check hermetic: preflight must load the module
+      // and report its first missing prerequisite instead of finding a real CLI.
+      env: { ...process.env, PATH: '' },
+    })
+    expect(result.error).toBeUndefined()
+    expect(result.status).toBe(2)
+    // A parameter property or another transform-only syntax fails module load
+    // before main() runs; preflight prints its remedy and exits 2 instead.
+    expect(result.stderr).toContain('session-retro:')
+    expect(result.stderr).not.toContain('ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX')
+  })
+
   it('reads every inventory page and preserves an incomplete inventory as a failure', async () => {
     const root = await tempRepo()
     const fake = new FakeGitHub()
-    fake.pageSize = 2
-    for (let number = 1; number <= 5; number += 1) {
+    for (let number = 1; number <= 100; number += 1) {
       fake.seed({ number, title: `Issue ${String(number)}`, body: '' })
     }
+    // The issues endpoint also lists pull requests; a page must not invent an
+    // issue for one. A page shorter than the requested size ends the walk.
+    fake.seed({ number: 101, title: 'A pull request', body: '', pullRequest: true })
     const lines: string[] = []
     expect(
       main(['inventory', '--json'], {
@@ -454,7 +565,14 @@ describe('session-retro preflight and inventory', () => {
     ).toBe(0)
     const payload = JSON.parse(lines[0] ?? '{}') as { complete: boolean; issues: unknown[] }
     expect(payload.complete).toBe(true)
-    expect(payload.issues).toHaveLength(5)
+    expect(payload.issues).toHaveLength(100)
+    const apiCalls = fake.calls.filter((call) => call.program === 'gh' && call.args[0] === 'api')
+    expect(apiCalls).toHaveLength(2)
+    for (const call of apiCalls) {
+      expect(call.args).not.toContain('--slurp')
+      expect(call.args).not.toContain('--paginate')
+      expect(call.args.at(-1)).toContain('page=')
+    }
 
     const broken = new FakeGitHub()
     broken.apiFailure = true
@@ -526,6 +644,8 @@ describe('session-retro publication', () => {
     ])
     const titleRun = runPublish(titleFake, titleRoot, await writePlan(titleRoot, titlePlan))
     expect(titleRun.error?.message).toContain('title rejected')
+    // A rejected candidate is named by field or number, never by its key.
+    expect(titleRun.error?.message).not.toContain('idea-title-001')
     expect(titleFake.mutations()).toEqual([])
 
     const bodyRoot = await tempRepo()
@@ -561,6 +681,219 @@ describe('session-retro publication', () => {
     )
     expect(commentRun.error?.message).toContain('comment rejected')
     expect(commentFake.mutations()).toEqual([])
+  })
+
+  it('sends no write when a credential field reaches a create body', async () => {
+    const root = await tempRepo()
+    const fake = new FakeGitHub()
+    const password = ['hunter2', 'correct', 'horse'].join('')
+    const base = safeCandidate('idea-password-1', 1).body ?? ''
+    const planFile = await writePlan(
+      root,
+      planFor(firstWindow(), [
+        {
+          ...safeCandidate('idea-password-1', 1),
+          body: `${base}\n\n\`\`\`json\n{"password": "${password}"}\n\`\`\``,
+        },
+      ]),
+    )
+    const { error } = runPublish(fake, root, planFile)
+    expect(error?.message).toContain('credential or token value')
+    expect(error?.message).not.toContain(password)
+    expect(fake.mutations()).toEqual([])
+    expect(existsSync(planFile)).toBe(true)
+    expect(JSON.parse(await readFile(progressFile(root), 'utf8')).pending).toBeDefined()
+  })
+
+  it('sends no write when a short owner quote reaches public evidence', async () => {
+    const root = await tempRepo()
+    const fake = new FakeGitHub()
+    const candidate = safeCandidate('idea-quote-01', 1)
+    const quoted = (candidate.body ?? '').replace(
+      'One observed window; the design missed the profile shape and the review repeated it.',
+      '> Please stop rewriting unrelated files.',
+    )
+    expect(quoted).toContain('> Please stop rewriting unrelated files.')
+    const planFile = await writePlan(root, planFor(firstWindow(), [{ ...candidate, body: quoted }]))
+    const { error } = runPublish(fake, root, planFile)
+    expect(error?.message).toContain('session quote')
+    expect(fake.mutations()).toEqual([])
+    expect(existsSync(planFile)).toBe(true)
+    expect(JSON.parse(await readFile(progressFile(root), 'utf8')).pending).toBeDefined()
+  })
+
+  it('sends no write for a backticked absolute path or an untracked root-level file', async () => {
+    const absoluteRoot = await tempRepo()
+    const absoluteFake = new FakeGitHub()
+    const absolutePath = ['', 'tmp', 'someone', 'private', 'notes.md'].join('/')
+    const absolutePlan = planFor(firstWindow(), [
+      {
+        ...safeCandidate('idea-absolute-1', 1),
+        body: `${safeCandidate('idea-absolute-1', 1).body ?? ''}\n\nSee \`${absolutePath}\` for the output.`,
+      },
+    ])
+    const absoluteFile = await writePlan(absoluteRoot, absolutePlan)
+    const absoluteRun = runPublish(absoluteFake, absoluteRoot, absoluteFile)
+    expect(absoluteRun.error?.message).toContain('absolute path')
+    expect(absoluteRun.error?.message).not.toContain(absolutePath)
+    expect(absoluteFake.mutations()).toEqual([])
+    expect(existsSync(absoluteFile)).toBe(true)
+
+    const fileRoot = await tempRepo()
+    const fileFake = new FakeGitHub()
+    const filePlan = planFor(firstWindow(), [
+      {
+        ...safeCandidate('idea-untracked-1', 1),
+        body: `${safeCandidate('idea-untracked-1', 1).body ?? ''}\n\nSee retro-notes.md for the output.`,
+      },
+    ])
+    const filePlanFile = await writePlan(fileRoot, filePlan)
+    const fileRun = runPublish(fileFake, fileRoot, filePlanFile)
+    expect(fileRun.error?.message).toContain('untracked path reference')
+    expect(fileFake.mutations()).toEqual([])
+    expect(existsSync(filePlanFile)).toBe(true)
+  })
+
+  it('keeps the plan pending when the stored title differs from the approved one', async () => {
+    const root = await tempRepo()
+    const fake = new FakeGitHub()
+    fake.storedTitleSuffix = ' (edited later)'
+    const planFile = await writePlan(
+      root,
+      planFor(firstWindow(), [safeCandidate('idea-title-drift', 1)]),
+    )
+    const { error } = runPublish(fake, root, planFile)
+    expect(error?.message).toContain('does not carry the approved title')
+    expect(fake.creates()).toHaveLength(1)
+    expect(existsSync(planFile)).toBe(true)
+    const progress = JSON.parse(await readFile(progressFile(root), 'utf8')) as Progress
+    expect(progress.pending).toEqual(firstWindow())
+    expect(progress.lastCutoff).toBeUndefined()
+  })
+
+  it('keeps the plan pending when a reconciled create carries a different title', async () => {
+    const root = await tempRepo()
+    const fake = new FakeGitHub()
+    const window = firstWindow()
+    const candidate = safeCandidate('idea-reconcile-drift', 1)
+    fake.seed({
+      number: 100,
+      title: 'A different stored title',
+      labels: ['retro'],
+      body: `${(candidate.body ?? '').trimEnd()}\n\n<!-- dsh-studio:retro-key=${candidate.key} -->\n<!-- dsh-studio:retro-window=${window.id} -->\n`,
+    })
+    const planFile = await writePlan(root, planFor(window, [candidate]))
+    const { error } = runPublish(fake, root, planFile)
+    expect(error?.message).toContain('approved title from the interrupted create')
+    expect(fake.creates()).toEqual([])
+    expect(existsSync(planFile)).toBe(true)
+    expect(JSON.parse(await readFile(progressFile(root), 'utf8')).pending).toBeDefined()
+  })
+
+  it('keeps the plan pending when a marked comment carries different text', async () => {
+    const root = await tempRepo()
+    const fake = new FakeGitHub()
+    const window = firstWindow()
+    const issue = fake.seed({
+      number: 21,
+      labels: ['retro'],
+      body: '<!-- dsh-studio:retro-key=idea-comment-drift -->',
+      comments: [`A different recurrence.\n\n<!-- dsh-studio:retro-window=${window.id} -->\n`],
+    })
+    const planFile = await writePlan(
+      root,
+      planFor(window, [
+        { key: 'idea-comment-drift', rank: 1, comment: 'The approved recurrence text.' },
+      ]),
+    )
+    const { error } = runPublish(fake, root, planFile)
+    expect(error?.message).toContain('marked comment with different text')
+    expect(issue.comments).toHaveLength(1)
+    expect(fake.mutations()).toEqual([])
+    expect(existsSync(planFile)).toBe(true)
+    expect(JSON.parse(await readFile(progressFile(root), 'utf8')).pending).toBeDefined()
+  })
+
+  it('withholds an owned candidate whose public Fixes issue is missing', async () => {
+    const root = await tempRepo()
+    await writeRepoFile(
+      root,
+      'openspec/changes/owned-missing/proposal.md',
+      '# Proposal\n\nFixes #77\n',
+    )
+    await writeRepoFile(root, 'openspec/changes/owned-missing/tasks.md', '# Tasks\n')
+    const fake = new FakeGitHub()
+    fake.changes = ['owned-missing']
+    const candidate = {
+      ...safeCandidate('idea-owned-missing', 1),
+      owningChange: 'owned-missing',
+      comment: 'The active change owns this intervention.',
+    }
+    const planFile = await writePlan(root, planFor(firstWindow(), [candidate]))
+    const { result, error } = runPublish(fake, root, planFile)
+    expect(error).toBeUndefined()
+    expect(fake.creates()).toEqual([])
+    expect(result?.created).toEqual([])
+    expect(result?.commented).toEqual([])
+    expect(JSON.stringify(result?.withheld)).toContain(
+      'names issue #77, which is not in the inventory',
+    )
+    expect(existsSync(planFile)).toBe(false)
+  })
+
+  it('refuses a create that omits a publication section', async () => {
+    const root = await tempRepo()
+    const fake = new FakeGitHub()
+    const candidate = {
+      ...safeCandidate('idea-sections-1', 1),
+      body: '## What\n\nThe panel rendered a blank row instead of the intended placeholder.\n',
+    }
+    const planFile = await writePlan(root, planFor(firstWindow(), [candidate]))
+    const { error } = runPublish(fake, root, planFile)
+    expect(error?.message).toContain('"Evidence"')
+    expect(fake.mutations()).toEqual([])
+    expect(existsSync(planFile)).toBe(true)
+  })
+
+  it('does not let a one-off close marker raise the recurrence labels', async () => {
+    const root = await tempRepo()
+    const fake = new FakeGitHub()
+    const window = firstWindow()
+    const issue = fake.seed({
+      number: 31,
+      labels: ['retro'],
+      body: [
+        'A recurring idea.',
+        '',
+        '<!-- dsh-studio:retro-key=idea-closed-hot -->',
+        '<!-- dsh-studio:retro-window=start..2026-01-01T00:00:00.000Z -->',
+      ].join('\n'),
+      comments: [
+        [
+          'No recurrence in four consecutive fully observed retrospective windows. Closing as a one-off.',
+          '',
+          'retro:one-off',
+          '',
+          '<!-- dsh-studio:retro-window=start..2026-02-01T00:00:00.000Z -->',
+        ].join('\n'),
+      ],
+    })
+    saveProgress(progressFile(root), {
+      version: 1,
+      processed: {},
+      quiet: {},
+      recentWindows: [],
+      pending: window,
+    })
+    const planFile = await writePlan(
+      root,
+      planFor(window, [{ key: 'idea-closed-hot', rank: 1, comment: 'A new observation.' }]),
+    )
+    const { result, error } = runPublish(fake, root, planFile)
+    expect(error).toBeUndefined()
+    // The close marker is lifecycle state, not a third observation window.
+    expect(issue.labels).toEqual(['retro', 'retro:repeat'])
+    expect(result?.commented).toEqual([31])
   })
 
   it('caps creates at three, ranks the candidates, and reports the overflow privately', async () => {

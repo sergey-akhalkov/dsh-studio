@@ -550,6 +550,10 @@ describe('session retrospective bounds', () => {
       0,
     )
     expect(digest.ownerFeedback.length).toBeLessThan(600)
+    // A dropped example could have been the recurrence that keeps a quiet window
+    // open, so the window is not complete even though every source was readable.
+    expect(digest.complete).toBe(false)
+    expect(digest.gaps.join(' ')).toContain('dropped to keep the digest inside its bound')
   })
 
   it('never returns a full transcript and truncates an oversized owner message', async () => {
