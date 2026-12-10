@@ -492,6 +492,11 @@ describe('session-retro publication', () => {
     expect(progress.pending).toBeUndefined()
     expect(progress.lastCutoff).toBe(firstWindow().to)
     expect(progress.recentWindows.at(-1)?.fullyObserved).toBe(true)
+    // The public call surface is the repository, auth, labels, inventory, and issues.
+    const groups = new Set(
+      fake.calls.filter((call) => call.program === 'gh').map((call) => call.args[0]),
+    )
+    for (const group of groups) expect(['repo', 'auth', 'label', 'api', 'issue']).toContain(group)
   })
 
   it('sends no write when a hidden marker carries a session identifier', async () => {
@@ -509,6 +514,53 @@ describe('session-retro publication', () => {
     expect(fake.mutations()).toEqual([])
     expect(existsSync(planFile)).toBe(true)
     expect(JSON.parse(await readFile(progressFile(root), 'utf8')).pending).toBeDefined()
+  })
+
+  it('blocks contaminated title, body, and comment variants before the write endpoint', async () => {
+    const sessionId = ['123e4567', 'e89b', '12d3', 'a456', '426614174000'].join('-')
+
+    const titleRoot = await tempRepo()
+    const titleFake = new FakeGitHub()
+    const titlePlan = planFor(firstWindow(), [
+      { ...safeCandidate('idea-title-001', 1), title: `Retro ${sessionId}` },
+    ])
+    const titleRun = runPublish(titleFake, titleRoot, await writePlan(titleRoot, titlePlan))
+    expect(titleRun.error?.message).toContain('title rejected')
+    expect(titleFake.mutations()).toEqual([])
+
+    const bodyRoot = await tempRepo()
+    const bodyFake = new FakeGitHub()
+    const bodyPlan = planFor(firstWindow(), [
+      {
+        ...safeCandidate('idea-body-0001', 1),
+        body: `${safeCandidate('idea-body-0001', 1).body ?? ''}\n\n${['ghp', '_', 'abcdefghijklmnopqrst'].join('')}`,
+      },
+    ])
+    const bodyRun = runPublish(bodyFake, bodyRoot, await writePlan(bodyRoot, bodyPlan))
+    expect(bodyRun.error?.message).toContain('credential or token value')
+    expect(bodyFake.mutations()).toEqual([])
+
+    const commentRoot = await tempRepo()
+    const commentFake = new FakeGitHub()
+    commentFake.seed({
+      number: 21,
+      labels: ['retro'],
+      body: '<!-- dsh-studio:retro-key=idea-comment-02 -->',
+    })
+    const commentPlan = planFor(firstWindow(), [
+      {
+        key: 'idea-comment-02',
+        rank: 1,
+        comment: `A recurrence quoting a session ${sessionId}.`,
+      },
+    ])
+    const commentRun = runPublish(
+      commentFake,
+      commentRoot,
+      await writePlan(commentRoot, commentPlan),
+    )
+    expect(commentRun.error?.message).toContain('comment rejected')
+    expect(commentFake.mutations()).toEqual([])
   })
 
   it('caps creates at three, ranks the candidates, and reports the overflow privately', async () => {
