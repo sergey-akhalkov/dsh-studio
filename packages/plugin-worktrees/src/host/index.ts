@@ -15,6 +15,7 @@ import {
   removeCheckout,
   resolveRepositoryIdentity,
   samePath,
+  WalkStaleError,
   type WorktreeFacts,
 } from './git.js'
 import { overviewPayload, workspaceId } from './overview.js'
@@ -203,6 +204,11 @@ export interface WorktreeHostOptions {
     expected?: { readonly commonDir: string; readonly commonId?: string },
     /** Paths an older snapshot knew; the fresh registration decides which vanished. */
     previousPaths?: readonly string[],
+    /**
+     * False aborts a deep walk whose registration bounds moved after its final
+     * listing; the Host repeats it with the newer exclusions.
+     */
+    walkCurrent?: () => boolean,
   ) => Promise<RepositoryFacts>
   /** The repository's checkout paths; tests inject the fake repository's list. */
   readonly readCheckouts?: (primary: string) => Promise<readonly string[]>
@@ -248,6 +254,12 @@ interface Target {
   checkouts: readonly string[]
   /** Paths the last identity check's listing named, kept for the next walk. */
   knownPaths?: readonly string[]
+  /**
+   * Paths request identity checks listed, kept until a fresh registration
+   * reconciles them. A later enrollment replaces {@link knownPaths}, so the
+   * check's own registration version needs a record of its own.
+   */
+  checked: Set<string>
   readonly reports: ReportStore
   readonly sweeper: WorkspaceSweeper
   /** A live agent identified this repository, so it owns a schedule once possible. */
@@ -417,6 +429,7 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
   const lastKnownPaths = (target: Target, entry: InventoryEntry): readonly string[] => [
     ...target.checkouts,
     ...(target.knownPaths ?? []),
+    ...target.checked,
     ...(entry.display?.facts.worktrees.map((facts) => facts.checkout.path) ?? []),
     ...entry.verified,
     ...entry.prunable,
@@ -442,7 +455,26 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
       rememberVanished(entry, path)
       recorded = true
     }
+    // The check's listing is kept as its own registration version until a fresh
+    // registration reconciles it: a later enrollment may replace knownPaths
+    // before this list reaches a walk.
+    for (const path of paths) {
+      if ([...target.checked].some((other) => samePath(other, path))) continue
+      target.checked.add(path)
+    }
     if (recorded) entry.deep = undefined
+  }
+
+  /**
+   * Keep one identity check's listing as a walk-verified registration version:
+   * the next walk's reconciliation decides which of its paths vanished and
+   * keeps them excluded from both the deep and the size walk.
+   */
+  const rememberVerifiedListing = (entry: InventoryEntry, paths: readonly string[]): void => {
+    for (const path of paths) {
+      if ([...entry.verified].some((known) => samePath(known, path))) continue
+      entry.verified.add(path)
+    }
   }
 
   /**
@@ -471,6 +503,10 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
         for (const path of lastKnownPaths(target, entry)) {
           if (!paths.some((other) => samePath(other, path))) rememberVanished(entry, path)
         }
+        // The request-check listings are reconciled against this registration:
+        // a path they named and this one dropped is already a tombstone, and the
+        // rest are current registration roots.
+        target.checked.clear()
         // Only a newer registration that lists a path as a working tree
         // re-confirms it; a path that merely disappeared stays hidden.
         for (const checkout of entries) {
@@ -665,6 +701,7 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
     entry: InventoryEntry,
     depth: 'display' | 'full',
     previousPaths?: readonly string[],
+    walkCurrent?: () => boolean,
   ): Promise<RepositoryFacts> => {
     // The expected identity travels with the read, so a replacement is refused
     // before any checkout of it is read. A path from an older snapshot travels
@@ -677,6 +714,7 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
         ...(entry.commonId === undefined ? {} : { commonId: entry.commonId }),
       },
       previousPaths,
+      walkCurrent,
     )
     if (facts.commonDir !== entry.commonDir) {
       throw new Error('the workspace now resolves to another repository')
@@ -808,10 +846,26 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
           }
           excludes.push(path)
         }
-        const facts = await readSnapshot(workspace, entry, 'full', excludes)
+        let facts: RepositoryFacts
+        try {
+          facts = await readSnapshot(workspace, entry, 'full', excludes, () => {
+            return entry.walkEpoch === walkEpoch
+          })
+        } catch (error) {
+          if (!(error instanceof WalkStaleError)) throw error
+          // The bounds moved while the walk ran: the identity check's listing is
+          // a registration version of its own, so save it before the repeat
+          // reconciles it against the next one.
+          rememberVerifiedListing(entry, ownListing)
+          entry.repeatDeep = true
+          return
+        }
         if (entry.walkEpoch !== walkEpoch) {
           // The registration moved after this walk fixed its bounds: the facts
-          // belong to an older version and a fresh walk repeats with them.
+          // belong to an older version and a fresh walk repeats with them. The
+          // identity check's listing goes with it, or a tree only it named is
+          // lost and the repeat walks the old directory.
+          rememberVerifiedListing(entry, ownListing)
           entry.repeatDeep = true
         } else if (inventories.get(entry.commonDir) === entry) {
           // The identity check is a registration version too: a tree it named
@@ -1090,6 +1144,7 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
       workspace: primary,
       checkouts,
       ...(seenPaths === undefined ? {} : { knownPaths: seenPaths }),
+      checked: new Set<string>(),
       reports,
       sweeper,
       discovered: false,
@@ -1155,7 +1210,12 @@ export function createWorktreeHost(options: WorktreeHostOptions): WorktreeHost {
     async inventory(workspace, expected) {
       return inventoryFor(workspace, expected)
     },
-    invalidateDisplay(commonDir) {
+    invalidateDisplay(commonDir, removedPath) {
+      // A successful removal retires the removed root's bounds and measurement
+      // immediately: a queued walk of it must not open the ordinary directory
+      // its old path now names. Every other cleared path waits for the next
+      // registration reconciliation.
+      if (removedPath !== undefined) retireSizeRoot(commonDir, removedPath)
       const entry = inventories.get(commonDir)
       if (entry === undefined) return
       // The reset must not forget the paths the cleared snapshot named: the next
@@ -1823,7 +1883,7 @@ export function apply(ctx: Context, rawConfig?: unknown): void {
       onCheckouts?.(checkouts)
       return resolveRepositoryIdentity(workspace, {}, checkouts)
     },
-    readRepository: (workspace, depth, expected, previousPaths) =>
+    readRepository: (workspace, depth, expected, previousPaths, walkCurrent) =>
       readRepository(workspace, {
         readDepth: depth,
         ...(expected === undefined
@@ -1833,6 +1893,7 @@ export function apply(ctx: Context, rawConfig?: unknown): void {
               ...(expected.commonId === undefined ? {} : { expectCommonId: expected.commonId }),
             }),
         ...(previousPaths === undefined ? {} : { excludeWalkPaths: previousPaths }),
+        ...(walkCurrent === undefined ? {} : { isWalkCurrent: walkCurrent }),
       }),
     liveAgentCount: (workspace) => liveAgents.resolve(workspace),
     liveAgentCountNow: (workspace) => liveAgents.now(workspace),

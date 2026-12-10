@@ -58,6 +58,18 @@ export class GitTimeoutError extends Error {
 }
 
 /**
+ * A deep walk whose registration bounds moved before it opened the next
+ * directory. Its registration version is older than the caller's, so the read
+ * is abandoned and the caller repeats it with the newer exclusions.
+ */
+export class WalkStaleError extends Error {
+  constructor() {
+    super('the registration bounds moved while the walk ran')
+    this.name = 'WalkStaleError'
+  }
+}
+
+/**
  * Inherited variables that select a repository, work tree, index, or object
  * store. Left in place, they make every read inspect a different checkout.
  * `GIT_CEILING_DIRECTORIES` is deliberately kept: it narrows discovery instead
@@ -179,6 +191,12 @@ export interface GitOptions {
    * is excluded.
    */
   readonly excludeWalkPaths?: readonly string[]
+  /**
+   * Whether the caller's registration bounds are still current. A deep walk
+   * checks this after its final listing and before every directory it opens; a
+   * stale walk is abandoned so the caller can repeat it with newer exclusions.
+   */
+  readonly isWalkCurrent?: () => boolean
   /** The repository the caller proved; a replacement is refused before any read. */
   readonly expectCommonDir?: string
   readonly expectCommonId?: string
@@ -197,11 +215,12 @@ const DEFAULT_DISPLAY_WORKTREE_CONCURRENCY = 8
 const DEFAULT_WORKTREE_TIMEOUT_MS = 60_000
 
 function optionsWithDefaults(options: GitOptions): Required<
-  Omit<GitOptions, 'run' | 'expectCommonDir' | 'expectCommonId'>
+  Omit<GitOptions, 'run' | 'expectCommonDir' | 'expectCommonId' | 'isWalkCurrent'>
 > & {
   readonly run: GitRunner
   readonly expectCommonDir?: string
   readonly expectCommonId?: string
+  readonly isWalkCurrent?: () => boolean
 } {
   return {
     run: options.run ?? defaultGitRunner,
@@ -214,6 +233,7 @@ function optionsWithDefaults(options: GitOptions): Required<
     worktreeConcurrency: options.worktreeConcurrency ?? DEFAULT_WORKTREE_CONCURRENCY,
     worktreeTimeoutMs: options.worktreeTimeoutMs ?? DEFAULT_WORKTREE_TIMEOUT_MS,
     excludeWalkPaths: options.excludeWalkPaths ?? [],
+    ...(options.isWalkCurrent === undefined ? {} : { isWalkCurrent: options.isWalkCurrent }),
     ...(options.expectCommonDir === undefined ? {} : { expectCommonDir: options.expectCommonDir }),
     ...(options.expectCommonId === undefined ? {} : { expectCommonId: options.expectCommonId }),
   }
@@ -1442,6 +1462,7 @@ export async function readNestedCheckouts(
   sameEntry: (left: string, right: string) => Promise<boolean | undefined> = sameFilesystemEntry,
   signal?: AbortSignal,
   exclude: readonly string[] = [],
+  isCurrent?: () => boolean,
 ): Promise<{ checkouts: string[]; complete: boolean; issue?: string }> {
   const pending: { absolute: string; relative: string; depth: number }[] = [
     { absolute: root, relative: '', depth: 0 },
@@ -1457,6 +1478,10 @@ export async function readNestedCheckouts(
         issue: 'the nested-checkout scan was cancelled',
       }
     }
+    // The caller's registration bounds decide the exclusions: a walk whose
+    // bounds moved must not open the next directory, or it would descend into
+    // a tree the caller already confirmed vanished.
+    if (isCurrent?.() === false) throw new WalkStaleError()
     const current = pending[index] as { absolute: string; relative: string; depth: number }
     // A prunable registration's path may hold an unrelated directory; its
     // subtree is never opened, and the scan cannot claim completeness.
@@ -1755,7 +1780,15 @@ export async function readWorktree(
   }
   let [submodule, initialNested] = await Promise.all([
     readSubmodule(resolved, cwd),
-    readNestedCheckouts(cwd, undefined, undefined, undefined, signal, options.excludeWalkPaths),
+    readNestedCheckouts(
+      cwd,
+      undefined,
+      undefined,
+      undefined,
+      signal,
+      options.excludeWalkPaths,
+      resolved.isWalkCurrent,
+    ),
   ])
   let nested = initialNested
   // Revalidate after the containment walk: an assume-unchanged edit made while
@@ -1775,7 +1808,15 @@ export async function readWorktree(
   // can appear during that pass. Re-scan containment after the final hash.
   if (flagged.length > 0) {
     const [after, submoduleAfter] = await Promise.all([
-      readNestedCheckouts(cwd, undefined, undefined, undefined, signal, options.excludeWalkPaths),
+      readNestedCheckouts(
+        cwd,
+        undefined,
+        undefined,
+        undefined,
+        signal,
+        options.excludeWalkPaths,
+        resolved.isWalkCurrent,
+      ),
       readSubmodule(resolved, cwd),
     ])
     if (submoduleAfter.populated) submodule = submoduleAfter
@@ -1819,7 +1860,15 @@ export async function readWorktree(
   if (flagged.length > 0 || flaggedBeforeStatus.length > 0) {
     const [submoduleFinal, nestedFinal] = await Promise.all([
       readSubmodule(resolved, cwd),
-      readNestedCheckouts(cwd, undefined, undefined, undefined, signal, options.excludeWalkPaths),
+      readNestedCheckouts(
+        cwd,
+        undefined,
+        undefined,
+        undefined,
+        signal,
+        options.excludeWalkPaths,
+        resolved.isWalkCurrent,
+      ),
     ])
     if (submoduleFinal.populated) submodule = submoduleFinal
     nested = {
@@ -1856,7 +1905,15 @@ export async function readWorktree(
   // created during it would otherwise be absent from the removal decision.
   const [ignoredAfter, nestedAfter, submoduleAfter] = await Promise.all([
     readIgnored(resolved, cwd),
-    readNestedCheckouts(cwd, undefined, undefined, undefined, signal, options.excludeWalkPaths),
+    readNestedCheckouts(
+      cwd,
+      undefined,
+      undefined,
+      undefined,
+      signal,
+      options.excludeWalkPaths,
+      resolved.isWalkCurrent,
+    ),
     readSubmodule(resolved, cwd),
   ])
   ignored = {
@@ -2210,6 +2267,10 @@ export async function readRepository(
   // A path from an older snapshot that this registration no longer lists is
   // vanished the same way: its old directory may now hold unrelated content.
   const listed = await listCheckouts(workspace, options)
+  // The listing is the walk's final registration version: the caller's bounds
+  // may have moved while it ran, and its exclusions are then too old to walk
+  // under. Abandon instead of opening a directory under stale bounds.
+  if (resolved.isWalkCurrent?.() === false) throw new WalkStaleError()
   const checkouts = listed.filter((entry) => entry.prunable === undefined)
   const prunable = listed.filter((entry) => entry.prunable !== undefined)
   // A caller may name a path in its short (8.3) form while Git reports the long
@@ -2294,6 +2355,9 @@ export async function readRepository(
             )
           : result
       } catch (error) {
+        // A stale walk ends the whole read: its facts belong to a registration
+        // version the caller already discarded, so they are never published.
+        if (error instanceof WalkStaleError) throw error
         facts[index] = incompleteWorktreeFacts(
           checkout,
           `the worktree read failed: ${errorText(error)}`,
