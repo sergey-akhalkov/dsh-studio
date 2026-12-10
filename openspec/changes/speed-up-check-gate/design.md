@@ -87,7 +87,9 @@ read treats it as unreadable and refuses the resume instead of trusting an unkno
 names one child within its parent session. The harness deliberately duplicates a handle and a call id
 across sessions to stress the store, so the remaining duplicate-identity interleavings are recorded as
 hardening (P1), not as P0: every store lookup keys the known pair, and a cache hit is no longer
-authoritative (the handle-keyed settled-root cache is gone). Handing one session's root to another session is a P0 and
+authoritative (the handle-keyed settled-root cache is gone). A failed tool call only releases a
+reservation it created: a resume's pending entry is matched by sender and call id, and the root is
+freed under the recorded owner. Handing one session's root to another session is a P0 and
 must be reproduced before it blocks a round. This change keys both the resume map and the settled-root
 records by session and child handle, and leaves the lane-root store format unchanged; P1 findings
 about fixture documentation or measurement gaps are recorded and accepted instead of reopening a
