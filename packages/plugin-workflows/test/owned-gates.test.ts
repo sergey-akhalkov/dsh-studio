@@ -217,15 +217,19 @@ describe('the goal-complete guard', () => {
   it('refuses an unapproved checked task in an involved change and names only it', async () => {
     const root = await workspace('# Tasks\n\n- [x] 1.1 Owned task\n')
     await addPlan(root, 'change-b', '# Tasks\n\n- [x] 1.1 Other session task\n')
-    const refusal = await goalCompletionRefusal({
+    const input = {
       workspace: root,
       definitions: [taskReview],
       exec: complete,
       involved: involvedIn('change-a'),
-    })
+    }
+    const refusal = await goalCompletionRefusal(input)
     expect(refusal).toContain('goal completion refused')
     expect(refusal).toContain('change "change-a"')
     expect(refusal).not.toContain('change-b')
+    // The unrelated change stays unapproved; only the involved task is needed.
+    await writePortablePass(root, taskIdOf('Owned task'))
+    expect(await goalCompletionRefusal(input)).toBeUndefined()
   })
 
   it('allows completion when the session is involved in no change', async () => {
