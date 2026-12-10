@@ -1,6 +1,6 @@
 {
   "name": "@dsh-studio/plugin-live-jobs",
-  "version": "5.1.1",
+  "version": "5.1.2",
   "description": "Session-list live background-job marker: the shell's ongoing spinner on a Session row while that Session owns a running or stopping background job",
   "license": "MIT",
   "icon": "./icon.svg",
