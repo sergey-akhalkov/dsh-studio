@@ -8240,8 +8240,10 @@ function installLaneLifecycle(ctx, stateFor) {
                     }
                 })().catch(() => undefined);
                 state.retiredLaneChildren.add(handle);
-                if (runId !== '')
+                if (runId !== '') {
                     state.retiredLaneRuns.add(runId);
+                    state.retiredLaneRunHandles.set(runId, handle);
+                }
                 state.observedLaneChildren.delete(handle);
                 for (const pending of [...state.pendingLaneStarts.values()]) {
                     const receipt = state.laneStartReceipts.get(pending.callId);
@@ -8297,7 +8299,21 @@ function installLaneLifecycle(ctx, stateFor) {
                     state.laneStartResults.delete(callId);
                     state.laneStartReceipts.delete(callId);
                     if (pending.root !== undefined) {
-                        void releaseLaneRoot(workspace, callId, sessionId, pending.store).catch(() => undefined);
+                        // The child ended before this response: keep its settled root before the
+                        // reservation goes away, or a resume would look rootless.
+                        const retiredHandle = [...tokens].find((token) => state.retiredLaneChildren.has(token)) ??
+                            [...tokens]
+                                .map((token) => state.retiredLaneRunHandles.get(token))
+                                .find((handle) => handle !== undefined);
+                        const pendingRoot = pending.root;
+                        void (async () => {
+                            const saved = retiredHandle === undefined
+                                ? false
+                                : await rememberRetiredRoot(await laneRootStoreRoot(workspace), retiredHandle, pendingRoot, sessionId);
+                            if (saved) {
+                                await releaseLaneRoot(workspace, callId, sessionId, pending.store).catch(() => undefined);
+                            }
+                        })().catch(() => undefined);
                     }
                 }
                 return;
@@ -9129,6 +9145,7 @@ export function apply(ctx, config) {
                 laneStartResults: new Map(),
                 laneStartReceipts: new Map(),
                 retiredLaneChildren: new Set(),
+                retiredLaneRunHandles: new Map(),
                 retiredLaneRoots: new Map(),
                 retiredLaneRuns: new Set(),
                 laneAssignments: new Map(),

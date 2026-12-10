@@ -847,6 +847,8 @@ interface AgentState {
   laneStartReceipts: Map<string, string>
   /** Children that ended before their tagged call could be joined. */
   retiredLaneChildren: Set<string>
+  /** The child handle each retired run id settled under. */
+  retiredLaneRunHandles: Map<string, string>
   /** Provider run ids of children that ended before joining. */
   retiredLaneRuns: Set<string>
   /** The verified root each writer child held when it ended, by handle. */
@@ -10627,7 +10629,10 @@ function installLaneLifecycle(ctx: Context, stateFor: (agent: Agent) => AgentSta
           }
         })().catch(() => undefined)
         state.retiredLaneChildren.add(handle)
-        if (runId !== '') state.retiredLaneRuns.add(runId)
+        if (runId !== '') {
+          state.retiredLaneRuns.add(runId)
+          state.retiredLaneRunHandles.set(runId, handle)
+        }
         state.observedLaneChildren.delete(handle)
         for (const pending of [...state.pendingLaneStarts.values()]) {
           const receipt = state.laneStartReceipts.get(pending.callId)
@@ -10679,7 +10684,30 @@ function installLaneLifecycle(ctx: Context, stateFor: (agent: Agent) => AgentSta
           state.laneStartResults.delete(callId)
           state.laneStartReceipts.delete(callId)
           if (pending.root !== undefined) {
-            void releaseLaneRoot(workspace, callId, sessionId, pending.store).catch(() => undefined)
+            // The child ended before this response: keep its settled root before the
+            // reservation goes away, or a resume would look rootless.
+            const retiredHandle =
+              [...tokens].find((token) => state.retiredLaneChildren.has(token)) ??
+              [...tokens]
+                .map((token) => state.retiredLaneRunHandles.get(token))
+                .find((handle) => handle !== undefined)
+            const pendingRoot = pending.root
+            void (async () => {
+              const saved =
+                retiredHandle === undefined
+                  ? false
+                  : await rememberRetiredRoot(
+                      await laneRootStoreRoot(workspace),
+                      retiredHandle,
+                      pendingRoot,
+                      sessionId,
+                    )
+              if (saved) {
+                await releaseLaneRoot(workspace, callId, sessionId, pending.store).catch(
+                  () => undefined,
+                )
+              }
+            })().catch(() => undefined)
           }
         }
         return
@@ -11693,6 +11721,7 @@ export function apply(ctx: Context, config?: Config): void {
         laneStartResults: new Map(),
         laneStartReceipts: new Map(),
         retiredLaneChildren: new Set(),
+        retiredLaneRunHandles: new Map(),
         retiredLaneRoots: new Map(),
         retiredLaneRuns: new Set(),
         laneAssignments: new Map(),

@@ -2325,6 +2325,8 @@ export function apply(ctx, config = {}) {
     /** Children that ended before their tagged call could be joined. */
     const retiredLaneChildren = new Set();
     const retiredLaneRuns = new Set();
+    /** The child handle each retired run id settled under, keyed by session and run id. */
+    const retiredLaneRunHandles = new Map();
     /** A retired handle is remembered with the session that owned it. */
     const retiredLaneChild = (session, handle) => retiredLaneChildren.has(`${session}\u0000${handle}`);
     const retiredLaneTokens = (session) => new Set([...retiredLaneChildren]
@@ -4023,7 +4025,10 @@ export function apply(ctx, config = {}) {
                             if (current.root !== undefined) {
                                 // The child ended before this response: keep its settled root before
                                 // the reservation goes away, or a resume would look rootless.
-                                const retiredHandle = [...retiredHere].find((handle) => tokens.has(handle));
+                                const retiredHandle = [...retiredHere].find((handle) => tokens.has(handle)) ??
+                                    [...tokens]
+                                        .map((token) => retiredLaneRunHandles.get(`${sessionId}\u0000${token}`))
+                                        .find((handle) => handle !== undefined);
                                 const storeRoot = await laneRootStoreRoot(workspace);
                                 const saved = retiredHandle === undefined
                                     ? false
@@ -4040,6 +4045,17 @@ export function apply(ctx, config = {}) {
                                 observed.parentSessionId === sessionId &&
                                 !retiredLaneChild(sessionId, observed.handle)) {
                                 completeLaneStart(sessionId, current, observed.handle, workspace);
+                            }
+                            else if (observed !== undefined &&
+                                retiredLaneChild(sessionId, observed.handle) &&
+                                current.root !== undefined) {
+                                // The child ended before this response: keep its settled root before
+                                // the reservation goes away, or a resume would look rootless.
+                                const storeRoot = await laneRootStoreRoot(workspace);
+                                const saved = await rememberRetiredRoot(storeRoot, observed.handle, current.root, sessionId);
+                                if (saved) {
+                                    await releaseLaneRoot(workspace, callId, sessionId, current.store).catch(() => undefined);
+                                }
                             }
                             else {
                                 laneStartReceipts.set(key, resolved);
@@ -4359,8 +4375,10 @@ export function apply(ctx, config = {}) {
                         })().catch(() => undefined);
                     }
                     retiredLaneChildren.add(`${session}\u0000${handle}`);
-                    if (String(info.runId) !== '')
+                    if (String(info.runId) !== '') {
                         retiredLaneRuns.add(`${session}\u0000${String(info.runId)}`);
+                        retiredLaneRunHandles.set(`${session}\u0000${String(info.runId)}`, handle);
+                    }
                     observedLaneChildren.delete(handle);
                     for (const pending of [...(pendingLaneStarts.get(session) ?? [])]) {
                         const key = `${session}\u0000${pending.callId}`;
