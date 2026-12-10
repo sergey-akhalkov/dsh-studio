@@ -78,11 +78,12 @@ after 625 seconds when `serveFixtures` returned `http://127.0.0.1:/archives/a.tg
 
 The goal-continuity start and exit handlers run in one process for every session that shares it, so
 the only cross-session state is the pending-resume map, the settled-root records, and the durable
-lane-root store. Losing a session's pending resume is a P1: the reservation stays in the store until
-the same session's next start consumes it, and the operator can clear the stale entry in
-`<git-common-dir>/.dsh/lane-roots.json`; no path hands the root to another session. A record written
-before this change names no session, so a scoped read treats it as unreadable and refuses the resume
-instead of trusting an unknown owner. Handing one session's root to another session is a P0 and
+lane-root store. Losing a session's pending resume is a P1: the reservation stays blocked in the store,
+and a later start of that session does not reclaim it because the start only consumes a pending resume
+entry. The operator clears the stale entry in `<git-common-dir>/.dsh/lane-roots.json` after checking
+that its `callId` belongs to the settled session and that no live child names that root; no code path
+hands the root to another session. A record written before this change names no session, so a scoped
+read treats it as unreadable and refuses the resume instead of trusting an unknown owner. Handing one session's root to another session is a P0 and
 must be reproduced before it blocks a round. This change keys both the resume map and the settled-root
 records by session and child handle, and leaves the lane-root store format unchanged; P1 findings
 about fixture documentation or measurement gaps are recorded and accepted instead of reopening a
