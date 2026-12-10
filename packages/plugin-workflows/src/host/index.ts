@@ -9644,6 +9644,8 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
           const remembered = target === undefined ? undefined : retiredLaneRoots.get(target)
           let root = remembered
           let unreadable = false
+          // The settled record carries its owner session: a neighbour agent of the
+          // same tree must reach the same deny as the parent that created the child.
           let guardSession = String(agent.session.id)
           if (root === undefined && target !== undefined && guardWorkspace !== undefined) {
             const lookup = await retiredRootOfChild(await laneRootStoreRoot(guardWorkspace), target)
