@@ -16,6 +16,9 @@ const guidanceSkills = new Set([
   'openspec-propose',
   'openspec-update-change',
 ])
+const exploreGuidancePath = join(packageDir, 'assets', 'guidance', 'explore-handoff.md')
+const exploreGuidance = readFileSync(exploreGuidancePath, 'utf8')
+const exploreSkill = 'openspec-explore'
 
 interface SkillCandidateShape {
   name: string
@@ -42,16 +45,22 @@ interface SkillProviderShape {
   ) => Promise<SkillDefinitionShape | undefined>
 }
 
+interface SectionShape {
+  name: string
+  order: number
+  text: string
+}
+
 interface FakeContext {
   skills: { registerProvider: (create: () => SkillProviderShape) => void }
-  systemPrompt: { section: (section: { name: string }) => void }
+  systemPrompt: { section: (section: SectionShape) => void }
   get: (name: string) => undefined
 }
 
 interface PluginModule {
   name: string
   inject: string[]
-  apply: (ctx: FakeContext) => void
+  apply: (ctx: FakeContext, config?: { alwaysOn?: boolean }) => void
   assertGuidanceTargets: (skills: ReadonlyArray<{ name: string }>) => void
 }
 
@@ -60,8 +69,13 @@ async function loadPlugin(): Promise<PluginModule> {
   return (await import(pathToFileURL(file).href)) as unknown as PluginModule
 }
 
-function createContext(): { ctx: FakeContext; providers: SkillProviderShape[] } {
+function createContext(): {
+  ctx: FakeContext
+  providers: SkillProviderShape[]
+  sections: SectionShape[]
+} {
   const providers: SkillProviderShape[] = []
+  const sections: SectionShape[] = []
   const ctx: FakeContext = {
     skills: {
       registerProvider(create: () => SkillProviderShape): void {
@@ -69,11 +83,13 @@ function createContext(): { ctx: FakeContext; providers: SkillProviderShape[] } 
       },
     },
     systemPrompt: {
-      section(): void {},
+      section(section: SectionShape): void {
+        sections.push(section)
+      },
     },
     get: () => undefined,
   }
-  return { ctx, providers }
+  return { ctx, providers, sections }
 }
 
 function stripFrontmatter(text: string): string {
@@ -130,9 +146,10 @@ describe('openspec plugin', () => {
       const record = lock.skills.find((skill) => skill.name === candidate.name)
       if (record === undefined) throw new Error(`missing lock record for ${candidate.name}`)
       const asset = readFileSync(join(packageDir, record.path), 'utf8')
+      const body = stripFrontmatter(asset)
       const definition = await provider.get(candidate, {})
       expect(definition?.name).toBe(candidate.name)
-      expect(definition?.content.startsWith(stripFrontmatter(asset))).toBe(true)
+      expect(definition?.content.startsWith(body)).toBe(true)
       expect(definition?.content.startsWith('---')).toBe(false)
       expect(definition?.content).toContain(`OpenSpec ${lock.upstream.version}`)
       expect(definition?.content).toContain(
@@ -150,8 +167,108 @@ describe('openspec plugin', () => {
       } else {
         expect(content).not.toContain('## Task lanes (dsh-studio guidance)')
       }
+      if (candidate.name === exploreSkill) {
+        expect(content).toContain('## Explore handoff (dsh-studio guidance)')
+        expect(content).toContain(exploreGuidance.trim())
+        expect(content.indexOf('## Explore handoff (dsh-studio guidance)')).toBeGreaterThanOrEqual(
+          body.length,
+        )
+        expect(content.indexOf('## Explore handoff (dsh-studio guidance)')).toBeLessThan(
+          content.indexOf('DeepSeek Harness adapter:'),
+        )
+      } else {
+        expect(content).not.toContain('## Explore handoff (dsh-studio guidance)')
+        expect(content).not.toContain(exploreGuidance.trim())
+      }
       expect(content.trimEnd().endsWith('does not install runtime prerequisites.')).toBe(true)
     }
+  })
+
+  it('states the explore handoff contract in the loaded explore text', async () => {
+    const plugin = await loadPlugin()
+    const { ctx, providers } = createContext()
+    plugin.apply(ctx)
+    const provider = providers[0]
+    if (provider === undefined) throw new Error('provider was not registered')
+    const candidate = (await provider.list()).find((entry) => entry.name === exploreSkill)
+    if (candidate === undefined) throw new Error('explore candidate was not listed')
+    const text = ((await provider.get(candidate, {}))?.content ?? '').replace(/\s+/gu, ' ')
+
+    expect(text).toContain('## Explore handoff (dsh-studio guidance)')
+    expect(text).toContain('this section overrides "The Stance" and "Planning a Change"')
+    expect(text).toContain('Every other explore guardrail still applies')
+    expect(text).toContain('explore mode never implements')
+    expect(text).toContain('Answer pure fact lookups directly')
+    expect(text).toContain('start a read-only `codex_subagent`')
+    expect(text).toContain("user's request verbatim in its original language")
+    expect(text).toContain("Request a chat answer in the user's language")
+    expect(text).toContain('`Facts` holds one workspace-verifiable claim per line')
+    expect(text).toContain('`path:line-line`')
+    expect(text).toContain('a command with its observable output, or a quote')
+    expect(text).toContain('each naming its source')
+    expect(text).toContain('`Open questions` holds questions only')
+    expect(text).toContain(
+      'Exclude unverifiable claims, analysis, recommendations, preferences, rankings, option comparisons, and proposed designs',
+    )
+    expect(text).toContain('returned text verbatim beneath one line naming Codex')
+    expect(text).toContain('send a substantive follow-up to the same child through `send_message`')
+    expect(text).toContain('keeps the discussion context')
+    const suspensionStart = text.indexOf('`stop change delegation`')
+    expect(suspensionStart).toBeGreaterThanOrEqual(0)
+    const suspension = text.slice(suspensionStart, suspensionStart + 200)
+    expect(suspension).toContain('`normal mode`')
+    expect(suspension).toContain('answer directly for the rest of the session')
+    expect(suspension).toContain('without calling `codex_subagent` or `send_message`')
+    expect(text).toContain('report the failure in one line')
+    expect(text).toContain("answer as yourself in the user's language")
+    expect(text).toContain('Never attribute that answer to Codex')
+    expect(text).toContain('Before every `codex_subagent` call and every `send_message`')
+    expect(text).toContain('synthetic marker')
+    expect(text).toContain('first supplied in a follow-up')
+    expect(text).toContain('Identify each redaction to the user without repeating the value')
+  })
+
+  it('keeps the explore fallback in the skill when alwaysOn is false', async () => {
+    const plugin = await loadPlugin()
+    const { ctx, providers, sections } = createContext()
+    plugin.apply(ctx, { alwaysOn: false })
+    expect(sections).toHaveLength(0)
+    const provider = providers[0]
+    if (provider === undefined) throw new Error('provider was not registered')
+    const candidate = (await provider.list()).find((entry) => entry.name === exploreSkill)
+    if (candidate === undefined) throw new Error('explore candidate was not listed')
+    const text = ((await provider.get(candidate, {}))?.content ?? '').replace(/\s+/gu, ' ')
+
+    expect(text).toContain('report the failure in one line')
+    expect(text).toContain("answer as yourself in the user's language")
+    expect(text).toContain('Never attribute that answer to Codex')
+    expect(text).toContain('`alwaysOn: false`')
+  })
+
+  it('keeps the explore handoff out of catalog descriptions and the idle prompt', async () => {
+    const plugin = await loadPlugin()
+    const { ctx, providers, sections } = createContext()
+    plugin.apply(ctx)
+    const candidates = (await providers[0]?.list()) ?? []
+    expect(candidates).toHaveLength(6)
+    const catalog = candidates.map((candidate) => candidate.description).join(' ')
+    expect(catalog).not.toContain('Explore handoff')
+    expect(catalog).not.toContain('codex_subagent')
+    expect(sections.map((section) => section.name)).toEqual(['dsh-studio:change-delegation'])
+    for (const section of sections) {
+      expect(section.text).not.toContain('## Explore handoff (dsh-studio guidance)')
+      expect(section.text).not.toContain(exploreGuidance.trim())
+    }
+  })
+
+  it('ships the explore handoff outside the pinned asset directory', () => {
+    const manifest = JSON.parse(readFileSync(join(packageDir, 'package.json'), 'utf8')) as {
+      files: string[]
+    }
+    expect(manifest.files).toContain('assets/guidance/explore-handoff.md')
+    expect(exploreGuidancePath.replaceAll('\\', '/')).not.toContain('/assets/openspec/')
+    expect(Buffer.byteLength(exploreGuidance, 'utf8')).toBeLessThan(4096)
+    expect(exploreGuidance).not.toContain('\r')
   })
 
   it('requires a work-only single-lane reason and one apply-start lane check', () => {
@@ -201,11 +318,11 @@ describe('openspec plugin', () => {
     expect(guidance).not.toContain('\r')
   })
 
-  it('refuses a lock missing a task-lane guidance target', async () => {
+  it('refuses a lock missing a guidance target', async () => {
     const plugin = await loadPlugin()
     const realSkills = lock.skills.map((skill) => ({ name: skill.name }))
     expect(() => plugin.assertGuidanceTargets(realSkills)).not.toThrow()
-    for (const skillName of guidanceSkills) {
+    for (const skillName of [...guidanceSkills, exploreSkill]) {
       const missing = realSkills.filter((skill) => skill.name !== skillName)
       expect(() => plugin.assertGuidanceTargets(missing)).toThrow(skillName)
     }

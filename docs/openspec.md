@@ -28,13 +28,40 @@ paths, or `tasks.md` states one single-lane reason that is a work constraint —
 generated output, or a serial gate — never the task-review or archive process. Before the first
 implementation task, apply reads those headings once and assigns each independent lane to a worker
 or records its serial decision, with no new tool or state. Shared files, generated output, and the
-full repository gate stay in a serial tail. The explore, sync-specs, and archive-change skills do
-not carry it, and no project `openspec/config.yaml` rule is needed.
+full repository gate stay in a serial tail. `openspec-sync-specs` and `openspec-archive-change` add no
+guidance of their own, and no project `openspec/config.yaml` rule is needed. `openspec-explore`
+carries its own addendum instead, described below.
 
 The full skill bodies load only when the model or a user invokes one; the catalog carries the
-descriptions. The plugin writes no files, adds no always-on prompt section, and has no configuration.
-A project or user skill with the same name wins over the packaged one, which is why stale local copies
-must be removed as described below.
+descriptions. The plugin writes no files. It registers one always-on prompt section,
+`dsh-studio:change-delegation` (order 130), carrying the delegation rule for OpenSpec change work;
+the section is on by default, and the row option `alwaysOn: false` disables it while keeping the six
+skills. The plugin has no other configuration. A project or user skill with the same name wins over
+the packaged one, which is why stale local copies must be removed as described below.
+
+## Explore handoff
+
+`openspec-explore` carries a second plugin-owned addendum,
+`packages/plugin-openspec/assets/guidance/explore-handoff.md`, loaded only with that skill. Unless
+the user has suspended delegation, it overrides "The Stance" and "Planning a Change" for the first
+substantive answer; every other explore guardrail still applies, so explore still never implements.
+
+- A pure fact lookup is answered directly.
+- A substantive question starts a read-only `codex_subagent` with the user's request verbatim in its
+  original language plus an evidence pack. `Facts` holds one workspace-verifiable claim per line,
+  anchored to `path:line-line`, a command with its observable output, or a quote; `Constraints` names
+  each constraint's source; `Open questions` holds questions only. Unverifiable claims, analysis,
+  recommendations, preferences, rankings, option comparisons, and proposed designs stay out.
+- The returned Codex answer appears verbatim beneath one line naming Codex. Follow-ups continue in
+  the same child through `send_message`, so Codex keeps the conversation context.
+- Every message to the child replaces credentials, tokens, keys, and other secrets with synthetic
+  markers, including a secret first supplied in a follow-up; the selected model names each redaction
+  without repeating the value.
+- `stop change delegation` or `normal mode` suspends the handoff: the selected model answers directly
+  for the rest of the session without starting or messaging a child.
+- If Codex fails or returns no usable answer, the selected model reports the failure in one line and
+  answers as itself in the user's language, without Codex attribution. The fallback lives in the
+  addendum, so it also applies with `alwaysOn: false`.
 
 ## Prerequisite: the OpenSpec CLI
 
@@ -96,9 +123,11 @@ and `openspec.lock.json`, which records the upstream repository, version, tag, c
 integrity, generator command and profile, every skill's description, size, and SHA-256, and the
 license hash. An offline test verifies those bytes.
 
-The task-lane addendum (`packages/plugin-openspec/assets/guidance/task-lanes.md`) lives outside
-`assets/openspec`, so `pnpm openspec:update` regenerates only the pinned set and leaves the addendum
-in place. The upstream files and the lock remain the only pinned content.
+The task-lane and explore-handoff addenda
+(`packages/plugin-openspec/assets/guidance/task-lanes.md` and
+`packages/plugin-openspec/assets/guidance/explore-handoff.md`) live outside `assets/openspec`, so
+`pnpm openspec:update` regenerates only the pinned set and leaves the addenda in place. The upstream
+files and the lock remain the only pinned content.
 
 Refreshing is a repository release step, not a runtime fetch:
 
@@ -110,8 +139,8 @@ pnpm test
 ```
 
 Review the generated asset and lock diff, then follow [docs/releasing.md](releasing.md). The running
-plugin never replaces or extends its vendored upstream content; the task-lane addendum is plugin-owned
-and sits outside the pinned set.
+plugin never replaces or extends its vendored upstream content; the task-lane and explore-handoff
+addenda are plugin-owned and sit outside the pinned set.
 
 ## Remove the plugin
 

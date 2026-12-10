@@ -35,6 +35,7 @@
     "cordis.fragment.yml",
     "assets/openspec/LICENSE",
     "assets/guidance/task-lanes.md",
+    "assets/guidance/explore-handoff.md",
     "assets/guidance/change-delegation.md",
     "assets/workflows/*.json",
     "assets/openspec/openspec-apply-change/SKILL.md",
