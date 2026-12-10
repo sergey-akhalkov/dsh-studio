@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { afterEach, describe, expect, it } from 'vitest'
 import { CheckpointHarness, type CheckpointHarnessOptions } from './checkpoint-harness.js'
@@ -444,7 +445,12 @@ describe('bottleneck age', () => {
     // kept the same call id and a digest that never covered the plan lanes.
     await writeFile(
       rollback,
-      `${JSON.stringify({ version: 1, rejectedCallId: 'call-failed-repeat', record: full })}\n`,
+      `${JSON.stringify({
+        version: 1,
+        rejectedCallId: 'call-failed-repeat',
+        record: full,
+        recordDigest: createHash('sha256').update(full).digest('hex'),
+      })}\n`,
       'utf8',
     )
     await writeFile(recordPath, `${JSON.stringify(damaged)}\n`, 'utf8')
@@ -460,5 +466,32 @@ describe('bottleneck age', () => {
     ).rejects.toThrow(/does not name an ask_user_question call/u)
     expect(await readFile(recordPath, 'utf8')).toBe(full)
     await expect(readFile(rollback, 'utf8')).rejects.toThrow()
+  })
+
+  it('does not let a damaged rollback copy overwrite the confirmed receipt', async () => {
+    const harness = await create()
+    harness.turnStart(1)
+    await harness.checkpoint(plan())
+    const recordPath = harness.recordPath(1)
+    const rollback = `${recordPath}.rollback`
+    const full = await readFile(recordPath, 'utf8')
+    const damaged = JSON.parse(full) as Record<string, unknown>
+    delete damaged.lanes
+    // A failed repeat publish saved the receipt's exact bytes and checksum;
+    // removing the plan lanes only from the copy makes it unverifiable.
+    const copy = `${JSON.stringify({
+      version: 1,
+      rejectedCallId: 'call-failed-repeat',
+      record: `${JSON.stringify(damaged)}\n`,
+      recordDigest: createHash('sha256').update(full).digest('hex'),
+    })}\n`
+    await writeFile(rollback, copy, 'utf8')
+    // The copy must never restore over the confirmed receipt: the call fails
+    // retryably and both files stay for inspection.
+    await expect(harness.checkpoint(plan())).rejects.toThrow(
+      /could not recover a previous checkpoint record.*retry/u,
+    )
+    expect(await readFile(recordPath, 'utf8')).toBe(full)
+    expect(await readFile(rollback, 'utf8')).toBe(copy)
   })
 })
