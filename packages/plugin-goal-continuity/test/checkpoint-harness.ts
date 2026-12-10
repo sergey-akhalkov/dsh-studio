@@ -471,8 +471,12 @@ export class CheckpointHarness {
           ? []
           : ((JSON.parse(text) as { reservations?: Array<{ callId?: string; child?: string }> })
               .reservations ?? [])
-      const waited = (entry: { callId?: string; child?: string }): boolean =>
-        entry.callId === callId || entry.callId === resumeCallId || entry.child === child
+      // Wait only for this child's own reservation: another session may hold a
+      // different root for the same handle in a shared store.
+      const waited = (entry: { callId?: string; child?: string; session?: string }): boolean =>
+        entry.callId === callId ||
+        entry.callId === resumeCallId ||
+        (entry.child === child && entry.session === this.session.id)
       if (!reservations.some(waited)) return
       if (Date.now() - started > 30_000) {
         throw new Error('the lane root release did not settle in time')

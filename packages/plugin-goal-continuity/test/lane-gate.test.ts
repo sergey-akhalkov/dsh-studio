@@ -258,10 +258,11 @@ describe('resume entries across sessions', () => {
       )
       expect((started.decision as { kind?: string }).kind).toBe('continue')
       await harness.endWorker('child-shared')
-      const resumed = await harness.preExecute('send_message', {
-        agent: 'worker-a',
-        message: 'continue',
-      })
+      const resumed = await harness.preExecute(
+        'send_message',
+        { agent: 'worker-a', message: 'continue' },
+        `resume-${name}`,
+      )
       expect((resumed as { kind?: string }).kind).toBe('continue')
       return harness
     }
@@ -294,13 +295,13 @@ describe('resume entries across sessions', () => {
     expect(await reservations(b)).toHaveLength(1)
 
     resumeStart(a, 'run-resume-a')
-    await a.endWorker('child-shared')
+    await a.endWorker('child-shared', 'resume-session-resume-a')
     expect(await reservations(a)).toEqual([])
     // Consuming A's entry left B's own pending resume intact.
     expect(await reservations(b)).toHaveLength(1)
 
     resumeStart(b, 'run-resume-b')
-    await b.endWorker('child-shared')
+    await b.endWorker('child-shared', 'resume-session-resume-b')
     expect(await reservations(b)).toEqual([])
   })
 })
