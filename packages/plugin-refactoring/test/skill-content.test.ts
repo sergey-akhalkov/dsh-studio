@@ -184,6 +184,17 @@ describe('refactoring skill content', () => {
 })
 
 describe('refactoring templates', () => {
+  /** One template's fenced body, so a field is asserted where it belongs, not anywhere in the file. */
+  function templateBlock(heading: string): string {
+    const start = templates.indexOf(heading)
+    expect(start, heading).toBeGreaterThan(-1)
+    const fence = templates.indexOf('```markdown', start)
+    expect(fence, heading).toBeGreaterThan(-1)
+    const end = templates.indexOf('\n```', fence + '```markdown'.length)
+    expect(end, heading).toBeGreaterThan(-1)
+    return templates.slice(fence + '```markdown'.length, end)
+  }
+
   it('ships the audit A, path record, refactor B, record, and close templates', () => {
     for (const heading of [
       '## A: proposal.md',
@@ -217,6 +228,52 @@ describe('refactoring templates', () => {
     ]) {
       expect(templates, field).toContain(field)
     }
+  })
+
+  it('records raw review history in the audit template', () => {
+    const block = templateBlock('## A: audit.md')
+    for (const field of [
+      'Review history',
+      'Round identifier',
+      'P0 class',
+      'Finding reference',
+      'Fresh reproduction',
+      'Structural decision',
+      'Effective threshold',
+      'Threshold source',
+      'Evidence gaps',
+    ]) {
+      expect(block, field).toContain(field)
+    }
+  })
+
+  it('carries the review signal and class removal in the path record template', () => {
+    const block = templateBlock('## A: path finding record')
+    for (const field of [
+      'Review signal',
+      'P0 class',
+      'Qualifying rounds',
+      'round identifier — finding reference',
+      'Class removal',
+      'Decision the current structure permits',
+      'Proposed structural target',
+    ]) {
+      expect(block, field).toContain(field)
+    }
+  })
+
+  it('records the effective review-round threshold before path approval in A design', () => {
+    const block = templateBlock('## A: design.md')
+    for (const field of [
+      'Review-round override',
+      'Effective threshold',
+      'Threshold source',
+      'Round evidence',
+      'Selection decision',
+    ]) {
+      expect(block, field).toContain(field)
+    }
+    expect(block.indexOf('Review-round override')).toBeLessThan(block.indexOf('Approval decision'))
   })
 
   it('ships the refactor B task plan with every phase', () => {
