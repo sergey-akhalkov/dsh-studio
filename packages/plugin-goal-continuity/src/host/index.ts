@@ -45,7 +45,7 @@ import {
   reserveLaneRoot,
   reserveLaneRootWhenFree,
 } from './lane-roots.js'
-import { forgetRetiredRoot, rememberRetiredRoot, retiredRootOf } from './retired-roots.js'
+import { forgetRetiredRoot, rememberRetiredRoot, retiredRootOfChild } from './retired-roots.js'
 
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
@@ -10835,15 +10835,19 @@ function installLaneRootGuard(ctx: Context, stateFor: (agent: Agent) => AgentSta
           const remembered = target === undefined ? undefined : state.retiredLaneRoots.get(target)
           let root = remembered
           let unreadable = false
+          // The record belongs to the session that owns the addressed child, not to
+          // the sender: another agent of the tree may send the message.
+          // The durable record names its owner, so the parent and any other agent of
+          // the tree resolve the same settled root instead of the sender's session.
+          let guardSession = String(agent.session.id)
           if (root === undefined && target !== undefined && guardWorkspace !== undefined) {
-            const guardSession = String(agent.session.id)
-            const lookup = await retiredRootOf(
-              await laneRootStoreRoot(guardWorkspace),
-              target,
-              guardSession,
-            )
-            if (lookup.status === 'root') root = lookup.root
-            else if (lookup.status === 'unreadable') unreadable = true
+            const lookup = await retiredRootOfChild(await laneRootStoreRoot(guardWorkspace), target)
+            if (lookup.status === 'record') {
+              root = lookup.root
+              guardSession = lookup.session
+            } else if (lookup.status === 'unreadable' || lookup.status === 'ambiguous') {
+              unreadable = true
+            }
           }
           if (unreadable) {
             return {
@@ -10858,7 +10862,7 @@ function installLaneRootGuard(ctx: Context, stateFor: (agent: Agent) => AgentSta
             root === undefined &&
             target !== undefined &&
             guardWorkspace !== undefined &&
-            (await laneRootOfChild(guardWorkspace, target, String(agent.session.id))) !== undefined
+            (await laneRootOfChild(guardWorkspace, target, guardSession)) !== undefined
           ) {
             return await next()
           }
@@ -10878,7 +10882,7 @@ function installLaneRootGuard(ctx: Context, stateFor: (agent: Agent) => AgentSta
             const resumeWorkspace = workspaceFor(ctx, agent)
             if (resumeWorkspace !== undefined) {
               const callId = String(exec.callId)
-              const sessionId = String(agent.session.id)
+              const sessionId = guardSession
               try {
                 const reserved = await reserveLaneRootWhenFree(
                   resumeWorkspace,

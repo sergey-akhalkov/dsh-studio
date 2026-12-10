@@ -440,6 +440,58 @@ describe('retired roots across sessions', () => {
   })
 })
 
+describe('neighbour agent on a settled writer root', () => {
+  it("denies a neighbour's message when the settled root is held", {
+    timeout: 120_000,
+  }, async () => {
+    const parent = await mkdtemp(join(tmpdir(), 'dsh-goal-neighbour-'))
+    cleanups.push(async () => {
+      await rm(parent, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 })
+    })
+    const workspace = join(parent, 'repo')
+    await cp(await templateWorkspace(), workspace, { recursive: true, preserveTimestamps: true })
+    const options = {
+      availableTools: ['subagent'] as const,
+      resolveName: (name: string) => (name === 'worker-a' ? 'child-shared' : undefined),
+    }
+    const start = async (sessionId: string, root: string): Promise<CheckpointHarness> => {
+      const { harness } = await CheckpointHarness.create({ ...options, workspace, sessionId })
+      harness.turnStart()
+      await harness.checkpoint(
+        plan([lane('one', 'lane-one', ['src/a.ts']), lane('two', 'lane-two', ['src/b.ts'])]),
+      )
+      const id = String((await harness.readRecord()).checkpoint)
+      const started = await harness.workerStart(
+        'subagent',
+        { description: `checkpoint-lane: ${id}/one. Take lane one.`, cwd: root },
+        { child: 'child-shared' },
+      )
+      expect((started.decision as { kind?: string }).kind).toBe('continue')
+      return harness
+    }
+
+    // The owner settles in wt-a; a holder takes the same root afterwards.
+    const owner = await start('session-owner', '../wt-a')
+    await owner.endWorker('child-shared')
+    const holder = await start('session-holder', '../wt-a')
+
+    // A third session of the tree sends to the settled child: the parent's session
+    // differs from the sender's, so only the durable record names the owner.
+    const neighbour = await CheckpointHarness.create({
+      ...options,
+      workspace,
+      sessionId: 'session-neighbour',
+    })
+    neighbour.harness.turnStart()
+    const sent = await neighbour.harness.preExecute('send_message', {
+      agent: 'worker-a',
+      message: 'resume',
+    })
+    expect((sent as { kind?: string }).kind).toBe('deny')
+    expect(String((sent as { reason?: string }).reason)).toContain('worktree root')
+    await holder.endWorker('child-shared')
+  })
+})
 describe('resource serial groups and path overlap', () => {
   it('treats two non-lead lanes on the same resource as a serial group', async () => {
     const harness = await create({ availableTools: ['subagent'] })

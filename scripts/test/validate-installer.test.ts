@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process'
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
@@ -59,6 +59,35 @@ describe('loopback fixture server port handoff', () => {
     }
   })
 
+  it('never exposes a half-written port while the fixture is still settling', async () => {
+    const home = fixtureHome()
+    const portFile = join(home, 'fixture-port-partial.txt')
+    const child = spawn(process.execPath, ['-e', FIXTURE_SERVER_SCRIPT], {
+      env: {
+        ...process.env,
+        ROUTES: JSON.stringify({ index: { plugins: [] } }),
+        PORT_FILE: portFile,
+        HOLD_AFTER_FIRST_DIGIT_MS: '1000',
+      },
+      stdio: 'ignore',
+    })
+    try {
+      // The staging file holds one digit and the final file stays absent.
+      await waitUntil(() => {
+        try {
+          return readFileSync(`${portFile}.tmp`, 'utf8').length === 1
+        } catch {
+          return false
+        }
+      })
+      expect(existsSync(portFile)).toBe(false)
+      expect(readFileSync(`${portFile}.tmp`, 'utf8')).toMatch(/^[1-9]$/u)
+      await waitUntil(() => existsSync(portFile))
+      expect(readFixtureOrigin(portFile)).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/u)
+    } finally {
+      child.kill()
+    }
+  })
   it('serves a fixture through the parent handoff and stops its child', async () => {
     const served = serveFixtures(fixtureHome(), { index: { plugins: [] } })
     try {

@@ -493,7 +493,19 @@ export async function laneRootStoreRoot(workspace: string): Promise<string> {
 }
 
 /** The verified root a child holds in the durable store, if any. */
-export async function laneRootOfChild(
+/** The session that owns a live reservation for this child, if any. */
+export async function laneRootSessionOfChild(
+  workspace: string,
+  child: string,
+): Promise<string | undefined> {
+  let found: string | undefined
+  await transaction(workspace, async (reservations) => {
+    found = reservations.find((entry) => entry.child === child && entry.status === 'live')?.session
+  })
+  return found
+}
+
+/** The verified linked-worktree root a live child holds, if any. */ export async function laneRootOfChild(
   workspace: string,
   child: string,
   session?: string,

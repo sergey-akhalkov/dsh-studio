@@ -6,7 +6,7 @@ import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import z from '@deepseek-ai/schemastery';
 import { LaneRootStoreError, laneRootOfChild, laneRootStoreRoot, linkedWorktreeRoot, markLaneRootLive, releaseLaneRoot, releaseLaneRootByChild, reserveLaneRoot, reserveLaneRootWhenFree, } from './lane-roots.js';
-import { forgetRetiredRoot, rememberRetiredRoot, retiredRootOf } from './retired-roots.js';
+import { forgetRetiredRoot, rememberRetiredRoot, retiredRootOfChild } from './retired-roots.js';
 /** Cordis plugin name, equal to the package name. */
 export const name = '@dsh-studio/plugin-goal-continuity';
 /** Services the supervisor and the checkpoint tool need. */
@@ -8450,13 +8450,20 @@ function installLaneRootGuard(ctx, stateFor) {
                     const remembered = target === undefined ? undefined : state.retiredLaneRoots.get(target);
                     let root = remembered;
                     let unreadable = false;
+                    // The record belongs to the session that owns the addressed child, not to
+                    // the sender: another agent of the tree may send the message.
+                    // The durable record names its owner, so the parent and any other agent of
+                    // the tree resolve the same settled root instead of the sender's session.
+                    let guardSession = String(agent.session.id);
                     if (root === undefined && target !== undefined && guardWorkspace !== undefined) {
-                        const guardSession = String(agent.session.id);
-                        const lookup = await retiredRootOf(await laneRootStoreRoot(guardWorkspace), target, guardSession);
-                        if (lookup.status === 'root')
+                        const lookup = await retiredRootOfChild(await laneRootStoreRoot(guardWorkspace), target);
+                        if (lookup.status === 'record') {
                             root = lookup.root;
-                        else if (lookup.status === 'unreadable')
+                            guardSession = lookup.session;
+                        }
+                        else if (lookup.status === 'unreadable' || lookup.status === 'ambiguous') {
                             unreadable = true;
+                        }
                     }
                     if (unreadable) {
                         return {
@@ -8469,7 +8476,7 @@ function installLaneRootGuard(ctx, stateFor) {
                     if (root === undefined &&
                         target !== undefined &&
                         guardWorkspace !== undefined &&
-                        (await laneRootOfChild(guardWorkspace, target, String(agent.session.id))) !== undefined) {
+                        (await laneRootOfChild(guardWorkspace, target, guardSession)) !== undefined) {
                         return await next();
                     }
                     if (root !== undefined) {
@@ -8485,7 +8492,7 @@ function installLaneRootGuard(ctx, stateFor) {
                         const resumeWorkspace = workspaceFor(ctx, agent);
                         if (resumeWorkspace !== undefined) {
                             const callId = String(exec.callId);
-                            const sessionId = String(agent.session.id);
+                            const sessionId = guardSession;
                             try {
                                 const reserved = await reserveLaneRootWhenFree(resumeWorkspace, { root, callId, laneKey: name, session: sessionId }, { store: root });
                                 if (!reserved.ok) {

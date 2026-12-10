@@ -1,3 +1,18 @@
+/** A settled record located by child handle across every session in the store. */
+export type RetiredRootOwner = {
+    readonly status: 'record';
+    readonly session: string;
+    readonly root: string;
+} | {
+    readonly status: 'missing';
+    readonly root?: undefined;
+} | {
+    readonly status: 'unreadable';
+} | {
+    readonly status: 'ambiguous';
+};
+/** The owner and root a settled child's record names, whatever session asks. */
+export declare function retiredRootOfChild(workspace: string, child: string): Promise<RetiredRootOwner>;
 export type RetiredRootLookup = {
     readonly status: 'root';
     readonly root: string;

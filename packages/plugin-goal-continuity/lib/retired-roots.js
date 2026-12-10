@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 /**
  * The verified checkout root each settled worker held. One file per child, so two
@@ -18,6 +18,50 @@ function entryPath(workspace, child, session) {
 function legacyEntryPath(workspace, child) {
     const digest = createHash('sha256').update(child).digest('hex').slice(0, 32);
     return join(workspace, DIR, `${digest}.json`);
+}
+/** The owner and root a settled child's record names, whatever session asks. */
+export async function retiredRootOfChild(workspace, child) {
+    let names;
+    try {
+        names = await readdir(join(workspace, DIR));
+    }
+    catch (error) {
+        return error.code === 'ENOENT'
+            ? { status: 'missing' }
+            : { status: 'unreadable' };
+    }
+    let owner;
+    let root;
+    for (const name of names) {
+        if (!name.endsWith('.json'))
+            continue;
+        let parsed;
+        try {
+            parsed = JSON.parse(await readFile(join(workspace, DIR, name), 'utf8'));
+        }
+        catch {
+            // A record that cannot be parsed may belong to this child; refuse to guess.
+            return { status: 'unreadable' };
+        }
+        if (typeof parsed !== 'object' || parsed === null)
+            return { status: 'unreadable' };
+        const record = parsed;
+        if (record.child !== child)
+            continue;
+        if (typeof record.root !== 'string' || record.root === '')
+            return { status: 'unreadable' };
+        if (typeof record.session !== 'string' || record.session === '') {
+            return { status: 'unreadable' };
+        }
+        if (owner !== undefined && (owner !== record.session || root !== record.root)) {
+            return { status: 'ambiguous' };
+        }
+        owner = record.session;
+        root = record.root;
+    }
+    return owner === undefined || root === undefined
+        ? { status: 'missing' }
+        : { status: 'record', session: owner, root };
 }
 /** The root a settled child held, from the durable store. */
 export async function retiredRootOf(workspace, child, session) {

@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 
 /**
@@ -23,6 +23,54 @@ function legacyEntryPath(workspace: string, child: string): string {
   return join(workspace, DIR, `${digest}.json`)
 }
 
+/** A settled record located by child handle across every session in the store. */
+export type RetiredRootOwner =
+  | { readonly status: 'record'; readonly session: string; readonly root: string }
+  | { readonly status: 'missing'; readonly root?: undefined }
+  | { readonly status: 'unreadable' }
+  | { readonly status: 'ambiguous' }
+
+/** The owner and root a settled child's record names, whatever session asks. */
+export async function retiredRootOfChild(
+  workspace: string,
+  child: string,
+): Promise<RetiredRootOwner> {
+  let names: string[]
+  try {
+    names = await readdir(join(workspace, DIR))
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ENOENT'
+      ? { status: 'missing' }
+      : { status: 'unreadable' }
+  }
+  let owner: string | undefined
+  let root: string | undefined
+  for (const name of names) {
+    if (!name.endsWith('.json')) continue
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(await readFile(join(workspace, DIR, name), 'utf8'))
+    } catch {
+      // A record that cannot be parsed may belong to this child; refuse to guess.
+      return { status: 'unreadable' }
+    }
+    if (typeof parsed !== 'object' || parsed === null) return { status: 'unreadable' }
+    const record = parsed as { child?: unknown; root?: unknown; session?: unknown }
+    if (record.child !== child) continue
+    if (typeof record.root !== 'string' || record.root === '') return { status: 'unreadable' }
+    if (typeof record.session !== 'string' || record.session === '') {
+      return { status: 'unreadable' }
+    }
+    if (owner !== undefined && (owner !== record.session || root !== record.root)) {
+      return { status: 'ambiguous' }
+    }
+    owner = record.session
+    root = record.root
+  }
+  return owner === undefined || root === undefined
+    ? { status: 'missing' }
+    : { status: 'record', session: owner, root }
+}
 export type RetiredRootLookup =
   | { readonly status: 'root'; readonly root: string }
   | { readonly status: 'missing' }

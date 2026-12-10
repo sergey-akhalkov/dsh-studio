@@ -145,7 +145,7 @@ import { registerActiveRunsContext } from './prompt.js'
 import { issueCompletionReceipt, listReceipts } from './receipts.js'
 import { definitionsRegistry, type WorkflowsDefinitionsService } from './registry.js'
 import { cancelRun, INTERRUPTED_REASON, pendingStep, recoverRuns, resumeRun } from './resume.js'
-import { forgetRetiredRoot, rememberRetiredRoot, retiredRootOf } from './retired-roots.js'
+import { forgetRetiredRoot, rememberRetiredRoot, retiredRootOfChild } from './retired-roots.js'
 import {
   concentratedClassSuffix,
   concentratedClassText,
@@ -5302,7 +5302,11 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
               const resumedWorkspace = workspaceFor(services, agent.session)
               if (resumedWorkspace !== undefined) {
                 void (async () => {
-                  await forgetRetiredRoot(await laneRootStoreRoot(resumedWorkspace), handle)
+                  await forgetRetiredRoot(
+                    await laneRootStoreRoot(resumedWorkspace),
+                    handle,
+                    String(agent.session.id),
+                  )
                 })().catch(() => undefined)
               }
               if (resumedWorkspace !== undefined) {
@@ -5366,6 +5370,7 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
                     await laneRootStoreRoot(workspace),
                     handle,
                     durableRoot,
+                    String(agent.session.id),
                   )
                 }
                 // Release once, by the exiting run's call id. A child-scoped
@@ -9639,10 +9644,15 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
           const remembered = target === undefined ? undefined : retiredLaneRoots.get(target)
           let root = remembered
           let unreadable = false
+          let guardSession = String(agent.session.id)
           if (root === undefined && target !== undefined && guardWorkspace !== undefined) {
-            const lookup = await retiredRootOf(await laneRootStoreRoot(guardWorkspace), target)
-            if (lookup.status === 'root') root = lookup.root
-            else if (lookup.status === 'unreadable') unreadable = true
+            const lookup = await retiredRootOfChild(await laneRootStoreRoot(guardWorkspace), target)
+            if (lookup.status === 'record') {
+              root = lookup.root
+              guardSession = lookup.session
+            } else if (lookup.status === 'unreadable' || lookup.status === 'ambiguous') {
+              unreadable = true
+            }
           }
           if (unreadable) {
             return {
@@ -9657,7 +9667,7 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
             root === undefined &&
             target !== undefined &&
             guardWorkspace !== undefined &&
-            (await laneRootOfChild(guardWorkspace, target)) !== undefined
+            (await laneRootOfChild(guardWorkspace, target, guardSession)) !== undefined
           ) {
             return await next()
           }
