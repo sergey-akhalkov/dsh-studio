@@ -35,9 +35,10 @@ describe('session-retro skill content', () => {
     expect(prose).toContain('node scripts/session-retro.ts preflight --json')
     expect(prose).toContain('Stop before any public write when it reports a failure')
     expect(prose).toContain('print its one-line remedy verbatim')
-    expect(prose).toContain(
-      'Nothing is written to GitHub and no repository file changes during preflight.',
-    )
+    expect(prose).toContain('A failed prerequisite prints to stderr and exits `2`')
+    expect(prose).toContain('any other operational failure prints to stderr and exits `1`')
+    expect(prose).toContain('Preflight writes nothing to GitHub and no tracked file')
+    expect(prose).toContain('freezes the pending window in the private progress')
     expect(prose).toContain('`retro`, `retro:repeat`, and `retro:hot`')
   })
 
@@ -51,15 +52,20 @@ describe('session-retro skill content', () => {
 
   it('takes one bounded digest and never asks for a transcript', () => {
     expect(prose).toContain('Call the tool once per window')
+    expect(prose).toContain('On the first run omit `since`, because `window.from` is null')
+    expect(prose).toContain('on every later run pass `window.from` as `since`')
     expect(prose).toContain(
-      'session_retro_evidence(since: <from>, until: <to>, processed: <processed>)',
+      'session_retro_evidence(since: <window.from>, until: <window.to>, processed: <preflight processed>)',
     )
+    expect(prose).toContain("The digest's own `processed` map is not an input")
     expect(prose).toContain('The digest is the only session evidence you receive')
     expect(prose).toContain('Read it once.')
     expect(prose).toContain('Do not search the session corpus yourself')
     expect(prose).toContain('do not ask for a transcript')
     expect(prose).toContain('`complete` and `gaps`')
     expect(prose).toContain('per source (`sessions`, `reviews`, `checkpoints`, `changes`)')
+    expect(prose).toContain('only aggregate counts, repository facts, and a synthetic')
+    expect(prose).toContain('never put any blockquote in public content')
   })
 
   it('requires one synthesis and refuses a finding class as a proposal', () => {
@@ -89,6 +95,7 @@ describe('session-retro skill content', () => {
   it('deduplicates by hidden key and by meaning, including a comment-only match', () => {
     expect(skill).toContain('<!-- dsh-studio:retro-key=<key> -->')
     expect(prose).toContain('a different wording may keep the same key')
+    expect(prose).toContain('a comment-only match')
     expect(prose).toContain('prevents creation; use that issue')
     expect(prose).toContain('compare the cause, the intervention, and the acceptance condition')
     expect(prose).toContain('a shared broad class or file is not a match')
@@ -108,13 +115,20 @@ describe('session-retro skill content', () => {
     )
   })
 
-  it('ships the five-section template and the hidden markers', () => {
+  it('ships the five-section template, the synthetic example, and the hidden markers', () => {
     for (const field of ['What', 'Evidence', 'Proposed change', 'Acceptance', 'Environment']) {
       expect(skill, field).toMatch(new RegExp(`^\\| ${field} +\\|`, 'mu'))
     }
     expect(prose).toContain('The script appends the markers; do not add them yourself.')
     expect(prose).toContain('Use synthetic examples for session material')
     expect(prose).toContain('never quote a real session or name a foreign project')
+    // A complete synthetic issue example proves the five sections without a
+    // session quote; the skeleton and the example carry every heading.
+    expect(prose).toContain('A complete synthetic example')
+    for (const field of ['What', 'Evidence', 'Proposed change', 'Acceptance', 'Environment']) {
+      const headings = skill.match(new RegExp(`^## ${field}$`, 'gmu')) ?? []
+      expect(headings.length, field).toBeGreaterThanOrEqual(2)
+    }
   })
 
   it('withholds unsafe or underspecified candidates instead of sanitizing away the facts', () => {
@@ -136,12 +150,26 @@ describe('session-retro skill content', () => {
       'Every public create, comment, label, close, and reopen goes through this script',
     )
     expect(prose).toContain('never call `gh issue create`')
+    expect(prose).toContain("Put the digest's `processed` map in the plan")
+    expect(prose).toContain(
+      'refuses a create whose body lacks a non-empty What, Evidence, Proposed change, Acceptance, or Environment section',
+    )
     expect(prose).toContain('`scanMachinePaths`, `scanSecrets`')
     expect(prose).toContain('prints only the failing rule, never the rejected value')
     expect(prose).toContain('The script reads the stored issue and comment back after every write')
     expect(prose).toContain(
+      'compares the full stored title, body, and marked comment text with the approved plan',
+    )
+    expect(prose).toContain(
       'Replaying a completed window creates no issue and posts no second comment.',
     )
+    expect(prose).toContain(
+      'read each created issue once and verify that all five sections are complete',
+    )
+    expect(prose).toContain(
+      'the acceptance check runs from the issue and the tracked checkout alone',
+    )
+    expect(prose).toContain('never edit the issue with `gh` to repair it')
   })
 
   it('pins recurrence, priority labels, and the one-off close', () => {
