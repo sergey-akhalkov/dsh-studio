@@ -253,9 +253,10 @@ That range MUST be the installer's only version allowlist, and the repository MU
 separate exact-version list. The installer SHALL accept every DSH version inside the range and MUST
 reject every version outside it before changing anything, naming the range and the next action. A
 release MUST be blocked unless the composed setup profile and the throwaway installer exercise pass
-for the range's lower bound, the runtime, and the newest published DSH version satisfying the range.
-When the registry cannot be queried during validation, the release MAY proceed against the range's
-lower bound and the runtime, and the degraded matrix MUST be reported in the job log.
+for the newest published DSH version satisfying the range, whether that version is a stable release
+or an rc. The range's lower bound and the repository runtime MUST NOT add matrix entries. When the
+registry cannot be queried, validation MUST fail and name the unavailable lookup instead of falling
+back to a lower-bound matrix.
 
 #### Scenario: Unsupported runtime
 
@@ -265,7 +266,7 @@ lower bound and the runtime, and the degraded matrix MUST be reported in the job
 #### Scenario: Composition validation
 
 - **WHEN** a release candidate is validated
-- **THEN** the DSH CLI composes a temporary profile with the setup bundle installed and the check passes for the range floor, the runtime, and the newest published matching version when it can be resolved before publication, and the installer passes its throwaway-profile exercise on each of them
+- **THEN** the DSH CLI composes a temporary profile with the setup bundle installed and the check passes for the newest published matching version, and the installer passes its throwaway-profile exercise on it
 
 #### Scenario: Installer preflight
 
@@ -295,7 +296,7 @@ lower bound and the runtime, and the degraded matrix MUST be reported in the job
 #### Scenario: Registry unavailable during validation
 
 - **WHEN** the published-version lookup fails during release validation
-- **THEN** validation runs against the range floor and the runtime, the job log names the skipped newest-version check, and publication is not blocked by the lookup alone
+- **THEN** the versions job fails with the lookup error and publication is blocked until the newest version can be resolved
 
 ### Requirement: No secrets or machine data
 

@@ -1,0 +1,16 @@
+{
+  "rule": "task-review",
+  "change": "focused-integration-rereview",
+  "scope": "task",
+  "taskId": "dc3280294826c3de",
+  "digest": "e1a44a04f43434cf40b91f06d9e08786f6467d859890fca536185be060b94152",
+  "worktreeDigest": "cdb99d4306f429a59c45a51c15c5e625b5e0f468a4a30656ca2f43120fcc5116",
+  "verdict": "PASS",
+  "findings": [],
+  "target": {
+    "provider": "spawn",
+    "model": "gpt-6.2-astra",
+    "reasoningEffort": "xhigh"
+  },
+  "time": "2026-12-10T17:28:17.582Z"
+}

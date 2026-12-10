@@ -1,0 +1,16 @@
+{
+  "rule": "task-review",
+  "change": "defer-dev-recomposition-for-live-reviews",
+  "scope": "task",
+  "taskId": "dcb18f0660eec8eb",
+  "digest": "1a37e85e91db9b7d5edf8a222e77ff13e6d3ec623538822c44f30f314bea1975",
+  "worktreeDigest": "1ebf02f59d436dd534511aa032206c53c53c0afb6a3049cfcf69fa49044aed97",
+  "verdict": "PASS",
+  "findings": [],
+  "target": {
+    "provider": "spawn",
+    "model": "gpt-6.2-astra",
+    "reasoningEffort": "xhigh"
+  },
+  "time": "2026-12-10T17:33:16.095Z"
+}
