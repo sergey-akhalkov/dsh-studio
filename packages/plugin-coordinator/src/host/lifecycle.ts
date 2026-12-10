@@ -116,7 +116,7 @@ export interface EscalationInput {
 }
 
 export interface EscalationOutcome {
-  readonly kind: 'declined' | 'no-peers' | 'escalated'
+  readonly kind: 'declined' | 'no-peers' | 'escalated' | 'unavailable'
   readonly text: string
   readonly topicId?: string
   readonly coordinator?: string
@@ -179,12 +179,9 @@ export class Coordinator {
   readonly #deps: CoordinatorDeps
   readonly #locks = new Map<string, Promise<unknown>>()
   readonly #scoped = new WeakSet<object>()
-  readonly #notified = new Set<string>()
-  readonly #startedAt: number
 
   constructor(deps: CoordinatorDeps) {
     this.#deps = deps
-    this.#startedAt = deps.now()
   }
 
   /** Current coordinator Session IDs across this Host. */
@@ -282,17 +279,17 @@ export class Coordinator {
    * a manager already live when the plugin loads. Any other Session receives a
    * recorded outcome it missed while its Agent was away.
    */
-  adopt(agent: HostAgentLike): void {
+  async adopt(agent: HostAgentLike): Promise<void> {
     const manager = this.#deps.board.managerOf(agent.session.id)
     if (manager !== undefined) {
       if (manager.status === 'current') this.#installScope(manager, agent)
       return
     }
-    this.#deliverPending(agent)
+    await this.#deliverPending(agent)
   }
 
-  /** Deliver this Host run's recorded outcome once to a Session that just appeared. */
-  #deliverPending(agent: HostAgentLike): void {
+  /** Deliver this Session's durable pending outcomes once, oldest first. */
+  async #deliverPending(agent: HostAgentLike): Promise<void> {
     const sessionId = agent.session.id
     let workspace: string
     try {
@@ -300,21 +297,12 @@ export class Coordinator {
     } catch {
       return
     }
-    for (const topic of this.#deps.board.topics(workspace)) {
-      if (topic.status !== 'closed' || !topic.participants.includes(sessionId)) continue
-      const key = `${topic.id}\u0000${sessionId}`
-      if (this.#notified.has(key)) continue
-      const outcome = this.#deps.board
-        .messagesFor(topic.id)
-        .filter((message) => message.kind === 'outcome')
-        .at(-1)
-      if (outcome === undefined || outcome.at < this.#startedAt) continue
-      this.#notified.add(key)
-      deliverNotice(
-        agent,
-        `Coordination topic ${topic.id} was settled: ${outcome.text}\n${AUTHORITY_LINE}`,
-        'Coordination outcome',
-      )
+    for (const record of this.#deps.board.pendingDeliveries(sessionId)) {
+      if (record.workspace !== workspace) continue
+      const topic = this.#deps.board.topic(record.topicId)
+      if (topic === undefined || topic.status !== 'closed') continue
+      this.#sendOutcome(topic, agent)
+      await this.#deps.board.putDelivery({ ...record, deliveredAt: this.#deps.now() })
     }
   }
 
@@ -532,18 +520,28 @@ export class Coordinator {
     }
   }
 
-  /** Deliver one outcome or notice once to the topic's participating live roots. */
-  #notifyParticipants(topic: TopicRecord, text: string, summary: string): void {
+  /** Send one settled topic's outcome to one Agent. */
+  #sendOutcome(topic: TopicRecord, agent: HostAgentLike): void {
+    const fallback = topic.decidedBy === 'fallback'
+    deliverNotice(
+      agent,
+      `Coordination topic ${topic.id} was settled${fallback ? ' by fallback' : ''}: ${topic.outcome ?? ''}\n${AUTHORITY_LINE}`,
+      fallback ? 'Coordination fallback outcome' : 'Coordination decision',
+    )
+  }
+
+  /** Deliver the closed topic's durable pending outcomes to its live roots. */
+  async #deliverOutcomes(topic: TopicRecord): Promise<void> {
     let delivered = 0
     for (const sessionId of topic.participants) {
       if (delivered >= MAX_NOTICE_ROOTS) break
       if (this.#isManager(sessionId)) continue
-      const key = `${topic.id}\u0000${sessionId}`
-      if (this.#notified.has(key)) continue
+      const record = this.#deps.board.delivery(topic.id, sessionId)
+      if (record === undefined || record.deliveredAt !== undefined) continue
       const agent = this.#deps.agents.get(sessionId)
       if (agent === undefined || !this.#inWorkspace(agent, topic.workspace)) continue
-      this.#notified.add(key)
-      deliverNotice(agent, text, summary)
+      this.#sendOutcome(topic, agent)
+      await this.#deps.board.putDelivery({ ...record, deliveredAt: this.#deps.now() })
       delivered += 1
     }
   }
@@ -580,40 +578,71 @@ export class Coordinator {
     const resource = optionalText(input.resource, 'resource', 300)
     // Selection and the claim it may race on are one serialized block: two
     // simultaneous first escalations share one manager and keep both claims.
-    const { selected, topic } = await this.#withLock(workspace, async () => {
-      const selected = await this.#selectManagerLocked(workspace)
-      const openedAt = this.#deps.now()
-      const participants = [caller.session.id, ...peers.map((peer) => peer.session.id)].filter(
-        (sessionId, index, all) => all.indexOf(sessionId) === index,
-      )
-      if (resource !== undefined) await this.#recordClaim(workspace, resource, caller.session.id)
-      const topic: TopicRecord = {
-        id: `topic-${randomUUID()}`,
-        workspace,
-        asker: caller.session.id,
-        question,
-        ...(resource === undefined ? {} : { resource }),
-        participants,
-        openedAt,
-        status: 'open',
-      }
-      await this.#deps.board.putManager({
-        ...selected.manager,
-        roots: [...new Set([...selected.manager.roots, ...participants])],
-        lastActivityAt: openedAt,
-      })
-      await this.#deps.board.putTopic(topic)
-      await this.#deps.board.putMessage({
-        id: `message-${randomUUID()}`,
+    const result = await this.#withLock(
+      workspace,
+      async (): Promise<{
+        readonly selected?: ManagerSelection
+        readonly topic: TopicRecord
+        readonly closed?: DecisionOutcome
+      }> => {
+        let selected: ManagerSelection | undefined
+        try {
+          selected = await this.#selectManagerLocked(workspace)
+        } catch (error) {
+          // The question is still recorded and settled when no coordinator can
+          // be created, so the asker learns the outcome instead of losing it.
+          this.#log(
+            `coordinator: the workspace coordinator could not be created (${error instanceof Error ? error.message : String(error)})`,
+          )
+        }
+        const openedAt = this.#deps.now()
+        const participants = [caller.session.id, ...peers.map((peer) => peer.session.id)].filter(
+          (sessionId, index, all) => all.indexOf(sessionId) === index,
+        )
+        if (resource !== undefined) await this.#recordClaim(workspace, resource, caller.session.id)
+        const topic: TopicRecord = {
+          id: `topic-${randomUUID()}`,
+          workspace,
+          asker: caller.session.id,
+          question,
+          ...(resource === undefined ? {} : { resource }),
+          participants,
+          openedAt,
+          status: 'open',
+        }
+        await this.#deps.board.putTopic(topic)
+        await this.#deps.board.putMessage({
+          id: `message-${randomUUID()}`,
+          topicId: topic.id,
+          workspace,
+          author: caller.session.id,
+          kind: 'question',
+          text: question,
+          at: openedAt,
+        })
+        if (selected === undefined) {
+          const closed = await this.#closeTopicLocked(topic.id, {
+            kind: 'fallback',
+            reason: 'unavailable',
+          })
+          return { topic, closed }
+        }
+        await this.#deps.board.putManager({
+          ...selected.manager,
+          roots: [...new Set([...selected.manager.roots, ...participants])],
+          lastActivityAt: openedAt,
+        })
+        return { selected, topic }
+      },
+    )
+    const { selected, topic, closed } = result
+    if (selected === undefined) {
+      return {
+        kind: 'unavailable',
+        text: `The workspace coordinator was unavailable; the question was recorded as topic ${topic.id} and settled without coordination: ${closed?.text ?? ''}`,
         topicId: topic.id,
-        workspace,
-        author: caller.session.id,
-        kind: 'question',
-        text: question,
-        at: openedAt,
-      })
-      return { selected, topic }
-    })
+      }
+    }
     deliverNotice(
       selected.agent,
       `New coordination topic ${topic.id} from ${topic.asker}${
@@ -717,7 +746,10 @@ export class Coordinator {
       topic.resource === undefined
         ? undefined
         : this.#deps.board.claim(topic.workspace, topic.resource)
-    if (claim !== undefined) {
+    // A recovered older decision must not take a lease that a newer outcome
+    // already assigned to another holder.
+    const newerLease = claim?.leasedAt !== undefined && claim.leasedAt > decision.at
+    if (claim !== undefined && !newerLease) {
       await this.#deps.board.putClaim({
         ...claim,
         ...(decision.holder === undefined
@@ -726,16 +758,8 @@ export class Coordinator {
         state: decision.holder === undefined ? 'unassigned' : 'held',
       })
     }
-    await this.#deps.board.putTopic({
-      ...topic,
-      status: 'closed',
-      reason: decision.reason,
-      outcome: decision.outcome,
-      ...(decision.holder === undefined ? {} : { holder: decision.holder }),
-      decidedBy:
-        decision.decidedBy === 'fallback' ? 'fallback' : (decision.coordinator ?? 'fallback'),
-      closedAt: decision.at,
-    })
+    // The outcome message precedes the final close: when this write fails the
+    // topic stays open, and the saved decision finishes it on recovery.
     const recorded = this.#deps.board
       .messagesFor(topic.id)
       .some((message) => message.kind === 'outcome')
@@ -751,13 +775,30 @@ export class Coordinator {
         at: decision.at,
       })
     }
-    this.#notifyParticipants(
-      topic,
-      decision.decidedBy === 'fallback'
-        ? `Coordination topic ${topic.id} was settled by fallback: ${decision.outcome}\n${AUTHORITY_LINE}`
-        : `Coordination topic ${topic.id} was decided: ${decision.outcome}\n${AUTHORITY_LINE}`,
-      decision.decidedBy === 'fallback' ? 'Coordination fallback outcome' : 'Coordination decision',
-    )
+    // Pending deliveries are durable before the close, so a restart or a
+    // late-joining asker still receives exactly one outcome.
+    for (const sessionId of topic.participants) {
+      if (this.#isManager(sessionId)) continue
+      if (this.#deps.board.delivery(topic.id, sessionId) !== undefined) continue
+      await this.#deps.board.putDelivery({
+        topicId: topic.id,
+        sessionId,
+        workspace: topic.workspace,
+        at: decision.at,
+      })
+    }
+    const closed: TopicRecord = {
+      ...topic,
+      status: 'closed',
+      reason: decision.reason,
+      outcome: decision.outcome,
+      ...(decision.holder === undefined ? {} : { holder: decision.holder }),
+      decidedBy:
+        decision.decidedBy === 'fallback' ? 'fallback' : (decision.coordinator ?? 'fallback'),
+      closedAt: decision.at,
+    }
+    await this.#deps.board.putTopic(closed)
+    await this.#deliverOutcomes(closed)
   }
 
   /** Record one fallback outcome and finish its topic; the caller holds the lock. */
@@ -813,7 +854,11 @@ export class Coordinator {
       return { settled: saved.decidedBy === 'coordinator', text: this.#outcomeText(saved) }
     }
     if (request.kind === 'fallback') {
-      const decision = await this.#recordFallbackLocked(topic, request.reason)
+      // The deadline is checked inside the serialized close: an error that
+      // lands at or after the answer deadline records a timeout, not a failure.
+      const deadline = this.#deps.config.answerMinutes * 60_000
+      const reason = this.#deps.now() - topic.openedAt >= deadline ? 'timeout' : request.reason
+      const decision = await this.#recordFallbackLocked(topic, reason)
       return { settled: false, text: this.#outcomeText(decision) }
     }
     const manager = this.#deps.board.currentManager(topic.workspace)
@@ -895,6 +940,14 @@ export class Coordinator {
     const manager = this.#deps.board.currentManager(workspace)
     if (manager === undefined || manager.sessionId !== sessionId) return
     if (this.#deps.agents.get(sessionId) !== undefined) return
+    // A user-archived Session stays archived: its topics close without
+    // resurrecting the chat, and the next escalation creates a successor.
+    if (this.#archived(sessionId)) {
+      this.#log(`coordinator: ${sessionId} is archived by the user; its topics close unavailable`)
+      await this.#closeOpenTopics(manager, 'unavailable')
+      await this.#deps.board.putManager({ ...manager, status: 'retired' })
+      return
+    }
     if (this.#deps.board.openTopics(workspace).length === 0) return
     try {
       const handle = await this.#deps.agents.resume({

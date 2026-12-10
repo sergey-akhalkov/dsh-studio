@@ -46,12 +46,18 @@ function emitSessionEvent(ctx: Context, session: FakeAgent['session'], event: un
 }
 
 async function mount(
-  options: { readonly withStorage?: boolean; readonly config?: unknown } = {},
+  options: {
+    readonly withStorage?: boolean
+    readonly config?: unknown
+    readonly storage?: FakeStorageDomain
+    readonly agents?: FakeAgents
+    readonly profileName?: string
+  } = {},
 ): Promise<Mounted> {
   const ctx = new Context()
   contexts.push(ctx)
-  const agents = new FakeAgents()
-  const storage = new FakeStorageDomain()
+  const agents = options.agents ?? new FakeAgents()
+  const storage = options.storage ?? new FakeStorageDomain()
   const tools: CoordinatorToolDefinition[] = []
   const routes: FetchRouteLike[] = []
   const services: Record<string, unknown> = {
@@ -78,6 +84,7 @@ async function mount(
     },
   }
   if (options.withStorage !== false) services.storageDomain = storage
+  if (options.profileName !== undefined) services.profileContext = { name: options.profileName }
   for (const [name, value] of Object.entries(services)) {
     ctx.provide(name as never, value as never)
   }
@@ -89,6 +96,29 @@ async function mount(
     ...(tools[0] === undefined ? {} : { tool: tools[0] }),
     ...(routes[0] === undefined ? {} : { route: routes[0] }),
   }
+}
+
+/** The coordinator IDs the Host's read route reports for some candidate Sessions. */
+async function coordinatorsOf(mounted: Mounted, sessionIds: readonly string[]): Promise<string[]> {
+  const route = mounted.route
+  if (route === undefined) throw new Error('the read route was not registered')
+  const response = await route.fetch(
+    new Request(
+      `http://host/api/coordinator/sessions?sessions=${encodeURIComponent(sessionIds.join(','))}`,
+    ),
+  )
+  const body = (await response.json()) as { coordinators: string[] }
+  return body.coordinators
+}
+
+function textOf(message: { content: readonly unknown[] } | undefined): string {
+  return (message?.content ?? [])
+    .map((block) =>
+      typeof block === 'object' && block !== null && 'text' in block
+        ? String((block as { text: unknown }).text)
+        : '',
+    )
+    .join('')
 }
 
 async function firstCoordinator(mounted: Mounted): Promise<FakeAgent> {
@@ -169,6 +199,54 @@ describe('coordinator Host wiring', () => {
     })
     expect(scope.guardDenial('ask_user_question')).toBe(COORDINATOR_QUESTION_REFUSAL)
     expect(scope.boardText()).toContain(coordinator.session.id)
+  })
+
+  it('isolates desktop and web profiles through apply without a supplied hostId', async () => {
+    const storage = new FakeStorageDomain()
+    const desktop = await mount({ storage, profileName: 'desktop' })
+    const desktopManager = (await firstCoordinator(desktop)).session.id
+    const web = await mount({ storage, profileName: 'web' })
+    const webManager = (await firstCoordinator(web)).session.id
+
+    expect(webManager).not.toBe(desktopManager)
+    expect(storage.units.has('dsh-studio-coordinator-desktop')).toBe(true)
+    expect(storage.units.has('dsh-studio-coordinator-web')).toBe(true)
+    expect(storage.units.has('dsh-studio-coordinator-default')).toBe(false)
+    // Neither profile counts the other profile's coordinator as its own.
+    expect(await coordinatorsOf(web, [desktopManager, webManager])).toEqual([webManager])
+    expect(await coordinatorsOf(desktop, [desktopManager, webManager])).toEqual([desktopManager])
+
+    // Each profile restarts into its own persisted domain.
+    await desktop.ctx.fiber.dispose().catch(() => undefined)
+    const desktopRestarted = await mount({ storage, profileName: 'desktop' })
+    expect(await coordinatorsOf(desktopRestarted, [desktopManager])).toEqual([desktopManager])
+    await web.ctx.fiber.dispose().catch(() => undefined)
+    const webRestarted = await mount({ storage, profileName: 'web' })
+    expect(await coordinatorsOf(webRestarted, [webManager])).toEqual([webManager])
+    expect(await coordinatorsOf(webRestarted, [desktopManager])).toEqual([])
+  })
+
+  it('keeps the question and settles it unavailable when no coordinator can be created', async () => {
+    const mounted = await mount()
+    const a = mounted.agents.add(new FakeAgent('root-a'))
+    mounted.agents.add(new FakeAgent('root-b'))
+    mounted.agents.createFailure = 'the coordinator route is gone'
+    const result = (await mounted.tool?.execute(
+      { action: 'escalate', question: 'Who builds the parser?', resource: 'parser' },
+      { agent: a, signal: new AbortController().signal },
+    )) as { text: string } | undefined
+    expect(result?.text).toContain('unavailable')
+    const topics = [...mounted.storage.units.values()].flatMap((unit) => [
+      ...(unit.tables.get('topics')?.values() ?? []),
+    ])
+    expect(topics).toHaveLength(1)
+    expect(topics[0]).toMatchObject({
+      question: 'Who builds the parser?',
+      status: 'closed',
+      reason: 'unavailable',
+    })
+    expect(a.followups.length).toBeGreaterThan(0)
+    expect(textOf(a.followups.at(-1))).toContain('unavailable')
   })
 
   it('stays inert without the durable-board service', async () => {

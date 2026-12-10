@@ -13,6 +13,7 @@ export interface StorageTableLike<V> {
   get(key: string): V | undefined
   entries(): IterableIterator<[string, V]>
   put(key: string, value: V): Promise<void>
+  delete(key: string): Promise<boolean>
 }
 
 /** One opened domain handle. */
@@ -39,10 +40,13 @@ export interface StorageServiceLike {
 export const BOARD_DOMAIN_NAME = 'dsh-studio-coordinator'
 export const BOARD_DOMAIN_VERSION = 1
 
-/** The Host profile that owns this process's board. */
-export function defaultHostId(env: NodeJS.ProcessEnv = process.env): string {
-  const profile = env.DSH_PROFILE?.trim()
-  return profile === undefined || profile === '' ? 'default' : profile
+/** Identity used when the launcher supplies no profile name. */
+export const DEFAULT_HOST_ID = 'default'
+
+/** The running profile name DSH supplies through `profileContext` at Host registration. */
+export function profileHostId(profile: { readonly name?: unknown } | undefined): string {
+  const name = typeof profile?.name === 'string' ? profile.name.trim() : ''
+  return name === '' ? DEFAULT_HOST_ID : name
 }
 
 /**
@@ -109,6 +113,15 @@ export interface ClaimRecord {
   holder?: string
   leasedAt?: number
   state: 'held' | 'unassigned'
+}
+
+/** One recipient's not-yet-delivered outcome; `deliveredAt` marks a completed send. */
+export interface DeliveryRecord {
+  topicId: string
+  sessionId: string
+  workspace: string
+  at: number
+  deliveredAt?: number
 }
 
 /** One persisted coordination message: the question or a published outcome. */
@@ -262,6 +275,24 @@ function parseMessage(value: unknown): MessageRecord {
   }
 }
 
+function parseDelivery(value: unknown): DeliveryRecord {
+  const record = stored(value, 'deliveries')
+  return {
+    topicId: text(record.topicId, 'deliveries.topicId'),
+    sessionId: text(record.sessionId, 'deliveries.sessionId'),
+    workspace: text(record.workspace, 'deliveries.workspace'),
+    at: count(record.at, 'deliveries.at', 0, false),
+    ...(record.deliveredAt === undefined
+      ? {}
+      : { deliveredAt: count(record.deliveredAt, 'deliveries.deliveredAt', 0, false) }),
+  }
+}
+
+/** Key one pending delivery by its topic and recipient without ambiguity. */
+export function deliveryKey(topicId: string, sessionId: string): string {
+  return JSON.stringify([topicId, sessionId])
+}
+
 /** The declared board domain; `defineDomain`-compatible without a DSH import. */
 export const BOARD_SPEC = {
   name: BOARD_DOMAIN_NAME,
@@ -272,10 +303,11 @@ export const BOARD_SPEC = {
     decisions: { valueSchema: { parse: parseDecision } },
     claims: { valueSchema: { parse: parseClaim } },
     messages: { valueSchema: { parse: parseMessage } },
+    deliveries: { valueSchema: { parse: parseDelivery } },
   },
 } as const
 
-const TABLE_NAMES = ['managers', 'topics', 'decisions', 'claims', 'messages'] as const
+const TABLE_NAMES = ['managers', 'topics', 'decisions', 'claims', 'messages', 'deliveries'] as const
 
 /** Key one claim by its workspace and resource without ambiguity. */
 export function claimKey(workspace: string, resource: string): string {
@@ -294,6 +326,7 @@ export class Board {
   readonly #decisions = new Map<string, DecisionRecord>()
   readonly #claims = new Map<string, ClaimRecord>()
   readonly #messages = new Map<string, MessageRecord>()
+  readonly #deliveries = new Map<string, DeliveryRecord>()
   readonly #domain: StorageDomainLike
 
   private constructor(domain: StorageDomainLike) {
@@ -302,7 +335,8 @@ export class Board {
 
   /** Open one Host profile's domain and reconstruct the board from its records. */
   static async open(storage: StorageServiceLike, hostId: string): Promise<Board> {
-    const domain = await storage.open({ ...BOARD_SPEC, name: boardDomainName(hostId) })
+    const name = boardDomainName(hostId)
+    const domain = await storage.open({ ...BOARD_SPEC, name })
     const board = new Board(domain)
     try {
       for (const [key, value] of domain.table('managers').entries()) {
@@ -320,11 +354,61 @@ export class Board {
       for (const [key, value] of domain.table('messages').entries()) {
         board.#messages.set(key, parseMessage(value))
       }
+      for (const [key, value] of domain.table('deliveries').entries()) {
+        board.#deliveries.set(key, parseDelivery(value))
+      }
+      // A board written before profile-scoped domains has no profile of its own:
+      // the first profile that starts with an empty board adopts it, then clears
+      // the source so another profile sharing the storage cannot adopt it too.
+      if (name !== BOARD_DOMAIN_NAME && board.#isEmpty()) await board.#adoptLegacy(storage)
     } catch (error) {
       await domain.close().catch(() => undefined)
       throw error
     }
     return board
+  }
+
+  /** Whether this board holds no record at all. */
+  #isEmpty(): boolean {
+    return (
+      this.#managers.size === 0 &&
+      this.#topics.size === 0 &&
+      this.#decisions.size === 0 &&
+      this.#claims.size === 0 &&
+      this.#messages.size === 0 &&
+      this.#deliveries.size === 0
+    )
+  }
+
+  /** Copy the pre-profile board into this empty domain and retire the source. */
+  async #adoptLegacy(storage: StorageServiceLike): Promise<void> {
+    let legacy: Board
+    try {
+      legacy = await Board.open(storage, '')
+    } catch {
+      return
+    }
+    try {
+      if (legacy.#isEmpty()) return
+      await this.adopt(legacy)
+      await legacy.#clear()
+    } finally {
+      await legacy.close()
+    }
+  }
+
+  /** Delete every record of this board, for the legacy source after adoption. */
+  async #clear(): Promise<void> {
+    for (const name of TABLE_NAMES) {
+      const table = this.#domain.table(name)
+      for (const [key] of [...table.entries()]) await table.delete(key)
+    }
+    this.#managers.clear()
+    this.#topics.clear()
+    this.#decisions.clear()
+    this.#claims.clear()
+    this.#messages.clear()
+    this.#deliveries.clear()
   }
 
   /** The declared table names, in domain order. */
@@ -397,9 +481,10 @@ export class Board {
     return this.#claims.get(claimKey(workspace, resource))
   }
 
-  claims(workspace: string): ClaimRecord[] {
+  /** Claims of one workspace, or every claim when no workspace is named. */
+  claims(workspace?: string): ClaimRecord[] {
     return [...this.#claims.values()]
-      .filter((claim) => claim.workspace === workspace)
+      .filter((claim) => workspace === undefined || claim.workspace === workspace)
       .sort((left, right) => left.resource.localeCompare(right.resource))
   }
 
@@ -415,6 +500,23 @@ export class Board {
     return [...this.#messages.values()]
       .filter((message) => message.topicId === topicId)
       .sort((left, right) => left.at - right.at)
+  }
+
+  /** One recipient's delivery record for a topic. */
+  delivery(topicId: string, sessionId: string): DeliveryRecord | undefined {
+    return this.#deliveries.get(deliveryKey(topicId, sessionId))
+  }
+
+  /** Deliveries still awaiting a send for one recipient, oldest first. */
+  pendingDeliveries(sessionId: string): DeliveryRecord[] {
+    return [...this.#deliveries.values()]
+      .filter((record) => record.sessionId === sessionId && record.deliveredAt === undefined)
+      .sort((left, right) => left.at - right.at)
+  }
+
+  /** Every delivery record, for adoption of a legacy board. */
+  deliveries(): DeliveryRecord[] {
+    return [...this.#deliveries.values()]
   }
 
   /** Every workspace the board has ever coordinated in this Host. */
@@ -446,6 +548,22 @@ export class Board {
   async putMessage(record: MessageRecord): Promise<void> {
     await this.#domain.table('messages').put(record.id, parseMessage(record))
     this.#messages.set(record.id, record)
+  }
+
+  async putDelivery(record: DeliveryRecord): Promise<void> {
+    const key = deliveryKey(record.topicId, record.sessionId)
+    await this.#domain.table('deliveries').put(key, parseDelivery(record))
+    this.#deliveries.set(key, record)
+  }
+
+  /** Copy every record of an empty profile's predecessor board into this one. */
+  async adopt(source: Board): Promise<void> {
+    for (const record of source.managers()) await this.putManager(record)
+    for (const record of source.topics()) await this.putTopic(record)
+    for (const record of source.decisions()) await this.putDecision(record)
+    for (const record of source.claims()) await this.putClaim(record)
+    for (const record of source.messages()) await this.putMessage(record)
+    for (const record of source.deliveries()) await this.putDelivery(record)
   }
 
   /**

@@ -103,6 +103,21 @@ describe('answer deadline fallback', () => {
     expect(harness.board.topic(topicId)?.outcome).toBe(recorded?.outcome)
     expect(harness.board.topic(topicId)?.reason).toBe('timeout')
   })
+
+  it('records a timeout when a turn error lands after the deadline', async () => {
+    const { harness, managerId, topicId } = await openParserTopic()
+    harness.clock.advance(DEADLINE + 1)
+    await harness.coordinator.recordTurnResult(managerId, true)
+    expect(harness.board.topic(topicId)).toMatchObject({
+      status: 'closed',
+      reason: 'timeout',
+      decidedBy: 'fallback',
+    })
+    // Only one outcome exists, and it is the deadline fallback.
+    const decisions = harness.board.decisions()
+    expect(decisions).toHaveLength(1)
+    expect(decisions[0]).toMatchObject({ topicId, reason: 'timeout', decidedBy: 'fallback' })
+  })
 })
 
 describe('state-preserving fallback', () => {
