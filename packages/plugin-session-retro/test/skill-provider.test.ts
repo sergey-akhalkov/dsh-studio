@@ -3,7 +3,16 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+
+// Any registration-time `gh` spawn would land here and fail the idle test.
+const spawned = vi.hoisted(() => [] as string[])
+vi.mock('node:child_process', () => ({
+  spawnSync: (command: unknown) => {
+    spawned.push(String(command))
+    throw new Error(`registration must not spawn ${String(command)}`)
+  },
+}))
 
 const packageDir = fileURLToPath(new URL('..', import.meta.url))
 const skillAsset = readFileSync(join(packageDir, 'assets', 'session-retro', 'SKILL.md'), 'utf8')
@@ -230,11 +239,21 @@ describe('session-retro plugin', () => {
     expect(String(tool?.description)).toContain('session coverage')
   })
 
-  it('reads no evidence during registration and no tool runs on apply', async () => {
+  it('reads no evidence, spawns no gh, and uses no network during registration', async () => {
     const plugin = await loadPlugin()
     const { ctx } = createContext()
-    plugin.apply(ctx)
+    const fetchMock = vi.fn(() => {
+      throw new Error('registration must not use the network')
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    try {
+      plugin.apply(ctx)
+    } finally {
+      vi.unstubAllGlobals()
+    }
     expect(ctx.sessionQueryReads).toBe(0)
+    expect(spawned).toEqual([])
+    expect(fetchMock).not.toHaveBeenCalled()
   })
 
   it('reads evidence only when the tool executes', async () => {
@@ -257,14 +276,18 @@ describe('session-retro plugin', () => {
     const result = (await tool.execute(
       { until: '2026-12-08T00:00:00.000Z' },
       { agent: { session: { header: { cwd: root } } } },
-    )) as { digest: string }
+    )) as { digest: string; processed: string }
     const digest = JSON.parse(result.digest) as {
       window: { to: string }
       coverage: unknown[]
       sessions: { examined: number }
+      processed?: unknown
     }
     expect(digest.window.to).toBe('2026-12-08T00:00:00.000Z')
     expect(digest.coverage).toHaveLength(4)
     expect(digest.sessions.examined).toBe(0)
+    // Positions are returned beside the bounded digest, not inside it.
+    expect(digest.processed).toBeUndefined()
+    expect(JSON.parse(result.processed)).toEqual({})
   })
 })

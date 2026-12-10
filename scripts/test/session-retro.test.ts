@@ -12,6 +12,7 @@ import {
   loadProgress,
   lockFile,
   main,
+  oneOffComment,
   type PendingWindow,
   type Plan,
   type Progress,
@@ -348,6 +349,22 @@ describe('session-retro sanitizer', () => {
       { content: `<!-- hidden ${sessionId} -->`, rule: 'session identifier' },
       { content: `> ${'quoted session text '.repeat(20)}`, rule: 'session quote' },
       { content: '> Please stop rewriting unrelated files.', rule: 'session quote' },
+      {
+        content: 'The owner said "Please stop rewriting unrelated files." during the review.',
+        rule: 'session quote',
+      },
+      {
+        content: 'The owner said “Please stop rewriting unrelated files.” during the review.',
+        rule: 'session quote',
+      },
+      {
+        content: 'The owner replied "No." to the proposal.',
+        rule: 'session quote',
+      },
+      {
+        content: 'The owner said:\n\n"Please stop rewriting unrelated files."\n\nand moved on.',
+        rule: 'session quote',
+      },
       { content: `Use ${token} for the API.`, rule: 'credential or token value' },
       {
         content: `{"password": "${password}"}`,
@@ -383,6 +400,24 @@ describe('session-retro sanitizer', () => {
       (issue) => issue.rule,
     )
     expect(rules).toContain('untracked path reference')
+  })
+
+  it('treats a closing HTML tag and an abbreviation as ordinary markup', () => {
+    expect(
+      sanitizePublic('Use <details><summary>Evidence</summary></details>.', { tracked }),
+    ).toEqual([])
+    expect(sanitizePublic('The tag `</summary>` closes the disclosure.', { tracked })).toEqual([])
+    expect(
+      sanitizePublic('For example, e.g. a fixture renders the blank cell.', { tracked }),
+    ).toEqual([])
+  })
+
+  it('checks a recognized root-level file whatever its extension', () => {
+    const withCsv = new Set([...tracked, 'fixture.csv'])
+    expect(sanitizePublic('See fixture.csv for the shape.', { tracked: withCsv })).toEqual([])
+    expect(
+      sanitizePublic('See private-data.csv for the shape.', { tracked }).map((i) => i.rule),
+    ).toContain('untracked path reference')
   })
 })
 
@@ -722,6 +757,55 @@ describe('session-retro publication', () => {
     expect(JSON.parse(await readFile(progressFile(root), 'utf8')).pending).toBeDefined()
   })
 
+  it('sends no write when a short owner reply is quoted inside an ordinary sentence', async () => {
+    const root = await tempRepo()
+    const fake = new FakeGitHub()
+    const candidate = safeCandidate('idea-quote-02', 1)
+    const quoted = (candidate.body ?? '').replace(
+      'One observed window; the design missed the profile shape and the review repeated it.',
+      'The owner said "Please stop rewriting unrelated files." during the review.',
+    )
+    const planFile = await writePlan(root, planFor(firstWindow(), [{ ...candidate, body: quoted }]))
+    const { error } = runPublish(fake, root, planFile)
+    expect(error?.message).toContain('session quote')
+    expect(fake.mutations()).toEqual([])
+    expect(existsSync(planFile)).toBe(true)
+    expect(JSON.parse(await readFile(progressFile(root), 'utf8')).pending).toBeDefined()
+  })
+
+  it('rejects an untracked root-level file with an unlisted extension and accepts a tracked one', async () => {
+    const untrackedRoot = await tempRepo()
+    const untrackedFake = new FakeGitHub()
+    const candidate = safeCandidate('idea-csv-0001', 1)
+    const body = `${candidate.body ?? ''}\n\nSee private-data.csv for the fixture shape.`
+    const untrackedFile = await writePlan(
+      untrackedRoot,
+      planFor(firstWindow(), [{ ...candidate, body }]),
+    )
+    const untracked = runPublish(untrackedFake, untrackedRoot, untrackedFile)
+    expect(untracked.error?.message).toContain('untracked path reference')
+    expect(untracked.error?.message).not.toContain('private-data.csv')
+    expect(untrackedFake.mutations()).toEqual([])
+    expect(existsSync(untrackedFile)).toBe(true)
+
+    const trackedRoot = await tempRepo()
+    const trackedFake = new FakeGitHub()
+    trackedFake.tracked.push('fixture-data.csv')
+    const trackedFile = await writePlan(
+      trackedRoot,
+      planFor(firstWindow(), [
+        {
+          ...candidate,
+          body: `${candidate.body ?? ''}\n\nSee fixture-data.csv for the fixture shape.`,
+        },
+      ]),
+    )
+    const tracked = runPublish(trackedFake, trackedRoot, trackedFile)
+    expect(tracked.error).toBeUndefined()
+    expect(tracked.result?.created).toHaveLength(1)
+    expect(trackedFake.creates()).toHaveLength(1)
+  })
+
   it('sends no write for a backticked absolute path or an untracked root-level file', async () => {
     const absoluteRoot = await tempRepo()
     const absoluteFake = new FakeGitHub()
@@ -855,7 +939,63 @@ describe('session-retro publication', () => {
     expect(existsSync(planFile)).toBe(true)
   })
 
-  it('does not let a one-off close marker raise the recurrence labels', async () => {
+  it('does not count an HTML comment as a filled publication section', async () => {
+    const root = await tempRepo()
+    const fake = new FakeGitHub()
+    const candidate = safeCandidate('idea-comment-section', 1)
+    const body = (candidate.body ?? '').replace(
+      'One observed window; the design missed the profile shape and the review repeated it.',
+      '<!-- synthetic evidence withheld -->',
+    )
+    const planFile = await writePlan(root, planFor(firstWindow(), [{ ...candidate, body }]))
+    const { error } = runPublish(fake, root, planFile)
+    expect(error?.message).toContain('"Evidence"')
+    expect(fake.mutations()).toEqual([])
+    expect(existsSync(planFile)).toBe(true)
+  })
+
+  it('does not let a one-off mention in an evidence comment hide its window', async () => {
+    const root = await tempRepo()
+    const fake = new FakeGitHub()
+    const window = firstWindow()
+    const issue = fake.seed({
+      number: 32,
+      labels: ['retro'],
+      body: [
+        'A recurring idea.',
+        '',
+        '<!-- dsh-studio:retro-key=idea-one-off-mention -->',
+        '<!-- dsh-studio:retro-window=start..2026-10-01T00:00:00.000Z -->',
+      ].join('\n'),
+      comments: [
+        [
+          'An independent observation mentions retro:one-off in passing.',
+          '',
+          '<!-- dsh-studio:retro-window=start..2026-11-01T00:00:00.000Z -->',
+        ].join('\n'),
+      ],
+    })
+    saveProgress(progressFile(root), {
+      version: 1,
+      processed: {},
+      quiet: {},
+      recentWindows: [],
+      pending: window,
+    })
+    const planFile = await writePlan(
+      root,
+      planFor(window, [
+        { key: 'idea-one-off-mention', rank: 1, comment: 'A third independent window.' },
+      ]),
+    )
+    const { result, error } = runPublish(fake, root, planFile)
+    expect(error).toBeUndefined()
+    // The mention is not the generated close block, so its window counts.
+    expect(issue.labels).toEqual(['retro', 'retro:repeat', 'retro:hot'])
+    expect(result?.commented).toEqual([32])
+  })
+
+  it('does not let a one-off close comment raise the recurrence labels', async () => {
     const root = await tempRepo()
     const fake = new FakeGitHub()
     const window = firstWindow()
@@ -870,9 +1010,7 @@ describe('session-retro publication', () => {
       ].join('\n'),
       comments: [
         [
-          'No recurrence in four consecutive fully observed retrospective windows. Closing as a one-off.',
-          '',
-          'retro:one-off',
+          oneOffComment(),
           '',
           '<!-- dsh-studio:retro-window=start..2026-02-01T00:00:00.000Z -->',
         ].join('\n'),

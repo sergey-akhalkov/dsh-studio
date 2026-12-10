@@ -726,18 +726,34 @@ const KNOWN_PATH_ROOT =
 const KNOWN_FILE_EXTENSION =
   /\.(?:ts|tsx|js|mjs|cjs|json|yml|yaml|md|svg|ps1|txt|lock|toml|css|html)$/iu
 const UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/iu
+/** A Markdown blockquote line; quoted session text with no public provenance. */
+const BLOCKQUOTE = /^\s{0,3}>/mu
+/** A plain HTML tag (`<summary>`, `</summary>`); its slash is markup, not a path. */
+const HTML_TAG = /^<\/?[A-Za-z][A-Za-z0-9-]*>$/u
+/** A paired quotation (straight or curly), wherever it appears in the content. */
+const QUOTED_SPEECH = /"[^"]*"|“[^”]*”/u
 /** GitHub token and authorization-header values. */
 const TOKEN_VALUE =
   /\b(?:ghp_|gho_|ghu_|ghs_|github_pat_|sk-)[A-Za-z0-9_-]{8,}|\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/iu
 /** A credential field assignment in JSON (`"password": "..."`) or in prose (`password: ...`). */
 const CREDENTIAL_VALUE =
   /\b(?:api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|token|secret|password|passwd)\b["']?\s*[:=]\s*["']?[^\s"',;]{1,}/iu
-/** An absolute path, with the markup or sentence boundary that may precede it. */
-const ABSOLUTE_PATH = /(?:^|[\s`([{"'<>])(?:[A-Za-z]:[\\/]|~[\\/]|\/(?=[A-Za-z0-9._~-]))/u
+/**
+ * An absolute path, with the markup or sentence boundary that may precede it.
+ * A closing HTML tag's slash (`</summary>`) is markup, not a rooted Unix path.
+ */
+const ABSOLUTE_PATH =
+  /(?:^|[\s`([{"'>])(?:[A-Za-z]:[\\/]|~[\\/]|\/(?=[A-Za-z0-9._~-]))|<[A-Za-z]:[\\/]/u
 /** A `..` path segment, with the markup or sentence boundary that may precede it. */
 const PATH_TRAVERSAL = /(?:^|[\s`([{"'<>\\/])\.\.(?:[\\/]|$)/u
-/** Root-level file names in ordinary Markdown: one extension, no slash. */
-const ROOT_FILE = /(?<![A-Za-z0-9_.@:/+-])([A-Za-z][A-Za-z0-9_.-]*\.[A-Za-z0-9]+)/gu
+/**
+ * Root-level file names in ordinary Markdown: one extension, no slash. Segments
+ * between the first character and the extension must be non-empty, so a double
+ * dot (`start..2026`) is a window marker, not a file. An extension needs at
+ * least two characters so an abbreviation like `e.g.` is not read as a file.
+ */
+const ROOT_FILE =
+  /(?<![A-Za-z0-9_.@:/+-])([A-Za-z][A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]+)*\.[A-Za-z0-9]{2,})/gu
 /** Runtime names that end in a file extension but name no repository file. */
 const PRODUCT_NAMES = new Set(['node.js'])
 
@@ -776,6 +792,7 @@ function inlineCode(content: string): string[] {
  */
 function isFileReference(value: string): boolean {
   if (value === '' || /\s/u.test(value) || value.includes('://')) return false
+  if (HTML_TAG.test(value)) return false
   return KNOWN_PATH_ROOT.test(value) || KNOWN_FILE_EXTENSION.test(value) || value.includes('/')
 }
 
@@ -803,8 +820,12 @@ export function sanitizePublic(content: string, options: SanitizeOptions): Sanit
   if (UUID.test(content) || /\bsession[_-]?id\s*[:=]\s*\S/iu.test(content)) {
     issues.add('session identifier')
   }
-  // A blockquote is quoted session text with no verifiable public provenance.
-  if (/^\s{0,3}>/mu.test(content)) issues.add('session quote (unverified provenance)')
+  // A quote is quoted session text with no verifiable public provenance. A
+  // blockquote is only one placement; a short reply quoted inside an ordinary
+  // sentence is rejected too.
+  if (BLOCKQUOTE.test(content) || QUOTED_SPEECH.test(content)) {
+    issues.add('session quote (unverified provenance)')
+  }
   if (TOKEN_VALUE.test(content) || CREDENTIAL_VALUE.test(content)) {
     issues.add('credential or token value')
   }
@@ -813,7 +834,7 @@ export function sanitizePublic(content: string, options: SanitizeOptions): Sanit
 
   const index = trackedIndex(options.tracked)
   for (const span of inlineCode(content)) {
-    if (/^(?:[A-Za-z]:[\\/]|~[\\/]|\/)/u.test(span)) {
+    if (/^(?:[A-Za-z]:[\\/]|~[\\/]|\/)/u.test(span) && !HTML_TAG.test(span)) {
       issues.add('absolute path')
       continue
     }
@@ -858,10 +879,12 @@ export function sanitizePublic(content: string, options: SanitizeOptions): Sanit
       issues.add('foreign project name')
     }
   }
-  // A bare root-level file name in ordinary Markdown is a reference too.
+  // A bare root-level file name in ordinary Markdown is a reference too. Every
+  // recognized name is checked against Git, whatever its extension: a
+  // `retro-notes.csv` is as public as a `.md` one.
   for (const match of content.matchAll(ROOT_FILE)) {
     const token = trackedToken(match[1] ?? '')
-    if (token === '' || !KNOWN_FILE_EXTENSION.test(token)) continue
+    if (token === '') continue
     if (PRODUCT_NAMES.has(token.toLowerCase()) || isTrackedReference(token, index)) continue
     issues.add('untracked path reference')
   }
@@ -1049,12 +1072,16 @@ function issueKeys(issue: Issue): Set<string> {
   return keys
 }
 
-/** The one-off comment text; its window marker proves a close, not an observation. */
-const ONE_OFF_TEXT = 'retro:one-off'
+/** The exact generated close text; a mere mention of `retro:one-off` is not a close. */
+const ONE_OFF_CLOSE = [
+  'No recurrence in four consecutive fully observed retrospective windows. Closing as a one-off; a later recurrence reopens this issue with the new evidence.',
+  '',
+  'retro:one-off',
+].join('\n')
 
 /** Whether one comment is the script's quiet-window close, not an observation. */
 function isLifecycleComment(text: string): boolean {
-  return text.includes(ONE_OFF_TEXT)
+  return normalizedContent(text).includes(ONE_OFF_CLOSE)
 }
 
 /**
@@ -1206,11 +1233,7 @@ function reopenIssue(command: Command, state: PublishState, issueNumber: number)
 
 /** The generated comment that closes a quiet issue. */
 export function oneOffComment(): string {
-  return [
-    'No recurrence in four consecutive fully observed retrospective windows. Closing as a one-off; a later recurrence reopens this issue with the new evidence.',
-    '',
-    'retro:one-off',
-  ].join('\n')
+  return ONE_OFF_CLOSE
 }
 
 /** Find the one canonical issue a hidden key names; ambiguity is a hard failure. */
@@ -1243,11 +1266,16 @@ function sectionBodies(content: string): Map<string, string> {
   return new Map([...sections].map(([key, value]) => [key, value.join('\n').trim()]))
 }
 
+/** A section body without hidden HTML comments; a comment carries no public fact. */
+function visibleSectionText(body: string): string {
+  return body.replace(/<!--[\s\S]*?-->/gu, '').trim()
+}
+
 /** Refuse a create body that omits or empties one of the five public sections. */
 function requirePublicationSections(content: string): void {
   const bodies = sectionBodies(content)
   const missing = REQUIRED_SECTIONS.filter(
-    (section) => (bodies.get(section.toLowerCase()) ?? '') === '',
+    (section) => visibleSectionText(bodies.get(section.toLowerCase()) ?? '') === '',
   )
   if (missing.length > 0) {
     throw new RetroError(
