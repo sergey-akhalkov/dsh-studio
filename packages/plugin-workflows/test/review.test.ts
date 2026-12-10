@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
   type Definition,
+  loadShippedDefinitions,
   type RecordEvidence,
   resolveOwnership,
   reviewIdentityOf,
@@ -24,6 +25,7 @@ import {
   parseReviewVerdict,
   portableApprovalPath,
   publishReviewOutcome,
+  type ReviewAttemptOutcome,
   type ReviewFinding,
   type ReviewRecord,
   readSettledReviewRound,
@@ -290,7 +292,9 @@ async function writePriorFindings(
 }
 
 /** A fake git runner; the focused diff never touches the real repository in tests. */
-function fakeGit(options: { statuses?: string; patch?: string; missingTree?: boolean } = {}): {
+function fakeGit(
+  options: { statuses?: string; patch?: string; missingTree?: boolean; diffFailure?: boolean } = {},
+): {
   calls: string[][]
   runGit: GitRunner
 } {
@@ -301,10 +305,11 @@ function fakeGit(options: { statuses?: string; patch?: string; missingTree?: boo
       if (options.missingTree === true) throw new Error('fatal: Not a valid object name')
       return Buffer.from('')
     }
-    if (args[0] === 'diff' && args.includes('--name-status')) {
-      return Buffer.from(options.statuses ?? 'M\tsrc/engine.ts\n')
-    }
     if (args[0] === 'diff') {
+      if (options.diffFailure === true) throw new Error('fatal: bad object')
+      if (args.includes('--name-status')) {
+        return Buffer.from(options.statuses ?? 'M\tsrc/engine.ts\n')
+      }
       return Buffer.from(
         options.patch ??
           'diff --git a/src/engine.ts b/src/engine.ts\n@@ -1 +1 @@\n-export const engine = 1\n+export const engine = 2\n',
@@ -2626,6 +2631,525 @@ describe('integration review worktree binding', () => {
 
     // The old PASS is stale for the moved worktree and never completes the run.
     const stale = await invokeIntegration(root, specDigest, treeBefore)
+    expect(stale.run.steps[0]?.state).toBe('blocked')
+    expect(stale.run.steps[0]?.reason).toContain('stale')
+  })
+
+  const INTEGRATION_PLAN = 'c'.repeat(64)
+  const OTHER_PLAN = 'd'.repeat(64)
+  const INTEGRATION_RECORD = '.dsh/workflows/records/integration-review/auth/integration.json'
+  type IntegrationPrepared = Parameters<typeof beginReviewAttempt>[0]['prepared']
+
+  function integrationDigestOf(specDigest: string, tree: string): string {
+    return reviewDigest({ scope: 'whole', specDigest, tree })
+  }
+
+  /** A prior integration record at the unit's own path; the digest matches its plan and tree. */
+  async function writeIntegrationPrior(
+    root: string,
+    prior: {
+      readonly plan?: string
+      readonly verdict?: 'PASS' | 'FINDINGS' | 'ERROR'
+      readonly findings?: readonly ReviewFinding[]
+      readonly reviewedTree?: string | null
+      readonly overrides?: Readonly<Record<string, unknown>>
+    } = {},
+  ): Promise<void> {
+    const plan = prior.plan ?? INTEGRATION_PLAN
+    const tree = TREE_BEFORE
+    await writeRecordFile(root, INTEGRATION_RECORD, {
+      definition: 'integration-review',
+      rule: 'integration-review',
+      change: 'auth',
+      phase: 'integration',
+      scope: 'whole',
+      digest: integrationDigestOf(plan, tree),
+      verdict: prior.verdict ?? 'PASS',
+      findings: prior.findings ?? [],
+      ...(prior.reviewedTree === null ? {} : { reviewedTree: prior.reviewedTree ?? tree }),
+      target: { provider: 'codex-subagent' },
+      reviewer: 'codex',
+      time: '2026-11-14T00:00:00.000Z',
+      ...prior.overrides,
+    })
+  }
+
+  function focusedPrepared(tree = TREE_AFTER): IntegrationPrepared {
+    return { specDigest: INTEGRATION_PLAN, tree, reviewCwd: '/snapshot/run-1' }
+  }
+
+  /** Prepare one integration attempt and capture its prompt before any publication. */
+  async function integrationAttempt(
+    root: string,
+    prepared: IntegrationPrepared,
+    options: {
+      readonly text?: string
+      readonly runGit?: GitRunner
+      readonly renderPrompt?: (input: Parameters<typeof renderReviewPrompt>[0]) => string
+    } = {},
+  ): Promise<{
+    readonly prompt: string
+    readonly started: number
+    readonly outcome: ReviewAttemptOutcome
+  }> {
+    const definition = integrationDefinition()
+    const step = definition.steps[0]
+    if (step === undefined || step.review === undefined) throw new Error('test step missing')
+    let prompt = ''
+    let started = 0
+    const handle = await beginReviewAttempt({
+      run: integrationRun(root),
+      definition,
+      step,
+      reviewer: reviewer(),
+      runner: {
+        run: async (request) => {
+          started += 1
+          prompt = request.prompt
+          return { childId: 'child-1', completed: true, text: options.text ?? 'not a verdict' }
+        },
+      },
+      context: { workspace: root, values: { name: 'auth' } },
+      change: 'auth',
+      prepared,
+      timeoutMs: 5_000,
+      session: 'session-1',
+      now: 2_000,
+      ...(options.runGit === undefined ? {} : { runGit: options.runGit }),
+      renderPrompt: options.renderPrompt ?? renderReviewPrompt,
+    })
+    return { prompt, started, outcome: await handle.result }
+  }
+
+  it('focuses after a small edit on either a PASS or a FINDINGS baseline', async () => {
+    for (const verdict of ['PASS', 'FINDINGS'] as const) {
+      const root = await workspace()
+      roots.push(root)
+      const findings = verdict === 'FINDINGS' ? [testFinding({ title: `${verdict} baseline` })] : []
+      await writeIntegrationPrior(root, { verdict, findings })
+      const { prompt, started } = await integrationAttempt(root, focusedPrepared(), {
+        runGit: fakeGit({ statuses: 'M\tsrc/engine.ts\n' }).runGit,
+      })
+      expect(started, verdict).toBe(1)
+      expect(prompt, verdict).toContain('## Previous findings')
+      expect(prompt, verdict).toContain(`The prior reviewed tree is \`${TREE_BEFORE}\``)
+      expect(prompt, verdict).toContain(`the current reviewed tree is \`${TREE_AFTER}\``)
+      expect(prompt, verdict).toContain('- M\tsrc/engine.ts')
+      if (verdict === 'FINDINGS') expect(prompt, verdict).toContain('FINDINGS baseline')
+      else expect(prompt, verdict).toContain('(none)')
+    }
+  })
+
+  it('runs the full integration prompt unless the complete comparison fits', async () => {
+    const linePatch = (count: number): string =>
+      `${Array.from({ length: count }, (_unused, index) => `+line ${String(index)}`).join('\n')}\n`
+    const exactLines = linePatch(400)
+    const overflowLines = linePatch(401)
+    // Git output ends every line with a newline: 32,768 bytes is the exact bound.
+    const exactBytes = `+${'x'.repeat(32 * 1024 - 2)}\n`
+    const overflowBytes = `+${'x'.repeat(32 * 1024 - 1)}\n`
+    const overflowPaths = Array.from(
+      { length: 201 },
+      (_unused, index) => `M\tsrc/file${String(index)}.ts`,
+    ).join('\n')
+    const cases: ReadonlyArray<{
+      readonly name: string
+      readonly prior?: Parameters<typeof writeIntegrationPrior>[1]
+      readonly prepared?: IntegrationPrepared
+      readonly git?: Parameters<typeof fakeGit>[0]
+      readonly focused: boolean
+    }> = [
+      { name: 'a fitting diff', prior: {}, focused: true },
+      {
+        name: 'a FINDINGS baseline',
+        prior: { verdict: 'FINDINGS', findings: [testFinding()] },
+        focused: true,
+      },
+      {
+        name: 'the exact 400-line bound',
+        prior: {},
+        git: { patch: exactLines },
+        focused: true,
+      },
+      {
+        name: 'the exact 32 KiB bound',
+        prior: {},
+        git: { patch: exactBytes },
+        focused: true,
+      },
+      {
+        name: 'a changed plan with an empty patch',
+        prior: { plan: OTHER_PLAN },
+        prepared: focusedPrepared(TREE_BEFORE),
+        git: { statuses: '', patch: '' },
+        focused: false,
+      },
+      { name: 'the first round', focused: false, prior: undefined },
+      { name: 'an ERROR baseline', prior: { verdict: 'ERROR' }, focused: false },
+      {
+        name: 'a foreign record',
+        prior: { overrides: { rule: 'spec-review', phase: 'spec' } },
+        focused: false,
+      },
+      {
+        name: 'an invalid record',
+        prior: { overrides: { digest: 'not-a-digest' } },
+        focused: false,
+      },
+      { name: 'a missing prior tree', prior: { reviewedTree: null }, focused: false },
+      {
+        name: 'a pruned prior tree',
+        git: { missingTree: true },
+        focused: false,
+      },
+      {
+        name: 'a git failure',
+        git: { diffFailure: true },
+        focused: false,
+      },
+      {
+        name: 'a live-worktree fallback',
+        prepared: { specDigest: INTEGRATION_PLAN, tree: TREE_AFTER, liveCwd: '/live' },
+        focused: false,
+      },
+      {
+        name: 'a missing current tree',
+        prepared: { specDigest: INTEGRATION_PLAN, reviewCwd: '/snapshot/run-1' },
+        focused: false,
+      },
+      {
+        name: 'a changed-path overflow',
+        git: { statuses: overflowPaths },
+        focused: false,
+      },
+      {
+        name: 'a patch line overflow',
+        git: { patch: overflowLines },
+        focused: false,
+      },
+      {
+        name: 'a patch byte overflow',
+        git: { patch: overflowBytes },
+        focused: false,
+      },
+      {
+        name: 'a binary change',
+        git: {
+          statuses: 'M\tlogo.png\n',
+          patch:
+            'diff --git a/logo.png b/logo.png\nBinary files a/logo.png and b/logo.png differ\n',
+        },
+        focused: false,
+      },
+    ]
+    for (const testCase of cases) {
+      const root = await workspace()
+      roots.push(root)
+      if (testCase.prior !== undefined) await writeIntegrationPrior(root, testCase.prior)
+      const { prompt, started } = await integrationAttempt(
+        root,
+        testCase.prepared ?? focusedPrepared(),
+        {
+          runGit: fakeGit(testCase.git ?? {}).runGit,
+        },
+      )
+      expect(started, testCase.name).toBe(1)
+      const focused = prompt.includes('## Changes since the last review')
+      expect(focused, testCase.name).toBe(testCase.focused)
+      if (!testCase.focused) {
+        expect(prompt, testCase.name).not.toContain('## Previous findings')
+        expect(prompt, testCase.name).not.toContain('also return `previous`')
+      }
+    }
+  })
+
+  it('preserves trailing whitespace on the last patch line', async () => {
+    const root = await workspace()
+    roots.push(root)
+    await writeIntegrationPrior(root, { verdict: 'PASS' })
+    const { prompt } = await integrationAttempt(root, focusedPrepared(), {
+      runGit: fakeGit({
+        patch: 'diff --git a/src/engine.ts b/src/engine.ts\n+const engine = 2  \n',
+      }).runGit,
+    })
+    expect(prompt).toContain('## Changes since the last review')
+    expect(prompt).toMatch(/\+const engine = 2 {2}\n```/u)
+  })
+
+  it('requires an explicit empty previous list on a clean focused baseline', async () => {
+    const root = await workspace()
+    roots.push(root)
+    await writeIntegrationPrior(root, { verdict: 'PASS' })
+    const digest = integrationDigestOf(INTEGRATION_PLAN, TREE_AFTER)
+    const runGit = fakeGit().runGit
+    const missing = await integrationAttempt(root, focusedPrepared(), {
+      text: fenced({ digest, verdict: 'PASS', findings: [] }),
+      runGit,
+    })
+    expect(missing.prompt).toContain('## Previous findings')
+    expect(missing.prompt).toContain('(none)')
+    expect(missing.prompt).toContain('use `[]` when there are none')
+    expect(missing.outcome.result).toMatchObject({
+      kind: 'failure',
+      failureClass: 'invalid-output',
+    })
+    const accepted = await integrationAttempt(root, focusedPrepared(), {
+      text: fenced({ digest, verdict: 'PASS', previous: [], findings: [] }),
+      runGit,
+    })
+    expect(accepted.outcome.result).toMatchObject({ kind: 'verdict', verdict: 'PASS' })
+  })
+
+  it('preserves every prior id from a PASS observation inventory', async () => {
+    const root = await workspace()
+    roots.push(root)
+    const findings = [
+      testFinding({ title: 'First observation' }),
+      testFinding({ title: 'Second observation', class: 'docs-drift' }),
+    ]
+    await writeIntegrationPrior(root, { verdict: 'PASS', findings })
+    const digest = integrationDigestOf(INTEGRATION_PLAN, TREE_AFTER)
+    const { prompt, outcome } = await integrationAttempt(root, focusedPrepared(), {
+      text: fenced({
+        digest,
+        verdict: 'PASS',
+        previous: [
+          { id: 'f1', status: 'closed' },
+          { id: 'f2', status: 'closed' },
+        ],
+        findings: [],
+      }),
+      runGit: fakeGit().runGit,
+    })
+    expect(prompt).toContain('f1 [P1] (missing-test) First observation')
+    expect(prompt).toContain('f2 [P1] (docs-drift) Second observation')
+    expect(outcome.result).toMatchObject({ kind: 'verdict', verdict: 'PASS' })
+  })
+
+  it('fails visibly when the complete prior inventory exceeds the prompt limit', async () => {
+    const root = await workspace()
+    roots.push(root)
+    const findings = Array.from({ length: 90 }, (_unused, index) =>
+      testFinding({
+        title: `prior finding ${String(index)}`,
+        evidence: 'e'.repeat(2_000),
+        fix: 'f'.repeat(2_000),
+      }),
+    )
+    await writeIntegrationPrior(root, { verdict: 'PASS', findings })
+    const definition = integrationDefinition()
+    const step = definition.steps[0]
+    if (step === undefined) throw new Error('test step missing')
+    let started = 0
+    const result = await runReviewStep({
+      run: integrationRun(root),
+      definition,
+      step,
+      reviewer: reviewer(),
+      runner: {
+        run: async () => {
+          started += 1
+          return { childId: 'child-1', completed: true, text: 'not a verdict' }
+        },
+      },
+      context: { workspace: root, values: { name: 'auth' } },
+      change: 'auth',
+      prepared: focusedPrepared(),
+      timeoutMs: 5_000,
+      session: 'session-1',
+      now: 2_000,
+      runGit: fakeGit().runGit,
+    })
+    expect(started).toBe(0)
+    expect(result.record?.verdict).toBe('ERROR')
+    expect(result.record?.failureClass).toBe('config')
+    expect(result.error).toContain('prior-finding inventory')
+  })
+
+  it('rejects a focused PASS with an open prior P1 or any new finding', async () => {
+    const root = await workspace()
+    roots.push(root)
+    await writeIntegrationPrior(root, {
+      verdict: 'PASS',
+      findings: [testFinding({ title: 'Open observation' })],
+    })
+    const digest = integrationDigestOf(INTEGRATION_PLAN, TREE_AFTER)
+    const openText = fenced({
+      digest,
+      verdict: 'PASS',
+      previous: [{ id: 'f1', status: 'open', severity: 'P1' }],
+      findings: [
+        {
+          severity: 'P1',
+          class: 'missing-test',
+          title: 'Still open',
+          evidence: 'the observation still holds',
+          fix: 'finish the fix',
+          previousId: 'f1',
+        },
+      ],
+    })
+    // The shared parser still permits a PASS with an open P1 observation; only
+    // the focused integration contract rejects it.
+    expect(parseReviewVerdict(openText, digest, ['f1']).ok).toBe(true)
+    const open = await integrationAttempt(root, focusedPrepared(), {
+      text: openText,
+      runGit: fakeGit().runGit,
+    })
+    expect(open.outcome.result).toMatchObject({ kind: 'failure', failureClass: 'invalid-output' })
+    if (open.outcome.result.kind === 'failure') {
+      expect(open.outcome.result.error).toContain('focused integration PASS')
+    }
+
+    // A clean baseline cannot carry a new P1 observation on a focused PASS either.
+    const cleanRoot = await workspace()
+    roots.push(cleanRoot)
+    await writeIntegrationPrior(cleanRoot, { verdict: 'PASS' })
+    const newText = fenced({
+      digest,
+      verdict: 'PASS',
+      previous: [],
+      findings: [
+        {
+          severity: 'P1',
+          class: 'missing-test',
+          title: 'New observation',
+          evidence: 'the observation is new',
+          fix: 'record it in FINDINGS',
+        },
+      ],
+    })
+    expect(parseReviewVerdict(newText, digest, []).ok).toBe(true)
+    const fresh = await integrationAttempt(cleanRoot, focusedPrepared(), {
+      text: newText,
+      runGit: fakeGit().runGit,
+    })
+    expect(fresh.outcome.result).toMatchObject({ kind: 'failure', failureClass: 'invalid-output' })
+  })
+
+  it('settles FINDINGS when the prior P1 stays open', async () => {
+    const root = await workspace()
+    roots.push(root)
+    await writeIntegrationPrior(root, {
+      verdict: 'PASS',
+      findings: [testFinding({ title: 'Open observation' })],
+    })
+    const digest = integrationDigestOf(INTEGRATION_PLAN, TREE_AFTER)
+    const { outcome } = await integrationAttempt(root, focusedPrepared(), {
+      text: fenced({
+        digest,
+        verdict: 'FINDINGS',
+        previous: [{ id: 'f1', status: 'open', severity: 'P1' }],
+        findings: [
+          {
+            severity: 'P1',
+            class: 'missing-test',
+            title: 'Still open',
+            evidence: 'the observation still holds',
+            fix: 'finish the fix',
+            previousId: 'f1',
+          },
+        ],
+      }),
+      runGit: fakeGit().runGit,
+    })
+    expect(outcome.result).toMatchObject({ kind: 'verdict', verdict: 'FINDINGS' })
+  })
+
+  it('records a focused integration PASS through the shipped definition and no portable approval', async () => {
+    const root = await gitWorkspace()
+    const definition = loadShippedDefinitions().find((entry) => entry.id === 'integration-review')
+    if (definition === undefined) throw new Error('the shipped integration definition is missing')
+    const step = definition.steps[0]
+    if (step === undefined) throw new Error('test step missing')
+    const context = { workspace: root, values: { name: 'auth' }, runGit: defaultGit }
+    const specDigest = await currentSpecDigest(root, 'auth')
+    if (specDigest === undefined) throw new Error('test change digest missing')
+    const treeOf = (): Promise<string> =>
+      reviewInputTree(
+        root,
+        { dir: join(root, 'openspec', 'changes', 'auth') },
+        defaultGit,
+        AbortSignal.timeout(5_000),
+      )
+    const runShipped = (
+      prepared: Parameters<typeof runReviewStep>[0]['prepared'],
+      runner: SubagentRunner,
+      runGit?: GitRunner,
+    ) =>
+      runReviewStep({
+        run: createRun({
+          definition: definition.id,
+          trigger: 'turn.stopping',
+          session: 'session-1',
+          workspace: root,
+          context: { name: 'auth' },
+          steps: ['review'],
+          now: 1_000,
+        }),
+        definition,
+        step,
+        reviewer: reviewer(),
+        runner,
+        context,
+        change: 'auth',
+        prepared,
+        timeoutMs: 5_000,
+        session: 'session-1',
+        now: 2_000,
+        renderPrompt: renderReviewPrompt,
+        ...(runGit === undefined ? {} : { runGit }),
+      })
+
+    const treeBefore = await treeOf()
+    const firstDigest = reviewDigest({ scope: 'whole', specDigest, tree: treeBefore })
+    const first = await runShipped(
+      { specDigest, tree: treeBefore },
+      runnerFor(fenced({ digest: firstDigest, verdict: 'PASS', findings: [] })),
+    )
+    expect(first.run.steps[0]?.state).toBe('done')
+    expect(first.record?.reviewedTree).toBe(treeBefore)
+
+    // A small edit yields a complete tree diff from the prior reviewed tree.
+    await writeFile(join(root, 'src', 'engine.ts'), 'export const engine = 2\n', 'utf8')
+    const treeAfter = await treeOf()
+    const focusedDigest = reviewDigest({ scope: 'whole', specDigest, tree: treeAfter })
+    let prompt = ''
+    const focusedPreparedInput: Parameters<typeof runReviewStep>[0]['prepared'] = {
+      specDigest,
+      tree: treeAfter,
+      reviewCwd: join(root, '.dsh', 'workflows', 'snapshots', 'focused'),
+    }
+    const second = await runShipped(
+      focusedPreparedInput,
+      {
+        run: async (request) => {
+          prompt = request.prompt
+          return {
+            childId: 'child-1',
+            completed: true,
+            text: fenced({ digest: focusedDigest, verdict: 'PASS', previous: [], findings: [] }),
+          }
+        },
+      },
+      fakeGit({ statuses: 'M\tsrc/engine.ts\n' }).runGit,
+    )
+    expect(second.run.steps[0]?.state).toBe('done')
+    expect(second.record?.digest).toBe(focusedDigest)
+    expect(second.record?.reviewedTree).toBe(treeAfter)
+    expect(prompt).toContain('## Previous findings')
+    expect(prompt).toContain('(none)')
+    expect(prompt).toContain(`The prior reviewed tree is \`${treeBefore}\``)
+    expect(prompt).toContain('This focused integration round is stricter')
+    // An integration round publishes no portable task approval.
+    await expect(readdir(join(root, 'openspec', 'changes', 'auth', 'reviews'))).rejects.toThrow()
+
+    // A later edit makes the focused verdict stale: only the captured digest binds.
+    await writeFile(join(root, 'src', 'engine.ts'), 'export const engine = 3\n', 'utf8')
+    const stale = await runShipped(
+      focusedPreparedInput,
+      runnerFor(fenced({ digest: focusedDigest, verdict: 'PASS', previous: [], findings: [] })),
+    )
     expect(stale.run.steps[0]?.state).toBe('blocked')
     expect(stale.run.steps[0]?.reason).toContain('stale')
   })
