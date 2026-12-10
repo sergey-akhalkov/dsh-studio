@@ -159,26 +159,27 @@ export const FIXTURE_SERVER_SCRIPT = [
 
 /** A published port must be a decimal integer from 1 through 65535. */
 export function parseFixturePort(text: string): number {
-  const value = text.trim()
-  if (!/^\d+$/u.test(value)) {
+  if (!/^\d+$/u.test(text)) {
     throw new Error(
-      `the loopback fixture server published a nondecimal port: ${JSON.stringify(value)}`,
+      `the loopback fixture server published a nondecimal port: ${JSON.stringify(text)}`,
     )
   }
-  const port = Number(value)
+  const port = Number(text)
   if (port < 1 || port > 65_535) {
-    throw new Error(`the loopback fixture server published an out-of-range port: ${value}`)
+    throw new Error(`the loopback fixture server published an out-of-range port: ${text}`)
   }
   return port
 }
 
 /** Wait for the complete port file, then return the loopback origin it names. */
 export function readFixtureOrigin(portFile: string, timeoutMs = 5_000): string {
-  for (let waited = 0; !existsSync(portFile); waited += 50) {
-    if (waited >= timeoutMs) {
+  const deadline = Date.now() + timeoutMs
+  while (!existsSync(portFile)) {
+    const remaining = deadline - Date.now()
+    if (remaining <= 0) {
       throw new Error('the loopback fixture server did not publish a port file in time')
     }
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50)
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.min(50, remaining))
   }
   return `http://127.0.0.1:${String(parseFixturePort(readFileSync(portFile, 'utf8')))}`
 }

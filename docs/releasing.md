@@ -55,6 +55,8 @@ not to a lower worker cap.
    ```sh
    pnpm build
    pnpm validate
+   pnpm validate:composition
+   pnpm validate:installer
    pnpm dogfood
    git diff --exit-code
    pnpm gen:check

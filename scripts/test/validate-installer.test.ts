@@ -72,8 +72,11 @@ describe('loopback fixture server port handoff', () => {
 
   it('refuses a final value that is not a usable port', () => {
     const home = fixtureHome()
-    for (const value of ['', 'abc', '0', '65536', '80 80']) {
-      const portFile = join(home, `fixture-port-${String(value.length)}-${value}.txt`)
+    for (const value of ['', 'abc', '0', '65536', '80 80', ' 80 ', '80\n']) {
+      const portFile = join(
+        home,
+        `fixture-port-${String(value.length)}-${String(value.charCodeAt(0))}.txt`,
+      )
       writeFileSync(portFile, value, 'utf8')
       expect(() => parseFixturePort(value)).toThrow(/nondecimal|out-of-range/u)
       expect(() => readFixtureOrigin(portFile)).toThrow(/nondecimal|out-of-range/u)
