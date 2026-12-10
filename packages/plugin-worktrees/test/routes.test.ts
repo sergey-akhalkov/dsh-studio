@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process'
 import { realpathSync } from 'node:fs'
 import {
+  cp,
   mkdir,
   mkdtemp,
   opendir,
@@ -88,16 +89,36 @@ function git(cwd: string, args: readonly string[]): string {
   })
 }
 
+let template: Promise<string> | undefined
+
+/** Build the committed fixture once; every case copies it instead of reinitializing git. */
+function templateRepo(): Promise<string> {
+  template ??= (async () => {
+    const parent = await mkdtemp(join(tmpdir(), 'worktrees-routes-template-'))
+    temporary.push(parent)
+    const root = join(parent, 'repo')
+    await mkdir(root, { recursive: true })
+    git(root, ['init', '-q', '-b', 'main'])
+    git(root, ['config', 'user.email', 'test@example.invalid'])
+    git(root, ['config', 'user.name', 'worktree test'])
+    git(root, ['config', 'commit.gpgsign', 'false'])
+    await writeFile(join(root, 'README.md'), '# fixture\n', 'utf8')
+    await writeFile(join(root, '.gitignore'), '.dsh/\n', 'utf8')
+    git(root, ['add', '.'])
+    git(root, ['commit', '-qm', 'fixture'])
+    return root
+  })().catch((error: unknown) => {
+    // A transient setup failure must not poison the retry and every later case.
+    template = undefined
+    throw error
+  })
+  return template
+}
+
 async function initRepo(root: string): Promise<void> {
   await mkdir(root, { recursive: true })
-  git(root, ['init', '-q', '-b', 'main'])
-  git(root, ['config', 'user.email', 'test@example.invalid'])
-  git(root, ['config', 'user.name', 'worktree test'])
-  git(root, ['config', 'commit.gpgsign', 'false'])
-  await writeFile(join(root, 'README.md'), '# fixture\n', 'utf8')
-  await writeFile(join(root, '.gitignore'), '.dsh/\n', 'utf8')
-  git(root, ['add', '.'])
-  git(root, ['commit', '-qm', 'fixture'])
+  // The template holds no linked worktrees: every case creates its own under its copy.
+  await cp(await templateRepo(), root, { recursive: true, preserveTimestamps: true })
 }
 
 interface FixturePaths {
@@ -4756,4 +4777,31 @@ describe('cached inventory and focused reads', { timeout: 240_000 }, () => {
       }
     },
   )
+})
+
+describe('fixture isolation', () => {
+  it("keeps one copy's tracked file, branch, and linked worktree out of its sibling and the template", async () => {
+    const container = await mkdtemp(join(tmpdir(), 'worktrees-routes-isolation-'))
+    temporary.push(container)
+    const first = join(container, 'first')
+    await initRepo(first)
+    const committed = git(first, ['rev-parse', 'HEAD']).trim()
+    await writeFile(join(first, 'README.md'), 'edited\n', 'utf8')
+    git(first, ['checkout', '-q', '-b', 'case-branch'])
+    git(first, ['worktree', 'add', '-q', '-b', 'case-lane', join(container, 'case-lane')])
+
+    const sibling = join(container, 'sibling')
+    await initRepo(sibling)
+    expect(git(sibling, ['status', '--porcelain'])).toBe('')
+    expect(git(sibling, ['branch', '--show-current']).trim()).toBe('main')
+    expect(git(sibling, ['rev-parse', 'HEAD']).trim()).toBe(committed)
+    expect(git(sibling, ['worktree', 'list', '--porcelain'])).not.toContain('case-lane')
+
+    // A third copy is a fresh read of the template: the mutation reached neither.
+    const fresh = join(container, 'fresh')
+    await initRepo(fresh)
+    expect(git(fresh, ['status', '--porcelain'])).toBe('')
+    expect(git(fresh, ['branch', '--show-current']).trim()).toBe('main')
+    expect(git(fresh, ['rev-parse', 'HEAD']).trim()).toBe(committed)
+  })
 })

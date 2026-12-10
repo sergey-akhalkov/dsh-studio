@@ -124,6 +124,24 @@ those figures are historical observations, not the budget basis.
 from the `tsc -b` build metadata: 29.8 s from a cold cache and 7.7 s warm on the loaded host. A warm
 run still reports a newly introduced type error (8.5 s) and passes again after the fix (7.8 s).
 
+### Cached Git fixtures in the dominant suites
+
+`routes` (82 cases), `pane` (12), `acceptance` (8), `overview` (13), `diff` (16), and `review-host`
+(42) now build one committed repository per fixture shape and copy it into a fresh case directory;
+every case creates its own linked worktrees inside the copy, and one `routes` case proves a tracked
+file, branch, and worktree change reaches neither its sibling nor a fresh copy. A paired benchmark in
+alternating order measures 514 ms for `git init` plus config, two files, and a commit against 41 ms
+for the copy: about 0.47 s saved per repeated fixture.
+
+Suite-level before/after seconds on this shared host are not comparable, because the load drifted
+between the two `pnpm test:runtime` passes: `routes` 413.8 -> 568.1 s, `pane` 143.2 -> 219.1 s,
+`review-host` 79.2 -> 101.4 s, `acceptance` 66.4 -> 85.3 s, `diff` 53.0 -> 69.0 s, `overview`
+46.6 -> 67.5 s. `review-host` alone measured 68.3 s after the change, and an interleaved `diff` A/B
+measured 59.2 s and 50.6 s with the copy against 52.2 s with per-case `git init`, so the drift
+between passes exceeds the fixture saving. Both `routes` passes exceed the 360 s per-file budget on
+this host. `review-snapshot` and `scripts/test/reviews-check.test.ts` were inspected and left
+unchanged: each case builds a distinct history instead of repeating one shape.
+
 ## Create a new plugin package (the main task)
 
 Name it `packages/plugin-<name>`, package name `@dsh-studio/plugin-<name>`; start from the closest

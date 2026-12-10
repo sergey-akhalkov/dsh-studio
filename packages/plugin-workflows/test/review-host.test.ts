@@ -1,10 +1,10 @@
 import { execFileSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
-import { mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import { cp, mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterAll, afterEach, describe, expect, it, vi } from 'vitest'
 import { type FetchRoute, LIVE_REVIEWS_ROUTE } from '../src/host/api.ts'
 import { validateDefinition } from '../src/host/definitions.ts'
 import { currentSpecDigest, reviewDigest } from '../src/host/evidence.ts'
@@ -96,6 +96,71 @@ async function tempWorkspace(): Promise<string> {
   return directory
 }
 
+/** Template roots outlive every case; the per-test cleanup must not remove them. */
+const TEMPLATE_DIRECTORIES: string[] = []
+
+afterAll(async () => {
+  for (const directory of TEMPLATE_DIRECTORIES.splice(0)) {
+    await rm(directory, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }).catch(
+      () => undefined,
+    )
+  }
+})
+
+const templates = new Map<string, Promise<string>>()
+
+/** Build one committed fixture per shape; every case copies it instead of reinitializing git. */
+function templateWorkspace(shape: 'change' | 'section'): Promise<string> {
+  const cached = templates.get(shape)
+  if (cached !== undefined) return cached
+  const built = (async () => {
+    const parent = await mkdtemp(join(tmpdir(), 'workflows-review-host-template-'))
+    TEMPLATE_DIRECTORIES.push(parent)
+    const workspace = join(parent, 'repo')
+    await mkdir(workspace, { recursive: true })
+    await writeFile(join(workspace, '.gitignore'), '.dsh/\n', 'utf8')
+    const changeDir = join(workspace, 'openspec', 'changes', 'auth')
+    await mkdir(changeDir, { recursive: true })
+    if (shape === 'change') {
+      await writeFile(join(changeDir, 'proposal.md'), '# Proposal\n', 'utf8')
+      await writeFile(join(changeDir, 'tasks.md'), '- [ ] 1.1 Task\n', 'utf8')
+      await mkdir(join(changeDir, 'specs', 'auth'), { recursive: true })
+      await writeFile(join(changeDir, 'specs', 'auth', 'spec.md'), '# Spec\n', 'utf8')
+    } else {
+      await writeFile(
+        join(changeDir, 'tasks.md'),
+        `# Tasks\n\n## ${SECTION.title}\n\n${SECTION_TASKS.map((text, index) => `- [x] 1.${String(index + 1)} ${text}`).join('\n')}\n`,
+        'utf8',
+      )
+    }
+    const git = (...args: string[]): void => {
+      execFileSync('git', args, { cwd: workspace, stdio: 'ignore' })
+    }
+    git('init')
+    git('config', 'user.name', 'review-host')
+    git('config', 'user.email', 'review-host@example.test')
+    git('add', '-A')
+    git('commit', '-m', 'init')
+    return workspace
+  })().catch((error: unknown) => {
+    // A transient setup failure must not poison the retry and every later case.
+    templates.delete(shape)
+    throw error
+  })
+  templates.set(shape, built)
+  return built
+}
+
+/** A git-backed change whose only task is present but unchecked in the snapshot. */
+async function gitWorkspace(): Promise<string> {
+  const workspace = await tempWorkspace()
+  await cp(await templateWorkspace('change'), workspace, {
+    recursive: true,
+    preserveTimestamps: true,
+  })
+  return workspace
+}
+
 function reviewDefinition(): ReturnType<typeof validateDefinition> {
   return validateDefinition({
     v: 1,
@@ -174,27 +239,6 @@ function settlementDefinition(phase = 'spec'): ReturnType<typeof validateDefinit
       },
     ],
   })
-}
-
-/** A git-backed change whose only task is present but unchecked in the snapshot. */
-async function gitWorkspace(): Promise<string> {
-  const workspace = await tempWorkspace()
-  await writeFile(join(workspace, '.gitignore'), '.dsh/\n', 'utf8')
-  const changeDir = join(workspace, 'openspec', 'changes', 'auth')
-  await mkdir(changeDir, { recursive: true })
-  await writeFile(join(changeDir, 'proposal.md'), '# Proposal\n', 'utf8')
-  await writeFile(join(changeDir, 'tasks.md'), '- [ ] 1.1 Task\n', 'utf8')
-  await mkdir(join(changeDir, 'specs', 'auth'), { recursive: true })
-  await writeFile(join(changeDir, 'specs', 'auth', 'spec.md'), '# Spec\n', 'utf8')
-  const git = (...args: string[]): void => {
-    execFileSync('git', args, { cwd: workspace, stdio: 'ignore' })
-  }
-  git('init')
-  git('config', 'user.name', 'review-host')
-  git('config', 'user.email', 'review-host@example.test')
-  git('add', '-A')
-  git('commit', '-m', 'init')
-  return workspace
 }
 
 interface DelayedReviewHost {
@@ -1433,22 +1477,12 @@ const SECTION_IDS = SECTION_TASKS.map((text) => taskIdOf(text))
 /** A git-backed change whose section 1 has every task checked. */
 async function sectionWorkspace(): Promise<string> {
   const workspace = await tempWorkspace()
-  await writeFile(join(workspace, '.gitignore'), '.dsh/\n', 'utf8')
-  const changeDir = join(workspace, 'openspec', 'changes', 'auth')
-  await mkdir(join(changeDir, 'reviews'), { recursive: true })
-  await writeFile(
-    join(changeDir, 'tasks.md'),
-    `# Tasks\n\n## ${SECTION.title}\n\n${SECTION_TASKS.map((text, index) => `- [x] 1.${String(index + 1)} ${text}`).join('\n')}\n`,
-    'utf8',
-  )
-  const git = (...args: string[]): void => {
-    execFileSync('git', args, { cwd: workspace, stdio: 'ignore' })
-  }
-  git('init')
-  git('config', 'user.name', 'review-host')
-  git('config', 'user.email', 'review-host@example.test')
-  git('add', '-A')
-  git('commit', '-m', 'init')
+  await cp(await templateWorkspace('section'), workspace, {
+    recursive: true,
+    preserveTimestamps: true,
+  })
+  // Git cannot store an empty directory: seed the reviews directory the shape expects.
+  await mkdir(join(workspace, 'openspec', 'changes', 'auth', 'reviews'), { recursive: true })
   return workspace
 }
 

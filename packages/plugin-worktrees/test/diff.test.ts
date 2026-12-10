@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
+import { cp, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
@@ -42,15 +42,38 @@ function git(cwd: string, args: readonly string[]): string {
   })
 }
 
+const templates = new Map<string, Promise<string>>()
+
+/** Build one committed fixture per base branch; every case copies it. */
+function templateRepo(branch: string): Promise<string> {
+  const cached = templates.get(branch)
+  if (cached !== undefined) return cached
+  const built = (async () => {
+    const parent = await mkdtemp(join(tmpdir(), 'worktrees-diff-template-'))
+    temporary.push(parent)
+    const root = join(parent, 'repo')
+    await mkdir(root, { recursive: true })
+    git(root, ['init', '-q', '-b', branch])
+    git(root, ['config', 'user.email', 'test@example.invalid'])
+    git(root, ['config', 'user.name', 'diff test'])
+    await writeFile(join(root, 'README.md'), '# fixture\n', 'utf8')
+    await writeFile(join(root, '.gitignore'), '.dsh/\n', 'utf8')
+    git(root, ['add', '.'])
+    git(root, ['commit', '-qm', 'fixture'])
+    return root
+  })().catch((error: unknown) => {
+    // A transient setup failure must not poison the retry and every later case.
+    templates.delete(branch)
+    throw error
+  })
+  templates.set(branch, built)
+  return built
+}
+
 async function initRepo(root: string, branch = 'main'): Promise<void> {
   await mkdir(root, { recursive: true })
-  git(root, ['init', '-q', '-b', branch])
-  git(root, ['config', 'user.email', 'test@example.invalid'])
-  git(root, ['config', 'user.name', 'diff test'])
-  await writeFile(join(root, 'README.md'), '# fixture\n', 'utf8')
-  await writeFile(join(root, '.gitignore'), '.dsh/\n', 'utf8')
-  git(root, ['add', '.'])
-  git(root, ['commit', '-qm', 'fixture'])
+  // The template holds no linked worktrees: every case creates its own under its copy.
+  await cp(await templateRepo(branch), root, { recursive: true, preserveTimestamps: true })
 }
 
 interface Fixture {
