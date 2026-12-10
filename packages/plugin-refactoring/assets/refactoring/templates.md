@@ -49,7 +49,14 @@ Formula: `value = (H + 1) * (C + D + A + M) * (B + 1)`; `cost = (E + 1) * (R + F
 
 ## Hard overrides
 
-`<active P0/P1, security or data risk, or critical contract contradiction, with evidence; "none" when absent>`
+`<active P0/P1, security or data risk, critical contract contradiction, or review-round override with evidence; "none" when absent>`
+
+## Review-round override
+
+- Effective threshold: `<three rounds, or the host policy's count>`
+- Threshold source: `<default method threshold | cited host non-convergence policy>`
+- Round evidence: `<links to findings/P-<n>.md and the audit.md review history>`
+- Selection decision: `<the qualifying path, and whether the override or ordinary selection applies>`
 
 ## Selection
 
@@ -88,8 +95,8 @@ Formula: `value = (H + 1) * (C + D + A + M) * (B + 1)`; `cost = (E + 1) * (R + F
       defects, and the baseline metrics.
 - [ ] 1.2 Write one `findings/P-*.md` record per candidate path with the nine factor values and the
       evidence, then the ROI register in `design.md`.
-- [ ] 1.3 Record the selection, the hard overrides, the rejected candidates, and the anti-repetition
-      decision.
+- [ ] 1.3 Record the selection, the hard overrides, the effective review-round threshold with its
+      source, the rejected candidates, and the anti-repetition decision.
 
 ## 2. Decision and close (planning only)
 
@@ -127,6 +134,17 @@ Formula: `value = (H + 1) * (C + D + A + M) * (B + 1)`; `cost = (E + 1) * (R + F
 
 `<the structure or rule this path should reach>`
 
+## Review signal
+
+- Area: `<area>`
+- P0 class: `<class label and the common failure>`
+- Qualifying rounds: `<one item per round: round identifier — finding reference — what its fresh reproduction demonstrates>`
+
+## Class removal
+
+- Decision the current structure permits: `<the inference or missing structure that admits the class>`
+- Proposed structural target: `<the one invariant, state model, or structured input that removes it>`
+
 ## Safety-net cost
 
 `<which of the four proofs this path needs and why>`
@@ -159,6 +177,16 @@ measurements behind them.
 ## Defect and incident history
 
 `<fix/revert/hotfix commits, incidents, issue links>`
+
+## Review history
+
+| Round identifier | Area | P0 class | Finding reference | Fresh reproduction | Structural decision |
+| --- | --- | --- | --- | --- | --- |
+| `<round id>` | `<area>` | `<class>` | `<finding link>` | `<what the fresh reproduction demonstrates>` | `<the decision that allowed the failure>` |
+
+- Effective threshold: `<three rounds, or the host policy's count>`
+- Threshold source: `<default method threshold | cited host non-convergence policy>`
+- Evidence gaps: `<rounds that could not be substantiated, and why>`
 
 ## Baseline metrics
 
@@ -258,6 +286,13 @@ changes no product behavior.
 
 `<the structure after the refactor>`
 
+## Class removal
+
+- Recurring P0 class: `<class and area, with the audit evidence>`
+- Decision the current structure permits: `<the inference or missing structure that admits the class>`
+- Removed by: `<the single invariant, state model, or structured input that removes the decision>`
+- Guard refused: `<the guard that handled only the latest reproduction, and why it leaves the decision open>`
+
 ## Mikado graph
 
 | Step | Preparatory | Depends on | Reverse edge |
@@ -294,6 +329,7 @@ Rollback: `<how to revert safely, verified or documented>`
 ## Verification contract
 
 - Oracles: `<test names that must pass>`
+- Class reproduction: `<the class-specific check, and the old structure where it must fail>`
 - Public contract diff: `<the API/CLI/config/data/DB surface checked, expected empty>`
 - Performance budget: `<metric and limit>`
 - Full suite: `<command>`
@@ -345,7 +381,8 @@ Rollback: `<how to revert safely, verified or documented>`
 ## 4. Ratchet and verification (owns the project's lint/test/CI configuration)
 
 - [ ] 4.1 Land the ratchet in the project's existing check, with the baseline when violations exist.
-- [ ] 4.2 Run the verification contract: oracles, empty contract diff, budget, full suite, metrics.
+- [ ] 4.2 Run the verification contract: oracles, empty contract diff, budget, full suite, metrics,
+      and the class-removal proof.
 - [ ] 4.3 Record the rollback, the oracle rewrites, and the discovered defects as separate changes.
 
 ## 5. Close (planning only)
@@ -422,6 +459,16 @@ Rollback: `<how to revert safely, verified or documented>`
 - Guardrail metrics: `<before -> after, budget>`
 - Rollback verified or documented: `<how>`
 - Oracle rewrites justified: `<which oracle and why>`
+
+## Class-removal proof
+
+| Structure | Result for the original P0 class | Evidence |
+| --- | --- | --- |
+| Old structure | `<fails: yes/no>` | `<command and output>` |
+| Target | `<passes: yes/no>` | `<command and output>` |
+
+- Behavior oracles on both structures: `<command and result>`
+- Missing proof: `<none, or the missing or contradictory result that keeps the change open>`
 
 ## Ratchet landed
 

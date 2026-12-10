@@ -54,6 +54,91 @@ describe('refactoring skill content', () => {
     expect(prose).not.toContain('failed verification')
   })
 
+  it('uses review history as D and A evidence and records the evidence gap', () => {
+    expect(prose).toContain(
+      'A fresh reproduction that reopens a P0 class in one area is evidence for D',
+    )
+    expect(prose).toContain('the structural decision it exposes is evidence for A')
+    expect(prose).toContain('Fresh reproductions across rounds support D')
+    expect(prose).toContain('A count of findings or rounds does not by itself set a factor value')
+    expect(prose).toContain('record the evidence gap in `audit.md`')
+    expect(prose).toContain('exclude the unsupported rounds from the count')
+    expect(prose).toContain('continue with the other sources')
+  })
+
+  it('makes a third qualifying review round a hard override ahead of score and repeat exclusion', () => {
+    expect(prose).toContain(
+      'fresh reproductions reopening the same P0 class in the same area in three or more distinct review rounds',
+    )
+    expect(prose).toContain("even when it repeats the previous cycle's area")
+    expect(prose).toContain('presented ahead of higher-scoring candidates')
+    expect(prose).toContain(
+      'Count a round once, only when its finding carries a fresh reproduction that traces the failure to the same structural decision',
+    )
+  })
+
+  it('defers to a host non-convergence threshold of four rounds', () => {
+    expect(prose).toContain(
+      "the host project's non-convergence policy sets the threshold when it defines one",
+    )
+    expect(prose).toContain('otherwise the threshold is three distinct rounds')
+    expect(prose).toContain(
+      'when the host policy requires four qualifying rounds, three leave ordinary selection in effect and a fourth distinct qualifying round triggers the override',
+    )
+  })
+
+  it('counts duplicate reports, multiple findings, and independent causes once per round', () => {
+    expect(prose).toContain('A repeated report adds no round')
+    expect(prose).toContain('several findings in one round count once')
+    expect(prose).toContain(
+      'Two qualifying rounds under the default threshold leave ordinary selection in effect',
+    )
+    expect(prose).toContain(
+      'Rounds whose reproductions trace to independent causes do not accumulate even under one label',
+    )
+    expect(prose).toContain('Incomplete review records do not qualify either')
+  })
+
+  it('evaluates review evidence per area and per P0 class', () => {
+    expect(prose).toContain('Evaluate each area and each P0 class separately')
+    expect(prose).toContain(
+      'findings that reach the threshold only by combining classes or areas do not qualify',
+    )
+  })
+
+  it('links the review-round evidence into audit A and its design record', () => {
+    expect(prose).toContain('`audit.md` cites the source findings')
+    expect(prose).toContain(
+      'records the area, the P0 class, each qualifying round identifier, its finding reference, and what its fresh reproduction demonstrates',
+    )
+    expect(prose).toContain(
+      'records the effective threshold, its source (the default or the cited host policy), and the reason for selection before the path is presented for approval',
+    )
+  })
+
+  it('removes the recurring class decision in refactor B', () => {
+    expect(prose).toContain(
+      'links the recurring P0 class and the decision the current structure permits to the approved structural target',
+    )
+    expect(prose).toContain(
+      'remove that decision through one invariant, a state model, or a structured input',
+    )
+    expect(prose).toContain(
+      'A guard that handles the latest reproduction while leaving the same invalid decision possible is rejected and revised',
+    )
+    expect(prose).toContain('The verification contract names the class reproduction')
+  })
+
+  it('requires the class-removal ratchet on both structures and records a missing proof', () => {
+    expect(prose).toContain(
+      'the same automated ratchet and class reproduction fail on the old structure for the original P0 class and pass on the target',
+    )
+    expect(prose).toContain('the behavior oracles pass on both structures')
+    expect(prose).toContain(
+      'When either ratchet result is missing, the ratchet passes on the old structure, fails there for an unrelated reason, or fails on the target, the refactor records the missing proof and stays open',
+    )
+  })
+
   it('requires a ratchet and its baseline', () => {
     expect(prose).toContain('At least one automated ratchet guards the target architecture')
     expect(skill).toContain('## Ratchet baseline')
@@ -122,6 +207,17 @@ describe('refactoring skill content', () => {
 })
 
 describe('refactoring templates', () => {
+  /** One template's fenced body, so a field is asserted where it belongs, not anywhere in the file. */
+  function templateBlock(heading: string): string {
+    const start = templates.indexOf(heading)
+    expect(start, heading).toBeGreaterThan(-1)
+    const fence = templates.indexOf('```markdown', start)
+    expect(fence, heading).toBeGreaterThan(-1)
+    const end = templates.indexOf('\n```', fence + '```markdown'.length)
+    expect(end, heading).toBeGreaterThan(-1)
+    return templates.slice(fence + '```markdown'.length, end)
+  }
+
   it('ships the audit A, path record, refactor B, record, and close templates', () => {
     for (const heading of [
       '## A: proposal.md',
@@ -154,6 +250,80 @@ describe('refactoring templates', () => {
       'Approval decision',
     ]) {
       expect(templates, field).toContain(field)
+    }
+  })
+
+  it('records raw review history in the audit template', () => {
+    const block = templateBlock('## A: audit.md')
+    for (const field of [
+      'Review history',
+      'Round identifier',
+      'P0 class',
+      'Finding reference',
+      'Fresh reproduction',
+      'Structural decision',
+      'Effective threshold',
+      'Threshold source',
+      'Evidence gaps',
+    ]) {
+      expect(block, field).toContain(field)
+    }
+  })
+
+  it('carries the review signal and class removal in the path record template', () => {
+    const block = templateBlock('## A: path finding record')
+    for (const field of [
+      'Review signal',
+      'P0 class',
+      'Qualifying rounds',
+      'round identifier — finding reference',
+      'Class removal',
+      'Decision the current structure permits',
+      'Proposed structural target',
+    ]) {
+      expect(block, field).toContain(field)
+    }
+  })
+
+  it('records the effective review-round threshold before path approval in A design', () => {
+    const block = templateBlock('## A: design.md')
+    for (const field of [
+      'Review-round override',
+      'Effective threshold',
+      'Threshold source',
+      'Round evidence',
+      'Selection decision',
+    ]) {
+      expect(block, field).toContain(field)
+    }
+    expect(block.indexOf('Review-round override')).toBeLessThan(block.indexOf('Approval decision'))
+  })
+
+  it('carries the class removal and class reproduction into B design', () => {
+    const block = templateBlock('## B: design.md')
+    for (const field of [
+      'Class removal',
+      'Recurring P0 class',
+      'Decision the current structure permits',
+      'Removed by',
+      'single invariant, state model, or structured input',
+      'Guard refused',
+      'Class reproduction',
+    ]) {
+      expect(block, field).toContain(field)
+    }
+  })
+
+  it('records the class-removal proof on both structures and a missing proof', () => {
+    const block = templateBlock('## B: verification and ratchet record')
+    for (const field of [
+      'Class-removal proof',
+      'Old structure',
+      'Target',
+      'Behavior oracles on both structures',
+      'Missing proof',
+    ]) {
+      expect(block, field).toContain(field)
     }
   })
 
