@@ -2325,8 +2325,10 @@ export function apply(ctx, config = {}) {
     /** Children that ended before their tagged call could be joined. */
     const retiredLaneChildren = new Set();
     const retiredLaneRuns = new Set();
-    /** The verified root each writer held when it ended, so a cold resume can be refused. */
+    /** The verified root each writer held when it ended, and the session it belonged to. */
     const retiredLaneRoots = new Map();
+    /** A live child is addressed by its owning session and handle. */
+    const laneChildKey = (session, handle) => `${session}\u0000${handle}`;
     /** Roots a permitted cold resume reacquired, consumed by its scoped start. */
     const pendingLaneResumes = new Map();
     /** Bind one tagged call to its returned child handle and publish the assignment. */
@@ -2340,7 +2342,7 @@ export function apply(ctx, config = {}) {
         laneStartResults.delete(`${session}\u0000${pending.callId}`);
         laneStartReceipts.delete(`${session}\u0000${pending.callId}`);
         observedLaneChildren.delete(handle);
-        laneRootChildren.set(handle, {
+        laneRootChildren.set(laneChildKey(session, handle), {
             callId: pending.callId,
             session,
             ...(pending.store === undefined ? {} : { store: pending.store }),
@@ -3917,17 +3919,19 @@ export function apply(ctx, config = {}) {
                     if (lanes.size === 0)
                         laneAssignments.get(sessionId)?.delete(change);
                 }
-                // Only a failed worker start clears a root entry: a failed message to a\n          // live resumed writer must keep its reservation until the child exits.
+                // Only a failed worker start clears a root entry: a failed message to a
+                // live resumed writer must keep its reservation until the child exits.
                 if (failedPending !== undefined) {
-                    for (const [handle, reserved] of [...laneRootChildren]) {
+                    for (const [key, reserved] of [...laneRootChildren]) {
                         if (reserved.callId === callId && reserved.session === sessionId) {
-                            laneRootChildren.delete(handle);
+                            laneRootChildren.delete(key);
                         }
                     }
                 }
                 for (const [key, resumed] of [...pendingLaneResumes]) {
-                    // The call id identifies the start; a neighbour may have sent the message.
-                    if (resumed.callId !== callId)
+                    // Only this sender's failed call releases its pending resume; the
+                    // reservation itself is freed under the recorded owner.
+                    if (resumed.callId !== callId || resumed.requestedBy !== sessionId)
                         continue;
                     pendingLaneResumes.delete(key);
                     void releaseLaneRoot(workspace, callId, resumed.session, resumed.store).catch(() => undefined);
@@ -4260,7 +4264,7 @@ export function apply(ctx, config = {}) {
                     const resumed = pendingLaneResumes.get(`${session}\u0000${handle}`);
                     if (resumed !== undefined) {
                         pendingLaneResumes.delete(`${session}\u0000${handle}`);
-                        laneRootChildren.set(handle, {
+                        laneRootChildren.set(laneChildKey(session, handle), {
                             callId: resumed.callId,
                             session: resumed.session,
                             ...(resumed.store === undefined ? {} : { store: resumed.store }),
@@ -4313,9 +4317,9 @@ export function apply(ctx, config = {}) {
                     const handle = String(info.id);
                     // A writer's root survives its exit: a cold resume may not reopen a
                     // root another live writer now holds.
-                    const reserved = laneRootChildren.get(handle);
+                    const reserved = laneRootChildren.get(laneChildKey(session, handle));
                     if (reserved !== undefined)
-                        laneRootChildren.delete(handle);
+                        laneRootChildren.delete(laneChildKey(session, handle));
                     if (workspace !== undefined) {
                         // A host reload empties the in-memory map: recover the root and the
                         // reservation from the durable store so exit still releases it.
@@ -4324,7 +4328,7 @@ export function apply(ctx, config = {}) {
                                 (await laneRootOfChild(workspace, handle, String(agent.session.id)));
                             let saved = durableRoot === undefined;
                             if (durableRoot !== undefined) {
-                                retiredLaneRoots.set(handle, durableRoot);
+                                retiredLaneRoots.set(handle, { root: durableRoot, session });
                                 saved = await rememberRetiredRoot(await laneRootStoreRoot(workspace), handle, durableRoot, String(agent.session.id));
                             }
                             // Release once, by the exiting run's call id. A child-scoped
@@ -8022,15 +8026,17 @@ export function apply(ctx, config = {}) {
                     }
                 }
                 const guardWorkspace = workspaceFor(services, agent.session);
-                if (target !== undefined && laneRootChildren.has(target))
+                const senderSession = String(agent.session.id);
+                if (target !== undefined && laneRootChildren.has(laneChildKey(senderSession, target))) {
                     return await next();
+                }
                 const remembered = target === undefined ? undefined : retiredLaneRoots.get(target);
-                let root = remembered;
+                let root = remembered?.root;
                 let unreadable = false;
                 // The settled record carries its owner session: a neighbour agent of the
                 // same tree must reach the same deny as the parent that created the child.
                 // Ambiguous or unreadable records refuse the resume instead of guessing.
-                let guardSession = String(agent.session.id);
+                let guardSession = remembered?.session ?? String(agent.session.id);
                 if (root === undefined && target !== undefined && guardWorkspace !== undefined) {
                     const storeRoot = await laneRootStoreRoot(guardWorkspace);
                     // A parent resumes its own child first; any other agent of the tree reads
@@ -8068,7 +8074,7 @@ export function apply(ctx, config = {}) {
                     return await next();
                 }
                 if (root !== undefined) {
-                    const held = [...laneRootChildren].some(([handle, entry]) => handle !== target && entry.root === root);
+                    const held = [...laneRootChildren].some(([key, entry]) => key !== laneChildKey(guardSession, String(target)) && entry.root === root);
                     if (held) {
                         return {
                             kind: 'deny',
@@ -8092,6 +8098,7 @@ export function apply(ctx, config = {}) {
                             pendingLaneResumes.set(`${sessionId}\u0000${target}`, {
                                 callId,
                                 session: sessionId,
+                                requestedBy: senderSession,
                                 root,
                                 ...(reserved.store === undefined ? {} : { store: reserved.store }),
                             });

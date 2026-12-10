@@ -10440,6 +10440,8 @@ const pendingLaneResumes = new Map<
   {
     readonly callId: string
     readonly session: string
+    /** The session whose tool call asked for the resume. */
+    readonly requestedBy: string
     readonly store?: string
     readonly root: string
   }
@@ -10913,6 +10915,7 @@ function installLaneRootGuard(ctx: Context, stateFor: (agent: Agent) => AgentSta
                 pendingLaneResumes.set(laneResumeKey(sessionId, String(target)), {
                   callId,
                   session: sessionId,
+                  requestedBy: String(agent.session.id),
                   root,
                   ...(reserved.store === undefined ? {} : { store: reserved.store }),
                 })
@@ -11028,7 +11031,9 @@ function installLaneRootGuard(ctx: Context, stateFor: (agent: Agent) => AgentSta
         ).catch(() => undefined)
       }
       for (const [key, resumed] of [...pendingLaneResumes]) {
-        if (resumed.callId !== callId) continue
+        // Only this sender's failed call releases its pending resume.
+        if (resumed.callId !== callId || resumed.requestedBy !== String(exec.agent?.session.id))
+          continue
         pendingLaneResumes.delete(key)
         // Release under the recorded owner: a neighbour may have sent the message.
         void releaseLaneRoot(

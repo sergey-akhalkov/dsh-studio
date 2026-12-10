@@ -8516,6 +8516,7 @@ function installLaneRootGuard(ctx, stateFor) {
                                 pendingLaneResumes.set(laneResumeKey(sessionId, String(target)), {
                                     callId,
                                     session: sessionId,
+                                    requestedBy: String(agent.session.id),
                                     root,
                                     ...(reserved.store === undefined ? {} : { store: reserved.store }),
                                 });
@@ -8627,7 +8628,8 @@ function installLaneRootGuard(ctx, stateFor) {
                 void releaseLaneRoot(workspaceFor(ctx, exec.agent), callId, String(exec.agent.session.id), pending?.store).catch(() => undefined);
             }
             for (const [key, resumed] of [...pendingLaneResumes]) {
-                if (resumed.callId !== callId)
+                // Only this sender's failed call releases its pending resume.
+                if (resumed.callId !== callId || resumed.requestedBy !== String(exec.agent?.session.id))
                     continue;
                 pendingLaneResumes.delete(key);
                 // Release under the recorded owner: a neighbour may have sent the message.
