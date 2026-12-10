@@ -1,10 +1,12 @@
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { apply, type CoordinatorToolDefinition, type FetchRouteLike } from '../src/host/index.ts'
+import { COORDINATOR_QUESTION_REFUSAL } from '../src/host/scope.ts'
 import {
   FakeAgent,
   FakeAgentDefaultModel,
   FakeAgents,
+  FakeScope,
   FakeSessionTitle,
   FakeStorageDomain,
   FakeSubagents,
@@ -127,11 +129,15 @@ describe('coordinator Host wiring', () => {
   it('counts coordinator turn failures from the Session event stream', async () => {
     const mounted = await mount()
     const coordinator = await firstCoordinator(mounted)
-    const stored = (): unknown =>
-      mounted.storage.units
-        .get('dsh-studio-coordinator')
-        ?.tables.get('managers')
-        ?.get(coordinator.session.id)
+    const stored = (): unknown => {
+      for (const unit of mounted.storage.units.values()) {
+        const managers = unit.tables.get('managers')
+        if (managers?.has(coordinator.session.id) === true) {
+          return managers.get(coordinator.session.id)
+        }
+      }
+      return undefined
+    }
     emitSessionEvent(mounted.ctx, coordinator.session, {
       type: 'turn/end',
       data: { turn: 1, reason: { kind: 'error' } },
@@ -146,6 +152,23 @@ describe('coordinator Host wiring', () => {
     await vi.waitFor(() => {
       expect(stored()).toMatchObject({ failures: 0 })
     })
+  })
+
+  it('composes a manager resumed by ordinary chat from the agent/created event', async () => {
+    const mounted = await mount()
+    const coordinator = await firstCoordinator(mounted)
+    // The stock chat reopened the manager outside the plugin: it is live again
+    // with a fresh scope that has no coordinator composition.
+    mounted.agents.live.delete(coordinator.session.id)
+    const revived = new FakeAgent(coordinator.session.id)
+    const scope = new FakeScope()
+    revived.ctx = scope
+    mounted.agents.add(revived)
+    ;(mounted.ctx.emit as unknown as (name: string, payload: unknown) => void)('agent/created', {
+      agent: revived,
+    })
+    expect(scope.guardDenial('ask_user_question')).toBe(COORDINATOR_QUESTION_REFUSAL)
+    expect(scope.boardText()).toContain(coordinator.session.id)
   })
 
   it('stays inert without the durable-board service', async () => {

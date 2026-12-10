@@ -35,8 +35,11 @@ export const START = 1_800_000_000_000
 export class FakeAgent implements HostAgentLike {
   readonly session: HostSessionLike
   status: 'idle' | 'running'
+  ctx?: FakeScope
   readonly followups: UserMessage[] = []
   readonly injections: UserMessage[] = []
+  /** Messages the user typed into this Agent's ordinary chat. */
+  readonly chat: string[] = []
 
   constructor(
     sessionId: string,
@@ -53,6 +56,11 @@ export class FakeAgent implements HostAgentLike {
 
   inject(message: UserMessage): void {
     this.injections.push(message)
+  }
+
+  /** One user-authored chat message, as the stock chat would deliver it. */
+  user(text: string): void {
+    this.chat.push(text)
   }
 
   /** Every delivered notice, whichever delivery path the agent's status chose. */
@@ -136,6 +144,7 @@ export class FakeAgents {
     if (options.setup !== undefined) {
       setup = new FakeScope()
       options.setup(setup)
+      agent.ctx = setup
       this.scopes.set(options.sessionId, setup)
     }
     this.live.set(options.sessionId, agent)
@@ -153,6 +162,7 @@ export class FakeAgents {
     if (options.setup !== undefined) {
       const scope = new FakeScope()
       options.setup(scope)
+      agent.ctx = scope
       this.scopes.set(options.resumeSessionId, scope)
     }
     this.live.set(options.resumeSessionId, agent)
@@ -234,9 +244,38 @@ interface UnitRecord {
   readonly tables: Map<string, Map<string, unknown>>
 }
 
+/** A storage write gate: the test releases the paused write explicitly. */
+export interface PutGate {
+  readonly reached: Promise<void>
+  release(): void
+}
+
 /** A storage domain that keeps records across opens, like the real backend. */
 export class FakeStorageDomain implements StorageServiceLike {
   readonly units = new Map<string, UnitRecord>()
+  /** Table whose next write rejects, simulating an interrupted close. */
+  #failTable: string | undefined
+  /** Table whose next write pauses until the test releases it. */
+  #paused: { table: string; reached: () => void; wait: Promise<void> } | undefined
+
+  /** The next write to this table rejects once. */
+  failPutOnce(table: string): void {
+    this.#failTable = table
+  }
+
+  /** The next write to this table waits until `release()` is called. */
+  pausePutOnce(table: string): PutGate {
+    let markReached: () => void = () => undefined
+    let release: () => void = () => undefined
+    const reached = new Promise<void>((resolve) => {
+      markReached = resolve
+    })
+    const wait = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    this.#paused = { table, reached: markReached, wait }
+    return { reached, release }
+  }
 
   async open(spec: {
     readonly name: string
@@ -251,6 +290,7 @@ export class FakeStorageDomain implements StorageServiceLike {
     }
     const tables = unit.tables
     const schemas = spec.tables
+    const owner = this
     return {
       table(name: string): StorageTableLike<unknown> {
         const records = tables.get(name)
@@ -259,9 +299,18 @@ export class FakeStorageDomain implements StorageServiceLike {
         return {
           get: (key: string) => records.get(key),
           entries: () => records.entries(),
-          put: (key: string, value: unknown) => {
+          put: async (key: string, value: unknown) => {
+            if (owner.#failTable === name) {
+              owner.#failTable = undefined
+              throw new Error(`the ${name} write was interrupted`)
+            }
+            const paused = owner.#paused
+            if (paused?.table === name) {
+              owner.#paused = undefined
+              paused.reached()
+              await paused.wait
+            }
             records.set(key, schema.valueSchema.parse(value))
-            return Promise.resolve()
           },
         }
       },
@@ -276,6 +325,7 @@ export interface Harness {
   readonly coordinator: Coordinator
   readonly config: CoordinatorConfig
   readonly storage: FakeStorageDomain
+  readonly hostId: string
   readonly agents: FakeAgents
   readonly subagents: FakeSubagents
   readonly workingDirectory: FakeWorkingDirectory
@@ -320,12 +370,15 @@ export async function createHarness(
     readonly config?: Partial<CoordinatorConfig>
     readonly now?: number
     readonly storage?: FakeStorageDomain
+    readonly hostId?: string
+    readonly agents?: FakeAgents
   } = {},
 ): Promise<Harness> {
   const storage = options.storage ?? new FakeStorageDomain()
   const config: CoordinatorConfig = { ...DEFAULT_TEST_CONFIG, ...options.config }
+  const hostId = options.hostId ?? 'test-host'
   let now = options.now ?? START
-  const agents = new FakeAgents()
+  const agents = options.agents ?? new FakeAgents()
   const subagents = new FakeSubagents(agents)
   const workingDirectory = new FakeWorkingDirectory()
   const workspaceRegistry = new FakeWorkspaceRegistry()
@@ -343,6 +396,7 @@ export async function createHarness(
     tokenMeter,
     config,
     now: () => now,
+    hostId,
   })
   const coordinator = host.coordinator
   const board = host.board
@@ -352,6 +406,7 @@ export async function createHarness(
     coordinator,
     config,
     storage,
+    hostId,
     agents,
     subagents,
     workingDirectory,
@@ -370,7 +425,7 @@ export async function createHarness(
       workingDirectory.set(sessionId, rootOptions.workspace ?? WORKSPACE)
       return agent
     },
-    restart: (restartNow = now) => createHarness({ config, now: restartNow, storage }),
+    restart: (restartNow = now) => createHarness({ config, now: restartNow, storage, hostId }),
     escalate(agent, question, resource) {
       return coordinator.escalate(agent, {
         question,
