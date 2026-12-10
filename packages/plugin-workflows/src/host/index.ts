@@ -4991,9 +4991,30 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
               laneStartResults.delete(key)
               laneStartReceipts.delete(key)
               if (pending.root !== undefined) {
-                void releaseLaneRoot(workspace, callId, sessionId, pending.store).catch(
-                  () => undefined,
-                )
+                // The child ended before this response: keep its settled root before
+                // the reservation goes away, or a resume would look rootless.
+                const pendingRoot = pending.root
+                void (async () => {
+                  const retiredHandle =
+                    [...retiredHere].find((handle) => tokens.has(handle)) ??
+                    [...tokens]
+                      .map((token) => retiredLaneRunHandles.get(`${sessionId}\u0000${token}`))
+                      .find((handle) => handle !== undefined)
+                  const saved =
+                    retiredHandle === undefined
+                      ? false
+                      : await rememberRetiredRoot(
+                          await laneRootStoreRoot(workspace),
+                          retiredHandle,
+                          pendingRoot,
+                          sessionId,
+                        )
+                  if (saved) {
+                    await releaseLaneRoot(workspace, callId, sessionId, pending.store).catch(
+                      () => undefined,
+                    )
+                  }
+                })().catch(() => undefined)
               }
               return
             }
@@ -5053,6 +5074,7 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
                   // The child ended before this response: keep its settled root before
                   // the reservation goes away, or a resume would look rootless.
                   const retiredHandle =
+                    resolved ??
                     [...retiredHere].find((handle) => tokens.has(handle)) ??
                     [...tokens]
                       .map((token) => retiredLaneRunHandles.get(`${sessionId}\u0000${token}`))
