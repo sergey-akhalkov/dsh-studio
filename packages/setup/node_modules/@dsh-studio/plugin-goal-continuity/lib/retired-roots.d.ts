@@ -1,4 +1,3 @@
-/** What the durable store knows about one settled child. */
 export type RetiredRootLookup = {
     readonly status: 'root';
     readonly root: string;

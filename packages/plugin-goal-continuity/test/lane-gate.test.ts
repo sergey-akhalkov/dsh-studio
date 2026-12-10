@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -307,7 +308,7 @@ describe('resume entries across sessions', () => {
 })
 
 describe('retired roots across sessions', () => {
-  it('keeps each session\u2019s settled root when two sessions share a store', async () => {
+  it("keeps each session's settled root when two sessions share a store", async () => {
     // Both sessions run against one checkout, so they share the durable store.
     const parent = await mkdtemp(join(tmpdir(), 'dsh-goal-shared-'))
     cleanups.push(async () => {
@@ -322,7 +323,7 @@ describe('retired roots across sessions', () => {
       availableTools: ['subagent'] as const,
       resolveName: (name: string) => (name === 'worker-a' ? 'child-shared' : undefined),
     }
-    const settle = async (name: string, cwd: string): Promise<string> => {
+    const start = async (name: string, cwd: string): Promise<CheckpointHarness> => {
       const { harness } = await CheckpointHarness.create({ ...options, workspace, sessionId: name })
       harness.turnStart()
       await harness.checkpoint(
@@ -335,37 +336,99 @@ describe('retired roots across sessions', () => {
         { child: 'child-shared' },
       )
       expect((started.decision as { kind?: string }).kind).toBe('continue')
-      await harness.endWorker('child-shared')
-      return id
+      return harness
     }
-
-    await settle('session-shared-a', '../wt-a')
-    await settle('session-shared-b', '../wt-b')
-
-    // A cold restart drops the in-memory maps; each session must recover its own
-    // settled root from the shared store, keyed by session and child handle.
-    const restore = async (name: string): Promise<void> => {
-      const { harness } = await CheckpointHarness.create({
-        ...options,
-        workspace,
-        sessionId: name,
-      })
-      harness.turnStart()
-      const resumed = await harness.preExecute(
-        'send_message',
-        { agent: 'worker-a', message: 'continue' },
-        `resume-${name}`,
+    const settled = async (name: string): Promise<string | undefined> => {
+      const store = join(
+        await laneRootStoreRoot(workspace),
+        '.dsh',
+        'workflows',
+        'retired-lane-roots',
       )
-      expect((resumed as { kind?: string }).kind).toBe('continue')
+      const digest = createHash('sha256')
+        .update(`${name}\u0000child-shared`)
+        .digest('hex')
+        .slice(0, 32)
+      try {
+        const parsed = JSON.parse(await readFile(join(store, `${digest}.json`), 'utf8')) as {
+          root?: string
+        }
+        return parsed.root
+      } catch {
+        return undefined
+      }
+    }
+    const waitForRoot = async (name: string, suffix: string): Promise<void> => {
+      const deadline = Date.now() + 30_000
+      for (;;) {
+        const root = await settled(name)
+        if (root !== undefined) {
+          expect(root.toLowerCase()).toContain(suffix)
+          return
+        }
+        if (Date.now() > deadline) throw new Error(`no settled root for ${name}`)
+        await new Promise((resolve) => setTimeout(resolve, 10))
+      }
     }
 
-    await restore('session-shared-a')
-    await restore('session-shared-b')
+    const waitForLive = async (name: string): Promise<void> => {
+      const file = join(await laneRootStoreRoot(workspace), LANE_ROOTS_PATH)
+      const deadline = Date.now() + 30_000
+      for (;;) {
+        const state = JSON.parse(await readFile(file, 'utf8')) as {
+          reservations?: Array<{ session?: string; child?: string }>
+        }
+        if (
+          state.reservations?.some((entry) => entry.session === name && entry.child !== undefined)
+        )
+          return
+        if (Date.now() > deadline) throw new Error(`no live reservation for ${name}`)
+        await new Promise((resolve) => setTimeout(resolve, 10))
+      }
+    }
 
-    const store = join(await laneRootStoreRoot(workspace), LANE_ROOTS_PATH)
-    const text = await readFile(store, 'utf8')
-    expect(text).toContain('wt-a')
-    expect(text).toContain('wt-b')
+    const a = await start('session-shared-a', '../wt-a')
+    const b = await start('session-shared-b', '../wt-b')
+    // The durable entry must name its child before an exit can release it by child.
+    await waitForLive('session-shared-a')
+    await waitForLive('session-shared-b')
+
+    // A fresh handler for B (no in-memory maps) settles B from the shared store: it
+    // must record B's own root and release only B's reservation.
+    const { harness: restarted } = await CheckpointHarness.create({
+      ...options,
+      workspace,
+      sessionId: 'session-shared-b',
+    })
+    restarted.emitAgent('subagent/end', {
+      runId: 'run-restarted-b',
+      provider: 'spawn',
+      id: 'child-shared',
+      local: true,
+      stopReason: { kind: 'completed' },
+    })
+    await waitForRoot('session-shared-b', 'wt-b')
+
+    // The settled record lands before the release transaction; wait for the release.
+    const storeFile = join(await laneRootStoreRoot(workspace), LANE_ROOTS_PATH)
+    const read = async (): Promise<Array<{ session?: string; root?: string }>> => {
+      const state = JSON.parse(await readFile(storeFile, 'utf8')) as {
+        reservations?: Array<{ session?: string; root?: string }>
+      }
+      return state.reservations ?? []
+    }
+    const deadline = Date.now() + 30_000
+    while ((await read()).some((entry) => entry.session === 'session-shared-b')) {
+      if (Date.now() > deadline) throw new Error('the restarted exit did not release B')
+      await new Promise((resolve) => setTimeout(resolve, 10))
+    }
+    const reservations = await read()
+    expect(reservations.some((entry) => entry.session === 'session-shared-a')).toBe(true)
+    expect(reservations.some((entry) => entry.session === 'session-shared-b')).toBe(false)
+    // A's own exit settles A under its own session key.
+    await a.endWorker('child-shared')
+    await waitForRoot('session-shared-a', 'wt-a')
+    await b.endWorker('child-shared')
   })
 })
 

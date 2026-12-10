@@ -13,6 +13,12 @@ function entryPath(workspace, child, session) {
     const digest = createHash('sha256').update(`${session}\u0000${child}`).digest('hex').slice(0, 32);
     return join(workspace, DIR, `${digest}.json`);
 }
+/** What the durable store knows about one settled child. */
+/** The pre-session key: one record per child handle, without an owner. */
+function legacyEntryPath(workspace, child) {
+    const digest = createHash('sha256').update(child).digest('hex').slice(0, 32);
+    return join(workspace, DIR, `${digest}.json`);
+}
 /** The root a settled child held, from the durable store. */
 export async function retiredRootOf(workspace, child, session) {
     let text;
@@ -20,15 +26,25 @@ export async function retiredRootOf(workspace, child, session) {
         text = await readFile(entryPath(workspace, child, session), 'utf8');
     }
     catch (error) {
-        return error.code === 'ENOENT'
-            ? { status: 'missing' }
-            : { status: 'unreadable' };
+        if (error.code !== 'ENOENT')
+            return { status: 'unreadable' };
+        // A record from the pre-session format names no owner, so a scoped lookup cannot
+        // prove it: treat it as unreadable and let the caller refuse the resume.
+        try {
+            await readFile(legacyEntryPath(workspace, child), 'utf8');
+            return { status: 'unreadable' };
+        }
+        catch (legacyError) {
+            return legacyError.code === 'ENOENT'
+                ? { status: 'missing' }
+                : { status: 'unreadable' };
+        }
     }
     try {
         const parsed = JSON.parse(text);
         if (typeof parsed !== 'object' || parsed === null)
             return { status: 'unreadable' };
-        const { root, child: stored, session: owner } = parsed;
+        const { root, child: stored, session: owner, } = parsed;
         if (stored !== child || owner !== session || typeof root !== 'string' || root === '') {
             return { status: 'unreadable' };
         }

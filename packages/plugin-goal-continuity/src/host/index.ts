@@ -10593,7 +10593,8 @@ function installLaneLifecycle(ctx: Context, stateFor: (agent: Agent) => AgentSta
         // removes the reservation recovery reads.
         void (async () => {
           const exitWorkspace = workspace()
-          const durableRoot = reserved?.root ?? (await laneRootOfChild(exitWorkspace, handle))
+          const durableRoot =
+            reserved?.root ?? (await laneRootOfChild(exitWorkspace, handle, session()))
           let saved = durableRoot === undefined
           if (durableRoot !== undefined) {
             state.retiredLaneRoots.set(handle, durableRoot)
@@ -10857,7 +10858,7 @@ function installLaneRootGuard(ctx: Context, stateFor: (agent: Agent) => AgentSta
             root === undefined &&
             target !== undefined &&
             guardWorkspace !== undefined &&
-            (await laneRootOfChild(guardWorkspace, target)) !== undefined
+            (await laneRootOfChild(guardWorkspace, target, String(agent.session.id))) !== undefined
           ) {
             return await next()
           }
