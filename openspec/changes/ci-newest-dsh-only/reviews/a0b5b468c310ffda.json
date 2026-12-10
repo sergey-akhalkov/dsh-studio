@@ -1,0 +1,16 @@
+{
+  "rule": "task-review",
+  "change": "ci-newest-dsh-only",
+  "scope": "task",
+  "taskId": "a0b5b468c310ffda",
+  "digest": "f89feb61a1ab6b41b9dd66eb1f6bdea12bf7260981161b819ebbca9ef27d3fa0",
+  "worktreeDigest": "c9c959e58f6a0cd9e18ec0ea022cee20c48f0446ba13e552e80b5cf65c6e85b6",
+  "verdict": "PASS",
+  "findings": [],
+  "target": {
+    "provider": "spawn",
+    "model": "gpt-6.2-astra",
+    "reasoningEffort": "xhigh"
+  },
+  "time": "2026-12-10T15:08:52.445Z"
+}
