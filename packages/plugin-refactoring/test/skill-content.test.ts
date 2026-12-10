@@ -54,6 +54,68 @@ describe('refactoring skill content', () => {
     expect(prose).not.toContain('failed verification')
   })
 
+  it('uses review history as D and A evidence and records the evidence gap', () => {
+    expect(prose).toContain(
+      'A fresh reproduction that reopens a P0 class in one area is evidence for D',
+    )
+    expect(prose).toContain('the structural decision it exposes is evidence for A')
+    expect(prose).toContain('Fresh reproductions across rounds support D')
+    expect(prose).toContain('A count of findings or rounds does not by itself set a factor value')
+    expect(prose).toContain('record the evidence gap in `audit.md`')
+    expect(prose).toContain('exclude the unsupported rounds from the count')
+    expect(prose).toContain('continue with the other sources')
+  })
+
+  it('makes a third qualifying review round a hard override ahead of score and repeat exclusion', () => {
+    expect(prose).toContain(
+      'fresh reproductions reopening the same P0 class in the same area in three or more distinct review rounds',
+    )
+    expect(prose).toContain("even when it repeats the previous cycle's area")
+    expect(prose).toContain('presented ahead of higher-scoring candidates')
+    expect(prose).toContain(
+      'Count a round once, only when its finding carries a fresh reproduction that traces the failure to the same structural decision',
+    )
+  })
+
+  it('defers to a host non-convergence threshold of four rounds', () => {
+    expect(prose).toContain(
+      "the host project's non-convergence policy sets the threshold when it defines one",
+    )
+    expect(prose).toContain('otherwise the threshold is three distinct rounds')
+    expect(prose).toContain(
+      'when the host policy requires four qualifying rounds, three leave ordinary selection in effect and a fourth distinct qualifying round triggers the override',
+    )
+  })
+
+  it('counts duplicate reports, multiple findings, and independent causes once per round', () => {
+    expect(prose).toContain('A repeated report adds no round')
+    expect(prose).toContain('several findings in one round count once')
+    expect(prose).toContain(
+      'Two qualifying rounds under the default threshold leave ordinary selection in effect',
+    )
+    expect(prose).toContain(
+      'Rounds whose reproductions trace to independent causes do not accumulate even under one label',
+    )
+    expect(prose).toContain('Incomplete review records do not qualify either')
+  })
+
+  it('evaluates review evidence per area and per P0 class', () => {
+    expect(prose).toContain('Evaluate each area and each P0 class separately')
+    expect(prose).toContain(
+      'findings that reach the threshold only by combining classes or areas do not qualify',
+    )
+  })
+
+  it('links the review-round evidence into audit A and its design record', () => {
+    expect(prose).toContain('`audit.md` cites the source findings')
+    expect(prose).toContain(
+      'records the area, the P0 class, each qualifying round identifier, its finding reference, and what its fresh reproduction demonstrates',
+    )
+    expect(prose).toContain(
+      'records the effective threshold, its source (the default or the cited host policy), and the reason for selection before the path is presented for approval',
+    )
+  })
+
   it('requires a ratchet and its baseline', () => {
     expect(prose).toContain('At least one automated ratchet guards the target architecture')
     expect(skill).toContain('## Ratchet baseline')
