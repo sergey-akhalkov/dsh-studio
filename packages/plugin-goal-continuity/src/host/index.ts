@@ -10782,7 +10782,17 @@ function installLaneLifecycle(ctx: Context, stateFor: (agent: Agent) => AgentSta
           state.laneStartResults.delete(callId)
           state.laneStartReceipts.delete(callId)
           if (pending.root !== undefined) {
-            void releaseLaneRoot(workspace, callId, sessionId).catch(() => undefined)
+            // The child ended before this response: keep its settled root before the
+            // reservation goes away, or a resume would look rootless.
+            const saved = await rememberRetiredRoot(
+              await laneRootStoreRoot(workspace),
+              resolved,
+              pending.root,
+              sessionId,
+            )
+            if (saved) {
+              await releaseLaneRoot(workspace, callId, sessionId).catch(() => undefined)
+            }
           }
           return
         }

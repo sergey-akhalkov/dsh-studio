@@ -2330,6 +2330,9 @@ export function apply(ctx, config = {}) {
     const retiredLaneTokens = (session) => new Set([...retiredLaneChildren]
         .filter((key) => key.startsWith(`${session}\u0000`))
         .map((key) => key.slice(key.indexOf('\u0000') + 1)));
+    const retiredLaneRunTokens = (session) => new Set([...retiredLaneRuns]
+        .filter((key) => key.startsWith(`${session}\u0000`))
+        .map((key) => key.slice(key.indexOf('\u0000') + 1)));
     /** A live child is addressed by its owning session and handle. */
     const laneChildKey = (session, handle) => `${session}\u0000${handle}`;
     /** Roots a permitted cold resume reacquired, consumed by its scoped start. */
@@ -3960,7 +3963,8 @@ export function apply(ctx, config = {}) {
                     const resultText = `${toolResultText(result)}\n${JSON.stringify(result.value ?? '')}`.slice(0, 20_000);
                     const tokens = new Set(resultText.split(/[^A-Za-z0-9_-]+/u).filter((token) => token !== ''));
                     const retiredHere = retiredLaneTokens(sessionId);
-                    if ([...tokens].some((token) => retiredHere.has(token) || retiredLaneRuns.has(token))) {
+                    const retiredRunsHere = retiredLaneRunTokens(sessionId);
+                    if ([...tokens].some((token) => retiredHere.has(token) || retiredRunsHere.has(token))) {
                         const queue = pendingLaneStarts.get(sessionId) ?? [];
                         const left = queue.filter((entry) => entry.callId !== callId);
                         if (left.length === 0)
@@ -4017,7 +4021,16 @@ export function apply(ctx, config = {}) {
                             laneStartResults.delete(key);
                             laneStartReceipts.delete(key);
                             if (current.root !== undefined) {
-                                void releaseLaneRoot(workspace, callId, sessionId, current.store).catch(() => undefined);
+                                // The child ended before this response: keep its settled root before
+                                // the reservation goes away, or a resume would look rootless.
+                                const retiredHandle = [...retiredHere].find((handle) => tokens.has(handle));
+                                const storeRoot = await laneRootStoreRoot(workspace);
+                                const saved = retiredHandle === undefined
+                                    ? false
+                                    : await rememberRetiredRoot(storeRoot, retiredHandle, current.root, sessionId);
+                                if (saved) {
+                                    await releaseLaneRoot(workspace, callId, sessionId, current.store).catch(() => undefined);
+                                }
                             }
                             return;
                         }
