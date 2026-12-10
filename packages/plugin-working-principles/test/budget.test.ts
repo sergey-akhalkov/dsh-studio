@@ -264,6 +264,12 @@ describe('always-on contract budget', () => {
     expect(delegation).toContain('in the written plan')
     expect(delegation).toContain('updates the plan at each checkpoint')
     expect(delegation).toContain('one tagged worker per other independent lane')
+    expect(delegation).toContain(
+      'independent lane that needs little shared context and returns a compact result',
+    )
+    expect(delegation).toContain(
+      'In Team mode, track delegated lane owners and progress on the task board.',
+    )
     expect(delegation).toContain('verify in a fresh context')
   })
 

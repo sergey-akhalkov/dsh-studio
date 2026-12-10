@@ -24,6 +24,12 @@
   config:
     default: standard
     selectedDefault: cordis
+# New root sessions start in Team mode before their first model step; a profile
+# override or a saved selection still wins.
+- id: agent-team
+  config:
+    defaultEnabled: true
+    maxTasks: 256
 # The Codex route serves change-delegation authoring and the shipped review
 # executor; a profile patch still wins on either row.
 - id: dsh-studio-codex-subagent
