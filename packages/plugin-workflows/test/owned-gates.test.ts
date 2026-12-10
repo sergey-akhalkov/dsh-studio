@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { Definition } from '../src/host/definitions.ts'
 import {
+  activeChangeNamesResult,
   adHocLaneFingerprint,
   codeChangedThisTurn,
   evaluateOwnedLaneGate,
@@ -262,6 +263,30 @@ describe('the goal-complete guard', () => {
       involved: involvedIn('change-a', 'change-b'),
     })
     expect(refusal).toContain('change "change-b" has no readable tasks.md')
+  })
+
+  it('refuses completion when the session involvement cannot be resolved', async () => {
+    const root = await workspace()
+    const refusal = await goalCompletionRefusal({
+      workspace: root,
+      definitions: [taskReview],
+      exec: complete,
+      involved: async () => undefined,
+    })
+    expect(refusal).toContain('goal completion refused')
+    expect(refusal).toContain('involvement could not be read')
+    expect(refusal).toContain('The goal stays active')
+  })
+
+  it('reports an unreadable active-change set instead of an empty one', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'workflows-gates-'))
+    cleanups.push(() => rm(root, { recursive: true, force: true }))
+    await mkdir(join(root, 'openspec'), { recursive: true })
+    await writeFile(join(root, 'openspec', 'changes'), 'not a directory', 'utf8')
+    expect(await activeChangeNamesResult(root)).toBeUndefined()
+    const missing = await mkdtemp(join(tmpdir(), 'workflows-gates-'))
+    cleanups.push(() => rm(missing, { recursive: true, force: true }))
+    expect(await activeChangeNamesResult(missing)).toEqual(new Set())
   })
 
   it('refuses an unnumbered checked task that the task parser cannot match', async () => {

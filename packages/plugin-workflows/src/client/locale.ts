@@ -245,8 +245,9 @@ export const EN: Record<string, string> = {
     "A root-anchored checkpoint commit, each write lane's sibling checkout, then one subagent call per lane carrying its tag and a cwd that exists (its own worktree for mode: write, the lead root for mode: read); the final serial heading with a shared resource: is the plan tail, held only while an earlier unfinished lane remains; once eligible, an unassigned tail can trigger the gate on its own.",
   'gates.goalComplete.title': 'Goal completion',
   'gates.goalComplete.trigger':
-    'The session tries to complete its goal while a checked task has no current portable PASS.',
-  'gates.goalComplete.evidence': 'Every checked task has a current portable PASS record.',
+    'The session tries to complete its goal while a change it is involved in has an unreadable plan or a checked task without a current portable PASS.',
+  'gates.goalComplete.evidence':
+    "Every checked task of the session's involved changes has a current portable PASS, and each involved plan is readable.",
   'gates.goalComplete.record': 'openspec/changes/{change}/reviews/{taskId}.json',
   'gates.goalComplete.steer':
     'The completion is refused; finish the review and the task, or record the remaining work as a progress note.',

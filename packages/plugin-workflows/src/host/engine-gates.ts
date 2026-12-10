@@ -94,15 +94,22 @@ async function noteDigest(input: GateEvidence): Promise<string | undefined> {
   return await worktreeDigest(input.workspace, input.runGit ?? defaultGit)
 }
 
-/** The active change names; the archive collection is not an active change. */
-export async function activeChangeNames(workspace: string): Promise<Set<string>> {
+/** The active change names; undefined when the directory exists but cannot be read. */
+export async function activeChangeNamesResult(
+  workspace: string,
+): Promise<Set<string> | undefined> {
   let names: string[]
   try {
     names = await readdir(join(workspace, 'openspec', 'changes'))
-  } catch {
-    return new Set()
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === 'ENOENT' ? new Set() : undefined
   }
   return new Set(names.filter((name) => CHANGE_NAME.test(name) && name !== 'archive'))
+}
+
+/** The active change names; the archive collection is not an active change. */
+export async function activeChangeNames(workspace: string): Promise<Set<string>> {
+  return (await activeChangeNamesResult(workspace)) ?? new Set()
 }
 
 /** The archived change names. `openspec archive` writes `<date>-<name>`, a supported manual move `<name>`. */
@@ -1380,10 +1387,11 @@ export interface GoalGuardInput {
   readonly definitions: readonly Definition[]
   readonly exec: { readonly name: string; readonly arguments?: unknown }
   /**
-   * The active changes this session is involved in. Read only when the call is a
-   * goal completion and the task-review definition is installed.
+   * The active changes this session is involved in, or undefined when the
+   * involvement cannot be resolved. Read only when the call is a goal completion
+   * and the task-review definition is installed.
    */
-  readonly involved: () => Promise<ReadonlySet<string>>
+  readonly involved: () => Promise<ReadonlySet<string> | undefined>
 }
 
 /**
@@ -1398,7 +1406,11 @@ export async function goalCompletionRefusal(input: GoalGuardInput): Promise<stri
     return undefined
   }
   if (!input.definitions.some((definition) => definition.id === 'task-review')) return undefined
-  const names = [...(await input.involved())]
+  const involved = await input.involved()
+  if (involved === undefined) {
+    return 'goal completion refused: the session involvement could not be read; retry the call. The goal stays active.'
+  }
+  const names = [...involved]
     .filter((name) => CHANGE_NAME.test(name) && name !== 'archive')
     .sort()
   const gaps: string[] = []
