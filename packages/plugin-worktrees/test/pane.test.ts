@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process'
 import { realpathSync } from 'node:fs'
-import { mkdir, mkdtemp, rm, truncate, writeFile } from 'node:fs/promises'
+import { cp, mkdir, mkdtemp, rm, truncate, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { afterAll, afterEach, describe, expect, it, vi } from 'vitest'
@@ -169,18 +169,38 @@ interface Fixture {
   readonly locked: string
 }
 
+let template: Promise<string> | undefined
+
+/** Build the committed fixture once; every case copies it instead of reinitializing git. */
+function templateRepo(): Promise<string> {
+  template ??= (async () => {
+    const parent = await mkdtemp(join(tmpdir(), 'worktrees-pane-template-'))
+    temporary.push(parent)
+    const root = join(parent, 'repo')
+    await mkdir(root, { recursive: true })
+    git(root, ['init', '-q', '-b', 'main'])
+    git(root, ['config', 'user.email', 'test@example.invalid'])
+    git(root, ['config', 'user.name', 'pane test'])
+    await writeFile(join(root, 'README.md'), '# fixture\n', 'utf8')
+    git(root, ['add', '.'])
+    git(root, ['commit', '-qm', 'fixture'])
+    return root
+  })().catch((error: unknown) => {
+    // A transient setup failure must not poison the retry and every later case.
+    template = undefined
+    throw error
+  })
+  return template
+}
+
 /** A merged and clean lane, an unmerged dirty lane, and a locked lane. */
 async function createRepository(): Promise<Fixture> {
   const container = await mkdtemp(join(tmpdir(), 'worktrees-pane-'))
   temporary.push(container)
   const root = join(container, 'repo')
   await mkdir(root, { recursive: true })
-  git(root, ['init', '-q', '-b', 'main'])
-  git(root, ['config', 'user.email', 'test@example.invalid'])
-  git(root, ['config', 'user.name', 'pane test'])
-  await writeFile(join(root, 'README.md'), '# fixture\n', 'utf8')
-  git(root, ['add', '.'])
-  git(root, ['commit', '-qm', 'fixture'])
+  // The template holds no linked worktrees: every case creates its own under its copy.
+  await cp(await templateRepo(), root, { recursive: true, preserveTimestamps: true })
   const merged = join(container, 'lane-real')
   git(root, ['worktree', 'add', '-q', '-b', 'lane-real', merged])
   await writeFile(join(merged, 'done.txt'), 'done\n', 'utf8')

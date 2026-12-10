@@ -170,7 +170,9 @@ pnpm](https://pnpm.io/installation)).
 ```sh
 pnpm install
 pnpm check        # typecheck, lint, build, tests
-pnpm validate     # full local gate, including generated-file and installer checks
+pnpm validate     # check plus generation drift and repository validation
+pnpm validate:composition   # standalone: composed profile with the published DSH CLI
+pnpm validate:installer     # standalone: install.ps1 on a throwaway profile (Windows)
 pnpm dogfood      # Windows: verify install.ps1 against a copy of this machine's profile
 ```
 

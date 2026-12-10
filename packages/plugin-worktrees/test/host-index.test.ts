@@ -1135,7 +1135,10 @@ describe('cached inventory', () => {
     }
   })
 
-  it('clears a re-confirmed vanished path and keeps a still-absent one out', async () => {
+  // Two repositories plus two nested checkouts; the four-worker pool on a loaded host runs it past the global cap.
+  it('clears a re-confirmed vanished path and keeps a still-absent one out', {
+    timeout: 120_000,
+  }, async () => {
     const a = await newRepositoryWithLane()
     const b = await newRepositoryWithLane()
     // Two linked checkouts of B live inside A's working tree.

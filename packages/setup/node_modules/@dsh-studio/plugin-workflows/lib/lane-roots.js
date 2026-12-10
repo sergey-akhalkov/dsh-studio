@@ -403,7 +403,7 @@ export async function laneRootStoreRoot(workspace) {
     return storeRoot(workspace);
 }
 /** The verified root a child holds in the durable store, if any. */
-export async function laneRootOfChild(workspace, child, session) {
+/** The verified linked-worktree root a live child holds, if any. */ export async function laneRootOfChild(workspace, child, session) {
     let found;
     await transaction(workspace, async (reservations) => {
         found = reservations.find((entry) => entry.child === child &&

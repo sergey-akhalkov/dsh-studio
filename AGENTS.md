@@ -38,19 +38,17 @@ Repo package version: one version for all packages; `pnpm release:prepare` sets 
 pnpm install
 
 pnpm check                   # full gate: typecheck -> lint -> build -> test; per integration batch
-pnpm exec vitest run <file>  # narrow check for the touched paths on an intermediate commit
-pnpm test:runtime <file>          # per-file suite runtime against the budget
-pnpm gen:check               # generated YAML/manifest/vendored tree matches its sources
+pnpm exec vitest run <file>  # narrow check on an intermediate commit
+pnpm test:runtime <file>     # per-file suite runtime against the budget
+pnpm gen:check               # generated files match their sources
 pnpm validate:repo
 pnpm dogfood                 # Windows: verify install.ps1 against a copy of the live desktop profile
 ```
 
-An intermediate commit and a lane handoff run the narrow checks; one full `pnpm check` covers an integration batch on its pinned revision.
+An intermediate commit and a lane handoff run the narrow checks; one full `pnpm check` covers an integration batch on its pinned revision. The gate runs at the configured pool (`VITEST_MAX_WORKERS` unset); a timing failure goes back to its suite, never to a lower cap.
 **Never build while a live review runs**: the dev host reloads the rebuilt plugin, interrupts its
 runs (`host process ended`), and drops the review gate. Batch fixes, build once, then review, and
 resume interrupted runs after any reload.
-`pnpm test:runtime <file>` is the narrow check for the three dominant suites (`git`, `host-wiring`,
-`lane-gate`).
 
 ## 3. Repository map: handwritten vs generated
 
@@ -131,8 +129,8 @@ never another prerelease), so a DSH update inside the range needs no `dsh.json`/
 ## 8. Release
 
 **A push without a new version is not a release request.** Batch releases: one full gate per integration batch on its pinned revision, one release at the end, never per change. One version; the pushed bump is the request and the tag is `v<version>`:
-`pnpm release:prepare --version X.Y.Z`, `pnpm build`, `pnpm validate`, `git diff --exit-code`,
-`pnpm gen:check`, commit, push; CI tags and publishes.
+`pnpm release:prepare --version X.Y.Z`, `pnpm build`, `pnpm validate`, `pnpm validate:composition`,
+`pnpm validate:installer`, `git diff --exit-code`, `pnpm gen:check`, commit, push; CI tags and publishes.
 Detail: [docs/releasing.md](docs/releasing.md).
 
 ## 9. Tests

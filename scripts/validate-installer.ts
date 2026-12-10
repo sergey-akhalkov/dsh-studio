@@ -99,12 +99,106 @@ interface FixtureRoutes {
 }
 
 /**
+ * The child program that serves the fixture routes. It publishes the OS-assigned
+ * port by writing a sibling temporary file and renaming it, so the parent never
+ * reads a partial or half-written value. `PUBLISH_DELAY_MS` delays the rename for
+ * the handoff regression test.
+ */
+export const FIXTURE_SERVER_SCRIPT = [
+  "const http = require('node:http')",
+  "const fs = require('node:fs')",
+  'const routes = JSON.parse(process.env.ROUTES)',
+  'const server = http.createServer((request, response) => {',
+  "  const path = new URL(request.url, 'http://127.0.0.1').pathname",
+  '  const base = "http://127.0.0.1:" + server.address().port',
+  '  const json = (document) => {',
+  "    response.writeHead(200, { 'content-type': 'application/json' })",
+  '    response.end(JSON.stringify(document))',
+  '  }',
+  "  if (path === '/index.json' && routes.index !== undefined) {",
+  '    json(routes.index)',
+  '    return',
+  '  }',
+  '  const gitRoute = Object.entries(routes.git ?? {}).find(function (entry) {',
+  '    return path === entry[0] || path.startsWith(entry[0] + "/")',
+  '  })',
+  '  if (gitRoute !== undefined) {',
+  '    const target = require("node:path").join(gitRoute[1], path.slice(gitRoute[0].length + 1))',
+  '    if (fs.existsSync(target) && fs.statSync(target).isFile()) {',
+  "      response.writeHead(200, { 'content-type': 'application/octet-stream' })",
+  '      response.end(fs.readFileSync(target))',
+  '    } else {',
+  "      response.writeHead(404, { 'content-type': 'text/plain' })",
+  "      response.end('not found')",
+  '    }',
+  '    return',
+  '  }',
+  '  const archive = routes.archives?.[path]',
+  '  if (archive !== undefined) {',
+  "    response.writeHead(200, { 'content-type': 'application/octet-stream' })",
+  '    response.end(fs.readFileSync(archive))',
+  '    return',
+  '  }',
+  '  const document = routes.registry?.[decodeURIComponent(path)]',
+  '  if (document !== undefined) {',
+  "    json(JSON.parse(JSON.stringify(document).replaceAll('__BASE__', base)))",
+  '    return',
+  '  }',
+  "  response.writeHead(404, { 'content-type': 'text/plain' })",
+  "  response.end('not found')",
+  '})',
+  "server.listen(0, '127.0.0.1', () => {",
+  '  const temporary = process.env.PORT_FILE + ".tmp"',
+  '  const value = String(server.address().port)',
+  '  // The first digit lands alone so a test can prove nothing reads a partial value.',
+  '  fs.writeFileSync(temporary, value.slice(0, 1))',
+  '  const finish = () => {',
+  '    fs.appendFileSync(temporary, value.slice(1))',
+  '    const publish = () => fs.renameSync(temporary, process.env.PORT_FILE)',
+  '    const delay = Number(process.env.PUBLISH_DELAY_MS ?? 0)',
+  '    if (delay > 0) setTimeout(publish, delay)',
+  '    else publish()',
+  '  }',
+  '  const hold = Number(process.env.HOLD_AFTER_FIRST_DIGIT_MS ?? 0)',
+  '  if (hold > 0) setTimeout(finish, hold)',
+  '  else finish()',
+  '})',
+].join('\n')
+
+/** A published port must be a decimal integer from 1 through 65535. */
+export function parseFixturePort(text: string): number {
+  if (!/^\d+$/u.test(text)) {
+    throw new Error(
+      `the loopback fixture server published a nondecimal port: ${JSON.stringify(text)}`,
+    )
+  }
+  const port = Number(text)
+  if (port < 1 || port > 65_535) {
+    throw new Error(`the loopback fixture server published an out-of-range port: ${text}`)
+  }
+  return port
+}
+
+/** Wait for the complete port file, then return the loopback origin it names. */
+export function readFixtureOrigin(portFile: string, timeoutMs = 5_000): string {
+  const deadline = Date.now() + timeoutMs
+  while (!existsSync(portFile)) {
+    const remaining = deadline - Date.now()
+    if (remaining <= 0) {
+      throw new Error('the loopback fixture server did not publish a port file in time')
+    }
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.min(50, remaining))
+  }
+  return `http://127.0.0.1:${String(parseFixturePort(readFileSync(portFile, 'utf8')))}`
+}
+
+/**
  * The installer runs through spawnSync, which blocks this event loop, so the
  * loopback fixture server lives in a child process and its port arrives on disk.
  * One server routes the market index, packed archives, and registry metadata so
  * a test can back every source form with the same origin.
  */
-function serveFixtures(
+export function serveFixtures(
   home: string,
   routes: FixtureRoutes,
 ): {
@@ -116,66 +210,18 @@ function serveFixtures(
     home,
     `fixture-port-${String(Date.now())}-${String(Math.random()).slice(2)}.txt`,
   )
-  const script = [
-    "const http = require('node:http')",
-    "const fs = require('node:fs')",
-    'const routes = JSON.parse(process.env.ROUTES)',
-    'const server = http.createServer((request, response) => {',
-    "  const path = new URL(request.url, 'http://127.0.0.1').pathname",
-    '  const base = "http://127.0.0.1:" + server.address().port',
-    '  const json = (document) => {',
-    "    response.writeHead(200, { 'content-type': 'application/json' })",
-    '    response.end(JSON.stringify(document))',
-    '  }',
-    "  if (path === '/index.json' && routes.index !== undefined) {",
-    '    json(routes.index)',
-    '    return',
-    '  }',
-    '  const gitRoute = Object.entries(routes.git ?? {}).find(function (entry) {',
-    '    return path === entry[0] || path.startsWith(entry[0] + "/")',
-    '  })',
-    '  if (gitRoute !== undefined) {',
-    '    const target = require("node:path").join(gitRoute[1], path.slice(gitRoute[0].length + 1))',
-    '    if (fs.existsSync(target) && fs.statSync(target).isFile()) {',
-    "      response.writeHead(200, { 'content-type': 'application/octet-stream' })",
-    '      response.end(fs.readFileSync(target))',
-    '    } else {',
-    "      response.writeHead(404, { 'content-type': 'text/plain' })",
-    "      response.end('not found')",
-    '    }',
-    '    return',
-    '  }',
-    '  const archive = routes.archives?.[path]',
-    '  if (archive !== undefined) {',
-    "    response.writeHead(200, { 'content-type': 'application/octet-stream' })",
-    '    response.end(fs.readFileSync(archive))',
-    '    return',
-    '  }',
-    '  const document = routes.registry?.[decodeURIComponent(path)]',
-    '  if (document !== undefined) {',
-    "    json(JSON.parse(JSON.stringify(document).replaceAll('__BASE__', base)))",
-    '    return',
-    '  }',
-    "  response.writeHead(404, { 'content-type': 'text/plain' })",
-    "  response.end('not found')",
-    '})',
-    "server.listen(0, '127.0.0.1', () => {",
-    '  fs.writeFileSync(process.env.PORT_FILE, String(server.address().port))',
-    '})',
-  ].join('\n')
-  const child = spawn(process.execPath, ['-e', script], {
+  const child = spawn(process.execPath, ['-e', FIXTURE_SERVER_SCRIPT], {
     env: { ...process.env, ROUTES: JSON.stringify(routes), PORT_FILE: portFile },
     stdio: 'ignore',
   })
-  for (let attempt = 0; attempt < 100 && !existsSync(portFile); attempt += 1) {
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50)
-  }
-  if (!existsSync(portFile)) {
+  let base: string
+  try {
+    base = readFixtureOrigin(portFile)
+  } catch (error) {
     child.kill()
-    throw new Error('the loopback fixture server did not start')
+    const detail = error instanceof Error ? error.message : String(error)
+    throw new Error(`the loopback fixture server did not start: ${detail}`)
   }
-  const port = readFileSync(portFile, 'utf8').trim()
-  const base = `http://127.0.0.1:${port}`
   return {
     url: `${base}/index.json`,
     base,
@@ -3471,4 +3517,4 @@ function stageManifestChecks(
   })
 }
 
-process.exitCode = main()
+if (import.meta.main) process.exitCode = main()

@@ -21,6 +21,8 @@ The same loaded-host measurements put typecheck at 49.2 seconds. Installer valid
   and installer validation as standalone commands and explicit release and CI checks.
 - Enable incremental checking for the existing `pnpm typecheck` project.
 - Publish the installer fixture server's bound port atomically and validate it before building a URL.
+- Key goal-continuity's cold-resume entries and settled-root records by session and child handle, so a
+  start consumes only its own session's entry and two sessions that share a handle keep their own roots.
 
 ## Capabilities
 

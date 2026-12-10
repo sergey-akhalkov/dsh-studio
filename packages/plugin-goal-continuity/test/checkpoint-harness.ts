@@ -10,6 +10,7 @@ import type { MessageId, UserMessage } from '@deepseek-ai/dsh-llm'
 import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { apply, type Config, goalContinuityStateDirectory } from '../lib/index.js'
+import { LANE_ROOTS_PATH, laneRootStoreRoot } from '../src/host/lane-roots.ts'
 
 /** The tool the plugin registers for the checkpoint decision. */
 export const CHECKPOINT_TOOL = 'work_checkpoint'
@@ -67,6 +68,8 @@ export class CheckpointHarness {
   private readonly snapshotError: boolean
   private readonly goal: Record<string, unknown> | undefined
   private readonly agentRegistry: Map<string, Agent>
+  /** The start call that reserved one child's worktree root, keyed by child handle. */
+  private readonly childCalls = new Map<string, string>()
 
   private constructor(workspace: string, options: CheckpointHarnessOptions) {
     this.workspace = workspace
@@ -423,6 +426,7 @@ export class CheckpointHarness {
           ? cwdArg
           : join(this.workspace, cwdArg)
     this.addChild(child, cwd)
+    this.childCalls.set(child, callId)
     this.emitAgent('subagent/start', {
       runId: `run-${callId}`,
       provider: 'spawn',
@@ -438,8 +442,13 @@ export class CheckpointHarness {
     this.cwd = cwd
   }
 
-  /** End one live child so its lane assignment no longer counts. */
-  endWorker(child: string): void {
+  /**
+   * End one live child and wait until its exit operation released the durable
+   * lane-root reservation: the plugin writes a settled record, then releases in an
+   * async chain, so returning with the event alone races the next start.
+   */
+  async endWorker(child: string, resumeCallId?: string): Promise<void> {
+    const callId = resumeCallId ?? this.childCalls.get(child)
     this.emitAgent('subagent/end', {
       runId: `run-${child}`,
       provider: 'spawn',
@@ -447,6 +456,31 @@ export class CheckpointHarness {
       local: true,
       stopReason: { kind: 'completed' },
     })
+    if (callId === undefined) return
+    const store = join(await laneRootStoreRoot(this.workspace), LANE_ROOTS_PATH)
+    const started = Date.now()
+    for (;;) {
+      let text = ''
+      try {
+        text = await readFile(store, 'utf8')
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+      }
+      const reservations =
+        text === ''
+          ? []
+          : ((JSON.parse(text) as { reservations?: Array<{ callId?: string; child?: string }> })
+              .reservations ?? [])
+      // Wait only for this child's own reservation: another session may hold a
+      // different root for the same handle in a shared store.
+      const waited = (entry: { callId?: string; child?: string; session?: string }): boolean =>
+        entry.session === this.session.id && (entry.callId === callId || entry.child === child)
+      if (!reservations.some(waited)) return
+      if (Date.now() - started > 60_000) {
+        throw new Error('the lane root release did not settle in time')
+      }
+      await new Promise((resolve) => setTimeout(resolve, 5))
+    }
   }
 
   /** Run the registered turn-stopping listeners. */

@@ -145,7 +145,12 @@ import { registerActiveRunsContext } from './prompt.js'
 import { issueCompletionReceipt, listReceipts } from './receipts.js'
 import { definitionsRegistry, type WorkflowsDefinitionsService } from './registry.js'
 import { cancelRun, INTERRUPTED_REASON, pendingStep, recoverRuns, resumeRun } from './resume.js'
-import { forgetRetiredRoot, rememberRetiredRoot, retiredRootOf } from './retired-roots.js'
+import {
+  forgetRetiredRoot,
+  rememberRetiredRoot,
+  retiredRootOf,
+  retiredRootOfChild,
+} from './retired-roots.js'
 import {
   concentratedClassSuffix,
   concentratedClassText,
@@ -3052,14 +3057,33 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
   /** Children that ended before their tagged call could be joined. */
   const retiredLaneChildren = new Set<string>()
   const retiredLaneRuns = new Set<string>()
-  /** The verified root each writer held when it ended, so a cold resume can be refused. */
-  const retiredLaneRoots = new Map<string, string>()
+  /** The child handle each retired run id settled under, keyed by session and run id. */
+  const retiredLaneRunHandles = new Map<string, string>()
+  /** A retired handle is remembered with the session that owned it. */
+  const retiredLaneChild = (session: string, handle: string): boolean =>
+    retiredLaneChildren.has(`${session}\u0000${handle}`)
+  const retiredLaneTokens = (session: string): Set<string> =>
+    new Set(
+      [...retiredLaneChildren]
+        .filter((key) => key.startsWith(`${session}\u0000`))
+        .map((key) => key.slice(key.indexOf('\u0000') + 1)),
+    )
+  const retiredLaneRunTokens = (session: string): Set<string> =>
+    new Set(
+      [...retiredLaneRuns]
+        .filter((key) => key.startsWith(`${session}\u0000`))
+        .map((key) => key.slice(key.indexOf('\u0000') + 1)),
+    )
+  /** A live child is addressed by its owning session and handle. */
+  const laneChildKey = (session: string, handle: string): string => `${session}\u0000${handle}`
   /** Roots a permitted cold resume reacquired, consumed by its scoped start. */
   const pendingLaneResumes = new Map<
     string,
     {
       readonly callId: string
       readonly session: string
+      /** The session whose tool call asked for the resume. */
+      readonly requestedBy: string
       readonly store?: string
       readonly root: string
     }
@@ -3079,7 +3103,7 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
     laneStartResults.delete(`${session}\u0000${pending.callId}`)
     laneStartReceipts.delete(`${session}\u0000${pending.callId}`)
     observedLaneChildren.delete(handle)
-    laneRootChildren.set(handle, {
+    laneRootChildren.set(laneChildKey(session, handle), {
       callId: pending.callId,
       session,
       ...(pending.store === undefined ? {} : { store: pending.store }),
@@ -4909,18 +4933,23 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
             }
             if (lanes.size === 0) laneAssignments.get(sessionId)?.delete(change)
           }
-          // Only a failed worker start clears a root entry: a failed message to a\n          // live resumed writer must keep its reservation until the child exits.
+          // Only a failed worker start clears a root entry: a failed message to a
+          // live resumed writer must keep its reservation until the child exits.
           if (failedPending !== undefined) {
-            for (const [handle, reserved] of [...laneRootChildren]) {
+            for (const [key, reserved] of [...laneRootChildren]) {
               if (reserved.callId === callId && reserved.session === sessionId) {
-                laneRootChildren.delete(handle)
+                laneRootChildren.delete(key)
               }
             }
           }
-          for (const [handle, resumed] of [...pendingLaneResumes]) {
-            if (resumed.callId !== callId || resumed.session !== sessionId) continue
-            pendingLaneResumes.delete(handle)
-            void releaseLaneRoot(workspace, callId, sessionId, resumed.store).catch(() => undefined)
+          for (const [key, resumed] of [...pendingLaneResumes]) {
+            // Only this sender's failed call releases its pending resume; the
+            // reservation itself is freed under the recorded owner.
+            if (resumed.callId !== callId || resumed.requestedBy !== sessionId) continue
+            pendingLaneResumes.delete(key)
+            void releaseLaneRoot(workspace, callId, resumed.session, resumed.store).catch(
+              () => undefined,
+            )
           }
           // A child that already started keeps its root until its scoped exit;
           // only a launch that never bound a child releases here.
@@ -4952,11 +4981,9 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
             const tokens = new Set(
               resultText.split(/[^A-Za-z0-9_-]+/u).filter((token) => token !== ''),
             )
-            if (
-              [...tokens].some(
-                (token) => retiredLaneChildren.has(token) || retiredLaneRuns.has(token),
-              )
-            ) {
+            const retiredHere = retiredLaneTokens(sessionId)
+            const retiredRunsHere = retiredLaneRunTokens(sessionId)
+            if ([...tokens].some((token) => retiredHere.has(token) || retiredRunsHere.has(token))) {
               const queue = pendingLaneStarts.get(sessionId) ?? []
               const left = queue.filter((entry) => entry.callId !== callId)
               if (left.length === 0) pendingLaneStarts.delete(sessionId)
@@ -4964,9 +4991,30 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
               laneStartResults.delete(key)
               laneStartReceipts.delete(key)
               if (pending.root !== undefined) {
-                void releaseLaneRoot(workspace, callId, sessionId, pending.store).catch(
-                  () => undefined,
-                )
+                // The child ended before this response: keep its settled root before
+                // the reservation goes away, or a resume would look rootless.
+                const pendingRoot = pending.root
+                void (async () => {
+                  const retiredHandle =
+                    [...retiredHere].find((handle) => tokens.has(handle)) ??
+                    [...tokens]
+                      .map((token) => retiredLaneRunHandles.get(`${sessionId}\u0000${token}`))
+                      .find((handle) => handle !== undefined)
+                  const saved =
+                    retiredHandle === undefined
+                      ? false
+                      : await rememberRetiredRoot(
+                          await laneRootStoreRoot(workspace),
+                          retiredHandle,
+                          pendingRoot,
+                          sessionId,
+                        )
+                  if (saved) {
+                    await releaseLaneRoot(workspace, callId, sessionId, pending.store).catch(
+                      () => undefined,
+                    )
+                  }
+                })().catch(() => undefined)
               }
               return
             }
@@ -4974,7 +5022,7 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
               (entry) =>
                 entry.parentSessionId === sessionId &&
                 (tokens.has(entry.handle) || tokens.has(entry.runId)) &&
-                !retiredLaneChildren.has(entry.handle),
+                !retiredLaneChild(sessionId, entry.handle),
             )
             if (direct !== undefined) {
               completeLaneStart(sessionId, pending, direct.handle, workspace)
@@ -5015,7 +5063,7 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
                 (entry) => entry.callId === callId,
               )
               if (current === undefined) return
-              if (resolved !== undefined && retiredLaneChildren.has(resolved)) {
+              if (resolved !== undefined && retiredLaneChild(sessionId, resolved)) {
                 const queue = pendingLaneStarts.get(sessionId) ?? []
                 const left = queue.filter((entry) => entry.callId !== callId)
                 if (left.length === 0) pendingLaneStarts.delete(sessionId)
@@ -5023,9 +5071,24 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
                 laneStartResults.delete(key)
                 laneStartReceipts.delete(key)
                 if (current.root !== undefined) {
-                  void releaseLaneRoot(workspace, callId, sessionId, current.store).catch(
-                    () => undefined,
-                  )
+                  // The child ended before this response: keep its settled root before
+                  // the reservation goes away, or a resume would look rootless.
+                  const retiredHandle =
+                    resolved ??
+                    [...retiredHere].find((handle) => tokens.has(handle)) ??
+                    [...tokens]
+                      .map((token) => retiredLaneRunHandles.get(`${sessionId}\u0000${token}`))
+                      .find((handle) => handle !== undefined)
+                  const storeRoot = await laneRootStoreRoot(workspace)
+                  const saved =
+                    retiredHandle === undefined
+                      ? false
+                      : await rememberRetiredRoot(storeRoot, retiredHandle, current.root, sessionId)
+                  if (saved) {
+                    await releaseLaneRoot(workspace, callId, sessionId, current.store).catch(
+                      () => undefined,
+                    )
+                  }
                 }
                 return
               }
@@ -5034,9 +5097,28 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
                 if (
                   observed !== undefined &&
                   observed.parentSessionId === sessionId &&
-                  !retiredLaneChildren.has(observed.handle)
+                  !retiredLaneChild(sessionId, observed.handle)
                 ) {
                   completeLaneStart(sessionId, current, observed.handle, workspace)
+                } else if (
+                  observed !== undefined &&
+                  retiredLaneChild(sessionId, observed.handle) &&
+                  current.root !== undefined
+                ) {
+                  // The child ended before this response: keep its settled root before
+                  // the reservation goes away, or a resume would look rootless.
+                  const storeRoot = await laneRootStoreRoot(workspace)
+                  const saved = await rememberRetiredRoot(
+                    storeRoot,
+                    observed.handle,
+                    current.root,
+                    sessionId,
+                  )
+                  if (saved) {
+                    await releaseLaneRoot(workspace, callId, sessionId, current.store).catch(
+                      () => undefined,
+                    )
+                  }
                 } else {
                   laneStartReceipts.set(key, resolved)
                 }
@@ -5046,7 +5128,7 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
                 (entry) =>
                   entry.parentSessionId === sessionId &&
                   (tokens.has(entry.handle) || tokens.has(entry.runId)) &&
-                  !retiredLaneChildren.has(entry.handle),
+                  !retiredLaneChild(sessionId, entry.handle),
               )
               if (observed !== undefined) {
                 completeLaneStart(sessionId, current, observed.handle, workspace)
@@ -5289,20 +5371,23 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
             if (parent !== session) return
             const runId = String((info as { runId?: unknown }).runId ?? '')
             const handle = String(info.id)
-            const resumed = pendingLaneResumes.get(handle)
+            const resumed = pendingLaneResumes.get(`${session}\u0000${handle}`)
             if (resumed !== undefined) {
-              pendingLaneResumes.delete(handle)
-              laneRootChildren.set(handle, {
+              pendingLaneResumes.delete(`${session}\u0000${handle}`)
+              laneRootChildren.set(laneChildKey(session, handle), {
                 callId: resumed.callId,
                 session: resumed.session,
                 ...(resumed.store === undefined ? {} : { store: resumed.store }),
                 root: resumed.root,
               })
-              retiredLaneRoots.delete(handle)
               const resumedWorkspace = workspaceFor(services, agent.session)
               if (resumedWorkspace !== undefined) {
                 void (async () => {
-                  await forgetRetiredRoot(await laneRootStoreRoot(resumedWorkspace), handle)
+                  await forgetRetiredRoot(
+                    await laneRootStoreRoot(resumedWorkspace),
+                    handle,
+                    String(agent.session.id),
+                  )
                 })().catch(() => undefined)
               }
               if (resumedWorkspace !== undefined) {
@@ -5316,7 +5401,7 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
               }
               return
             }
-            if (retiredLaneChildren.has(handle)) return
+            if (retiredLaneChild(session, handle)) return
             const queue = pendingLaneStarts.get(session) ?? []
             // Older hosts and tests still carry the call id as the run id.
             const byCall = queue.find(
@@ -5352,20 +5437,22 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
             const handle = String(info.id)
             // A writer's root survives its exit: a cold resume may not reopen a
             // root another live writer now holds.
-            const reserved = laneRootChildren.get(handle)
-            if (reserved !== undefined) laneRootChildren.delete(handle)
+            const reserved = laneRootChildren.get(laneChildKey(session, handle))
+            if (reserved !== undefined) laneRootChildren.delete(laneChildKey(session, handle))
             if (workspace !== undefined) {
               // A host reload empties the in-memory map: recover the root and the
               // reservation from the durable store so exit still releases it.
               void (async () => {
-                const durableRoot = reserved?.root ?? (await laneRootOfChild(workspace, handle))
+                const durableRoot =
+                  reserved?.root ??
+                  (await laneRootOfChild(workspace, handle, String(agent.session.id)))
                 let saved = durableRoot === undefined
                 if (durableRoot !== undefined) {
-                  retiredLaneRoots.set(handle, durableRoot)
                   saved = await rememberRetiredRoot(
                     await laneRootStoreRoot(workspace),
                     handle,
                     durableRoot,
+                    String(agent.session.id),
                   )
                 }
                 // Release once, by the exiting run's call id. A child-scoped
@@ -5383,8 +5470,11 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
                 }
               })().catch(() => undefined)
             }
-            retiredLaneChildren.add(handle)
-            if (String(info.runId) !== '') retiredLaneRuns.add(String(info.runId))
+            retiredLaneChildren.add(`${session}\u0000${handle}`)
+            if (String(info.runId) !== '') {
+              retiredLaneRuns.add(`${session}\u0000${String(info.runId)}`)
+              retiredLaneRunHandles.set(`${session}\u0000${String(info.runId)}`, handle)
+            }
             observedLaneChildren.delete(handle)
             for (const pending of [...(pendingLaneStarts.get(session) ?? [])]) {
               const key = `${session}\u0000${pending.callId}`
@@ -9637,14 +9727,34 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
             }
           }
           const guardWorkspace = workspaceFor(services, agent.session)
-          if (target !== undefined && laneRootChildren.has(target)) return await next()
-          const remembered = target === undefined ? undefined : retiredLaneRoots.get(target)
-          let root = remembered
+          const senderSession = String(agent.session.id)
+          if (target !== undefined && laneRootChildren.has(laneChildKey(senderSession, target))) {
+            return await next()
+          }
+          let root: string | undefined
           let unreadable = false
-          if (root === undefined && target !== undefined && guardWorkspace !== undefined) {
-            const lookup = await retiredRootOf(await laneRootStoreRoot(guardWorkspace), target)
-            if (lookup.status === 'root') root = lookup.root
-            else if (lookup.status === 'unreadable') unreadable = true
+          // The durable record is the authority: this session's own record first, then
+          // the sender's active reservation, and only then another session's record
+          // for the same handle (ambiguous or unreadable records refuse the resume).
+          let guardSession = String(agent.session.id)
+          if (target !== undefined && guardWorkspace !== undefined) {
+            const storeRoot = await laneRootStoreRoot(guardWorkspace)
+            const own = await retiredRootOf(storeRoot, target, guardSession)
+            if (own.status === 'root') {
+              root = own.root
+            } else if (own.status === 'unreadable') {
+              unreadable = true
+            } else if ((await laneRootOfChild(storeRoot, target, guardSession)) !== undefined) {
+              return await next()
+            } else {
+              const lookup = await retiredRootOfChild(storeRoot, target)
+              if (lookup.status === 'record') {
+                root = lookup.root
+                guardSession = lookup.session
+              } else if (lookup.status === 'unreadable' || lookup.status === 'ambiguous') {
+                unreadable = true
+              }
+            }
           }
           if (unreadable) {
             return {
@@ -9659,13 +9769,14 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
             root === undefined &&
             target !== undefined &&
             guardWorkspace !== undefined &&
-            (await laneRootOfChild(guardWorkspace, target)) !== undefined
+            (await laneRootOfChild(guardWorkspace, target, guardSession)) !== undefined
           ) {
             return await next()
           }
           if (root !== undefined) {
             const held = [...laneRootChildren].some(
-              ([handle, entry]) => handle !== target && entry.root === root,
+              ([key, entry]) =>
+                key !== laneChildKey(guardSession, String(target)) && entry.root === root,
             )
             if (held) {
               return {
@@ -9679,7 +9790,7 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
             const resumeWorkspace = workspaceFor(services, agent.session)
             if (resumeWorkspace !== undefined) {
               const callId = String(exec.callId)
-              const sessionId = String(agent.session.id)
+              const sessionId = guardSession
               try {
                 const reserved = await reserveLaneRootWhenFree(
                   resumeWorkspace,
@@ -9692,9 +9803,10 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
                     reason: `lane root guard: the resumed writer's worktree root ${reserved.reason}; nothing was sent.`,
                   }
                 }
-                pendingLaneResumes.set(target as string, {
+                pendingLaneResumes.set(`${sessionId}\u0000${target as string}`, {
                   callId,
                   session: sessionId,
+                  requestedBy: senderSession,
                   root,
                   ...(reserved.store === undefined ? {} : { store: reserved.store }),
                 })

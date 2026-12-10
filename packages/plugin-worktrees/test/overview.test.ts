@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process'
 import { realpathSync } from 'node:fs'
-import { mkdir, mkdtemp, rename, rm, writeFile } from 'node:fs/promises'
+import { cp, mkdir, mkdtemp, rename, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
@@ -46,14 +46,34 @@ function git(cwd: string, args: readonly string[]): string {
   })
 }
 
+let template: Promise<string> | undefined
+
+/** Build the committed fixture once; every case copies it instead of reinitializing git. */
+function templateRepo(): Promise<string> {
+  template ??= (async () => {
+    const parent = await mkdtemp(join(tmpdir(), 'worktrees-overview-template-'))
+    temporary.push(parent)
+    const root = join(parent, 'repo')
+    await mkdir(root, { recursive: true })
+    git(root, ['init', '-q', '-b', 'main'])
+    git(root, ['config', 'user.email', 'test@example.invalid'])
+    git(root, ['config', 'user.name', 'overview test'])
+    await writeFile(join(root, 'README.md'), '# fixture\n', 'utf8')
+    git(root, ['add', '.'])
+    git(root, ['commit', '-qm', 'fixture'])
+    return root
+  })().catch((error: unknown) => {
+    // A transient setup failure must not poison the retry and every later case.
+    template = undefined
+    throw error
+  })
+  return template
+}
+
 async function initRepo(root: string): Promise<void> {
   await mkdir(root, { recursive: true })
-  git(root, ['init', '-q', '-b', 'main'])
-  git(root, ['config', 'user.email', 'test@example.invalid'])
-  git(root, ['config', 'user.name', 'overview test'])
-  await writeFile(join(root, 'README.md'), '# fixture\n', 'utf8')
-  git(root, ['add', '.'])
-  git(root, ['commit', '-qm', 'fixture'])
+  // The template holds no linked worktrees: every case creates its own under its copy.
+  await cp(await templateRepo(), root, { recursive: true, preserveTimestamps: true })
 }
 
 interface Fixture {

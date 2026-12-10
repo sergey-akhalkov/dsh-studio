@@ -1,7 +1,9 @@
-import { cp, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
+import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { LANE_ROOTS_PATH, laneRootStoreRoot } from '../src/host/lane-roots.ts'
 import { CheckpointHarness, type CheckpointHarnessOptions } from './checkpoint-harness.js'
 import { noticeText } from './harness.js'
 
@@ -173,7 +175,9 @@ describe('one lead lane', () => {
 })
 
 describe('cold resume', () => {
-  it('reacquires the root when the resume happens before a second writer starts', async () => {
+  it('reacquires the root when the resume happens before a second writer starts', {
+    timeout: 120_000,
+  }, async () => {
     let firstChild = ''
     const harness = await create({
       availableTools: ['subagent'],
@@ -189,7 +193,7 @@ describe('cold resume', () => {
       cwd: '../wt-shared',
     })
     firstChild = first.child
-    harness.endWorker(first.child)
+    await harness.endWorker(first.child)
     const resumed = await harness.preExecute('send_message', {
       agent: 'worker-a',
       message: 'continue',
@@ -205,7 +209,9 @@ describe('cold resume', () => {
 })
 
 describe('cold resume after a second writer', () => {
-  it('denies a cold resume into a root another live writer holds', async () => {
+  it('denies a cold resume into a root another live writer holds', {
+    timeout: 120_000,
+  }, async () => {
     let firstChild = ''
     const harness = await create({
       availableTools: ['subagent'],
@@ -222,7 +228,7 @@ describe('cold resume after a second writer', () => {
     })
     expect((first.decision as { kind?: string }).kind).toBe('continue')
     firstChild = first.child
-    harness.endWorker(first.child)
+    await harness.endWorker(first.child)
     const second = await harness.workerStart('subagent', {
       description: `checkpoint-lane: ${id}/two. Take lane two.`,
       cwd: '../wt-shared',
@@ -237,6 +243,311 @@ describe('cold resume after a second writer', () => {
   })
 })
 
+describe('resume entries across sessions', () => {
+  it("keeps each session's pending resume when two sessions share one child handle", {
+    timeout: 120_000,
+  }, async () => {
+    const prepare = async (name: string): Promise<CheckpointHarness> => {
+      const harness = await create({
+        availableTools: ['subagent'],
+        sessionId: name,
+        resolveName: (resolved: string) => (resolved === 'worker-a' ? 'child-shared' : undefined),
+      })
+      harness.turnStart()
+      await harness.checkpoint(
+        plan([lane('one', 'lane-one', ['src/a.ts']), lane('two', 'lane-two', ['src/b.ts'])]),
+      )
+      const id = String((await harness.readRecord()).checkpoint)
+      const started = await harness.workerStart(
+        'subagent',
+        { description: `checkpoint-lane: ${id}/one. Take lane one.`, cwd: '../wt-shared' },
+        { child: 'child-shared' },
+      )
+      expect((started.decision as { kind?: string }).kind).toBe('continue')
+      await harness.endWorker('child-shared')
+      const resumed = await harness.preExecute(
+        'send_message',
+        { agent: 'worker-a', message: 'continue' },
+        `resume-${name}`,
+      )
+      expect((resumed as { kind?: string }).kind).toBe('continue')
+      return harness
+    }
+    const reservations = async (harness: CheckpointHarness): Promise<unknown[]> => {
+      const file = join(await laneRootStoreRoot(harness.workspace), LANE_ROOTS_PATH)
+      try {
+        const parsed = JSON.parse(await readFile(file, 'utf8')) as { reservations?: unknown[] }
+        return parsed.reservations ?? []
+      } catch {
+        return []
+      }
+    }
+    const resumeStart = (harness: CheckpointHarness, runId: string): void => {
+      // The resumed child's start consumes the pending resume; a fresh start would
+      // be denied by design while the reacquired root is still held.
+      harness.emitAgent('subagent/start', {
+        runId,
+        provider: 'spawn',
+        id: 'child-shared',
+        local: true,
+        parentSessionId: harness.session.id,
+      })
+    }
+
+    // Both sessions prepare the same child handle before either start arrives; the
+    // second prepare must not replace the first session's pending resume.
+    const a = await prepare('session-resume-a')
+    const b = await prepare('session-resume-b')
+    expect(await reservations(a)).toHaveLength(1)
+    expect(await reservations(b)).toHaveLength(1)
+
+    resumeStart(a, 'run-resume-a')
+    await a.endWorker('child-shared', 'resume-session-resume-a')
+    expect(await reservations(a)).toEqual([])
+    // Consuming A's entry left B's own pending resume intact.
+    expect(await reservations(b)).toHaveLength(1)
+
+    resumeStart(b, 'run-resume-b')
+    await b.endWorker('child-shared', 'resume-session-resume-b')
+    expect(await reservations(b)).toEqual([])
+  })
+})
+
+describe('retired roots across sessions', () => {
+  it("keeps each session's settled root when two sessions share a store", {
+    timeout: 120_000,
+  }, async () => {
+    // Both sessions run against one checkout, so they share the durable store.
+    const parent = await mkdtemp(join(tmpdir(), 'dsh-goal-shared-'))
+    cleanups.push(async () => {
+      await rm(parent, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 })
+    })
+    const workspace = join(parent, 'repo')
+    await cp(await templateWorkspace(), workspace, {
+      recursive: true,
+      preserveTimestamps: true,
+    })
+    const options = {
+      availableTools: ['subagent'] as const,
+      resolveName: (name: string) => (name === 'worker-a' ? 'child-shared' : undefined),
+    }
+    const start = async (name: string, cwd: string): Promise<CheckpointHarness> => {
+      const { harness } = await CheckpointHarness.create({ ...options, workspace, sessionId: name })
+      harness.turnStart()
+      await harness.checkpoint(
+        plan([lane('one', 'lane-one', ['src/a.ts']), lane('two', 'lane-two', ['src/b.ts'])]),
+      )
+      const id = String((await harness.readRecord()).checkpoint)
+      const started = await harness.workerStart(
+        'subagent',
+        { description: `checkpoint-lane: ${id}/one. Take lane one.`, cwd },
+        { child: 'child-shared' },
+      )
+      expect((started.decision as { kind?: string }).kind).toBe('continue')
+      return harness
+    }
+    const settled = async (name: string): Promise<string | undefined> => {
+      const store = join(
+        await laneRootStoreRoot(workspace),
+        '.dsh',
+        'workflows',
+        'retired-lane-roots',
+      )
+      const digest = createHash('sha256')
+        .update(`${name}\u0000child-shared`)
+        .digest('hex')
+        .slice(0, 32)
+      try {
+        const parsed = JSON.parse(await readFile(join(store, `${digest}.json`), 'utf8')) as {
+          root?: string
+        }
+        return parsed.root
+      } catch {
+        return undefined
+      }
+    }
+    const waitForRoot = async (name: string, suffix: string): Promise<void> => {
+      const deadline = Date.now() + 30_000
+      for (;;) {
+        const root = await settled(name)
+        if (root !== undefined) {
+          expect(root.toLowerCase()).toContain(suffix)
+          return
+        }
+        if (Date.now() > deadline) throw new Error(`no settled root for ${name}`)
+        await new Promise((resolve) => setTimeout(resolve, 10))
+      }
+    }
+
+    const waitForLive = async (name: string): Promise<void> => {
+      const file = join(await laneRootStoreRoot(workspace), LANE_ROOTS_PATH)
+      const deadline = Date.now() + 30_000
+      for (;;) {
+        const state = JSON.parse(await readFile(file, 'utf8')) as {
+          reservations?: Array<{ session?: string; child?: string }>
+        }
+        if (
+          state.reservations?.some((entry) => entry.session === name && entry.child !== undefined)
+        )
+          return
+        if (Date.now() > deadline) throw new Error(`no live reservation for ${name}`)
+        await new Promise((resolve) => setTimeout(resolve, 10))
+      }
+    }
+
+    const a = await start('session-shared-a', '../wt-a')
+    const b = await start('session-shared-b', '../wt-b')
+    // The durable entry must name its child before an exit can release it by child.
+    await waitForLive('session-shared-a')
+    await waitForLive('session-shared-b')
+
+    // A fresh handler for B (no in-memory maps) settles B from the shared store: it
+    // must record B's own root and release only B's reservation.
+    const { harness: restarted } = await CheckpointHarness.create({
+      ...options,
+      workspace,
+      sessionId: 'session-shared-b',
+    })
+    restarted.emitAgent('subagent/end', {
+      runId: 'run-restarted-b',
+      provider: 'spawn',
+      id: 'child-shared',
+      local: true,
+      stopReason: { kind: 'completed' },
+    })
+    await waitForRoot('session-shared-b', 'wt-b')
+
+    // The settled record lands before the release transaction; wait for the release.
+    const storeFile = join(await laneRootStoreRoot(workspace), LANE_ROOTS_PATH)
+    const read = async (): Promise<Array<{ session?: string; root?: string }>> => {
+      const state = JSON.parse(await readFile(storeFile, 'utf8')) as {
+        reservations?: Array<{ session?: string; root?: string }>
+      }
+      return state.reservations ?? []
+    }
+    const deadline = Date.now() + 30_000
+    while ((await read()).some((entry) => entry.session === 'session-shared-b')) {
+      if (Date.now() > deadline) throw new Error('the restarted exit did not release B')
+      await new Promise((resolve) => setTimeout(resolve, 10))
+    }
+    const reservations = await read()
+    expect(reservations.some((entry) => entry.session === 'session-shared-a')).toBe(true)
+    expect(reservations.some((entry) => entry.session === 'session-shared-b')).toBe(false)
+    // A's own exit settles A under its own session key.
+    await a.endWorker('child-shared')
+    await waitForRoot('session-shared-a', 'wt-a')
+    await b.endWorker('child-shared')
+  })
+})
+
+describe('neighbour agent on a settled writer root', () => {
+  it("denies a neighbour's message when the settled root is held", {
+    timeout: 120_000,
+  }, async () => {
+    const parent = await mkdtemp(join(tmpdir(), 'dsh-goal-neighbour-'))
+    cleanups.push(async () => {
+      await rm(parent, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 })
+    })
+    const workspace = join(parent, 'repo')
+    await cp(await templateWorkspace(), workspace, { recursive: true, preserveTimestamps: true })
+    const options = {
+      availableTools: ['subagent'] as const,
+      resolveName: (name: string) => (name === 'worker-a' ? 'child-shared' : undefined),
+    }
+    const start = async (sessionId: string, root: string): Promise<CheckpointHarness> => {
+      const { harness } = await CheckpointHarness.create({ ...options, workspace, sessionId })
+      harness.turnStart()
+      await harness.checkpoint(
+        plan([lane('one', 'lane-one', ['src/a.ts']), lane('two', 'lane-two', ['src/b.ts'])]),
+      )
+      const id = String((await harness.readRecord()).checkpoint)
+      const started = await harness.workerStart(
+        'subagent',
+        { description: `checkpoint-lane: ${id}/one. Take lane one.`, cwd: root },
+        { child: 'child-shared' },
+      )
+      expect((started.decision as { kind?: string }).kind).toBe('continue')
+      return harness
+    }
+
+    // The owner settles in wt-a; a holder takes the same root afterwards.
+    const owner = await start('session-owner', '../wt-a')
+    await owner.endWorker('child-shared')
+    const holder = await start('session-holder', '../wt-a')
+
+    // A third session of the tree sends to the settled child: the parent's session
+    // differs from the sender's, so only the durable record names the owner.
+    const neighbour = await CheckpointHarness.create({
+      ...options,
+      workspace,
+      sessionId: 'session-neighbour',
+    })
+    neighbour.harness.turnStart()
+    const sent = await neighbour.harness.preExecute('send_message', {
+      agent: 'worker-a',
+      message: 'resume',
+    })
+    expect((sent as { kind?: string }).kind).toBe('deny')
+    expect(String((sent as { reason?: string }).reason)).toContain('worktree root')
+    await holder.endWorker('child-shared')
+  })
+})
+describe('parent resume with a shared child handle', () => {
+  it("resumes the parent's own record when another session settled the same handle", {
+    timeout: 120_000,
+  }, async () => {
+    const parent = await mkdtemp(join(tmpdir(), 'dsh-goal-own-record-'))
+    cleanups.push(async () => {
+      await rm(parent, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 })
+    })
+    const workspace = join(parent, 'repo')
+    await cp(await templateWorkspace(), workspace, { recursive: true, preserveTimestamps: true })
+    const options = {
+      availableTools: ['subagent'] as const,
+      resolveName: (name: string) => (name === 'worker-a' ? 'child-shared' : undefined),
+    }
+    const settle = async (sessionId: string, root: string): Promise<void> => {
+      const { harness } = await CheckpointHarness.create({ ...options, workspace, sessionId })
+      harness.turnStart()
+      await harness.checkpoint(
+        plan([lane('one', 'lane-one', ['src/a.ts']), lane('two', 'lane-two', ['src/b.ts'])]),
+      )
+      const id = String((await harness.readRecord()).checkpoint)
+      const started = await harness.workerStart(
+        'subagent',
+        { description: `checkpoint-lane: ${id}/one. Take lane one.`, cwd: root },
+        { child: 'child-shared' },
+      )
+      expect((started.decision as { kind?: string }).kind).toBe('continue')
+      await harness.endWorker('child-shared')
+    }
+    await settle('session-own-a', '../wt-a')
+    await settle('session-own-b', '../wt-b')
+
+    // A cold parent resumes its own child: with two records for the handle, the
+    // owner's record wins over the child-wide lookup.
+    const { harness } = await CheckpointHarness.create({
+      ...options,
+      workspace,
+      sessionId: 'session-own-a',
+    })
+    harness.turnStart()
+    const resumed = await harness.preExecute('send_message', {
+      agent: 'worker-a',
+      message: 'continue',
+    })
+    expect((resumed as { kind?: string }).kind).toBe('continue')
+    const storeFile = join(await laneRootStoreRoot(workspace), LANE_ROOTS_PATH)
+    const state = JSON.parse(await readFile(storeFile, 'utf8')) as {
+      reservations?: Array<{ session?: string; root?: string }>
+    }
+    expect(
+      state.reservations?.some(
+        (entry) => entry.session === 'session-own-a' && entry.root?.toLowerCase().includes('wt-a'),
+      ),
+    ).toBe(true)
+  })
+})
 describe('resource serial groups and path overlap', () => {
   it('treats two non-lead lanes on the same resource as a serial group', async () => {
     const harness = await create({ availableTools: ['subagent'] })
@@ -394,7 +705,7 @@ describe('live handle and fingerprint', () => {
 
 - [ ] 1.1 Engine task
 `
-  it('does not assign after its worker exited', async () => {
+  it('does not assign after its worker exited', { timeout: 120_000 }, async () => {
     const harness = await create({ availableTools: ['subagent'] })
     await writePlan(harness, 'demo', PLAN)
     harness.turnStart()
@@ -408,7 +719,7 @@ describe('live handle and fingerprint', () => {
     await harness.turnStopping()
     // The live start covers its lane before the exit.
     expect(harness.steers).toHaveLength(0)
-    harness.endWorker(started.child)
+    await harness.endWorker(started.child)
     await harness.turnStopping()
     expect(harness.steers).toHaveLength(1)
   })
@@ -553,7 +864,7 @@ describe('lane mode and the worktree root', () => {
     expect(workerText(harness)).toContain('Unassigned lane')
   })
 
-  it('releases the root on exit and on failure', async () => {
+  it('releases the root on exit and on failure', { timeout: 120_000 }, async () => {
     const harness = await create({ availableTools: ['subagent'] })
     harness.turnStart()
     await harness.checkpoint(
@@ -565,7 +876,7 @@ describe('lane mode and the worktree root', () => {
       cwd: '../wt-shared',
     })
     expect((first.decision as { kind?: string }).kind).toBe('continue')
-    harness.endWorker(first.child)
+    await harness.endWorker(first.child)
     const second = await harness.workerStart('subagent', {
       description: `checkpoint-lane: ${id}/two. Take lane two.`,
       cwd: '../wt-shared',
@@ -900,7 +1211,7 @@ describe('review-round lifecycle regressions', () => {
     expect(workerText(harness)).toContain('Unassigned lane positions: 1')
   })
 
-  it('releases a replaced worker root when that child exits', async () => {
+  it('releases a replaced worker root when that child exits', { timeout: 120_000 }, async () => {
     const harness = await create({ availableTools: ['subagent'] })
     await writePlan(harness, 'demo', '# Tasks\n\n## 1. Engine (owns `src/**`)\n\n- [ ] 1.1 Work\n')
     harness.turnStart()
@@ -913,7 +1224,7 @@ describe('review-round lifecycle regressions', () => {
       description: 'lane-tag: demo#1. Take lane one.',
       cwd: '../wt-second',
     })
-    harness.endWorker(first.child)
+    await harness.endWorker(first.child)
     const retry = await harness.workerStart('subagent', {
       description: 'lane-tag: demo#1. Take lane one.',
       cwd: '../wt-first',
@@ -992,7 +1303,7 @@ describe('review-round lifecycle regressions', () => {
   })
 })
 
-it('binds a start whose provider run id is an independent UUID', async () => {
+it('binds a start whose provider run id is an independent UUID', { timeout: 120_000 }, async () => {
   const harness = await create({ availableTools: ['subagent'] })
   harness.turnStart()
   await harness.checkpoint(
@@ -1031,7 +1342,7 @@ it('binds a start whose provider run id is an independent UUID', async () => {
   remedy(harness)
   await harness.turnStopping()
   expect(harness.steers).toHaveLength(0)
-  harness.endWorker('child-b')
+  await harness.endWorker('child-b')
   await harness.turnStopping()
   expect(workerText(harness)).toContain('Unassigned lane positions: 2')
 })
@@ -1152,7 +1463,9 @@ it('never binds a receipt to a foreign parent child', async () => {
   expect(workerText(harness)).toContain('Unassigned lane positions: 1')
 })
 
-it('does not resurrect a worker whose result arrives after its exit', async () => {
+it('does not resurrect a worker whose result arrives after its exit', {
+  timeout: 120_000,
+}, async () => {
   const harness = await create({ availableTools: ['subagent'] })
   harness.turnStart()
   await harness.checkpoint(plan([lane('docs', 'lane-docs', ['docs'], { mode: 'read' })]))
@@ -1171,7 +1484,7 @@ it('does not resurrect a worker whose result arrives after its exit', async () =
     provider: 'spawn',
     local: true,
   })
-  harness.endWorker('child-late')
+  await harness.endWorker('child-late')
   harness.toolOutcome('subagent', 'call-late', { text: 'started child-late' })
   remedy(harness)
   await harness.turnStopping()

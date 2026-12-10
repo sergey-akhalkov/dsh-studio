@@ -1,4 +1,18 @@
-/** What the durable store knows about one settled child. */
+/** A settled record located by child handle across every session in the store. */
+export type RetiredRootOwner = {
+    readonly status: 'record';
+    readonly session: string;
+    readonly root: string;
+} | {
+    readonly status: 'missing';
+    readonly root?: undefined;
+} | {
+    readonly status: 'unreadable';
+} | {
+    readonly status: 'ambiguous';
+};
+/** The owner and root a settled child's record names, whatever session asks. */
+export declare function retiredRootOfChild(workspace: string, child: string): Promise<RetiredRootOwner>;
 export type RetiredRootLookup = {
     readonly status: 'root';
     readonly root: string;
@@ -8,8 +22,8 @@ export type RetiredRootLookup = {
     readonly status: 'unreadable';
 };
 /** The root a settled child held, from the durable store. */
-export declare function retiredRootOf(workspace: string, child: string): Promise<RetiredRootLookup>;
+export declare function retiredRootOf(workspace: string, child: string, session: string): Promise<RetiredRootLookup>;
 /** Record that a child settled in a checkout; false means the record is missing. */
-export declare function rememberRetiredRoot(workspace: string, child: string, root: string): Promise<boolean>;
+export declare function rememberRetiredRoot(workspace: string, child: string, root: string, session: string): Promise<boolean>;
 /** A resumed child holds its root again: its settled entry is stale. */
-export declare function forgetRetiredRoot(workspace: string, child: string): Promise<void>;
+export declare function forgetRetiredRoot(workspace: string, child: string, session: string): Promise<void>;

@@ -493,7 +493,7 @@ export async function laneRootStoreRoot(workspace: string): Promise<string> {
 }
 
 /** The verified root a child holds in the durable store, if any. */
-export async function laneRootOfChild(
+/** The verified linked-worktree root a live child holds, if any. */ export async function laneRootOfChild(
   workspace: string,
   child: string,
   session?: string,

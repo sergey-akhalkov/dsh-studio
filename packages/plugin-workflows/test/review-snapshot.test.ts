@@ -1,8 +1,18 @@
 import { execFileSync } from 'node:child_process'
-import { mkdir, mkdtemp, readdir, readFile, rm, symlink, utimes, writeFile } from 'node:fs/promises'
+import {
+  cp,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  symlink,
+  utimes,
+  writeFile,
+} from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterAll, afterEach, describe, expect, it } from 'vitest'
 import { specDigest } from '../src/host/evidence.ts'
 import { defaultGit, type GitRunner, ignoredForDigest } from '../src/host/git.ts'
 import {
@@ -29,13 +39,40 @@ afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup()
 })
 
+/** Template roots outlive every case; the per-case cleanup must not remove them. */
+const templateRoots: string[] = []
+let template: Promise<string> | undefined
+
+afterAll(async () => {
+  for (const dir of templateRoots.splice(0)) {
+    await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }).catch(
+      () => undefined,
+    )
+  }
+})
+
+/** Build one configured repository without commits; every case copies it. */
+function templateRepository(): Promise<string> {
+  template ??= (async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'workflows-snapshot-template-'))
+    templateRoots.push(dir)
+    execFileSync('git', ['init', '-q'], { cwd: dir })
+    execFileSync('git', ['config', 'core.autocrlf', 'false'], { cwd: dir })
+    execFileSync('git', ['config', 'user.name', 'snapshot-test'], { cwd: dir })
+    execFileSync('git', ['config', 'user.email', 'snapshot@example.test'], { cwd: dir })
+    return dir
+  })().catch((error: unknown) => {
+    // A transient setup failure must not poison every later case.
+    template = undefined
+    throw error
+  })
+  return template
+}
+
 async function repository(): Promise<string> {
   const dir = await mkdtemp(join(tmpdir(), 'workflows-snapshot-'))
   cleanups.push(() => rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }))
-  execFileSync('git', ['init', '-q'], { cwd: dir })
-  execFileSync('git', ['config', 'core.autocrlf', 'false'], { cwd: dir })
-  execFileSync('git', ['config', 'user.name', 'snapshot-test'], { cwd: dir })
-  execFileSync('git', ['config', 'user.email', 'snapshot@example.test'], { cwd: dir })
+  await cp(await templateRepository(), dir, { recursive: true, preserveTimestamps: true })
   return dir
 }
 
@@ -1463,17 +1500,38 @@ describe('snapshot lifecycle', () => {
 })
 
 describe('reviewed input signature', () => {
+  /** The committed signature tree once; every case copies it. */
+  let signatureTemplate: Promise<string> | undefined
+  const signatureBase = (): Promise<string> => {
+    signatureTemplate ??= (async () => {
+      const dir = await mkdtemp(join(tmpdir(), 'workflows-snapshot-signature-'))
+      templateRoots.push(dir)
+      execFileSync('git', ['init', '-q'], { cwd: dir })
+      execFileSync('git', ['config', 'core.autocrlf', 'false'], { cwd: dir })
+      execFileSync('git', ['config', 'user.name', 'snapshot-test'], { cwd: dir })
+      execFileSync('git', ['config', 'user.email', 'snapshot@example.test'], { cwd: dir })
+      await writeFile(join(dir, '.gitignore'), '.dsh/\n')
+      const changeDir = join(dir, 'openspec', 'changes', 'change-a')
+      await mkdir(changeDir, { recursive: true })
+      await writeFile(join(changeDir, 'tasks.md'), '- [x] 1.1 Task\n')
+      await mkdir(join(dir, 'src'), { recursive: true })
+      await writeFile(join(dir, 'src', 'engine.ts'), 'export const value = 1\n')
+      git(dir, ['add', '-A'])
+      git(dir, ['commit', '-qm', 'base'])
+      return dir
+    })().catch((error: unknown) => {
+      // A transient setup failure must not poison every later case.
+      signatureTemplate = undefined
+      throw error
+    })
+    return signatureTemplate
+  }
+
   async function signatureFixture(): Promise<{ dir: string; changeDir: string }> {
-    const dir = await repository()
-    await writeFile(join(dir, '.gitignore'), '.dsh/\n')
-    const changeDir = join(dir, 'openspec', 'changes', 'change-a')
-    await mkdir(changeDir, { recursive: true })
-    await writeFile(join(changeDir, 'tasks.md'), '- [x] 1.1 Task\n')
-    await mkdir(join(dir, 'src'), { recursive: true })
-    await writeFile(join(dir, 'src', 'engine.ts'), 'export const value = 1\n')
-    git(dir, ['add', '-A'])
-    git(dir, ['commit', '-qm', 'base'])
-    return { dir, changeDir }
+    const dir = await mkdtemp(join(tmpdir(), 'workflows-snapshot-'))
+    cleanups.push(() => rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }))
+    await cp(await signatureBase(), dir, { recursive: true, preserveTimestamps: true })
+    return { dir, changeDir: join(dir, 'openspec', 'changes', 'change-a') }
   }
 
   it('tracks the complete reviewed input set and excludes engine output', async () => {

@@ -27,7 +27,7 @@ after 625 seconds when `serveFixtures` returned `http://127.0.0.1:/archives/a.tg
 
 **Non-Goals:**
 
-- Changing product behavior, OpenSpec capabilities, dependencies, test discovery, or the DSH matrix.
+- Changing product behavior beyond the cross-session resume guard the timing failure exposes, OpenSpec`n  capabilities, dependencies, test discovery, or the DSH matrix.
 - Tuning Defender, changing Git precedence on `PATH`, or enforcing one gate at a time. These are
   owner-controlled machine choices.
 
@@ -38,7 +38,11 @@ after 625 seconds when `serveFixtures` returned `http://127.0.0.1:/archives/a.tg
    startup and admission completion observable in the test fixture, and exercise the capacity
    boundary with the smallest run set that proves it. Preserve the assertions for ordinary-run
    suppression and review admission. Reproduce failures with other files in the same Vitest pool.
-   Keep the global timeouts and retry setting. Use zero retries for focused stability checks.
+   Keep the global timeouts and retry setting. Use zero retries for focused stability checks. The
+   checkpoint fixture also keeps production honest: the resume map in the goal-continuity handler is
+   module-wide while a start belongs to one session, so it is keyed by session and child handle and a
+   start reads and removes only its own session's entry; two sessions that use the same child handle
+   therefore keep their own reacquired root.
 
 2. **Copy the repository before linking worktrees.** Start with `routes.test.ts`. Its `initRepo`
    creates the same committed tree as the existing branch-specific template in `git.test.ts`.
@@ -70,6 +74,26 @@ after 625 seconds when `serveFixtures` returned `http://127.0.0.1:/archives/a.tg
    File existence currently races the write. Atomic publication also prevents a partial but
    numerically valid port from being accepted.
 
+## Risk posture
+
+The goal-continuity start and exit handlers run in one process for every session that shares it, so
+the only cross-session state is the pending-resume map, the settled-root records, and the durable
+lane-root store. Losing a session's pending resume is a P1: the reservation stays blocked in the store,
+and a later start of that session does not reclaim it because the start only consumes a pending resume
+entry. The operator clears the stale entry in `<git-common-dir>/.dsh/lane-roots.json` after checking
+that its `callId` belongs to the settled session and that no live child names that root; no code path
+hands the root to another session. A record written before this change names no session, so a scoped
+read treats it as unreadable and refuses the resume instead of trusting an unknown owner. The supported identity is the runtime's: session ids and tool call ids are unique, and a child handle
+names one child within its parent session. The harness deliberately duplicates a handle and a call id
+across sessions to stress the store, so the remaining duplicate-identity interleavings are recorded as
+hardening (P1), not as P0: every store lookup keys the known pair, and a cache hit is no longer
+authoritative (the handle-keyed settled-root cache is gone). A failed tool call only releases a
+reservation it created: a resume's pending entry is matched by sender and call id, and the root is
+freed under the recorded owner. Handing one session's root to another session is a P0 and
+must be reproduced before it blocks a round. This change keys both the resume map and the settled-root
+records by session and child handle, and leaves the lane-root store format unchanged; P1 findings
+about fixture documentation or measurement gaps are recorded and accepted instead of reopening a
+reviewed lane.
 ## Risks / Trade-offs
 
 - [A retry masks a timing failure] → Run affected files together at the configured cap several

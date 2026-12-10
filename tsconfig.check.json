@@ -5,7 +5,9 @@
     "allowImportingTsExtensions": true,
     "lib": ["ES2023", "DOM", "DOM.Iterable"],
     "types": ["node"],
-    "jsx": "react-jsx"
+    "jsx": "react-jsx",
+    "incremental": true,
+    "tsBuildInfoFile": ".tmp/tsconfig.check.tsbuildinfo"
   },
   "include": ["packages/*/src/**/*", "packages/*/test/**/*", "scripts/**/*.ts", "vitest.config.ts"]
 }

@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 /**
  * The verified checkout root each settled worker held. One file per child, so two
@@ -7,27 +7,89 @@ import { join } from 'node:path';
  * plugin reload.
  */
 const DIR = join('.dsh', 'workflows', 'retired-lane-roots');
-function entryPath(workspace, child) {
+function entryPath(workspace, child, session) {
+    // The store is shared by every session that uses the repository, so the key pairs
+    // the session with the child handle: two sessions may carry one handle (tests do).
+    const digest = createHash('sha256').update(`${session}\u0000${child}`).digest('hex').slice(0, 32);
+    return join(workspace, DIR, `${digest}.json`);
+}
+/** What the durable store knows about one settled child. */
+/** The pre-session key: one record per child handle, without an owner. */
+function legacyEntryPath(workspace, child) {
     const digest = createHash('sha256').update(child).digest('hex').slice(0, 32);
     return join(workspace, DIR, `${digest}.json`);
 }
-/** The root a settled child held, from the durable store. */
-export async function retiredRootOf(workspace, child) {
-    let text;
+/** The owner and root a settled child's record names, whatever session asks. */
+export async function retiredRootOfChild(workspace, child) {
+    let names;
     try {
-        text = await readFile(entryPath(workspace, child), 'utf8');
+        names = await readdir(join(workspace, DIR));
     }
     catch (error) {
         return error.code === 'ENOENT'
             ? { status: 'missing' }
             : { status: 'unreadable' };
     }
+    let owner;
+    let root;
+    for (const name of names) {
+        if (!name.endsWith('.json'))
+            continue;
+        let parsed;
+        try {
+            parsed = JSON.parse(await readFile(join(workspace, DIR, name), 'utf8'));
+        }
+        catch {
+            // A record that cannot be parsed may belong to this child; refuse to guess.
+            return { status: 'unreadable' };
+        }
+        if (typeof parsed !== 'object' || parsed === null)
+            return { status: 'unreadable' };
+        const record = parsed;
+        if (record.child !== child)
+            continue;
+        if (typeof record.root !== 'string' || record.root === '')
+            return { status: 'unreadable' };
+        if (typeof record.session !== 'string' || record.session === '') {
+            return { status: 'unreadable' };
+        }
+        if (owner !== undefined && (owner !== record.session || root !== record.root)) {
+            return { status: 'ambiguous' };
+        }
+        owner = record.session;
+        root = record.root;
+    }
+    return owner === undefined || root === undefined
+        ? { status: 'missing' }
+        : { status: 'record', session: owner, root };
+}
+/** The root a settled child held, from the durable store. */
+export async function retiredRootOf(workspace, child, session) {
+    let text;
+    try {
+        text = await readFile(entryPath(workspace, child, session), 'utf8');
+    }
+    catch (error) {
+        if (error.code !== 'ENOENT')
+            return { status: 'unreadable' };
+        // A record from the pre-session format names no owner, so a scoped lookup cannot
+        // prove it: treat it as unreadable and let the caller refuse the resume.
+        try {
+            await readFile(legacyEntryPath(workspace, child), 'utf8');
+            return { status: 'unreadable' };
+        }
+        catch (legacyError) {
+            return legacyError.code === 'ENOENT'
+                ? { status: 'missing' }
+                : { status: 'unreadable' };
+        }
+    }
     try {
         const parsed = JSON.parse(text);
         if (typeof parsed !== 'object' || parsed === null)
             return { status: 'unreadable' };
-        const { root, child: stored } = parsed;
-        if (stored !== child || typeof root !== 'string' || root === '') {
+        const { root, child: stored, session: owner, } = parsed;
+        if (stored !== child || owner !== session || typeof root !== 'string' || root === '') {
             return { status: 'unreadable' };
         }
         return { status: 'root', root };
@@ -37,12 +99,12 @@ export async function retiredRootOf(workspace, child) {
     }
 }
 /** Record that a child settled in a checkout; false means the record is missing. */
-export async function rememberRetiredRoot(workspace, child, root) {
+export async function rememberRetiredRoot(workspace, child, root, session) {
     for (let attempt = 0; attempt < 3; attempt += 1) {
         try {
-            const path = entryPath(workspace, child);
+            const path = entryPath(workspace, child, session);
             await mkdir(join(workspace, DIR), { recursive: true });
-            await writeFile(path, `${JSON.stringify({ child, root })}\n`, 'utf8');
+            await writeFile(path, `${JSON.stringify({ child, root, session })}\n`, 'utf8');
             return true;
         }
         catch {
@@ -54,6 +116,6 @@ export async function rememberRetiredRoot(workspace, child, root) {
     return false;
 }
 /** A resumed child holds its root again: its settled entry is stale. */
-export async function forgetRetiredRoot(workspace, child) {
-    await rm(entryPath(workspace, child), { force: true }).catch(() => undefined);
+export async function forgetRetiredRoot(workspace, child, session) {
+    await rm(entryPath(workspace, child, session), { force: true }).catch(() => undefined);
 }

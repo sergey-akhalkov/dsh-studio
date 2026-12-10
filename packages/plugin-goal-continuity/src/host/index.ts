@@ -45,7 +45,12 @@ import {
   reserveLaneRoot,
   reserveLaneRootWhenFree,
 } from './lane-roots.js'
-import { forgetRetiredRoot, rememberRetiredRoot, retiredRootOf } from './retired-roots.js'
+import {
+  forgetRetiredRoot,
+  rememberRetiredRoot,
+  retiredRootOf,
+  retiredRootOfChild,
+} from './retired-roots.js'
 
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap {
@@ -842,6 +847,8 @@ interface AgentState {
   laneStartReceipts: Map<string, string>
   /** Children that ended before their tagged call could be joined. */
   retiredLaneChildren: Set<string>
+  /** The child handle each retired run id settled under. */
+  retiredLaneRunHandles: Map<string, string>
   /** Provider run ids of children that ended before joining. */
   retiredLaneRuns: Set<string>
   /** The verified root each writer child held when it ended, by handle. */
@@ -10435,10 +10442,20 @@ const pendingLaneResumes = new Map<
   {
     readonly callId: string
     readonly session: string
+    /** The session whose tool call asked for the resume. */
+    readonly requestedBy: string
     readonly store?: string
     readonly root: string
   }
 >()
+
+/**
+ * The pending-resume key. Two sessions can carry one child handle (the tests do),
+ * so the session belongs in the key: one session's resume never replaces another's.
+ */
+function laneResumeKey(session: string, handle: string): string {
+  return `${session}\u0000${handle}`
+}
 
 function installLaneLifecycle(ctx: Context, stateFor: (agent: Agent) => AgentState): void {
   const bound = new WeakSet<Agent>()
@@ -10517,9 +10534,12 @@ function installLaneLifecycle(ctx: Context, stateFor: (agent: Agent) => AgentSta
         if (directParent(info) !== session()) return
         const handle = String(info.id)
         const runId = String((info as { runId?: unknown }).runId ?? '')
-        const resumed = pendingLaneResumes.get(handle)
+        const resumed = pendingLaneResumes.get(laneResumeKey(session(), handle))
+        // The resume map is module-wide while the start is one session's: the key
+        // carries the session, so a shared handle can never take another session's
+        // reserved root (or leave the owner without it).
         if (resumed !== undefined) {
-          pendingLaneResumes.delete(handle)
+          pendingLaneResumes.delete(laneResumeKey(session(), handle))
           state.laneRootChildren.set(handle, {
             callId: resumed.callId,
             session: resumed.session,
@@ -10528,7 +10548,7 @@ function installLaneLifecycle(ctx: Context, stateFor: (agent: Agent) => AgentSta
           })
           state.retiredLaneRoots.delete(handle)
           void (async () => {
-            await forgetRetiredRoot(await laneRootStoreRoot(workspace()), handle)
+            await forgetRetiredRoot(await laneRootStoreRoot(workspace()), handle, session())
           })().catch(() => undefined)
           void markLaneRootLive(
             workspace(),
@@ -10582,7 +10602,8 @@ function installLaneLifecycle(ctx: Context, stateFor: (agent: Agent) => AgentSta
         // removes the reservation recovery reads.
         void (async () => {
           const exitWorkspace = workspace()
-          const durableRoot = reserved?.root ?? (await laneRootOfChild(exitWorkspace, handle))
+          const durableRoot =
+            reserved?.root ?? (await laneRootOfChild(exitWorkspace, handle, session()))
           let saved = durableRoot === undefined
           if (durableRoot !== undefined) {
             state.retiredLaneRoots.set(handle, durableRoot)
@@ -10590,6 +10611,7 @@ function installLaneLifecycle(ctx: Context, stateFor: (agent: Agent) => AgentSta
               await laneRootStoreRoot(exitWorkspace),
               handle,
               durableRoot,
+              session(),
             )
           }
           // Release once, by the exiting run's call id, and only after the settled
@@ -10607,7 +10629,10 @@ function installLaneLifecycle(ctx: Context, stateFor: (agent: Agent) => AgentSta
           }
         })().catch(() => undefined)
         state.retiredLaneChildren.add(handle)
-        if (runId !== '') state.retiredLaneRuns.add(runId)
+        if (runId !== '') {
+          state.retiredLaneRuns.add(runId)
+          state.retiredLaneRunHandles.set(runId, handle)
+        }
         state.observedLaneChildren.delete(handle)
         for (const pending of [...state.pendingLaneStarts.values()]) {
           const receipt = state.laneStartReceipts.get(pending.callId)
@@ -10659,7 +10684,30 @@ function installLaneLifecycle(ctx: Context, stateFor: (agent: Agent) => AgentSta
           state.laneStartResults.delete(callId)
           state.laneStartReceipts.delete(callId)
           if (pending.root !== undefined) {
-            void releaseLaneRoot(workspace, callId, sessionId, pending.store).catch(() => undefined)
+            // The child ended before this response: keep its settled root before the
+            // reservation goes away, or a resume would look rootless.
+            const retiredHandle =
+              [...tokens].find((token) => state.retiredLaneChildren.has(token)) ??
+              [...tokens]
+                .map((token) => state.retiredLaneRunHandles.get(token))
+                .find((handle) => handle !== undefined)
+            const pendingRoot = pending.root
+            void (async () => {
+              const saved =
+                retiredHandle === undefined
+                  ? false
+                  : await rememberRetiredRoot(
+                      await laneRootStoreRoot(workspace),
+                      retiredHandle,
+                      pendingRoot,
+                      sessionId,
+                    )
+              if (saved) {
+                await releaseLaneRoot(workspace, callId, sessionId, pending.store).catch(
+                  () => undefined,
+                )
+              }
+            })().catch(() => undefined)
           }
         }
         return
@@ -10722,7 +10770,7 @@ function installLaneLifecycle(ctx: Context, stateFor: (agent: Agent) => AgentSta
         if (pending.mode === 'write') {
           state.retiredLaneRoots.delete(handle)
           void (async () => {
-            await forgetRetiredRoot(await laneRootStoreRoot(workspace), handle)
+            await forgetRetiredRoot(await laneRootStoreRoot(workspace), handle, sessionId)
           })().catch(() => undefined)
           void markLaneRootLive(workspace, callId, handle, sessionId, pending.store).catch(
             () => undefined,
@@ -10762,7 +10810,17 @@ function installLaneLifecycle(ctx: Context, stateFor: (agent: Agent) => AgentSta
           state.laneStartResults.delete(callId)
           state.laneStartReceipts.delete(callId)
           if (pending.root !== undefined) {
-            void releaseLaneRoot(workspace, callId, sessionId).catch(() => undefined)
+            // The child ended before this response: keep its settled root before the
+            // reservation goes away, or a resume would look rootless.
+            const saved = await rememberRetiredRoot(
+              await laneRootStoreRoot(workspace),
+              resolved,
+              pending.root,
+              sessionId,
+            )
+            if (saved) {
+              await releaseLaneRoot(workspace, callId, sessionId).catch(() => undefined)
+            }
           }
           return
         }
@@ -10822,10 +10880,28 @@ function installLaneRootGuard(ctx: Context, stateFor: (agent: Agent) => AgentSta
           const remembered = target === undefined ? undefined : state.retiredLaneRoots.get(target)
           let root = remembered
           let unreadable = false
+          // This session's own record first, then its live reservation, and only then
+          // another session's record for the same handle: the durable data proves the
+          // owner, and ambiguous or unreadable records refuse the resume.
+          let guardSession = String(agent.session.id)
           if (root === undefined && target !== undefined && guardWorkspace !== undefined) {
-            const lookup = await retiredRootOf(await laneRootStoreRoot(guardWorkspace), target)
-            if (lookup.status === 'root') root = lookup.root
-            else if (lookup.status === 'unreadable') unreadable = true
+            const storeRoot = await laneRootStoreRoot(guardWorkspace)
+            const own = await retiredRootOf(storeRoot, target, guardSession)
+            if (own.status === 'root') {
+              root = own.root
+            } else if (own.status === 'unreadable') {
+              unreadable = true
+            } else if ((await laneRootOfChild(storeRoot, target, guardSession)) !== undefined) {
+              return next()
+            } else {
+              const lookup = await retiredRootOfChild(storeRoot, target)
+              if (lookup.status === 'record') {
+                root = lookup.root
+                guardSession = lookup.session
+              } else if (lookup.status === 'unreadable' || lookup.status === 'ambiguous') {
+                unreadable = true
+              }
+            }
           }
           if (unreadable) {
             return {
@@ -10840,7 +10916,7 @@ function installLaneRootGuard(ctx: Context, stateFor: (agent: Agent) => AgentSta
             root === undefined &&
             target !== undefined &&
             guardWorkspace !== undefined &&
-            (await laneRootOfChild(guardWorkspace, target)) !== undefined
+            (await laneRootOfChild(guardWorkspace, target, guardSession)) !== undefined
           ) {
             return await next()
           }
@@ -10860,7 +10936,7 @@ function installLaneRootGuard(ctx: Context, stateFor: (agent: Agent) => AgentSta
             const resumeWorkspace = workspaceFor(ctx, agent)
             if (resumeWorkspace !== undefined) {
               const callId = String(exec.callId)
-              const sessionId = String(agent.session.id)
+              const sessionId = guardSession
               try {
                 const reserved = await reserveLaneRootWhenFree(
                   resumeWorkspace,
@@ -10873,9 +10949,10 @@ function installLaneRootGuard(ctx: Context, stateFor: (agent: Agent) => AgentSta
                     reason: `lane root guard: the resumed writer's worktree root ${reserved.reason}; nothing was sent.`,
                   }
                 }
-                pendingLaneResumes.set(target as string, {
+                pendingLaneResumes.set(laneResumeKey(sessionId, String(target)), {
                   callId,
                   session: sessionId,
+                  requestedBy: String(agent.session.id),
                   root,
                   ...(reserved.store === undefined ? {} : { store: reserved.store }),
                 })
@@ -10979,11 +11056,10 @@ function installLaneRootGuard(ctx: Context, stateFor: (agent: Agent) => AgentSta
         state.laneAssignments.delete(key)
       }
       // A child that already started keeps its root until its scoped exit.
-      const started = [...state.laneRootChildren].some(
-        ([, reserved]) =>
-          reserved.callId === callId && reserved.session === String(exec.agent?.session.id),
-      )
-      if (!started) {
+      // The call id identifies the start; a neighbour's failed send must not release
+      // a child that a different session already bound.
+      const started = [...state.laneRootChildren].some(([, reserved]) => reserved.callId === callId)
+      if (pending !== undefined && !started) {
         void releaseLaneRoot(
           workspaceFor(ctx, exec.agent),
           callId,
@@ -10991,14 +11067,16 @@ function installLaneRootGuard(ctx: Context, stateFor: (agent: Agent) => AgentSta
           pending?.store,
         ).catch(() => undefined)
       }
-      for (const [handle, resumed] of [...pendingLaneResumes]) {
-        if (resumed.callId !== callId || resumed.session !== String(exec.agent?.session.id))
+      for (const [key, resumed] of [...pendingLaneResumes]) {
+        // Only this sender's failed call releases its pending resume.
+        if (resumed.callId !== callId || resumed.requestedBy !== String(exec.agent?.session.id))
           continue
-        pendingLaneResumes.delete(handle)
+        pendingLaneResumes.delete(key)
+        // Release under the recorded owner: a neighbour may have sent the message.
         void releaseLaneRoot(
           workspaceFor(ctx, exec.agent),
           callId,
-          String(exec.agent.session.id),
+          resumed.session,
           resumed.store,
         ).catch(() => undefined)
       }
@@ -11643,6 +11721,7 @@ export function apply(ctx: Context, config?: Config): void {
         laneStartResults: new Map(),
         laneStartReceipts: new Map(),
         retiredLaneChildren: new Set(),
+        retiredLaneRunHandles: new Map(),
         retiredLaneRoots: new Map(),
         retiredLaneRuns: new Set(),
         laneAssignments: new Map(),
