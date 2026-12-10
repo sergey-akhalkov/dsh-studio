@@ -33,6 +33,7 @@ import {
   reconcilePlan,
   removeArgs,
   resolveHome,
+  runHoldsHostUpdate,
   setupRowIds,
   staleRowTargets,
   workspaceDevPlugins,
@@ -57,6 +58,8 @@ import {
 
 const POLL_INTERVAL_MS = 500
 const GEN_DEBOUNCE_MS = 300
+/** How often a pending Host update rechecks the recorded review state. */
+const REVIEW_RECHECK_MS = 1000
 
 /** One child the runner started, with its observed exit state. */
 interface OwnedChild {
@@ -84,6 +87,8 @@ export interface DevRunOptions {
   signal?: AbortSignal
   /** Set false in tests: a real run runs the installer's Hindsight phase before the host. */
   hindsight?: boolean
+  /** Test seam: called after the review gate passes, immediately before the trigger write. */
+  beforeTriggerWrite?: () => void
 }
 
 /** The inputs of the installer's Hindsight phase; every process seam is injectable. */
@@ -209,6 +214,87 @@ export function changedArtifacts(
   return changed
 }
 
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
+/**
+ * Reviews that hold a Host update in this checkout, plus the first record that
+ * could not be read or classified. Only ids are returned; the records are a
+ * scheduling signal, never approval evidence.
+ */
+export interface ReviewActivity {
+  readonly hold: boolean
+  readonly runs: readonly string[]
+  readonly problem?: string
+}
+
+function readRunRecord(
+  directory: string,
+  id: string,
+): { readonly record?: unknown; readonly problem?: string } {
+  const file = join(directory, `${id}.json`)
+  let text: string
+  try {
+    text = readFileSync(file, 'utf8')
+  } catch (error) {
+    // A record that another pass published or removed is simply gone.
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return {}
+    return { problem: `${file} (${errorText(error)})` }
+  }
+  try {
+    const record: unknown = JSON.parse(text)
+    if (typeof record !== 'object' || record === null) {
+      return { problem: `${file} (not a workflow run record)` }
+    }
+    return { record }
+  } catch (error) {
+    return { problem: `${file} (${errorText(error)})` }
+  }
+}
+
+/**
+ * Read the review runs in one checkout's `.dsh/workflows/runs`. An absent
+ * directory is normal; a run that disappears is ignored. With known ids, only
+ * those records are re-read and a full scan happens once they all clear, so a
+ * long hold does not parse the run history on every poll.
+ */
+export function reviewActivity(cwd: string, known: readonly string[] = []): ReviewActivity {
+  const directory = join(cwd, '.dsh', 'workflows', 'runs')
+  const inspect = (ids: readonly string[]): ReviewActivity => {
+    const runs: string[] = []
+    let problem: string | undefined
+    for (const id of ids) {
+      const read = readRunRecord(directory, id)
+      if (read.problem !== undefined) {
+        // An unreadable record keeps holding: it may have been a live review.
+        problem ??= read.problem
+        continue
+      }
+      if (read.record !== undefined && runHoldsHostUpdate(read.record, cwd)) runs.push(id)
+    }
+    return problem === undefined ? { hold: runs.length > 0, runs } : { hold: true, runs, problem }
+  }
+  if (known.length > 0) {
+    const rechecked = inspect(known)
+    if (rechecked.hold) return rechecked
+    // Every known run cleared: a review may have started since the last scan.
+  }
+  let names: string[]
+  try {
+    names = readdirSync(directory)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { hold: false, runs: [] }
+    return { hold: true, runs: [], problem: `${directory} (${errorText(error)})` }
+  }
+  return inspect(
+    names
+      .filter((name) => name.endsWith('.json'))
+      .map((name) => name.slice(0, -'.json'.length))
+      .sort(),
+  )
+}
+
 function killTree(owned: OwnedChild): boolean {
   const pid = owned.pid
   if (owned.exited || pid === undefined) return false
@@ -243,9 +329,9 @@ export async function runDev(options: DevRunOptions): Promise<number> {
     parsed.mode === 'plugin'
       ? (() => {
           const plugin = findPlugin(plugins, parsed.plugin ?? '')
-          return { name: plugin.name, spec: linkSpec(plugin.dir), libDir: join(plugin.dir, 'lib') }
+          return { name: plugin.name, spec: linkSpec(plugin.dir) }
         })()
-      : { name: SETUP_PACKAGE_NAME, spec: linkSpec(setupPackageDir), libDir: undefined }
+      : { name: SETUP_PACKAGE_NAME, spec: linkSpec(setupPackageDir) }
 
   // A wrapping CLI writes its shim below the Harness home, which may not exist yet.
   mkdirSync(home, { recursive: true })
@@ -361,9 +447,7 @@ export async function runDev(options: DevRunOptions): Promise<number> {
   // A refresh may have replaced the patch after the pre-init check.
   if (refuseStaleTargets(patchBase)) return 1
   const patch =
-    parsed.mode === 'plugin'
-      ? patchText(patchBase, 'plugin', { libDir: target.libDir ?? join(home, 'lib') })
-      : patchText(patchBase, 'setup')
+    parsed.mode === 'plugin' ? patchText(patchBase, 'plugin') : patchText(patchBase, 'setup')
   if (patch !== existingPatch) writeFileSync(paths.patchPath, patch, 'utf8')
 
   if (parsed.mode === 'setup') {
@@ -483,46 +567,129 @@ export async function runDev(options: DevRunOptions): Promise<number> {
 
   let snapshot = artifactSnapshot(packages)
   let rebuildCounter = 0
+  let pendingHost = false
+  let pendingClient = false
+  let pendingNeedsGen = false
+  let holdingRuns: string[] = []
+  let deferredDetail: string | undefined
+  let genProblem: string | undefined
+  let lastGenAt = 0
+  let lastGateAt = 0
+
+  const runGen = (): boolean => {
+    lastGenAt = Date.now()
+    const gen = runCommand(genCommand, cwd, env)
+    if (gen.status === 0) {
+      genProblem = undefined
+      return true
+    }
+    const problem = detail(gen)
+    if (genProblem !== problem) {
+      genProblem = problem
+      log(`pnpm gen failed: ${problem}`)
+    }
+    return false
+  }
+
+  const applyPending = (): void => {
+    if (stopped) return
+    const wasDeferred = deferredDetail !== undefined
+    options.beforeTriggerWrite?.()
+    if (stopped) return
+    rebuildCounter += 1
+    try {
+      const current = readFileSync(paths.patchPath, 'utf8')
+      appendFileSync(paths.patchPath, recompositionTrigger(current, rebuildCounter), 'utf8')
+      pendingHost = false
+      pendingNeedsGen = false
+      holdingRuns = []
+      deferredDetail = undefined
+      log(
+        wasDeferred
+          ? 'deferred host rebuild applied; the profile recomposition applies the latest host output in place'
+          : 'host rebuild detected; the profile recomposition applies it in place',
+      )
+    } catch (error) {
+      // A review can start between the gate and this write: check once more
+      // before replacing the host that review is running in.
+      const fresh = reviewActivity(cwd, holdingRuns)
+      holdingRuns = [...fresh.runs]
+      if (fresh.hold) {
+        deferredDetail =
+          fresh.problem === undefined
+            ? `review ${fresh.runs.join(', ')} is live in this checkout`
+            : `cannot read review state (${fresh.problem})`
+        log(
+          `cannot trigger the profile recomposition (${errorText(error)}); ${deferredDetail}, so the development host is not restarted`,
+        )
+        return
+      }
+      log(
+        `cannot trigger the profile recomposition (${errorText(error)}); restarting the development host`,
+      )
+      pendingHost = false
+      pendingNeedsGen = false
+      holdingRuns = []
+      deferredDetail = undefined
+      restartHost()
+    }
+  }
+
+  /** Apply generated and Host work; a quiet poll rechecks at a modest interval. */
+  const flushWork = (force: boolean): void => {
+    if (stopped || (!pendingHost && !pendingClient)) return
+    if (parsed.mode === 'setup' && (pendingClient || pendingNeedsGen)) {
+      if (!force && Date.now() - lastGenAt < REVIEW_RECHECK_MS) return
+      if (!runGen()) return
+      pendingNeedsGen = false
+    }
+    if (pendingClient) {
+      pendingClient = false
+      log('client bundle refreshed; the open page swaps without a restart')
+    }
+    if (!pendingHost) return
+    if (!force && Date.now() - lastGateAt < REVIEW_RECHECK_MS) return
+    lastGateAt = Date.now()
+    const activity = reviewActivity(cwd, holdingRuns)
+    holdingRuns = [...activity.runs]
+    if (activity.hold) {
+      const problem =
+        activity.problem === undefined
+          ? `review ${activity.runs.join(', ')} is live in this checkout`
+          : `cannot read review state (${activity.problem})`
+      if (deferredDetail !== problem) {
+        deferredDetail = problem
+        log(`host rebuild deferred: ${problem}; the latest host output applies when it settles`)
+      }
+      return
+    }
+    applyPending()
+  }
+
   const poll = async (): Promise<void> => {
     while (!stopped) {
       await delay(POLL_INTERVAL_MS)
       if (stopped) break
       const next = artifactSnapshot(packages)
       const changed = changedArtifacts(snapshot, next)
-      if (changed.length === 0) continue
+      if (changed.length === 0) {
+        if (pendingHost || pendingClient) flushWork(false)
+        continue
+      }
       snapshot = next
+      const kind = classifyArtifacts(changed)
+      // Accumulate both halves independently: a later declaration-only or
+      // Client-only batch must not erase pending Host work.
+      if (kind === 'host' || kind === 'both') {
+        pendingHost = true
+        if (parsed.mode === 'setup') pendingNeedsGen = true
+      }
+      if (kind === 'client' || kind === 'both') pendingClient = true
+      if (kind === 'none') continue
       if (genTimer !== undefined) clearTimeout(genTimer)
       genTimer = setTimeout(() => {
         genTimer = undefined
-        if (stopped) return
-        void (async () => {
-          const kind = classifyArtifacts(changed)
-          if (kind === 'none' || stopped) return
-          if (parsed.mode === 'setup') {
-            const gen = runCommand(genCommand, cwd, env)
-            if (gen.status !== 0) {
-              log(`pnpm gen failed: ${detail(gen)}`)
-              return
-            }
-          }
-          if (kind === 'client') {
-            log('client bundle refreshed; the open page swaps without a restart')
-            return
-          }
-          // The module watch is configured for carriers that deliver it; a real
-          // profile-patch write applies the change in place on every carrier.
-          rebuildCounter += 1
-          try {
-            const current = readFileSync(paths.patchPath, 'utf8')
-            appendFileSync(paths.patchPath, recompositionTrigger(current, rebuildCounter), 'utf8')
-            log('host rebuild detected; the profile recomposition applies it in place')
-          } catch (error) {
-            log(
-              `cannot trigger the profile recomposition (${error instanceof Error ? error.message : String(error)}); restarting the development host`,
-            )
-            restartHost()
-          }
-        })()
+        if (!stopped) flushWork(true)
       }, GEN_DEBOUNCE_MS)
     }
   }

@@ -1540,8 +1540,8 @@ dependencies, and — while the development patch has no entries of its own — 
 so the first start mounts the same plugins and uses the same settings; afterwards the development patch
 is kept, so settings the running page writes there (the chosen UI language, an acknowledged notice)
 survive every start. Without a Desktop profile it keeps the shipped `web` template. It writes only the
-development profile: the `hmr` patch entry and the recomposition trigger it owns. The `desktop` profile
-is never written.
+development profile: the empty-root `hmr` patch entry and the recomposition trigger it owns. The
+`desktop` profile is never written.
 
 Before the host starts, the command runs the installer's Hindsight-only phase on Windows, so the local
 memory runtime gets the same setup prompts as `install.ps1`: a healthy runtime is skipped without a
@@ -1560,9 +1560,20 @@ Setup mode runs `pnpm gen` before the host boots and after each plugin rebuild, 
 loads the vendored copies under `packages/setup/node_modules`; the recomposition replaces those vendored
 modules too, so a Host edit still applies in place instead of restarting the host.
 
-The `hmr` module-watch root configured in the profile was not delivered by the installed Desktop CLI, so
-the command writes a profile-patch trigger after every Host rebuild; treat that write as the apply point.
-The restart path is the fallback when the trigger cannot be written.
+The `hmr` entry the command writes into the development profile keeps an empty module-watch root, so
+the profile presents no second Host reload path: only the runner's trigger applies Host changes. Before
+a Host rebuild, the runner reads `.dsh/workflows/runs` in its checkout and holds the update while any
+`task-review`, `spec-review`, or `integration-review` run there is `running` or `blocked` — from any
+session, and including the review and owner-approval steps of a `change-intake` run. A held update logs
+`host rebuild deferred` and applies nothing, while a Client-only or mixed rebuild still publishes its
+Client half to the open page. When the last review settles, the runner scans once more and appends one
+`# dev rebuild <n>` comment with the latest Host output, logged as `deferred host rebuild applied`. The
+run records are a scheduling signal only, never approval evidence.
+
+The restart path is the fallback when the trigger cannot be written; a review that appears before that
+fallback still defers it. If a run file or the run directory cannot be read, the update stays pending
+and the command retries, with the log naming the blocking run or file. A failed `pnpm gen` also leaves
+the update pending and never applies stale output.
 
 A failed Host replacement stays inactive until the next successful rebuild; the host keeps running and
 does not print the failure itself, so watch the page, fix the error, and let the next rebuild recover it.

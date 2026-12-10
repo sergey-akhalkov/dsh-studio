@@ -1,4 +1,5 @@
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -12,7 +13,13 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { parse } from 'yaml'
-import { artifactSnapshot, changedArtifacts, runDev, runHindsightSetup } from '../dev.ts'
+import {
+  artifactSnapshot,
+  changedArtifacts,
+  reviewActivity,
+  runDev,
+  runHindsightSetup,
+} from '../dev.ts'
 import { quoteShellArgument } from '../lib/cli.ts'
 import {
   ACCEPTED_FLAGS,
@@ -410,7 +417,6 @@ describe('reconcilePlan', () => {
 })
 
 describe('patchText', () => {
-  const LIB = '/repo\\packages\\plugin-alpha\\lib'
   const MIXED = [
     '- id: ui-theme',
     "  name: '@deepseek-ai/dsh-client-ui-theme'",
@@ -437,12 +443,17 @@ describe('patchText', () => {
     expect(output).toContain('# sessions follow')
   })
 
-  it('appends the owned entry in plugin mode and keeps unrelated !!js values', () => {
-    const output = patchText(MIXED, 'plugin', { libDir: LIB })
+  it('replaces the owned entry in plugin mode with an empty watch root', () => {
+    const output = patchText(MIXED, 'plugin')
     expect(output).toContain('disabled: !!js false')
     expect(output).toContain('path: !!js dshHomePath("sessions")')
     expect(output.match(/id: hmr/gu)).toHaveLength(1)
-    expect(output).toContain('root: ["/repo/packages/plugin-alpha/lib"]')
+    expect(output).not.toContain('/old/lib')
+    expect(entries(output).find((entry) => entry.id === 'hmr')).toEqual({
+      id: 'hmr',
+      name: '@deepseek-ai/dsh-hmr',
+      config: { root: [] },
+    })
   })
 
   it('leaves a nested array inside an unrelated tagged value alone', () => {
@@ -454,14 +465,14 @@ describe('patchText', () => {
       '      []',
       '',
     ].join('\n')
-    const output = patchText(nested, 'plugin', { libDir: LIB })
+    const output = patchText(nested, 'plugin')
     expect(output).toContain('value: !!js |')
     expect(output).toContain('      []')
     expect(output.match(/id: hmr/gu)).toHaveLength(1)
   })
 
   it('handles an empty root array that carries an inline comment', () => {
-    const output = patchText('[] # local overrides', 'plugin', { libDir: LIB })
+    const output = patchText('[] # local overrides', 'plugin')
     expect(output).toContain('local overrides')
     expect(entries(output)).toHaveLength(1)
   })
@@ -475,48 +486,49 @@ describe('patchText', () => {
       '',
     ].join('\n')
     expect(patchText(commented, 'setup')).not.toContain('id: hmr')
-    const output = patchText(commented, 'plugin', { libDir: LIB })
+    const output = patchText(commented, 'plugin')
     expect(output.match(/id: hmr/gu)).toHaveLength(1)
-    expect(output).toContain('root: ["/repo/packages/plugin-alpha/lib"]')
+    expect(entries(output).find((entry) => entry.id === 'hmr')).toEqual({
+      id: 'hmr',
+      name: '@deepseek-ai/dsh-hmr',
+      config: { root: [] },
+    })
     expect(output).not.toContain('/old/lib')
   })
 
   it('replaces the shipped empty-array marker and keeps the template comments', () => {
     const template = '# Your patch layer for this dsh profile\n# keep me\n[]\n'
-    const output = patchText(template, 'plugin', { libDir: LIB })
+    const output = patchText(template, 'plugin')
     expect(output).toContain('# Your patch layer for this dsh profile')
     expect(output).toContain('# keep me')
-    expect(output).not.toContain('[]')
-    expect(entries(output)).toHaveLength(1)
+    expect(entries(output)).toEqual([
+      { id: 'hmr', name: '@deepseek-ai/dsh-hmr', config: { root: [] } },
+    ])
   })
 
   it('is idempotent in plugin mode', () => {
-    const once = patchText('[]', 'plugin', { libDir: LIB })
-    const twice = patchText(once, 'plugin', { libDir: LIB })
+    const once = patchText('[]', 'plugin')
+    const twice = patchText(once, 'plugin')
     expect(twice.match(/id: hmr/gu)).toHaveLength(1)
     expect(entries(twice)).toEqual([
       {
         id: 'hmr',
         name: '@deepseek-ai/dsh-hmr',
-        config: { root: ['/repo/packages/plugin-alpha/lib'] },
+        config: { root: [] },
       },
     ])
   })
 
   it('removes the entry when plugin mode switches back to setup mode', () => {
-    const withEntry = patchText('[]', 'plugin', { libDir: LIB })
+    const withEntry = patchText('[]', 'plugin')
     expect(patchText(withEntry, 'setup')).not.toContain('id: hmr')
   })
 
   it('keeps an empty patch a valid YAML array for setup mode', () => {
-    const onlyEntry = patchText('[]', 'plugin', { libDir: LIB })
+    const onlyEntry = patchText('[]', 'plugin')
     expect(patchText(onlyEntry, 'setup')).toBe('[]\n')
     expect(patchText('', 'setup')).toBe('[]\n')
     expect(entries(patchText('', 'setup'))).toEqual([])
-  })
-
-  it('requires the build directory in plugin mode', () => {
-    expect(() => patchText('[]', 'plugin')).toThrow(/needs the linked package build directory/)
   })
 
   it('rejects a patch whose first content is not an array', () => {
@@ -538,7 +550,7 @@ describe('patchText', () => {
     const removed = patchText(text, 'setup')
     expect(removed).not.toContain('@deepseek-ai/dsh-hmr')
     expect(entries(removed)).toEqual([{ id: 'x', name: 'y' }])
-    const replaced = patchText(text, 'plugin', { libDir: LIB })
+    const replaced = patchText(text, 'plugin')
     expect(entries(replaced)).toHaveLength(2)
     expect(entries(replaced)[1]).toMatchObject({ id: 'x' })
   })
@@ -547,7 +559,7 @@ describe('patchText', () => {
     const text =
       '- id: prompt\n  name: "@deepseek-ai/dsh-prompt"\n  config:\n    prompt: |+\n      Keep this ending\n\n\n'
     const before = entries(text)[0]
-    const output = patchText(text, 'plugin', { libDir: LIB })
+    const output = patchText(text, 'plugin')
     expect(entries(output)).toHaveLength(2)
     expect(entries(output)[0]).toEqual(before)
   })
@@ -555,21 +567,26 @@ describe('patchText', () => {
   it('appends to a non-empty flow sequence', () => {
     const flow =
       '[{id: ui-theme, name: "@deepseek-ai/dsh-client-ui-theme", config: {preference: dark}}]'
-    const output = patchText(flow, 'plugin', { libDir: LIB })
+    const output = patchText(flow, 'plugin')
     const parsed = entries(output)
     expect(parsed).toHaveLength(2)
     expect(parsed[0]).toMatchObject({ id: 'ui-theme' })
     expect(parsed[1]).toMatchObject({
       id: 'hmr',
-      config: { root: ['/repo/packages/plugin-alpha/lib'] },
+      config: { root: [] },
     })
   })
 
   it('replaces and removes an owned item inside a flow sequence', () => {
     const flow =
       '[{id: hmr, name: "@deepseek-ai/dsh-hmr", config: {root: ["/old/lib"]}}, {id: x, name: y}]'
-    const replaced = patchText(flow, 'plugin', { libDir: LIB })
+    const replaced = patchText(flow, 'plugin')
     expect(replaced).not.toContain('/old/lib')
+    expect(entries(replaced)[0]).toEqual({
+      id: 'hmr',
+      name: '@deepseek-ai/dsh-hmr',
+      config: { root: [] },
+    })
     expect(entries(replaced)).toHaveLength(2)
     const removed = patchText(flow, 'setup')
     expect(removed).not.toContain('@deepseek-ai/dsh-hmr')
@@ -589,7 +606,7 @@ describe('patchText', () => {
     const removed = patchText(indented, 'setup')
     expect(removed).not.toContain('@deepseek-ai/dsh-hmr')
     expect(entries(removed)).toEqual([{ id: 'x', name: 'y' }])
-    const replaced = patchText(indented, 'plugin', { libDir: LIB })
+    const replaced = patchText(indented, 'plugin')
     expect(replaced).not.toContain('  - - id: hmr')
     expect(entries(replaced)).toHaveLength(2)
   })
@@ -608,7 +625,7 @@ describe('patchText', () => {
     const removed = patchText(commented, 'setup')
     expect(removed).not.toContain('@deepseek-ai/dsh-hmr')
     expect(entries(removed)).toEqual([{ id: 'x', name: 'y' }])
-    const replaced = patchText(commented, 'plugin', { libDir: LIB })
+    const replaced = patchText(commented, 'plugin')
     expect(entries(replaced)).toHaveLength(2)
     expect(entries(replaced)[1]).toEqual({ id: 'x', name: 'y' })
   })
@@ -627,27 +644,27 @@ describe('patchText', () => {
     const removed = patchText(anchored, 'setup')
     expect(removed).not.toContain('@deepseek-ai/dsh-hmr')
     expect(entries(removed)).toEqual([{ id: 'x', name: 'y' }])
-    const replaced = patchText(anchored, 'plugin', { libDir: LIB })
+    const replaced = patchText(anchored, 'plugin')
     expect(entries(replaced)).toHaveLength(2)
   })
 
   it('appends to a flow sequence that already ends with a comma', () => {
     const flow = '[{id: x, name: y},]'
-    const output = patchText(flow, 'plugin', { libDir: LIB })
+    const output = patchText(flow, 'plugin')
     expect(output).not.toContain(',,')
     expect(entries(output)).toHaveLength(2)
   })
 
   it('does not treat a comma inside a trailing comment as a separator', () => {
     const flow = '[{id: x, name: y} # keep x,\n]'
-    const output = patchText(flow, 'plugin', { libDir: LIB })
+    const output = patchText(flow, 'plugin')
     expect(output).toContain('# keep x,')
     expect(entries(output)).toHaveLength(2)
   })
 
   it('appends before a document terminator', () => {
     const terminated = '- id: x\n  name: y\n...\n'
-    const output = patchText(terminated, 'plugin', { libDir: LIB })
+    const output = patchText(terminated, 'plugin')
     const parsed = entries(output)
     expect(parsed).toHaveLength(2)
     expect(parsed[0]).toEqual({ id: 'x', name: 'y' })
@@ -764,6 +781,139 @@ describe('classifyArtifacts', () => {
   it('treats a nested module named client.js as host code', () => {
     expect(classifyArtifacts(['packages/a/lib/host/client.js'])).toBe('host')
     expect(classifyArtifacts(['packages/a/lib/client.js'])).toBe('client')
+  })
+})
+
+describe('reviewActivity', () => {
+  function withRunStore(check: (root: string) => void): void {
+    const root = mkdtempSync(join(tmpdir(), 'dsh-dev-reviews-'))
+    try {
+      mkdirSync(join(root, '.dsh', 'workflows', 'runs'), { recursive: true })
+      check(root)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  }
+
+  it('holds for every review definition in both live statuses', () => {
+    withRunStore((root) => {
+      const ids: string[] = []
+      for (const definition of ['task-review', 'spec-review', 'integration-review']) {
+        for (const status of ['running', 'blocked']) {
+          const id = `run-${definition}-${status}`
+          storeRun(root, id, { definition: { id: definition }, status })
+          ids.push(id)
+        }
+      }
+      const activity = reviewActivity(root)
+      expect(activity.hold).toBe(true)
+      expect(activity.runs).toEqual([...ids].sort())
+      expect(activity.problem).toBeUndefined()
+    })
+  })
+
+  it('ignores inactive statuses, unrelated workflows, and foreign workspaces', () => {
+    withRunStore((root) => {
+      for (const status of ['completed', 'failed', 'cancelled', 'interrupted']) {
+        storeRun(root, `run-${status}`, { status })
+      }
+      storeRun(root, 'run-verify', { definition: { id: 'verify' } })
+      storeRun(root, 'run-foreign', { workspaceKey: '/elsewhere/checkout' })
+      const activity = reviewActivity(root)
+      expect(activity.hold).toBe(false)
+      expect(activity.runs).toEqual([])
+    })
+  })
+
+  it('counts a live review from another session', () => {
+    withRunStore((root) => {
+      storeRun(root, 'run-a', { session: 'other-session' })
+      storeRun(root, 'run-b', { session: 'this-session', status: 'blocked' })
+      expect(reviewActivity(root).runs).toEqual(['run-a', 'run-b'])
+    })
+  })
+
+  it('matches the checkout with either separator, a trailing slash, and Windows case', () => {
+    withRunStore((root) => {
+      const slashed = root.replaceAll('\\', '/')
+      storeRun(root, 'run-a', { workspaceKey: `${slashed}/` })
+      if (process.platform === 'win32') {
+        storeRun(root, 'run-b', { workspaceKey: slashed.toUpperCase() })
+      }
+      expect(reviewActivity(root).runs).toEqual(
+        process.platform === 'win32' ? ['run-a', 'run-b'] : ['run-a'],
+      )
+    })
+  })
+
+  it('treats absent storage as no activity', () => {
+    const root = mkdtempSync(join(tmpdir(), 'dsh-dev-reviews-'))
+    try {
+      expect(reviewActivity(root)).toEqual({ hold: false, runs: [] })
+      expect(reviewActivity(root, ['run-a'])).toEqual({ hold: false, runs: [] })
+    } finally {
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('ignores temporary files and other non-run files', () => {
+    withRunStore((root) => {
+      const runs = join(root, '.dsh', 'workflows', 'runs')
+      writeFileSync(join(runs, 'run-a.json.1234.abcd.tmp'), '{"status":"running"}\n', 'utf8')
+      writeFileSync(join(runs, 'notes.txt'), '{"status":"running"}\n', 'utf8')
+      expect(reviewActivity(root).hold).toBe(false)
+      storeRun(root, 'run-a')
+      expect(reviewActivity(root).runs).toEqual(['run-a'])
+    })
+  })
+
+  it('reports an unreadable record and keeps the live review visible', () => {
+    withRunStore((root) => {
+      storeRun(root, 'run-a')
+      mkdirSync(join(root, '.dsh', 'workflows', 'runs', 'run-bad.json'))
+      writeFileSync(join(root, '.dsh', 'workflows', 'runs', 'run-torn.json'), '{', 'utf8')
+      const activity = reviewActivity(root)
+      expect(activity.hold).toBe(true)
+      expect(activity.runs).toEqual(['run-a'])
+      expect(activity.problem).toContain('run-bad.json')
+      rmSync(join(root, '.dsh', 'workflows', 'runs', 'run-bad.json'), { recursive: true })
+      rmSync(join(root, '.dsh', 'workflows', 'runs', 'run-torn.json'))
+      expect(reviewActivity(root)).toEqual({ hold: true, runs: ['run-a'] })
+    })
+  })
+
+  it('holds a change-intake run only while its spec review or approval is due', () => {
+    withRunStore((root) => {
+      const authoring = ['requirements', 'architecture', 'interface', 'create-change', 'spec']
+      const steps = (overrides: Record<string, string>) =>
+        [...authoring, 'spec-review', 'approval'].map((id) => ({
+          id,
+          state: overrides[id] ?? 'open',
+        }))
+      const authored = Object.fromEntries(authoring.map((id) => [id, 'done']))
+      storeRun(root, 'run-authoring', { definition: { id: 'change-intake' }, steps: steps({}) })
+      storeRun(root, 'run-review', {
+        definition: { id: 'change-intake' },
+        steps: steps({ ...authored, 'spec-review': 'open' }),
+      })
+      storeRun(root, 'run-approval', {
+        definition: { id: 'change-intake' },
+        steps: steps({ ...authored, 'spec-review': 'done', approval: 'blocked' }),
+      })
+      expect(reviewActivity(root).runs).toEqual(['run-approval', 'run-review'])
+    })
+  })
+
+  it('rechecks known runs only, then rescans once they clear', () => {
+    withRunStore((root) => {
+      storeRun(root, 'run-a')
+      storeRun(root, 'run-b')
+      expect(reviewActivity(root, ['run-a']).runs).toEqual(['run-a'])
+      storeRun(root, 'run-a', { status: 'completed' })
+      expect(reviewActivity(root, ['run-a']).runs).toEqual(['run-b'])
+      storeRun(root, 'run-b', { status: 'completed' })
+      expect(reviewActivity(root, ['run-a', 'run-b'])).toEqual({ hold: false, runs: [] })
+    })
   })
 })
 
@@ -941,11 +1091,31 @@ function createHarness(): Harness {
   const fakeCli = join(root, 'fake-cli.mjs')
   writeFileSync(fakeCli, FAKE_CLI, 'utf8')
   const fakeWatcher = join(root, 'fake-watcher.mjs')
-  writeFileSync(fakeWatcher, 'setInterval(function () {}, 1000)\n', 'utf8')
+  writeFileSync(
+    fakeWatcher,
+    [
+      "import { writeFileSync } from 'node:fs'",
+      "import { join } from 'node:path'",
+      "writeFileSync(join(process.env.FAKE_STATE_DIR, 'watcher.pid'), String(process.pid))",
+      'setInterval(function () {}, 1000)',
+      '',
+    ].join('\n'),
+    'utf8',
+  )
   const fakeGen = join(root, 'fake-gen.mjs')
   writeFileSync(
     fakeGen,
-    "import { appendFileSync } from 'node:fs'\nappendFileSync(process.env.FAKE_STATE_DIR + '/gen.log', 'gen\\n')\n",
+    [
+      "import { appendFileSync, existsSync } from 'node:fs'",
+      "import { join } from 'node:path'",
+      'const state = process.env.FAKE_STATE_DIR',
+      "appendFileSync(join(state, 'gen.log'), 'gen\\n')",
+      "if (existsSync(join(state, 'gen.fail'))) {",
+      "  console.error('gen failed for the test')",
+      '  process.exit(1)',
+      '}',
+      '',
+    ].join('\n'),
     'utf8',
   )
   const env: NodeJS.ProcessEnv = {
@@ -990,6 +1160,37 @@ async function waitFor(predicate: () => boolean, timeoutMs = 15_000): Promise<vo
       throw new Error('timed out waiting for the development host')
     await new Promise((resolve) => setTimeout(resolve, 20))
   }
+}
+
+/** Write one stored workflow run under a checkout for the runner's scheduling read. */
+function storeRun(root: string, id: string, fields: Record<string, unknown> = {}): void {
+  const directory = join(root, '.dsh', 'workflows', 'runs')
+  mkdirSync(directory, { recursive: true })
+  writeFileSync(
+    join(directory, `${id}.json`),
+    `${JSON.stringify(
+      {
+        v: 1,
+        id,
+        workspaceKey: root.replaceAll('\\', '/'),
+        status: 'running',
+        definition: { id: 'task-review' },
+        session: 'session-a',
+        steps: [],
+        ...fields,
+      },
+      null,
+      2,
+    )}\n`,
+    'utf8',
+  )
+}
+
+function genCount(harness: Harness): number {
+  if (!existsSync(harness.genLog)) return 0
+  return readFileSync(harness.genLog, 'utf8')
+    .split('\n')
+    .filter((line) => line !== '').length
 }
 
 function alive(pid: number): boolean {
@@ -1100,7 +1301,8 @@ describe('runDev (fake CLI, no Harness installation)', () => {
       const patch = readFileSync(join(harness.home, 'profiles', 'dev', 'cordis.patch.yml'), 'utf8')
       expect(patch).toContain('- id: ui-chat')
       expect(patch).toContain('- id: hmr')
-      expect(patch).toContain('lib')
+      expect(patch).toContain('root: []')
+      expect(patch).not.toContain(harness.pluginDir.replaceAll('\\', '/'))
       expect(readFileSync(join(harness.stateDir, 'installs.txt'), 'utf8')).toContain(
         'github:example/huashu#937',
       )
@@ -1231,14 +1433,26 @@ describe('runDev (fake CLI, no Harness installation)', () => {
       expect(patch).not.toContain('@deepseek-ai/dsh-hmr')
       expect(readFileSync(harness.genLog, 'utf8')).toContain('gen')
 
+      // A Client-only rebuild publishes output and writes no trigger.
+      const settled = patch.trimEnd()
+      writeFileSync(patchPath, settled, 'utf8')
+      const genBefore = genCount(harness)
+      const clientFile = join(harness.pluginDir, 'lib', 'client.js')
+      const clientTime = new Date(Date.now() + 4000)
+      utimesSync(clientFile, clientTime, clientTime)
+      await waitFor(() => harness.logs.some((line) => line.includes('client bundle refreshed')))
+      expect(genCount(harness)).toBe(genBefore + 1)
+      expect(readFileSync(patchPath, 'utf8')).toBe(settled)
+
       // A reused setup patch without a final newline must survive the trigger write.
-      writeFileSync(patchPath, patch.trimEnd(), 'utf8')
       const nested = join(harness.pluginDir, 'lib', 'index.js')
       const later = new Date(Date.now() + 5000)
       utimesSync(nested, later, later)
       await waitFor(() => harness.logs.some((line) => line.includes('host rebuild detected')))
       const triggered = readFileSync(patchPath, 'utf8')
       expect(triggered).toContain('- id: keep\n  name: "@deepseek-ai/dsh-keep"\n# dev rebuild')
+      expect(triggered.match(/# dev rebuild/gu)).toHaveLength(1)
+      expect(triggered.endsWith('# dev rebuild 1\n')).toBe(true)
       const parsed = parse(triggered) as Array<Record<string, unknown>>
       expect(parsed.find((entry) => entry.id === 'keep')).toEqual({
         id: 'keep',
@@ -1460,6 +1674,261 @@ describe('runDev (fake CLI, no Harness installation)', () => {
       expect(foreign.listening).toBe(true)
     } finally {
       await new Promise<void>((resolve) => foreign.close(() => resolve()))
+      await teardown(harness, running)
+    }
+  }, 30_000)
+
+  function startDev(
+    harness: Harness,
+    entry: ActiveRun,
+    argv: readonly string[],
+    beforeTriggerWrite?: () => void,
+  ): Promise<number> {
+    return runDev({
+      argv,
+      env: harness.env,
+      cwd: harness.root,
+      home: harness.home,
+      packages: harness.packages,
+      setupPackageDir: harness.setupPackageDir,
+      hindsight: false,
+      runtimeVersion: '0.0.0',
+      genCommand: harness.genCommand,
+      watcherCommand: harness.watcherCommand,
+      log: (line) => harness.logs.push(line),
+      signal: entry.controller?.signal,
+      ...(beforeTriggerWrite === undefined ? {} : { beforeTriggerWrite }),
+    })
+  }
+
+  function touch(file: string, milliseconds: number): void {
+    const stamp = new Date(Date.now() + milliseconds)
+    utimesSync(file, stamp, stamp)
+  }
+
+  async function pause(milliseconds: number): Promise<void> {
+    await new Promise<void>((resolve) => setTimeout(resolve, milliseconds))
+  }
+
+  it('defers host rebuilds while reviews are live and applies the latest output once', async () => {
+    const harness = createHarness()
+    const port = await freePort()
+    harness.env.FAKE_PORT = String(port)
+    const entry: ActiveRun = { controller: new AbortController() }
+    const running: ActiveRun[] = [entry]
+    try {
+      storeRun(harness.root, 'run-task', { definition: { id: 'task-review' }, session: 'one' })
+      storeRun(harness.root, 'run-integration', {
+        definition: { id: 'integration-review' },
+        status: 'blocked',
+        session: 'two',
+      })
+      entry.run = startDev(harness, entry, [])
+      await waitFor(() => harness.logs.includes(`development page: http://127.0.0.1:${port}/`))
+      const patchPath = join(harness.home, 'profiles', 'dev', 'cordis.patch.yml')
+      const hostPid = readPid(harness, 'host.pid')
+      const hostFile = join(harness.pluginDir, 'lib', 'index.js')
+      const clientFile = join(harness.pluginDir, 'lib', 'client.js')
+
+      touch(hostFile, 5000)
+      await waitFor(() => harness.logs.some((line) => line.includes('host rebuild deferred')))
+      expect(readFileSync(patchPath, 'utf8')).not.toContain('# dev rebuild')
+
+      // The Client half keeps advancing, including in a mixed rebuild.
+      const genBefore = genCount(harness)
+      touch(clientFile, 6000)
+      await waitFor(() => harness.logs.some((line) => line.includes('client bundle refreshed')))
+      expect(genCount(harness)).toBe(genBefore + 1)
+      expect(readFileSync(patchPath, 'utf8')).not.toContain('# dev rebuild')
+
+      touch(hostFile, 7000)
+      touch(clientFile, 8000)
+      await waitFor(
+        () => harness.logs.filter((line) => line.includes('client bundle refreshed')).length >= 2,
+      )
+      expect(readFileSync(patchPath, 'utf8')).not.toContain('# dev rebuild')
+      expect(readPid(harness, 'host.pid')).toBe(hostPid)
+
+      // One review settling still holds the update; the last one releases it.
+      storeRun(harness.root, 'run-task', {
+        definition: { id: 'task-review' },
+        status: 'completed',
+      })
+      await pause(1500)
+      expect(readFileSync(patchPath, 'utf8')).not.toContain('# dev rebuild')
+
+      storeRun(harness.root, 'run-integration', {
+        definition: { id: 'integration-review' },
+        status: 'completed',
+      })
+      await waitFor(() =>
+        harness.logs.some((line) => line.includes('deferred host rebuild applied')),
+      )
+      const applied = readFileSync(patchPath, 'utf8')
+      expect(applied.match(/# dev rebuild/gu)).toHaveLength(1)
+      expect(applied.trimEnd().endsWith('# dev rebuild 1')).toBe(true)
+      expect(applied).toContain('- id: ui-chat')
+      expect(readPid(harness, 'host.pid')).toBe(hostPid)
+
+      // No further artifact edit is needed to apply; quiet ticks keep one trigger.
+      await pause(1500)
+      expect(readFileSync(patchPath, 'utf8').match(/# dev rebuild/gu)).toHaveLength(1)
+
+      entry.controller?.abort()
+      expect(await entry.run).toBe(130)
+    } finally {
+      await teardown(harness, running)
+    }
+  }, 40_000)
+
+  it('keeps a host rebuild pending when setup generation fails', async () => {
+    const harness = createHarness()
+    const port = await freePort()
+    harness.env.FAKE_PORT = String(port)
+    const entry: ActiveRun = { controller: new AbortController() }
+    const running: ActiveRun[] = [entry]
+    try {
+      entry.run = startDev(harness, entry, [])
+      await waitFor(() => harness.logs.includes(`development page: http://127.0.0.1:${port}/`))
+      const patchPath = join(harness.home, 'profiles', 'dev', 'cordis.patch.yml')
+      const settled = readFileSync(patchPath, 'utf8')
+      writeFileSync(join(harness.stateDir, 'gen.fail'), 'fail\n', 'utf8')
+      touch(join(harness.pluginDir, 'lib', 'index.js'), 5000)
+      await waitFor(() => harness.logs.some((line) => line.includes('pnpm gen failed')))
+      expect(readFileSync(patchPath, 'utf8')).toBe(settled)
+      await pause(1500)
+      expect(readFileSync(patchPath, 'utf8')).toBe(settled)
+
+      rmSync(join(harness.stateDir, 'gen.fail'))
+      await waitFor(() => harness.logs.some((line) => line.includes('host rebuild detected')))
+      expect(readFileSync(patchPath, 'utf8').match(/# dev rebuild/gu)).toHaveLength(1)
+      entry.controller?.abort()
+      expect(await entry.run).toBe(130)
+    } finally {
+      await teardown(harness, running)
+    }
+  }, 30_000)
+
+  it('retains a host rebuild while review state is unreadable, then recovers', async () => {
+    const harness = createHarness()
+    const port = await freePort()
+    harness.env.FAKE_PORT = String(port)
+    const entry: ActiveRun = { controller: new AbortController() }
+    const running: ActiveRun[] = [entry]
+    const broken = join(harness.root, '.dsh', 'workflows', 'runs', 'run-broken.json')
+    try {
+      entry.run = startDev(harness, entry, ['--plugin', 'plugin-alpha'])
+      await waitFor(() => harness.logs.includes(`development page: http://127.0.0.1:${port}/`))
+      const patchPath = join(harness.home, 'profiles', 'dev', 'cordis.patch.yml')
+      mkdirSync(broken, { recursive: true })
+      touch(join(harness.pluginDir, 'lib', 'index.js'), 5000)
+      await waitFor(() => harness.logs.some((line) => line.includes('cannot read review state')))
+      expect(readFileSync(patchPath, 'utf8')).not.toContain('# dev rebuild')
+      await pause(1500)
+      expect(readFileSync(patchPath, 'utf8')).not.toContain('# dev rebuild')
+
+      rmSync(broken, { recursive: true })
+      await waitFor(() =>
+        harness.logs.some((line) => line.includes('deferred host rebuild applied')),
+      )
+      expect(readFileSync(patchPath, 'utf8').match(/# dev rebuild/gu)).toHaveLength(1)
+      entry.controller?.abort()
+      expect(await entry.run).toBe(130)
+    } finally {
+      await teardown(harness, running)
+    }
+  }, 30_000)
+
+  it('does not restart the host when a review appears before the fallback', async () => {
+    const harness = createHarness()
+    const port = await freePort()
+    harness.env.FAKE_PORT = String(port)
+    const entry: ActiveRun = { controller: new AbortController() }
+    const running: ActiveRun[] = [entry]
+    const patchPath = join(harness.home, 'profiles', 'dev', 'cordis.patch.yml')
+    try {
+      let appeared = false
+      entry.run = startDev(harness, entry, ['--plugin', 'plugin-alpha'], () => {
+        if (appeared) return
+        appeared = true
+        storeRun(harness.root, 'run-late', { definition: { id: 'spec-review' } })
+      })
+      await waitFor(() => harness.logs.includes(`development page: http://127.0.0.1:${port}/`))
+      const hostPid = readPid(harness, 'host.pid')
+      chmodSync(patchPath, 0o444)
+      touch(join(harness.pluginDir, 'lib', 'index.js'), 5000)
+      await waitFor(() => harness.logs.some((line) => line.includes('not restarted')))
+      expect(readPid(harness, 'host.pid')).toBe(hostPid)
+      expect(readFileSync(patchPath, 'utf8')).not.toContain('# dev rebuild')
+
+      // The write path recovers once the review settles and the patch is writable.
+      chmodSync(patchPath, 0o666)
+      storeRun(harness.root, 'run-late', {
+        definition: { id: 'spec-review' },
+        status: 'completed',
+      })
+      await waitFor(() =>
+        harness.logs.some((line) => line.includes('deferred host rebuild applied')),
+      )
+      expect(readFileSync(patchPath, 'utf8').match(/# dev rebuild/gu)).toHaveLength(1)
+      expect(readPid(harness, 'host.pid')).toBe(hostPid)
+      entry.controller?.abort()
+      expect(await entry.run).toBe(130)
+    } finally {
+      if (existsSync(patchPath)) chmodSync(patchPath, 0o666)
+      await teardown(harness, running)
+    }
+  }, 30_000)
+
+  it('restarts only the owned host child when the trigger cannot be written', async () => {
+    const harness = createHarness()
+    const port = await freePort()
+    harness.env.FAKE_PORT = String(port)
+    const entry: ActiveRun = { controller: new AbortController() }
+    const running: ActiveRun[] = [entry]
+    const patchPath = join(harness.home, 'profiles', 'dev', 'cordis.patch.yml')
+    try {
+      entry.run = startDev(harness, entry, ['--plugin', 'plugin-alpha'])
+      await waitFor(() => harness.logs.includes(`development page: http://127.0.0.1:${port}/`))
+      const oldHost = readPid(harness, 'host.pid')
+      const watcherPid = readPid(harness, 'watcher.pid')
+      chmodSync(patchPath, 0o444)
+      touch(join(harness.pluginDir, 'lib', 'index.js'), 5000)
+      await waitFor(() =>
+        harness.logs.some((line) => line.includes('restarting the development host')),
+      )
+      await waitFor(() => readPid(harness, 'host.pid') !== oldHost)
+      expect(await waitDead(oldHost)).toBe(true)
+      expect(readPid(harness, 'watcher.pid')).toBe(watcherPid)
+      expect(alive(watcherPid)).toBe(true)
+      chmodSync(patchPath, 0o666)
+      entry.controller?.abort()
+      expect(await entry.run).toBe(130)
+    } finally {
+      if (existsSync(patchPath)) chmodSync(patchPath, 0o666)
+      await teardown(harness, running)
+    }
+  }, 30_000)
+
+  it('writes no trigger after stopping with deferred host work', async () => {
+    const harness = createHarness()
+    const port = await freePort()
+    harness.env.FAKE_PORT = String(port)
+    const entry: ActiveRun = { controller: new AbortController() }
+    const running: ActiveRun[] = [entry]
+    try {
+      storeRun(harness.root, 'run-live')
+      entry.run = startDev(harness, entry, ['--plugin', 'plugin-alpha'])
+      await waitFor(() => harness.logs.includes(`development page: http://127.0.0.1:${port}/`))
+      const patchPath = join(harness.home, 'profiles', 'dev', 'cordis.patch.yml')
+      touch(join(harness.pluginDir, 'lib', 'index.js'), 5000)
+      await waitFor(() => harness.logs.some((line) => line.includes('host rebuild deferred')))
+      entry.controller?.abort()
+      expect(await entry.run).toBe(130)
+      storeRun(harness.root, 'run-live', { status: 'completed' })
+      await pause(1500)
+      expect(readFileSync(patchPath, 'utf8')).not.toContain('# dev rebuild')
+    } finally {
       await teardown(harness, running)
     }
   }, 30_000)
