@@ -292,19 +292,17 @@ export function reconcilePlan(
   return { removals, addition: requested }
 }
 
-function entryText(libDir: string, indent = ''): string {
-  const normalized = libDir.replaceAll('\\', '/')
+function entryText(indent = ''): string {
   return [
     `${indent}- id: hmr`,
     `${indent}  name: "@deepseek-ai/dsh-hmr"`,
     `${indent}  config:`,
-    `${indent}    root: [${JSON.stringify(normalized)}]`,
+    `${indent}    root: []`,
   ].join('\n')
 }
 
-function flowEntry(libDir: string): string {
-  const normalized = libDir.replaceAll('\\', '/')
-  return `{ id: hmr, name: "@deepseek-ai/dsh-hmr", config: { root: [${JSON.stringify(normalized)}] } }`
+function flowEntry(): string {
+  return '{ id: hmr, name: "@deepseek-ai/dsh-hmr", config: { root: [] } }'
 }
 
 function withFinalNewline(text: string): string {
@@ -385,7 +383,9 @@ function replaceBlock(text: string, item: YAMLMap, entry: string): string {
 
 /**
  * Rewrite the development profile patch by touching only the entry the
- * command owns, `id: hmr` naming the module-watch package.
+ * command owns, `id: hmr` naming the module-watch package. The entry keeps an
+ * empty module-watch root: Host updates reach the running host only through the
+ * runner's trigger, never through a second watch path the runner cannot guard.
  *
  * The edit is source-preserving on purpose: a YAML parse/stringify round trip
  * would turn Harness `!!js` expressions in unrelated entries into plain
@@ -393,11 +393,7 @@ function replaceBlock(text: string, item: YAMLMap, entry: string): string {
  * sequences, inline comments, and an indicator on its own line are handled
  * without reserializing anything the command does not own.
  */
-export function patchText(
-  existing: string | undefined,
-  mode: 'setup' | 'plugin',
-  plugin?: { libDir: string },
-): string {
+export function patchText(existing: string | undefined, mode: 'setup' | 'plugin'): string {
   const text = (existing ?? '').replaceAll('\r\n', '\n')
   const document = parsePatch(text)
   const sequence = isSeq(document.contents) ? document.contents : undefined
@@ -413,20 +409,15 @@ export function patchText(
     return result.trim() === '' ? '[]\n' : withFinalNewline(result)
   }
 
-  const libDir = plugin?.libDir
-  if (libDir === undefined) throw new Error('plugin mode needs the linked package build directory')
-
   if (owned !== undefined && isMap(owned)) {
     if (flow) {
       const range = owned.range
       if (range === undefined || range === null) {
         throw new Error('the development profile patch entry has no source range')
       }
-      return withFinalNewline(
-        `${text.slice(0, range[0])}${flowEntry(libDir)}${text.slice(range[2])}`,
-      )
+      return withFinalNewline(`${text.slice(0, range[0])}${flowEntry()}${text.slice(range[2])}`)
     }
-    return replaceBlock(text, owned, entryText(libDir, itemBounds(text, owned).indent))
+    return replaceBlock(text, owned, entryText(itemBounds(text, owned).indent))
   }
 
   if (sequence !== undefined && flow && sequence.items.length > 0) {
@@ -453,9 +444,7 @@ export function patchText(
         break
       }
     }
-    return withFinalNewline(
-      `${text.slice(0, close)}${separator}${flowEntry(libDir)}${text.slice(close)}`,
-    )
+    return withFinalNewline(`${text.slice(0, close)}${separator}${flowEntry()}${text.slice(close)}`)
   }
 
   if (sequence !== undefined && sequence.items.length > 0) {
@@ -465,7 +454,7 @@ export function patchText(
     const before = text.slice(0, end)
     const after = text.slice(end)
     const separator = before.endsWith('\n') ? '' : '\n'
-    return `${before}${separator}${entryText(libDir, indent)}\n${after}`
+    return `${before}${separator}${entryText(indent)}\n${after}`
   }
 
   if (sequence !== undefined) {
@@ -475,13 +464,13 @@ export function patchText(
     }
     const [start, end] = range
     const after = text.slice(end)
-    const entry = entryText(libDir)
+    const entry = entryText()
     const insertion = after.startsWith('\n') ? entry : `${entry}\n`
     return withFinalNewline(`${text.slice(0, start)}${insertion}${after}`)
   }
 
   const separator = text === '' || text.endsWith('\n') ? '' : '\n'
-  return `${text}${separator}${entryText(libDir)}\n`
+  return `${text}${separator}${entryText()}\n`
 }
 
 /**
@@ -545,6 +534,85 @@ export function cliDisplay(resolution: CliResolution, version?: string): string 
 export function recompositionTrigger(existing: string, counter: number): string {
   const separator = existing === '' || existing.endsWith('\n') ? '' : '\n'
   return `${separator}# dev rebuild ${String(counter)}\n`
+}
+
+/** Definition ids whose live run reviews a change in this checkout. */
+const REVIEW_DEFINITION_IDS = new Set(['task-review', 'spec-review', 'integration-review'])
+
+/** The change-intake steps that author a change; its review follows them. */
+const INTAKE_AUTHORING_STEPS = [
+  'requirements',
+  'architecture',
+  'interface',
+  'create-change',
+  'spec',
+]
+
+/** The change-intake steps that run the spec review and hold its owner approval. */
+const INTAKE_REVIEW_STEPS = ['spec-review', 'approval']
+
+/** One workspace key two spellings share: Workflows folds case on Windows. */
+function workspaceKey(value: string): string {
+  const normalized = value.replaceAll('\\', '/').replace(/\/+$/u, '')
+  return process.platform === 'win32' ? normalized.toLowerCase() : normalized
+}
+
+/** Whether two spellings name the same checkout, as Workflows compares runs. */
+function sameWorkspace(left: string, right: string): boolean {
+  return workspaceKey(left) === workspaceKey(right)
+}
+
+/** The definition id of a stored run, including the legacy string shape. */
+function definitionId(definition: unknown): string | undefined {
+  if (typeof definition === 'string') return definition
+  if (typeof definition === 'object' && definition !== null) {
+    const id = (definition as { id?: unknown }).id
+    if (typeof id === 'string') return id
+  }
+  return undefined
+}
+
+/** One named step's stored state, if the record carries it. */
+function stepState(steps: unknown, wanted: string): string | undefined {
+  if (!Array.isArray(steps)) return undefined
+  for (const step of steps) {
+    if (typeof step !== 'object' || step === null) continue
+    const record = step as { id?: unknown; state?: unknown }
+    if (record.id === wanted && typeof record.state === 'string') return record.state
+  }
+  return undefined
+}
+
+/**
+ * Whether one stored run holds a Host update for this checkout. The record is a
+ * scheduling signal only, never approval evidence: any session's live review
+ * protects the shared host, and an unrelated, foreign, or settled run does not.
+ */
+export function runHoldsHostUpdate(record: unknown, workspace: string): boolean {
+  if (typeof record !== 'object' || record === null) return false
+  const run = record as {
+    workspaceKey?: unknown
+    status?: unknown
+    definition?: unknown
+    steps?: unknown
+  }
+  if (typeof run.workspaceKey !== 'string' || !sameWorkspace(run.workspaceKey, workspace)) {
+    return false
+  }
+  if (run.status !== 'running' && run.status !== 'blocked') return false
+  const id = definitionId(run.definition)
+  if (id === undefined) return false
+  if (REVIEW_DEFINITION_IDS.has(id)) return true
+  // A change-intake run reuses its own definition id while it runs the spec
+  // review and waits for owner approval, so hold once its authoring is done.
+  if (id !== 'change-intake') return false
+  return (
+    INTAKE_AUTHORING_STEPS.every((step) => stepState(run.steps, step) === 'done') &&
+    INTAKE_REVIEW_STEPS.some((step) => {
+      const state = stepState(run.steps, step)
+      return state === 'open' || state === 'blocked'
+    })
+  )
 }
 
 /** What a set of rebuilt artifacts requires. */
