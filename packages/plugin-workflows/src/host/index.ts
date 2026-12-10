@@ -9646,6 +9646,7 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
           let unreadable = false
           // The settled record carries its owner session: a neighbour agent of the
           // same tree must reach the same deny as the parent that created the child.
+          // Ambiguous or unreadable records refuse the resume instead of guessing.
           let guardSession = String(agent.session.id)
           if (root === undefined && target !== undefined && guardWorkspace !== undefined) {
             const lookup = await retiredRootOfChild(await laneRootStoreRoot(guardWorkspace), target)
