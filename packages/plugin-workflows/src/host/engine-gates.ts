@@ -1379,12 +1379,18 @@ export interface GoalGuardInput {
   readonly workspace: string
   readonly definitions: readonly Definition[]
   readonly exec: { readonly name: string; readonly arguments?: unknown }
+  /**
+   * The active changes this session is involved in. Read only when the call is a
+   * goal completion and the task-review definition is installed.
+   */
+  readonly involved: () => Promise<ReadonlySet<string>>
 }
 
 /**
- * The goal-complete guard: completing a goal is refused while an active change
- * has a checked task without a portable task-review PASS. The check is the same
- * portable-approval coverage the archive gate uses.
+ * The goal-complete guard: completing a goal is refused while a change the
+ * session is involved in has a checked task without a portable task-review
+ * PASS. The check is the same portable-approval coverage the archive gate uses;
+ * changes outside the session's involvement never decide this goal.
  */
 export async function goalCompletionRefusal(input: GoalGuardInput): Promise<string | undefined> {
   if (input.exec.name !== 'update_goal') return undefined
@@ -1392,15 +1398,11 @@ export async function goalCompletionRefusal(input: GoalGuardInput): Promise<stri
     return undefined
   }
   if (!input.definitions.some((definition) => definition.id === 'task-review')) return undefined
-  let names: string[]
-  try {
-    names = await readdir(join(input.workspace, 'openspec', 'changes'))
-  } catch {
-    return undefined
-  }
+  const names = [...(await input.involved())]
+    .filter((name) => CHANGE_NAME.test(name) && name !== 'archive')
+    .sort()
   const gaps: string[] = []
   for (const name of names) {
-    if (!/^[a-z0-9][a-z0-9-]*$/u.test(name) || name === 'archive') continue
     let markdown: string
     try {
       markdown = await readFile(

@@ -7967,10 +7967,12 @@ export function apply(ctx, config = {}) {
                     }
                 }
             }
-            // The goal must not complete while a checked task has no portable PASS.
+            // The goal must not complete while an involved change's checked task
+            // has no portable PASS; another session's change never decides this goal.
             const goalRefusal = await goalCompletionRefusal({
                 workspace,
                 definitions,
+                involved: () => involvedChangesOf(workspace, sessionId, turns.get(sessionId)),
                 exec: {
                     name: exec.name,
                     ...(exec.arguments === undefined ? {} : { arguments: exec.arguments }),

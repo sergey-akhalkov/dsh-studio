@@ -9584,10 +9584,12 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
             }
           }
         }
-        // The goal must not complete while a checked task has no portable PASS.
+        // The goal must not complete while an involved change's checked task
+        // has no portable PASS; another session's change never decides this goal.
         const goalRefusal = await goalCompletionRefusal({
           workspace,
           definitions,
+          involved: () => involvedChangesOf(workspace, sessionId, turns.get(sessionId)),
           exec: {
             name: exec.name,
             ...(exec.arguments === undefined ? {} : { arguments: exec.arguments }),
@@ -9818,7 +9820,7 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
   const involvedChangesOf = async (
     workspace: string,
     session: string,
-    turn: number,
+    turn: number | undefined,
   ): Promise<Set<string>> => {
     const changes = new Set<string>(involvedChangesBySession.get(`${workspace}\0${session}`) ?? [])
     for (const change of await readInvolvement(workspace, session)) changes.add(change)

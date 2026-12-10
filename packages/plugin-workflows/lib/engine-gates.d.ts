@@ -181,10 +181,16 @@ export interface GoalGuardInput {
         readonly name: string;
         readonly arguments?: unknown;
     };
+    /**
+     * The active changes this session is involved in. Read only when the call is a
+     * goal completion and the task-review definition is installed.
+     */
+    readonly involved: () => Promise<ReadonlySet<string>>;
 }
 /**
- * The goal-complete guard: completing a goal is refused while an active change
- * has a checked task without a portable task-review PASS. The check is the same
- * portable-approval coverage the archive gate uses.
+ * The goal-complete guard: completing a goal is refused while a change the
+ * session is involved in has a checked task without a portable task-review
+ * PASS. The check is the same portable-approval coverage the archive gate uses;
+ * changes outside the session's involvement never decide this goal.
  */
 export declare function goalCompletionRefusal(input: GoalGuardInput): Promise<string | undefined>;

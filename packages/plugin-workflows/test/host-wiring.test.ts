@@ -14455,6 +14455,10 @@ describe('engine-owned gates', () => {
     const change = join(workspace, 'openspec', 'changes', 'auth')
     await mkdir(change, { recursive: true })
     await writeFile(join(change, 'tasks.md'), '# Tasks\n\n- [x] 1.1 First task\n', 'utf8')
+    // An unrelated session's unapproved change never decides this session's goal.
+    const unrelated = join(workspace, 'openspec', 'changes', 'unrelated')
+    await mkdir(unrelated, { recursive: true })
+    await writeFile(join(unrelated, 'tasks.md'), '# Tasks\n\n- [x] 1.1 Other task\n', 'utf8')
     const host = fakeHost(workspace)
     apply(host.ctx as never)
     await new Promise((resolve) => setTimeout(resolve, 100))
@@ -14478,10 +14482,18 @@ describe('engine-owned gates', () => {
       )) as { kind?: string; reason?: string } | undefined
       return { ...(decision === undefined ? {} : { decision }), nextCalled }
     }
+    // Without involvement another session's unapproved change never decides this goal.
+    const uninvolved = await complete()
+    expect(uninvolved.nextCalled).toBe(true)
+    expect(uninvolved.decision?.kind).toBe('continue')
+    // The session's own write attributes the change; its checked task then decides.
+    await gateWrite(host, 'openspec/changes/auth/tasks.md')
     const refused = await complete()
     expect(refused.nextCalled).toBe(false)
     expect(refused.decision?.kind).toBe('deny')
     expect(refused.decision?.reason).toContain('goal completion refused')
+    expect(refused.decision?.reason).toContain('change "auth"')
+    expect(refused.decision?.reason).not.toContain('unrelated')
     expect(refused.decision?.reason).toContain('no portable task-review PASS')
     const taskId = createHash('sha256').update('First task').digest('hex').slice(0, 16)
     await mkdir(join(change, 'reviews'), { recursive: true })

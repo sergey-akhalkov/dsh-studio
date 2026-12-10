@@ -185,16 +185,119 @@ describe('the note action', () => {
 
 describe('the goal-complete guard', () => {
   const taskReview = { id: 'task-review' } as unknown as Definition
+  const complete = { name: 'update_goal', arguments: { action: 'complete' } }
+  const involvedIn =
+    (...changes: string[]) =>
+    async (): Promise<Set<string>> =>
+      new Set(changes)
+  /** Never-read involvement: the cheap applicability checks must run first. */
+  const unreadInvolvement = async (): Promise<Set<string>> => {
+    throw new Error('the guard read the session involvement before deciding it applies')
+  }
+
+  /** A second change in the same workspace, outside or inside the session. */
+  async function addPlan(root: string, change: string, plan: string): Promise<void> {
+    const directory = join(root, 'openspec', 'changes', change)
+    await mkdir(directory, { recursive: true })
+    await writeFile(join(directory, 'tasks.md'), plan, 'utf8')
+  }
+
+  it('allows completion when the only unapproved change is outside the session', async () => {
+    const root = await workspace()
+    await addPlan(root, 'change-b', '# Tasks\n\n- [x] 1.1 Other session task\n')
+    const refusal = await goalCompletionRefusal({
+      workspace: root,
+      definitions: [taskReview],
+      exec: complete,
+      involved: involvedIn('change-a'),
+    })
+    expect(refusal).toBeUndefined()
+  })
+
+  it('refuses an unapproved checked task in an involved change and names only it', async () => {
+    const root = await workspace('# Tasks\n\n- [x] 1.1 Owned task\n')
+    await addPlan(root, 'change-b', '# Tasks\n\n- [x] 1.1 Other session task\n')
+    const refusal = await goalCompletionRefusal({
+      workspace: root,
+      definitions: [taskReview],
+      exec: complete,
+      involved: involvedIn('change-a'),
+    })
+    expect(refusal).toContain('goal completion refused')
+    expect(refusal).toContain('change "change-a"')
+    expect(refusal).not.toContain('change-b')
+  })
+
+  it('allows completion when the session is involved in no change', async () => {
+    const root = await workspace('# Tasks\n\n- [x] 1.1 Other session task\n')
+    const refusal = await goalCompletionRefusal({
+      workspace: root,
+      definitions: [taskReview],
+      exec: complete,
+      involved: involvedIn(),
+    })
+    expect(refusal).toBeUndefined()
+  })
+
+  it('keeps an unreadable tasks.md fatal only for an involved change', async () => {
+    const root = await workspace()
+    await mkdir(join(root, 'openspec', 'changes', 'change-b'), { recursive: true })
+    // The unrelated change has no tasks.md; an uninvolved session still completes.
+    expect(
+      await goalCompletionRefusal({
+        workspace: root,
+        definitions: [taskReview],
+        exec: complete,
+        involved: involvedIn('change-a'),
+      }),
+    ).toBeUndefined()
+    const refusal = await goalCompletionRefusal({
+      workspace: root,
+      definitions: [taskReview],
+      exec: complete,
+      involved: involvedIn('change-a', 'change-b'),
+    })
+    expect(refusal).toContain('change "change-b" has no readable tasks.md')
+  })
 
   it('refuses an unnumbered checked task that the task parser cannot match', async () => {
     const root = await workspace('# Tasks\n\n- [x] Implement feature\n')
     const refusal = await goalCompletionRefusal({
       workspace: root,
       definitions: [taskReview],
-      exec: { name: 'update_goal', arguments: { action: 'complete' } },
+      exec: complete,
+      involved: involvedIn('change-a'),
     })
     expect(refusal).toContain('goal completion refused')
     expect(refusal).toContain('is not a numbered task')
+  })
+
+  it('leaves other actions and a missing task-review definition alone', async () => {
+    const root = await workspace('# Tasks\n\n- [x] 1.1 Owned task\n')
+    expect(
+      await goalCompletionRefusal({
+        workspace: root,
+        definitions: [taskReview],
+        exec: { name: 'update_goal', arguments: { action: 'pause' } },
+        involved: unreadInvolvement,
+      }),
+    ).toBeUndefined()
+    expect(
+      await goalCompletionRefusal({
+        workspace: root,
+        definitions: [],
+        exec: complete,
+        involved: unreadInvolvement,
+      }),
+    ).toBeUndefined()
+    expect(
+      await goalCompletionRefusal({
+        workspace: root,
+        definitions: [taskReview],
+        exec: { name: 'write', arguments: { action: 'complete' } },
+        involved: unreadInvolvement,
+      }),
+    ).toBeUndefined()
   })
 })
 

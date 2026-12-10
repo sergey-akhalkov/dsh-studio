@@ -1092,9 +1092,10 @@ export async function evaluateOwnedLaneGate(input) {
     };
 }
 /**
- * The goal-complete guard: completing a goal is refused while an active change
- * has a checked task without a portable task-review PASS. The check is the same
- * portable-approval coverage the archive gate uses.
+ * The goal-complete guard: completing a goal is refused while a change the
+ * session is involved in has a checked task without a portable task-review
+ * PASS. The check is the same portable-approval coverage the archive gate uses;
+ * changes outside the session's involvement never decide this goal.
  */
 export async function goalCompletionRefusal(input) {
     if (input.exec.name !== 'update_goal')
@@ -1104,17 +1105,11 @@ export async function goalCompletionRefusal(input) {
     }
     if (!input.definitions.some((definition) => definition.id === 'task-review'))
         return undefined;
-    let names;
-    try {
-        names = await readdir(join(input.workspace, 'openspec', 'changes'));
-    }
-    catch {
-        return undefined;
-    }
+    const names = [...(await input.involved())]
+        .filter((name) => CHANGE_NAME.test(name) && name !== 'archive')
+        .sort();
     const gaps = [];
     for (const name of names) {
-        if (!/^[a-z0-9][a-z0-9-]*$/u.test(name) || name === 'archive')
-            continue;
         let markdown;
         try {
             markdown = await readFile(join(input.workspace, 'openspec', 'changes', name, 'tasks.md'), 'utf8');
