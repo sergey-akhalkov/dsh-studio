@@ -6,7 +6,7 @@ import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import z from '@deepseek-ai/schemastery';
 import { LaneRootStoreError, laneRootOfChild, laneRootStoreRoot, linkedWorktreeRoot, markLaneRootLive, releaseLaneRoot, releaseLaneRootByChild, reserveLaneRoot, reserveLaneRootWhenFree, } from './lane-roots.js';
-import { forgetRetiredRoot, rememberRetiredRoot, retiredRootOfChild } from './retired-roots.js';
+import { forgetRetiredRoot, rememberRetiredRoot, retiredRootOf, retiredRootOfChild, } from './retired-roots.js';
 /** Cordis plugin name, equal to the package name. */
 export const name = '@dsh-studio/plugin-goal-continuity';
 /** Services the supervisor and the checkpoint tool need. */
@@ -8456,13 +8456,25 @@ function installLaneRootGuard(ctx, stateFor) {
                     // the tree resolve the same settled root instead of the sender's session.
                     let guardSession = String(agent.session.id);
                     if (root === undefined && target !== undefined && guardWorkspace !== undefined) {
-                        const lookup = await retiredRootOfChild(await laneRootStoreRoot(guardWorkspace), target);
-                        if (lookup.status === 'record') {
-                            root = lookup.root;
-                            guardSession = lookup.session;
+                        const storeRoot = await laneRootStoreRoot(guardWorkspace);
+                        // A parent resumes its own child first; any other agent of the tree reads
+                        // the record's owner, so both name one settled root.
+                        const own = await retiredRootOf(storeRoot, target, guardSession);
+                        if (own.status === 'root') {
+                            root = own.root;
                         }
-                        else if (lookup.status === 'unreadable' || lookup.status === 'ambiguous') {
+                        else if (own.status === 'unreadable') {
                             unreadable = true;
+                        }
+                        else {
+                            const lookup = await retiredRootOfChild(storeRoot, target);
+                            if (lookup.status === 'record') {
+                                root = lookup.root;
+                                guardSession = lookup.session;
+                            }
+                            else if (lookup.status === 'unreadable' || lookup.status === 'ambiguous') {
+                                unreadable = true;
+                            }
                         }
                     }
                     if (unreadable) {
@@ -8608,15 +8620,18 @@ function installLaneRootGuard(ctx, stateFor) {
                 state.laneAssignments.delete(key);
             }
             // A child that already started keeps its root until its scoped exit.
-            const started = [...state.laneRootChildren].some(([, reserved]) => reserved.callId === callId && reserved.session === String(exec.agent?.session.id));
+            // The call id identifies the start; a neighbour's failed send must not release
+            // a child that a different session already bound.
+            const started = [...state.laneRootChildren].some(([, reserved]) => reserved.callId === callId);
             if (!started) {
                 void releaseLaneRoot(workspaceFor(ctx, exec.agent), callId, String(exec.agent.session.id), pending?.store).catch(() => undefined);
             }
             for (const [key, resumed] of [...pendingLaneResumes]) {
-                if (resumed.callId !== callId || resumed.session !== String(exec.agent?.session.id))
+                if (resumed.callId !== callId)
                     continue;
                 pendingLaneResumes.delete(key);
-                void releaseLaneRoot(workspaceFor(ctx, exec.agent), callId, String(exec.agent.session.id), resumed.store).catch(() => undefined);
+                // Release under the recorded owner: a neighbour may have sent the message.
+                void releaseLaneRoot(workspaceFor(ctx, exec.agent), callId, resumed.session, resumed.store).catch(() => undefined);
             }
         }
         catch {
