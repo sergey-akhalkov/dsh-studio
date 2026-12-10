@@ -1,0 +1,15 @@
+{
+  "coordinators": ["coordinator-session"],
+  "rows": [
+    {
+      "id": "ordinary-session",
+      "title": "Coordinator · repo · #1",
+      "status": "idle"
+    },
+    {
+      "id": "coordinator-session",
+      "title": "Coordinator · repo · #1",
+      "status": "idle"
+    }
+  ]
+}
