@@ -8,7 +8,7 @@
 
 Start group 2 only after group 1 is complete because `pnpm gen` copies the edited method files into the shipped package.
 
-- [ ] 2.1 Run `pnpm gen` to refresh the vendored copies. Inspect the generated diff to confirm it reflects the edited refactoring assets, then run `pnpm gen:check` and confirm it reports no drift.
+- [x] 2.1 Run `pnpm gen` to refresh the vendored copies. Inspect the generated diff to confirm it reflects the edited refactoring assets, then run `pnpm gen:check` and confirm it reports no drift.
 - [ ] 2.2 Run `pnpm validate:repo` and `openspec validate add-review-round-refactoring-signal --strict`. Confirm both pass with the delta targeting the existing `refactoring` capability.
 
 ## Workflow follow-up
