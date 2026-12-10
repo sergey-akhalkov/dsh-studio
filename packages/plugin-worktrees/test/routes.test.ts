@@ -4395,12 +4395,28 @@ describe('cached inventory and focused reads', { timeout: 240_000 }, () => {
       commonDir: identity.commonDir,
       ...(identity.commonId === undefined ? {} : { commonId: identity.commonId }),
     }
+    // Only the spelling of the tree differs between the registration the walk
+    // queued with and the background check's listing; a case-sensitive bounds
+    // key would keep the queued root alive.
+    const spell = (path: string): string =>
+      process.platform === 'win32' ? path.toUpperCase() : path
     let releaseDeep!: () => void
     const deepGate = new Promise<void>((resolve) => {
       releaseDeep = resolve
     })
     let deepHeld = false
     const host = hostFor({ root }, CONFIG, {
+      readIdentity: async (workspace, onCheckouts) => {
+        const checkouts = await listCheckouts(workspace)
+        onCheckouts?.(
+          checkouts.map((checkout) =>
+            samePathList([checkout.path], nested)
+              ? { ...checkout, path: spell(checkout.path) }
+              : checkout,
+          ),
+        )
+        return resolveRepositoryIdentity(workspace, {}, checkouts)
+      },
       readRepository: async (workspace, depth, seen, previousPaths) => {
         if (depth === 'full') {
           deepHeld = true
@@ -4544,6 +4560,190 @@ describe('cached inventory and focused reads', { timeout: 240_000 }, () => {
     }
   })
 
+  it('keeps a tree the id check saw out of an already active deep read', async () => {
+    const container = await mkdtemp(join(tmpdir(), 'worktrees-list-id-active-'))
+    temporary.push(container)
+    const root = join(container, 'repo')
+    await initRepo(root)
+    const nested = join(root, 'nested')
+    await mkdir(nested, { recursive: true })
+    await writeFile(join(nested, 'payload.bin'), 'x'.repeat(156_571), 'utf8')
+    const fake: CheckoutEntry = {
+      path: nested,
+      head: 'a'.repeat(40),
+      branch: 'lane-id-active',
+      detached: false,
+      bare: false,
+    }
+    const { commonDir, commonId } = await resolveRepositoryIdentity(root)
+    const expected = { commonDir, ...(commonId === undefined ? {} : { commonId }) }
+    let instant = Date.now()
+    let armed = false
+    let holdNext = false
+    let held = false
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const host = hostFor({ root }, CONFIG, {
+      now: () => instant,
+      readIdentity: async (workspace, onCheckouts) => {
+        const checkouts = await listCheckouts(workspace)
+        let listed: readonly CheckoutEntry[] = checkouts
+        if (holdNext && !held) {
+          // The id request lands while this deep read is still checking its
+          // registration, before it fixes its walk bounds.
+          held = true
+          await gate
+        } else if (armed) {
+          listed = [...checkouts, fake]
+        }
+        onCheckouts?.(listed)
+        return resolveRepositoryIdentity(workspace, {}, checkouts)
+      },
+      readRepository: async (workspace, depth, seen, previousPaths) =>
+        readRepository(workspace, {
+          readDepth: depth,
+          ...(seen === undefined
+            ? {}
+            : {
+                expectCommonDir: seen.commonDir,
+                ...(seen.commonId === undefined ? {} : { expectCommonId: seen.commonId }),
+              }),
+          ...(previousPaths === undefined ? {} : { excludeWalkPaths: previousPaths }),
+        }),
+    })
+    const opensOf = (path: string): number =>
+      vi.mocked(opendir).mock.calls.filter(([opened]) => samePathList([String(opened)], path))
+        .length
+    try {
+      await host.enroll(root)
+      const routes = createWorktreeRoutes(host.routes)
+      const list = async (params: Record<string, string>): Promise<ListPayload> =>
+        (await (await get(routes, WORKTREES_ROUTE, params)).json()) as ListPayload
+      await list({ session: 's1' })
+      while ((await list({ session: 's1' })).cache.deepAt === null) {
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      }
+      const overview = (await (
+        await get(routes, WORKTREE_OVERVIEW_ROUTE, { session: 's1' })
+      ).json()) as { workspaces: ReadonlyArray<{ id: string; primary: string }> }
+      const id = overview.workspaces.find((row) => samePathList([row.primary], root))?.id
+      expect(id).toBeDefined()
+      instant += 300_000
+      holdNext = true
+      vi.mocked(opendir).mockClear()
+      const stale = get(routes, WORKTREES_ROUTE, { session: 's1' })
+      while (!held) await new Promise((resolve) => setTimeout(resolve, 10))
+      armed = true
+      const first = (await (
+        await get(routes, WORKTREES_ROUTE, { workspace: id as string })
+      ).json()) as ListPayload
+      const firstParent = first.worktrees.find((row) => samePathList([row.path], root))
+      // The stored path invalidates the older deep facts before this response.
+      expect(firstParent?.deep).toBe(false)
+      release()
+      await stale
+      for (;;) {
+        const polled = await host.routes.views.inventory(root, expected)
+        if (polled.cache.deepAt !== null && polled.cache.state === 'fresh') break
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      }
+      const settled = await host.routes.views.inventory(root, expected)
+      const parent = settled.facts.worktrees.find((row) => samePathList([row.checkout.path], root))
+      expect(opensOf(nested)).toBe(0)
+      expect(parent?.deep).toBe(false)
+    } finally {
+      release()
+      host.dispose()
+    }
+  })
+
+  it('keeps a tree the id check saw out of a fresh deep snapshot', async () => {
+    const container = await mkdtemp(join(tmpdir(), 'worktrees-list-id-fresh-'))
+    temporary.push(container)
+    const root = join(container, 'repo')
+    await initRepo(root)
+    const nested = join(root, 'nested')
+    await mkdir(nested, { recursive: true })
+    await writeFile(join(nested, 'payload.bin'), 'x'.repeat(156_571), 'utf8')
+    const fake: CheckoutEntry = {
+      path: nested,
+      head: 'a'.repeat(40),
+      branch: 'lane-id-fresh',
+      detached: false,
+      bare: false,
+    }
+    const { commonDir, commonId } = await resolveRepositoryIdentity(root)
+    const expected = { commonDir, ...(commonId === undefined ? {} : { commonId }) }
+    const instant = Date.now()
+    let armed = false
+    const host = hostFor({ root }, CONFIG, {
+      now: () => instant,
+      readIdentity: async (workspace, onCheckouts) => {
+        const checkouts = await listCheckouts(workspace)
+        let listed: readonly CheckoutEntry[] = checkouts
+        // Only the id request's own check sees the nested tree; the deep read
+        // that the same request starts finds only the plain registration.
+        if (armed && onCheckouts !== undefined) {
+          armed = false
+          listed = [...checkouts, fake]
+        }
+        onCheckouts?.(listed)
+        return resolveRepositoryIdentity(workspace, {}, checkouts)
+      },
+      readRepository: async (workspace, depth, seen, previousPaths) =>
+        readRepository(workspace, {
+          readDepth: depth,
+          ...(seen === undefined
+            ? {}
+            : {
+                expectCommonDir: seen.commonDir,
+                ...(seen.commonId === undefined ? {} : { expectCommonId: seen.commonId }),
+              }),
+          ...(previousPaths === undefined ? {} : { excludeWalkPaths: previousPaths }),
+        }),
+    })
+    const opensOf = (path: string): number =>
+      vi.mocked(opendir).mock.calls.filter(([opened]) => samePathList([String(opened)], path))
+        .length
+    try {
+      await host.enroll(root)
+      const routes = createWorktreeRoutes(host.routes)
+      const list = async (params: Record<string, string>): Promise<ListPayload> =>
+        (await (await get(routes, WORKTREES_ROUTE, params)).json()) as ListPayload
+      await list({ session: 's1' })
+      while ((await list({ session: 's1' })).cache.deepAt === null) {
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      }
+      const overview = (await (
+        await get(routes, WORKTREE_OVERVIEW_ROUTE, { session: 's1' })
+      ).json()) as { workspaces: ReadonlyArray<{ id: string; primary: string }> }
+      const id = overview.workspaces.find((row) => samePathList([row.primary], root))?.id
+      expect(id).toBeDefined()
+      vi.mocked(opendir).mockClear()
+      armed = true
+      const first = (await (
+        await get(routes, WORKTREES_ROUTE, { workspace: id as string })
+      ).json()) as ListPayload
+      // The fresh deep snapshot predates the identity check: it is discarded,
+      // never served with a deep claim over the newly seen tree.
+      const firstParent = first.worktrees.find((row) => samePathList([row.path], root))
+      expect(firstParent?.deep).toBe(false)
+      for (;;) {
+        const polled = await host.routes.views.inventory(root, expected)
+        if (polled.cache.deepAt !== null && polled.cache.state === 'fresh') break
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      }
+      const settled = await host.routes.views.inventory(root, expected)
+      const parent = settled.facts.worktrees.find((row) => samePathList([row.checkout.path], root))
+      expect(opensOf(nested)).toBe(0)
+      expect(parent?.deep).toBe(false)
+    } finally {
+      host.dispose()
+    }
+  })
+
   it('hides a row only the id listing saw prunable', async () => {
     const container = await mkdtemp(join(tmpdir(), 'worktrees-id-prunable-'))
     temporary.push(container)
@@ -4562,7 +4762,11 @@ describe('cached inventory and focused reads', { timeout: 240_000 }, () => {
     }
     let armed = false
     let calls = 0
+    // A frozen clock keeps the settled snapshots fresh, so the first response
+    // after the size request is the one under test.
+    const instant = Date.now()
     const host = hostFor({ root }, CONFIG, {
+      now: () => instant,
       readIdentity: async (workspace, onCheckouts) => {
         const checkouts = await listCheckouts(workspace)
         let listed: readonly CheckoutEntry[] = checkouts
@@ -4624,17 +4828,11 @@ describe('cached inventory and focused reads', { timeout: 240_000 }, () => {
       expect(sizes.sizes.some((entry) => samePathList([entry.path], nested))).toBe(false)
       expect(opensOf(nested)).toBe(0)
       // The display snapshot still carries the old row; the prunable record from
-      // the identity check keeps it out of the list. The rescan may read the
-      // identity in the background, so wait for it while the listing stays armed.
-      const listedNested = async (): Promise<boolean> =>
-        (await list({ workspace: id as string })).worktrees.some((row) =>
-          samePathList([row.path], nested),
-        )
-      for (let attempt = 0; attempt < 250 && (await listedNested()); attempt += 1) {
-        await new Promise((resolve) => setTimeout(resolve, 20))
-      }
+      // the identity check must hide it in the very first list response, before
+      // any background refresh could drop it.
       armed = false
-      expect(await listedNested()).toBe(false)
+      const listed = await list({ workspace: id as string })
+      expect(listed.worktrees.some((row) => samePathList([row.path], nested))).toBe(false)
     } finally {
       host.dispose()
     }
@@ -4705,6 +4903,215 @@ describe('cached inventory and focused reads', { timeout: 240_000 }, () => {
       }
     } finally {
       opendirHold = undefined
+      host.dispose()
+    }
+  })
+
+  it('retires a queued parent root when a neighboring repository confirms a vanish', async () => {
+    const container = await mkdtemp(join(tmpdir(), 'worktrees-sizes-neighbor-vanish-'))
+    temporary.push(container)
+    const root = join(container, 'repo')
+    await initRepo(root)
+    const bRoot = join(container, 'repo-b')
+    await initRepo(bRoot)
+    const lane = join(root, 'b-lane')
+    const moved = join(container, 'b-lane-now')
+    const { commonDir } = await resolveRepositoryIdentity(root)
+    const host = hostFor({ root }, CONFIG, {
+      readRepository: async (workspace, depth, seen, previousPaths) =>
+        readRepository(workspace, {
+          readDepth: depth,
+          ...(seen === undefined
+            ? {}
+            : {
+                expectCommonDir: seen.commonDir,
+                ...(seen.commonId === undefined ? {} : { expectCommonId: seen.commonId }),
+              }),
+          ...(previousPaths === undefined ? {} : { excludeWalkPaths: previousPaths }),
+        }),
+    })
+    const opensOf = (path: string): number =>
+      vi.mocked(opendir).mock.calls.filter(([opened]) => samePathList([String(opened)], path))
+        .length
+    let held = false
+    opendirHold = async (path) => {
+      if (held || !samePathList([path], root)) return undefined
+      held = true
+      // A's bounds are fixed and its parent walk is running. Meanwhile B's tree
+      // appears inside A, B's snapshot sees it, and B confirms it vanished.
+      git(bRoot, ['worktree', 'add', '-q', '-b', 'lane-neighbor-vanish', lane])
+      await writeFile(join(lane, 'payload.bin'), 'x'.repeat(156_571), 'utf8')
+      await host.enroll(bRoot)
+      await host.routes.views.inventory(bRoot)
+      git(bRoot, ['worktree', 'move', lane, moved])
+      await mkdir(lane, { recursive: true })
+      await writeFile(join(lane, 'payload.bin'), 'x'.repeat(156_571), 'utf8')
+      await host.routes.views.measure(bRoot, true)
+    }
+    try {
+      const routes = createWorktreeRoutes(host.routes)
+      const rootForm = (): string => {
+        const found = worktreePaths(root).find((entry) => samePathList([entry], root))
+        if (found === undefined) throw new Error('no registered form of the parent')
+        return found
+      }
+      const sized = await post(routes, WORKTREE_SIZES_ROUTE, { session: 's1', rescan: true })
+      expect(sized.status).toBe(200)
+      const sizes = (await sized.json()) as {
+        sizes: ReadonlyArray<{ readonly path: string; readonly size: { readonly bytes: number } }>
+      }
+      // B's confirmed tombstone moved A's walk bounds while A was walking: the
+      // late result is refused instead of returned and cached.
+      expect(sizes.sizes.some((entry) => samePathList([entry.path], root))).toBe(false)
+      expect(host.routes.views.cachedSizes(commonDir, [rootForm()]).size).toBe(0)
+
+      // The next walk excludes the old tree and measures the actual size.
+      const expected = await measureCheckout({ root, excludeRoots: [lane] })
+      vi.mocked(opendir).mockClear()
+      const again = await post(routes, WORKTREE_SIZES_ROUTE, { session: 's1', rescan: true })
+      expect(again.status).toBe(200)
+      const againSizes = (await again.json()) as {
+        sizes: ReadonlyArray<{ readonly path: string; readonly size: { readonly bytes: number } }>
+      }
+      const parent = againSizes.sizes.find((entry) => samePathList([entry.path], root))
+      expect(opensOf(lane)).toBe(0)
+      expect(parent?.size.bytes).toBe(expected.bytes)
+    } finally {
+      opendirHold = undefined
+      host.dispose()
+    }
+  })
+
+  it('refuses a late measurement when a root leaves and returns under the same bounds', async () => {
+    const container = await mkdtemp(join(tmpdir(), 'worktrees-sizes-late-result-'))
+    temporary.push(container)
+    const root = join(container, 'repo')
+    await initRepo(root)
+    const lane = join(container, 'lane-late-result')
+    const moved = join(container, 'lane-late-result-moved')
+    git(root, ['worktree', 'add', '-q', '-b', 'lane-late-result', lane])
+    await writeFile(join(lane, 'keep.txt'), 'keep\n', 'utf8')
+    const { commonDir } = await resolveRepositoryIdentity(root)
+    const host = hostFor({ root }, CONFIG, {
+      readRepository: async (workspace, depth, seen, previousPaths) =>
+        readRepository(workspace, {
+          readDepth: depth,
+          ...(seen === undefined
+            ? {}
+            : {
+                expectCommonDir: seen.commonDir,
+                ...(seen.commonId === undefined ? {} : { expectCommonId: seen.commonId }),
+              }),
+          ...(previousPaths === undefined ? {} : { excludeWalkPaths: previousPaths }),
+        }),
+    })
+    const routes = createWorktreeRoutes(host.routes)
+    let freshLaneBytes: number | undefined
+    let held = false
+    const hold = async (path: string): Promise<void> => {
+      if (held || !samePathList([path], lane)) return
+      held = true
+      // The root leaves, a measurement confirms the vanish, and the root comes
+      // back at the same path: the exclusion set is identical to the queued one.
+      git(root, ['worktree', 'move', lane, moved])
+      await mkdir(lane, { recursive: true })
+      await host.routes.views.measure(root, false)
+      git(root, ['worktree', 'add', '-q', '-b', 'lane-late-back', lane])
+      const fresh = await host.routes.views.measure(root, true)
+      for (const [measured, size] of fresh) {
+        if (samePathList([measured], lane)) freshLaneBytes = size.bytes
+      }
+      // A newer measurement is already cached; this late content must not
+      // overwrite it.
+      await writeFile(join(lane, 'late.bin'), 'x'.repeat(4_096), 'utf8')
+    }
+    try {
+      const primed = await post(routes, WORKTREE_SIZES_ROUTE, { session: 's1', rescan: true })
+      expect(primed.status).toBe(200)
+      // Only the competing measurement is held; the priming one settled above.
+      opendirHold = hold
+      vi.mocked(opendir).mockClear()
+      const late = await post(routes, WORKTREE_SIZES_ROUTE, { session: 's1', rescan: true })
+      expect(late.status).toBe(200)
+      expect(freshLaneBytes).toBeDefined()
+      const laneForm = (): string => {
+        const found = worktreePaths(root).find((entry) => samePathList([entry], lane))
+        if (found === undefined) throw new Error('no registered form of the lane')
+        return found
+      }
+      const sizes = (await late.json()) as {
+        sizes: ReadonlyArray<{ readonly path: string; readonly size: { readonly bytes: number } }>
+      }
+      expect(sizes.sizes.some((entry) => samePathList([entry.path], lane))).toBe(false)
+      const cached = host.routes.views.cachedSizes(commonDir, [laneForm()]).get(laneForm())
+      expect(cached?.bytes).toBe(freshLaneBytes)
+    } finally {
+      opendirHold = undefined
+      host.dispose()
+    }
+  })
+
+  it('keeps unchanged roots cached when a removal resets the list snapshot', async () => {
+    const container = await mkdtemp(join(tmpdir(), 'worktrees-sizes-reset-keeps-'))
+    temporary.push(container)
+    const root = join(container, 'repo')
+    await initRepo(root)
+    const goneLane = join(container, 'lane-gone')
+    const keptLane = join(container, 'lane-kept')
+    git(root, ['worktree', 'add', '-q', '-b', 'lane-gone', goneLane])
+    git(root, ['worktree', 'add', '-q', '-b', 'lane-kept', keptLane])
+    await writeFile(join(goneLane, 'gone.txt'), 'gone\n', 'utf8')
+    await writeFile(join(keptLane, 'kept.txt'), 'kept\n', 'utf8')
+    const { commonDir } = await resolveRepositoryIdentity(root)
+    const host = hostFor({ root }, CONFIG, {
+      readRepository: async (workspace, depth, seen, previousPaths) =>
+        readRepository(workspace, {
+          readDepth: depth,
+          ...(seen === undefined
+            ? {}
+            : {
+                expectCommonDir: seen.commonDir,
+                ...(seen.commonId === undefined ? {} : { expectCommonId: seen.commonId }),
+              }),
+          ...(previousPaths === undefined ? {} : { excludeWalkPaths: previousPaths }),
+        }),
+    })
+    const opensOf = (path: string): number =>
+      vi.mocked(opendir).mock.calls.filter(([opened]) => samePathList([String(opened)], path))
+        .length
+    try {
+      const routes = createWorktreeRoutes(host.routes)
+      const first = await post(routes, WORKTREE_SIZES_ROUTE, { session: 's1', rescan: true })
+      expect(first.status).toBe(200)
+      const firstSizes = (await first.json()) as {
+        sizes: ReadonlyArray<{ readonly path: string; readonly size: { readonly bytes: number } }>
+      }
+      const bytesOf = (path: string): number | undefined =>
+        firstSizes.sizes.find((entry) => samePathList([entry.path], path))?.size.bytes
+      const primedRoot = bytesOf(root)
+      const primedKept = bytesOf(keptLane)
+      expect(primedRoot).toBeGreaterThan(0)
+      expect(primedKept).toBeGreaterThan(0)
+
+      // The removal resets the list snapshot on the same path the route uses.
+      git(root, ['worktree', 'remove', '--force', goneLane])
+      host.routes.views.invalidateDisplay?.(commonDir)
+      vi.mocked(opendir).mockClear()
+      const second = await post(routes, WORKTREE_SIZES_ROUTE, { session: 's1' })
+      expect(second.status).toBe(200)
+      const secondSizes = (await second.json()) as {
+        sizes: ReadonlyArray<{ readonly path: string; readonly size: { readonly bytes: number } }>
+      }
+      // The roots whose bounds did not move keep their cached measurements.
+      expect(secondSizes.sizes.find((entry) => samePathList([entry.path], root))?.size.bytes).toBe(
+        primedRoot,
+      )
+      expect(
+        secondSizes.sizes.find((entry) => samePathList([entry.path], keptLane))?.size.bytes,
+      ).toBe(primedKept)
+      expect(opensOf(root)).toBe(0)
+      expect(opensOf(keptLane)).toBe(0)
+    } finally {
       host.dispose()
     }
   })

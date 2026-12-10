@@ -203,6 +203,12 @@ export async function measureCheckout(options: SizeScanOptions): Promise<SizeMea
   return measurement
 }
 
+/** The path form a cache key compares: platform-resolved, case-folded on Windows. */
+function keyPath(path: string): string {
+  const absolute = resolve(path)
+  return process.platform === 'win32' ? absolute.toLowerCase() : absolute
+}
+
 /** The measurement cache: the last scan, the last complete value, and their lifetime. */
 export class SizeCache {
   private readonly latest = new Map<string, SizeMeasurement>()
@@ -213,9 +219,13 @@ export class SizeCache {
     private readonly freshMs: number = DEFAULT_SIZES_FRESH_MS,
   ) {}
 
-  /** One repository's path: the same pathname in another repository stays apart. */
+  /**
+   * One repository's path: the same pathname in another repository stays apart.
+   * Both halves fold the platform path form, so a case-only respelling of a
+   * registered root is the same measurement.
+   */
   private key(path: string, scope: string): string {
-    return `${scope}\u0000${path}`
+    return `${keyPath(scope)}\u0000${keyPath(path)}`
   }
 
   /**
@@ -266,7 +276,7 @@ export class SizeCache {
 
   /** Forget every measurement of one repository scope, and no other repository's. */
   clearScope(scope: string): void {
-    const prefix = `${scope}\u0000`
+    const prefix = `${keyPath(scope)}\u0000`
     for (const key of [...this.latest.keys()]) {
       if (key.startsWith(prefix)) this.latest.delete(key)
     }
