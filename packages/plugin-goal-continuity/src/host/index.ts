@@ -10539,7 +10539,7 @@ function installLaneLifecycle(ctx: Context, stateFor: (agent: Agent) => AgentSta
           })
           state.retiredLaneRoots.delete(handle)
           void (async () => {
-            await forgetRetiredRoot(await laneRootStoreRoot(workspace()), handle)
+            await forgetRetiredRoot(await laneRootStoreRoot(workspace()), handle, session())
           })().catch(() => undefined)
           void markLaneRootLive(
             workspace(),
@@ -10601,6 +10601,7 @@ function installLaneLifecycle(ctx: Context, stateFor: (agent: Agent) => AgentSta
               await laneRootStoreRoot(exitWorkspace),
               handle,
               durableRoot,
+              session(),
             )
           }
           // Release once, by the exiting run's call id, and only after the settled
@@ -10733,7 +10734,7 @@ function installLaneLifecycle(ctx: Context, stateFor: (agent: Agent) => AgentSta
         if (pending.mode === 'write') {
           state.retiredLaneRoots.delete(handle)
           void (async () => {
-            await forgetRetiredRoot(await laneRootStoreRoot(workspace), handle)
+            await forgetRetiredRoot(await laneRootStoreRoot(workspace), handle, sessionId)
           })().catch(() => undefined)
           void markLaneRootLive(workspace, callId, handle, sessionId, pending.store).catch(
             () => undefined,
@@ -10834,7 +10835,12 @@ function installLaneRootGuard(ctx: Context, stateFor: (agent: Agent) => AgentSta
           let root = remembered
           let unreadable = false
           if (root === undefined && target !== undefined && guardWorkspace !== undefined) {
-            const lookup = await retiredRootOf(await laneRootStoreRoot(guardWorkspace), target)
+            const guardSession = String(agent.session.id)
+            const lookup = await retiredRootOf(
+              await laneRootStoreRoot(guardWorkspace),
+              target,
+              guardSession,
+            )
             if (lookup.status === 'root') root = lookup.root
             else if (lookup.status === 'unreadable') unreadable = true
           }

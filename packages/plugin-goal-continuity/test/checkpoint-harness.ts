@@ -447,7 +447,7 @@ export class CheckpointHarness {
    * lane-root reservation: the plugin writes a settled record, then releases in an
    * async chain, so returning with the event alone races the next start.
    */
-  async endWorker(child: string): Promise<void> {
+  async endWorker(child: string, resumeCallId?: string): Promise<void> {
     const callId = this.childCalls.get(child)
     this.emitAgent('subagent/end', {
       runId: `run-${child}`,
@@ -471,7 +471,9 @@ export class CheckpointHarness {
           ? []
           : ((JSON.parse(text) as { reservations?: Array<{ callId?: string; child?: string }> })
               .reservations ?? [])
-      if (!reservations.some((entry) => entry.callId === callId || entry.child === child)) return
+      const waited = (entry: { callId?: string; child?: string }): boolean =>
+        entry.callId === callId || entry.callId === resumeCallId || entry.child === child
+      if (!reservations.some(waited)) return
       if (Date.now() - started > 30_000) {
         throw new Error('the lane root release did not settle in time')
       }

@@ -138,7 +138,8 @@ for the copy: about 0.47 s saved per repeated fixture.
 
 Suite-level paired runs on one host window, converted against the parent fixture with `--retry=0`:
 `routes` 605.4 vs 628.4 s (82 vs 81 cases), `pane` 139.7 vs 146.0 (12), `acceptance` 61.6 vs 64.4 (8),
-`overview` 45.6 vs 47.9 (13), `review-host` 70.8 vs 81.3 (42), and an interleaved `diff` pair measured
+`overview` 45.6 vs 47.9 (13), `review-host` 70.8 vs 81.3 (42), `review-snapshot` 42.5 vs 51.0 (50),
+`reviews-check` 24.1 vs 31.3 (34), and an interleaved `diff` pair measured
 59.2/50.6 s against 52.2 s where the drift cancelled the difference. Earlier unpaired passes drifted
 by up to 35 % (`routes` 413.8 -> 568.1 s), which is why only paired windows count as evidence; `routes`
 stays over the 360 s per-file budget on this host in both versions. `review-snapshot` (50 cases) and `scripts/test/reviews-check.test.ts` (34) also copy one

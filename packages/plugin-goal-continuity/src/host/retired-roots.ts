@@ -9,8 +9,10 @@ import { join } from 'node:path'
  */
 const DIR = join('.dsh', 'workflows', 'retired-lane-roots')
 
-function entryPath(workspace: string, child: string): string {
-  const digest = createHash('sha256').update(child).digest('hex').slice(0, 32)
+function entryPath(workspace: string, child: string, session: string): string {
+  // The store is shared by every session that uses the repository, so the key pairs
+  // the session with the child handle: two sessions may carry one handle (tests do).
+  const digest = createHash('sha256').update(`${session}\u0000${child}`).digest('hex').slice(0, 32)
   return join(workspace, DIR, `${digest}.json`)
 }
 
@@ -21,10 +23,14 @@ export type RetiredRootLookup =
   | { readonly status: 'unreadable' }
 
 /** The root a settled child held, from the durable store. */
-export async function retiredRootOf(workspace: string, child: string): Promise<RetiredRootLookup> {
+export async function retiredRootOf(
+  workspace: string,
+  child: string,
+  session: string,
+): Promise<RetiredRootLookup> {
   let text: string
   try {
-    text = await readFile(entryPath(workspace, child), 'utf8')
+    text = await readFile(entryPath(workspace, child, session), 'utf8')
   } catch (error) {
     return (error as NodeJS.ErrnoException).code === 'ENOENT'
       ? { status: 'missing' }
@@ -33,8 +39,12 @@ export async function retiredRootOf(workspace: string, child: string): Promise<R
   try {
     const parsed: unknown = JSON.parse(text)
     if (typeof parsed !== 'object' || parsed === null) return { status: 'unreadable' }
-    const { root, child: stored } = parsed as { root?: unknown; child?: unknown }
-    if (stored !== child || typeof root !== 'string' || root === '') {
+    const { root, child: stored, session: owner } = parsed as {
+      root?: unknown
+      child?: unknown
+      session?: unknown
+    }
+    if (stored !== child || owner !== session || typeof root !== 'string' || root === '') {
       return { status: 'unreadable' }
     }
     return { status: 'root', root }
@@ -48,12 +58,13 @@ export async function rememberRetiredRoot(
   workspace: string,
   child: string,
   root: string,
+  session: string,
 ): Promise<boolean> {
   for (let attempt = 0; attempt < 3; attempt += 1) {
     try {
-      const path = entryPath(workspace, child)
+      const path = entryPath(workspace, child, session)
       await mkdir(join(workspace, DIR), { recursive: true })
-      await writeFile(path, `${JSON.stringify({ child, root })}\n`, 'utf8')
+      await writeFile(path, `${JSON.stringify({ child, root, session })}\n`, 'utf8')
       return true
     } catch {
       // Retry a transient write failure; the reservation stays until it lands.
@@ -63,6 +74,10 @@ export async function rememberRetiredRoot(
   return false
 }
 /** A resumed child holds its root again: its settled entry is stale. */
-export async function forgetRetiredRoot(workspace: string, child: string): Promise<void> {
-  await rm(entryPath(workspace, child), { force: true }).catch(() => undefined)
+export async function forgetRetiredRoot(
+  workspace: string,
+  child: string,
+  session: string,
+): Promise<void> {
+  await rm(entryPath(workspace, child, session), { force: true }).catch(() => undefined)
 }

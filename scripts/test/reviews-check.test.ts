@@ -146,14 +146,38 @@ async function writePass(
   )
 }
 
+/** The pre-cutoff history once; every case copies it and adds only its own tail. */
+let historyTemplate: Promise<string> | undefined
+
+function baseHistory(): Promise<string> {
+  historyTemplate ??= (async () => {
+    const root = await mkdtemp(join(tmpdir(), 'dsh-reviews-git-history-'))
+    templateRoots.push(root)
+    git(root, ['init', '-q', '-b', 'main'])
+    git(root, ['config', 'user.email', 'review-test@example.invalid'])
+    git(root, ['config', 'user.name', 'Review Test'])
+    git(root, ['config', 'commit.gpgsign', 'false'])
+    await writeMarker(root)
+    const oldDir = await writeArchive(root, '2026-10-01-old-change', [{ text: 'Old one' }])
+    await writeFile(join(oldDir, 'notes.md'), '# archived notes\n', 'utf8')
+    await writeArchive(root, '2026-10-02-exception-change', [{ text: 'Exception one' }])
+    await commit(root, 'archive the pre-cutoff changes')
+    git(root, ['tag', 'v1.0.0'])
+    return root
+  })().catch((error: unknown) => {
+    // A transient setup failure must not poison every later case.
+    historyTemplate = undefined
+    throw error
+  })
+  return historyTemplate
+}
+
 async function historyFixture(options: { fresh?: boolean } = {}) {
-  const root = await initRepo()
-  await writeMarker(root)
-  const oldDir = await writeArchive(root, '2026-10-01-old-change', [{ text: 'Old one' }])
-  await writeFile(join(oldDir, 'notes.md'), '# archived notes\n', 'utf8')
-  await writeArchive(root, '2026-10-02-exception-change', [{ text: 'Exception one' }])
-  await commit(root, 'archive the pre-cutoff changes')
-  git(root, ['tag', 'v1.0.0'])
+  const root = await mkdtemp(join(tmpdir(), 'dsh-reviews-git-'))
+  cleanups.push(async () => {
+    await rm(root, { recursive: true, force: true })
+  })
+  await cp(await baseHistory(), root, { recursive: true, preserveTimestamps: true })
   const cutoff = git(root, ['rev-parse', 'HEAD']).trim()
   let freshDir: string | undefined
   let freshCommit: string | undefined

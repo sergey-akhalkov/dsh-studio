@@ -305,6 +305,69 @@ describe('resume entries across sessions', () => {
   })
 })
 
+describe('retired roots across sessions', () => {
+  it('keeps each session\u2019s settled root when two sessions share a store', async () => {
+    // Both sessions run against one checkout, so they share the durable store.
+    const parent = await mkdtemp(join(tmpdir(), 'dsh-goal-shared-'))
+    cleanups.push(async () => {
+      await rm(parent, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 })
+    })
+    const workspace = join(parent, 'repo')
+    await cp(await templateWorkspace(), workspace, {
+      recursive: true,
+      preserveTimestamps: true,
+    })
+    const options = {
+      availableTools: ['subagent'] as const,
+      resolveName: (name: string) => (name === 'worker-a' ? 'child-shared' : undefined),
+    }
+    const settle = async (name: string, cwd: string): Promise<string> => {
+      const { harness } = await CheckpointHarness.create({ ...options, workspace, sessionId: name })
+      harness.turnStart()
+      await harness.checkpoint(
+        plan([lane('one', 'lane-one', ['src/a.ts']), lane('two', 'lane-two', ['src/b.ts'])]),
+      )
+      const id = String((await harness.readRecord()).checkpoint)
+      const started = await harness.workerStart(
+        'subagent',
+        { description: `checkpoint-lane: ${id}/one. Take lane one.`, cwd },
+        { child: 'child-shared' },
+      )
+      expect((started.decision as { kind?: string }).kind).toBe('continue')
+      await harness.endWorker('child-shared')
+      return id
+    }
+
+    await settle('session-shared-a', '../wt-a')
+    await settle('session-shared-b', '../wt-b')
+
+    // A cold restart drops the in-memory maps; each session must recover its own
+    // settled root from the shared store, keyed by session and child handle.
+    const restore = async (name: string): Promise<void> => {
+      const { harness } = await CheckpointHarness.create({
+        ...options,
+        workspace,
+        sessionId: name,
+      })
+      harness.turnStart()
+      const resumed = await harness.preExecute(
+        'send_message',
+        { agent: 'worker-a', message: 'continue' },
+        `resume-${name}`,
+      )
+      expect((resumed as { kind?: string }).kind).toBe('continue')
+    }
+
+    await restore('session-shared-a')
+    await restore('session-shared-b')
+
+    const store = join(await laneRootStoreRoot(workspace), LANE_ROOTS_PATH)
+    const text = await readFile(store, 'utf8')
+    expect(text).toContain('wt-a')
+    expect(text).toContain('wt-b')
+  })
+})
+
 describe('resource serial groups and path overlap', () => {
   it('treats two non-lead lanes on the same resource as a serial group', async () => {
     const harness = await create({ availableTools: ['subagent'] })

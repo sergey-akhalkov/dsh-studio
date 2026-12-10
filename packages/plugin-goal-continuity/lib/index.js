@@ -8175,7 +8175,7 @@ function installLaneLifecycle(ctx, stateFor) {
                     });
                     state.retiredLaneRoots.delete(handle);
                     void (async () => {
-                        await forgetRetiredRoot(await laneRootStoreRoot(workspace()), handle);
+                        await forgetRetiredRoot(await laneRootStoreRoot(workspace()), handle, session());
                     })().catch(() => undefined);
                     void markLaneRootLive(workspace(), resumed.callId, handle, resumed.session, resumed.store).catch(() => undefined);
                     return;
@@ -8226,7 +8226,7 @@ function installLaneLifecycle(ctx, stateFor) {
                     let saved = durableRoot === undefined;
                     if (durableRoot !== undefined) {
                         state.retiredLaneRoots.set(handle, durableRoot);
-                        saved = await rememberRetiredRoot(await laneRootStoreRoot(exitWorkspace), handle, durableRoot);
+                        saved = await rememberRetiredRoot(await laneRootStoreRoot(exitWorkspace), handle, durableRoot, session());
                     }
                     // Release once, by the exiting run's call id, and only after the settled
                     // record is durable; a child-scoped release could hit a resume.
@@ -8355,7 +8355,7 @@ function installLaneLifecycle(ctx, stateFor) {
                 if (pending.mode === 'write') {
                     state.retiredLaneRoots.delete(handle);
                     void (async () => {
-                        await forgetRetiredRoot(await laneRootStoreRoot(workspace), handle);
+                        await forgetRetiredRoot(await laneRootStoreRoot(workspace), handle, sessionId);
                     })().catch(() => undefined);
                     void markLaneRootLive(workspace, callId, handle, sessionId, pending.store).catch(() => undefined);
                 }
@@ -8451,7 +8451,8 @@ function installLaneRootGuard(ctx, stateFor) {
                     let root = remembered;
                     let unreadable = false;
                     if (root === undefined && target !== undefined && guardWorkspace !== undefined) {
-                        const lookup = await retiredRootOf(await laneRootStoreRoot(guardWorkspace), target);
+                        const guardSession = String(agent.session.id);
+                        const lookup = await retiredRootOf(await laneRootStoreRoot(guardWorkspace), target, guardSession);
                         if (lookup.status === 'root')
                             root = lookup.root;
                         else if (lookup.status === 'unreadable')

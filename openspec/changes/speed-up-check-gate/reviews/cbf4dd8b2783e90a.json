@@ -1,0 +1,16 @@
+{
+  "rule": "task-review",
+  "change": "speed-up-check-gate",
+  "scope": "task",
+  "taskId": "cbf4dd8b2783e90a",
+  "digest": "89d608d253de24c0ab27bb0484a10aab518ce61593102c866999901cec244361",
+  "worktreeDigest": "db18d0341ebe335a399dc01e80ea53462a2abfe747a61666f31e084152639496",
+  "verdict": "PASS",
+  "findings": [],
+  "target": {
+    "provider": "spawn",
+    "model": "gpt-6.2-astra",
+    "reasoningEffort": "xhigh"
+  },
+  "time": "2026-12-10T03:36:50.453Z"
+}

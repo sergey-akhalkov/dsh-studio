@@ -1500,17 +1500,38 @@ describe('snapshot lifecycle', () => {
 })
 
 describe('reviewed input signature', () => {
+  /** The committed signature tree once; every case copies it. */
+  let signatureTemplate: Promise<string> | undefined
+  const signatureBase = (): Promise<string> => {
+    signatureTemplate ??= (async () => {
+      const dir = await mkdtemp(join(tmpdir(), 'workflows-snapshot-signature-'))
+      templateRoots.push(dir)
+      execFileSync('git', ['init', '-q'], { cwd: dir })
+      execFileSync('git', ['config', 'core.autocrlf', 'false'], { cwd: dir })
+      execFileSync('git', ['config', 'user.name', 'snapshot-test'], { cwd: dir })
+      execFileSync('git', ['config', 'user.email', 'snapshot@example.test'], { cwd: dir })
+      await writeFile(join(dir, '.gitignore'), '.dsh/\n')
+      const changeDir = join(dir, 'openspec', 'changes', 'change-a')
+      await mkdir(changeDir, { recursive: true })
+      await writeFile(join(changeDir, 'tasks.md'), '- [x] 1.1 Task\n')
+      await mkdir(join(dir, 'src'), { recursive: true })
+      await writeFile(join(dir, 'src', 'engine.ts'), 'export const value = 1\n')
+      git(dir, ['add', '-A'])
+      git(dir, ['commit', '-qm', 'base'])
+      return dir
+    })().catch((error: unknown) => {
+      // A transient setup failure must not poison every later case.
+      signatureTemplate = undefined
+      throw error
+    })
+    return signatureTemplate
+  }
+
   async function signatureFixture(): Promise<{ dir: string; changeDir: string }> {
-    const dir = await repository()
-    await writeFile(join(dir, '.gitignore'), '.dsh/\n')
-    const changeDir = join(dir, 'openspec', 'changes', 'change-a')
-    await mkdir(changeDir, { recursive: true })
-    await writeFile(join(changeDir, 'tasks.md'), '- [x] 1.1 Task\n')
-    await mkdir(join(dir, 'src'), { recursive: true })
-    await writeFile(join(dir, 'src', 'engine.ts'), 'export const value = 1\n')
-    git(dir, ['add', '-A'])
-    git(dir, ['commit', '-qm', 'base'])
-    return { dir, changeDir }
+    const dir = await mkdtemp(join(tmpdir(), 'workflows-snapshot-'))
+    cleanups.push(() => rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 }))
+    await cp(await signatureBase(), dir, { recursive: true, preserveTimestamps: true })
+    return { dir, changeDir: join(dir, 'openspec', 'changes', 'change-a') }
   }
 
   it('tracks the complete reviewed input set and excludes engine output', async () => {
