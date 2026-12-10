@@ -8089,6 +8089,13 @@ function readJsonRecord(path) {
  */
 /** Roots a permitted cold resume reacquired, consumed by its scoped start. */
 const pendingLaneResumes = new Map();
+/**
+ * The pending-resume key. Two sessions can carry one child handle (the tests do),
+ * so the session belongs in the key: one session's resume never replaces another's.
+ */
+function laneResumeKey(session, handle) {
+    return `${session}\u0000${handle}`;
+}
 function installLaneLifecycle(ctx, stateFor) {
     const bound = new WeakSet();
     const bind = (agent) => {
@@ -8154,25 +8161,24 @@ function installLaneLifecycle(ctx, stateFor) {
                     return;
                 const handle = String(info.id);
                 const runId = String(info.runId ?? '');
-                const resumed = pendingLaneResumes.get(handle);
+                const resumed = pendingLaneResumes.get(laneResumeKey(session(), handle));
+                // The resume map is module-wide while the start is one session's: the key
+                // carries the session, so a shared handle can never take another session's
+                // reserved root (or leave the owner without it).
                 if (resumed !== undefined) {
-                    pendingLaneResumes.delete(handle);
-                    // The resume map is module-wide while the start is one session's: a stale
-                    // entry for another session's handle must not bind this session's child.
-                    if (resumed.session === session()) {
-                        state.laneRootChildren.set(handle, {
-                            callId: resumed.callId,
-                            session: resumed.session,
-                            ...(resumed.store === undefined ? {} : { store: resumed.store }),
-                            root: resumed.root,
-                        });
-                        state.retiredLaneRoots.delete(handle);
-                        void (async () => {
-                            await forgetRetiredRoot(await laneRootStoreRoot(workspace()), handle);
-                        })().catch(() => undefined);
-                        void markLaneRootLive(workspace(), resumed.callId, handle, resumed.session, resumed.store).catch(() => undefined);
-                        return;
-                    }
+                    pendingLaneResumes.delete(laneResumeKey(session(), handle));
+                    state.laneRootChildren.set(handle, {
+                        callId: resumed.callId,
+                        session: resumed.session,
+                        ...(resumed.store === undefined ? {} : { store: resumed.store }),
+                        root: resumed.root,
+                    });
+                    state.retiredLaneRoots.delete(handle);
+                    void (async () => {
+                        await forgetRetiredRoot(await laneRootStoreRoot(workspace()), handle);
+                    })().catch(() => undefined);
+                    void markLaneRootLive(workspace(), resumed.callId, handle, resumed.session, resumed.store).catch(() => undefined);
+                    return;
                 }
                 if (state.retiredLaneChildren.has(handle))
                     return;
@@ -8487,7 +8493,7 @@ function installLaneRootGuard(ctx, stateFor) {
                                         reason: `lane root guard: the resumed writer's worktree root ${reserved.reason}; nothing was sent.`,
                                     };
                                 }
-                                pendingLaneResumes.set(target, {
+                                pendingLaneResumes.set(laneResumeKey(sessionId, String(target)), {
                                     callId,
                                     session: sessionId,
                                     root,
@@ -8598,10 +8604,10 @@ function installLaneRootGuard(ctx, stateFor) {
             if (!started) {
                 void releaseLaneRoot(workspaceFor(ctx, exec.agent), callId, String(exec.agent.session.id), pending?.store).catch(() => undefined);
             }
-            for (const [handle, resumed] of [...pendingLaneResumes]) {
+            for (const [key, resumed] of [...pendingLaneResumes]) {
                 if (resumed.callId !== callId || resumed.session !== String(exec.agent?.session.id))
                     continue;
-                pendingLaneResumes.delete(handle);
+                pendingLaneResumes.delete(key);
                 void releaseLaneRoot(workspaceFor(ctx, exec.agent), callId, String(exec.agent.session.id), resumed.store).catch(() => undefined);
             }
         }
