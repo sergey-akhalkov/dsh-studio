@@ -1,9 +1,10 @@
+import { randomUUID } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 
 // Any registration-time `gh` spawn would land here and fail the idle test.
 const spawned = vi.hoisted(() => [] as string[])
@@ -13,6 +14,18 @@ vi.mock('node:child_process', () => ({
     throw new Error(`registration must not spawn ${String(command)}`)
   },
 }))
+
+// Installed before the first dynamic import below, so a module-level network
+// call is caught even on the first load.
+const fetchMock = vi.fn(() => {
+  throw new Error('the session-retro plugin must not use the network')
+})
+beforeAll(() => {
+  vi.stubGlobal('fetch', fetchMock)
+})
+afterAll(() => {
+  vi.unstubAllGlobals()
+})
 
 const packageDir = fileURLToPath(new URL('..', import.meta.url))
 const skillAsset = readFileSync(join(packageDir, 'assets', 'session-retro', 'SKILL.md'), 'utf8')
@@ -50,6 +63,9 @@ interface ToolShape {
     properties?: Record<string, unknown>
     required?: string[]
     additionalProperties?: unknown
+  }
+  output: {
+    render: (args: unknown, value: unknown) => Array<{ type: string; text: string }>
   }
   execute: (args: unknown, exec: unknown) => Promise<unknown>
 }
@@ -242,15 +258,7 @@ describe('session-retro plugin', () => {
   it('reads no evidence, spawns no gh, and uses no network during registration', async () => {
     const plugin = await loadPlugin()
     const { ctx } = createContext()
-    const fetchMock = vi.fn(() => {
-      throw new Error('registration must not use the network')
-    })
-    vi.stubGlobal('fetch', fetchMock)
-    try {
-      plugin.apply(ctx)
-    } finally {
-      vi.unstubAllGlobals()
-    }
+    plugin.apply(ctx)
     expect(ctx.sessionQueryReads).toBe(0)
     expect(spawned).toEqual([])
     expect(fetchMock).not.toHaveBeenCalled()
@@ -286,8 +294,77 @@ describe('session-retro plugin', () => {
     expect(digest.window.to).toBe('2026-12-08T00:00:00.000Z')
     expect(digest.coverage).toHaveLength(4)
     expect(digest.sessions.examined).toBe(0)
-    // Positions are returned beside the bounded digest, not inside it.
+    // Positions stay out of the digest and out of the rendered model text.
     expect(digest.processed).toBeUndefined()
     expect(JSON.parse(result.processed)).toEqual({})
+  })
+
+  it('renders only the bounded digest and stores 557 positions privately', async () => {
+    const plugin = await loadPlugin()
+    const { ctx, tools } = createContext()
+    plugin.apply(ctx)
+    const tool = tools[0]
+    if (tool === undefined) return
+    const root = await tempRepo()
+    const until = '2026-12-08T00:00:00.000Z'
+    const cutoff = Date.parse(until)
+    const hour = 60 * 60 * 1000
+    // The design's scale: 557 retained sessions with UUID-shaped ids.
+    const ids = Array.from({ length: 557 }, () => `session-${randomUUID()}`)
+    const headers = new Map(
+      ids.map((id) => [id, { version: 4, id, cwd: root, createdAt: cutoff - 2 * 24 * hour }]),
+    )
+    const eventsOf = (id: string) => [
+      {
+        sessionId: id,
+        seq: 1,
+        type: 'user/message',
+        time: cutoff - 2 * hour,
+        surface: 'current',
+        data: {
+          source: { kind: 'user' },
+          content: [{ type: 'text', text: 'A repeated owner correction about avoidable rework.' }],
+        },
+      },
+      {
+        sessionId: id,
+        seq: 2,
+        type: 'turn/end',
+        time: cutoff - hour,
+        surface: 'current',
+        data: { turn: 1, reason: { kind: 'completed' } },
+      },
+    ]
+    const query = {
+      listSessions: async () =>
+        ids.map((id) => ({ header: headers.get(id), live: false, persisted: true })),
+      listEvents: async (sessionId: unknown) => eventsOf(String(sessionId)),
+      readSession: async (sessionId: unknown) => ({
+        session: headers.get(String(sessionId)),
+        inheritedEventCount: 0,
+        events: eventsOf(String(sessionId)),
+      }),
+    }
+    Object.defineProperty(ctx, 'sessionQuery', { value: query, configurable: true })
+    const value = (await tool.execute(
+      { until },
+      { agent: { session: { header: { cwd: root } } } },
+    )) as { digest: string; processed: string }
+    const blocks = tool.output.render({}, value)
+    // One block only: the 32 KiB digest. Positions never enter the model text.
+    expect(blocks).toHaveLength(1)
+    const renderedBytes = blocks.reduce(
+      (total, block) => total + Buffer.byteLength(block.text, 'utf8'),
+      0,
+    )
+    expect(renderedBytes).toBeLessThanOrEqual(32 * 1024)
+    expect(blocks[0]?.text).not.toContain('"processed"')
+
+    const stored = JSON.parse(
+      readFileSync(join(root, '.dsh', 'session-retro', 'positions.json'), 'utf8'),
+    ) as { from: string | null; to: string; processed: Record<string, number> }
+    expect(stored.from).toBeNull()
+    expect(stored.to).toBe(until)
+    expect(Object.keys(stored.processed)).toHaveLength(557)
   })
 })

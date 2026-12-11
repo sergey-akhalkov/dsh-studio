@@ -57,8 +57,9 @@ describe('session-retro skill content', () => {
     expect(prose).toContain(
       'session_retro_evidence(since: <window.from>, until: <window.to>, processed: <preflight processed>)',
     )
+    expect(prose).toContain('The tool returns the bounded digest')
     expect(prose).toContain(
-      'The tool returns the bounded digest and, beside it, the `processed` map',
+      'positions never enter the model text and the plan needs no `processed` map',
     )
     expect(prose).toContain('The digest is the only session evidence you receive')
     expect(prose).toContain('Read it once.')
@@ -152,7 +153,9 @@ describe('session-retro skill content', () => {
       'Every public create, comment, label, close, and reopen goes through this script',
     )
     expect(prose).toContain('never call `gh issue create`')
-    expect(prose).toContain('Put the `processed` map in the plan')
+    expect(prose).toContain(
+      "The tool stored this window's event positions privately; publication reads them",
+    )
     expect(prose).toContain(
       'refuses a create whose body lacks a non-empty What, Evidence, Proposed change, Acceptance, or Environment section',
     )
