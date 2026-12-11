@@ -5,8 +5,11 @@ import {
   Board,
   boardDomainName,
   claimKey,
+  legacyBoardDomainName,
+  legacyProfileHostId,
   profileHostId,
 } from '../src/host/board.ts'
+import { legacyBuildDomainName, seedLegacyBuild } from './fixtures/legacy-board.ts'
 import { createHarness, FakeStorageDomain, START, WORKSPACE } from './host-harness.ts'
 
 const HOST = 'desktop'
@@ -88,12 +91,25 @@ function metaValue(storage: FakeStorageDomain, domain: string, key: string): str
 }
 
 describe('durable coordinator board', () => {
-  it('declares one named storage domain per Host profile and its tables', () => {
+  it('declares one exact named storage domain per Host profile and its tables', () => {
     expect(BOARD_DOMAIN_NAME).toBe('dsh-studio-coordinator')
     expect(BOARD_DOMAIN_VERSION).toBe(1)
-    expect(boardDomainName('desktop')).toBe('dsh-studio-coordinator-desktop')
-    expect(boardDomainName('Web')).toBe('dsh-studio-coordinator-web')
-    expect(boardDomainName('')).toBe('dsh-studio-coordinator')
+    expect(boardDomainName('')).toBe(BOARD_DOMAIN_NAME)
+    // The exact profile name, including a digest of it, is the identity: two
+    // names that only look alike after normalization can never share a domain.
+    for (const host of ['desktop', 'web', 'qa-web', 'qa.web', 'Web']) {
+      expect(boardDomainName(host)).toMatch(/^dsh-studio-coordinator-[a-z0-9_-]+-[0-9a-f]{12}$/)
+    }
+    expect(boardDomainName('qa.web')).not.toBe(boardDomainName('qa-web'))
+    expect(boardDomainName('Web')).not.toBe(boardDomainName('web'))
+    // The earlier build used the readable name alone; those domains are kept
+    // only as migration sources.
+    expect(legacyBoardDomainName('desktop')).toBe('dsh-studio-coordinator-desktop')
+    expect(legacyBoardDomainName('qa.web')).toBe('dsh-studio-coordinator-qa-web')
+    expect(legacyBoardDomainName('')).toBe(BOARD_DOMAIN_NAME)
+    expect(legacyProfileHostId({ DSH_PROFILE: 'desktop' })).toBe('desktop')
+    expect(legacyProfileHostId({ DSH_PROFILE: '  ' })).toBe('default')
+    expect(legacyProfileHostId({})).toBe('default')
     expect(profileHostId({ name: 'web' })).toBe('web')
     expect(profileHostId({ name: '  ' })).toBe('default')
     expect(profileHostId(undefined)).toBe('default')
@@ -110,7 +126,9 @@ describe('durable coordinator board', () => {
 
   it('adopts a legacy board only into the profile that recorded owning it', async () => {
     const storage = new FakeStorageDomain()
-    storage.seed(BOARD_DOMAIN_NAME, {
+    // The build before this one named the domain from the readable identity and
+    // recorded its profile as the owner.
+    storage.seed(legacyBoardDomainName(HOST), {
       owner: HOST,
       managers: [manager],
       topics: [topic],
@@ -126,9 +144,9 @@ describe('durable coordinator board', () => {
     expect(web.managers()).toHaveLength(0)
     expect(web.topics()).toHaveLength(0)
     await web.close()
-    expect(tableSize(storage, BOARD_DOMAIN_NAME, 'managers')).toBe(1)
-    expect(tableSize(storage, BOARD_DOMAIN_NAME, 'topics')).toBe(1)
-    expect(tableSize(storage, BOARD_DOMAIN_NAME, 'claims')).toBe(1)
+    expect(tableSize(storage, legacyBoardDomainName(HOST), 'managers')).toBe(1)
+    expect(tableSize(storage, legacyBoardDomainName(HOST), 'topics')).toBe(1)
+    expect(tableSize(storage, legacyBoardDomainName(HOST), 'claims')).toBe(1)
 
     // The owning profile adopts the whole board and retires the source.
     const desktop = await Board.open(storage, HOST)
@@ -143,22 +161,22 @@ describe('durable coordinator board', () => {
     expect(desktop.delivery(topic.id, 'root-a')).toMatchObject({ deliveredAt: START + 2000 })
     await desktop.close()
     for (const table of Board.tables) {
-      expect(tableSize(storage, BOARD_DOMAIN_NAME, table)).toBe(0)
+      expect(tableSize(storage, legacyBoardDomainName(HOST), table)).toBe(0)
     }
   })
 
   it('leaves a legacy board without a recorded owner untouched', async () => {
     const storage = new FakeStorageDomain()
     // A board written before the owner marker existed, exactly as the probe
-    // leaves it on disk.
+    // leaves it on disk in the pre-profile base domain.
     const legacy = await Board.open(storage, '')
     await legacy.putManager(manager)
     await legacy.putTopic(topic)
     await legacy.putClaim(claim)
     await legacy.close()
 
-    // Records written before the owner marker existed cannot be attributed: no
-    // profile may take them, whichever starts first.
+    // The base domain carries no identity that could verify a profile, so no
+    // profile may take it, whichever starts first.
     for (const host of ['desktop', 'web']) {
       const board = await Board.open(storage, host)
       expect(board.managers()).toHaveLength(0)
@@ -170,30 +188,156 @@ describe('durable coordinator board', () => {
     expect(tableSize(storage, BOARD_DOMAIN_NAME, 'claims')).toBe(1)
   })
 
-  it("adopts the previous build's default-identity board for its owner", async () => {
+  it('upgrades a board left by build 1126eff79 for the profile whose identity named it', async () => {
     const storage = new FakeStorageDomain()
-    storage.seed(boardDomainName('default'), {
-      owner: HOST,
-      managers: [manager],
-      topics: [topic],
-      claims: [claim],
-    })
+    // Exactly what 1126eff79 wrote under DSH_PROFILE=desktop: readable domain,
+    // records, no meta table and no owner marker.
+    const source = seedLegacyBuild(
+      storage,
+      { DSH_PROFILE: 'desktop' },
+      {
+        managers: [manager],
+        topics: [topic],
+        claims: [claim],
+        messages: [message],
+      },
+    )
+    expect(source).toBe(legacyBuildDomainName('desktop'))
+    expect(metaValue(storage, source, 'owner')).toBeUndefined()
 
-    const web = await Board.open(storage, 'web')
+    // Another profile starting first neither claims nor copies it.
+    const web = await Board.open(storage, 'web', 'web')
     expect(web.managers()).toHaveLength(0)
     await web.close()
-    expect(tableSize(storage, boardDomainName('default'), 'topics')).toBe(1)
+    expect(metaValue(storage, source, 'owner')).toBeUndefined()
+    expect(tableSize(storage, source, 'topics')).toBe(1)
 
-    const desktop = await Board.open(storage, HOST)
+    // The profile whose identity named the domain verifies and adopts it.
+    const desktop = await Board.open(storage, 'desktop', 'desktop')
     expect(desktop.currentManager(WORKSPACE)).toEqual(manager)
     expect(desktop.claim(WORKSPACE, 'parser')).toMatchObject({ holder: 'root-b' })
     await desktop.close()
-    expect(tableSize(storage, boardDomainName('default'), 'topics')).toBe(0)
+    expect(metaValue(storage, source, 'owner')).toBe('desktop')
+    for (const table of Board.tables) {
+      expect(tableSize(storage, source, table)).toBe(0)
+    }
+  })
+
+  it("upgrades build 1126eff79's default-identity board for the upgrading profile", async () => {
+    const storage = new FakeStorageDomain()
+    // The build used `default` when DSH_PROFILE was unset; the board has no
+    // owner marker to name the profile that now owns it.
+    const source = seedLegacyBuild(
+      storage,
+      {},
+      {
+        managers: [manager],
+        topics: [topic],
+        claims: [claim],
+        messages: [message],
+      },
+    )
+    expect(source).toBe(legacyBoardDomainName('default'))
+    expect(metaValue(storage, source, 'owner')).toBeUndefined()
+
+    // A profile that did not run with the default identity leaves it alone.
+    const web = await Board.open(storage, 'web', 'web')
+    expect(web.managers()).toHaveLength(0)
+    await web.close()
+    expect(metaValue(storage, source, 'owner')).toBeUndefined()
+
+    // The profile that upgrades from the default identity binds it and copies
+    // it into its own exact domain.
+    const desktop = await Board.open(storage, 'desktop', 'default')
+    expect(desktop.currentManager(WORKSPACE)).toEqual(manager)
+    expect(desktop.topic(topic.id)).toEqual(topic)
+    await desktop.close()
+    expect(metaValue(storage, source, 'owner')).toBe('desktop')
+    expect(tableSize(storage, source, 'topics')).toBe(0)
+  })
+
+  it('never lets a colliding profile claim a board another profile already owns', async () => {
+    // The build before this one recorded the profile on the readable domain.
+    // The other profile must start on its own board and leave that owner in
+    // place, in either launch order.
+    for (const order of [
+      ['qa.web', 'qa-web'],
+      ['qa-web', 'qa.web'],
+    ] as const) {
+      const storage = new FakeStorageDomain()
+      const source = legacyBoardDomainName('qa.web')
+      storage.seed(source, {
+        owner: 'qa.web',
+        managers: [manager],
+        topics: [topic],
+        claims: [claim],
+      })
+
+      const boards = new Map<string, Board>()
+      for (const host of order) {
+        boards.set(host, await Board.open(storage, host, host))
+      }
+      const web = boards.get('qa.web')
+      const hyphen = boards.get('qa-web')
+      if (web === undefined || hyphen === undefined) throw new Error('the boards did not open')
+
+      // The owner adopts its records into its exact domain.
+      expect(web.currentManager(WORKSPACE)).toEqual(manager)
+      expect(tableSize(storage, source, 'topics')).toBe(0)
+      // The colliding profile never records itself owner of that domain.
+      expect(hyphen.currentManager(WORKSPACE)).toBeUndefined()
+      expect(metaValue(storage, source, 'owner')).toBe('qa.web')
+      for (const board of boards.values()) await board.close()
+    }
+  })
+
+  it('keeps independent colliding profiles on separate boards in both launch orders', async () => {
+    // 1126eff79 normalized `qa.web` and `qa-web` onto one domain, so its
+    // records could belong to either. The exact domains are separate, and the
+    // lossy name can never claim the readable one.
+    for (const order of [
+      ['qa.web', 'qa-web'],
+      ['qa-web', 'qa.web'],
+    ] as const) {
+      const storage = new FakeStorageDomain()
+      const source = seedLegacyBuild(
+        storage,
+        { DSH_PROFILE: 'qa.web' },
+        {
+          managers: [manager],
+          topics: [topic],
+          claims: [claim],
+        },
+      )
+      expect(source).toBe(legacyBoardDomainName('qa.web'))
+      expect(source).toBe(legacyBoardDomainName('qa-web'))
+
+      const boards = new Map<string, Board>()
+      for (const host of order) {
+        boards.set(host, await Board.open(storage, host, host))
+      }
+      const web = boards.get('qa.web')
+      const hyphen = boards.get('qa-web')
+      if (web === undefined || hyphen === undefined) throw new Error('the boards did not open')
+
+      // Both profiles start; neither is refused by the other's board.
+      expect(boardDomainName('qa.web')).not.toBe(boardDomainName('qa-web'))
+      expect(metaValue(storage, boardDomainName('qa.web'), 'owner')).toBe('qa.web')
+      // The lossy profile never sees the shared legacy records.
+      expect(web.currentManager(WORKSPACE)).toBeUndefined()
+      expect(web.topics()).toHaveLength(0)
+      // The readable identity proves the old domain and adopts it exactly once.
+      expect(hyphen.currentManager(WORKSPACE)).toEqual(manager)
+      expect(hyphen.claim(WORKSPACE, 'parser')).toMatchObject({ holder: 'root-b' })
+      expect(metaValue(storage, source, 'owner')).toBe('qa-web')
+      expect(tableSize(storage, source, 'topics')).toBe(0)
+      for (const board of boards.values()) await board.close()
+    }
   })
 
   it('finishes an interrupted legacy adoption without losing a lease', async () => {
     const storage = new FakeStorageDomain()
-    storage.seed(BOARD_DOMAIN_NAME, {
+    storage.seed(legacyBoardDomainName(HOST), {
       owner: HOST,
       managers: [manager],
       topics: [topic],
@@ -206,8 +350,8 @@ describe('durable coordinator board', () => {
     await expect(Board.open(storage, HOST)).rejects.toThrow('interrupted')
     // The target records the unfinished adoption and the source stays intact,
     // so the next start finishes the copy instead of skipping it for being non-empty.
-    expect(metaValue(storage, boardDomainName(HOST), 'adoption')).toBe(BOARD_DOMAIN_NAME)
-    expect(tableSize(storage, BOARD_DOMAIN_NAME, 'claims')).toBe(1)
+    expect(metaValue(storage, boardDomainName(HOST), 'adoption')).toBe(legacyBoardDomainName(HOST))
+    expect(tableSize(storage, legacyBoardDomainName(HOST), 'claims')).toBe(1)
 
     const reopened = await Board.open(storage, HOST)
     expect(reopened.currentManager(WORKSPACE)).toEqual(manager)
@@ -220,7 +364,7 @@ describe('durable coordinator board', () => {
     await reopened.close()
     expect(metaValue(storage, boardDomainName(HOST), 'adoption')).toBeUndefined()
     for (const table of Board.tables) {
-      expect(tableSize(storage, BOARD_DOMAIN_NAME, table)).toBe(0)
+      expect(tableSize(storage, legacyBoardDomainName(HOST), table)).toBe(0)
     }
   })
 

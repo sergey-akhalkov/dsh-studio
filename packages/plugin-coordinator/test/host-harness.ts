@@ -36,14 +36,40 @@ export const OTHER_WORKSPACE = '/work/other'
 /** A fixed wall-clock start; tests advance it explicitly. */
 export const START = 1_800_000_000_000
 
+/**
+ * The user-role input log of one Session. It mirrors the dsh-session contract
+ * the stock chat and the agent inbox both feed: a message is appended once and
+ * `deriveMessages` returns the messages the next turn starts with. The plugin's
+ * notices and the user's own chat text enter through this same path.
+ */
+export class FakeSession {
+  readonly header?: HostSessionLike['header']
+  readonly #messages: UserMessage[] = []
+
+  constructor(
+    readonly id: string,
+    header?: HostSessionLike['header'],
+  ) {
+    if (header !== undefined) this.header = header
+  }
+
+  /** Append one accepted user-role message, as the Session log does. */
+  append(message: UserMessage): void {
+    this.#messages.push(message)
+  }
+
+  /** The messages actually passed to the next turn. */
+  deriveMessages(): UserMessage[] {
+    return [...this.#messages]
+  }
+}
+
 export class FakeAgent implements HostAgentLike {
-  readonly session: HostSessionLike
+  readonly session: FakeSession
   status: 'idle' | 'running'
   ctx?: FakeScope
   readonly followups: UserMessage[] = []
   readonly injections: UserMessage[] = []
-  /** The messages this Agent's next turn starts with, as the Session's input. */
-  readonly inputs: UserMessage[] = []
   /** When set, every follow-up send rejects with this message. */
   followupFailure: string | undefined
   /** When set, every injected send rejects with this message. */
@@ -54,7 +80,7 @@ export class FakeAgent implements HostAgentLike {
     status: 'idle' | 'running' = 'idle',
     header?: HostSessionLike['header'],
   ) {
-    this.session = { id: sessionId, ...(header === undefined ? {} : { header }) }
+    this.session = new FakeSession(sessionId, header)
     this.status = status
   }
 
@@ -63,7 +89,7 @@ export class FakeAgent implements HostAgentLike {
       return Promise.reject(new Error(this.followupFailure))
     }
     this.followups.push(message)
-    this.inputs.push(message)
+    this.session.append(message)
   }
 
   inject(message: UserMessage): unknown {
@@ -71,23 +97,24 @@ export class FakeAgent implements HostAgentLike {
       return Promise.reject(new Error(this.injectFailure))
     }
     this.injections.push(message)
+    this.session.append(message)
   }
 
   /** One user-authored chat message, as the stock chat delivers it to the next turn. */
   user(text: string): UserMessage {
     const message = {
-      id: `user-${String(this.inputs.length)}`,
+      id: `user-${String(this.session.deriveMessages().length)}`,
       role: 'user',
       content: [{ type: 'text' as const, text }],
       source: { kind: 'user' as const },
     } as unknown as UserMessage
-    this.inputs.push(message)
+    this.session.append(message)
     return message
   }
 
-  /** Consume the next turn's input, like the first step of a turn does. */
-  takeTurnInput(): UserMessage[] {
-    return this.inputs.splice(0)
+  /** The messages the coordinator's next turn starts with, from the Session log. */
+  turnInput(): UserMessage[] {
+    return this.session.deriveMessages()
   }
 
   /** Every delivered notice, whichever delivery path the agent's status chose. */
@@ -401,6 +428,7 @@ export interface Harness {
   readonly config: CoordinatorConfig
   readonly storage: FakeStorageDomain
   readonly hostId: string
+  readonly legacyHostId: string
   readonly agents: FakeAgents
   readonly subagents: FakeSubagents
   readonly workingDirectory: FakeWorkingDirectory
@@ -446,12 +474,14 @@ export async function createHarness(
     readonly now?: number
     readonly storage?: FakeStorageDomain
     readonly hostId?: string
+    readonly legacyHostId?: string
     readonly agents?: FakeAgents
   } = {},
 ): Promise<Harness> {
   const storage = options.storage ?? new FakeStorageDomain()
   const config: CoordinatorConfig = { ...DEFAULT_TEST_CONFIG, ...options.config }
   const hostId = options.hostId ?? 'test-host'
+  const legacyHostId = options.legacyHostId ?? hostId
   let now = options.now ?? START
   const agents = options.agents ?? new FakeAgents()
   const subagents = new FakeSubagents(agents)
@@ -472,6 +502,7 @@ export async function createHarness(
     config,
     now: () => now,
     hostId,
+    legacyHostId,
   })
   const coordinator = host.coordinator
   const board = host.board
@@ -482,6 +513,7 @@ export async function createHarness(
     config,
     storage,
     hostId,
+    legacyHostId,
     agents,
     subagents,
     workingDirectory,
@@ -500,7 +532,8 @@ export async function createHarness(
       workingDirectory.set(sessionId, rootOptions.workspace ?? WORKSPACE)
       return agent
     },
-    restart: (restartNow = now) => createHarness({ config, now: restartNow, storage, hostId }),
+    restart: (restartNow = now) =>
+      createHarness({ config, now: restartNow, storage, hostId, legacyHostId }),
     escalate(agent, question, resource) {
       return coordinator.escalate(agent, {
         question,

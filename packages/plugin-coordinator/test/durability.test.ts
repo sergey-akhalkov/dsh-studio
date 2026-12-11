@@ -257,6 +257,63 @@ describe('recoverable close', () => {
   })
 })
 
+describe('recoverable escalation publication', () => {
+  it('leaves no claim or generation change when the escalation record cannot be written', async () => {
+    const harness = await createHarness()
+    const a = harness.root('root-a')
+    harness.root('root-b')
+    harness.storage.failPutOnce('topics')
+    await expect(harness.escalate(a, 'Who builds the parser?', 'parser')).rejects.toThrow(
+      'interrupted',
+    )
+    // The topic is the first durable write: without it no lease or generation
+    // member can be left behind.
+    expect(harness.board.topics(WORKSPACE)).toHaveLength(0)
+    expect(harness.board.claim(WORKSPACE, 'parser')).toBeUndefined()
+    expect(harness.board.currentManager(WORKSPACE)?.roots ?? []).toEqual([])
+  })
+
+  it('finishes the claim, generation roots, and question after an interrupted publication', async () => {
+    // Each write the escalation performs after its topic fails once in turn.
+    for (const [table, occurrence] of [
+      ['claims', 1],
+      ['managers', 2],
+      ['messages', 1],
+    ] as const) {
+      const harness = await createHarness()
+      const a = harness.root('root-a')
+      harness.root('root-b')
+      harness.storage.failPutOnce(table, occurrence)
+      await expect(harness.escalate(a, 'Who builds the parser?', 'parser')).rejects.toThrow(
+        'interrupted',
+      )
+      const topic = harness.board
+        .topics(WORKSPACE)
+        .find((entry) => entry.status === 'open' && entry.resource === 'parser')
+      if (topic === undefined) throw new Error(`the ${table} failure left no escalation record`)
+      const manager = harness.board.currentManager(WORKSPACE)
+      expect(manager).toBeDefined()
+      expect(
+        harness.board.messagesFor(topic.id).filter((message) => message.kind === 'question'),
+      ).toHaveLength(0)
+
+      // The timer completes the same topic, bound to its own durable record.
+      await harness.coordinator.evaluate()
+      expect(harness.board.claim(WORKSPACE, 'parser')?.claims.map((entry) => entry.root)).toEqual([
+        'root-a',
+      ])
+      expect(harness.board.currentManager(WORKSPACE)?.roots).toEqual(
+        expect.arrayContaining(['root-a', 'root-b']),
+      )
+      expect(
+        harness.board.messagesFor(topic.id).filter((message) => message.kind === 'question'),
+      ).toHaveLength(1)
+      // Completion never rotates the generation that is doing the work.
+      expect(harness.board.currentManager(WORKSPACE)?.sessionId).toBe(manager?.sessionId)
+    }
+  })
+})
+
 describe('durable outcome delivery', () => {
   it('keeps a rejected follow-up pending and delivers it once after a restart', async () => {
     const { harness, manager, topicId } = await openParserTopic()
@@ -319,11 +376,40 @@ describe('durable outcome delivery', () => {
     expect(harness.board.delivery(topicId, 'root-a')?.deliveredAt).toBeUndefined()
     expect(harness.board.delivery(topicId, 'root-b')?.deliveredAt).toBeDefined()
 
-    // The retry reuses the same notice identity, so a duplicate is recognizable.
-    await harness.coordinator.adopt(a)
-    const ids = a.notices().map((message) => message.id)
-    expect(ids).toHaveLength(2)
-    expect(ids[1]).toBe(ids[0])
+    // The retry finds the stable notice identity in the Session log and only
+    // completes the marker, never sending the same outcome twice.
+    await harness.coordinator.evaluate()
+    expect(a.notices()).toHaveLength(1)
     expect(harness.board.delivery(topicId, 'root-a')?.deliveredAt).toBeDefined()
+  })
+
+  it('retries a pending delivery on the timer after a live recipient recovers', async () => {
+    const { harness, manager, topicId } = await openParserTopic()
+    const a = harness.agents.get('root-a')
+    if (a === undefined) throw new Error('the asker is not live')
+
+    // The live root rejects the one follow-up; two evaluations before recovery
+    // must leave the durable delivery pending and send nothing.
+    a.followupFailure = 'the inbox write was rejected'
+    const decision = await harness.decide(manager, topicId, {
+      holder: 'root-a',
+      outcome: 'root-a builds the parser',
+    })
+    expect(decision.settled).toBe(true)
+    expect(a.notices()).toHaveLength(0)
+    await harness.coordinator.evaluate()
+    await harness.coordinator.evaluate()
+    expect(a.notices()).toHaveLength(0)
+    expect(harness.board.delivery(topicId, 'root-a')?.deliveredAt).toBeUndefined()
+
+    // The same live root accepts the follow-up after recovery; the timer
+    // delivers the pending outcome exactly once.
+    a.followupFailure = undefined
+    await harness.coordinator.evaluate()
+    expect(a.notices()).toHaveLength(1)
+    expect(textOf(a.notices()[0])).toContain('root-a builds the parser')
+    expect(harness.board.delivery(topicId, 'root-a')?.deliveredAt).toBeDefined()
+    await harness.coordinator.evaluate()
+    expect(a.notices()).toHaveLength(1)
   })
 })

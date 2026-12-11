@@ -1,3 +1,4 @@
+import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import { describe, expect, it } from 'vitest'
 import { COORDINATOR_PROMPT_NAME, COORDINATOR_QUESTION_REFUSAL } from '../src/host/scope.ts'
 import {
@@ -95,26 +96,38 @@ describe('user constraint in the coordinator chat', () => {
     const manager = harness.agents.get(outcome.coordinator ?? '')
     if (manager === undefined) throw new Error('the coordinator agent is not live')
 
-    // The user types a constraint into the coordinator's own chat: it arrives as
-    // an ordinary user-sourced message, not as a coordinator notice or a reply.
-    const constraint = 'Assign the parser to root-a; it owns that module.'
-    manager.user(constraint)
-    // The constraint and the plugin's topic notice both enter the coordinator's
-    // next-turn input; only the notice carries the coordinator source.
-    const input = manager.takeTurnInput()
-    const userMessages = input.filter((message) => message.source?.kind === 'user')
-    expect(userMessages.map((message) => textOf(message))).toEqual([constraint])
+    // The user types a constraint into the coordinator's own chat: it enters
+    // the Session input as an ordinary user message, through the same append
+    // path the stock chat and the agent inbox use, not as a coordinator notice.
+    const constraint =
+      'Constraint C-7: assign the parser to root-a; only root-a writes that module.'
+    const constraintMessage = {
+      id: 'constraint-c7',
+      role: 'user',
+      content: [{ type: 'text' as const, text: constraint }],
+      source: { kind: 'user' as const },
+    } as unknown as UserMessage
+    manager.session.append(constraintMessage)
+
+    // The constraint and the plugin's topic notice are the messages the
+    // coordinator's next turn actually starts with.
+    const input = manager.turnInput()
+    const constraintInTurn = input.find((message) => message.id === 'constraint-c7')
+    expect(constraintInTurn).toBeDefined()
+    expect(constraintInTurn?.source?.kind).toBe('user')
+    expect(textOf(constraintInTurn ?? { content: [] })).toBe(constraint)
     const notices = input.filter((message) => message.source?.kind === 'coordinator')
     expect(notices.length).toBeGreaterThan(0)
-    for (const notice of notices) expect(textOf(notice)).not.toContain(constraint)
+    for (const notice of notices) expect(textOf(notice)).not.toContain('C-7')
     const scope = harness.agents.scopes.get(manager.session.id)
     expect(scope?.guardDenial('ask_user_question')).toBe(COORDINATOR_QUESTION_REFUSAL)
 
     // The coordinator continues autonomously from the constraint.
     const decided = await harness.decide(manager, outcome.topicId ?? '', {
       holder: 'root-a',
-      outcome: 'root-a builds the parser',
+      outcome: 'root-a builds the parser (constraint C-7)',
     })
     expect(decided.settled).toBe(true)
+    expect(harness.board.topic(outcome.topicId ?? '')?.outcome).toContain('C-7')
   })
 })
