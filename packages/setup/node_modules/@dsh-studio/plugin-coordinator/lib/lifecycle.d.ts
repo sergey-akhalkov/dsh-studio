@@ -15,6 +15,10 @@ export interface HostSessionLike {
         readonly parentSession?: string;
         readonly origin?: string;
     };
+    /** The messages the Session already accepted; a real Session exposes `deriveMessages`. */
+    deriveMessages?(): readonly {
+        readonly id?: unknown;
+    }[];
 }
 /** The Agent members the coordinator drives. */
 export interface HostAgentLike {
@@ -151,8 +155,9 @@ export declare class Coordinator {
      */
     decide(caller: HostAgentLike, input: DecisionInput): Promise<DecisionOutcome>;
     /**
-     * Evaluate interrupted closes, deadlines, and deferred rotations. Called by
-     * the Host timer and by tests with a controlled clock.
+     * Evaluate interrupted escalation publication, interrupted closes,
+     * deadlines, deferred rotations, and pending deliveries to live recipients.
+     * Called by the Host timer and by tests with a controlled clock.
      */
     evaluate(): Promise<void>;
     /**

@@ -170,9 +170,24 @@ export class Coordinator {
         }
     }
     /**
+     * Whether the recipient's Session already accepted this notice. A retry
+     * after a failed `deliveredAt` write must not send the same durable outcome
+     * twice, and the per-topic notice identity is stable across retries.
+     */
+    #noticeConsumed(agent, noticeId) {
+        try {
+            return agent.session.deriveMessages?.().some((message) => message.id === noticeId) === true;
+        }
+        catch {
+            return false;
+        }
+    }
+    /**
      * Send one pending delivery under its own lock, re-reading the pending state
      * so a concurrent adoption cannot deliver the same outcome twice, and mark it
-     * delivered only after the agent accepted the message.
+     * delivered only after the agent accepted the message. A retry after the send
+     * was accepted but its marker was not persisted completes the marker from the
+     * Session log instead of resending.
      */
     async #deliverOne(topicId, sessionId, agent) {
         return this.#withLock(`delivery:${deliveryKey(topicId, sessionId)}`, async () => {
@@ -185,7 +200,8 @@ export class Coordinator {
             const recipient = agent ?? this.#deps.agents.get(sessionId);
             if (recipient === undefined || !this.#inWorkspace(recipient, topic.workspace))
                 return false;
-            if (!(await this.#sendOutcome(topic, recipient)))
+            const consumed = this.#noticeConsumed(recipient, deliveryNoticeId(topicId, sessionId));
+            if (!consumed && !(await this.#sendOutcome(topic, recipient)))
                 return false;
             await this.#deps.board.putDelivery({ ...record, deliveredAt: this.#deps.now() });
             return true;
@@ -458,17 +474,6 @@ export class Coordinator {
             }
             const openedAt = this.#deps.now();
             const participants = [caller.session.id, ...peers.map((peer) => peer.session.id)].filter((sessionId, index, all) => all.indexOf(sessionId) === index);
-            if (resource !== undefined)
-                await this.#recordClaim(workspace, resource, caller.session.id);
-            // The manager record is durable before the topic it will be offered, so
-            // an interrupted handoff leaves a stale root list, never an unowned topic.
-            if (selected !== undefined) {
-                await this.#deps.board.putManager({
-                    ...selected.manager,
-                    roots: [...new Set([...selected.manager.roots, ...participants])],
-                    lastActivityAt: openedAt,
-                });
-            }
             const topic = {
                 id: `topic-${randomUUID()}`,
                 workspace,
@@ -479,7 +484,20 @@ export class Coordinator {
                 openedAt,
                 status: 'open',
             };
+            // The topic is the recoverable escalation record: it is durable before
+            // the claim, generation roots, and question message it implies, so an
+            // interrupted publication is finished from the topic on the next
+            // evaluation and never leaves a lease or generation member without one.
             await this.#deps.board.putTopic(topic);
+            if (resource !== undefined)
+                await this.#recordClaim(workspace, resource, caller.session.id);
+            if (selected !== undefined) {
+                await this.#deps.board.putManager({
+                    ...selected.manager,
+                    roots: [...new Set([...selected.manager.roots, ...participants])],
+                    lastActivityAt: openedAt,
+                });
+            }
             await this.#deps.board.putMessage({
                 id: `message-${randomUUID()}`,
                 topicId: topic.id,
@@ -790,8 +808,41 @@ export class Coordinator {
         }
     }
     /**
-     * Evaluate interrupted closes, deadlines, and deferred rotations. Called by
-     * the Host timer and by tests with a controlled clock.
+     * Complete an escalation whose publication was interrupted after its topic
+     * became durable. The claim, the generation roots, and the question message
+     * are all derived from the topic record, so the incomplete changes are never
+     * read without the topic that names them, and a retry finishes the same topic.
+     */
+    async #repairTopic(topic) {
+        if (topic.resource !== undefined) {
+            await this.#recordClaim(topic.workspace, topic.resource, topic.asker);
+        }
+        const manager = this.#deps.board.currentManager(topic.workspace);
+        if (manager !== undefined) {
+            const roots = [...new Set([...manager.roots, ...topic.participants])];
+            if (roots.length !== manager.roots.length) {
+                await this.#deps.board.putManager({ ...manager, roots });
+            }
+        }
+        const recorded = this.#deps.board
+            .messagesFor(topic.id)
+            .some((message) => message.kind === 'question');
+        if (!recorded) {
+            await this.#deps.board.putMessage({
+                id: `message-${randomUUID()}`,
+                topicId: topic.id,
+                workspace: topic.workspace,
+                author: topic.asker,
+                kind: 'question',
+                text: topic.question,
+                at: topic.openedAt,
+            });
+        }
+    }
+    /**
+     * Evaluate interrupted escalation publication, interrupted closes,
+     * deadlines, deferred rotations, and pending deliveries to live recipients.
+     * Called by the Host timer and by tests with a controlled clock.
      */
     async evaluate() {
         const deadline = this.#deps.config.answerMinutes * 60_000;
@@ -802,6 +853,8 @@ export class Coordinator {
                 const current = this.#deps.board.topic(topic.id);
                 if (current === undefined)
                     return;
+                if (current.status === 'open')
+                    await this.#repairTopic(current);
                 // A close interrupted after its outcome was saved finishes from it.
                 const saved = this.#deps.board.decisionFor(current.id);
                 if (saved !== undefined) {
@@ -852,6 +905,11 @@ export class Coordinator {
                     this.#log(`coordinator: the rotation of ${now.sessionId} failed (${error instanceof Error ? error.message : String(error)})`);
                 }
             });
+        }
+        // A live recipient that rejected an outcome, or whose sent marker failed,
+        // gets the durable pending delivery on the next evaluation.
+        for (const agent of this.#deps.agents.list()) {
+            await this.#deliverPending(agent);
         }
     }
     /**

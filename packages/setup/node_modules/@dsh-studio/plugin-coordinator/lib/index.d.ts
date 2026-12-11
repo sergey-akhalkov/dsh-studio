@@ -38,6 +38,8 @@ export interface CoordinatorHostOptions extends CoordinatorHostServices {
     readonly now: () => number;
     /** Stable Host profile identity; omitted uses the default identity. */
     readonly hostId?: string;
+    /** The identity the earlier build derived from `DSH_PROFILE`, for board migration. */
+    readonly legacyHostId?: string;
     readonly log?: (message: string) => void;
 }
 /** The opened durable board and the lifecycle that drives it. */

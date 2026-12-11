@@ -45,9 +45,23 @@ export declare function profileHostId(profile: {
 /**
  * One Host profile's domain: distinct Hosts sharing a Harness home never see
  * each other's managers, while the same Host profile recovers its board after
- * a restart.
+ * a restart. The exact profile name is part of the identity, so profiles whose
+ * readable names coincide (`qa.web` and `qa-web`) never share a domain.
  */
 export declare function boardDomainName(hostId: string): string;
+/**
+ * The domain an earlier build wrote for one identity: it used the readable
+ * name alone, so two profile names could collide there. Kept for migration,
+ * never for a new board.
+ */
+export declare function legacyBoardDomainName(hostId: string): string;
+/**
+ * The Host identity the earlier build derived from `DSH_PROFILE`. Only a
+ * migration may trust it: it is exactly what that build used to name a domain.
+ */
+export declare function legacyProfileHostId(env: {
+    readonly DSH_PROFILE?: string;
+}): string;
 export interface ManagerRecord {
     sessionId: string;
     workspace: string;
@@ -180,11 +194,16 @@ export declare class Board {
     private constructor();
     /**
      * Open one Host profile's domain and reconstruct the board from its records.
-     * A board left by a previous build is adopted only when its recorded owner
-     * matches this Host profile; a board without that record has unknown
-     * ownership and is left untouched. An interrupted adoption resumes here.
+     * A board left by a previous build is adopted only through one of the
+     * verifiable bindings below; a non-empty board this build did not write and
+     * cannot attribute is refused instead of claimed. An interrupted adoption
+     * resumes here.
+     *
+     * `legacyHostId` is the identity the earlier build derived from `DSH_PROFILE`
+     * (see {@link legacyProfileHostId}); it is only used to bind a board that
+     * build left without an owner marker.
      */
-    static open(storage: StorageServiceLike, hostId: string): Promise<Board>;
+    static open(storage: StorageServiceLike, hostId: string, legacyHostId?: string): Promise<Board>;
     /** The declared table names, in domain order. */
     static get tables(): readonly string[];
     /** Release the domain handle. */
