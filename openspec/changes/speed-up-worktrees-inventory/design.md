@@ -58,6 +58,14 @@ and 461.9 s after on the unchanged full read, which measures the window, not the
 note stands: these timings must be accepted on a quiet machine; on this host the load alone is the
 remaining gap.
 
+The 2026-12-11 re-measurement on the shipped `lib/**` with the real `defaultGitRunner` (267-268
+registered checkouts) confirms the host-bound gap: mean CPU 95.6% (min 63.5%, max 100%), cold list
+68.8 s, warm lists 1.398 s / 1.635 s, candidate reads 20.5 s (`wt-audit-backfill`) and 35.5 s
+(`dsh-studio-lane-1`), the deep refresh finished in 497.6 s with 268/268 rows `deep: true`. The
+control latency was 154-291 ms for one `git rev-parse` (2-4x the 73 ms after-window reference) and
+584-718 ms for `git worktree list`, so the absolute targets remain unproven here; the deep-refresh
+target (it finishes) was met.
+
 ## Decision 1 — Two read depths instead of one
 
 The depth travels inside the existing options object (`readDepth?: 'display' | 'full'` on `GitOptions`
