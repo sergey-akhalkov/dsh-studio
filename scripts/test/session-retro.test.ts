@@ -2152,7 +2152,7 @@ describe('session-retro evidence positions sidecar', () => {
     const digest = (
       await collectEvidence(resumed, {
         repoRoot: root,
-        since: windowA.to,
+        since: Date.parse(windowA.to),
         until: Date.parse(windowB.to),
         processed: loadProgress(progressFile(root)).processed,
       })
