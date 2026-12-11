@@ -196,6 +196,16 @@ describe('review queue admission', () => {
     expect(failure.transient).toBe(true)
   })
 
+  it('reads a nested provider cause for a transient quota failure', () => {
+    const error = Object.assign(new Error('review target "codex" did not complete'), {
+      name: 'ProviderResultError',
+      cause: new Error("You've hit your usage limit. Purchase more credits or try again later."),
+    })
+    const failure = classifyFailure(error, 'run')
+    expect(failure.failureClass).toBe('child-limit')
+    expect(failure.transient).toBe(true)
+  })
+
   it('settles the identity once when the retry budget is exhausted', async () => {    const state = hooks()
     const queue = queueFor(state, { maxAttempts: 1, baseDelayMs: 0, maxDelayMs: 0 })
     state.start = async () => {

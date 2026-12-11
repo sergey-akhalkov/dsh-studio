@@ -159,6 +159,19 @@ const TIMEOUT_PATTERN = /did not finish within|timed out|timeout/i
 const START_REJECTION_PATTERN =
   /could not start|failed to start|start rejected|unavailable|capacity|limit reached/i
 
+/** The provider cause, walking a nested `cause` chain when no explicit cause text exists. */
+function providerCause(error: unknown, message: string): string {
+  const typed = error as { providerMessage?: unknown; cause?: unknown }
+  if (typeof typed.providerMessage === 'string') return typed.providerMessage
+  const causes: string[] = []
+  let current: unknown = typed.cause
+  for (let depth = 0; current !== undefined && current !== null && depth < 5; depth += 1) {
+    causes.push(current instanceof Error ? current.message : String(current))
+    current = (current as { cause?: unknown }).cause
+  }
+  return causes.length === 0 ? message : `${message}\n${causes.join('\n')}`
+}
+
 /** Provider/result classification shared with the start path. */
 export function classifyFailure(error: unknown, phase: 'start' | 'run'): ClassifiedFailure {
   const message = error instanceof Error ? error.message : String(error)
@@ -178,8 +191,7 @@ export function classifyFailure(error: unknown, phase: 'start' | 'run'): Classif
   if (name === 'ProviderStartError') {
     // Classify the provider cause alone: rule ids and explanatory text must not
     // turn a transient rejection into config/permission or the reverse.
-    const providerMessage = (error as { providerMessage?: unknown }).providerMessage
-    const cause = typeof providerMessage === 'string' ? providerMessage : message
+    const cause = providerCause(error, message)
     const matchesCause = (pattern: RegExp): boolean => pattern.test(cause)
     if (matchesCause(CHILD_LIMIT_PATTERN)) {
       return { failureClass: 'child-limit', transient: true, ...retryEvidence(retryAfterMs) }
@@ -189,8 +201,7 @@ export function classifyFailure(error: unknown, phase: 'start' | 'run'): Classif
     return { failureClass: 'provider-not-started', transient: true, ...retryEvidence(retryAfterMs) }
   }
   if (name === 'ProviderResultError') {
-    const providerMessage = (error as { providerMessage?: unknown }).providerMessage
-    const cause = typeof providerMessage === 'string' ? providerMessage : message
+    const cause = providerCause(error, message)
     const matchesCause = (pattern: RegExp): boolean => pattern.test(cause)
     if (matchesCause(PERMISSION_PATTERN)) return { failureClass: 'permission', transient: false }
     if (matchesCause(CONFIG_PATTERN)) return { failureClass: 'config', transient: false }
