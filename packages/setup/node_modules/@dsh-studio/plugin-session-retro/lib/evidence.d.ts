@@ -51,7 +51,7 @@ export interface SourceCoverage {
     readonly omitted: number;
     /** Checkpoint records that cannot be bound to a session, turn, and window. */
     readonly unbound?: number;
-    /** Review records without a usable time; retained context, never a fresh observation. */
+    /** Review records without a usable time; a session-bound one is attributed to its window. */
     readonly undated?: number;
 }
 /** Selection counters for the session corpus. */

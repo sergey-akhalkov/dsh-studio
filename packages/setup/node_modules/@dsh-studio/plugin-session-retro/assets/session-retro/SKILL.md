@@ -74,10 +74,10 @@ that preflight returned:
 session_retro_evidence(since: <window.from>, until: <window.to>, processed: <preflight processed>)
 ```
 
-The tool returns the bounded digest. It also stores the event positions this window examined under
-`.dsh/session-retro/positions.json`; publication records them when it commits the window, so the
-positions never enter the model text and the plan needs no `processed` map. Neither is an input: the
-tool input took preflight's map.
+The tool returns the bounded digest. It also stores the event positions this window examined in a
+window-keyed file under `.dsh/session-retro/`; publication records them when it commits the window,
+so the positions never enter the model text and the plan needs no `processed` map. Neither is an
+input: the tool input took preflight's map.
 
 The digest is the only session evidence you receive. It is indented JSON bounded at 32 KiB in total.
 It has these fields:
