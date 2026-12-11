@@ -20,7 +20,7 @@ const EXPECTED_FAILURE_NAMES = new Set([
     'DiscardedRun',
 ]);
 const CHILD_LIMIT_PATTERN = /active child limit|subagent limit reached/i;
-const PRODUCT_FAILURE_PATTERN = /product subagent failure/i;
+const PRODUCT_FAILURE_PATTERN = /product subagent failure|usage limit|purchase more credits|quota exceeded|rate limit/i;
 const REVIEWED_CHANGED_PATTERN = /reviewed inputs changed/i;
 const INVALID_OUTPUT_PATTERN = /no fenced JSON verdict|fenced verdict|fenced blocks|not valid JSON|returned no text output|verdict digest does not match|verdict must|findings must|requires zero P0\/P1 findings|requires at least one P0\/P1 finding|finding #/i;
 const CONFIG_PATTERN = /not registered|not configured|unknown rule|unknown trigger|unknown contract|unknown gate|must be|does not support|unsupported|invalid configuration|configuration must|target options/i;

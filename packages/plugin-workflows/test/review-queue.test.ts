@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
+  classifyFailure,
   type QueueLimits,
   type QueueRun,
   ReviewQueue,
@@ -184,8 +185,18 @@ describe('review queue admission', () => {
     queue.dispose()
   })
 
-  it('settles the identity once when the retry budget is exhausted', async () => {
-    const state = hooks()
+  it('keeps a provider quota failure transient so the fallback reviewer takes the retry', () => {
+    const error = Object.assign(new Error('review target "codex" did not complete'), {
+      name: 'ProviderResultError',
+      providerMessage:
+        "You've hit your usage limit. Visit https://chatgpt.com/settings/usage to purchase more credits or try again at Dec 12th, 2026 12:00 PM.",
+    })
+    const failure = classifyFailure(error, 'run')
+    expect(failure.failureClass).toBe('child-limit')
+    expect(failure.transient).toBe(true)
+  })
+
+  it('settles the identity once when the retry budget is exhausted', async () => {    const state = hooks()
     const queue = queueFor(state, { maxAttempts: 1, baseDelayMs: 0, maxDelayMs: 0 })
     state.start = async () => {
       throw new Error('active child limit reached')
