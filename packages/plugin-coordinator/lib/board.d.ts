@@ -33,9 +33,18 @@ export interface StorageServiceLike {
         readonly tables: Readonly<Record<string, StorageTableSpecLike>>;
     }): Promise<StorageDomainLike>;
 }
-/** Stable identity of the board domain. */
-export declare const BOARD_DOMAIN_NAME = "dsh-studio-coordinator";
+/**
+ * Stable identity of the board domain. The storage backend accepts a unit
+ * name only when it matches `[a-z][a-z0-9_]*`, so the name uses underscores.
+ */
+export declare const BOARD_DOMAIN_NAME = "dsh_studio_coordinator";
 export declare const BOARD_DOMAIN_VERSION = 1;
+/**
+ * The hyphenated readable base an earlier build used for its domains. The live
+ * storage backend refuses these names, so they are migration probes only and
+ * never name a new board.
+ */
+export declare const LEGACY_BOARD_DOMAIN_NAME = "dsh-studio-coordinator";
 /** Identity used when the launcher supplies no profile name. */
 export declare const DEFAULT_HOST_ID = "default";
 /** The running profile name DSH supplies through `profileContext` at Host registration. */
@@ -51,8 +60,9 @@ export declare function profileHostId(profile: {
 export declare function boardDomainName(hostId: string): string;
 /**
  * The domain an earlier build wrote for one identity: it used the readable
- * name alone, so two profile names could collide there. Kept for migration,
- * never for a new board.
+ * hyphenated name alone, so two profile names could collide there. The live
+ * storage backend refuses that name as a unit name, so it is only a migration
+ * probe, never a new board.
  */
 export declare function legacyBoardDomainName(hostId: string): string;
 /**
@@ -146,7 +156,7 @@ declare function parseDelivery(value: unknown): DeliveryRecord;
 export declare function deliveryKey(topicId: string, sessionId: string): string;
 /** The declared board domain; `defineDomain`-compatible without a DSH import. */
 export declare const BOARD_SPEC: {
-    readonly name: "dsh-studio-coordinator";
+    readonly name: "dsh_studio_coordinator";
     readonly version: 1;
     readonly tables: {
         readonly managers: {

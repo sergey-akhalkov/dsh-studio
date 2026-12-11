@@ -21,6 +21,7 @@ export const inject = [
     'tokenMeter',
     'tools',
     'storageDomain',
+    'timer',
 ];
 export { Config };
 /** The tool that escalates a question and publishes a decision. */

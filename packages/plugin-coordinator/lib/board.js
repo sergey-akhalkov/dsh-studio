@@ -1,8 +1,17 @@
 var _a;
 import { createHash } from 'node:crypto';
-/** Stable identity of the board domain. */
-export const BOARD_DOMAIN_NAME = 'dsh-studio-coordinator';
+/**
+ * Stable identity of the board domain. The storage backend accepts a unit
+ * name only when it matches `[a-z][a-z0-9_]*`, so the name uses underscores.
+ */
+export const BOARD_DOMAIN_NAME = 'dsh_studio_coordinator';
 export const BOARD_DOMAIN_VERSION = 1;
+/**
+ * The hyphenated readable base an earlier build used for its domains. The live
+ * storage backend refuses these names, so they are migration probes only and
+ * never name a new board.
+ */
+export const LEGACY_BOARD_DOMAIN_NAME = 'dsh-studio-coordinator';
 /** Identity used when the launcher supplies no profile name. */
 export const DEFAULT_HOST_ID = 'default';
 /** The running profile name DSH supplies through `profileContext` at Host registration. */
@@ -10,8 +19,17 @@ export function profileHostId(profile) {
     const name = typeof profile?.name === 'string' ? profile.name.trim() : '';
     return name === '' ? DEFAULT_HOST_ID : name;
 }
-/** The readable part of a domain name, as the earlier build normalized the identity. */
+/** The readable part of a current domain name; the backend accepts only `[a-z0-9_]`. */
 function readableHostId(hostId) {
+    return hostId
+        .toLowerCase()
+        .replace(/[^a-z0-9_]+/g, '_')
+        .replace(/^_+|_+$/g, '')
+        .slice(0, 64)
+        .replace(/_+$/g, '');
+}
+/** The readable part of a legacy domain name, exactly as the earlier build normalized it. */
+function legacyReadableHostId(hostId) {
     return hostId
         .toLowerCase()
         .replace(/[^a-z0-9_-]+/g, '-')
@@ -33,16 +51,17 @@ export function boardDomainName(hostId) {
         return BOARD_DOMAIN_NAME;
     const safe = readableHostId(hostId);
     const digest = hostDigest(hostId);
-    return safe === '' ? `${BOARD_DOMAIN_NAME}-${digest}` : `${BOARD_DOMAIN_NAME}-${safe}-${digest}`;
+    return safe === '' ? `${BOARD_DOMAIN_NAME}_${digest}` : `${BOARD_DOMAIN_NAME}_${safe}_${digest}`;
 }
 /**
  * The domain an earlier build wrote for one identity: it used the readable
- * name alone, so two profile names could collide there. Kept for migration,
- * never for a new board.
+ * hyphenated name alone, so two profile names could collide there. The live
+ * storage backend refuses that name as a unit name, so it is only a migration
+ * probe, never a new board.
  */
 export function legacyBoardDomainName(hostId) {
-    const safe = readableHostId(hostId);
-    return safe === '' ? BOARD_DOMAIN_NAME : `${BOARD_DOMAIN_NAME}-${safe}`;
+    const safe = legacyReadableHostId(hostId);
+    return safe === '' ? LEGACY_BOARD_DOMAIN_NAME : `${LEGACY_BOARD_DOMAIN_NAME}-${safe}`;
 }
 /**
  * The Host identity the earlier build derived from `DSH_PROFILE`. Only a
@@ -54,18 +73,24 @@ export function legacyProfileHostId(env) {
 }
 /**
  * The named domains a previous build may have left for one Host profile: the
- * pre-profile base, the earlier build's default identity, and the readable
- * names of the current profile and of the legacy environment identity.
+ * pre-profile legacy base, the earlier build's default identity, and the
+ * readable names of the current profile and of the legacy environment identity.
+ * Every name is hyphenated; a backend that refuses the name simply has no such
+ * domain, and the probe treats it as absent.
  */
 function predecessorDomains(hostId, legacyHostId) {
     const own = boardDomainName(hostId);
     const names = [
-        BOARD_DOMAIN_NAME,
+        LEGACY_BOARD_DOMAIN_NAME,
         legacyBoardDomainName(DEFAULT_HOST_ID),
         legacyBoardDomainName(hostId),
         legacyBoardDomainName(legacyHostId),
     ];
     return names.filter((name, index) => name !== own && names.indexOf(name) === index);
+}
+/** Whether the storage backend refused a unit name outright. */
+function isInvalidUnitName(error) {
+    return error instanceof Error && /invalid unit name/u.test(error.message);
 }
 function invalid(path, expected) {
     throw new Error(`coordinator board record ${path} must be ${expected}`);
@@ -382,7 +407,7 @@ export class Board {
         }
         return (legacyHostId === hostId &&
             name === legacyBoardDomainName(hostId) &&
-            name === `${BOARD_DOMAIN_NAME}-${hostId}`);
+            name === `${LEGACY_BOARD_DOMAIN_NAME}-${hostId}`);
     }
     /**
      * Copy one predecessor domain and clear it only after every record is
@@ -397,9 +422,15 @@ export class Board {
             source = await _a.#load(storage, name);
         }
         catch (error) {
-            if (pending)
-                throw error;
-            return false;
+            if (!pending)
+                return false;
+            // A legacy name the live backend refuses can hold no records; a stale
+            // interrupted-adoption marker must not fail every later start.
+            if (isInvalidUnitName(error)) {
+                await this.#deleteMeta(ADOPTION_MARKER);
+                return false;
+            }
+            throw error;
         }
         try {
             const owner = source.#metaValue(OWNER_MARKER);
