@@ -460,6 +460,37 @@ describe('session retrospective window selection', () => {
     expect(digest.sessions.eligible).toBe(1)
   })
 
+  it('requires one own completed turn and no later own turn', async () => {
+    const root = await tempRepo()
+    const digest = await digestOf(
+      queryOf([
+        {
+          record: record('message-only', root),
+          snapshot: snapshot('message-only', [
+            userMessage('no turn of its own', CUTOFF - 2 * HOUR),
+          ]),
+        },
+        {
+          record: record('inherited-only', root, 'parent'),
+          // Only the inherited prefix completed a turn; this session did not.
+          snapshot: snapshot(
+            'inherited-only',
+            [turnStart(CUTOFF - 4 * HOUR), turnEnd(CUTOFF - 3 * HOUR)],
+            2,
+          ),
+        },
+        {
+          record: record('settled', root),
+          snapshot: snapshot('settled', [turnStart(CUTOFF - 2 * HOUR), turnEnd(CUTOFF - 1 * HOUR)]),
+        },
+      ]),
+      { repoRoot: root, until: CUTOFF },
+    )
+    expect(digest.sessions.eligible).toBe(1)
+    expect(digest.sessions.excludedOpenTurn).toBe(2)
+    expect(digest.ownerFeedback).toEqual([])
+  })
+
   it('links tool failures by call id and keeps a bounded per-tool summary', async () => {
     const root = await tempRepo()
     const events = [
@@ -574,7 +605,9 @@ describe('session retrospective record joins', () => {
       {
         class: 'missing-test',
         count: 1,
-        examples: [{ title: 'No test for the retry path', evidence: 'e', fix: 'f' }],
+        examples: [
+          { change: 'change-a', title: 'No test for the retry path', evidence: 'e', fix: 'f' },
+        ],
       },
     ])
     expect(digest.checkpoints).toEqual([
@@ -617,7 +650,7 @@ describe('session retrospective record joins', () => {
     expect(again).toEqual(digest)
   })
 
-  it('establishes complete coverage when every checked task id has a PASS record', async () => {
+  it('establishes complete coverage when every checked task id has a full review record', async () => {
     const root = await tempRepo()
     await writeRepoFile(root, 'openspec/changes/change-a/proposal.md', '# Proposal\n')
     await writeRepoFile(
@@ -625,10 +658,13 @@ describe('session retrospective record joins', () => {
       'openspec/changes/change-a/tasks.md',
       '# Tasks\n\n- [x] 1.1 Add a test\n',
     )
+    const approval = review({ taskId: taskIdOf('Add a test') })
+    // The real writer commits the portable approval and the full local record.
+    await writeRepoFile(root, 'openspec/changes/change-a/reviews/pass.json', approval)
     await writeRepoFile(
       root,
-      'openspec/changes/change-a/reviews/pass.json',
-      review({ taskId: taskIdOf('Add a test') }),
+      '.dsh/workflows/records/task-review/change-a/tasks/pass.json',
+      approval,
     )
 
     const digest = await digestOf(queryOf([]), { repoRoot: root, until: CUTOFF })
@@ -639,6 +675,108 @@ describe('session retrospective record joins', () => {
       reviewRecords: 1,
       missingReviewRecords: 0,
     })
+  })
+
+  it('treats a portable approval without its full review record as a coverage gap', async () => {
+    const root = await tempRepo()
+    await writeRepoFile(root, 'openspec/changes/change-a/proposal.md', '# Proposal\n')
+    await writeRepoFile(
+      root,
+      'openspec/changes/change-a/tasks.md',
+      '# Tasks\n\n- [x] 1.1 Add a test\n',
+    )
+    const approval = review({ taskId: taskIdOf('Add a test') })
+    await writeRepoFile(root, 'openspec/changes/change-a/reviews/t1.json', approval)
+
+    const onlyApproval = await digestOf(queryOf([]), { repoRoot: root, until: CUTOFF })
+    expect(onlyApproval.complete).toBe(false)
+    expect(onlyApproval.gaps.join(' ')).toContain('portable approval only')
+    expect(onlyApproval.changes.find((change) => change.name === 'change-a')).toMatchObject({
+      checkedTasks: 1,
+      reviewRecords: 1,
+      missingReviewRecords: 0,
+    })
+
+    await writeRepoFile(root, '.dsh/workflows/records/task-review/change-a/tasks/t1.json', approval)
+    const withFullRecord = await digestOf(queryOf([]), { repoRoot: root, until: CUTOFF })
+    expect(withFullRecord.complete).toBe(true)
+    expect(withFullRecord.gaps).toEqual([])
+  })
+
+  it('counts a section review taskIds as covering its tasks without borrowing its verdict', async () => {
+    const root = await tempRepo()
+    await writeRepoFile(root, 'openspec/changes/change-a/proposal.md', '# Proposal\n')
+    await writeRepoFile(
+      root,
+      'openspec/changes/change-a/tasks.md',
+      '# Tasks\n\n- [x] 1.1 Add a test\n- [x] 1.2 Add a fixture\n',
+    )
+    await writeRepoFile(
+      root,
+      '.dsh/workflows/records/task-review/change-a/tasks/section.json',
+      review({
+        taskId: undefined,
+        section: '1',
+        taskIds: [taskIdOf('Add a test'), taskIdOf('Add a fixture')],
+        verdict: 'FINDINGS',
+        findings: [{ class: 'missing-test', title: 'The section missed a fixture' }],
+      }),
+    )
+
+    const digest = await digestOf(queryOf([]), { repoRoot: root, until: CUTOFF })
+    // The FINDINGS verdict is not a coverage failure: the tasks were reviewed.
+    expect(digest.complete).toBe(true)
+    expect(digest.changes.find((change) => change.name === 'change-a')).toMatchObject({
+      checkedTasks: 2,
+      reviewRecords: 2,
+      missingReviewRecords: 0,
+    })
+    expect(digest.findings.map((finding) => finding.class)).toEqual(['missing-test'])
+  })
+
+  it('does not treat an undated review as fresh in every window and reports it in coverage', async () => {
+    const root = await tempRepo()
+    await writeRepoFile(
+      root,
+      '.dsh/workflows/records/task-review/change-a/tasks/undated.json',
+      review({
+        time: undefined,
+        verdict: 'FINDINGS',
+        findings: [{ class: 'missing-test', title: 'A repeat that cannot be dated' }],
+      }),
+    )
+
+    const first = await digestOf(queryOf([]), { repoRoot: root, until: CUTOFF })
+    const second = await digestOf(queryOf([]), {
+      repoRoot: root,
+      since: CUTOFF,
+      until: CUTOFF + 7 * DAY,
+    })
+    expect(first.findings).toEqual([])
+    expect(second.findings).toEqual([])
+    expect(first.coverage.find((source) => source.source === 'reviews')?.undated).toBe(1)
+    expect(second.coverage.find((source) => source.source === 'reviews')?.undated).toBe(1)
+  })
+
+  it('keeps the change and review phase on each finding example', async () => {
+    const root = await tempRepo()
+    const finding = { class: 'missing-test', title: 'Same text', evidence: 'same', fix: 'same' }
+    await writeRepoFile(
+      root,
+      '.dsh/workflows/records/task-review/change-a/tasks/spec.json',
+      review({ change: 'change-a', phase: 'spec', verdict: 'FINDINGS', findings: [finding] }),
+    )
+    await writeRepoFile(
+      root,
+      '.dsh/workflows/records/task-review/change-b/tasks/task.json',
+      review({ change: 'change-b', phase: 'task', verdict: 'FINDINGS', findings: [finding] }),
+    )
+
+    const digest = await digestOf(queryOf([]), { repoRoot: root, until: CUTOFF })
+    expect(digest.findings[0]?.examples).toEqual([
+      { change: 'change-a', phase: 'spec', title: 'Same text', evidence: 'same', fix: 'same' },
+      { change: 'change-b', phase: 'task', title: 'Same text', evidence: 'same', fix: 'same' },
+    ])
   })
 
   it('does not let a PASS count that matches the checked-task count hide different task ids', async () => {
@@ -727,9 +865,10 @@ describe('session retrospective record joins', () => {
     await writeRepoFile(
       root,
       '.dsh/work-checkpoints/bound/1.json',
-      checkpoint({ session: 'root', time: '2026-12-07T10:00:00.000Z' }),
+      checkpoint({ session: 'root', turn: 1, time: '2026-12-07T10:00:00.000Z' }),
     )
-    // No session, an unread session, and a time before the window cannot bind.
+    // No session, an unread session, and a turn this window did not process
+    // cannot bind.
     await writeRepoFile(root, '.dsh/work-checkpoints/no-session/1.json', checkpoint({}))
     await writeRepoFile(
       root,
@@ -739,7 +878,7 @@ describe('session retrospective record joins', () => {
     await writeRepoFile(
       root,
       '.dsh/work-checkpoints/old/1.json',
-      checkpoint({ session: 'root', time: '2026-11-01T00:00:00.000Z' }),
+      checkpoint({ session: 'root', turn: 2, time: '2026-11-01T00:00:00.000Z' }),
     )
 
     const digest = await digestOf(
@@ -755,7 +894,7 @@ describe('session retrospective record joins', () => {
       {
         session: 's1',
         outcome: 'continue',
-        turn: 2,
+        turn: 1,
         bottleneck: 'lead_action',
         remedy: 'scripts/x.ts',
       },
@@ -766,6 +905,102 @@ describe('session retrospective record joins', () => {
       unreadable: 0,
       empty: false,
     })
+  })
+
+  it('attributes a boundary checkpoint to the window that first processes its turn', async () => {
+    const root = await tempRepo()
+    const entry = {
+      record: record('cross', root),
+      snapshot: snapshot('cross', [turnStart(CUTOFF - 2 * HOUR), turnEnd(CUTOFF + 1)]),
+    }
+    // The checkpoint is created before the boundary; its turn ends just after it.
+    await writeRepoFile(
+      root,
+      '.dsh/work-checkpoints/cross/1.json',
+      `${JSON.stringify({
+        session: 'cross',
+        turn: 1,
+        outcome: 'continue',
+        time: new Date(CUTOFF - HOUR).toISOString(),
+        bottleneck: { action: 'lead_action', targets: ['scripts/x.ts'] },
+      })}\n`,
+    )
+
+    const first = await digestOf(queryOf([entry]), { repoRoot: root, until: CUTOFF })
+    expect(first.sessions.excludedTooRecent).toBe(1)
+    expect(first.checkpoints).toEqual([])
+
+    const second = await digestOf(queryOf([entry]), {
+      repoRoot: root,
+      since: CUTOFF,
+      until: CUTOFF + 7 * DAY,
+    })
+    expect(second.checkpoints).toHaveLength(1)
+    expect(second.checkpoints[0]).toMatchObject({ session: 's1', turn: 1 })
+  })
+
+  it('does not repeat a checkpoint after its turn was processed in an earlier window', async () => {
+    const root = await tempRepo()
+    const checkpoint = (turn: number): string =>
+      `${JSON.stringify({
+        session: 'root',
+        turn,
+        outcome: 'continue',
+        time: new Date(CUTOFF - HOUR).toISOString(),
+        bottleneck: { action: 'lead_action', targets: ['scripts/x.ts'] },
+      })}\n`
+    await writeRepoFile(root, '.dsh/work-checkpoints/root/1.json', checkpoint(1))
+    const firstEntry = {
+      record: record('root', root),
+      snapshot: snapshot('root', [turnStart(CUTOFF - 3 * HOUR), turnEnd(CUTOFF - HOUR)]),
+    }
+    const first = await collectEvidence(queryOf([firstEntry]), { repoRoot: root, until: CUTOFF })
+    expect(first.digest.checkpoints).toHaveLength(1)
+
+    await writeRepoFile(root, '.dsh/work-checkpoints/root/2.json', checkpoint(2))
+    const secondEntry = {
+      record: record('root', root),
+      snapshot: snapshot('root', [
+        turnStart(CUTOFF - 3 * HOUR),
+        turnEnd(CUTOFF - HOUR),
+        event('turn/start', CUTOFF + HOUR, { turn: 2 }),
+        event('turn/end', CUTOFF + 2 * HOUR, { turn: 2, reason: { kind: 'completed' } }),
+      ]),
+    }
+    const second = await collectEvidence(queryOf([secondEntry]), {
+      repoRoot: root,
+      since: CUTOFF,
+      until: CUTOFF + 7 * DAY,
+      processed: first.processed,
+    })
+    // The first turn was already processed; only the new turn contributes.
+    expect(second.digest.checkpoints.map((entry) => entry.turn)).toEqual([2])
+  })
+
+  it('keeps the readable sources when a record directory cannot be read', async () => {
+    const root = await tempRepo()
+    // A file where a directory is expected makes readdir fail with ENOTDIR.
+    await writeRepoFile(root, '.dsh/workflows/records', 'not a directory')
+    await writeRepoFile(root, '.dsh/work-checkpoints', 'not a directory')
+    await writeRepoFile(
+      root,
+      'openspec/changes/change-a/reviews/t1.json',
+      review({
+        verdict: 'FINDINGS',
+        findings: [{ class: 'missing-test', title: 'Still seen' }],
+      }),
+    )
+
+    const digest = await digestOf(queryOf([]), { repoRoot: root, until: CUTOFF })
+    expect(digest.findings.map((finding) => finding.class)).toEqual(['missing-test'])
+    expect(digest.changes.map((change) => change.name)).toEqual(['change-a'])
+    expect(digest.complete).toBe(false)
+    expect(digest.gaps.join(' ')).toContain('workflow review record directory is unreadable')
+    expect(digest.gaps.join(' ')).toContain('checkpoint record directory is unreadable')
+    expect(
+      digest.coverage.find((source) => source.source === 'reviews')?.unreadable,
+    ).toBeGreaterThan(0)
+    expect(digest.coverage.find((source) => source.source === 'checkpoints')?.unreadable).toBe(1)
   })
 
   it('keeps bounded distinct finding examples with their evidence and fix', async () => {
@@ -789,10 +1024,14 @@ describe('session retrospective record joins', () => {
     const finding = digest.findings[0]
     expect(finding?.count).toBe(5)
     expect(finding?.examples).toEqual([
-      { title: 'A', evidence: 'EA', fix: 'FA' },
-      { title: 'B', evidence: 'EB', fix: 'FB' },
-      { title: 'C', evidence: 'EC', fix: 'FC' },
+      { change: 'change-a', title: 'A', evidence: 'EA', fix: 'FA' },
+      { change: 'change-a', title: 'B', evidence: 'EB', fix: 'FB' },
+      { change: 'change-a', title: 'C', evidence: 'EC', fix: 'FC' },
     ])
+    // The dropped distinct example could be the only repeat evidence, so the
+    // window cannot support a quiet close.
+    expect(digest.complete).toBe(false)
+    expect(digest.gaps.join(' ')).toContain('dropped from their class')
   })
 })
 
@@ -818,12 +1057,12 @@ describe('session retrospective bounds', () => {
     const longText = 'A repeated owner correction about the same wasted rewrite. '.repeat(10)
     const entries = Array.from({ length: 10 }, (_, session) => ({
       record: record(`s${String(session)}`, root),
-      snapshot: snapshot(
-        `s${String(session)}`,
-        Array.from({ length: 60 }, (_, index) =>
+      snapshot: snapshot(`s${String(session)}`, [
+        ...Array.from({ length: 60 }, (_, index) =>
           userMessage(`${String(index)} ${longText}`, CUTOFF - (index + 2) * MINUTE),
         ),
-      ),
+        turnEnd(CUTOFF - MINUTE),
+      ]),
     }))
     const evidence = await collectEvidence(queryOf(entries), { repoRoot: root, until: CUTOFF })
     const digest = evidence.digest
@@ -900,6 +1139,9 @@ describe('session retrospective bounds', () => {
     expect(serialized).not.toContain('END')
     expect(digest.ownerFeedback[0]?.truncated).toBe(true)
     expect(digest.ownerFeedback[0]?.text.length).toBeLessThanOrEqual(280)
+    // Text past the excerpt bound could have been the only repeat evidence.
+    expect(digest.complete).toBe(false)
+    expect(digest.gaps.join(' ')).toContain('owner message(s) were truncated')
   })
 
   it('reports an unreadable snapshot as a gap instead of claiming quiet coverage', async () => {

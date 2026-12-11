@@ -1,10 +1,15 @@
-import { spawnSync } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { execFileSync, spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { existsSync, readFileSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, it } from 'vitest'
+import {
+  collectEvidence,
+  type SessionQuery,
+} from '../../packages/plugin-session-retro/src/host/evidence.ts'
 import {
   type Command,
   type CommandResult,
@@ -16,6 +21,7 @@ import {
   type PendingWindow,
   type Plan,
   type Progress,
+  positionsFile,
   progressFile,
   publishPlan,
   sanitizePublic,
@@ -25,6 +31,7 @@ import {
 
 const NOW = Date.parse('2026-12-08T12:00:00.000Z')
 const DAY = 24 * 60 * 60 * 1000
+const HOUR = 60 * 60 * 1000
 const REPOSITORY = 'sergey-akhalkov/dsh-studio'
 
 const cleanups: Array<() => Promise<void>> = []
@@ -314,6 +321,68 @@ function outLines(): { lines: string[]; out: (line: string) => void } {
   return { lines, out: (line) => lines.push(line) }
 }
 
+/** A completed same-workspace session fixture for the evidence collector. */
+function completedSessionsQuery(
+  root: string,
+  sessions: ReadonlyArray<{ id: string; events: ReadonlyArray<FixtureEvent> }>,
+): SessionQuery {
+  const headers = new Map(
+    sessions.map((session) => [
+      session.id,
+      { version: 4, id: session.id, cwd: root, createdAt: NOW - 2 * DAY },
+    ]),
+  )
+  const eventsOf = (id: string) =>
+    (sessions.find((session) => session.id === id)?.events ?? []).map((entry, index) => ({
+      sessionId: id,
+      seq: index + 1,
+      type: entry.type,
+      time: entry.time,
+      data: entry.data ?? {},
+      surface: 'current',
+    }))
+  return {
+    listSessions: async () =>
+      [...headers.values()].map((header) => ({ header, live: false, persisted: true })) as never,
+    listEvents: async (sessionId) => eventsOf(String(sessionId)) as never,
+    readSession: async (sessionId) =>
+      ({
+        session: headers.get(String(sessionId)),
+        inheritedEventCount: 0,
+        events: eventsOf(String(sessionId)),
+      }) as never,
+  }
+}
+
+interface FixtureEvent {
+  readonly type: string
+  readonly time: number
+  readonly data?: Record<string, unknown>
+}
+
+function ownerText(text: string, time: number): FixtureEvent {
+  return {
+    type: 'user/message',
+    time,
+    data: { source: { kind: 'user' }, content: [{ type: 'text', text }] },
+  }
+}
+
+function turnEndEvent(time: number): FixtureEvent {
+  return { type: 'turn/end', time, data: { turn: 1, reason: { kind: 'completed' } } }
+}
+
+/** Three quiet windows behind issue #11, whose fourth window is pending. */
+function quietProgress(root: string, window: PendingWindow): void {
+  saveProgress(progressFile(root), {
+    version: 1,
+    processed: {},
+    quiet: { 11: { windows: ['w1', 'w2', 'w3'] } },
+    recentWindows: [],
+    pending: window,
+  })
+}
+
 describe('session-retro sanitizer', () => {
   const tracked = new Set([
     'README.md',
@@ -356,6 +425,18 @@ describe('session-retro sanitizer', () => {
       {
         content: 'The owner said “Please stop rewriting unrelated files.” during the review.',
         rule: 'session quote',
+      },
+      {
+        content: 'The owner said «Please stop rewriting unrelated files.» during the review.',
+        rule: 'session quote',
+      },
+      {
+        content: 'See scratch.c for the fixture.',
+        rule: 'untracked path reference',
+      },
+      {
+        content: 'See [example](</tmp/someone/private/notes.md>) for the output.',
+        rule: 'absolute path',
       },
       {
         content: 'The owner replied "No." to the proposal.',
@@ -418,6 +499,32 @@ describe('session-retro sanitizer', () => {
     expect(
       sanitizePublic('See private-data.csv for the shape.', { tracked }).map((i) => i.rule),
     ).toContain('untracked path reference')
+  })
+
+  it('recognizes a one-letter extension but not a manifest field or an abbreviation', () => {
+    const withC = new Set([...tracked, 'fixture.c'])
+    expect(sanitizePublic('See fixture.c for the shape.', { tracked: withC })).toEqual([])
+    expect(
+      sanitizePublic('See scratch.c for the shape.', { tracked }).map((issue) => issue.rule),
+    ).toContain('untracked path reference')
+    expect(
+      sanitizePublic('A manifest without an `engines.node` field renders a blank cell.', {
+        tracked,
+      }),
+    ).toEqual([])
+    expect(
+      sanitizePublic('For example, e.g. a fixture renders the blank cell.', { tracked }),
+    ).toEqual([])
+  })
+
+  it('checks a Markdown link destination in angle brackets as a path, not as a tag', () => {
+    const rules = sanitizePublic('See [example](</tmp/someone/notes.md>) for the output.', {
+      tracked,
+    }).map((issue) => issue.rule)
+    expect(rules).toContain('absolute path')
+    expect(
+      sanitizePublic('See <details><summary>Evidence</summary></details>.', { tracked }),
+    ).toEqual([])
   })
 })
 
@@ -804,6 +911,88 @@ describe('session-retro publication', () => {
     expect(tracked.error).toBeUndefined()
     expect(tracked.result?.created).toHaveLength(1)
     expect(trackedFake.creates()).toHaveLength(1)
+  })
+
+  it('accepts a tracked one-letter extension and rejects three bypass variants before any write', async () => {
+    const cases = [
+      {
+        content: 'The owner said «Please stop rewriting unrelated files.» during the review.',
+        rule: 'session quote',
+        key: 'idea-guillemet-1',
+      },
+      {
+        content: 'See scratch.c for the fixture shape.',
+        rule: 'untracked path reference',
+        key: 'idea-one-letter-1',
+      },
+      {
+        content: 'See [example](</tmp/someone/notes.md>) for the output.',
+        rule: 'absolute path',
+        key: 'idea-link-angle-1',
+      },
+    ]
+    for (const entry of cases) {
+      const root = await tempRepo()
+      const fake = new FakeGitHub()
+      const candidate = safeCandidate(entry.key, 1)
+      const planFile = await writePlan(
+        root,
+        planFor(firstWindow(), [
+          { ...candidate, body: `${candidate.body ?? ''}\n\n${entry.content}` },
+        ]),
+      )
+      const { error } = runPublish(fake, root, planFile)
+      expect(error?.message, entry.rule).toContain(entry.rule)
+      expect(error?.message).not.toContain(entry.content)
+      expect(fake.mutations()).toEqual([])
+      expect(existsSync(planFile)).toBe(true)
+    }
+
+    const trackedRoot = await tempRepo()
+    const trackedFake = new FakeGitHub()
+    trackedFake.tracked.push('fixture.c')
+    const trackedCandidate = safeCandidate('idea-one-letter-ok', 1)
+    const trackedPlanFile = await writePlan(
+      trackedRoot,
+      planFor(firstWindow(), [
+        {
+          ...trackedCandidate,
+          body: `${trackedCandidate.body ?? ''}\n\nSee fixture.c for the fixture shape.`,
+        },
+      ]),
+    )
+    const tracked = runPublish(trackedFake, trackedRoot, trackedPlanFile)
+    expect(tracked.error).toBeUndefined()
+    expect(trackedFake.creates()).toHaveLength(1)
+  })
+
+  it('accepts the complete synthetic SKILL example against the real tracked list', async () => {
+    const repoRoot = fileURLToPath(new URL('../..', import.meta.url))
+    const skill = readFileSync(
+      join(repoRoot, 'packages/plugin-session-retro/assets/session-retro/SKILL.md'),
+      'utf8',
+    )
+    const example =
+      /A complete synthetic example[^\n]*\n\n```markdown\n([\s\S]*?)\n```/u.exec(skill)?.[1] ?? ''
+    expect(example).toContain('## Environment')
+    const tracked = new Set(
+      execFileSync('git', ['ls-files'], { cwd: repoRoot, encoding: 'utf8' })
+        .split(/\r?\n/u)
+        .map((line) => line.trim())
+        .filter((line) => line !== ''),
+    )
+    expect(sanitizePublic(example, { tracked })).toEqual([])
+
+    const root = await tempRepo()
+    const fake = new FakeGitHub()
+    fake.tracked = [...tracked]
+    const planFile = await writePlan(
+      root,
+      planFor(firstWindow(), [{ ...safeCandidate('idea-skill-example', 1), body: example }]),
+    )
+    const { result, error } = runPublish(fake, root, planFile)
+    expect(error).toBeUndefined()
+    expect(result?.created).toHaveLength(1)
   })
 
   it('sends no write for a backticked absolute path or an untracked root-level file', async () => {
@@ -1394,5 +1583,249 @@ describe('session-retro publication', () => {
     const progress = JSON.parse(await readFile(progressFile(root), 'utf8')) as Progress
     expect(progress.recentWindows.at(-1)?.to).toBe(window.to)
     expect(progress.lastCutoff).toBe(window.to)
+  })
+})
+
+describe('session-retro quiet-window safety', () => {
+  it('does not close an issue when the fourth window has only a portable approval', async () => {
+    const root = await tempRepo()
+    const fake = new FakeGitHub()
+    const issue = fake.seed({ number: 11, labels: ['retro'], body: '' })
+    const window = firstWindow()
+    await writeRepoFile(root, 'openspec/changes/change-a/proposal.md', '# Proposal\n')
+    await writeRepoFile(
+      root,
+      'openspec/changes/change-a/tasks.md',
+      '# Tasks\n\n- [x] 1.1 Add a test\n',
+    )
+    const taskId = createHash('sha256').update('Add a test').digest('hex').slice(0, 16)
+    await writeRepoFile(
+      root,
+      'openspec/changes/change-a/reviews/approval.json',
+      `${JSON.stringify({
+        rule: 'task-review',
+        change: 'change-a',
+        scope: 'task',
+        taskId,
+        digest: 'a'.repeat(64),
+        verdict: 'PASS',
+        findings: [],
+        time: '2026-12-06T10:00:00.000Z',
+      })}\n`,
+    )
+    fake.changes = ['change-a']
+    quietProgress(root, window)
+
+    const digest = (
+      await collectEvidence(completedSessionsQuery(root, []), {
+        repoRoot: root,
+        until: Date.parse(window.to),
+      })
+    ).digest
+    expect(digest.complete).toBe(false)
+    expect(digest.gaps.join(' ')).toContain('portable approval only')
+
+    const planFile = await writePlan(root, planFor(window, [], { fullyObserved: digest.complete }))
+    const { result, error } = runPublish(fake, root, planFile)
+    expect(error).toBeUndefined()
+    expect(result?.closed).toEqual([])
+    expect(issue.state).toBe('OPEN')
+    expect(issue.comments).toEqual([])
+  })
+
+  it('does not close an issue when the only repeat example was dropped from its class', async () => {
+    const root = await tempRepo()
+    const fake = new FakeGitHub()
+    const issue = fake.seed({ number: 11, labels: ['retro'], body: '' })
+    const window = firstWindow()
+    const findings = ['A', 'B', 'C', 'D'].map((title) => ({
+      severity: 'P1',
+      class: 'missing-test',
+      title,
+      evidence: 'e',
+      fix: 'f',
+    }))
+    await writeRepoFile(
+      root,
+      '.dsh/workflows/records/task-review/change-x/tasks/t1.json',
+      `${JSON.stringify({
+        rule: 'task-review',
+        change: 'change-x',
+        scope: 'task',
+        taskId: 't1',
+        digest: 'b'.repeat(64),
+        verdict: 'FINDINGS',
+        findings,
+        time: '2026-12-06T10:00:00.000Z',
+      })}\n`,
+    )
+    quietProgress(root, window)
+
+    const digest = (
+      await collectEvidence(completedSessionsQuery(root, []), {
+        repoRoot: root,
+        until: Date.parse(window.to),
+      })
+    ).digest
+    expect(digest.complete).toBe(false)
+    expect(digest.gaps.join(' ')).toContain('dropped from their class')
+
+    const planFile = await writePlan(root, planFor(window, [], { fullyObserved: digest.complete }))
+    const { result, error } = runPublish(fake, root, planFile)
+    expect(error).toBeUndefined()
+    expect(result?.closed).toEqual([])
+    expect(issue.state).toBe('OPEN')
+    expect(issue.comments).toEqual([])
+  })
+
+  it('does not close an issue when the only repeat is beyond the owner excerpt bound', async () => {
+    const root = await tempRepo()
+    const fake = new FakeGitHub()
+    const issue = fake.seed({ number: 11, labels: ['retro'], body: '' })
+    const window = firstWindow()
+    const cutoff = Date.parse(window.to)
+    const longText = `${'An owner correction about the same rewrite. '.repeat(12)}The repeat is named only past the bound.`
+    quietProgress(root, window)
+
+    const digest = (
+      await collectEvidence(
+        completedSessionsQuery(root, [
+          {
+            id: 'long',
+            events: [ownerText(longText, cutoff - 2 * HOUR), turnEndEvent(cutoff - HOUR)],
+          },
+        ]),
+        { repoRoot: root, until: cutoff },
+      )
+    ).digest
+    expect(digest.ownerFeedback[0]?.truncated).toBe(true)
+    expect(digest.complete).toBe(false)
+    expect(digest.gaps.join(' ')).toContain('owner message(s) were truncated')
+
+    const planFile = await writePlan(root, planFor(window, [], { fullyObserved: digest.complete }))
+    const { result, error } = runPublish(fake, root, planFile)
+    expect(error).toBeUndefined()
+    expect(result?.closed).toEqual([])
+    expect(issue.state).toBe('OPEN')
+    expect(issue.comments).toEqual([])
+  })
+
+  it('sees a boundary checkpoint once and keeps the issue open for its repeat', async () => {
+    const root = await tempRepo()
+    const fake = new FakeGitHub()
+    const boundary = Date.parse(firstWindow().to)
+    await writeRepoFile(
+      root,
+      '.dsh/work-checkpoints/cross/1.json',
+      `${JSON.stringify({
+        session: 'cross',
+        turn: 1,
+        outcome: 'continue',
+        time: new Date(boundary - HOUR).toISOString(),
+        bottleneck: { action: 'lead_action', targets: ['scripts/x.ts'] },
+      })}\n`,
+    )
+    const query = completedSessionsQuery(root, [
+      {
+        id: 'cross',
+        events: [
+          { type: 'turn/start', time: boundary - 2 * HOUR, data: { turn: 1 } },
+          turnEndEvent(boundary + 1),
+        ],
+      },
+    ])
+    const first = (await collectEvidence(query, { repoRoot: root, until: boundary })).digest
+    expect(first.sessions.excludedTooRecent).toBe(1)
+    expect(first.checkpoints).toEqual([])
+
+    const window = windowAfter(firstWindow(), NOW + 7 * DAY)
+    const second = (
+      await collectEvidence(query, {
+        repoRoot: root,
+        since: boundary,
+        until: Date.parse(window.to),
+      })
+    ).digest
+    expect([...first.checkpoints, ...second.checkpoints]).toHaveLength(1)
+    expect(second.checkpoints[0]).toMatchObject({ session: 's1', turn: 1 })
+
+    const issue = fake.seed({
+      number: 11,
+      labels: ['retro'],
+      body: '<!-- dsh-studio:retro-key=idea-boundary-1 -->',
+    })
+    quietProgress(root, window)
+    const planFile = await writePlan(
+      root,
+      planFor(
+        window,
+        [
+          {
+            key: 'idea-boundary-1',
+            rank: 1,
+            comment: 'The same trigger recurred in this window with new evidence.',
+          },
+        ],
+        { fullyObserved: second.complete },
+      ),
+    )
+    const { result, error } = runPublish(fake, root, planFile, NOW + 7 * DAY)
+    expect(error).toBeUndefined()
+    expect(result?.commented).toEqual([11])
+    expect(result?.closed).toEqual([])
+    expect(issue.state).toBe('OPEN')
+  })
+})
+
+describe('session-retro evidence positions sidecar', () => {
+  it('records the positions the tool stored for this window and removes the file', async () => {
+    const root = await tempRepo()
+    const fake = new FakeGitHub()
+    const window = firstWindow()
+    saveProgress(progressFile(root), {
+      version: 1,
+      processed: {},
+      quiet: {},
+      recentWindows: [],
+      pending: window,
+    })
+    const file = positionsFile(root)
+    await mkdir(dirname(file), { recursive: true })
+    await writeFile(
+      file,
+      `${JSON.stringify({ from: window.from, to: window.to, processed: { sessionA: 7 } })}\n`,
+      'utf8',
+    )
+    const planFile = await writePlan(root, planFor(window, []))
+    const { error } = runPublish(fake, root, planFile)
+    expect(error).toBeUndefined()
+    expect(loadProgress(progressFile(root)).processed).toEqual({ sessionA: 7 })
+    expect(existsSync(file)).toBe(false)
+    expect(existsSync(planFile)).toBe(false)
+  })
+
+  it('ignores a sidecar for another window and still clears the stale file', async () => {
+    const root = await tempRepo()
+    const fake = new FakeGitHub()
+    const window = firstWindow()
+    saveProgress(progressFile(root), {
+      version: 1,
+      processed: { kept: 1 },
+      quiet: {},
+      recentWindows: [],
+      pending: window,
+    })
+    const file = positionsFile(root)
+    await mkdir(dirname(file), { recursive: true })
+    await writeFile(
+      file,
+      `${JSON.stringify({ from: null, to: 'start..another-window', processed: { stale: 3 } })}\n`,
+      'utf8',
+    )
+    const planFile = await writePlan(root, planFor(window, []))
+    const { error } = runPublish(fake, root, planFile)
+    expect(error).toBeUndefined()
+    expect(loadProgress(progressFile(root)).processed).toEqual({ kept: 1 })
+    expect(existsSync(file)).toBe(false)
   })
 })

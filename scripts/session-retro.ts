@@ -14,7 +14,9 @@
  *
  * Private state lives under `.dsh/session-retro/` and holds cutoffs, the pending
  * window, processed event positions, quiet-window state, and recent successful
- * windows. It holds no candidate text; the plan file is deleted after a
+ * windows. The Host evidence tool writes the window's positions to
+ * `positions.json`; publication records them when it commits the window. The
+ * directory holds no candidate text; the plan file is deleted after a
  * successful publication.
  *
  * Recovery
@@ -193,6 +195,17 @@ export function progressFile(root: string): string {
   return resolve(root, PROGRESS_DIRECTORY, 'progress.json')
 }
 
+/**
+ * Private evidence positions the Host tool stores and publication consumes.
+ * The map stays out of the model text; the pending window owns it.
+ */
+export const POSITIONS_FILE = join(PROGRESS_DIRECTORY, 'positions.json')
+
+/** Absolute positions file path under one checkout. */
+export function positionsFile(root: string): string {
+  return resolve(root, POSITIONS_FILE)
+}
+
 /** Absolute publisher lock path under one checkout. */
 export function lockFile(root: string): string {
   return resolve(root, PROGRESS_DIRECTORY, 'publisher.lock')
@@ -299,6 +312,48 @@ export function windowFor(progress: Progress, now: number): PendingWindow {
   const to = new Date(now - IDLE_WINDOW_MS).toISOString()
   const from = progress.lastCutoff ?? null
   return { from, to, id: windowId(from, to) }
+}
+
+/**
+ * Read the positions the evidence tool stored for this window. A file for
+ * another window is stale state, not this window's evidence; a malformed file
+ * fails publication so the run can re-collect instead of silently losing the
+ * positions.
+ */
+function readStoredPositions(root: string, window: PendingWindow): Record<string, number> {
+  const file = positionsFile(root)
+  let raw: string
+  try {
+    raw = readFileSync(file, 'utf8')
+  } catch {
+    return {}
+  }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw)
+  } catch {
+    throw new RetroError(
+      `the stored evidence positions are unreadable: ${file}; rerun the evidence tool for this window`,
+    )
+  }
+  if (!isRecord(parsed) || parsed.to !== window.to || (parsed.from ?? null) !== window.from) {
+    return {}
+  }
+  if (!isRecord(parsed.processed)) {
+    throw new RetroError(
+      `the stored evidence positions are malformed: ${file}; rerun the evidence tool for this window`,
+    )
+  }
+  const processed: Record<string, number> = {}
+  for (const [session, seq] of Object.entries(parsed.processed)) {
+    if (typeof seq !== 'number' || !Number.isSafeInteger(seq) || seq < 0) {
+      throw new RetroError(
+        `the stored evidence positions are malformed: ${file}; rerun the evidence tool for this window`,
+      )
+    }
+    processed[session] = seq
+  }
+  return processed
 }
 
 /** One publisher at a time per checkout. */
@@ -730,8 +785,8 @@ const UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/iu
 const BLOCKQUOTE = /^\s{0,3}>/mu
 /** A plain HTML tag (`<summary>`, `</summary>`); its slash is markup, not a path. */
 const HTML_TAG = /^<\/?[A-Za-z][A-Za-z0-9-]*>$/u
-/** A paired quotation (straight or curly), wherever it appears in the content. */
-const QUOTED_SPEECH = /"[^"]*"|“[^”]*”/u
+/** A paired quotation (straight, curly, or guillemet), wherever it appears. */
+const QUOTED_SPEECH = /"[^"]*"|“[^”]*”|«[^»]*»/u
 /** GitHub token and authorization-header values. */
 const TOKEN_VALUE =
   /\b(?:ghp_|gho_|ghu_|ghs_|github_pat_|sk-)[A-Za-z0-9_-]{8,}|\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/iu
@@ -744,16 +799,27 @@ const CREDENTIAL_VALUE =
  */
 const ABSOLUTE_PATH =
   /(?:^|[\s`([{"'>])(?:[A-Za-z]:[\\/]|~[\\/]|\/(?=[A-Za-z0-9._~-]))|<[A-Za-z]:[\\/]/u
+/**
+ * A Markdown inline-link destination in angle brackets. The brackets are link
+ * syntax, not an HTML tag, so the address itself is checked for an absolute
+ * path; a closing tag (`</summary>`) is not a destination.
+ */
+const MARKDOWN_LINK_DESTINATION = /\]\(\s*<([^>\n]*)>/gu
 /** A `..` path segment, with the markup or sentence boundary that may precede it. */
 const PATH_TRAVERSAL = /(?:^|[\s`([{"'<>\\/])\.\.(?:[\\/]|$)/u
 /**
  * Root-level file names in ordinary Markdown: one extension, no slash. Segments
  * between the first character and the extension must be non-empty, so a double
- * dot (`start..2026`) is a window marker, not a file. An extension needs at
- * least two characters so an abbreviation like `e.g.` is not read as a file.
+ * dot (`start..2026`) is a window marker, not a file. A one-letter extension is
+ * a file too (`scratch.c`); only a trailing letter extension is matched that
+ * way, so a version (`v2.0.0`) is not a file name.
  */
 const ROOT_FILE =
-  /(?<![A-Za-z0-9_.@:/+-])([A-Za-z][A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]+)*\.[A-Za-z0-9]{2,})/gu
+  /(?<![A-Za-z0-9_.@:/+-])([A-Za-z][A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]+)*\.[A-Za-z](?![A-Za-z0-9])|[A-Za-z][A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]+)*\.[A-Za-z0-9]{2,})/gu
+/** Latin abbreviations whose final segment is not a one-letter file extension. */
+const ABBREVIATIONS = new Set(['e.g', 'i.e'])
+/** A package manifest field path (`engines.node`) names configuration, not a file. */
+const MANIFEST_FIELD = /^engines\.[A-Za-z][A-Za-z0-9_-]*$/u
 /** Runtime names that end in a file extension but name no repository file. */
 const PRODUCT_NAMES = new Set(['node.js'])
 
@@ -779,6 +845,15 @@ function trackedToken(value: string): string {
 function isTrackedReference(value: string, index: ReturnType<typeof trackedIndex>): boolean {
   const token = trackedToken(value)
   return index.files.has(token) || index.directories.has(token)
+}
+
+/** Whether the content carries an absolute path, including a Markdown link address. */
+function hasAbsolutePath(content: string): boolean {
+  if (ABSOLUTE_PATH.test(content)) return true
+  for (const match of content.matchAll(MARKDOWN_LINK_DESTINATION)) {
+    if (/^(?:[A-Za-z]:[\\/]|~[\\/]|\/)/u.test((match[1] ?? '').trim())) return true
+  }
+  return false
 }
 
 /** The contents of every inline code span; markup is where a path usually hides. */
@@ -829,7 +904,7 @@ export function sanitizePublic(content: string, options: SanitizeOptions): Sanit
   if (TOKEN_VALUE.test(content) || CREDENTIAL_VALUE.test(content)) {
     issues.add('credential or token value')
   }
-  if (ABSOLUTE_PATH.test(content)) issues.add('absolute path')
+  if (hasAbsolutePath(content)) issues.add('absolute path')
   if (PATH_TRAVERSAL.test(content)) issues.add('path traversal')
 
   const index = trackedIndex(options.tracked)
@@ -881,11 +956,19 @@ export function sanitizePublic(content: string, options: SanitizeOptions): Sanit
   }
   // A bare root-level file name in ordinary Markdown is a reference too. Every
   // recognized name is checked against Git, whatever its extension: a
-  // `retro-notes.csv` is as public as a `.md` one.
+  // `retro-notes.csv` is as public as a `.md` one. A manifest field and a Latin
+  // abbreviation are not file names.
   for (const match of content.matchAll(ROOT_FILE)) {
     const token = trackedToken(match[1] ?? '')
     if (token === '') continue
-    if (PRODUCT_NAMES.has(token.toLowerCase()) || isTrackedReference(token, index)) continue
+    if (
+      PRODUCT_NAMES.has(token.toLowerCase()) ||
+      ABBREVIATIONS.has(token.toLowerCase()) ||
+      MANIFEST_FIELD.test(token) ||
+      isTrackedReference(token, index)
+    ) {
+      continue
+    }
     issues.add('untracked path reference')
   }
   return [...issues]
@@ -1437,6 +1520,7 @@ export function publishPlan(options: PublishOptions): PublishResult {
         `the plan window (${plan.window.from ?? 'start'}..${plan.window.to}) does not match the pending window (${window.id}); rerun preflight and rebuild the plan`,
       )
     }
+    const storedPositions = readStoredPositions(options.root, window)
     const inventory = readInventory(options.command).issues
     const changes = readActiveChanges(options.command, options.root)
     const tracked = readTrackedFiles(options.command)
@@ -1585,7 +1669,7 @@ export function publishPlan(options: PublishOptions): PublishResult {
     const next: Progress = {
       ...progress,
       lastCutoff: window.to,
-      processed: { ...progress.processed, ...(plan.processed ?? {}) },
+      processed: { ...progress.processed, ...(plan.processed ?? {}), ...storedPositions },
       quiet: { ...progress.quiet },
       recentWindows: [
         ...progress.recentWindows,
@@ -1600,7 +1684,10 @@ export function publishPlan(options: PublishOptions): PublishResult {
     }
     delete next.pending
     saveProgress(progressFile(options.root), next)
+    // The window's positions are now committed; the plan and the sidecar belong
+    // to this window only.
     rmSync(options.planFile, { force: true })
+    rmSync(positionsFile(options.root), { force: true })
 
     const quiet: Record<string, readonly string[]> = {}
     for (const [issue, value] of Object.entries(next.quiet)) quiet[issue] = value.windows

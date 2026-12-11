@@ -1,5 +1,6 @@
+import { mkdirSync, renameSync, writeFileSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { Context } from '@deepseek-ai/cordis'
 import type { SkillCandidate, SkillProvider } from '@deepseek-ai/dsh-skill'
@@ -123,6 +124,37 @@ function workspaceOf(exec: ToolRunContext): string {
   return typeof cwd === 'string' && cwd.trim() !== '' ? cwd : process.cwd()
 }
 
+/**
+ * Private positions file the publication script consumes. The map never rides
+ * the model text: it is the one piece of tool state the synthesizing agent does
+ * not need to see, and the digest alone is measured against its bound.
+ * The path must match `scripts/session-retro.ts`.
+ */
+const POSITIONS_PATH = join('.dsh', 'session-retro', 'positions.json')
+
+/** Persist this window's event positions for the next run; the plan need not carry them. */
+function storePositions(
+  root: string,
+  window: { readonly from: string | null; readonly to: string },
+  processed: Readonly<Record<string, number>>,
+): void {
+  const file = join(root, POSITIONS_PATH)
+  try {
+    mkdirSync(dirname(file), { recursive: true })
+    const temporary = `${file}.${String(process.pid)}.tmp`
+    writeFileSync(
+      temporary,
+      `${JSON.stringify({ from: window.from, to: window.to, processed }, null, 2)}\n`,
+      'utf8',
+    )
+    renameSync(temporary, file)
+  } catch {
+    throw new Error(
+      `session-retro: the evidence positions could not be stored in ${POSITIONS_PATH}; the window cannot be published`,
+    )
+  }
+}
+
 const OUTPUT = {
   schema: {
     type: 'object',
@@ -133,14 +165,7 @@ const OUTPUT = {
   render: (_args: unknown, value: unknown) => {
     const output = isRecord(value) ? value : {}
     const digest = typeof output.digest === 'string' ? output.digest : String(value)
-    const blocks = [{ type: 'text' as const, text: digest }]
-    if (typeof output.processed === 'string') {
-      blocks.push({
-        type: 'text' as const,
-        text: `processed (write into the plan):\n${output.processed}`,
-      })
-    }
-    return blocks
+    return [{ type: 'text' as const, text: digest }]
   },
 } satisfies ToolDefinition['output']
 
@@ -152,7 +177,7 @@ export function buildEvidenceTool(query: () => SessionQuery): ToolDefinition {
   return {
     name: EVIDENCE_TOOL,
     description:
-      'Collect the bounded evidence digest for one session-retrospective window. Returns session coverage counters, direct owner-message excerpts (redacted and truncated), tool-error counts, review-finding classes with bounded examples, checkpoints, change context, coverage gaps, and the event positions to write into the plan. Never returns a transcript. Call once per window; do not call it during registration.',
+      'Collect the bounded evidence digest for one session-retrospective window. Returns session coverage counters, direct owner-message excerpts (redacted and truncated), tool-error counts, review-finding classes with bounded examples, checkpoints, change context, and coverage gaps. Stores the event positions for the next run privately, outside the model text; the publication script consumes them. Never returns a transcript. Call once per window; do not call it during registration.',
     parameters: {
       type: 'object',
       properties: {
@@ -181,12 +206,14 @@ export function buildEvidenceTool(query: () => SessionQuery): ToolDefinition {
       const since = isoArgument(args, 'since')
       const until = isoArgument(args, 'until') ?? Date.now() - IDLE_WINDOW_MS
       const processed = processedArgument(args)
+      const root = workspaceOf(exec)
       const evidence = await collectEvidence(query(), {
-        repoRoot: workspaceOf(exec),
+        repoRoot: root,
         until,
         ...(since === undefined ? {} : { since }),
         ...(processed === undefined ? {} : { processed }),
       })
+      storePositions(root, evidence.digest.window, evidence.processed)
       return {
         digest: serializeDigest(evidence.digest),
         processed: JSON.stringify(evidence.processed, null, 2),

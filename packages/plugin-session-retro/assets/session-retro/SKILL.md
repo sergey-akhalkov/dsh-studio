@@ -74,23 +74,24 @@ that preflight returned:
 session_retro_evidence(since: <window.from>, until: <window.to>, processed: <preflight processed>)
 ```
 
-The tool returns the bounded digest and, beside it, the `processed` map. Neither is an input: the
-tool input took preflight's map. Write `processed` into the plan, where publication records the
-positions this window examined.
+The tool returns the bounded digest. It also stores the event positions this window examined under
+`.dsh/session-retro/positions.json`; publication records them when it commits the window, so the
+positions never enter the model text and the plan needs no `processed` map. Neither is an input: the
+tool input took preflight's map.
 
-The digest is the only session evidence you receive. It is indented JSON bounded at 32 KiB,
-excluding the separately returned positions. It has these fields:
+The digest is the only session evidence you receive. It is indented JSON bounded at 32 KiB in total.
+It has these fields:
 
 - `window` — the frozen window;
 - `complete` and `gaps` — whether every source was readable and joinable;
 - `coverage` — per source (`sessions`, `reviews`, `checkpoints`, `changes`): examined, empty,
-  missing, unreadable, omitted, and, for checkpoints, unbound records;
+  missing, unreadable, omitted, and, for checkpoints, unbound records and for reviews, undated ones;
 - `sessions` — selection counters, skipped inherited and processed events, recorded usage;
 - `ownerFeedback` — bounded direct-owner excerpts with an opaque session reference;
 - `injectedMessages` — non-owner messages counted, never quoted;
 - `toolErrors` — failed tool calls linked by call id, with a bounded per-tool count;
-- `findings` — review-finding classes with counts and bounded distinct examples carrying evidence
-  and fix;
+- `findings` — review-finding classes with counts and bounded distinct examples carrying the change,
+  the review phase, evidence, and fix;
 - `checkpoints` — session reference, outcome, bottleneck action, remedy targets, and turn;
 - `changes` — active and archived changes with `Fixes`, active scope, and review completeness;
 - `omitted` — examples dropped by the 32 KiB bound.
@@ -245,8 +246,8 @@ node scripts/session-retro.ts publish --plan .dsh/session-retro/plan.json
 
 Write the plan file with the JSON shape the script documents. Every public create, comment, label,
 close, and reopen goes through this script; never call `gh issue create`, `gh issue comment`,
-`gh issue edit`, `gh issue close`, or `gh issue reopen` yourself. Put the `processed` map in
-the plan; the tool input took preflight's map instead.
+`gh issue edit`, `gh issue close`, or `gh issue reopen` yourself. The tool stored this window's event
+positions privately; publication reads them, so the plan needs no `processed` map.
 
 The script refuses a create whose body lacks a non-empty What, Evidence, Proposed change, Acceptance,
 or Environment section, re-runs preflight, re-reads the whole inventory and active changes, validates
