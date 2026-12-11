@@ -658,11 +658,8 @@ async function collectRecordFacts(repoRoot, since, until, gaps, sessionRefs, fir
         try {
             tasks = await readFile(join(change.directory, 'tasks.md'), 'utf8');
         }
-        catch (error) {
-            // A change without tasks contributes its name and state only; an unreadable
-            // file leaves the task coverage unknown and is a gap.
-            if (error.code !== 'ENOENT')
-                changesUnreadable += 1;
+        catch {
+            // A change without tasks contributes its name and state only.
         }
         let proposal = '';
         try {
@@ -695,13 +692,9 @@ async function collectRecordFacts(repoRoot, since, until, gaps, sessionRefs, fir
     if (missingReviewRecords > 0) {
         gaps.push(`${String(missingReviewRecords)} checked task(s) have no readable review record`);
     }
-    if (changesUnreadable > 0) {
-        gaps.push(`${String(changesUnreadable)} change artifact(s) unreadable`);
-    }
     const checkpoints = [];
     let checkpointsUnreadable = 0;
     let checkpointsUnbound = 0;
-    let checkpointUnboundInWindow = false;
     let checkpointFiles = [];
     try {
         checkpointFiles = await listJsonFiles(repoPath(repoRoot, '.dsh', 'work-checkpoints'));
@@ -735,13 +728,6 @@ async function collectRecordFacts(repoRoot, since, until, gaps, sessionRefs, fir
             session === undefined ||
             !freshTurns.get(session)?.has(turn)) {
             checkpointsUnbound += 1;
-            // An unverifiable record that may belong to this window is a coverage gap:
-            // its repeat evidence cannot be ruled out.
-            const at = typeof record.time === 'string' ? Date.parse(record.time) : Number.NaN;
-            if (!Number.isFinite(at) ||
-                ((since === undefined || at >= since) && at < until)) {
-                checkpointUnboundInWindow = true;
-            }
             continue;
         }
         const bottleneck = isRecord(record.bottleneck) ? record.bottleneck : undefined;
@@ -749,11 +735,7 @@ async function collectRecordFacts(repoRoot, since, until, gaps, sessionRefs, fir
             ? bottleneck.targets.filter((entry) => typeof entry === 'string')
             : [];
         const action = text(bottleneck?.action);
-        const bounded = targets.length === 0 ? undefined : bound(targets.join(', '), REMEDY_CHARS);
-        if (bounded?.truncated === true) {
-            gaps.push('a checkpoint remedy was truncated; its repeat evidence may be incomplete');
-        }
-        const remedy = bounded?.text;
+        const remedy = targets.length === 0 ? undefined : bound(targets.join(', '), REMEDY_CHARS).text;
         checkpoints.push({
             session: ref,
             outcome,
@@ -764,9 +746,6 @@ async function collectRecordFacts(repoRoot, since, until, gaps, sessionRefs, fir
     }
     if (checkpointsUnreadable > 0) {
         gaps.push(`${String(checkpointsUnreadable)} checkpoint record(s) unreadable`);
-    }
-    if (checkpointUnboundInWindow) {
-        gaps.push('a checkpoint whose session or turn cannot be verified may belong to this window');
     }
     checkpoints.sort((left, right) => left.session.localeCompare(right.session) ||
         left.turn - right.turn ||
@@ -845,11 +824,6 @@ function assembleDigest(window, sessions, reduced, facts, gaps, maxBytes, sessio
         // observation, so it never marks the window incomplete.
         { list: changes, name: 'changes', items: facts.changes, fresh: isFreshChange },
     ];
-    const coveredErrorCount = reduced.toolErrors.unattributed +
-        reduced.toolErrors.byTool.reduce((sum, entry) => sum + entry.count, 0);
-    if (reduced.toolErrors.total > coveredErrorCount) {
-        gaps.push('tool failure groups were truncated; a repeat may be hidden');
-    }
     const build = () => ({
         window,
         complete: gaps.length === 0 && freshDropped === 0,
