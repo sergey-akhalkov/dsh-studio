@@ -14,10 +14,10 @@
  *
  * Private state lives under `.dsh/session-retro/` and holds cutoffs, the pending
  * window, processed event positions, quiet-window state, and recent successful
- * windows. The Host evidence tool writes the window's positions to
- * `positions.json`; publication records them when it commits the window. The
- * directory holds no candidate text; the plan file is deleted after a
- * successful publication.
+ * windows. The Host evidence tool writes each window's positions to its own
+ * window-bound `positions-*.json` file; publication finds this window's file,
+ * records it, and deletes only that file. The directory holds no candidate
+ * text; the plan file is deleted after a successful publication.
  *
  * Recovery
  * --------
@@ -35,6 +35,7 @@ import {
   existsSync,
   mkdirSync,
   openSync,
+  readdirSync,
   readFileSync,
   renameSync,
   rmSync,
@@ -196,15 +197,21 @@ export function progressFile(root: string): string {
 }
 
 /**
- * Private evidence positions the Host tool stores and publication consumes.
- * The map stays out of the model text; the pending window owns it.
+ * The positions file names one window; the Host tool writes a fresh `positions-`
+ * file per window so a later collection never overwrites an awaiting one.
  */
-export const POSITIONS_FILE = join(PROGRESS_DIRECTORY, 'positions.json')
+const POSITIONS_FILE = /^positions.*\.json$/u
 
-/** Absolute positions file path under one checkout. */
-export function positionsFile(root: string): string {
-  return resolve(root, POSITIONS_FILE)
+/** One window's stored positions, with the file that carries them. */
+export interface StoredPositions {
+  readonly file?: string
+  readonly processed: Record<string, number>
 }
+
+/** Read one stored positions file; overridable so a test can inject a read failure. */
+export type PositionsReader = (file: string) => string
+
+const readPositionsText: PositionsReader = (file) => readFileSync(file, 'utf8')
 
 /** Absolute publisher lock path under one checkout. */
 export function lockFile(root: string): string {
@@ -316,44 +323,76 @@ export function windowFor(progress: Progress, now: number): PendingWindow {
 
 /**
  * Read the positions the evidence tool stored for this window. A file for
- * another window is stale state, not this window's evidence; a malformed file
- * fails publication so the run can re-collect instead of silently losing the
- * positions.
+ * another window is not this window's evidence and stays in place for its own
+ * publication; only a file whose stored bounds match is consumed and later
+ * deleted. An absent file means no sidecar was collected. Any other read error
+ * stops publication before it records progress, so the plan and every positions
+ * file stay usable for a retry.
  */
-function readStoredPositions(root: string, window: PendingWindow): Record<string, number> {
-  const file = positionsFile(root)
-  let raw: string
+export function readStoredPositions(
+  root: string,
+  window: PendingWindow,
+  read: PositionsReader = readPositionsText,
+): StoredPositions {
+  const directory = resolve(root, PROGRESS_DIRECTORY)
+  let names: string[]
   try {
-    raw = readFileSync(file, 'utf8')
-  } catch {
-    return {}
-  }
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(raw)
-  } catch {
+    names = readdirSync(directory)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { processed: {} }
     throw new RetroError(
-      `the stored evidence positions are unreadable: ${file}; rerun the evidence tool for this window`,
+      `the stored evidence positions could not be listed: ${directory} (${messageOf(error)}); clear the cause and retry, the pending window and plan are unchanged`,
     )
   }
-  if (!isRecord(parsed) || parsed.to !== window.to || (parsed.from ?? null) !== window.from) {
-    return {}
-  }
-  if (!isRecord(parsed.processed)) {
-    throw new RetroError(
-      `the stored evidence positions are malformed: ${file}; rerun the evidence tool for this window`,
-    )
-  }
-  const processed: Record<string, number> = {}
-  for (const [session, seq] of Object.entries(parsed.processed)) {
-    if (typeof seq !== 'number' || !Number.isSafeInteger(seq) || seq < 0) {
+  let stored: StoredPositions | undefined
+  for (const name of names.filter((entry) => POSITIONS_FILE.test(entry)).sort()) {
+    const file = join(directory, name)
+    let raw: string
+    try {
+      raw = read(file)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue
+      throw new RetroError(
+        `the stored evidence positions could not be read: ${file} (${messageOf(error)}); clear the cause and retry, the pending window and plan are unchanged`,
+      )
+    }
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(raw)
+    } catch {
+      throw new RetroError(
+        `the stored evidence positions are unreadable: ${file}; rerun the evidence tool for this window`,
+      )
+    }
+    if (!isRecord(parsed)) {
       throw new RetroError(
         `the stored evidence positions are malformed: ${file}; rerun the evidence tool for this window`,
       )
     }
-    processed[session] = seq
+    // A file for another window belongs to that window's publication.
+    if (parsed.to !== window.to || (parsed.from ?? null) !== window.from) continue
+    if (!isRecord(parsed.processed)) {
+      throw new RetroError(
+        `the stored evidence positions are malformed: ${file}; rerun the evidence tool for this window`,
+      )
+    }
+    const processed: Record<string, number> = {}
+    for (const [session, seq] of Object.entries(parsed.processed)) {
+      if (typeof seq !== 'number' || !Number.isSafeInteger(seq) || seq < 0) {
+        throw new RetroError(
+          `the stored evidence positions are malformed: ${file}; rerun the evidence tool for this window`,
+        )
+      }
+      processed[session] = seq
+    }
+    if (stored !== undefined) {
+      throw new RetroError(
+        `several stored evidence position files match window ${window.id}; delete the duplicates and rerun the evidence tool`,
+      )
+    }
+    stored = { file, processed }
   }
-  return processed
+  return stored ?? { processed: {} }
 }
 
 /** One publisher at a time per checkout. */
@@ -820,6 +859,8 @@ const ROOT_FILE =
 const ABBREVIATIONS = new Set(['e.g', 'i.e'])
 /** A package manifest field path (`engines.node`) names configuration, not a file. */
 const MANIFEST_FIELD = /^engines\.[A-Za-z][A-Za-z0-9_-]*$/u
+/** A Markdown inline-link destination; a manifest-looking name here is still a path. */
+const MARKDOWN_LINK_TARGET = /\]\(\s*<?([^)\s>]+)>?/gu
 /** Runtime names that end in a file extension but name no repository file. */
 const PRODUCT_NAMES = new Set(['node.js'])
 
@@ -925,6 +966,18 @@ export function sanitizePublic(content: string, options: SanitizeOptions): Sanit
     ) {
       issues.add('untracked path reference')
     }
+  }
+  // A relative Markdown link target is a repository reference whatever it is
+  // called: `[table](engines.csv)` names a file as much as `engines.csv` does.
+  for (const match of content.matchAll(MARKDOWN_LINK_TARGET)) {
+    const target = (match[1] ?? '').trim()
+    if (target === '' || target.startsWith('#')) continue
+    if (/^[A-Za-z][A-Za-z0-9+.-]*:/u.test(target) || target.startsWith('//')) continue
+    const path = target.split(/[?#]/u)[0] ?? ''
+    // Absolute and traversing destinations fail their own rules above.
+    if (path === '' || /^(?:[\\/]|~[\\/]|[A-Za-z]:[\\/])/u.test(path)) continue
+    if (/(?:^|[\\/])\.\.(?:[\\/]|$)/u.test(path)) continue
+    if (!isTrackedReference(path, index)) issues.add('untracked path reference')
   }
   const tokenPattern = /(?<![A-Za-z0-9_.@:/+-])([A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)+)/gu
   for (const match of content.matchAll(tokenPattern)) {
@@ -1224,6 +1277,8 @@ export interface PublishOptions {
   readonly planFile: string
   readonly command: Command
   readonly now: number
+  /** Overrides the stored-positions reader; tests inject a read failure. */
+  readonly readPositionsFile?: PositionsReader
 }
 
 interface PublishState {
@@ -1520,7 +1575,7 @@ export function publishPlan(options: PublishOptions): PublishResult {
         `the plan window (${plan.window.from ?? 'start'}..${plan.window.to}) does not match the pending window (${window.id}); rerun preflight and rebuild the plan`,
       )
     }
-    const storedPositions = readStoredPositions(options.root, window)
+    const storedPositions = readStoredPositions(options.root, window, options.readPositionsFile)
     const inventory = readInventory(options.command).issues
     const changes = readActiveChanges(options.command, options.root)
     const tracked = readTrackedFiles(options.command)
@@ -1669,7 +1724,7 @@ export function publishPlan(options: PublishOptions): PublishResult {
     const next: Progress = {
       ...progress,
       lastCutoff: window.to,
-      processed: { ...progress.processed, ...(plan.processed ?? {}), ...storedPositions },
+      processed: { ...progress.processed, ...(plan.processed ?? {}), ...storedPositions.processed },
       quiet: { ...progress.quiet },
       recentWindows: [
         ...progress.recentWindows,
@@ -1684,10 +1739,10 @@ export function publishPlan(options: PublishOptions): PublishResult {
     }
     delete next.pending
     saveProgress(progressFile(options.root), next)
-    // The window's positions are now committed; the plan and the sidecar belong
-    // to this window only.
+    // The window's positions are now committed; the plan and this window's own
+    // positions file are consumed, while another window's file stays for it.
     rmSync(options.planFile, { force: true })
-    rmSync(positionsFile(options.root), { force: true })
+    if (storedPositions.file !== undefined) rmSync(storedPositions.file, { force: true })
 
     const quiet: Record<string, readonly string[]> = {}
     for (const [issue, value] of Object.entries(next.quiet)) quiet[issue] = value.windows

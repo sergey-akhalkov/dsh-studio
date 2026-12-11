@@ -703,6 +703,74 @@ describe('session retrospective record joins', () => {
     expect(withFullRecord.gaps).toEqual([])
   })
 
+  it('counts a section full review as covering a portable approval of each covered task', async () => {
+    const root = await tempRepo()
+    await writeRepoFile(root, 'openspec/changes/change-a/proposal.md', '# Proposal\n')
+    await writeRepoFile(
+      root,
+      'openspec/changes/change-a/tasks.md',
+      '# Tasks\n\n- [x] 1.1 Add a test\n- [x] 1.2 Add a fixture\n',
+    )
+    const taskA = taskIdOf('Add a test')
+    const taskB = taskIdOf('Add a fixture')
+    const digestValue = 'c'.repeat(64)
+    // The real section writer commits one portable approval per covered task and
+    // one full section record whose `taskIds` name them.
+    await writeRepoFile(
+      root,
+      'openspec/changes/change-a/reviews/a.json',
+      review({ taskId: taskA, digest: digestValue }),
+    )
+    await writeRepoFile(
+      root,
+      'openspec/changes/change-a/reviews/b.json',
+      review({ taskId: taskB, digest: digestValue }),
+    )
+    await writeRepoFile(
+      root,
+      '.dsh/workflows/records/task-review/change-a/section.json',
+      review({
+        taskId: 'section-record',
+        section: '1',
+        taskIds: [taskA, taskB],
+        digest: digestValue,
+      }),
+    )
+
+    const digest = await digestOf(queryOf([]), { repoRoot: root, until: CUTOFF })
+    expect(digest.complete).toBe(true)
+    expect(digest.gaps).toEqual([])
+  })
+
+  it('does not let a full review of one task hide a portable-only approval of another', async () => {
+    const root = await tempRepo()
+    await writeRepoFile(root, 'openspec/changes/change-a/proposal.md', '# Proposal\n')
+    await writeRepoFile(
+      root,
+      'openspec/changes/change-a/tasks.md',
+      '# Tasks\n\n- [x] 1.1 Add a test\n- [x] 1.2 Add a fixture\n',
+    )
+    const taskA = taskIdOf('Add a test')
+    const taskB = taskIdOf('Add a fixture')
+    const digestValue = 'd'.repeat(64)
+    await writeRepoFile(
+      root,
+      'openspec/changes/change-a/reviews/a.json',
+      review({ taskId: taskA, digest: digestValue }),
+    )
+    // Task B has its full record; task A has only the portable approval. A
+    // window-wide flag would accept this because some full record exists.
+    await writeRepoFile(
+      root,
+      '.dsh/workflows/records/task-review/change-a/tasks/b.json',
+      review({ taskId: taskB, digest: digestValue }),
+    )
+
+    const digest = await digestOf(queryOf([]), { repoRoot: root, until: CUTOFF })
+    expect(digest.complete).toBe(false)
+    expect(digest.gaps.join(' ')).toContain('portable approval only')
+  })
+
   it('counts a section review taskIds as covering its tasks without borrowing its verdict', async () => {
     const root = await tempRepo()
     await writeRepoFile(root, 'openspec/changes/change-a/proposal.md', '# Proposal\n')
@@ -734,7 +802,7 @@ describe('session retrospective record joins', () => {
     expect(digest.findings.map((finding) => finding.class)).toEqual(['missing-test'])
   })
 
-  it('does not treat an undated review as fresh in every window and reports it in coverage', async () => {
+  it('reports an unbound undated review as a gap instead of claiming quiet coverage', async () => {
     const root = await tempRepo()
     await writeRepoFile(
       root,
@@ -752,10 +820,49 @@ describe('session retrospective record joins', () => {
       since: CUTOFF,
       until: CUTOFF + 7 * DAY,
     })
+    // The record may belong to either window, so neither may claim a quiet
+    // absence and its findings are not counted as a fresh observation.
     expect(first.findings).toEqual([])
     expect(second.findings).toEqual([])
+    expect(first.complete).toBe(false)
+    expect(second.complete).toBe(false)
+    expect(first.gaps.join(' ')).toContain('may belong to this window')
+    expect(second.gaps.join(' ')).toContain('may belong to this window')
     expect(first.coverage.find((source) => source.source === 'reviews')?.undated).toBe(1)
     expect(second.coverage.find((source) => source.source === 'reviews')?.undated).toBe(1)
+  })
+
+  it('counts an undated review once in the window whose session it names', async () => {
+    const root = await tempRepo()
+    await writeRepoFile(
+      root,
+      '.dsh/workflows/records/task-review/change-a/tasks/undated.json',
+      review({
+        time: undefined,
+        session: 'root',
+        verdict: 'FINDINGS',
+        findings: [{ class: 'missing-test', title: 'Bound by its review session' }],
+      }),
+    )
+    const entry = {
+      record: record('root', root),
+      snapshot: snapshot('root', [userMessage('owner', CUTOFF - 2 * HOUR), turnEnd(CUTOFF - HOUR)]),
+    }
+
+    const first = await digestOf(queryOf([entry]), { repoRoot: root, until: CUTOFF })
+    expect(first.complete).toBe(true)
+    expect(first.gaps).toEqual([])
+    expect(first.findings.map((finding) => finding.count)).toEqual([1])
+
+    const second = await digestOf(queryOf([entry]), {
+      repoRoot: root,
+      since: CUTOFF,
+      until: CUTOFF + 7 * DAY,
+    })
+    // The session was read in the first window only, so the finding never
+    // repeats in the next one.
+    expect(second.findings).toEqual([])
+    expect(second.complete).toBe(false)
   })
 
   it('keeps the change and review phase on each finding example', async () => {
@@ -1032,6 +1139,42 @@ describe('session retrospective record joins', () => {
     // window cannot support a quiet close.
     expect(digest.complete).toBe(false)
     expect(digest.gaps.join(' ')).toContain('dropped from their class')
+  })
+
+  it('does not let the evidence bound merge findings that differ after it', async () => {
+    const root = await tempRepo()
+    const prefix = 'The same finding text up to the detail bound '.padEnd(210, 'x')
+    await writeRepoFile(
+      root,
+      'openspec/changes/change-a/reviews/prefix.json',
+      review({
+        verdict: 'FINDINGS',
+        findings: [
+          {
+            class: 'missing-test',
+            title: 'A shared prefix',
+            evidence: `${prefix} then the first defect.`,
+            fix: 'Same fix.',
+          },
+          {
+            class: 'missing-test',
+            title: 'A shared prefix',
+            evidence: `${prefix} then the renewed defect.`,
+            fix: 'Same fix.',
+          },
+        ],
+      }),
+    )
+
+    const digest = await digestOf(queryOf([]), { repoRoot: root, until: CUTOFF })
+    const finding = digest.findings[0]
+    // Deduplication happens on the full source text, so both findings count and
+    // both examples survive; bounding makes them indistinguishable, which is a
+    // coverage gap rather than a merged repeat.
+    expect(finding?.count).toBe(2)
+    expect(finding?.examples).toHaveLength(2)
+    expect(digest.complete).toBe(false)
+    expect(digest.gaps.join(' ')).toContain('indistinguishable after bounding')
   })
 })
 

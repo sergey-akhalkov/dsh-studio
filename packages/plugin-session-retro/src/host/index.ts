@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { mkdirSync, renameSync, writeFileSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
@@ -125,12 +126,26 @@ function workspaceOf(exec: ToolRunContext): string {
 }
 
 /**
- * Private positions file the publication script consumes. The map never rides
- * the model text: it is the one piece of tool state the synthesizing agent does
- * not need to see, and the digest alone is measured against its bound.
- * The path must match `scripts/session-retro.ts`.
+ * Private positions directory the publication script consumes. The map never
+ * rides the model text: it is the one piece of tool state the synthesizing agent
+ * does not need to see, and the digest alone is measured against its bound. The
+ * path must match `scripts/session-retro.ts`.
  */
-const POSITIONS_PATH = join('.dsh', 'session-retro', 'positions.json')
+const POSITIONS_DIRECTORY = join('.dsh', 'session-retro')
+
+/**
+ * One positions file per window. Two windows can be pending at once (a manual
+ * collection for the next window must not erase the window awaiting
+ * publication), so the window bounds name the file and publication finds it by
+ * the bounds it stores.
+ */
+function positionsFile(window: { readonly from: string | null; readonly to: string }): string {
+  const id = createHash('sha256')
+    .update(`${window.from ?? 'start'}\n${window.to}`)
+    .digest('hex')
+    .slice(0, 16)
+  return join(POSITIONS_DIRECTORY, `positions-${id}.json`)
+}
 
 /** Persist this window's event positions for the next run; the plan need not carry them. */
 function storePositions(
@@ -138,7 +153,8 @@ function storePositions(
   window: { readonly from: string | null; readonly to: string },
   processed: Readonly<Record<string, number>>,
 ): void {
-  const file = join(root, POSITIONS_PATH)
+  const relative = positionsFile(window)
+  const file = join(root, relative)
   try {
     mkdirSync(dirname(file), { recursive: true })
     const temporary = `${file}.${String(process.pid)}.tmp`
@@ -150,7 +166,7 @@ function storePositions(
     renameSync(temporary, file)
   } catch {
     throw new Error(
-      `session-retro: the evidence positions could not be stored in ${POSITIONS_PATH}; the window cannot be published`,
+      `session-retro: the evidence positions could not be stored in ${relative}; the window cannot be published`,
     )
   }
 }

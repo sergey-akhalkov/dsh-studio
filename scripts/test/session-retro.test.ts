@@ -1,6 +1,6 @@
 import { execFileSync, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
@@ -10,6 +10,7 @@ import {
   collectEvidence,
   type SessionQuery,
 } from '../../packages/plugin-session-retro/src/host/evidence.ts'
+import { buildEvidenceTool } from '../../packages/plugin-session-retro/src/host/index.ts'
 import {
   type Command,
   type CommandResult,
@@ -21,7 +22,6 @@ import {
   type PendingWindow,
   type Plan,
   type Progress,
-  positionsFile,
   progressFile,
   publishPlan,
   sanitizePublic,
@@ -308,9 +308,18 @@ function runPublish(
   root: string,
   planFile: string,
   now = NOW,
+  readPositionsFile?: (file: string) => string,
 ): { result?: ReturnType<typeof publishPlan>; error?: Error } {
   try {
-    return { result: publishPlan({ root, planFile, command: fake.command, now }) }
+    return {
+      result: publishPlan({
+        root,
+        planFile,
+        command: fake.command,
+        now,
+        ...(readPositionsFile === undefined ? {} : { readPositionsFile }),
+      }),
+    }
   } catch (error) {
     return { error: error as Error }
   }
@@ -524,6 +533,21 @@ describe('session-retro sanitizer', () => {
     expect(rules).toContain('absolute path')
     expect(
       sanitizePublic('See <details><summary>Evidence</summary></details>.', { tracked }),
+    ).toEqual([])
+  })
+
+  it('checks a Markdown link target against Git whatever it is named', () => {
+    expect(sanitizePublic('See [the readme](README.md) for the steps.', { tracked })).toEqual([])
+    expect(
+      sanitizePublic('See [the collected table](engines.csv) for the shape.', { tracked }).map(
+        (issue) => issue.rule,
+      ),
+    ).toContain('untracked path reference')
+    // A manifest field in ordinary text stays configuration, not a link target.
+    expect(
+      sanitizePublic('A manifest without an `engines.node` field renders a blank cell.', {
+        tracked,
+      }),
     ).toEqual([])
   })
 })
@@ -911,6 +935,19 @@ describe('session-retro publication', () => {
     expect(tracked.error).toBeUndefined()
     expect(tracked.result?.created).toHaveLength(1)
     expect(trackedFake.creates()).toHaveLength(1)
+  })
+
+  it('sends no write for an untracked Markdown link target that looks like a manifest field', async () => {
+    const root = await tempRepo()
+    const fake = new FakeGitHub()
+    const candidate = safeCandidate('idea-engines-1', 1)
+    const body = `${candidate.body ?? ''}\n\nSee [the collected table](engines.csv) for the shape.`
+    const planFile = await writePlan(root, planFor(firstWindow(), [{ ...candidate, body }]))
+    const { error } = runPublish(fake, root, planFile)
+    expect(error?.message).toContain('untracked path reference')
+    expect(error?.message).not.toContain('engines.csv')
+    expect(fake.mutations()).toEqual([])
+    expect(existsSync(planFile)).toBe(true)
   })
 
   it('accepts a tracked one-letter extension and rejects three bypass variants before any write', async () => {
@@ -1633,6 +1670,151 @@ describe('session-retro quiet-window safety', () => {
     expect(issue.comments).toEqual([])
   })
 
+  it('does not close when a full record covers one task and another task has only its approval', async () => {
+    const root = await tempRepo()
+    const fake = new FakeGitHub()
+    const issue = fake.seed({ number: 11, labels: ['retro'], body: '' })
+    const window = firstWindow()
+    await writeRepoFile(root, 'openspec/changes/change-a/proposal.md', '# Proposal\n')
+    await writeRepoFile(
+      root,
+      'openspec/changes/change-a/tasks.md',
+      '# Tasks\n\n- [x] 1.1 Add a test\n- [x] 1.2 Add a fixture\n',
+    )
+    const taskOf = (text: string): string =>
+      createHash('sha256').update(text).digest('hex').slice(0, 16)
+    const digestValue = 'a'.repeat(64)
+    const record = (taskId: string): string =>
+      `${JSON.stringify({
+        rule: 'task-review',
+        change: 'change-a',
+        scope: 'task',
+        taskId,
+        digest: digestValue,
+        verdict: 'PASS',
+        findings: [],
+        time: '2026-12-06T10:00:00.000Z',
+      })}\n`
+    // Task A has only its committed approval; task B also keeps its full local
+    // record. A window-wide full-review flag would accept the pair.
+    await writeRepoFile(
+      root,
+      'openspec/changes/change-a/reviews/a.json',
+      record(taskOf('Add a test')),
+    )
+    await writeRepoFile(
+      root,
+      '.dsh/workflows/records/task-review/change-a/tasks/b.json',
+      record(taskOf('Add a fixture')),
+    )
+    quietProgress(root, window)
+
+    const digest = (
+      await collectEvidence(completedSessionsQuery(root, []), {
+        repoRoot: root,
+        until: Date.parse(window.to),
+      })
+    ).digest
+    expect(digest.complete).toBe(false)
+    expect(digest.gaps.join(' ')).toContain('portable approval only')
+
+    const planFile = await writePlan(root, planFor(window, [], { fullyObserved: digest.complete }))
+    const { result, error } = runPublish(fake, root, planFile)
+    expect(error).toBeUndefined()
+    expect(result?.closed).toEqual([])
+    expect(issue.state).toBe('OPEN')
+    expect(issue.comments).toEqual([])
+  })
+
+  it('does not close when bounding makes two distinct review findings indistinguishable', async () => {
+    const root = await tempRepo()
+    const fake = new FakeGitHub()
+    const issue = fake.seed({ number: 11, labels: ['retro'], body: '' })
+    const window = firstWindow()
+    const prefix = 'The same finding text up to the detail bound '.padEnd(210, 'x')
+    await writeRepoFile(
+      root,
+      '.dsh/workflows/records/task-review/change-x/tasks/t1.json',
+      `${JSON.stringify({
+        rule: 'task-review',
+        change: 'change-x',
+        scope: 'task',
+        taskId: 't1',
+        digest: 'b'.repeat(64),
+        verdict: 'FINDINGS',
+        findings: [
+          {
+            class: 'missing-test',
+            title: 'A shared prefix',
+            evidence: `${prefix} first.`,
+            fix: 'Same fix.',
+          },
+          {
+            class: 'missing-test',
+            title: 'A shared prefix',
+            evidence: `${prefix} renewed.`,
+            fix: 'Same fix.',
+          },
+        ],
+        time: '2026-12-06T10:00:00.000Z',
+      })}\n`,
+    )
+    quietProgress(root, window)
+
+    const digest = (
+      await collectEvidence(completedSessionsQuery(root, []), {
+        repoRoot: root,
+        until: Date.parse(window.to),
+      })
+    ).digest
+    expect(digest.complete).toBe(false)
+    expect(digest.gaps.join(' ')).toContain('indistinguishable after bounding')
+
+    const planFile = await writePlan(root, planFor(window, [], { fullyObserved: digest.complete }))
+    const { result, error } = runPublish(fake, root, planFile)
+    expect(error).toBeUndefined()
+    expect(result?.closed).toEqual([])
+    expect(issue.state).toBe('OPEN')
+    expect(issue.comments).toEqual([])
+  })
+
+  it('does not close on an undated review that may belong to the window', async () => {
+    const root = await tempRepo()
+    const fake = new FakeGitHub()
+    const issue = fake.seed({ number: 11, labels: ['retro'], body: '' })
+    const window = firstWindow()
+    await writeRepoFile(
+      root,
+      '.dsh/workflows/records/task-review/change-x/tasks/undated.json',
+      `${JSON.stringify({
+        rule: 'task-review',
+        change: 'change-x',
+        scope: 'task',
+        taskId: 't1',
+        digest: 'c'.repeat(64),
+        verdict: 'FINDINGS',
+        findings: [{ class: 'missing-test', title: 'A repeat that cannot be dated' }],
+      })}\n`,
+    )
+    quietProgress(root, window)
+
+    const digest = (
+      await collectEvidence(completedSessionsQuery(root, []), {
+        repoRoot: root,
+        until: Date.parse(window.to),
+      })
+    ).digest
+    expect(digest.complete).toBe(false)
+    expect(digest.gaps.join(' ')).toContain('may belong to this window')
+
+    const planFile = await writePlan(root, planFor(window, [], { fullyObserved: digest.complete }))
+    const { result, error } = runPublish(fake, root, planFile)
+    expect(error).toBeUndefined()
+    expect(result?.closed).toEqual([])
+    expect(issue.state).toBe('OPEN')
+    expect(issue.comments).toEqual([])
+  })
+
   it('does not close an issue when the only repeat example was dropped from its class', async () => {
     const root = await tempRepo()
     const fake = new FakeGitHub()
@@ -1778,7 +1960,10 @@ describe('session-retro quiet-window safety', () => {
 })
 
 describe('session-retro evidence positions sidecar', () => {
-  it('records the positions the tool stored for this window and removes the file', async () => {
+  const positionsPath = (root: string, name: string): string =>
+    join(root, '.dsh', 'session-retro', name)
+
+  it('records the positions the tool stored for this window and removes its file', async () => {
     const root = await tempRepo()
     const fake = new FakeGitHub()
     const window = firstWindow()
@@ -1789,7 +1974,7 @@ describe('session-retro evidence positions sidecar', () => {
       recentWindows: [],
       pending: window,
     })
-    const file = positionsFile(root)
+    const file = positionsPath(root, 'positions-window.json')
     await mkdir(dirname(file), { recursive: true })
     await writeFile(
       file,
@@ -1804,7 +1989,7 @@ describe('session-retro evidence positions sidecar', () => {
     expect(existsSync(planFile)).toBe(false)
   })
 
-  it('ignores a sidecar for another window and still clears the stale file', async () => {
+  it('leaves a positions file for another window in place', async () => {
     const root = await tempRepo()
     const fake = new FakeGitHub()
     const window = firstWindow()
@@ -1815,10 +2000,10 @@ describe('session-retro evidence positions sidecar', () => {
       recentWindows: [],
       pending: window,
     })
-    const file = positionsFile(root)
-    await mkdir(dirname(file), { recursive: true })
+    const other = positionsPath(root, 'positions-other.json')
+    await mkdir(dirname(other), { recursive: true })
     await writeFile(
-      file,
+      other,
       `${JSON.stringify({ from: null, to: 'start..another-window', processed: { stale: 3 } })}\n`,
       'utf8',
     )
@@ -1826,6 +2011,113 @@ describe('session-retro evidence positions sidecar', () => {
     const { error } = runPublish(fake, root, planFile)
     expect(error).toBeUndefined()
     expect(loadProgress(progressFile(root)).processed).toEqual({ kept: 1 })
+    expect(existsSync(other)).toBe(true)
+  })
+
+  it('stops on a positions read error before recording progress and succeeds on retry', async () => {
+    const root = await tempRepo()
+    const fake = new FakeGitHub()
+    const window = firstWindow()
+    saveProgress(progressFile(root), {
+      version: 1,
+      processed: {},
+      quiet: {},
+      recentWindows: [],
+      pending: window,
+    })
+    const file = positionsPath(root, 'positions-busy.json')
+    await mkdir(dirname(file), { recursive: true })
+    await writeFile(
+      file,
+      `${JSON.stringify({ from: window.from, to: window.to, processed: { sessionA: 7 } })}\n`,
+      'utf8',
+    )
+    const planFile = await writePlan(root, planFor(window, []))
+    let busy = true
+    const failing = (path: string): string => {
+      if (busy) {
+        throw Object.assign(new Error('EBUSY: resource busy or locked'), { code: 'EBUSY' })
+      }
+      return readFileSync(path, 'utf8')
+    }
+
+    const blocked = runPublish(fake, root, planFile, NOW, failing)
+    expect(blocked.error?.message).toContain('could not be read')
+    expect(blocked.error?.message).toContain('EBUSY')
+    expect(existsSync(planFile)).toBe(true)
+    expect(existsSync(file)).toBe(true)
+    const unchanged = loadProgress(progressFile(root))
+    expect(unchanged.lastCutoff).toBeUndefined()
+    expect(unchanged.pending).toEqual(window)
+
+    busy = false
+    const retry = runPublish(fake, root, planFile)
+    expect(retry.error).toBeUndefined()
+    expect(loadProgress(progressFile(root)).processed).toEqual({ sessionA: 7 })
     expect(existsSync(file)).toBe(false)
+  })
+
+  it('keeps a pending window position when a later window is collected and the session resumes', async () => {
+    const root = await tempRepo()
+    const fake = new FakeGitHub()
+    const windowA = firstWindow()
+    const cutoff = Date.parse(windowA.to)
+    const windowB = windowAfter(windowA, NOW + 7 * DAY)
+    const firstEvents = [
+      ownerText('Old repeat evidence.', cutoff - 2 * HOUR),
+      turnEndEvent(cutoff - HOUR),
+    ]
+    const collecting = completedSessionsQuery(root, [{ id: 's', events: firstEvents }])
+    const tool = buildEvidenceTool(() => collecting)
+    const exec = { agent: { session: { header: { cwd: root } } } } as never
+    await tool.execute({ until: windowA.to }, exec)
+    await tool.execute({ since: windowA.to, until: windowB.to }, exec)
+
+    const directory = join(root, '.dsh', 'session-retro')
+    const before = readdirSync(directory).filter((name) => name.startsWith('positions'))
+    expect(before).toHaveLength(2)
+
+    saveProgress(progressFile(root), {
+      version: 1,
+      processed: {},
+      quiet: {},
+      recentWindows: [],
+      pending: windowA,
+    })
+    const planFile = await writePlan(root, planFor(windowA, []))
+    const { error } = runPublish(fake, root, planFile)
+    expect(error).toBeUndefined()
+    // Window A's position survived the later collection for window B.
+    expect(loadProgress(progressFile(root)).processed).toEqual({ s: 2 })
+    const after = readdirSync(directory).filter((name) => name.startsWith('positions'))
+    expect(after).toHaveLength(1)
+    expect(JSON.parse(readFileSync(join(directory, after[0] ?? ''), 'utf8'))).toMatchObject({
+      from: windowA.to,
+      to: windowB.to,
+    })
+
+    const resumed = completedSessionsQuery(root, [
+      {
+        id: 's',
+        events: [
+          ...firstEvents,
+          ownerText('Fresh evidence in the next window.', cutoff + HOUR),
+          turnEndEvent(cutoff + 2 * HOUR),
+        ],
+      },
+    ])
+    const digest = (
+      await collectEvidence(resumed, {
+        repoRoot: root,
+        since: windowA.to,
+        until: Date.parse(windowB.to),
+        processed: loadProgress(progressFile(root)).processed,
+      })
+    ).digest
+    expect(digest.sessions.processedEventsSkipped).toBe(2)
+    expect(digest.ownerFeedback.map((entry) => entry.text)).not.toContain('Old repeat evidence.')
+    expect(digest.ownerFeedback.map((entry) => entry.text)).toContain(
+      'Fresh evidence in the next window.',
+    )
   })
 })

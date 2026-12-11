@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -360,8 +360,13 @@ describe('session-retro plugin', () => {
     expect(renderedBytes).toBeLessThanOrEqual(32 * 1024)
     expect(blocks[0]?.text).not.toContain('"processed"')
 
+    const positionsDirectory = join(root, '.dsh', 'session-retro')
+    const positions = readdirSync(positionsDirectory).filter(
+      (name) => name.startsWith('positions-') && name.endsWith('.json'),
+    )
+    expect(positions).toHaveLength(1)
     const stored = JSON.parse(
-      readFileSync(join(root, '.dsh', 'session-retro', 'positions.json'), 'utf8'),
+      readFileSync(join(positionsDirectory, positions[0] ?? ''), 'utf8'),
     ) as { from: string | null; to: string; processed: Record<string, number> }
     expect(stored.from).toBeNull()
     expect(stored.to).toBe(until)

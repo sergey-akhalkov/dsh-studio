@@ -62,7 +62,7 @@ export interface SourceCoverage {
   readonly omitted: number
   /** Checkpoint records that cannot be bound to a session, turn, and window. */
   readonly unbound?: number
-  /** Review records without a usable time; retained context, never a fresh observation. */
+  /** Review records without a usable time; a session-bound one is attributed to its window. */
   readonly undated?: number
 }
 
@@ -512,6 +512,8 @@ interface ParsedReview {
   readonly phase?: string
   readonly verdict: string
   readonly taskId?: string
+  /** The reviewed-inputs digest the record binds; a portable approval mirrors it. */
+  readonly digest?: string
   /** The tasks a section review covered; every one of them was read. */
   readonly taskIds: readonly string[]
   readonly findings: readonly {
@@ -558,6 +560,7 @@ function parseReview(record: Record<string, unknown>): ParsedReview | undefined 
     ...(phase === undefined ? {} : { phase }),
     verdict,
     ...(taskId === undefined ? {} : { taskId }),
+    ...(digest === undefined ? {} : { digest }),
     taskIds,
     findings,
   }
@@ -722,9 +725,11 @@ async function collectRecordFacts(
   const parsed = new Map<string, ParsedReview>()
   const fresh: ParsedReview[] = []
   const freshIdentities = new Set<string>()
-  let freshFullReview = false
-  let freshPortableApproval = false
+  const freshFullReviews: ParsedReview[] = []
+  const freshApprovals: ParsedReview[] = []
+  const approvalIdentities = new Set<string>()
   let reviewsUndated = 0
+  let undatedMayBelong = 0
   for (const entry of reviewFiles) {
     const record = await readJsonRecord(entry.file)
     if (record === undefined) {
@@ -738,13 +743,24 @@ async function collectRecordFacts(
     }
     parsed.set(review.identity, review)
     const state = reviewWindow(record, since, until)
+    if (state === 'stale') continue
     if (state === 'undated') {
       reviewsUndated += 1
-      continue
+      // A record without a time can belong to this window when the review
+      // session is one this window read; it is counted here once, and the next
+      // window no longer reads that session. Any other undated record may also
+      // belong here and cannot be proven either way, so the window is not quiet.
+      const session = text(record.session)
+      if (session === undefined || !sessionRefs.has(session)) {
+        undatedMayBelong += 1
+        continue
+      }
     }
-    if (state === 'stale') continue
-    if (entry.full) freshFullReview = true
-    else freshPortableApproval = true
+    if (entry.full) freshFullReviews.push(review)
+    else if (review.verdict === 'PASS' && !approvalIdentities.has(review.identity)) {
+      approvalIdentities.add(review.identity)
+      freshApprovals.push(review)
+    }
     if (!freshIdentities.has(review.identity)) {
       freshIdentities.add(review.identity)
       fresh.push(review)
@@ -753,25 +769,64 @@ async function collectRecordFacts(
   if (reviewsUnreadable > 0) {
     gaps.push(`${String(reviewsUnreadable)} review record(s) unreadable or malformed`)
   }
-  // A portable task approval is gate state, not a review observation. When the
-  // full record is gone, the window cannot prove what the reviewer examined.
-  if (freshPortableApproval && !freshFullReview) {
-    gaps.push('review evidence is a portable approval only; the full review record is missing')
+  if (undatedMayBelong > 0) {
+    gaps.push(
+      `${String(undatedMayBelong)} review record(s) have no usable time and may belong to this window; the window cannot prove a quiet absence`,
+    )
+  }
+  // A portable task approval is gate state, not a review observation. Each fresh
+  // approval needs a fresh full record of the same change and digest that read
+  // its task: the record's own `taskId` for a task review, or the covered
+  // `taskIds` of a section review. A full record for another task proves
+  // nothing about this approval's task.
+  const coversApproval = (full: ParsedReview, approval: ParsedReview): boolean => {
+    const taskId = approval.taskId
+    return (
+      taskId !== undefined &&
+      full.change === approval.change &&
+      full.digest !== undefined &&
+      full.digest === approval.digest &&
+      (full.taskId === taskId || full.taskIds.includes(taskId))
+    )
+  }
+  const unmatchedApprovals = freshApprovals.filter(
+    (approval) => !freshFullReviews.some((full) => coversApproval(full, approval)),
+  )
+  if (unmatchedApprovals.length > 0) {
+    gaps.push(
+      `${String(unmatchedApprovals.length)} review record(s) are a portable approval only; the full review of the same change and digest is missing`,
+    )
   }
 
   const classCounts = new Map<
     string,
-    { count: number; examples: FindingExample[]; seen: Set<string> }
+    {
+      count: number
+      examples: FindingExample[]
+      seen: Set<string>
+      projected: Map<string, string>
+    }
   >()
   let droppedExamples = 0
+  let collapsedExamples = 0
   for (const review of fresh) {
     for (const finding of review.findings) {
       const entry = classCounts.get(finding.class) ?? {
         count: 0,
         examples: [],
         seen: new Set<string>(),
+        projected: new Map<string, string>(),
       }
       entry.count += 1
+      // Deduplicate on the source fields, before bounding can collapse two
+      // distinct findings into the same rendered text.
+      const identity = [
+        review.change,
+        review.phase ?? '',
+        (finding.title ?? '').trim(),
+        (finding.evidence ?? '').trim(),
+        (finding.fix ?? '').trim(),
+      ].join('\u0000')
       const example: FindingExample = {
         change: review.change,
         ...(review.phase === undefined ? {} : { phase: review.phase }),
@@ -785,15 +840,20 @@ async function collectRecordFacts(
           ? {}
           : { fix: bound(finding.fix, FINDING_DETAIL_CHARS).text }),
       }
-      const identity = [
-        review.change,
-        review.phase ?? '',
-        example.title,
-        example.evidence,
-        example.fix,
-      ].join('\u0000')
       if (!entry.seen.has(identity)) {
         entry.seen.add(identity)
+        // Two distinct findings that bound to the same visible example cannot
+        // be told apart in the digest, so a possible repeat stays unproven.
+        const projected = JSON.stringify([
+          example.change,
+          example.phase ?? '',
+          example.title ?? '',
+          example.evidence ?? '',
+          example.fix ?? '',
+        ])
+        const previous = entry.projected.get(projected)
+        if (previous !== undefined && previous !== identity) collapsedExamples += 1
+        else entry.projected.set(projected, identity)
         if (entry.examples.length < FINDING_EXAMPLES_PER_CLASS) entry.examples.push(example)
         // A repeat that only the dropped example carried would stay invisible,
         // so a dropped distinct example makes the window incomplete.
@@ -805,6 +865,11 @@ async function collectRecordFacts(
   if (droppedExamples > 0) {
     gaps.push(
       `${String(droppedExamples)} distinct finding example(s) were dropped from their class; the window cannot prove a quiet absence`,
+    )
+  }
+  if (collapsedExamples > 0) {
+    gaps.push(
+      `${String(collapsedExamples)} distinct finding example(s) became indistinguishable after bounding; the window cannot prove a quiet absence`,
     )
   }
   const findings = [...classCounts.entries()]
