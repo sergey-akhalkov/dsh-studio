@@ -969,6 +969,67 @@ it('retries a transient review start before settling', async () => {
   scheduler.dispose()
 })
 
+it('hands a diagnostic-less reviewer stop to the configured fallback', async () => {
+  const { root, digest } = await reviewWorkspace()
+  const def = definition()
+  const seen: string[] = []
+  const persisted: WorkflowRun[] = []
+  const fallback = { id: 'flash', provider: 'spawn', model: 'deepseek-flash' }
+  const scheduler = new ReviewScheduler(
+    {
+      enabled: true,
+      concurrency: 1,
+      maxQueued: 2,
+      maxAttempts: 2,
+      baseDelayMs: 0,
+      maxDelayMs: 0,
+      waitTimeoutMs: 10_000,
+    },
+    {
+      // A provider stop without a diagnostic is transient, so the scheduler
+      // hands the retry to the configured fallback reviewer.
+      nextReviewer: (current) => (current.id === 'codex' ? fallback : undefined),
+      persistRun: async (_workspace, run) => {
+        persisted.push(run)
+        return run
+      },
+      discardSnapshot: async () => undefined,
+    },
+  )
+  const runner: SubagentRunner = {
+    run: async (input) => {
+      seen.push(String(input.reviewer))
+      if (seen.length === 1) return { childId: 'child-1', completed: false }
+      return { childId: 'child-2', completed: true, text: fencedPASS(digest) }
+    },
+  }
+  const run = runFor(def)
+  const request = {
+    run,
+    definition: def,
+    step: def.steps[0] as Definition['steps'][number],
+    reviewer: reviewers(),
+    runner,
+    context: { workspace: root, values: { name: 'auth' } },
+    change: 'auth',
+    prepared: { specDigest: digest },
+    timeoutMs: 5_000,
+    session: 'session-1',
+  }
+  await scheduler.enqueue({
+    workspace: root,
+    run,
+    request,
+    rule: 'spec-review',
+    change: 'auth',
+    digest,
+  })
+  await waitFor(async () => persisted.length === 1)
+  expect(seen).toEqual(['codex', 'flash'])
+  expect(persisted[0]?.steps[0]?.state).toBe('done')
+  scheduler.dispose()
+})
+
 it('reads the live timeout when a retry attempt starts', async () => {
   const { root, digest } = await reviewWorkspace()
   let calls = 0
