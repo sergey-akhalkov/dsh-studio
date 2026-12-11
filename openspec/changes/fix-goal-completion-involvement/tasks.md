@@ -16,7 +16,7 @@
 
 - [x] 3.1 Run `pnpm gen` to refresh `packages/setup/node_modules/@dsh-studio/plugin-workflows`. Inspect the generated diff and verify it matches the built plugin.
 - [x] 3.2 Run `openspec validate fix-goal-completion-involvement` and `openspec validate fix-goal-completion-involvement --strict`. Verify both accept the added requirement and its scenarios.
-- [ ] 3.3 Run `pnpm check`, `pnpm gen:check`, and `pnpm validate:repo`. Record the results with the before-and-after evidence and identify any check that could not run.
+- [x] 3.3 Run `pnpm check`, `pnpm gen:check`, and `pnpm validate:repo`. Record the results with the before-and-after evidence and identify any check that could not run.
 
 ## Workflow follow-up
 

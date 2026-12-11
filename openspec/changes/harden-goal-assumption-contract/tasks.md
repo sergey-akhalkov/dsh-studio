@@ -75,7 +75,7 @@ generated output and the repository gate are the serial tail.
 
 ## 4. Serial gate
 
-- [ ] 4.1 Run the full `pnpm check` and `pnpm validate`; verify every step passes on the final tree.
+- [x] 4.1 Run the full `pnpm check` and `pnpm validate`; verify every step passes on the final tree.
 - [x] 4.2 Start the spec review and the task review for sections 1/2 as due; verify the PASS records
   exist for the change. The integration review runs after every task is ticked (see the follow-up),
   because a tick changes the reviewed snapshot.

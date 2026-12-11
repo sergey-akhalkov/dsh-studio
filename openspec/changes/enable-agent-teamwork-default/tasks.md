@@ -18,9 +18,9 @@
 
 ## 3. Generate and verify the integrated setup (serial, `resource:setup-generation`) — `packages/setup/cordis.patch.yml`, `packages/setup/node_modules/@dsh-studio/plugin-working-principles/assets/working-principles/contract.md`
 
-- [ ] 3.1 After both source lanes hand off, run `pnpm gen`. Verify the generated patch configures the existing `agent-team` row with `defaultEnabled: true` and `maxTasks: 256`, and the generated vendored contract matches the source byte for byte. Commit both generated outputs with the integrated change.
-- [ ] 3.2 Run `pnpm dogfood` against a profile copy and confirm its composition checks pass. Run `node scripts/manual/accept-agent-teamwork.mjs` against the generated candidate setup. Verify every case in 1.3–1.7 passes with session and step evidence, including the first requests from both the fresh root and the ordinary fork. The positive cases must use the shipped row without a profile override.
-- [ ] 3.3 On the pinned integrated revision, run `pnpm validate:repo` and `pnpm check` and verify both pass. Repeat `pnpm gen`, verify `git diff --exit-code` reports no changes, and run the final `pnpm gen:check`.
+- [x] 3.1 After both source lanes hand off, run `pnpm gen`. Verify the generated patch configures the existing `agent-team` row with `defaultEnabled: true` and `maxTasks: 256`, and the generated vendored contract matches the source byte for byte. Commit both generated outputs with the integrated change.
+- [x] 3.2 Run `pnpm dogfood` against a profile copy and confirm its composition checks pass. Run `node scripts/manual/accept-agent-teamwork.mjs` against the generated candidate setup. Verify every case in 1.3–1.7 passes with session and step evidence, including the first requests from both the fresh root and the ordinary fork. The positive cases must use the shipped row without a profile override.
+- [x] 3.3 On the pinned integrated revision, run `pnpm validate:repo` and `pnpm check` and verify both pass. Repeat `pnpm gen`, verify `git diff --exit-code` reports no changes, and run the final `pnpm gen:check`.
 
 ## Workflow follow-up
 

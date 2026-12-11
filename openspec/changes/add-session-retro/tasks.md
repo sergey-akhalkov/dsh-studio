@@ -28,7 +28,7 @@
 
 - [ ] 5.1 Run the installed skill in a throwaway Harness home and fixture repository with a fake Host session corpus and fake `gh`. Exercise creation, semantic and comment duplicates, active ownership, the fourth candidate, partial evidence, repeat, hot, four quiet windows, reopen, and interrupted replay. Verify exact public call counts, labels, markers, scan coverage, and zero writes outside the specified boundary.
 - [ ] 5.2 Remove the fixture’s private sessions and `.dsh` evidence after publication. Using only the captured public issue and tracked fixture files, perform its acceptance check. Verify contaminated title, body, and comment variants never reach the fake GitHub write endpoint.
-- [ ] 5.3 Run `openspec validate add-session-retro --strict`, scoped Vitest and Biome checks, `pnpm check`, `pnpm gen:check`, and `pnpm validate:repo`. Verify a repeat build leaves committed generated output clean.
+- [x] 5.3 Run `openspec validate add-session-retro --strict`, scoped Vitest and Biome checks, `pnpm check`, `pnpm gen:check`, and `pnpm validate:repo`. Verify a repeat build leaves committed generated output clean.
 
 ## Workflow follow-up
 
