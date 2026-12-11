@@ -409,6 +409,13 @@ tick makes the task list fully checked must obtain a PASS for every checked task
 status summary reports `task-review PASS x/y, ERROR z, missing n; archive-ready: yes|no` and names
 each missing task with its exact review call.
 
+The owner's completion definition for this repository is stricter than the panel click: a change is
+done at 100% only when **every** task is checked, every checked task has its committed task-review
+PASS, the current whole-spec PASS covers the plan, **and** the integration review has a current PASS;
+the OpenSpec panel's Archive button then works without a blocker. A green code gate, a spec PASS
+alone, or a fully checked task list alone is not completion. The click remains the owner's final
+authorization, but an agent does not report a change as ready from a subset of that evidence.
+
 This repository opts in with `openspec/review-approval.json` (`archiveGate: true`, `taskRule:
 task-review`, the `v0.12.0` cutoff, and the grandfathered changes). With the marker, the workflows
 pre-execute archive gate refuses `openspec archive` and `mv`/`Move-Item`/`git mv` from
