@@ -108,6 +108,11 @@ function scriptedReviewer(): ScriptedReviewer {
       const digest = /- Digest: ([a-f0-9]{64})/u.exec(instruction)?.[1] ?? ''
       const round = (counts.get(key) ?? 0) + 1
       counts.set(key, round)
+      // A focused prompt lists its prior ids; the verdict must confirm exactly them.
+      const focused = instruction.includes('## Previous findings')
+      const priorIds = focused
+        ? [...instruction.matchAll(/^- (f\d+) \[/gmu)].map((match) => match[1] as string)
+        : []
       const pending = new Promise<void>((resolve) => {
         releases.push(resolve)
       })
@@ -138,7 +143,9 @@ function scriptedReviewer(): ScriptedReviewer {
                   digest,
                   verdict,
                   findings,
-                  ...(round > 1 ? { previous: [{ id: 'f1', status: 'closed' }] } : {}),
+                  ...(focused
+                    ? { previous: priorIds.map((id) => ({ id, status: 'closed' })) }
+                    : {}),
                 })}\n\`\`\``,
               },
             ],
@@ -470,6 +477,14 @@ describe('local acceptance: the lane review loop', () => {
         )
       )
     }, 60_000)
+    // The clean integration baseline stays a genuine focused round: its PASS
+    // confirms the empty prior inventory instead of a full review.
+    const focusedIntegration = JSON.parse(await readFile(integrationRecord, 'utf8')) as {
+      verdict: string
+      previous?: unknown
+    }
+    expect(focusedIntegration.verdict).toBe('PASS')
+    expect(focusedIntegration.previous).toEqual([])
     expect(reviewer.activations).toHaveLength(beforeSettle)
     const audit = await auditActive(workspace, CHANGE)
     expect(audit.ok, audit.lines.join('\n')).toBe(true)
