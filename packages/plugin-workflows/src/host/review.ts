@@ -2872,6 +2872,20 @@ async function executeAttempt(
       `review target "${input.reviewer.id}" (provider "${input.reviewer.provider}") did not complete${diagnostic}; check the provider, then re-run the review`,
       providerMessage,
     )
+    // A stop with no diagnostic is a provider-side stop (quota, crash); keep it
+    // transient so the scheduler hands the retry to the configured fallback
+    // reviewer instead of settling a whole round as a generic failure.
+    if (child.error === undefined) {
+      return withThread({
+        record,
+        result: {
+          kind: 'failure',
+          error: failure.message,
+          failureClass: 'provider-not-started',
+          transient: true,
+        },
+      })
+    }
     return withThread({ record, result: resultFailure(failure, 'unknown') })
   }
   if (child.text === undefined || child.text.trim() === '') {
