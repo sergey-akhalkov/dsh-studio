@@ -1,0 +1,16 @@
+{
+  "rule": "task-review",
+  "change": "defer-dev-recomposition-for-live-reviews",
+  "scope": "task",
+  "taskId": "114cb4782c8f7b3c",
+  "digest": "3610d37efc6649ae54358b15188be2a612e297d3dbf5f14c8e366df000d4c1f7",
+  "worktreeDigest": "c9a76fc0d1a2cd0cd74be055e374bc1922d7b172e9c95409c33a6a1461d96064",
+  "verdict": "PASS",
+  "findings": [],
+  "target": {
+    "provider": "spawn",
+    "model": "deepseek-flash",
+    "reasoningEffort": "max"
+  },
+  "time": "2026-12-11T20:26:57.866Z"
+}

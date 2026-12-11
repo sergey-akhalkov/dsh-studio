@@ -995,14 +995,25 @@ export function sanitizePublic(content: string, options: SanitizeOptions): Sanit
       continue
     }
     // One slash with a word on each side is an owner/repository reference; the
-    // only allowed one is this repository, checked above.
+    // only allowed one is this repository, checked above. Underscores are
+    // repository-name characters too, so a foreign pair may carry them.
     if (
-      /^[A-Za-z][A-Za-z0-9-]*$/u.test(left) &&
-      /^[A-Za-z][A-Za-z0-9.-]*$/u.test(right) &&
+      /^[A-Za-z][A-Za-z0-9_-]*$/u.test(left) &&
+      /^[A-Za-z][A-Za-z0-9._-]*$/u.test(right) &&
       !KNOWN_FILE_EXTENSION.test(token)
     ) {
       issues.add('foreign project name')
     }
+  }
+  // A GitHub URL puts the owner/repository pair after a slash, which the token
+  // lookbehind above excludes; a foreign pair there must still be rejected.
+  for (const match of content.matchAll(
+    /https?:\/\/(?:www\.)?github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)/giu,
+  )) {
+    const owner = match[1] ?? ''
+    const repository = (match[2] ?? '').replace(/\.git$/u, '')
+    if (`${owner}/${repository}`.toLowerCase() === REPOSITORY.toLowerCase()) continue
+    issues.add('foreign project name')
   }
   // A bare root-level file name in ordinary Markdown is a reference too. Every
   // recognized name is checked against Git, whatever its extension: a

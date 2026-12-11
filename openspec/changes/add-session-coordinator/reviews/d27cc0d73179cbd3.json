@@ -1,0 +1,16 @@
+{
+  "rule": "task-review",
+  "change": "add-session-coordinator",
+  "scope": "task",
+  "taskId": "d27cc0d73179cbd3",
+  "digest": "4c578786acea626f2c89fb06388897dca12d60af4cf62e116070d4c4e2dbc147",
+  "worktreeDigest": "3e8d3317398c5193e385b1ee655c6d2981e4544c21dded581c3122fbc8b55bdb",
+  "verdict": "PASS",
+  "findings": [],
+  "target": {
+    "provider": "spawn",
+    "model": "deepseek-flash",
+    "reasoningEffort": "max"
+  },
+  "time": "2026-12-11T20:48:45.183Z"
+}

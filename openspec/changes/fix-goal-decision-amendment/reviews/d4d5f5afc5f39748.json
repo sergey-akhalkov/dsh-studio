@@ -3,14 +3,14 @@
   "change": "fix-goal-decision-amendment",
   "scope": "task",
   "taskId": "d4d5f5afc5f39748",
-  "digest": "2dbe4f3f5bcd02df2c81955a99660cd05a9f07f398207439aae5e4111fc838c2",
-  "worktreeDigest": "c316e94c4f752f863f4d40ee9581130e2b848e08080aa3444ced9709c5bb9d58",
+  "digest": "387b36c9644fe1177899696b68a38cfc2c7441802fa0ff9cf8309414de9ac4d2",
+  "worktreeDigest": "1887e92b1423220dde724652eb939d9c4d648747342a5dbf2530ec641b18d007",
   "verdict": "PASS",
   "findings": [],
   "target": {
     "provider": "spawn",
-    "model": "gpt-6.2-astra",
-    "reasoningEffort": "xhigh"
+    "model": "deepseek-flash",
+    "reasoningEffort": "max"
   },
-  "time": "2026-12-10T19:56:14.690Z"
+  "time": "2026-12-11T19:56:43.776Z"
 }

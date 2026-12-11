@@ -1,0 +1,16 @@
+{
+  "rule": "task-review",
+  "change": "enable-agent-teamwork-default",
+  "scope": "task",
+  "taskId": "c0de5dc08bd5ee66",
+  "digest": "0fb76be54d9abbeb9018f4092c1f2b5b6b2e33ad4474cdf9972352789fba8cd1",
+  "worktreeDigest": "a3979475fb0d732458e7291ab7f8b9ba9272c8c27ab7829723e6fcfebc14219a",
+  "verdict": "PASS",
+  "findings": [],
+  "target": {
+    "provider": "spawn",
+    "model": "deepseek-flash",
+    "reasoningEffort": "max"
+  },
+  "time": "2026-12-11T20:33:07.045Z"
+}

@@ -1,0 +1,16 @@
+{
+  "rule": "task-review",
+  "change": "fix-goal-decision-amendment",
+  "scope": "task",
+  "taskId": "13d1a0c7a24af33a",
+  "digest": "387b36c9644fe1177899696b68a38cfc2c7441802fa0ff9cf8309414de9ac4d2",
+  "worktreeDigest": "1887e92b1423220dde724652eb939d9c4d648747342a5dbf2530ec641b18d007",
+  "verdict": "PASS",
+  "findings": [],
+  "target": {
+    "provider": "spawn",
+    "model": "deepseek-flash",
+    "reasoningEffort": "max"
+  },
+  "time": "2026-12-11T19:56:43.776Z"
+}

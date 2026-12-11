@@ -415,6 +415,11 @@ describe('session-retro sanitizer', () => {
     expect(
       sanitizePublic('Use `input/output` and `sergey-akhalkov/dsh-studio`.', { tracked }),
     ).toEqual([])
+    expect(
+      sanitizePublic('See https://github.com/sergey-akhalkov/dsh-studio for the pattern.', {
+        tracked,
+      }),
+    ).toEqual([])
   })
 
   it('reports every prohibited data class without echoing its value', () => {
@@ -472,6 +477,14 @@ describe('session-retro sanitizer', () => {
       },
       { content: 'See retro-notes.md for the details.', rule: 'untracked path reference' },
       { content: 'Compare other-org/foreign-repo for the pattern.', rule: 'foreign project name' },
+      {
+        content: 'Compare other-org/private_repo for the pattern.',
+        rule: 'foreign project name',
+      },
+      {
+        content: 'See https://github.com/other-org/foreign-repo for the pattern.',
+        rule: 'foreign project name',
+      },
       { content: '   ', rule: 'empty content' },
     ]
     for (const entry of cases) {
@@ -799,6 +812,28 @@ describe('session-retro publication', () => {
     expect(fake.mutations()).toEqual([])
     expect(existsSync(planFile)).toBe(true)
     expect(JSON.parse(await readFile(progressFile(root), 'utf8')).pending).toBeDefined()
+  })
+
+  it('rejects a foreign project name in either form before any write', async () => {
+    for (const foreign of [
+      'Compare other-org/private_repo for the pattern.',
+      'See https://github.com/other-org/foreign-repo for the pattern.',
+    ]) {
+      const root = await tempRepo()
+      const fake = new FakeGitHub()
+      const base = safeCandidate('idea-foreign-1', 1)
+      const planFile = await writePlan(
+        root,
+        planFor(firstWindow(), [
+          { ...base, body: `${base.body ?? ''}\n\n## Evidence\n\n${foreign}` },
+        ]),
+      )
+      const { error } = runPublish(fake, root, planFile)
+      expect(error?.message).toContain('foreign project name')
+      expect(error?.message).not.toContain('other-org')
+      expect(fake.mutations()).toEqual([])
+      expect(existsSync(planFile)).toBe(true)
+    }
   })
 
   it('blocks contaminated title, body, and comment variants before the write endpoint', async () => {
