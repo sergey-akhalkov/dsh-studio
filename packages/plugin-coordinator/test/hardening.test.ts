@@ -218,7 +218,7 @@ describe('escalation write ordering', () => {
     expect(harness.board.topic(retried.topicId ?? '')?.status).toBe('open')
   })
 
-  it('records the manager handover before publishing the topic and recovers the retry', async () => {
+  it('publishes the topic before the manager handover and completes it on recovery', async () => {
     const harness = await createHarness()
     const a = harness.root('root-a')
     harness.root('root-b')
@@ -226,19 +226,27 @@ describe('escalation write ordering', () => {
     const managerId = first.coordinator ?? ''
     harness.root('root-c')
 
-    // The next handoff is interrupted before its topic exists.
+    // The next handoff is interrupted after its topic exists: the topic is the
+    // recoverable record, so no generation member or claim exists without it.
     harness.storage.failPutOnce('managers')
     await expect(harness.escalate(a, 'Who reviews the parser?')).rejects.toThrow('interrupted')
-    expect(harness.board.topics()).toHaveLength(1)
+    const pending = harness.board
+      .topics(WORKSPACE)
+      .find((entry) => entry.status === 'open' && entry.question === 'Who reviews the parser?')
+    if (pending === undefined) throw new Error('the escalation record was not durable')
     expect(harness.board.managerOf(managerId)?.roots).not.toContain('root-c')
+    expect(
+      harness.board.messagesFor(pending.id).filter((message) => message.kind === 'question'),
+    ).toHaveLength(0)
 
-    const retried = await harness.escalate(a, 'Who reviews the parser?')
-    expect(retried.coordinator).toBe(managerId)
-    expect([...(harness.board.managerOf(managerId)?.roots ?? [])].sort()).toEqual([
-      'root-a',
-      'root-b',
-      'root-c',
-    ])
-    expect(harness.board.topics()).toHaveLength(2)
+    // The timer completes the same topic from its durable record.
+    await harness.coordinator.evaluate()
+    expect(harness.board.managerOf(managerId)?.roots).toEqual(
+      expect.arrayContaining(['root-a', 'root-b', 'root-c']),
+    )
+    expect(
+      harness.board.messagesFor(pending.id).filter((message) => message.kind === 'question'),
+    ).toHaveLength(1)
+    expect(harness.board.topic(pending.id)?.status).toBe('open')
   })
 })

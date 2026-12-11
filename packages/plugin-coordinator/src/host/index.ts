@@ -3,6 +3,7 @@ import {
   type Board,
   Board as BoardClass,
   DEFAULT_HOST_ID,
+  legacyProfileHostId,
   profileHostId,
   type StorageServiceLike,
 } from './board.js'
@@ -113,6 +114,8 @@ export interface CoordinatorHostOptions extends CoordinatorHostServices {
   readonly now: () => number
   /** Stable Host profile identity; omitted uses the default identity. */
   readonly hostId?: string
+  /** The identity the earlier build derived from `DSH_PROFILE`, for board migration. */
+  readonly legacyHostId?: string
   readonly log?: (message: string) => void
 }
 
@@ -130,7 +133,9 @@ export interface CoordinatorHost {
 export async function openCoordinatorHost(
   options: CoordinatorHostOptions,
 ): Promise<CoordinatorHost> {
-  const board = await BoardClass.open(options.storageDomain, options.hostId ?? DEFAULT_HOST_ID)
+  const hostId = options.hostId ?? DEFAULT_HOST_ID
+  const legacyHostId = options.legacyHostId ?? hostId
+  const board = await BoardClass.open(options.storageDomain, hostId, legacyHostId)
   const coordinator = new CoordinatorLifecycle({
     board,
     config: options.config,
@@ -355,6 +360,8 @@ export async function apply(rawCtx: Context, config?: unknown): Promise<void> {
   const resolved: CoordinatorConfig = resolveConfig(config)
   // The launcher's profile names this Host: two profiles sharing one storage
   // home must not see each other's board, and DSH_PROFILE is not authoritative.
+  // That variable is still the exact identity the earlier build used, so it
+  // identifies a board that build left without an owner marker.
   const profile = ctx.get('profileContext') as { readonly name?: unknown } | undefined
   const { tools, ...hostServicesOnly } = services
   let host: CoordinatorHost
@@ -364,6 +371,7 @@ export async function apply(rawCtx: Context, config?: unknown): Promise<void> {
       config: resolved,
       now: () => Date.now(),
       hostId: profileHostId(profile),
+      legacyHostId: legacyProfileHostId(process.env),
       log: (message) => ctx.logger?.warn?.(message),
     })
   } catch (error) {

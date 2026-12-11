@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto'
+
 /**
  * The durable workspace board: manager generations, topics, decisions, and
  * claims live in one Host storage domain, so a successor and a restarted Host
@@ -49,24 +51,66 @@ export function profileHostId(profile: { readonly name?: unknown } | undefined):
   return name === '' ? DEFAULT_HOST_ID : name
 }
 
-/**
- * One Host profile's domain: distinct Hosts sharing a Harness home never see
- * each other's managers, while the same Host profile recovers its board after
- * a restart.
- */
-export function boardDomainName(hostId: string): string {
-  const safe = hostId
+/** The readable part of a domain name, as the earlier build normalized the identity. */
+function readableHostId(hostId: string): string {
+  return hostId
     .toLowerCase()
     .replace(/[^a-z0-9_-]+/g, '-')
     .replace(/^-+|-+$/g, '')
     .slice(0, 64)
+}
+
+/** A short digest of the exact profile name; the readable part is never unique. */
+function hostDigest(hostId: string): string {
+  return createHash('sha256').update(hostId).digest('hex').slice(0, 12)
+}
+
+/**
+ * One Host profile's domain: distinct Hosts sharing a Harness home never see
+ * each other's managers, while the same Host profile recovers its board after
+ * a restart. The exact profile name is part of the identity, so profiles whose
+ * readable names coincide (`qa.web` and `qa-web`) never share a domain.
+ */
+export function boardDomainName(hostId: string): string {
+  if (hostId === '') return BOARD_DOMAIN_NAME
+  const safe = readableHostId(hostId)
+  const digest = hostDigest(hostId)
+  return safe === '' ? `${BOARD_DOMAIN_NAME}-${digest}` : `${BOARD_DOMAIN_NAME}-${safe}-${digest}`
+}
+
+/**
+ * The domain an earlier build wrote for one identity: it used the readable
+ * name alone, so two profile names could collide there. Kept for migration,
+ * never for a new board.
+ */
+export function legacyBoardDomainName(hostId: string): string {
+  const safe = readableHostId(hostId)
   return safe === '' ? BOARD_DOMAIN_NAME : `${BOARD_DOMAIN_NAME}-${safe}`
 }
 
-/** The named domains a previous build may have left for one Host profile. */
-function predecessorDomains(hostId: string): string[] {
+/**
+ * The Host identity the earlier build derived from `DSH_PROFILE`. Only a
+ * migration may trust it: it is exactly what that build used to name a domain.
+ */
+export function legacyProfileHostId(env: { readonly DSH_PROFILE?: string }): string {
+  const profile = env.DSH_PROFILE?.trim()
+  return profile === undefined || profile === '' ? DEFAULT_HOST_ID : profile
+}
+
+/**
+ * The named domains a previous build may have left for one Host profile: the
+ * pre-profile base, the earlier build's default identity, and the readable
+ * names of the current profile and of the legacy environment identity.
+ */
+function predecessorDomains(hostId: string, legacyHostId: string): string[] {
   const own = boardDomainName(hostId)
-  return [BOARD_DOMAIN_NAME, boardDomainName(DEFAULT_HOST_ID)].filter((name) => name !== own)
+  const names = [
+    BOARD_DOMAIN_NAME,
+    legacyBoardDomainName(DEFAULT_HOST_ID),
+    legacyBoardDomainName(hostId),
+    legacyBoardDomainName(legacyHostId),
+  ]
+  return names.filter((name, index) => name !== own && names.indexOf(name) === index)
 }
 
 export interface ManagerRecord {
@@ -358,11 +402,20 @@ export class Board {
 
   /**
    * Open one Host profile's domain and reconstruct the board from its records.
-   * A board left by a previous build is adopted only when its recorded owner
-   * matches this Host profile; a board without that record has unknown
-   * ownership and is left untouched. An interrupted adoption resumes here.
+   * A board left by a previous build is adopted only through one of the
+   * verifiable bindings below; a non-empty board this build did not write and
+   * cannot attribute is refused instead of claimed. An interrupted adoption
+   * resumes here.
+   *
+   * `legacyHostId` is the identity the earlier build derived from `DSH_PROFILE`
+   * (see {@link legacyProfileHostId}); it is only used to bind a board that
+   * build left without an owner marker.
    */
-  static async open(storage: StorageServiceLike, hostId: string): Promise<Board> {
+  static async open(
+    storage: StorageServiceLike,
+    hostId: string,
+    legacyHostId: string = hostId,
+  ): Promise<Board> {
     const name = boardDomainName(hostId)
     const board = await Board.#load(storage, name)
     try {
@@ -370,11 +423,19 @@ export class Board {
       // records no owner and adopts nothing, so a probe can read the source.
       if (hostId !== '') {
         const owner = board.#metaValue(OWNER_MARKER)
-        if (owner !== undefined && owner !== hostId) {
-          throw new Error(`coordinator board ${name} belongs to Host profile ${owner}`)
+        if (owner !== undefined) {
+          if (owner !== hostId) {
+            throw new Error(`coordinator board ${name} belongs to Host profile ${owner}`)
+          }
+        } else if (board.#isEmpty()) {
+          await board.#putMeta(OWNER_MARKER, hostId)
+        } else {
+          // Every board this build writes carries the marker, and earlier
+          // builds used the readable names. A non-empty board in the exact
+          // profile domain with no marker cannot be attributed to this profile.
+          throw new Error(`coordinator board ${name} has no owner marker`)
         }
-        if (owner === undefined) await board.#putMeta(OWNER_MARKER, hostId)
-        await board.#settleAdoption(storage, hostId)
+        await board.#settleAdoption(storage, hostId, legacyHostId)
       }
     } catch (error) {
       await board.#domain.close().catch(() => undefined)
@@ -444,29 +505,54 @@ export class Board {
   }
 
   /**
-   * Finish an adoption recorded by a previous start, or adopt one owned
+   * Finish an adoption recorded by a previous start, or adopt one verifiable
    * predecessor board before any topic is processed.
    */
-  async #settleAdoption(storage: StorageServiceLike, hostId: string): Promise<void> {
+  async #settleAdoption(
+    storage: StorageServiceLike,
+    hostId: string,
+    legacyHostId: string,
+  ): Promise<void> {
     const pending = this.#metaValue(ADOPTION_MARKER)
     if (pending !== undefined) {
-      await this.#adoptDomain(storage, hostId, pending, true)
+      await this.#adoptDomain(storage, hostId, legacyHostId, pending, true)
       return
     }
     if (!this.#isEmpty()) return
-    for (const name of predecessorDomains(hostId)) {
-      if (await this.#adoptDomain(storage, hostId, name, false)) return
+    for (const name of predecessorDomains(hostId, legacyHostId)) {
+      if (await this.#adoptDomain(storage, hostId, legacyHostId, name, false)) return
     }
+  }
+
+  /**
+   * Whether an owner-less predecessor board can be attributed to this profile
+   * from the identity the earlier build used: its default identity, or a
+   * profile name that is already exactly the readable domain suffix (a lossy
+   * name such as `qa.web` cannot prove which of two profiles wrote the board).
+   */
+  #bindableOwnerless(hostId: string, legacyHostId: string, name: string, source: Board): boolean {
+    if (source.#isEmpty()) return false
+    if (legacyHostId === DEFAULT_HOST_ID && name === legacyBoardDomainName(DEFAULT_HOST_ID)) {
+      return true
+    }
+    return (
+      legacyHostId === hostId &&
+      name === legacyBoardDomainName(hostId) &&
+      name === `${BOARD_DOMAIN_NAME}-${hostId}`
+    )
   }
 
   /**
    * Copy one predecessor domain and clear it only after every record is
    * present. The persisted marker makes a failed copy resumable, so a target
    * that already holds some records finishes the copy instead of skipping it.
+   * A board without an owner marker is bound first, and only when
+   * {@link #bindableOwnerless} verifies the earlier build's identity.
    */
   async #adoptDomain(
     storage: StorageServiceLike,
     hostId: string,
+    legacyHostId: string,
     name: string,
     pending: boolean,
   ): Promise<boolean> {
@@ -478,9 +564,16 @@ export class Board {
       return false
     }
     try {
-      // Records written before the owner marker existed cannot be attributed:
-      // leave the source exactly as it is rather than move another profile's board.
-      if (source.#metaValue(OWNER_MARKER) !== hostId) {
+      const owner = source.#metaValue(OWNER_MARKER)
+      if (owner === undefined) {
+        // A board the earlier build left without an owner marker is claimed
+        // only by the identity that can prove it wrote it.
+        if (!this.#bindableOwnerless(hostId, legacyHostId, name, source)) {
+          if (pending) await this.#deleteMeta(ADOPTION_MARKER)
+          return false
+        }
+        await source.#putMeta(OWNER_MARKER, hostId)
+      } else if (owner !== hostId) {
         if (pending) await this.#deleteMeta(ADOPTION_MARKER)
         return false
       }
