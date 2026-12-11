@@ -27,6 +27,19 @@ const CONFIG_PATTERN = /not registered|not configured|unknown rule|unknown trigg
 const PERMISSION_PATTERN = /permission|authori[sz]ation|not authori[sz]ed|access-policy|access denied|unauthorized|forbidden|approval/i;
 const TIMEOUT_PATTERN = /did not finish within|timed out|timeout/i;
 const START_REJECTION_PATTERN = /could not start|failed to start|start rejected|unavailable|capacity|limit reached/i;
+/** The provider cause, walking a nested `cause` chain when no explicit cause text exists. */
+function providerCause(error, message) {
+    const typed = error;
+    if (typeof typed.providerMessage === 'string')
+        return typed.providerMessage;
+    const causes = [];
+    let current = typed.cause;
+    for (let depth = 0; current !== undefined && current !== null && depth < 5; depth += 1) {
+        causes.push(current instanceof Error ? current.message : String(current));
+        current = current.cause;
+    }
+    return causes.length === 0 ? message : `${message}\n${causes.join('\n')}`;
+}
 /** Provider/result classification shared with the start path. */
 export function classifyFailure(error, phase) {
     const message = error instanceof Error ? error.message : String(error);
@@ -49,8 +62,7 @@ export function classifyFailure(error, phase) {
     if (name === 'ProviderStartError') {
         // Classify the provider cause alone: rule ids and explanatory text must not
         // turn a transient rejection into config/permission or the reverse.
-        const providerMessage = error.providerMessage;
-        const cause = typeof providerMessage === 'string' ? providerMessage : message;
+        const cause = providerCause(error, message);
         const matchesCause = (pattern) => pattern.test(cause);
         if (matchesCause(CHILD_LIMIT_PATTERN)) {
             return { failureClass: 'child-limit', transient: true, ...retryEvidence(retryAfterMs) };
@@ -62,8 +74,7 @@ export function classifyFailure(error, phase) {
         return { failureClass: 'provider-not-started', transient: true, ...retryEvidence(retryAfterMs) };
     }
     if (name === 'ProviderResultError') {
-        const providerMessage = error.providerMessage;
-        const cause = typeof providerMessage === 'string' ? providerMessage : message;
+        const cause = providerCause(error, message);
         const matchesCause = (pattern) => pattern.test(cause);
         if (matchesCause(PERMISSION_PATTERN))
             return { failureClass: 'permission', transient: false };
