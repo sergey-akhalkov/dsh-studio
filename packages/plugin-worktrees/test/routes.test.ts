@@ -4828,12 +4828,14 @@ describe('cached inventory and focused reads', { timeout: 240_000 }, () => {
       }
       expect(sizes.sizes.some((entry) => samePathList([entry.path], nested))).toBe(false)
       expect(opensOf(nested)).toBe(0)
-      // The display snapshot still carries the old row; the prunable record from
-      // the identity check must hide it in the very first list response, before
-      // any background refresh could drop it.
-      armed = false
+      // The display snapshot still carries the old row; the prunable record must
+      // hide it in the very first list response, before any background refresh
+      // could drop it. The record may be laid down by the size request's own
+      // identity check or by this first list's check, so the arming stays on
+      // until the first response has been asserted.
       const listed = await list({ workspace: id as string })
       expect(listed.worktrees.some((row) => samePathList([row.path], nested))).toBe(false)
+      armed = false
     } finally {
       host.dispose()
     }
