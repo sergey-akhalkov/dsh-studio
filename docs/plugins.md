@@ -526,14 +526,20 @@ never authorizes a destructive action: approval stays with the acting Session's 
 path, and the outcome notice says so.
 
 **Fallback.** At 30 minutes unanswered, or as soon as the manager is unavailable (it cannot resume) or
-a coordinator turn fails, the plugin settles the topic itself without waiting for the user. The
+a coordinator turn fails, the plugin settles the topic itself without waiting for the user. A first
+escalation whose coordinator cannot be created still records the question and settles it unavailable,
+so the asker learns the outcome instead of losing it; a storage write error is not manager
+unavailability and fails the call instead. The
 current holder keeps the resource or the resource stays unassigned on a tie, write scope cannot
 expand, the reason is recorded once, and the affected roots receive the same notice the coordinator
 would have sent; a late answer is refused. An unanswered topic uses its original opening time, so a
 Host restart applies an already-due deadline. The board lives in a per-Host storage domain
 (`dsh-studio-coordinator-<profile>`, stable across that Host's restarts) with manager, topic,
 message, decision, and claim records; a restart reconstructs it before the first selection or
-deadline evaluation, and a Host with another profile sharing the same Harness home never sees it.
+deadline evaluation, and a Host with another profile sharing the same Harness home never sees it. A
+board left by a previous build is adopted only when it records this profile as its owner; without
+that record its ownership is unknown, so no profile moves or clears it, and an interrupted adoption
+is finished from its persisted marker before any topic is processed.
 
 **Sidebar mark.** An idle current coordinator's row shows one 14 px users-outline icon in the shell's
 existing 16 px leading cell, in `var(--dsw-alias-label-tertiary)`, with the accessible name and tooltip

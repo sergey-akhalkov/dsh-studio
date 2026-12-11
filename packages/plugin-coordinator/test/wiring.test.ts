@@ -211,7 +211,11 @@ describe('coordinator Host wiring', () => {
     expect(webManager).not.toBe(desktopManager)
     expect(storage.units.has('dsh-studio-coordinator-desktop')).toBe(true)
     expect(storage.units.has('dsh-studio-coordinator-web')).toBe(true)
-    expect(storage.units.has('dsh-studio-coordinator-default')).toBe(false)
+    // The legacy candidates may be opened as empty sources, but neither profile
+    // stores a manager in the default-identity board.
+    expect(
+      storage.units.get('dsh-studio-coordinator-default')?.tables.get('managers')?.size ?? 0,
+    ).toBe(0)
     // Neither profile counts the other profile's coordinator as its own.
     expect(await coordinatorsOf(web, [desktopManager, webManager])).toEqual([webManager])
     expect(await coordinatorsOf(desktop, [desktopManager, webManager])).toEqual([desktopManager])

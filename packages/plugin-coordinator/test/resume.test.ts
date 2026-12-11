@@ -96,13 +96,13 @@ describe('user constraint in the coordinator chat', () => {
     if (manager === undefined) throw new Error('the coordinator agent is not live')
 
     // The user types a constraint into the coordinator's own chat: it arrives as
-    // an ordinary user message, not as a coordinator notice or a question reply.
+    // an ordinary user-sourced message, not as a coordinator notice or a reply.
     const constraint = 'Assign the parser to root-a; it owns that module.'
     manager.user(constraint)
     // The constraint and the plugin's topic notice both enter the coordinator's
-    // next turn; only the notice carries the coordinator source.
+    // next-turn input; only the notice carries the coordinator source.
     const input = manager.takeTurnInput()
-    const userMessages = input.filter((message) => message.source === undefined)
+    const userMessages = input.filter((message) => message.source?.kind === 'user')
     expect(userMessages.map((message) => textOf(message))).toEqual([constraint])
     const notices = input.filter((message) => message.source?.kind === 'coordinator')
     expect(notices.length).toBeGreaterThan(0)

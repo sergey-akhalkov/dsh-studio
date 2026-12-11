@@ -24,8 +24,8 @@ const TEXT_MAX_CHARS = 4000
 /** The Agent members notice delivery needs. */
 export interface NoticeAgent {
   readonly status: 'idle' | 'running'
-  followup(message: UserMessage): void
-  inject(message: UserMessage): void
+  followup(message: UserMessage): unknown
+  inject(message: UserMessage): unknown
 }
 
 /** Bound one string without splitting a multi-byte code point. */
@@ -34,9 +34,9 @@ export function boundText(text: string, max: number): string {
 }
 
 /** Build one frozen, bounded coordination notice with the custom source. */
-export function coordinatorNotice(text: string, summary: string): UserMessage {
+export function coordinatorNotice(text: string, summary: string, id?: string): UserMessage {
   return Object.freeze({
-    id: randomUUID() as unknown as MessageId,
+    id: (id ?? randomUUID()) as unknown as MessageId,
     role: 'user',
     content: Object.freeze([{ type: 'text' as const, text: boundText(text, TEXT_MAX_CHARS) }]),
     source: Object.freeze({
@@ -47,16 +47,28 @@ export function coordinatorNotice(text: string, summary: string): UserMessage {
   }) as UserMessage
 }
 
+/** Stable notice identity for one durable per-recipient delivery. */
+export function deliveryNoticeId(topicId: string, sessionId: string): string {
+  return `coordinator-outcome:${topicId}:${sessionId}`
+}
+
 /**
  * Deliver one coordination notice: a working agent receives injected context,
- * an idle agent one follow-up turn. A disposed agent fails open.
+ * an idle agent one follow-up turn. Returns whether the agent accepted the
+ * message; a rejected or throwing send stays pending for a later retry.
  */
-export function deliverNotice(agent: NoticeAgent, text: string, summary: string): void {
-  const message = coordinatorNotice(text, summary)
+export async function deliverNotice(
+  agent: NoticeAgent,
+  text: string,
+  summary: string,
+  id?: string,
+): Promise<boolean> {
+  const message = coordinatorNotice(text, summary, id)
   try {
-    if (agent.status === 'running') agent.inject(message)
-    else agent.followup(message)
+    if (agent.status === 'running') await agent.inject(message)
+    else await agent.followup(message)
+    return true
   } catch {
-    // A disposed agent simply receives no notice.
+    return false
   }
 }

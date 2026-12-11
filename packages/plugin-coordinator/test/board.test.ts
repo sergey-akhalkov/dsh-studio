@@ -35,6 +35,58 @@ const topic = {
   status: 'open' as const,
 }
 
+const decision = {
+  id: 'decision-1',
+  topicId: topic.id,
+  workspace: WORKSPACE,
+  decidedBy: 'coordinator' as const,
+  reason: 'decision' as const,
+  coordinator: manager.sessionId,
+  holder: 'root-b',
+  outcome: 'root-b holds the parser for this turn.',
+  at: START + 1000,
+}
+
+const claim = {
+  workspace: WORKSPACE,
+  resource: 'parser',
+  claims: [{ root: 'root-b', at: START }],
+  holder: 'root-b',
+  leasedAt: START + 1000,
+  state: 'held' as const,
+}
+
+const message = {
+  id: 'message-legacy',
+  topicId: topic.id,
+  workspace: WORKSPACE,
+  author: 'root-a',
+  kind: 'question' as const,
+  text: topic.question,
+  at: START,
+}
+
+const delivery = {
+  topicId: topic.id,
+  sessionId: 'root-a',
+  workspace: WORKSPACE,
+  at: START,
+  deliveredAt: START + 2000,
+}
+
+/** How many records a seeded domain still holds in one table. */
+function tableSize(storage: FakeStorageDomain, domain: string, table: string): number {
+  return storage.units.get(domain)?.tables.get(table)?.size ?? 0
+}
+
+/** One meta marker of a seeded or newly written domain. */
+function metaValue(storage: FakeStorageDomain, domain: string, key: string): string | undefined {
+  const record = storage.units.get(domain)?.tables.get('meta')?.get(key)
+  return typeof record === 'object' && record !== null
+    ? ((record as { value?: unknown }).value as string | undefined)
+    : undefined
+}
+
 describe('durable coordinator board', () => {
   it('declares one named storage domain per Host profile and its tables', () => {
     expect(BOARD_DOMAIN_NAME).toBe('dsh-studio-coordinator')
@@ -56,31 +108,30 @@ describe('durable coordinator board', () => {
     expect(claimKey('/work/repo', 'parser')).toBe(JSON.stringify(['/work/repo', 'parser']))
   })
 
-  it('adopts the pre-profile dsh-studio-coordinator board once', async () => {
+  it('adopts a legacy board only into the profile that recorded owning it', async () => {
     const storage = new FakeStorageDomain()
-    const legacy = await Board.open(storage, '')
-    await legacy.putManager(manager)
-    await legacy.putTopic(topic)
-    await legacy.putClaim({
-      workspace: WORKSPACE,
-      resource: 'parser',
-      claims: [{ root: 'root-b', at: START }],
-      holder: 'root-b',
-      leasedAt: START + 1000,
-      state: 'held',
+    storage.seed(BOARD_DOMAIN_NAME, {
+      owner: HOST,
+      managers: [manager],
+      topics: [topic],
+      decisions: [decision],
+      claims: [claim],
+      messages: [message],
+      deliveries: [delivery],
     })
-    await legacy.putMessage({
-      id: 'message-legacy',
-      topicId: topic.id,
-      workspace: WORKSPACE,
-      author: 'root-a',
-      kind: 'question',
-      text: topic.question,
-      at: START,
-    })
-    await legacy.close()
 
-    const desktop = await Board.open(storage, 'desktop')
+    // The first profile to start has no claim on a board it did not write, so it
+    // neither copies nor clears it.
+    const web = await Board.open(storage, 'web')
+    expect(web.managers()).toHaveLength(0)
+    expect(web.topics()).toHaveLength(0)
+    await web.close()
+    expect(tableSize(storage, BOARD_DOMAIN_NAME, 'managers')).toBe(1)
+    expect(tableSize(storage, BOARD_DOMAIN_NAME, 'topics')).toBe(1)
+    expect(tableSize(storage, BOARD_DOMAIN_NAME, 'claims')).toBe(1)
+
+    // The owning profile adopts the whole board and retires the source.
+    const desktop = await Board.open(storage, HOST)
     expect(desktop.currentManager(WORKSPACE)).toEqual(manager)
     expect(desktop.topic(topic.id)).toEqual(topic)
     expect(desktop.claim(WORKSPACE, 'parser')).toMatchObject({
@@ -89,18 +140,88 @@ describe('durable coordinator board', () => {
       state: 'held',
     })
     expect(desktop.messagesFor(topic.id)).toHaveLength(1)
+    expect(desktop.delivery(topic.id, 'root-a')).toMatchObject({ deliveredAt: START + 2000 })
     await desktop.close()
+    for (const table of Board.tables) {
+      expect(tableSize(storage, BOARD_DOMAIN_NAME, table)).toBe(0)
+    }
+  })
 
-    // A second profile sharing the storage never adopts the same legacy board.
+  it('leaves a legacy board without a recorded owner untouched', async () => {
+    const storage = new FakeStorageDomain()
+    // A board written before the owner marker existed, exactly as the probe
+    // leaves it on disk.
+    const legacy = await Board.open(storage, '')
+    await legacy.putManager(manager)
+    await legacy.putTopic(topic)
+    await legacy.putClaim(claim)
+    await legacy.close()
+
+    // Records written before the owner marker existed cannot be attributed: no
+    // profile may take them, whichever starts first.
+    for (const host of ['desktop', 'web']) {
+      const board = await Board.open(storage, host)
+      expect(board.managers()).toHaveLength(0)
+      expect(board.topics()).toHaveLength(0)
+      await board.close()
+    }
+    expect(tableSize(storage, BOARD_DOMAIN_NAME, 'managers')).toBe(1)
+    expect(tableSize(storage, BOARD_DOMAIN_NAME, 'topics')).toBe(1)
+    expect(tableSize(storage, BOARD_DOMAIN_NAME, 'claims')).toBe(1)
+  })
+
+  it("adopts the previous build's default-identity board for its owner", async () => {
+    const storage = new FakeStorageDomain()
+    storage.seed(boardDomainName('default'), {
+      owner: HOST,
+      managers: [manager],
+      topics: [topic],
+      claims: [claim],
+    })
+
     const web = await Board.open(storage, 'web')
     expect(web.managers()).toHaveLength(0)
-    expect(web.topics()).toHaveLength(0)
     await web.close()
+    expect(tableSize(storage, boardDomainName('default'), 'topics')).toBe(1)
 
-    const reopened = await Board.open(storage, 'desktop')
+    const desktop = await Board.open(storage, HOST)
+    expect(desktop.currentManager(WORKSPACE)).toEqual(manager)
+    expect(desktop.claim(WORKSPACE, 'parser')).toMatchObject({ holder: 'root-b' })
+    await desktop.close()
+    expect(tableSize(storage, boardDomainName('default'), 'topics')).toBe(0)
+  })
+
+  it('finishes an interrupted legacy adoption without losing a lease', async () => {
+    const storage = new FakeStorageDomain()
+    storage.seed(BOARD_DOMAIN_NAME, {
+      owner: HOST,
+      managers: [manager],
+      topics: [topic],
+      claims: [claim],
+      messages: [message],
+    })
+
+    // The first start is interrupted after the topic arrived but before the claim.
+    storage.failPutOnce('claims')
+    await expect(Board.open(storage, HOST)).rejects.toThrow('interrupted')
+    // The target records the unfinished adoption and the source stays intact,
+    // so the next start finishes the copy instead of skipping it for being non-empty.
+    expect(metaValue(storage, boardDomainName(HOST), 'adoption')).toBe(BOARD_DOMAIN_NAME)
+    expect(tableSize(storage, BOARD_DOMAIN_NAME, 'claims')).toBe(1)
+
+    const reopened = await Board.open(storage, HOST)
     expect(reopened.currentManager(WORKSPACE)).toEqual(manager)
-    expect(reopened.topic(topic.id)).toEqual(topic)
+    expect(reopened.claim(WORKSPACE, 'parser')).toMatchObject({
+      holder: 'root-b',
+      leasedAt: START + 1000,
+      state: 'held',
+    })
+    expect(reopened.messagesFor(topic.id)).toHaveLength(1)
     await reopened.close()
+    expect(metaValue(storage, boardDomainName(HOST), 'adoption')).toBeUndefined()
+    for (const table of Board.tables) {
+      expect(tableSize(storage, BOARD_DOMAIN_NAME, table)).toBe(0)
+    }
   })
 
   it('reconstructs managers, topics, decisions, and leases with fresh Host state', async () => {
