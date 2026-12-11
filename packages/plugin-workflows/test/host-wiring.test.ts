@@ -14528,19 +14528,13 @@ describe('engine-owned gates', () => {
     await rm(recordPath, { recursive: true, force: true })
     await writeFile(recordPath, record, 'utf8')
     expect((await complete()).nextCalled).toBe(true)
-    await rename(
-      join(workspace, 'openspec', 'changes'),
-      join(workspace, 'openspec', 'changes.bak'),
-    )
+    await rename(join(workspace, 'openspec', 'changes'), join(workspace, 'openspec', 'changes.bak'))
     await writeFile(join(workspace, 'openspec', 'changes'), 'not a directory', 'utf8')
     const unreadableChanges = await complete()
     expect(unreadableChanges.nextCalled).toBe(false)
     expect(unreadableChanges.decision?.reason).toContain('involvement could not be read')
     await rm(join(workspace, 'openspec', 'changes'), { force: true })
-    await rename(
-      join(workspace, 'openspec', 'changes.bak'),
-      join(workspace, 'openspec', 'changes'),
-    )
+    await rename(join(workspace, 'openspec', 'changes.bak'), join(workspace, 'openspec', 'changes'))
     expect((await complete()).nextCalled).toBe(true)
   })
 })

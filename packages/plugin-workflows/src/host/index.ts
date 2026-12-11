@@ -9705,9 +9705,9 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
           workspace,
           definitions,
           involved: async () => {
-      const snapshot = await involvedChangesOf(workspace, sessionId, turns.get(sessionId))
-      return snapshot.complete ? snapshot.changes : undefined
-    },
+            const snapshot = await involvedChangesOf(workspace, sessionId, turns.get(sessionId))
+            return snapshot.complete ? snapshot.changes : undefined
+          },
           exec: {
             name: exec.name,
             ...(exec.arguments === undefined ? {} : { arguments: exec.arguments }),
@@ -9964,9 +9964,7 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
     session: string,
     turn: number | undefined,
   ): Promise<InvolvementSnapshot> => {
-    const tracked = new Set<string>(
-      involvedChangesBySession.get(`${workspace}\0${session}`) ?? [],
-    )
+    const tracked = new Set<string>(involvedChangesBySession.get(`${workspace}\0${session}`) ?? [])
     for (const change of attributedChangeNames(
       workspace,
       sessionToolCalls.get(session) ?? [],

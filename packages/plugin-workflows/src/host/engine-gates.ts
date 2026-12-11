@@ -95,9 +95,7 @@ async function noteDigest(input: GateEvidence): Promise<string | undefined> {
 }
 
 /** The active change names; undefined when the directory exists but cannot be read. */
-export async function activeChangeNamesResult(
-  workspace: string,
-): Promise<Set<string> | undefined> {
+export async function activeChangeNamesResult(workspace: string): Promise<Set<string> | undefined> {
   let names: string[]
   try {
     names = await readdir(join(workspace, 'openspec', 'changes'))
@@ -1410,9 +1408,7 @@ export async function goalCompletionRefusal(input: GoalGuardInput): Promise<stri
   if (involved === undefined) {
     return 'goal completion refused: the session involvement could not be read; retry the call. The goal stays active.'
   }
-  const names = [...involved]
-    .filter((name) => CHANGE_NAME.test(name) && name !== 'archive')
-    .sort()
+  const names = [...involved].filter((name) => CHANGE_NAME.test(name) && name !== 'archive').sort()
   const gaps: string[] = []
   for (const name of names) {
     let markdown: string
