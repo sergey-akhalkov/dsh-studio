@@ -107,9 +107,9 @@ describe('setup lazy MCP configuration', () => {
     const patch = readFileSync(join(repoRoot, 'packages', 'setup', 'cordis.patch.yml'), 'utf8')
     for (const { guidanceRowId } of FIXTURES) expect(patch).toContain(guidanceRowId)
     expect(patch).not.toContain('@deepseek-ai/dsh-mcp-client')
-    // The telegram bridge is the only remaining disabled row in this release.
+    // The telegram bridge and the opt-in session-retro row are the disabled rows.
     expect(patch).not.toContain('- id: dsh-studio-verification-gate')
-    expect(patch.match(/disabled:/g)?.length).toBe(1)
+    expect(patch.match(/disabled:/g)?.length).toBe(2)
     expect(patch).toContain('serverName: nuphus-mcp')
     expect(patch).toContain('serverName: serena')
   })
