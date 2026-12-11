@@ -1,0 +1,16 @@
+{
+  "rule": "task-review",
+  "change": "add-session-retro",
+  "scope": "task",
+  "taskId": "5e3b3c75763bf766",
+  "digest": "7bdcfee53af48b67617175b1d67d4b545742ecce5122de87086c87bc49a68de9",
+  "worktreeDigest": "3972f2f1fc905583a78f068fa8989e8995d99dd2b14ecb1631f19a4af8400c0f",
+  "verdict": "PASS",
+  "findings": [],
+  "target": {
+    "provider": "spawn",
+    "model": "gpt-6.2-astra",
+    "reasoningEffort": "xhigh"
+  },
+  "time": "2026-12-11T08:28:36.493Z"
+}
