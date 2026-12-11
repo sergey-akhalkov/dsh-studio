@@ -691,6 +691,7 @@ async function collectRecordFacts(
   until: number,
   gaps: string[],
   sessionRefs: ReadonlyMap<string, string>,
+  firstProcessed: ReadonlySet<string>,
   freshTurns: ReadonlyMap<string, ReadonlySet<number>>,
 ): Promise<RecordFacts> {
   const recordsRoot = repoPath(repoRoot, '.dsh', 'workflows', 'records')
@@ -746,18 +747,24 @@ async function collectRecordFacts(
     if (state === 'stale') continue
     if (state === 'undated') {
       reviewsUndated += 1
-      // A record without a time can belong to this window when the review
-      // session is one this window read; it is counted here once, and the next
-      // window no longer reads that session. Any other undated record may also
-      // belong here and cannot be proven either way, so the window is not quiet.
+      // A record without a time belongs to the window that first processed its
+      // session. A resumed session is read again, and the same review must not
+      // be counted in both windows. Any other undated record may also belong
+      // here and cannot be proven either way, so the window is not quiet.
       const session = text(record.session)
+      if (session !== undefined && sessionRefs.has(session) && !firstProcessed.has(session)) {
+        continue
+      }
       if (session === undefined || !sessionRefs.has(session)) {
         undatedMayBelong += 1
         continue
       }
     }
-    if (entry.full) freshFullReviews.push(review)
-    else if (review.verdict === 'PASS' && !approvalIdentities.has(review.identity)) {
+    // A failed attempt observed nothing, so it can never stand behind a gate
+    // approval of the same digest.
+    if (entry.full) {
+      if (review.verdict !== 'ERROR') freshFullReviews.push(review)
+    } else if (review.verdict === 'PASS' && !approvalIdentities.has(review.identity)) {
       approvalIdentities.add(review.identity)
       freshApprovals.push(review)
     }
@@ -775,14 +782,15 @@ async function collectRecordFacts(
     )
   }
   // A portable task approval is gate state, not a review observation. Each fresh
-  // approval needs a fresh full record of the same change and digest that read
-  // its task: the record's own `taskId` for a task review, or the covered
+  // approval needs the successful full record of the same change and digest that
+  // read its task: the record's own `taskId` for a task review, or the covered
   // `taskIds` of a section review. A full record for another task proves
-  // nothing about this approval's task.
+  // nothing about this approval's task, and a failed retry proves nothing at all.
   const coversApproval = (full: ParsedReview, approval: ParsedReview): boolean => {
     const taskId = approval.taskId
     return (
       taskId !== undefined &&
+      full.verdict === 'PASS' &&
       full.change === approval.change &&
       full.digest !== undefined &&
       full.digest === approval.digest &&
@@ -809,6 +817,7 @@ async function collectRecordFacts(
   >()
   let droppedExamples = 0
   let collapsedExamples = 0
+  let truncatedExamples = 0
   for (const review of fresh) {
     for (const finding of review.findings) {
       const entry = classCounts.get(finding.class) ?? {
@@ -827,21 +836,26 @@ async function collectRecordFacts(
         (finding.evidence ?? '').trim(),
         (finding.fix ?? '').trim(),
       ].join('\u0000')
+      // Bounding drops text per field, so a single example can lose the part
+      // that named the recurrence; waiting for two identical bounded examples
+      // misses that. Every cut field makes the window incomplete.
+      const title =
+        finding.title === undefined ? undefined : bound(finding.title, FINDING_EXAMPLE_CHARS)
+      const evidence =
+        finding.evidence === undefined ? undefined : bound(finding.evidence, FINDING_DETAIL_CHARS)
+      const fix = finding.fix === undefined ? undefined : bound(finding.fix, FINDING_DETAIL_CHARS)
       const example: FindingExample = {
         change: review.change,
         ...(review.phase === undefined ? {} : { phase: review.phase }),
-        ...(finding.title === undefined
-          ? {}
-          : { title: bound(finding.title, FINDING_EXAMPLE_CHARS).text }),
-        ...(finding.evidence === undefined
-          ? {}
-          : { evidence: bound(finding.evidence, FINDING_DETAIL_CHARS).text }),
-        ...(finding.fix === undefined
-          ? {}
-          : { fix: bound(finding.fix, FINDING_DETAIL_CHARS).text }),
+        ...(title === undefined ? {} : { title: title.text }),
+        ...(evidence === undefined ? {} : { evidence: evidence.text }),
+        ...(fix === undefined ? {} : { fix: fix.text }),
       }
       if (!entry.seen.has(identity)) {
         entry.seen.add(identity)
+        if (title?.truncated === true || evidence?.truncated === true || fix?.truncated === true) {
+          truncatedExamples += 1
+        }
         // Two distinct findings that bound to the same visible example cannot
         // be told apart in the digest, so a possible repeat stays unproven.
         const projected = JSON.stringify([
@@ -870,6 +884,11 @@ async function collectRecordFacts(
   if (collapsedExamples > 0) {
     gaps.push(
       `${String(collapsedExamples)} distinct finding example(s) became indistinguishable after bounding; the window cannot prove a quiet absence`,
+    )
+  }
+  if (truncatedExamples > 0) {
+    gaps.push(
+      `${String(truncatedExamples)} finding example(s) were truncated; the window cannot prove a quiet absence`,
     )
   }
   const findings = [...classCounts.entries()]
@@ -1247,6 +1266,8 @@ export async function collectEvidence(
   const owner: OwnerFeedback[] = []
   const toolErrors = new Map<string, number>()
   const sessionRefs = new Map<string, string>()
+  /** Sessions this window read without any earlier processed position. */
+  const firstProcessed = new Set<string>()
   const freshTurns = new Map<string, ReadonlySet<number>>()
   let unattributedToolErrors = 0
   let injected = 0
@@ -1291,6 +1312,7 @@ export async function collectEvidence(
       eligible += 1
       const sessionId = String(result.entry.record.header.id)
       sessionRefs.set(sessionId, result.ref)
+      if (options.processed?.[sessionId] === undefined) firstProcessed.add(sessionId)
       freshTurns.set(sessionId, result.reduced.freshTurns)
       for (const entry of result.reduced.owner) {
         owner.push(entry)
@@ -1330,6 +1352,7 @@ export async function collectEvidence(
     options.until,
     gaps,
     sessionRefs,
+    firstProcessed,
     freshTurns,
   )
   const unreadable = (corpusUnreadable ? 1 : 0) + eventsUnreadable + snapshotsUnreadable

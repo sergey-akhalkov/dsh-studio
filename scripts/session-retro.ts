@@ -30,12 +30,12 @@
  */
 
 import { spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import {
   closeSync,
   existsSync,
   mkdirSync,
   openSync,
-  readdirSync,
   readFileSync,
   renameSync,
   rmSync,
@@ -197,10 +197,21 @@ export function progressFile(root: string): string {
 }
 
 /**
- * The positions file names one window; the Host tool writes a fresh `positions-`
- * file per window so a later collection never overwrites an awaiting one.
+ * The one positions file a window writes. The Host tool derives the name from
+ * the same window bounds, so publication reads only this window's file and
+ * another pending window's unreadable file cannot block it. Keep the scheme in
+ * step with `positionsFile` in the plugin's Host module.
  */
-const POSITIONS_FILE = /^positions.*\.json$/u
+export function positionsFileName(window: {
+  readonly from: string | null
+  readonly to: string
+}): string {
+  const id = createHash('sha256')
+    .update(`${window.from ?? 'start'}\n${window.to}`)
+    .digest('hex')
+    .slice(0, 16)
+  return `positions-${id}.json`
+}
 
 /** One window's stored positions, with the file that carries them. */
 export interface StoredPositions {
@@ -322,77 +333,63 @@ export function windowFor(progress: Progress, now: number): PendingWindow {
 }
 
 /**
- * Read the positions the evidence tool stored for this window. A file for
- * another window is not this window's evidence and stays in place for its own
- * publication; only a file whose stored bounds match is consumed and later
- * deleted. An absent file means no sidecar was collected. Any other read error
- * stops publication before it records progress, so the plan and every positions
- * file stay usable for a retry.
+ * Read the positions the evidence tool stored for this window. The file name is
+ * derived from the window bounds, so only this window's file is read: another
+ * pending window's unreadable file never blocks this publication. An absent
+ * file means no sidecar was collected. Any other read error stops publication
+ * before it records progress, so the plan and the positions file stay usable
+ * for a retry.
  */
 export function readStoredPositions(
   root: string,
   window: PendingWindow,
   read: PositionsReader = readPositionsText,
 ): StoredPositions {
-  const directory = resolve(root, PROGRESS_DIRECTORY)
-  let names: string[]
+  const file = resolve(root, PROGRESS_DIRECTORY, positionsFileName(window))
+  let raw: string
   try {
-    names = readdirSync(directory)
+    raw = read(file)
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return { processed: {} }
     throw new RetroError(
-      `the stored evidence positions could not be listed: ${directory} (${messageOf(error)}); clear the cause and retry, the pending window and plan are unchanged`,
+      `the stored evidence positions could not be read: ${file} (${messageOf(error)}); clear the cause and retry, the pending window and plan are unchanged`,
     )
   }
-  let stored: StoredPositions | undefined
-  for (const name of names.filter((entry) => POSITIONS_FILE.test(entry)).sort()) {
-    const file = join(directory, name)
-    let raw: string
-    try {
-      raw = read(file)
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue
-      throw new RetroError(
-        `the stored evidence positions could not be read: ${file} (${messageOf(error)}); clear the cause and retry, the pending window and plan are unchanged`,
-      )
-    }
-    let parsed: unknown
-    try {
-      parsed = JSON.parse(raw)
-    } catch {
-      throw new RetroError(
-        `the stored evidence positions are unreadable: ${file}; rerun the evidence tool for this window`,
-      )
-    }
-    if (!isRecord(parsed)) {
-      throw new RetroError(
-        `the stored evidence positions are malformed: ${file}; rerun the evidence tool for this window`,
-      )
-    }
-    // A file for another window belongs to that window's publication.
-    if (parsed.to !== window.to || (parsed.from ?? null) !== window.from) continue
-    if (!isRecord(parsed.processed)) {
-      throw new RetroError(
-        `the stored evidence positions are malformed: ${file}; rerun the evidence tool for this window`,
-      )
-    }
-    const processed: Record<string, number> = {}
-    for (const [session, seq] of Object.entries(parsed.processed)) {
-      if (typeof seq !== 'number' || !Number.isSafeInteger(seq) || seq < 0) {
-        throw new RetroError(
-          `the stored evidence positions are malformed: ${file}; rerun the evidence tool for this window`,
-        )
-      }
-      processed[session] = seq
-    }
-    if (stored !== undefined) {
-      throw new RetroError(
-        `several stored evidence position files match window ${window.id}; delete the duplicates and rerun the evidence tool`,
-      )
-    }
-    stored = { file, processed }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(raw)
+  } catch {
+    throw new RetroError(
+      `the stored evidence positions are unreadable: ${file}; rerun the evidence tool for this window`,
+    )
   }
-  return stored ?? { processed: {} }
+  if (!isRecord(parsed)) {
+    throw new RetroError(
+      `the stored evidence positions are malformed: ${file}; rerun the evidence tool for this window`,
+    )
+  }
+  // The file name is derived from the bounds, so a different bound means another
+  // writer replaced the file; never merge positions from another window.
+  if (parsed.to !== window.to || (parsed.from ?? null) !== window.from) {
+    throw new RetroError(
+      `the stored evidence positions do not match window ${window.id}; rerun the evidence tool for this window`,
+    )
+  }
+  if (!isRecord(parsed.processed)) {
+    throw new RetroError(
+      `the stored evidence positions are malformed: ${file}; rerun the evidence tool for this window`,
+    )
+  }
+  const processed: Record<string, number> = {}
+  for (const [session, seq] of Object.entries(parsed.processed)) {
+    if (typeof seq !== 'number' || !Number.isSafeInteger(seq) || seq < 0) {
+      throw new RetroError(
+        `the stored evidence positions are malformed: ${file}; rerun the evidence tool for this window`,
+      )
+    }
+    processed[session] = seq
+  }
+  return { file, processed }
 }
 
 /** One publisher at a time per checkout. */

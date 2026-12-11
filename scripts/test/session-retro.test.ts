@@ -22,6 +22,7 @@ import {
   type PendingWindow,
   type Plan,
   type Progress,
+  positionsFileName,
   progressFile,
   publishPlan,
   sanitizePublic,
@@ -1974,7 +1975,7 @@ describe('session-retro evidence positions sidecar', () => {
       recentWindows: [],
       pending: window,
     })
-    const file = positionsPath(root, 'positions-window.json')
+    const file = positionsPath(root, positionsFileName(window))
     await mkdir(dirname(file), { recursive: true })
     await writeFile(
       file,
@@ -2000,11 +2001,12 @@ describe('session-retro evidence positions sidecar', () => {
       recentWindows: [],
       pending: window,
     })
-    const other = positionsPath(root, 'positions-other.json')
+    const later = windowAfter(window, NOW + 7 * DAY)
+    const other = positionsPath(root, positionsFileName(later))
     await mkdir(dirname(other), { recursive: true })
     await writeFile(
       other,
-      `${JSON.stringify({ from: null, to: 'start..another-window', processed: { stale: 3 } })}\n`,
+      `${JSON.stringify({ from: later.from, to: later.to, processed: { stale: 3 } })}\n`,
       'utf8',
     )
     const planFile = await writePlan(root, planFor(window, []))
@@ -2025,7 +2027,7 @@ describe('session-retro evidence positions sidecar', () => {
       recentWindows: [],
       pending: window,
     })
-    const file = positionsPath(root, 'positions-busy.json')
+    const file = positionsPath(root, positionsFileName(window))
     await mkdir(dirname(file), { recursive: true })
     await writeFile(
       file,
@@ -2055,6 +2057,47 @@ describe('session-retro evidence positions sidecar', () => {
     expect(retry.error).toBeUndefined()
     expect(loadProgress(progressFile(root)).processed).toEqual({ sessionA: 7 })
     expect(existsSync(file)).toBe(false)
+  })
+
+  it("publishes window A while window B's positions file is unreadable", async () => {
+    const root = await tempRepo()
+    const fake = new FakeGitHub()
+    const windowA = firstWindow()
+    const windowB = windowAfter(windowA, NOW + 7 * DAY)
+    saveProgress(progressFile(root), {
+      version: 1,
+      processed: {},
+      quiet: {},
+      recentWindows: [],
+      pending: windowA,
+    })
+    const fileA = positionsPath(root, positionsFileName(windowA))
+    const fileB = positionsPath(root, positionsFileName(windowB))
+    await mkdir(dirname(fileA), { recursive: true })
+    await writeFile(
+      fileA,
+      `${JSON.stringify({ from: windowA.from, to: windowA.to, processed: { sessionA: 7 } })}\n`,
+      'utf8',
+    )
+    await writeFile(
+      fileB,
+      `${JSON.stringify({ from: windowB.from, to: windowB.to, processed: { sessionB: 3 } })}\n`,
+      'utf8',
+    )
+    const planFile = await writePlan(root, planFor(windowA, []))
+    const reader = (path: string): string => {
+      if (path.endsWith(positionsFileName(windowB))) {
+        throw Object.assign(new Error('EBUSY: resource busy or locked'), { code: 'EBUSY' })
+      }
+      return readFileSync(path, 'utf8')
+    }
+
+    const { error } = runPublish(fake, root, planFile, NOW, reader)
+    expect(error).toBeUndefined()
+    expect(loadProgress(progressFile(root)).processed).toEqual({ sessionA: 7 })
+    expect(loadProgress(progressFile(root)).pending).toBeUndefined()
+    expect(existsSync(fileA)).toBe(false)
+    expect(existsSync(fileB)).toBe(true)
   })
 
   it('keeps a pending window position when a later window is collected and the session resumes', async () => {
