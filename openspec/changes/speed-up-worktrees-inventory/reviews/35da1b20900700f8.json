@@ -1,0 +1,16 @@
+{
+  "rule": "task-review",
+  "change": "speed-up-worktrees-inventory",
+  "scope": "task",
+  "taskId": "35da1b20900700f8",
+  "digest": "37ee3dc02020d3bc7ed0b6775dbb4ed09243898c92968326488d725162ece619",
+  "worktreeDigest": "ff009fd20ad468729ba5f4ba1533d36dcda081d4b4b7de22cf029eacb0172e19",
+  "verdict": "PASS",
+  "findings": [],
+  "target": {
+    "provider": "spawn",
+    "model": "gpt-6.2-astra",
+    "reasoningEffort": "xhigh"
+  },
+  "time": "2026-12-10T23:54:53.932Z"
+}

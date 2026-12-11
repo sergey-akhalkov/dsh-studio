@@ -8,9 +8,9 @@ export function boundText(text, max) {
     return text.length <= max ? text : `${text.slice(0, Math.max(0, max - 1))}…`;
 }
 /** Build one frozen, bounded coordination notice with the custom source. */
-export function coordinatorNotice(text, summary) {
+export function coordinatorNotice(text, summary, id) {
     return Object.freeze({
-        id: randomUUID(),
+        id: (id ?? randomUUID()),
         role: 'user',
         content: Object.freeze([{ type: 'text', text: boundText(text, TEXT_MAX_CHARS) }]),
         source: Object.freeze({
@@ -20,19 +20,25 @@ export function coordinatorNotice(text, summary) {
         }),
     });
 }
+/** Stable notice identity for one durable per-recipient delivery. */
+export function deliveryNoticeId(topicId, sessionId) {
+    return `coordinator-outcome:${topicId}:${sessionId}`;
+}
 /**
  * Deliver one coordination notice: a working agent receives injected context,
- * an idle agent one follow-up turn. A disposed agent fails open.
+ * an idle agent one follow-up turn. Returns whether the agent accepted the
+ * message; a rejected or throwing send stays pending for a later retry.
  */
-export function deliverNotice(agent, text, summary) {
-    const message = coordinatorNotice(text, summary);
+export async function deliverNotice(agent, text, summary, id) {
+    const message = coordinatorNotice(text, summary, id);
     try {
         if (agent.status === 'running')
-            agent.inject(message);
+            await agent.inject(message);
         else
-            agent.followup(message);
+            await agent.followup(message);
+        return true;
     }
     catch {
-        // A disposed agent simply receives no notice.
+        return false;
     }
 }

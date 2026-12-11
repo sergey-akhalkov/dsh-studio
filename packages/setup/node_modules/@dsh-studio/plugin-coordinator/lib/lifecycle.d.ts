@@ -1,5 +1,5 @@
 import type { UserMessage } from '@deepseek-ai/dsh-llm';
-import type { Board } from './board.js';
+import { type Board } from './board.js';
 import type { CoordinatorConfig } from './config.js';
 import { type CoordinatorScope } from './scope.js';
 /**
@@ -22,8 +22,8 @@ export interface HostAgentLike {
     readonly status: 'idle' | 'running';
     /** The Agent's own scope, when the Host exposes it to a resumed Session. */
     readonly ctx?: CoordinatorScope;
-    followup(message: UserMessage): void;
-    inject(message: UserMessage): void;
+    followup(message: UserMessage): unknown;
+    inject(message: UserMessage): unknown;
 }
 /** The agents service the coordinator needs. */
 export interface AgentServiceLike {

@@ -14,15 +14,18 @@ declare module '@deepseek-ai/dsh-llm' {
 /** The Agent members notice delivery needs. */
 export interface NoticeAgent {
     readonly status: 'idle' | 'running';
-    followup(message: UserMessage): void;
-    inject(message: UserMessage): void;
+    followup(message: UserMessage): unknown;
+    inject(message: UserMessage): unknown;
 }
 /** Bound one string without splitting a multi-byte code point. */
 export declare function boundText(text: string, max: number): string;
 /** Build one frozen, bounded coordination notice with the custom source. */
-export declare function coordinatorNotice(text: string, summary: string): UserMessage;
+export declare function coordinatorNotice(text: string, summary: string, id?: string): UserMessage;
+/** Stable notice identity for one durable per-recipient delivery. */
+export declare function deliveryNoticeId(topicId: string, sessionId: string): string;
 /**
  * Deliver one coordination notice: a working agent receives injected context,
- * an idle agent one follow-up turn. A disposed agent fails open.
+ * an idle agent one follow-up turn. Returns whether the agent accepted the
+ * message; a rejected or throwing send stays pending for a later retry.
  */
-export declare function deliverNotice(agent: NoticeAgent, text: string, summary: string): void;
+export declare function deliverNotice(agent: NoticeAgent, text: string, summary: string, id?: string): Promise<boolean>;

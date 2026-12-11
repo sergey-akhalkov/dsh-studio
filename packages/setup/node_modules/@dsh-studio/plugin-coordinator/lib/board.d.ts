@@ -98,6 +98,11 @@ export interface ClaimRecord {
     leasedAt?: number;
     state: 'held' | 'unassigned';
 }
+/** One board-domain marker: the owning Host profile, or an unfinished adoption. */
+export interface MetaRecord {
+    key: string;
+    value: string;
+}
 /** One recipient's not-yet-delivered outcome; `deliveredAt` marks a completed send. */
 export interface DeliveryRecord {
     topicId: string;
@@ -121,6 +126,7 @@ declare function parseTopic(value: unknown): TopicRecord;
 declare function parseDecision(value: unknown): DecisionRecord;
 declare function parseClaim(value: unknown): ClaimRecord;
 declare function parseMessage(value: unknown): MessageRecord;
+declare function parseMeta(value: unknown): MetaRecord;
 declare function parseDelivery(value: unknown): DeliveryRecord;
 /** Key one pending delivery by its topic and recipient without ambiguity. */
 export declare function deliveryKey(topicId: string, sessionId: string): string;
@@ -159,6 +165,11 @@ export declare const BOARD_SPEC: {
                 readonly parse: typeof parseDelivery;
             };
         };
+        readonly meta: {
+            readonly valueSchema: {
+                readonly parse: typeof parseMeta;
+            };
+        };
     };
 };
 /** Key one claim by its workspace and resource without ambiguity. */
@@ -167,7 +178,12 @@ export declare function claimKey(workspace: string, resource: string): string;
 export declare class Board {
     #private;
     private constructor();
-    /** Open one Host profile's domain and reconstruct the board from its records. */
+    /**
+     * Open one Host profile's domain and reconstruct the board from its records.
+     * A board left by a previous build is adopted only when its recorded owner
+     * matches this Host profile; a board without that record has unknown
+     * ownership and is left untouched. An interrupted adoption resumes here.
+     */
     static open(storage: StorageServiceLike, hostId: string): Promise<Board>;
     /** The declared table names, in domain order. */
     static get tables(): readonly string[];

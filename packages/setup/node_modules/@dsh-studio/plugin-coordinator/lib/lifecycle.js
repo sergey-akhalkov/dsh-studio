@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { basename } from 'node:path';
-import { deliverNotice } from './notices.js';
+import { deliveryKey, } from './board.js';
+import { deliverNotice, deliveryNoticeId } from './notices.js';
 import { installCoordinatorScope } from './scope.js';
 import { coordinatorTitle } from './session-lookup.js';
 /** Every published outcome carries the authority boundary with it. */
@@ -34,6 +35,12 @@ export function workspaceLabel(workspace) {
     const label = basename(workspace);
     return label === '' ? workspace : label;
 }
+/**
+ * A coordinator could not be created or resumed. Only this failure means the
+ * manager is unavailable; a storage write error keeps its own meaning.
+ */
+class ManagerUnavailableError extends Error {
+}
 export class Coordinator {
     #deps;
     #locks = new Map();
@@ -51,11 +58,18 @@ export class Coordinator {
             return false;
         return this.#deps.board.managerOf(sessionId)?.status === 'current';
     }
-    /** Serialize manager selection and rotation per workspace. */
-    #withLock(workspace, task) {
-        const previous = this.#locks.get(workspace) ?? Promise.resolve();
+    /** Serialize one operation per key: a workspace, or one topic+recipient delivery. */
+    #withLock(key, task) {
+        const previous = this.#locks.get(key) ?? Promise.resolve();
         const next = previous.then(task, task);
-        this.#locks.set(workspace, next.then(() => undefined, () => undefined));
+        const settled = next.then(() => undefined, () => undefined);
+        this.#locks.set(key, settled);
+        // Delivery keys are per topic and recipient, so a settled tail is dropped
+        // instead of keeping one entry for every message ever sent.
+        void settled.then(() => {
+            if (this.#locks.get(key) === settled)
+                this.#locks.delete(key);
+        });
         return next;
     }
     #log(message) {
@@ -147,12 +161,35 @@ export class Coordinator {
         for (const record of this.#deps.board.pendingDeliveries(sessionId)) {
             if (record.workspace !== workspace)
                 continue;
-            const topic = this.#deps.board.topic(record.topicId);
-            if (topic === undefined || topic.status !== 'closed')
-                continue;
-            this.#sendOutcome(topic, agent);
-            await this.#deps.board.putDelivery({ ...record, deliveredAt: this.#deps.now() });
+            try {
+                await this.#deliverOne(record.topicId, sessionId, agent);
+            }
+            catch (error) {
+                this.#log(`coordinator: the outcome of ${record.topicId} could not be delivered to ${sessionId} (${error instanceof Error ? error.message : String(error)})`);
+            }
         }
+    }
+    /**
+     * Send one pending delivery under its own lock, re-reading the pending state
+     * so a concurrent adoption cannot deliver the same outcome twice, and mark it
+     * delivered only after the agent accepted the message.
+     */
+    async #deliverOne(topicId, sessionId, agent) {
+        return this.#withLock(`delivery:${deliveryKey(topicId, sessionId)}`, async () => {
+            const record = this.#deps.board.delivery(topicId, sessionId);
+            if (record === undefined || record.deliveredAt !== undefined)
+                return false;
+            const topic = this.#deps.board.topic(topicId);
+            if (topic === undefined || topic.status !== 'closed')
+                return false;
+            const recipient = agent ?? this.#deps.agents.get(sessionId);
+            if (recipient === undefined || !this.#inWorkspace(recipient, topic.workspace))
+                return false;
+            if (!(await this.#sendOutcome(topic, recipient)))
+                return false;
+            await this.#deps.board.putDelivery({ ...record, deliveredAt: this.#deps.now() });
+            return true;
+        });
     }
     /**
      * The default model route, read live: a coordinator is an ordinary Session
@@ -233,7 +270,7 @@ export class Coordinator {
             agent = handle.agent;
         }
         catch (error) {
-            throw new Error(`coordinator: the workspace coordinator could not be created (${error instanceof Error ? error.message : String(error)})`);
+            throw new ManagerUnavailableError(`coordinator: the workspace coordinator could not be created (${error instanceof Error ? error.message : String(error)})`);
         }
         const label = workspaceLabel(workspace);
         try {
@@ -274,7 +311,7 @@ export class Coordinator {
         const successor = await this.#createManager(manager.workspace, inheritedRoots);
         await this.#deps.board.putManager({ ...manager, status: 'retired' });
         if (handover) {
-            deliverNotice(successor.agent, `You are taking over as coordinator #${successor.manager.number} for ${workspaceLabel(manager.workspace)}. The predecessor's transcript is not copied; this durable board is your state.\n${this.#deps.board.render(manager.workspace)}`, 'Coordinator handover');
+            await deliverNotice(successor.agent, `You are taking over as coordinator #${successor.manager.number} for ${workspaceLabel(manager.workspace)}. The predecessor's transcript is not copied; this durable board is your state.\n${this.#deps.board.render(manager.workspace)}`, 'Coordinator handover');
         }
         return successor;
     }
@@ -349,10 +386,10 @@ export class Coordinator {
             return false;
         }
     }
-    /** Send one settled topic's outcome to one Agent. */
+    /** Send one settled topic's outcome to one Agent; false means it was not accepted. */
     #sendOutcome(topic, agent) {
         const fallback = topic.decidedBy === 'fallback';
-        deliverNotice(agent, `Coordination topic ${topic.id} was settled${fallback ? ' by fallback' : ''}: ${topic.outcome ?? ''}\n${AUTHORITY_LINE}`, fallback ? 'Coordination fallback outcome' : 'Coordination decision');
+        return deliverNotice(agent, `Coordination topic ${topic.id} was settled${fallback ? ' by fallback' : ''}: ${topic.outcome ?? ''}\n${AUTHORITY_LINE}`, fallback ? 'Coordination fallback outcome' : 'Coordination decision', deliveryNoticeId(topic.id, agent.session.id));
     }
     /** Deliver the closed topic's durable pending outcomes to its live roots. */
     async #deliverOutcomes(topic) {
@@ -362,15 +399,15 @@ export class Coordinator {
                 break;
             if (this.#isManager(sessionId))
                 continue;
-            const record = this.#deps.board.delivery(topic.id, sessionId);
-            if (record === undefined || record.deliveredAt !== undefined)
-                continue;
-            const agent = this.#deps.agents.get(sessionId);
-            if (agent === undefined || !this.#inWorkspace(agent, topic.workspace))
-                continue;
-            this.#sendOutcome(topic, agent);
-            await this.#deps.board.putDelivery({ ...record, deliveredAt: this.#deps.now() });
-            delivered += 1;
+            try {
+                if (await this.#deliverOne(topic.id, sessionId))
+                    delivered += 1;
+            }
+            catch (error) {
+                // One recipient's failed sent or delivery marker never stops the others;
+                // its pending delivery stays durable for a later retry.
+                this.#log(`coordinator: the outcome of ${topic.id} could not be delivered to ${sessionId} (${error instanceof Error ? error.message : String(error)})`);
+            }
         }
     }
     /**
@@ -411,14 +448,27 @@ export class Coordinator {
                 selected = await this.#selectManagerLocked(workspace);
             }
             catch (error) {
+                // Only a failed create/resume settles the question unavailable. A
+                // storage error is not manager unavailability and must surface.
+                if (!(error instanceof ManagerUnavailableError))
+                    throw error;
                 // The question is still recorded and settled when no coordinator can
                 // be created, so the asker learns the outcome instead of losing it.
-                this.#log(`coordinator: the workspace coordinator could not be created (${error instanceof Error ? error.message : String(error)})`);
+                this.#log(`coordinator: the workspace coordinator could not be created (${error.message})`);
             }
             const openedAt = this.#deps.now();
             const participants = [caller.session.id, ...peers.map((peer) => peer.session.id)].filter((sessionId, index, all) => all.indexOf(sessionId) === index);
             if (resource !== undefined)
                 await this.#recordClaim(workspace, resource, caller.session.id);
+            // The manager record is durable before the topic it will be offered, so
+            // an interrupted handoff leaves a stale root list, never an unowned topic.
+            if (selected !== undefined) {
+                await this.#deps.board.putManager({
+                    ...selected.manager,
+                    roots: [...new Set([...selected.manager.roots, ...participants])],
+                    lastActivityAt: openedAt,
+                });
+            }
             const topic = {
                 id: `topic-${randomUUID()}`,
                 workspace,
@@ -446,11 +496,6 @@ export class Coordinator {
                 });
                 return { topic, closed };
             }
-            await this.#deps.board.putManager({
-                ...selected.manager,
-                roots: [...new Set([...selected.manager.roots, ...participants])],
-                lastActivityAt: openedAt,
-            });
             return { selected, topic };
         });
         const { selected, topic, closed } = result;
@@ -461,9 +506,9 @@ export class Coordinator {
                 topicId: topic.id,
             };
         }
-        deliverNotice(selected.agent, `New coordination topic ${topic.id} from ${topic.asker}${resource === undefined ? '' : ` about ${resource}`}: ${bound(question, 1200)}\nPublish one outcome with the coordinator tool: action \`decide\`, topicId \`${topic.id}\`.`, `Coordination topic ${topic.id}`);
+        await deliverNotice(selected.agent, `New coordination topic ${topic.id} from ${topic.asker}${resource === undefined ? '' : ` about ${resource}`}: ${bound(question, 1200)}\nPublish one outcome with the coordinator tool: action \`decide\`, topicId \`${topic.id}\`.`, `Coordination topic ${topic.id}`);
         for (const peer of peers) {
-            deliverNotice(peer, `Coordination topic ${topic.id} opened for ${resource ?? 'the workspace'}: ${bound(question, 800)}\nThe coordinator records the outcome; this notice is not an approval for any action.`, `Coordination topic ${topic.id}`);
+            await deliverNotice(peer, `Coordination topic ${topic.id} opened for ${resource ?? 'the workspace'}: ${bound(question, 800)}\nThe coordinator records the outcome; this notice is not an approval for any action.`, `Coordination topic ${topic.id}`);
         }
         return {
             kind: 'escalated',

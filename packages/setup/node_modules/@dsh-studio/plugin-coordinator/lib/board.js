@@ -31,6 +31,11 @@ export function boardDomainName(hostId) {
         .slice(0, 64);
     return safe === '' ? BOARD_DOMAIN_NAME : `${BOARD_DOMAIN_NAME}-${safe}`;
 }
+/** The named domains a previous build may have left for one Host profile. */
+function predecessorDomains(hostId) {
+    const own = boardDomainName(hostId);
+    return [BOARD_DOMAIN_NAME, boardDomainName(DEFAULT_HOST_ID)].filter((name) => name !== own);
+}
 function invalid(path, expected) {
     throw new Error(`coordinator board record ${path} must be ${expected}`);
 }
@@ -160,6 +165,10 @@ function parseMessage(value) {
         at: count(record.at, 'messages.at', 0, false),
     };
 }
+function parseMeta(value) {
+    const record = stored(value, 'meta');
+    return { key: text(record.key, 'meta.key'), value: text(record.value, 'meta.value') };
+}
 function parseDelivery(value) {
     const record = stored(value, 'deliveries');
     return {
@@ -187,8 +196,12 @@ export const BOARD_SPEC = {
         claims: { valueSchema: { parse: parseClaim } },
         messages: { valueSchema: { parse: parseMessage } },
         deliveries: { valueSchema: { parse: parseDelivery } },
+        meta: { valueSchema: { parse: parseMeta } },
     },
 };
+/** Meta keys of the board domain. */
+const OWNER_MARKER = 'owner';
+const ADOPTION_MARKER = 'adoption';
 const TABLE_NAMES = ['managers', 'topics', 'decisions', 'claims', 'messages', 'deliveries'];
 /** Key one claim by its workspace and resource without ambiguity. */
 export function claimKey(workspace, resource) {
@@ -206,13 +219,41 @@ export class Board {
     #claims = new Map();
     #messages = new Map();
     #deliveries = new Map();
+    #meta = new Map();
     #domain;
     constructor(domain) {
         this.#domain = domain;
     }
-    /** Open one Host profile's domain and reconstruct the board from its records. */
+    /**
+     * Open one Host profile's domain and reconstruct the board from its records.
+     * A board left by a previous build is adopted only when its recorded owner
+     * matches this Host profile; a board without that record has unknown
+     * ownership and is left untouched. An interrupted adoption resumes here.
+     */
     static async open(storage, hostId) {
         const name = boardDomainName(hostId);
+        const board = await _a.#load(storage, name);
+        try {
+            // The empty identity opens the pre-profile board as it was written; it
+            // records no owner and adopts nothing, so a probe can read the source.
+            if (hostId !== '') {
+                const owner = board.#metaValue(OWNER_MARKER);
+                if (owner !== undefined && owner !== hostId) {
+                    throw new Error(`coordinator board ${name} belongs to Host profile ${owner}`);
+                }
+                if (owner === undefined)
+                    await board.#putMeta(OWNER_MARKER, hostId);
+                await board.#settleAdoption(storage, hostId);
+            }
+        }
+        catch (error) {
+            await board.#domain.close().catch(() => undefined);
+            throw error;
+        }
+        return board;
+    }
+    /** Open one named domain and reconstruct its records, closing it on a bad record. */
+    static async #load(storage, name) {
         const domain = await storage.open({ ...BOARD_SPEC, name });
         const board = new _a(domain);
         try {
@@ -234,11 +275,9 @@ export class Board {
             for (const [key, value] of domain.table('deliveries').entries()) {
                 board.#deliveries.set(key, parseDelivery(value));
             }
-            // A board written before profile-scoped domains has no profile of its own:
-            // the first profile that starts with an empty board adopts it, then clears
-            // the source so another profile sharing the storage cannot adopt it too.
-            if (name !== BOARD_DOMAIN_NAME && board.#isEmpty())
-                await board.#adoptLegacy(storage);
+            for (const [key, value] of domain.table('meta').entries()) {
+                board.#meta.set(key, parseMeta(value));
+            }
         }
         catch (error) {
             await domain.close().catch(() => undefined);
@@ -255,26 +294,96 @@ export class Board {
             this.#messages.size === 0 &&
             this.#deliveries.size === 0);
     }
-    /** Copy the pre-profile board into this empty domain and retire the source. */
-    async #adoptLegacy(storage) {
-        let legacy;
-        try {
-            legacy = await _a.open(storage, '');
-        }
-        catch {
+    #metaValue(key) {
+        return this.#meta.get(key)?.value;
+    }
+    async #putMeta(key, value) {
+        const record = { key, value };
+        await this.#domain.table('meta').put(key, parseMeta(record));
+        this.#meta.set(key, record);
+    }
+    async #deleteMeta(key) {
+        await this.#domain.table('meta').delete(key);
+        this.#meta.delete(key);
+    }
+    /**
+     * Finish an adoption recorded by a previous start, or adopt one owned
+     * predecessor board before any topic is processed.
+     */
+    async #settleAdoption(storage, hostId) {
+        const pending = this.#metaValue(ADOPTION_MARKER);
+        if (pending !== undefined) {
+            await this.#adoptDomain(storage, hostId, pending, true);
             return;
         }
-        try {
-            if (legacy.#isEmpty())
+        if (!this.#isEmpty())
+            return;
+        for (const name of predecessorDomains(hostId)) {
+            if (await this.#adoptDomain(storage, hostId, name, false))
                 return;
-            await this.adopt(legacy);
-            await legacy.#clear();
-        }
-        finally {
-            await legacy.close();
         }
     }
-    /** Delete every record of this board, for the legacy source after adoption. */
+    /**
+     * Copy one predecessor domain and clear it only after every record is
+     * present. The persisted marker makes a failed copy resumable, so a target
+     * that already holds some records finishes the copy instead of skipping it.
+     */
+    async #adoptDomain(storage, hostId, name, pending) {
+        let source;
+        try {
+            source = await _a.#load(storage, name);
+        }
+        catch (error) {
+            if (pending)
+                throw error;
+            return false;
+        }
+        try {
+            // Records written before the owner marker existed cannot be attributed:
+            // leave the source exactly as it is rather than move another profile's board.
+            if (source.#metaValue(OWNER_MARKER) !== hostId) {
+                if (pending)
+                    await this.#deleteMeta(ADOPTION_MARKER);
+                return false;
+            }
+            if (source.#isEmpty()) {
+                if (pending)
+                    await this.#deleteMeta(ADOPTION_MARKER);
+                return false;
+            }
+            await this.#putMeta(ADOPTION_MARKER, name);
+            await this.adopt(source);
+            if (!this.#covers(source)) {
+                throw new Error(`coordinator board ${name} was not copied completely`);
+            }
+            await source.#clear();
+            await this.#deleteMeta(ADOPTION_MARKER);
+            return true;
+        }
+        finally {
+            await source.close();
+        }
+    }
+    /** Whether every record this source holds is already in this board. */
+    #covers(source) {
+        const pairs = [
+            [source.#managers, this.#managers],
+            [source.#topics, this.#topics],
+            [source.#decisions, this.#decisions],
+            [source.#claims, this.#claims],
+            [source.#messages, this.#messages],
+            [source.#deliveries, this.#deliveries],
+        ];
+        for (const [from, to] of pairs) {
+            for (const [key, value] of from) {
+                const copy = to.get(key);
+                if (copy === undefined || JSON.stringify(copy) !== JSON.stringify(value))
+                    return false;
+            }
+        }
+        return true;
+    }
+    /** Delete every record of this board, for the predecessor after adoption. */
     async #clear() {
         for (const name of TABLE_NAMES) {
             const table = this.#domain.table(name);
