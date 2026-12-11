@@ -1113,9 +1113,7 @@ export async function goalCompletionRefusal(input) {
     if (involved === undefined) {
         return 'goal completion refused: the session involvement could not be read; retry the call. The goal stays active.';
     }
-    const names = [...involved]
-        .filter((name) => CHANGE_NAME.test(name) && name !== 'archive')
-        .sort();
+    const names = [...involved].filter((name) => CHANGE_NAME.test(name) && name !== 'archive').sort();
     const gaps = [];
     for (const name of names) {
         let markdown;
