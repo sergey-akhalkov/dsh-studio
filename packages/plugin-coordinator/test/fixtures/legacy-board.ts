@@ -1,3 +1,4 @@
+import { LEGACY_BOARD_DOMAIN_NAME } from '../../src/host/board.ts'
 import type { FakeStorageDomain, LegacyBoardSeed } from '../host-harness.ts'
 
 /**
@@ -20,7 +21,7 @@ export function legacyBuildDomainName(hostId: string): string {
     .replace(/[^a-z0-9_-]+/g, '-')
     .replace(/^-+|-+$/g, '')
     .slice(0, 64)
-  return safe === '' ? 'dsh-studio-coordinator' : `dsh-studio-coordinator-${safe}`
+  return safe === '' ? LEGACY_BOARD_DOMAIN_NAME : `${LEGACY_BOARD_DOMAIN_NAME}-${safe}`
 }
 
 /** Persist records as that build left them and return the domain it used. */

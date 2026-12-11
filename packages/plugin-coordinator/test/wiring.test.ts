@@ -1,5 +1,6 @@
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { boardDomainName, legacyBoardDomainName } from '../src/host/board.ts'
 import { apply, type CoordinatorToolDefinition, type FetchRouteLike } from '../src/host/index.ts'
 import { COORDINATOR_QUESTION_REFUSAL } from '../src/host/scope.ts'
 import {
@@ -209,12 +210,12 @@ describe('coordinator Host wiring', () => {
     const webManager = (await firstCoordinator(web)).session.id
 
     expect(webManager).not.toBe(desktopManager)
-    expect(storage.units.has('dsh-studio-coordinator-desktop')).toBe(true)
-    expect(storage.units.has('dsh-studio-coordinator-web')).toBe(true)
+    expect(storage.units.has(boardDomainName('desktop'))).toBe(true)
+    expect(storage.units.has(boardDomainName('web'))).toBe(true)
     // The legacy candidates may be opened as empty sources, but neither profile
-    // stores a manager in the default-identity board.
+    // stores a manager in the default-identity legacy board.
     expect(
-      storage.units.get('dsh-studio-coordinator-default')?.tables.get('managers')?.size ?? 0,
+      storage.units.get(legacyBoardDomainName('default'))?.tables.get('managers')?.size ?? 0,
     ).toBe(0)
     // Neither profile counts the other profile's coordinator as its own.
     expect(await coordinatorsOf(web, [desktopManager, webManager])).toEqual([webManager])

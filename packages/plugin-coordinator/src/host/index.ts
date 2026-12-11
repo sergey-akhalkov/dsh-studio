@@ -50,6 +50,7 @@ export const inject = [
   'tokenMeter',
   'tools',
   'storageDomain',
+  'timer',
 ]
 
 export { Config }
