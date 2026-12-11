@@ -5,9 +5,11 @@ import {
   Board,
   boardDomainName,
   claimKey,
+  LEGACY_BOARD_DOMAIN_NAME,
   legacyBoardDomainName,
   legacyProfileHostId,
   profileHostId,
+  type StorageServiceLike,
 } from '../src/host/board.ts'
 import { legacyBuildDomainName, seedLegacyBuild } from './fixtures/legacy-board.ts'
 import { createHarness, FakeStorageDomain, START, WORKSPACE } from './host-harness.ts'
@@ -90,23 +92,37 @@ function metaValue(storage: FakeStorageDomain, domain: string, key: string): str
     : undefined
 }
 
+/** A storage that enforces the live backend's unit-name rule. */
+function strictUnitNames(storage: FakeStorageDomain): StorageServiceLike {
+  return {
+    async open(spec) {
+      if (!/^[a-z][a-z0-9_]*$/u.test(spec.name)) {
+        throw new Error(`invalid unit name '${spec.name}'`)
+      }
+      return storage.open(spec)
+    },
+  }
+}
+
 describe('durable coordinator board', () => {
   it('declares one exact named storage domain per Host profile and its tables', () => {
-    expect(BOARD_DOMAIN_NAME).toBe('dsh-studio-coordinator')
+    expect(BOARD_DOMAIN_NAME).toBe('dsh_studio_coordinator')
+    expect(LEGACY_BOARD_DOMAIN_NAME).toBe('dsh-studio-coordinator')
     expect(BOARD_DOMAIN_VERSION).toBe(1)
     expect(boardDomainName('')).toBe(BOARD_DOMAIN_NAME)
     // The exact profile name, including a digest of it, is the identity: two
     // names that only look alike after normalization can never share a domain.
-    for (const host of ['desktop', 'web', 'qa-web', 'qa.web', 'Web']) {
-      expect(boardDomainName(host)).toMatch(/^dsh-studio-coordinator-[a-z0-9_-]+-[0-9a-f]{12}$/)
+    for (const host of ['', 'desktop', 'web', 'qa-web', 'qa.web', 'Web', 'desktop-2']) {
+      // The live storage backend accepts a unit name only when it matches this.
+      expect(boardDomainName(host)).toMatch(/^[a-z][a-z0-9_]*$/)
     }
     expect(boardDomainName('qa.web')).not.toBe(boardDomainName('qa-web'))
     expect(boardDomainName('Web')).not.toBe(boardDomainName('web'))
-    // The earlier build used the readable name alone; those domains are kept
-    // only as migration sources.
+    // The earlier build used the hyphenated readable name alone; the live
+    // backend refuses it, so those domains are only migration probes.
     expect(legacyBoardDomainName('desktop')).toBe('dsh-studio-coordinator-desktop')
     expect(legacyBoardDomainName('qa.web')).toBe('dsh-studio-coordinator-qa-web')
-    expect(legacyBoardDomainName('')).toBe(BOARD_DOMAIN_NAME)
+    expect(legacyBoardDomainName('')).toBe(LEGACY_BOARD_DOMAIN_NAME)
     expect(legacyProfileHostId({ DSH_PROFILE: 'desktop' })).toBe('desktop')
     expect(legacyProfileHostId({ DSH_PROFILE: '  ' })).toBe('default')
     expect(legacyProfileHostId({})).toBe('default')
@@ -167,25 +183,51 @@ describe('durable coordinator board', () => {
 
   it('leaves a legacy board without a recorded owner untouched', async () => {
     const storage = new FakeStorageDomain()
-    // A board written before the owner marker existed, exactly as the probe
-    // leaves it on disk in the pre-profile base domain.
-    const legacy = await Board.open(storage, '')
-    await legacy.putManager(manager)
-    await legacy.putTopic(topic)
-    await legacy.putClaim(claim)
-    await legacy.close()
+    // A board written before the owner marker existed, in the hyphenated
+    // pre-profile base domain the earlier build used.
+    storage.seed(LEGACY_BOARD_DOMAIN_NAME, {
+      managers: [manager],
+      topics: [topic],
+      claims: [claim],
+    })
 
-    // The base domain carries no identity that could verify a profile, so no
-    // profile may take it, whichever starts first.
+    // The old base domain carries no identity that could verify a profile, so
+    // no profile may take it, whichever starts first.
     for (const host of ['desktop', 'web']) {
       const board = await Board.open(storage, host)
       expect(board.managers()).toHaveLength(0)
       expect(board.topics()).toHaveLength(0)
       await board.close()
     }
-    expect(tableSize(storage, BOARD_DOMAIN_NAME, 'managers')).toBe(1)
-    expect(tableSize(storage, BOARD_DOMAIN_NAME, 'topics')).toBe(1)
-    expect(tableSize(storage, BOARD_DOMAIN_NAME, 'claims')).toBe(1)
+    expect(tableSize(storage, LEGACY_BOARD_DOMAIN_NAME, 'managers')).toBe(1)
+    expect(tableSize(storage, LEGACY_BOARD_DOMAIN_NAME, 'topics')).toBe(1)
+    expect(tableSize(storage, LEGACY_BOARD_DOMAIN_NAME, 'claims')).toBe(1)
+  })
+
+  it('opens a fresh board when the live backend refuses every hyphenated legacy name', async () => {
+    const storage = new FakeStorageDomain()
+    // The live backend rejects the hyphenated legacy probes outright; they are
+    // simply absent, not a reason to fail the start.
+    const board = await Board.open(strictUnitNames(storage), HOST)
+    expect(board.managers()).toHaveLength(0)
+    await board.close()
+    expect(metaValue(storage, boardDomainName(HOST), 'owner')).toBe(HOST)
+    expect(storage.units.has(LEGACY_BOARD_DOMAIN_NAME)).toBe(false)
+  })
+
+  it('clears an interrupted adoption whose legacy domain name the live backend refuses', async () => {
+    const storage = new FakeStorageDomain()
+    storage.seed(boardDomainName(HOST), { owner: HOST })
+    // A marker left by a storage that accepted the hyphenated name is stale on
+    // a backend that refuses it; it must be dropped instead of failing startup.
+    const unit = storage.units.get(boardDomainName(HOST))
+    unit?.tables.get('meta')?.set('adoption', {
+      key: 'adoption',
+      value: LEGACY_BOARD_DOMAIN_NAME,
+    })
+    const board = await Board.open(strictUnitNames(storage), HOST)
+    await board.close()
+    expect(metaValue(storage, boardDomainName(HOST), 'adoption')).toBeUndefined()
   })
 
   it('upgrades a board left by build 1126eff79 for the profile whose identity named it', async () => {
