@@ -206,7 +206,8 @@ describe('review queue admission', () => {
     expect(failure.transient).toBe(true)
   })
 
-  it('settles the identity once when the retry budget is exhausted', async () => {    const state = hooks()
+  it('settles the identity once when the retry budget is exhausted', async () => {
+    const state = hooks()
     const queue = queueFor(state, { maxAttempts: 1, baseDelayMs: 0, maxDelayMs: 0 })
     state.start = async () => {
       throw new Error('active child limit reached')

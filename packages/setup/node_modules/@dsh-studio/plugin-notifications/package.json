@@ -1,6 +1,6 @@
 {
   "name": "@dsh-studio/plugin-notifications",
-  "version": "5.1.2",
+  "version": "6.0.0-rc1",
   "description": "Session attention: an in-app notice, a sound, a system notification, and a title counter for a finished turn or a pending approval, question, or plan review",
   "license": "MIT",
   "icon": "./icon.svg",

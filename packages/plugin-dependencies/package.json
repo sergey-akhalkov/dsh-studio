@@ -1,6 +1,6 @@
 {
   "name": "@dsh-studio/plugin-dependencies",
-  "version": "5.1.2",
+  "version": "6.0.0-rc1",
   "description": "Dependency dashboard: a validated inventory of the setup's third-party pins, a bounded read-only update check, and a right-sidebar tab that hands one /openspec-explore prompt for the selected updates to the current session",
   "license": "MIT",
   "icon": "./icon.svg",
