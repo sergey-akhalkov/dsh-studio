@@ -10,7 +10,7 @@
 ## 2. Verify session attribution at the host boundary (owns `packages/plugin-workflows/src/host/index.ts`, `involvement.ts`, and the host-wiring tests)
 
 - [x] 2.1 Verify the callback in `packages/plugin-workflows/src/host/index.ts` calls `involvedChangesOf(workspace, sessionId, turns.get(sessionId))` using the host session. Adapt the existing completion test in `packages/plugin-workflows/test/host-wiring.test.ts` to assert that the call reaches `next` before attribution, is denied after a successful write by that session, and reaches `next` again after the involved task receives a portable PASS.
-- [ ] 2.2 With no live review running, run `pnpm build` to generate `packages/plugin-workflows/lib`. Run `pnpm exec vitest run packages/plugin-workflows/test/owned-gates.test.ts packages/plugin-workflows/test/host-wiring.test.ts` and `pnpm test:runtime packages/plugin-workflows/test/host-wiring.test.ts`. Record the suite results and compare the two fixture outcomes with the baseline from 1.1.
+- [x] 2.2 With no live review running, run `pnpm build` to generate `packages/plugin-workflows/lib`. Run `pnpm exec vitest run packages/plugin-workflows/test/owned-gates.test.ts packages/plugin-workflows/test/host-wiring.test.ts` and `pnpm test:runtime packages/plugin-workflows/test/host-wiring.test.ts`. Record the suite results and compare the two fixture outcomes with the baseline from 1.1.
 
 ## 3. Regenerate the setup bundle and verify the change (serial, follows the plugin build in 2.2; owns generated output)
 
