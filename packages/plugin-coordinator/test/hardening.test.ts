@@ -198,3 +198,47 @@ describe('rotation after resume and handover roots', () => {
     expect(harness.board.topic(opened.topicId ?? '')?.status).toBe('open')
   })
 })
+
+describe('escalation write ordering', () => {
+  it('propagates a failed manager write instead of settling the question unavailable', async () => {
+    const harness = await createHarness()
+    const a = harness.root('root-a')
+    harness.root('root-b')
+
+    harness.storage.failPutOnce('managers')
+    await expect(harness.escalate(a, 'Who builds the parser?', 'parser')).rejects.toThrow(
+      'interrupted',
+    )
+    // A storage failure is not manager unavailability: no fallback topic exists.
+    expect(harness.board.topics()).toHaveLength(0)
+
+    const retried = await harness.escalate(a, 'Who builds the parser?', 'parser')
+    expect(retried.kind).toBe('escalated')
+    expect(harness.board.topics()).toHaveLength(1)
+    expect(harness.board.topic(retried.topicId ?? '')?.status).toBe('open')
+  })
+
+  it('records the manager handover before publishing the topic and recovers the retry', async () => {
+    const harness = await createHarness()
+    const a = harness.root('root-a')
+    harness.root('root-b')
+    const first = await harness.escalate(a, 'Who builds the parser?', 'parser')
+    const managerId = first.coordinator ?? ''
+    harness.root('root-c')
+
+    // The next handoff is interrupted before its topic exists.
+    harness.storage.failPutOnce('managers')
+    await expect(harness.escalate(a, 'Who reviews the parser?')).rejects.toThrow('interrupted')
+    expect(harness.board.topics()).toHaveLength(1)
+    expect(harness.board.managerOf(managerId)?.roots).not.toContain('root-c')
+
+    const retried = await harness.escalate(a, 'Who reviews the parser?')
+    expect(retried.coordinator).toBe(managerId)
+    expect([...(harness.board.managerOf(managerId)?.roots ?? [])].sort()).toEqual([
+      'root-a',
+      'root-b',
+      'root-c',
+    ])
+    expect(harness.board.topics()).toHaveLength(2)
+  })
+})

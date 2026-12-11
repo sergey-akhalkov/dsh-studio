@@ -63,6 +63,12 @@ export function boardDomainName(hostId: string): string {
   return safe === '' ? BOARD_DOMAIN_NAME : `${BOARD_DOMAIN_NAME}-${safe}`
 }
 
+/** The named domains a previous build may have left for one Host profile. */
+function predecessorDomains(hostId: string): string[] {
+  const own = boardDomainName(hostId)
+  return [BOARD_DOMAIN_NAME, boardDomainName(DEFAULT_HOST_ID)].filter((name) => name !== own)
+}
+
 export interface ManagerRecord {
   sessionId: string
   workspace: string
@@ -113,6 +119,12 @@ export interface ClaimRecord {
   holder?: string
   leasedAt?: number
   state: 'held' | 'unassigned'
+}
+
+/** One board-domain marker: the owning Host profile, or an unfinished adoption. */
+export interface MetaRecord {
+  key: string
+  value: string
 }
 
 /** One recipient's not-yet-delivered outcome; `deliveredAt` marks a completed send. */
@@ -275,6 +287,11 @@ function parseMessage(value: unknown): MessageRecord {
   }
 }
 
+function parseMeta(value: unknown): MetaRecord {
+  const record = stored(value, 'meta')
+  return { key: text(record.key, 'meta.key'), value: text(record.value, 'meta.value') }
+}
+
 function parseDelivery(value: unknown): DeliveryRecord {
   const record = stored(value, 'deliveries')
   return {
@@ -304,8 +321,13 @@ export const BOARD_SPEC = {
     claims: { valueSchema: { parse: parseClaim } },
     messages: { valueSchema: { parse: parseMessage } },
     deliveries: { valueSchema: { parse: parseDelivery } },
+    meta: { valueSchema: { parse: parseMeta } },
   },
 } as const
+
+/** Meta keys of the board domain. */
+const OWNER_MARKER = 'owner'
+const ADOPTION_MARKER = 'adoption'
 
 const TABLE_NAMES = ['managers', 'topics', 'decisions', 'claims', 'messages', 'deliveries'] as const
 
@@ -327,15 +349,42 @@ export class Board {
   readonly #claims = new Map<string, ClaimRecord>()
   readonly #messages = new Map<string, MessageRecord>()
   readonly #deliveries = new Map<string, DeliveryRecord>()
+  readonly #meta = new Map<string, MetaRecord>()
   readonly #domain: StorageDomainLike
 
   private constructor(domain: StorageDomainLike) {
     this.#domain = domain
   }
 
-  /** Open one Host profile's domain and reconstruct the board from its records. */
+  /**
+   * Open one Host profile's domain and reconstruct the board from its records.
+   * A board left by a previous build is adopted only when its recorded owner
+   * matches this Host profile; a board without that record has unknown
+   * ownership and is left untouched. An interrupted adoption resumes here.
+   */
   static async open(storage: StorageServiceLike, hostId: string): Promise<Board> {
     const name = boardDomainName(hostId)
+    const board = await Board.#load(storage, name)
+    try {
+      // The empty identity opens the pre-profile board as it was written; it
+      // records no owner and adopts nothing, so a probe can read the source.
+      if (hostId !== '') {
+        const owner = board.#metaValue(OWNER_MARKER)
+        if (owner !== undefined && owner !== hostId) {
+          throw new Error(`coordinator board ${name} belongs to Host profile ${owner}`)
+        }
+        if (owner === undefined) await board.#putMeta(OWNER_MARKER, hostId)
+        await board.#settleAdoption(storage, hostId)
+      }
+    } catch (error) {
+      await board.#domain.close().catch(() => undefined)
+      throw error
+    }
+    return board
+  }
+
+  /** Open one named domain and reconstruct its records, closing it on a bad record. */
+  static async #load(storage: StorageServiceLike, name: string): Promise<Board> {
     const domain = await storage.open({ ...BOARD_SPEC, name })
     const board = new Board(domain)
     try {
@@ -357,10 +406,9 @@ export class Board {
       for (const [key, value] of domain.table('deliveries').entries()) {
         board.#deliveries.set(key, parseDelivery(value))
       }
-      // A board written before profile-scoped domains has no profile of its own:
-      // the first profile that starts with an empty board adopts it, then clears
-      // the source so another profile sharing the storage cannot adopt it too.
-      if (name !== BOARD_DOMAIN_NAME && board.#isEmpty()) await board.#adoptLegacy(storage)
+      for (const [key, value] of domain.table('meta').entries()) {
+        board.#meta.set(key, parseMeta(value))
+      }
     } catch (error) {
       await domain.close().catch(() => undefined)
       throw error
@@ -380,24 +428,99 @@ export class Board {
     )
   }
 
-  /** Copy the pre-profile board into this empty domain and retire the source. */
-  async #adoptLegacy(storage: StorageServiceLike): Promise<void> {
-    let legacy: Board
-    try {
-      legacy = await Board.open(storage, '')
-    } catch {
+  #metaValue(key: string): string | undefined {
+    return this.#meta.get(key)?.value
+  }
+
+  async #putMeta(key: string, value: string): Promise<void> {
+    const record: MetaRecord = { key, value }
+    await this.#domain.table('meta').put(key, parseMeta(record))
+    this.#meta.set(key, record)
+  }
+
+  async #deleteMeta(key: string): Promise<void> {
+    await this.#domain.table('meta').delete(key)
+    this.#meta.delete(key)
+  }
+
+  /**
+   * Finish an adoption recorded by a previous start, or adopt one owned
+   * predecessor board before any topic is processed.
+   */
+  async #settleAdoption(storage: StorageServiceLike, hostId: string): Promise<void> {
+    const pending = this.#metaValue(ADOPTION_MARKER)
+    if (pending !== undefined) {
+      await this.#adoptDomain(storage, hostId, pending, true)
       return
     }
-    try {
-      if (legacy.#isEmpty()) return
-      await this.adopt(legacy)
-      await legacy.#clear()
-    } finally {
-      await legacy.close()
+    if (!this.#isEmpty()) return
+    for (const name of predecessorDomains(hostId)) {
+      if (await this.#adoptDomain(storage, hostId, name, false)) return
     }
   }
 
-  /** Delete every record of this board, for the legacy source after adoption. */
+  /**
+   * Copy one predecessor domain and clear it only after every record is
+   * present. The persisted marker makes a failed copy resumable, so a target
+   * that already holds some records finishes the copy instead of skipping it.
+   */
+  async #adoptDomain(
+    storage: StorageServiceLike,
+    hostId: string,
+    name: string,
+    pending: boolean,
+  ): Promise<boolean> {
+    let source: Board
+    try {
+      source = await Board.#load(storage, name)
+    } catch (error) {
+      if (pending) throw error
+      return false
+    }
+    try {
+      // Records written before the owner marker existed cannot be attributed:
+      // leave the source exactly as it is rather than move another profile's board.
+      if (source.#metaValue(OWNER_MARKER) !== hostId) {
+        if (pending) await this.#deleteMeta(ADOPTION_MARKER)
+        return false
+      }
+      if (source.#isEmpty()) {
+        if (pending) await this.#deleteMeta(ADOPTION_MARKER)
+        return false
+      }
+      await this.#putMeta(ADOPTION_MARKER, name)
+      await this.adopt(source)
+      if (!this.#covers(source)) {
+        throw new Error(`coordinator board ${name} was not copied completely`)
+      }
+      await source.#clear()
+      await this.#deleteMeta(ADOPTION_MARKER)
+      return true
+    } finally {
+      await source.close()
+    }
+  }
+
+  /** Whether every record this source holds is already in this board. */
+  #covers(source: Board): boolean {
+    const pairs: ReadonlyArray<[ReadonlyMap<string, unknown>, ReadonlyMap<string, unknown>]> = [
+      [source.#managers, this.#managers],
+      [source.#topics, this.#topics],
+      [source.#decisions, this.#decisions],
+      [source.#claims, this.#claims],
+      [source.#messages, this.#messages],
+      [source.#deliveries, this.#deliveries],
+    ]
+    for (const [from, to] of pairs) {
+      for (const [key, value] of from) {
+        const copy = to.get(key)
+        if (copy === undefined || JSON.stringify(copy) !== JSON.stringify(value)) return false
+      }
+    }
+    return true
+  }
+
+  /** Delete every record of this board, for the predecessor after adoption. */
   async #clear(): Promise<void> {
     for (const name of TABLE_NAMES) {
       const table = this.#domain.table(name)

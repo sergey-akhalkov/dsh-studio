@@ -256,3 +256,74 @@ describe('recoverable close', () => {
     })
   })
 })
+
+describe('durable outcome delivery', () => {
+  it('keeps a rejected follow-up pending and delivers it once after a restart', async () => {
+    const { harness, manager, topicId } = await openParserTopic()
+    const a = harness.agents.get('root-a')
+    if (a === undefined) throw new Error('the asker is not live')
+    a.followups.length = 0
+
+    // The asker's Agent rejects the outcome; the record stays undelivered.
+    a.followupFailure = 'the inbox write was rejected'
+    const decision = await harness.decide(manager, topicId, {
+      holder: 'root-a',
+      outcome: 'root-a builds the parser',
+    })
+    expect(decision.settled).toBe(true)
+    expect(a.notices()).toHaveLength(0)
+    expect(harness.board.delivery(topicId, 'root-a')?.deliveredAt).toBeUndefined()
+
+    // After the restart the asker's next turn accepts the outcome exactly once.
+    a.followupFailure = undefined
+    const restarted = await harness.restart(START + 1000)
+    const late = new FakeAgent('root-a')
+    restarted.agents.add(late)
+    await restarted.coordinator.adopt(late)
+    expect(late.notices()).toHaveLength(1)
+    expect(textOf(late.notices()[0])).toContain('root-a builds the parser')
+    expect(restarted.board.delivery(topicId, 'root-a')?.deliveredAt).toBeDefined()
+    await restarted.coordinator.adopt(late)
+    expect(late.notices()).toHaveLength(1)
+  })
+
+  it('delivers one outcome when two adoptions of the same Session race', async () => {
+    const { harness, manager, topicId } = await openParserTopic()
+    // The asker's Agent is away when the outcome is published.
+    harness.agents.live.delete('root-a')
+    await harness.decide(manager, topicId, { holder: 'root-a', outcome: 'root-a builds it' })
+
+    const late = new FakeAgent('root-a')
+    harness.agents.add(late)
+    await Promise.all([harness.coordinator.adopt(late), harness.coordinator.adopt(late)])
+    expect(late.notices()).toHaveLength(1)
+    expect(textOf(late.notices()[0])).toContain('root-a builds it')
+  })
+
+  it('continues to the other recipients when one delivery marker write fails', async () => {
+    const { harness, manager, topicId } = await openParserTopic()
+    const a = harness.agents.get('root-a')
+    const b = harness.agents.get('root-b')
+    if (a === undefined || b === undefined) throw new Error('the participants are not live')
+    a.followups.length = 0
+    b.followups.length = 0
+
+    // The two pending markers are written before the sends; the first send's
+    // deliveredAt marker (the third deliveries write) is the one that fails.
+    harness.storage.failPutOnce('deliveries', 3)
+    const decision = await harness.decide(manager, topicId, { outcome: 'settled for both' })
+    expect(decision.settled).toBe(true)
+    expect(a.notices()).toHaveLength(1)
+    expect(b.notices()).toHaveLength(1)
+    // The failed marker keeps one recipient pending; the other is marked.
+    expect(harness.board.delivery(topicId, 'root-a')?.deliveredAt).toBeUndefined()
+    expect(harness.board.delivery(topicId, 'root-b')?.deliveredAt).toBeDefined()
+
+    // The retry reuses the same notice identity, so a duplicate is recognizable.
+    await harness.coordinator.adopt(a)
+    const ids = a.notices().map((message) => message.id)
+    expect(ids).toHaveLength(2)
+    expect(ids[1]).toBe(ids[0])
+    expect(harness.board.delivery(topicId, 'root-a')?.deliveredAt).toBeDefined()
+  })
+})

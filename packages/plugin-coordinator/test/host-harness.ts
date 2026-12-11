@@ -1,14 +1,18 @@
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
-import type {
-  Board,
-  ClaimRecord,
-  DecisionRecord,
-  ManagerRecord,
-  MessageRecord,
-  StorageDomainLike,
-  StorageServiceLike,
-  StorageTableLike,
-  TopicRecord,
+import {
+  BOARD_SPEC,
+  type Board,
+  type ClaimRecord,
+  claimKey,
+  type DecisionRecord,
+  type DeliveryRecord,
+  deliveryKey,
+  type ManagerRecord,
+  type MessageRecord,
+  type StorageDomainLike,
+  type StorageServiceLike,
+  type StorageTableLike,
+  type TopicRecord,
 } from '../src/host/board.ts'
 import type { CoordinatorConfig } from '../src/host/config.ts'
 import { type CoordinatorHost, openCoordinatorHost } from '../src/host/index.ts'
@@ -40,6 +44,10 @@ export class FakeAgent implements HostAgentLike {
   readonly injections: UserMessage[] = []
   /** The messages this Agent's next turn starts with, as the Session's input. */
   readonly inputs: UserMessage[] = []
+  /** When set, every follow-up send rejects with this message. */
+  followupFailure: string | undefined
+  /** When set, every injected send rejects with this message. */
+  injectFailure: string | undefined
 
   constructor(
     sessionId: string,
@@ -50,12 +58,18 @@ export class FakeAgent implements HostAgentLike {
     this.status = status
   }
 
-  followup(message: UserMessage): void {
+  followup(message: UserMessage): unknown {
+    if (this.followupFailure !== undefined) {
+      return Promise.reject(new Error(this.followupFailure))
+    }
     this.followups.push(message)
     this.inputs.push(message)
   }
 
-  inject(message: UserMessage): void {
+  inject(message: UserMessage): unknown {
+    if (this.injectFailure !== undefined) {
+      return Promise.reject(new Error(this.injectFailure))
+    }
     this.injections.push(message)
   }
 
@@ -65,6 +79,7 @@ export class FakeAgent implements HostAgentLike {
       id: `user-${String(this.inputs.length)}`,
       role: 'user',
       content: [{ type: 'text' as const, text }],
+      source: { kind: 'user' as const },
     } as unknown as UserMessage
     this.inputs.push(message)
     return message
@@ -256,6 +271,17 @@ interface UnitRecord {
   readonly tables: Map<string, Map<string, unknown>>
 }
 
+/** One board domain as a previous build persisted it, for migration tests. */
+export interface LegacyBoardSeed {
+  readonly owner?: string
+  readonly managers?: readonly ManagerRecord[]
+  readonly topics?: readonly TopicRecord[]
+  readonly decisions?: readonly DecisionRecord[]
+  readonly claims?: readonly ClaimRecord[]
+  readonly messages?: readonly MessageRecord[]
+  readonly deliveries?: readonly DeliveryRecord[]
+}
+
 /** A storage write gate: the test releases the paused write explicitly. */
 export interface PutGate {
   readonly reached: Promise<void>
@@ -265,14 +291,14 @@ export interface PutGate {
 /** A storage domain that keeps records across opens, like the real backend. */
 export class FakeStorageDomain implements StorageServiceLike {
   readonly units = new Map<string, UnitRecord>()
-  /** Table whose next write rejects, simulating an interrupted close. */
-  #failTable: string | undefined
+  /** Table write that rejects once, simulating an interrupted close. */
+  #failTable: { table: string; writes: number } | undefined
   /** Table whose next write pauses until the test releases it. */
   #paused: { table: string; reached: () => void; wait: Promise<void> } | undefined
 
-  /** The next write to this table rejects once. */
-  failPutOnce(table: string): void {
-    this.#failTable = table
+  /** The table's next write, or its nth following write, rejects once. */
+  failPutOnce(table: string, occurrence = 1): void {
+    this.#failTable = { table, writes: occurrence }
   }
 
   /** The next write to this table waits until `release()` is called. */
@@ -287,6 +313,35 @@ export class FakeStorageDomain implements StorageServiceLike {
     })
     this.#paused = { table, reached: markReached, wait }
     return { reached, release }
+  }
+
+  /** Persist one board domain exactly as a previous build left it. */
+  seed(domainName: string, legacy: LegacyBoardSeed): void {
+    let unit = this.units.get(domainName)
+    if (unit === undefined) {
+      unit = { tables: new Map() }
+      this.units.set(domainName, unit)
+    }
+    const tables = unit.tables
+    const write = (table: keyof typeof BOARD_SPEC.tables, key: string, value: unknown): void => {
+      let records = tables.get(table)
+      if (records === undefined) {
+        records = new Map()
+        tables.set(table, records)
+      }
+      records.set(key, BOARD_SPEC.tables[table].valueSchema.parse(value))
+    }
+    if (legacy.owner !== undefined) write('meta', 'owner', { key: 'owner', value: legacy.owner })
+    for (const record of legacy.managers ?? []) write('managers', record.sessionId, record)
+    for (const record of legacy.topics ?? []) write('topics', record.id, record)
+    for (const record of legacy.decisions ?? []) write('decisions', record.id, record)
+    for (const record of legacy.claims ?? []) {
+      write('claims', claimKey(record.workspace, record.resource), record)
+    }
+    for (const record of legacy.messages ?? []) write('messages', record.id, record)
+    for (const record of legacy.deliveries ?? []) {
+      write('deliveries', deliveryKey(record.topicId, record.sessionId), record)
+    }
   }
 
   async open(spec: {
@@ -315,9 +370,13 @@ export class FakeStorageDomain implements StorageServiceLike {
           get: (key: string) => records.get(key),
           entries: () => records.entries(),
           put: async (key: string, value: unknown) => {
-            if (owner.#failTable === name) {
-              owner.#failTable = undefined
-              throw new Error(`the ${name} write was interrupted`)
+            const failing = owner.#failTable
+            if (failing?.table === name) {
+              if (failing.writes <= 1) {
+                owner.#failTable = undefined
+                throw new Error(`the ${name} write was interrupted`)
+              }
+              failing.writes -= 1
             }
             const paused = owner.#paused
             if (paused?.table === name) {
