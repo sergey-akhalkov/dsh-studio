@@ -703,6 +703,30 @@ describe('session retrospective record joins', () => {
     expect(withFullRecord.gaps).toEqual([])
   })
 
+  it('does not let a failed retry cover the portable approval of a lost PASS', async () => {
+    const root = await tempRepo()
+    await writeRepoFile(root, 'openspec/changes/change-a/proposal.md', '# Proposal\n')
+    await writeRepoFile(
+      root,
+      'openspec/changes/change-a/tasks.md',
+      '# Tasks\n\n- [x] 1.1 Add a test\n',
+    )
+    const approval = review({ taskId: taskIdOf('Add a test') })
+    await writeRepoFile(root, 'openspec/changes/change-a/reviews/t1.json', approval)
+    const full = '.dsh/workflows/records/task-review/change-a/tasks/t1.json'
+    await writeRepoFile(root, full, approval)
+    const complete = await digestOf(queryOf([]), { repoRoot: root, until: CUTOFF })
+    expect(complete.complete).toBe(true)
+
+    // The original full PASS is lost; a failed retry with the same digest and no
+    // findings must not stand in for it, or the window would claim coverage and
+    // close the issue.
+    await writeRepoFile(root, full, review({ verdict: 'ERROR', findings: [] }))
+    const failed = await digestOf(queryOf([]), { repoRoot: root, until: CUTOFF })
+    expect(failed.complete).toBe(false)
+    expect(failed.gaps.join(' ')).toContain('portable approval only')
+  })
+
   it('counts a section full review as covering a portable approval of each covered task', async () => {
     const root = await tempRepo()
     await writeRepoFile(root, 'openspec/changes/change-a/proposal.md', '# Proposal\n')
@@ -863,6 +887,61 @@ describe('session retrospective record joins', () => {
     // repeats in the next one.
     expect(second.findings).toEqual([])
     expect(second.complete).toBe(false)
+  })
+
+  it('does not repeat an undated review when its session resumes in the next window', async () => {
+    const root = await tempRepo()
+    await writeRepoFile(
+      root,
+      '.dsh/workflows/records/task-review/change-a/tasks/undated.json',
+      review({
+        time: undefined,
+        session: 'root',
+        verdict: 'FINDINGS',
+        findings: [{ class: 'missing-test', title: 'A repeat bound to the first window' }],
+      }),
+    )
+    const first = await collectEvidence(
+      queryOf([
+        {
+          record: record('root', root),
+          snapshot: snapshot('root', [
+            userMessage('owner', CUTOFF - 3 * HOUR),
+            turnEnd(CUTOFF - 2 * HOUR),
+          ]),
+        },
+      ]),
+      { repoRoot: root, until: CUTOFF },
+    )
+    expect(first.digest.findings.map((finding) => finding.count)).toEqual([1])
+
+    // The same session resumes with a new turn in the next window. The undated
+    // record names that session, but it was already accounted for by the window
+    // that first processed it: no fresh finding means no comment and no
+    // retro:repeat from one observation.
+    const second = await collectEvidence(
+      queryOf([
+        {
+          record: record('root', root),
+          snapshot: snapshot('root', [
+            userMessage('owner', CUTOFF - 3 * HOUR),
+            turnEnd(CUTOFF - 2 * HOUR),
+            event('turn/start', CUTOFF + HOUR, { turn: 2 }),
+            userMessage('more owner text', CUTOFF + HOUR),
+            event('turn/end', CUTOFF + 2 * HOUR, { turn: 2, reason: { kind: 'completed' } }),
+          ]),
+        },
+      ]),
+      {
+        repoRoot: root,
+        since: CUTOFF,
+        until: CUTOFF + 7 * DAY,
+        processed: first.processed,
+      },
+    )
+    expect(second.digest.findings).toEqual([])
+    expect(second.digest.complete).toBe(true)
+    expect(second.digest.gaps).toEqual([])
   })
 
   it('keeps the change and review phase on each finding example', async () => {
@@ -1175,6 +1254,50 @@ describe('session retrospective record joins', () => {
     expect(finding?.examples).toHaveLength(2)
     expect(digest.complete).toBe(false)
     expect(digest.gaps.join(' ')).toContain('indistinguishable after bounding')
+  })
+
+  it('marks the window incomplete when one finding field is truncated', async () => {
+    const root = await tempRepo()
+    const file = 'openspec/changes/change-a/reviews/long.json'
+    // The repeat is named past the 200-character evidence bound, so one example
+    // alone loses it. Comparing two examples can never see that loss.
+    const evidence = `${'irrelevant detail '.repeat(11)}the open repeat is missing its test`
+    await writeRepoFile(
+      root,
+      file,
+      review({
+        verdict: 'FINDINGS',
+        findings: [
+          { class: 'missing-test', title: 'One long example', evidence, fix: 'Add the test' },
+        ],
+      }),
+    )
+
+    const digest = await digestOf(queryOf([]), { repoRoot: root, until: CUTOFF })
+    expect(digest.findings[0]?.examples[0]?.evidence?.endsWith('…')).toBe(true)
+    expect(digest.complete).toBe(false)
+    expect(digest.gaps.join(' ')).toContain('truncated')
+
+    // The same finding inside the bound leaves the window complete, so the gap
+    // is the truncation and not the finding itself.
+    await writeRepoFile(
+      root,
+      file,
+      review({
+        verdict: 'FINDINGS',
+        findings: [
+          {
+            class: 'missing-test',
+            title: 'One long example',
+            evidence: 'the open repeat is missing its test',
+            fix: 'Add the test',
+          },
+        ],
+      }),
+    )
+    const short = await digestOf(queryOf([]), { repoRoot: root, until: CUTOFF })
+    expect(short.complete).toBe(true)
+    expect(short.gaps).toEqual([])
   })
 })
 
