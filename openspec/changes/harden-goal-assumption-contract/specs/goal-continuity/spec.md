@@ -301,6 +301,123 @@ record, not only the call arguments.
   assumption
 - **THEN** the checkpoint carries no merged decision and the pending withholding stays
 
+#### Scenario: A replaced plan keeps the first amendment
+
+- **WHEN** a checkpoint accepted a cross-turn amendment and a later checkpoint in the same turn replaces the turn file without decisions
+- **THEN** the accepted answer still settles the historical wait and a later turn cannot submit it again as fresh authority
+
+#### Scenario: An unpublished checkpoint records no acceptance
+
+- **WHEN** the checkpoint record fails to publish after the amendment was authenticated
+- **THEN** no acceptance is recorded, the dependent work stays withheld, and the same reply can be retried
+
+#### Scenario: An answer arriving during the write fails the call
+
+- **WHEN** the owner answers a question again while the checkpoint's plan is being written
+- **THEN** the call records no acceptance for either stale identity, fails with the retry remedy, and the journal keeps only the authenticated answer
+
+#### Scenario: An answer arriving during the final publish fails the call
+
+- **WHEN** the owner changes the answer while the final record rename runs
+- **THEN** the published record is removed, the call fails with the retry remedy, and no acceptance for the earlier choice remains
+
+#### Scenario: A rolled-back repeat restores the previous record
+
+- **WHEN** the same turn already saved a confirmed checkpoint and a repeat publish rolls back after the answer changes
+- **THEN** the previous confirmed record is restored atomically; only a rollback with no predecessor leaves no record
+
+#### Scenario: A failed predecessor read aborts
+
+- **WHEN** reading the previous record fails for any reason other than absence
+- **THEN** the checkpoint is not written or published, and the failure names the retry remedy
+
+#### Scenario: A failed restore keeps the rollback copy
+
+- **WHEN** the rollback restore itself fails
+- **THEN** the predecessor stays in the rollback copy, the rejected plan is not treated as confirmed, and the next call recovers the predecessor before publishing; the close holds meanwhile
+
+#### Scenario: An answer during the publish cleanup fails the call
+
+- **WHEN** the owner changes the answer while the successful publish is deleting its rollback copy
+- **THEN** the checkpoint fails with the retry remedy and the previous confirmed record is restored (or the rollback copy is kept)
+
+#### Scenario: A restored older journal copy cannot replay
+
+- **WHEN** a byte-perfect older `amendments.json` is restored after an accepted answer was confirmed
+- **THEN** the journal health fails against the digest pinned in the confirmed result, the replay is refused, and the close holds until recovery
+
+#### Scenario: A receipt names the accepted answer
+
+- **WHEN** a checkpoint records an answered decision
+- **THEN** its digest-signed decision key carries the question identity and the observed answer sequence/digest, and historical coverage requires that exact pair
+
+#### Scenario: An answer after the call registration is not accepted
+
+- **WHEN** the observed answer sequence is not before the checkpoint call sequence
+- **THEN** no journal row is written, the call fails with the retry remedy, and the close is not released
+
+#### Scenario: A failed independent publish keeps the dependency
+
+- **WHEN** a dependent plan stands and a later independent plan fails its final publish without an authenticated decision
+- **THEN** the failed call replaces no last successful plan and the dependent hold stays
+
+#### Scenario: A failed repeat keeps the earlier confirmation
+
+- **WHEN** a checkpoint already recorded the answer successfully and a repeat write of the same answer fails to publish
+- **THEN** the earlier confirmation stays, the close still sees the acceptance, and the same answer stays refused as a replay
+
+#### Scenario: An unreadable acceptance journal keeps the wait
+
+- **WHEN** the accepted-amendment journal exists but cannot be read, including a damaged row or a non-array `entries` field
+- **THEN** the answer is not treated as settled even when a saved checkpoint carries it, the dependent work stays withheld, the close refuses, and a replay is refused until the journal recovers
+
+#### Scenario: A row whose sequence contradicts the answer is unreadable
+
+- **WHEN** a journal row's `answerSeq` is not before its `callSeq`, or its sequence matches the current answer while its digest names an older one
+- **THEN** the journal is unreadable to the supervisor and the close, and the hold and close refusal stay
+
+#### Scenario: A later turn records the next accepted answer
+
+- **WHEN** the journal already holds the per-turn bound of earlier accepted answers and a new turn accepts another
+- **THEN** the new acceptance is recorded and no earlier distinct answer is evicted
+
+#### Scenario: An answer to a superseded call is refused
+
+- **WHEN** a confirmed re-ask replaced an earlier ask call and a later checkpoint names that predecessor
+- **THEN** the amendment is refused and only the current replacement call may record the decision
+
+#### Scenario: The automatic merge applies the replacement check
+
+- **WHEN** a reply to the replaced call arrives in the current turn and the model supplies no decision
+- **THEN** the host merge adds no decision for the replaced call; only the current replacement call is eligible
+
+#### Scenario: A later-turn amendment needs an active goal
+
+- **WHEN** a checkpoint names an answer received in an earlier turn while no goal is active
+- **THEN** the entry is refused and no decision is recorded
+
+#### Scenario: First explicit amendment in a later turn
+
+- **WHEN** a human selects an option in turn N, the host observed that reply when it arrived, the turn closes without recording it, and a later `continue` checkpoint explicitly names the same outstanding ask and question with the actual choice in the same epoch
+- **THEN** the goal stays withheld before the amendment, the writer records the authenticated `answered` decision in the later turn, and its receipt satisfies that decision at close
+- **AND** if all other conditions permit continuation, the goal resumes once without a new ask, worker, or owner resume, and later closes do not recreate the settled wait
+- **AND** a journal-only, restored, or model-supplied answer the host did not observe arrive is refused with the fresh-answer remedy
+
+#### Scenario: Exact answer and question identity
+
+- **WHEN** the actual reply contains multiple selections or custom text, or the dispatched ask contains several questions
+- **THEN** the later entry must match the complete selection and custom text for its identified question, and settling it leaves each outstanding sibling question open
+
+#### Scenario: Evidence that cannot authenticate an amendment
+
+- **WHEN** the claimed question was denied before dispatch, has no matching answer, returned `pending`, was skipped without custom text, belongs to a previous goal, or was not observed by the host when the reply arrived
+- **THEN** the later entry is refused, no `answered` decision is recorded, and the claim cannot release dependent work
+
+#### Scenario: A failed write can be retried
+
+- **WHEN** the first amendment fails to persist and the same human reply remains current
+- **THEN** the failed attempt gives no coverage and a successful retry can record the reply
+
 ### Requirement: Evidence stops automatic continuation
 
 A fresh plan that declares `outcome: done` MUST stop and write a done withholding. A plan that names

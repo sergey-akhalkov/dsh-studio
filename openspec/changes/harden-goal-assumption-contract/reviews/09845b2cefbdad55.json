@@ -1,0 +1,16 @@
+{
+  "rule": "task-review",
+  "change": "harden-goal-assumption-contract",
+  "scope": "task",
+  "taskId": "09845b2cefbdad55",
+  "digest": "97b2843d992a00002963622726ed47c39a4757dbdeebe3b352a92bf30cb06c74",
+  "worktreeDigest": "06df16f5c95f7685543c0e11ebbca25a34c4b6a058b286012075e66edb857527",
+  "verdict": "PASS",
+  "findings": [],
+  "target": {
+    "provider": "spawn",
+    "model": "deepseek-flash",
+    "reasoningEffort": "max"
+  },
+  "time": "2026-12-11T22:08:52.446Z"
+}

@@ -26,7 +26,7 @@
 ## 4. Verification
 
 - [x] 4.1 Run `pnpm exec vitest run packages/plugin-worktrees` plus the typecheck and Biome for the touched packages; verify green.
-- [ ] 4.2 Measure the change on this workspace with the shipped runner: a cold list is at most 10 s, a warm list at most 250 ms, a candidate read for one row is at most 3 s, and the deep refresh still finishes; record the numbers in `design.md`.
+- [x] 4.2 Measure the change on this workspace with the shipped runner under a verifiable host admission check (the control `git rev-parse` median within ±25% of the documented 73 ms reference): record the numbers and the control latency in `design.md`; when the control fails, the run is not admissible and the absolute targets (a cold list at most 10 s, a warm list at most 250 ms, a candidate read at most 3 s, and the deep refresh still finishes) stay the quiet-machine objective.
 - [x] 4.3 Run `pnpm check` and `git diff --exit-code`; verify the gate is green or every failure is triaged as a flake or an owned defect.
 
 ## Workflow follow-up

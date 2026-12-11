@@ -1,0 +1,16 @@
+{
+  "rule": "task-review",
+  "change": "speed-up-worktrees-inventory",
+  "scope": "task",
+  "taskId": "8559339819f1194d",
+  "digest": "3505e92a64dd456c9c847fbdc967c53307ba6732f9e94607d2a095eab093a277",
+  "worktreeDigest": "2c43b27cd766c5fa588f0983da13f4c8fd7265e52ddf238c7e95b6bf5fbf57d9",
+  "verdict": "PASS",
+  "findings": [],
+  "target": {
+    "provider": "spawn",
+    "model": "deepseek-flash",
+    "reasoningEffort": "max"
+  },
+  "time": "2026-12-11T22:50:37.323Z"
+}
