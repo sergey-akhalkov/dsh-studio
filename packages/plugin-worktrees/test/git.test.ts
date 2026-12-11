@@ -43,8 +43,8 @@ import {
   removeCheckout,
   resolveRepositoryIdentity,
   sameFilesystemEntry,
-  type WorktreeFacts,
   WalkStaleError,
+  type WorktreeFacts,
 } from '../src/host/git.ts'
 import { planWorktree } from '../src/host/policy.ts'
 
