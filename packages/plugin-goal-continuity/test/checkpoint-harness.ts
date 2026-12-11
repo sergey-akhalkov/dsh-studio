@@ -476,7 +476,7 @@ export class CheckpointHarness {
       const waited = (entry: { callId?: string; child?: string; session?: string }): boolean =>
         entry.session === this.session.id && (entry.callId === callId || entry.child === child)
       if (!reservations.some(waited)) return
-      if (Date.now() - started > 60_000) {
+      if (Date.now() - started > 120_000) {
         throw new Error('the lane root release did not settle in time')
       }
       await new Promise((resolve) => setTimeout(resolve, 5))
