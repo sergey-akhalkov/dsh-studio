@@ -8,12 +8,14 @@
  *
  * - `window` — frozen eligibility window (`from` absent on the first run);
  * - `complete` — whether every input source was fully readable and joinable;
- * - `coverage` — per source: examined, empty, missing, unreadable, omitted;
+ * - `coverage` — per source: examined, empty, missing, unreadable, omitted, plus
+ *   unbound checkpoints and undated review records;
  * - `sessions` — selection counters, skipped inherited/processed events, usage;
  * - `ownerFeedback` — bounded direct-owner excerpts with an opaque session ref;
  * - `injectedMessages` — non-owner user messages, counted but never quoted;
  * - `toolErrors` — failed tool calls linked by call id, summarized per tool;
- * - `findings` — review-finding classes with counts and bounded distinct examples;
+ * - `findings` — review-finding classes with counts and bounded distinct examples
+ *   that carry the change and review phase;
  * - `checkpoints` — session ref, outcome, bottleneck action, remedy targets, turn;
  * - `changes` — active/archived changes with fixes, scope, review completeness;
  * - `omitted` — examples dropped by the 32 KiB bound, per list;
@@ -160,18 +162,22 @@ async function readJsonRecord(file) {
  * Whether the session's own turn events, after its inherited fork prefix, end
  * on a close. The inherited prefix belongs to the parent session; checking its
  * turn boundaries would mark a settled resumed session as open, or hide its own
- * open turn behind the prefix's balance.
+ * open turn behind the prefix's balance. A session with no own completed turn
+ * has not finished work of its own, so it is not eligible.
  */
 function settledOwn(events, inherited) {
     let open = false;
+    let ended = false;
     for (let index = Math.max(0, inherited); index < events.length; index += 1) {
         const type = events[index]?.type;
         if (type === 'turn/start')
             open = true;
-        else if (type === 'turn/end')
+        else if (type === 'turn/end') {
             open = false;
+            ended = true;
+        }
     }
-    return !open;
+    return ended && !open;
 }
 /**
  * The workspace a session belongs to. An explicitly recorded cwd wins over
@@ -217,6 +223,7 @@ function userMessageText(data) {
 function reduceSnapshot(snapshot, processedSeq, options) {
     const inherited = Math.max(0, Math.trunc(Number(snapshot.inheritedEventCount)));
     const owner = [];
+    const freshTurns = new Set();
     const toolErrors = new Map();
     const calls = new Map();
     let unattributedToolErrors = 0;
@@ -243,6 +250,13 @@ function reduceSnapshot(snapshot, processedSeq, options) {
         const data = isRecord(event.data)
             ? event.data
             : {};
+        if (event.type === 'turn/end') {
+            // A checkpoint belongs to the window that first processes the end of its
+            // turn; the record's own time may sit on the other side of the boundary.
+            const turn = number(data.turn);
+            if (turn !== undefined && Number.isSafeInteger(turn))
+                freshTurns.add(turn);
+        }
         if (event.type === 'user/message') {
             const body = userMessageText(data);
             if (body === '')
@@ -292,6 +306,7 @@ function reduceSnapshot(snapshot, processedSeq, options) {
         usageRecorded,
         inheritedSkipped,
         processedSkipped,
+        freshTurns,
         toolErrors,
         unattributedToolErrors,
         maxSeq,
@@ -330,11 +345,17 @@ function parseReview(record) {
     const digest = text(record.digest);
     const taskId = text(record.taskId);
     const section = text(record.section);
+    const phase = text(record.phase);
+    const taskIds = Array.isArray(record.taskIds)
+        ? record.taskIds.filter((entry) => typeof entry === 'string' && entry !== '')
+        : [];
     return {
-        identity: [rule, change, taskId ?? section ?? '', digest ?? ''].join('\u0000'),
+        identity: [rule, change, taskId ?? section ?? '', phase ?? '', digest ?? ''].join('\u0000'),
         change,
+        ...(phase === undefined ? {} : { phase }),
         verdict,
         ...(taskId === undefined ? {} : { taskId }),
+        taskIds,
         findings,
     };
 }
@@ -347,16 +368,20 @@ function reviewTime(record) {
     }
     return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
 }
-/** Whether a record is fresh window evidence; an absent time stays retained context. */
-function reviewInWindow(record, since, until) {
+/**
+ * Whether a record is fresh window evidence. A record without a usable time
+ * cannot be bound to any window: counting it as fresh in every window would
+ * turn one observation into several independent recurrences.
+ */
+function reviewWindow(record, since, until) {
     const time = reviewTime(record);
     if (time === undefined)
-        return true;
+        return 'undated';
     if (since !== undefined && time < since)
-        return false;
+        return 'stale';
     if (until !== undefined && time >= until)
-        return false;
-    return true;
+        return 'stale';
+    return 'fresh';
 }
 /**
  * The checked task ids of a tasks.md body. The 16-hex id matches the workflows
@@ -385,14 +410,27 @@ function taskScope(tasks) {
     }
     return [...paths].sort();
 }
-/** The change directories an evidence run reads, active and archived. */
-async function listChanges(repoRoot) {
+/**
+ * The change directories an evidence run reads. A failed directory listing is
+ * reported as a gap and keeps the other roots readable.
+ */
+async function listChanges(repoRoot, gaps, onFailure) {
     const activeRoot = repoPath(repoRoot, 'openspec', 'changes');
-    const active = (await listDirectory(activeRoot))
+    const archivedRoot = repoPath(activeRoot, 'archive');
+    const listing = async (directory, label) => {
+        try {
+            return await listDirectory(directory);
+        }
+        catch {
+            onFailure();
+            gaps.push(`${label} is unreadable`);
+            return [];
+        }
+    };
+    const active = (await listing(activeRoot, 'the active change directory'))
         .filter((name) => name !== 'archive' && !name.startsWith('.'))
         .sort();
-    const archivedRoot = repoPath(activeRoot, 'archive');
-    const archived = (await listDirectory(archivedRoot))
+    const archived = (await listing(archivedRoot, 'the archived change directory'))
         .filter((name) => !name.startsWith('.'))
         .sort();
     return [
@@ -409,25 +447,45 @@ async function listChanges(repoRoot) {
     ];
 }
 /** Read every review record, checkpoint, and change artifact the window covers. */
-async function collectRecordFacts(repoRoot, since, until, gaps, sessionRefs) {
+async function collectRecordFacts(repoRoot, since, until, gaps, sessionRefs, freshTurns) {
+    const recordsRoot = repoPath(repoRoot, '.dsh', 'workflows', 'records');
     const reviewFiles = [];
-    for (const file of await listJsonFiles(repoPath(repoRoot, '.dsh', 'workflows', 'records'))) {
-        reviewFiles.push(repoPath(repoRoot, '.dsh', 'workflows', 'records', file));
-    }
-    const changeDirectories = await listChanges(repoRoot);
-    for (const change of changeDirectories) {
-        for (const file of await listDirectory(join(change.directory, 'reviews'))) {
-            if (file.endsWith('.json'))
-                reviewFiles.push(join(change.directory, 'reviews', file));
+    let reviewsUnreadable = 0;
+    try {
+        for (const file of await listJsonFiles(recordsRoot)) {
+            reviewFiles.push({ file: join(recordsRoot, file), full: true });
         }
     }
-    reviewFiles.sort();
+    catch {
+        reviewsUnreadable += 1;
+        gaps.push('the workflow review record directory is unreadable');
+    }
+    let changesDirectoriesUnreadable = 0;
+    const changeDirectories = await listChanges(repoRoot, gaps, () => {
+        changesDirectoriesUnreadable += 1;
+    });
+    for (const change of changeDirectories) {
+        try {
+            for (const file of await listDirectory(join(change.directory, 'reviews'))) {
+                if (file.endsWith('.json')) {
+                    reviewFiles.push({ file: join(change.directory, 'reviews', file), full: false });
+                }
+            }
+        }
+        catch {
+            reviewsUnreadable += 1;
+            gaps.push(`the review directory of change "${change.name}" is unreadable`);
+        }
+    }
+    reviewFiles.sort((left, right) => left.file.localeCompare(right.file));
     const parsed = new Map();
     const fresh = [];
     const freshIdentities = new Set();
-    let reviewsUnreadable = 0;
-    for (const file of reviewFiles) {
-        const record = await readJsonRecord(file);
+    let freshFullReview = false;
+    let freshPortableApproval = false;
+    let reviewsUndated = 0;
+    for (const entry of reviewFiles) {
+        const record = await readJsonRecord(entry.file);
         if (record === undefined) {
             reviewsUnreadable += 1;
             continue;
@@ -438,7 +496,18 @@ async function collectRecordFacts(repoRoot, since, until, gaps, sessionRefs) {
             continue;
         }
         parsed.set(review.identity, review);
-        if (reviewInWindow(record, since, until) && !freshIdentities.has(review.identity)) {
+        const state = reviewWindow(record, since, until);
+        if (state === 'undated') {
+            reviewsUndated += 1;
+            continue;
+        }
+        if (state === 'stale')
+            continue;
+        if (entry.full)
+            freshFullReview = true;
+        else
+            freshPortableApproval = true;
+        if (!freshIdentities.has(review.identity)) {
             freshIdentities.add(review.identity);
             fresh.push(review);
         }
@@ -446,7 +515,13 @@ async function collectRecordFacts(repoRoot, since, until, gaps, sessionRefs) {
     if (reviewsUnreadable > 0) {
         gaps.push(`${String(reviewsUnreadable)} review record(s) unreadable or malformed`);
     }
+    // A portable task approval is gate state, not a review observation. When the
+    // full record is gone, the window cannot prove what the reviewer examined.
+    if (freshPortableApproval && !freshFullReview) {
+        gaps.push('review evidence is a portable approval only; the full review record is missing');
+    }
     const classCounts = new Map();
+    let droppedExamples = 0;
     for (const review of fresh) {
         for (const finding of review.findings) {
             const entry = classCounts.get(finding.class) ?? {
@@ -456,6 +531,8 @@ async function collectRecordFacts(repoRoot, since, until, gaps, sessionRefs) {
             };
             entry.count += 1;
             const example = {
+                change: review.change,
+                ...(review.phase === undefined ? {} : { phase: review.phase }),
                 ...(finding.title === undefined
                     ? {}
                     : { title: bound(finding.title, FINDING_EXAMPLE_CHARS).text }),
@@ -466,15 +543,27 @@ async function collectRecordFacts(repoRoot, since, until, gaps, sessionRefs) {
                     ? {}
                     : { fix: bound(finding.fix, FINDING_DETAIL_CHARS).text }),
             };
-            const identity = [example.title, example.evidence, example.fix].join('\u0000');
-            if (Object.keys(example).length > 0 &&
-                !entry.seen.has(identity) &&
-                entry.examples.length < FINDING_EXAMPLES_PER_CLASS) {
+            const identity = [
+                review.change,
+                review.phase ?? '',
+                example.title,
+                example.evidence,
+                example.fix,
+            ].join('\u0000');
+            if (!entry.seen.has(identity)) {
                 entry.seen.add(identity);
-                entry.examples.push(example);
+                if (entry.examples.length < FINDING_EXAMPLES_PER_CLASS)
+                    entry.examples.push(example);
+                // A repeat that only the dropped example carried would stay invisible,
+                // so a dropped distinct example makes the window incomplete.
+                else
+                    droppedExamples += 1;
             }
             classCounts.set(finding.class, entry);
         }
+    }
+    if (droppedExamples > 0) {
+        gaps.push(`${String(droppedExamples)} distinct finding example(s) were dropped from their class; the window cannot prove a quiet absence`);
     }
     const findings = [...classCounts.entries()]
         .map(([name, entry]) => ({
@@ -483,16 +572,22 @@ async function collectRecordFacts(repoRoot, since, until, gaps, sessionRefs) {
         examples: entry.examples,
     }))
         .sort((left, right) => right.count - left.count || left.class.localeCompare(right.class));
-    const passTasksByChange = new Map();
+    // Completeness counts readable review records; the verdict stays separate and
+    // a failed review (ERROR) observed nothing. A section review names every task
+    // it covered in `taskIds`, so one such record can cover several checked tasks.
+    const reviewedTasksByChange = new Map();
     for (const review of parsed.values()) {
-        if (review.verdict !== 'PASS' || review.taskId === undefined)
+        if (review.verdict === 'ERROR')
             continue;
-        const set = passTasksByChange.get(review.change) ?? new Set();
-        set.add(review.taskId);
-        passTasksByChange.set(review.change, set);
+        const set = reviewedTasksByChange.get(review.change) ?? new Set();
+        if (review.taskId !== undefined)
+            set.add(review.taskId);
+        for (const id of review.taskIds)
+            set.add(id);
+        reviewedTasksByChange.set(review.change, set);
     }
     const changes = [];
-    let changesUnreadable = 0;
+    let changesUnreadable = changesDirectoriesUnreadable;
     let missingReviewRecords = 0;
     for (const change of changeDirectories) {
         let tasks = '';
@@ -511,11 +606,12 @@ async function collectRecordFacts(repoRoot, since, until, gaps, sessionRefs) {
                 changesUnreadable += 1;
         }
         const checkedIds = checkedTaskIds(tasks);
-        const passed = passTasksByChange.get(change.name) ?? new Set();
+        const reviewed = reviewedTasksByChange.get(change.name) ?? new Set();
         // Completeness is expected of active work; an archived change keeps its
         // historical context and is not a window coverage gap. Comparing the current
-        // checked ids with the PASS task ids catches a stale PASS whose count matches.
-        const covered = checkedIds.filter((id) => passed.has(id)).length;
+        // checked ids with the reviewed task ids catches a stale record whose count
+        // matches but whose tasks differ.
+        const covered = checkedIds.filter((id) => reviewed.has(id)).length;
         const missing = change.state === 'active' ? checkedIds.length - covered : 0;
         missingReviewRecords += missing;
         const fixes = [...proposal.matchAll(/^Fixes #(\d+)$/gmu)].map((match) => Number(match[1]));
@@ -535,7 +631,15 @@ async function collectRecordFacts(repoRoot, since, until, gaps, sessionRefs) {
     const checkpoints = [];
     let checkpointsUnreadable = 0;
     let checkpointsUnbound = 0;
-    for (const file of await listJsonFiles(repoPath(repoRoot, '.dsh', 'work-checkpoints'))) {
+    let checkpointFiles = [];
+    try {
+        checkpointFiles = await listJsonFiles(repoPath(repoRoot, '.dsh', 'work-checkpoints'));
+    }
+    catch {
+        checkpointsUnreadable += 1;
+        gaps.push('the checkpoint record directory is unreadable');
+    }
+    for (const file of checkpointFiles) {
         const record = await readJsonRecord(repoPath(repoRoot, '.dsh', 'work-checkpoints', file));
         if (record === undefined) {
             checkpointsUnreadable += 1;
@@ -547,20 +651,18 @@ async function collectRecordFacts(repoRoot, since, until, gaps, sessionRefs) {
             continue;
         }
         const turn = number(record.turn);
-        const time = text(record.time);
-        const at = time === undefined ? Number.NaN : Date.parse(time);
         const session = text(record.session);
         const ref = session === undefined ? undefined : sessionRefs.get(session);
-        // A checkpoint is fresh evidence only when its record binds a session this
-        // window read, a turn, and a time inside the window. Older records without
-        // that binding are counted separately, never treated as fresh observations.
+        // A checkpoint belongs to the window that first processes the end of its
+        // own turn. The record's own time may sit on either side of the boundary,
+        // and turn numbers keep a turn processed in an earlier window from counting
+        // again here.
         if (turn === undefined ||
             !Number.isSafeInteger(turn) ||
             turn < 1 ||
             ref === undefined ||
-            Number.isNaN(at) ||
-            (since !== undefined && at < since) ||
-            at >= until) {
+            session === undefined ||
+            !freshTurns.get(session)?.has(turn)) {
             checkpointsUnbound += 1;
             continue;
         }
@@ -589,16 +691,17 @@ async function collectRecordFacts(repoRoot, since, until, gaps, sessionRefs) {
         reviews: {
             source: 'reviews',
             examined: reviewFiles.length,
-            empty: reviewFiles.length === 0,
+            empty: reviewFiles.length === 0 && reviewsUnreadable === 0,
             missing: missingReviewRecords,
             unreadable: reviewsUnreadable,
             omitted: 0,
+            ...(reviewsUndated === 0 ? {} : { undated: reviewsUndated }),
         },
         changes,
         changesCoverage: {
             source: 'changes',
             examined: changes.length,
-            empty: changes.length === 0,
+            empty: changes.length === 0 && changesUnreadable === 0,
             missing: 0,
             unreadable: changesUnreadable,
             omitted: 0,
@@ -800,8 +903,10 @@ export async function collectEvidence(query, options) {
     const owner = [];
     const toolErrors = new Map();
     const sessionRefs = new Map();
+    const freshTurns = new Map();
     let unattributedToolErrors = 0;
     let injected = 0;
+    let truncatedOwner = 0;
     let usageSessions = 0;
     let usageTokens = 0;
     let inheritedSkipped = 0;
@@ -839,7 +944,12 @@ export async function collectEvidence(query, options) {
             eligible += 1;
             const sessionId = String(result.entry.record.header.id);
             sessionRefs.set(sessionId, result.ref);
-            owner.push(...result.reduced.owner);
+            freshTurns.set(sessionId, result.reduced.freshTurns);
+            for (const entry of result.reduced.owner) {
+                owner.push(entry);
+                if (entry.truncated === true)
+                    truncatedOwner += 1;
+            }
             injected += result.reduced.injected;
             inheritedSkipped += result.reduced.inheritedSkipped;
             processedSkipped += result.reduced.processedSkipped;
@@ -858,7 +968,12 @@ export async function collectEvidence(query, options) {
         gaps.push(`${String(snapshotsUnreadable)} session snapshot(s) unreadable`);
     }
     owner.sort((left, right) => left.at.localeCompare(right.at) || left.session.localeCompare(right.session));
-    const facts = await collectRecordFacts(options.repoRoot, options.since, options.until, gaps, sessionRefs);
+    // A truncated excerpt loses text the digest cannot rule out as the only
+    // evidence of a recurrence, so the window cannot establish a quiet absence.
+    if (truncatedOwner > 0) {
+        gaps.push(`${String(truncatedOwner)} owner message(s) were truncated; the window cannot prove a quiet absence`);
+    }
+    const facts = await collectRecordFacts(options.repoRoot, options.since, options.until, gaps, sessionRefs, freshTurns);
     const unreadable = (corpusUnreadable ? 1 : 0) + eventsUnreadable + snapshotsUnreadable;
     const sessions = {
         examined: records.length,

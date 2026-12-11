@@ -8,12 +8,14 @@
  *
  * - `window` — frozen eligibility window (`from` absent on the first run);
  * - `complete` — whether every input source was fully readable and joinable;
- * - `coverage` — per source: examined, empty, missing, unreadable, omitted;
+ * - `coverage` — per source: examined, empty, missing, unreadable, omitted, plus
+ *   unbound checkpoints and undated review records;
  * - `sessions` — selection counters, skipped inherited/processed events, usage;
  * - `ownerFeedback` — bounded direct-owner excerpts with an opaque session ref;
  * - `injectedMessages` — non-owner user messages, counted but never quoted;
  * - `toolErrors` — failed tool calls linked by call id, summarized per tool;
- * - `findings` — review-finding classes with counts and bounded distinct examples;
+ * - `findings` — review-finding classes with counts and bounded distinct examples
+ *   that carry the change and review phase;
  * - `checkpoints` — session ref, outcome, bottleneck action, remedy targets, turn;
  * - `changes` — active/archived changes with fixes, scope, review completeness;
  * - `omitted` — examples dropped by the 32 KiB bound, per list;
@@ -49,6 +51,8 @@ export interface SourceCoverage {
     readonly omitted: number;
     /** Checkpoint records that cannot be bound to a session, turn, and window. */
     readonly unbound?: number;
+    /** Review records without a usable time; retained context, never a fresh observation. */
+    readonly undated?: number;
 }
 /** Selection counters for the session corpus. */
 export interface SessionCoverage {
@@ -78,8 +82,10 @@ export interface OwnerFeedback {
     readonly text: string;
     readonly truncated?: true;
 }
-/** One bounded review-finding example with its evidence and proposed fix. */
+/** One bounded review-finding example with its evidence, fix, and origin. */
 export interface FindingExample {
+    readonly change: string;
+    readonly phase?: string;
     readonly title?: string;
     readonly evidence?: string;
     readonly fix?: string;
