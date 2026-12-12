@@ -1045,6 +1045,120 @@ describe('issue publisher', () => {
     expect(callsOf(github, 'issue', 'create')).toHaveLength(1)
   })
 
+  it('confirms a create the owner closed before its read-back, then reopens for a new event', async () => {
+    const { root, github, config } = await setup()
+    const tool = publishTool(root, github, config)
+    const call = {
+      job: 'exploratory',
+      title: 'Slow checkout',
+      body: 'The checkout takes 40 seconds on a warm cache.',
+      occurrence: 'window-1',
+      runId: 'run-1',
+    }
+    // The create lands, then its read-back fails; the owner closes the issue.
+    github.failViews = 1
+    await expect(tool.execute(call, exec)).rejects.toThrow(/transient read failure/u)
+    expect(callsOf(github, 'issue', 'create')).toHaveLength(1)
+    const issue = github.issues[0]
+    if (issue === undefined) throw new Error('the created issue is missing')
+    issue.state = 'CLOSED'
+    // The replay of the original event confirms the create by author and marker
+    // even though the issue is closed, and it sends no reopen.
+    const replay = await tool.execute(call, exec)
+    expect(replay).toMatchObject({ action: 'created', issue: issue.number })
+    expect(issue.state).toBe('CLOSED')
+    expect(callsOf(github, 'issue', 'reopen')).toHaveLength(0)
+    expect(await readPublication(root, 'exploratory')).toMatchObject({
+      runs: { 'run-1': 1 },
+      findings: { [fingerprintOf('exploratory', 'Slow checkout')]: { issue: issue.number } },
+    })
+    expect((await readPublication(root, 'exploratory'))?.pending).toBeUndefined()
+    // A new event goes through the ordinary reopen path.
+    const next = await tool.execute({ ...call, occurrence: 'window-2' }, exec)
+    expect(next).toMatchObject({ action: 'reopened', issue: issue.number })
+    expect(issue.state).toBe('OPEN')
+    expect(issue.comments).toHaveLength(1)
+  })
+
+  it('recovers an interrupted create once the labelled search proves absence', async () => {
+    const { root, github, config } = await setup()
+    const tool = publishTool(root, github, config)
+    const fingerprint = fingerprintOf('exploratory', 'Slow checkout')
+    // Interrupted after saving the pending note and before the external create:
+    // no issue exists, so the retry must reconcile instead of stopping forever.
+    await writePublication(root, 'exploratory', {
+      findings: {},
+      runs: {},
+      pending: {
+        [fingerprint]: {
+          runId: 'run-1',
+          occurrence: 'window-1',
+          startedAt: '2026-12-12T00:00:00.000Z',
+        },
+      },
+    })
+    const replay = await tool.execute(
+      {
+        job: 'exploratory',
+        title: 'Slow checkout',
+        body: 'The checkout takes 40 seconds on a warm cache.',
+        occurrence: 'window-1',
+        runId: 'run-1',
+      },
+      exec,
+    )
+    expect(replay).toMatchObject({ action: 'created', issue: 1 })
+    expect(callsOf(github, 'issue', 'create')).toHaveLength(1)
+    // A different finding is not blocked by the recovered note either.
+    const other = await tool.execute(
+      {
+        job: 'exploratory',
+        title: 'Slow test suite',
+        body: 'A separate finding in the same run.',
+        occurrence: 'window-1',
+        runId: 'run-1',
+      },
+      exec,
+    )
+    expect(other).toMatchObject({ action: 'created', issue: 2 })
+    expect(callsOf(github, 'issue', 'create')).toHaveLength(2)
+    expect((await readPublication(root, 'exploratory'))?.pending).toBeUndefined()
+  })
+
+  it('keeps an unfinished create when the labelled search cannot prove absence', async () => {
+    const { root, github, config } = await setup()
+    const tool = publishTool(root, github, config)
+    const fingerprint = fingerprintOf('exploratory', 'Slow checkout')
+    await writePublication(root, 'exploratory', {
+      findings: {},
+      runs: {},
+      pending: {
+        [fingerprint]: {
+          runId: 'run-1',
+          occurrence: 'window-1',
+          startedAt: '2026-12-12T00:00:00.000Z',
+        },
+      },
+    })
+    for (let index = 0; index < 1000; index += 1) {
+      github.seed({ title: `issue ${String(index)}`, body: 'unrelated' })
+    }
+    await expect(
+      tool.execute(
+        {
+          job: 'exploratory',
+          title: 'Slow checkout',
+          body: 'The checkout takes 40 seconds on a warm cache.',
+          occurrence: 'window-1',
+          runId: 'run-1',
+        },
+        exec,
+      ),
+    ).rejects.toThrow(/1000-issue bound/u)
+    expect(callsOf(github, 'issue', 'create')).toHaveLength(0)
+    expect((await readPublication(root, 'exploratory'))?.pending?.[fingerprint]).toBeDefined()
+  })
+
   it('treats a confirmed event replay as finished and never reopens', async () => {
     const { root, github, config } = await setup()
     const publish = (occurrence: string): ReturnType<typeof publishDraft> =>
