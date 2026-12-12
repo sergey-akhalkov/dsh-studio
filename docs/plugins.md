@@ -263,35 +263,38 @@ profile's `cordis.patch.yml`, then start a fresh session. The run needs an authe
 (`gh auth status`), the `openspec` CLI with a root in the checkout (`openspec list --json` returns a
 `root` object), and the three labels `retro`, `retro:repeat`, and `retro:hot`. Create each missing
 label once with `gh label create <name> --description "Session retrospective"`. The
-`node scripts/session-retro.ts preflight --json` step checks all of these and prints one remedy
+`session_retro_publish(action: "preflight")` call checks all of these and prints one remedy
 without writing anything to GitHub.
 
-**The weekly run.** The owner creates one weekly new-session Harness task for this checkout with the
-prompt `Run the session-retro skill in this repository.` The first run covers retained eligible
-history; every later run covers `[previous cutoff, run time - 24 hours)`. A session is eligible only
-after 24 hours without activity, and a run that failed or was interrupted reuses its pending window
-instead of moving the cutoff. The task and the row are the only schedule: nothing in the setup
-installs a timer.
+**The scheduled run.** The cadence is the `retro` job in the automation registry
+(`.dsh/backlog.json`), which the backlog bootstrap turns into one Harness task; the setup itself
+installs no timer, so a profile without the backlog bundle keeps the manual weekly task. The first
+run covers retained eligible history; every later run covers `[previous cutoff, run time - 24
+hours)`. A session is eligible only after 24 hours without activity, and a run that failed or was
+interrupted reuses its pending window instead of moving the cutoff. The retro job reads evidence
+from the owner's main checkout and keeps its progress in the main checkout's `.dsh/session-retro`
+even when the run itself happens in the automation checkout.
 
 **Evidence and publication.** The skill calls `session_retro_evidence` once with the frozen window
 and the processed positions. The Host returns one digest bounded at 32 KiB: explicit coverage per
 source, bounded direct-owner excerpts, review-finding counts, checkpoints, and change context. It
 never returns a transcript. One synthesis then reads the canonical inventory
-(`node scripts/session-retro.ts inventory --json`, every open and closed issue with comments) and the
+(`session_retro_publish(action: "inventory")`, every open and closed issue with comments) and the
 active changes from `openspec list --json`, matches by hidden key and by meaning, and proposes at most
 three new issues. Recurrences resolve first: the second distinct window adds `retro:repeat`, the third
 adds `retro:hot`, and one comment per issue and window carries
 `<!-- dsh-studio:retro-window=<window> -->`. A closed issue that recurs is reopened with that comment.
 
-**Publication gate and recovery.** Every public write goes through the checked script:
-`node scripts/session-retro.ts publish --plan .dsh/session-retro/plan.json`. It re-runs preflight,
+**Publication gate and recovery.** Every public write goes through the bundled publisher tool, which
+ships inside the bundle so no checkout needs a copied script:
+`session_retro_publish(action: "publish", plan: …)`. It re-runs preflight,
 re-reads the whole inventory and active changes before any create, validates the exact outgoing
 title, body, hidden markers, and comments with the repository's path and credential scanners plus
 session-identifier, quote, traversal, untracked-path, and foreign-project rules, then applies one
 change at a time. Each write is read back and compared with the approved content; only then is the
 window recorded as successful. The private state under `.dsh/session-retro/` holds the cutoffs, the
 pending window, processed event positions, and quiet-window state; it holds no candidate text, and
-the script deletes the plan file after success.
+the tool deletes the plan file after success.
 
 Recovery is a rerun with the same plan: the issue markers make a lost create response, a comment
 posted before its labels, and a label or state update before its comment reconcilable without a
@@ -315,6 +318,29 @@ Coverage lives in [`packages/plugin-session-retro/test`](../packages/plugin-sess
 against a fake session-query service, the skill text, and the publication plan against an in-memory
 `gh` stub (pagination, comment-only and closed matches, `Fixes` versus `Refs`, the create cap,
 recurrence labels, quiet closes, replay, a lost create response, and an interrupted write).
+
+## Backlog automation
+
+[`packages/plugin-backlog`](../packages/plugin-backlog) is a Host-only bundle that turns approved
+issues into reviewable change pull requests and merged changes into batches. It ships one row,
+**disabled**, and no timer of its own.
+
+| Bundle                                                     | Row                  | Setup default | Guide                                          |
+| ---------------------------------------------------------- | -------------------- | ------------- | ---------------------------------------------- |
+| [`@dsh-studio/plugin-backlog`](../packages/plugin-backlog) | `dsh-studio-backlog` | disabled      | [backlog-automation.md](backlog-automation.md) |
+
+The machine-local registry `.dsh/backlog.json` declares the four discovery jobs (triage,
+retrospective, exploratory, refactoring), the implementation job and exactly one monitor, each with
+its labels, caps and schedule. A bootstrap creates one Harness task per enabled job plus the monitor
+inside one dedicated clean automation checkout and copies the registry there; the owner's main
+checkout is not written, and its `.dsh/backlog.json` stays the source the bootstrap reads. Every
+automation write is authored by the GitHub App whose private key lives in a profile secret, never in
+the repository, so the owner's own credentials are never used and the app cannot approve its own pull
+request. The owner approves with a standard GitHub review: the Host signs an approval receipt for the
+plan digest of that exact approved commit, the archive gate refuses a receipt whose digest differs
+from the current `PASS`, and the merge waits for a second approval of the archive commit. The
+read-only owner board lists both pull requests of a change, its state and the next owner action. Full
+setup, limits and rollback are in [backlog-automation.md](backlog-automation.md).
 
 ## Goal continuity
 
