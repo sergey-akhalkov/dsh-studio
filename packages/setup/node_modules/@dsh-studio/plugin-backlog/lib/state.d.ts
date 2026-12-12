@@ -167,6 +167,20 @@ export interface SelectionRecord {
 export declare function selectionFile(root: string): string;
 export declare function readSelection(root: string): Promise<SelectionRecord | undefined>;
 export declare function writeSelection(root: string, record: SelectionRecord): Promise<void>;
+/**
+ * The pull-request create one proposal run journaled but has not confirmed yet.
+ * It is written before the create and cleared after the read-back, so a retry
+ * resolves the same pull request instead of creating a second one.
+ */
+export interface PendingProposalPublication {
+    readonly change: string;
+    readonly branch: string;
+    readonly issues: readonly number[];
+    /** The journal before the create, so the retry counts the publication once. */
+    readonly usedBefore: readonly number[];
+    readonly publishedBefore: number;
+    readonly startedAt: number;
+}
 /** What one proposal run has already published; the registry cap is per run. */
 export interface ProposalRunRecord {
     readonly runId: string;
@@ -174,6 +188,8 @@ export interface ProposalRunRecord {
     readonly used: readonly number[];
     /** Proposal pull requests this run already opened. */
     readonly published: number;
+    /** An unfinished publication of this run, resolved by the next `open`. */
+    readonly pending?: PendingProposalPublication;
 }
 /**
  * The cap record of one run. A later run's selection and the one selection

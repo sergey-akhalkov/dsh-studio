@@ -74,13 +74,21 @@ function approvedView(): CommandResult {
 /** A release timeline: the closeout comment, its close, and a later reopen. */
 function releaseTimeline(
   comment: string,
-  options: { readonly closed?: boolean; readonly reopened?: boolean } = {},
+  options: {
+    readonly closed?: boolean
+    readonly reopened?: boolean
+    readonly reason?: string
+  } = {},
 ): CommandResult {
   const events: unknown[] = [
     { event: 'commented', body: comment, created_at: '2026-09-01T10:00:00Z' },
   ]
   if (options.closed !== false) {
-    events.push({ event: 'closed', created_at: '2026-09-01T10:01:00Z' })
+    events.push({
+      event: 'closed',
+      state_reason: options.reason ?? 'completed',
+      created_at: '2026-09-01T10:01:00Z',
+    })
   }
   if (options.reopened !== false) {
     events.push({ event: 'reopened', created_at: '2026-10-01T10:00:00Z' })
@@ -339,7 +347,9 @@ describe('proposal selection', () => {
       exec,
     )) as { candidates: Array<{ issue: number }> }
     expect(selection.candidates.map((candidate) => candidate.issue)).toEqual([1])
-    expect(realTree.calls.filter((call) => call.args[0] === 'show')).toHaveLength(2)
+    // One read for the selection and one for the owner gate before it is saved;
+    // only the two proposal files are shown, never the 700 other change files.
+    expect(realTree.calls.filter((call) => call.args[0] === 'show')).toHaveLength(4)
     // More than the bound of proposals still stops the selection.
     const oversized = tree(
       Array.from({ length: 601 }, (_, index) => `openspec/changes/c${String(index)}/proposal.md`),
@@ -427,6 +437,84 @@ describe('proposal selection', () => {
       { issue: 1, title: 'Close failed', reason: 'archived unreleased', detail: 'old' },
     ])
   })
+
+  it('does not treat a manual not-planned close as the release close', async () => {
+    const directory = await tempRoot()
+    await holdLock(directory)
+    const archived = 'openspec/changes/archive/2026-09-01-old'
+    const closeout = [
+      'Shipped in v6.1.0.',
+      `- Change: \`${archived}\``,
+      '<!-- dsh-studio:closed-by=v6.1.0 -->',
+    ].join('\n')
+    const stub = new Stub((command, args) => {
+      if (command === 'gh' && args[0] === 'issue' && args[1] === 'list') {
+        return ok(JSON.stringify([issue(1, 'Manual close', ['approved for work'])]))
+      }
+      if (command === 'gh' && args[0] === 'issue' && args[1] === 'view') return approvedView()
+      if (command === 'gh' && args[0] === 'pr') return ok('[]')
+      // The release close failed; the owner closed the issue as not_planned and
+      // reopened it, which is no proof that the release shipped it.
+      if (command === 'gh' && args[0] === 'api') {
+        return releaseTimeline(closeout, { reason: 'not_planned' })
+      }
+      if (command === 'git' && args[0] === 'fetch') return ok()
+      if (command === 'git' && args[0] === 'ls-tree') {
+        return ok(`${archived}/proposal.md`)
+      }
+      if (command === 'git' && args[0] === 'show') return ok('Fixes #1\n')
+      return failed()
+    })
+    const selection = (await proposalTool(directory, stub).execute(
+      { action: 'select', runId: 'run-1' },
+      exec,
+    )) as { candidates: unknown[]; skipped: unknown[] }
+    expect(selection.candidates).toEqual([])
+    expect(selection.skipped).toEqual([
+      { issue: 1, title: 'Manual close', reason: 'archived unreleased', detail: 'old' },
+    ])
+  })
+
+  it('stops when the open pull-request list reaches its bound', async () => {
+    const directory = await tempRoot()
+    await holdLock(directory)
+    const listed = (count: number, lastBody: string): Stub =>
+      new Stub((command, args) => {
+        if (command === 'gh' && args[0] === 'issue' && args[1] === 'list') {
+          return ok(JSON.stringify([issue(7, 'Seven', ['approved for work'])]))
+        }
+        if (command === 'gh' && args[0] === 'pr' && args[1] === 'list') {
+          const entries = Array.from({ length: count }, (_, index) => ({
+            number: index + 1,
+            headRefName: 'automation/change/old',
+            body: `Refs #${String(index + 1000)}\n`,
+          }))
+          const last = entries[count - 1]
+          if (last !== undefined) last.body = lastBody
+          return ok(JSON.stringify(entries))
+        }
+        if (command === 'git' && args[0] === 'fetch') return ok()
+        if (command === 'git' && args[0] === 'ls-tree') return ok('')
+        return failed()
+      })
+    // The reviewer's list cut the pull request that names #7 at position 501: a
+    // full page proves nothing, so the selection stops instead of choosing #7.
+    await expect(
+      proposalTool(directory, listed(500, 'Refs #9999\n')).execute(
+        { action: 'select', runId: 'run-1' },
+        exec,
+      ),
+    ).rejects.toThrow(/open pull-request list reached its 500-pull-request bound/u)
+    // The same pull request at position 499 is inside the page and excludes #7.
+    const selection = (await proposalTool(directory, listed(499, 'Refs #7\n')).execute(
+      { action: 'select', runId: 'run-1' },
+      exec,
+    )) as { candidates: unknown[]; skipped: unknown[] }
+    expect(selection.candidates).toEqual([])
+    expect(selection.skipped).toEqual([
+      { issue: 7, title: 'Seven', reason: 'live proposal', detail: '#499' },
+    ])
+  })
 })
 
 describe('proposal change creation', () => {
@@ -434,11 +522,13 @@ describe('proposal change creation', () => {
     const directory = await tempRoot()
     const stub = new Stub((command, args) => {
       if (command === 'gh' && args[0] === 'issue' && args[1] === 'view') return approvedView()
+      if (command === 'gh' && args[0] === 'pr' && args[1] === 'list') return ok('[]')
       if (command === 'git' && args[0] === 'rev-parse' && args[1] === '--abbrev-ref') {
         return ok('main\n')
       }
       if (command === 'git' && args[0] === 'rev-parse') return failed()
       if (command === 'git' && args[0] === 'fetch') return ok()
+      if (command === 'git' && args[0] === 'ls-tree') return ok('')
       if (command === 'git' && args[0] === 'switch') return ok()
       return failed(`unsupported ${command} ${args.join(' ')}`)
     })
@@ -629,6 +719,7 @@ function passReviews(): ReviewStatusApi {
 function openRunner(overrides: {
   readonly validate?: CommandResult
   readonly openPullRequests?: unknown
+  readonly livePullRequests?: unknown
   readonly status?: string
   readonly branchPaths?: string
   readonly diff?: (args: readonly string[]) => string
@@ -636,7 +727,7 @@ function openRunner(overrides: {
   readonly author?: string
   readonly remote?: string
   readonly issues?: unknown
-  readonly changeTree?: string
+  readonly target?: readonly { readonly path: string; readonly body: string }[]
   readonly approval?: () => boolean
 }): Stub {
   const validation = commandInvocation('openspec', ['validate', 'add-thing', '--strict'])
@@ -660,7 +751,13 @@ function openRunner(overrides: {
     }
     if (command === 'git' && args[0] === 'push') return ok()
     if (command === 'git' && args[0] === 'fetch') return ok()
-    if (command === 'git' && args[0] === 'ls-tree') return ok(overrides.changeTree ?? '')
+    if (command === 'git' && args[0] === 'ls-tree') {
+      return ok((overrides.target ?? []).map((entry) => entry.path).join('\n'))
+    }
+    if (command === 'git' && args[0] === 'show') {
+      const body = (overrides.target ?? []).find((entry) => args[1]?.endsWith(entry.path))?.body
+      return ok(body ?? '')
+    }
     if (command === validation.command && args.join('\u0000') === validation.args.join('\u0000')) {
       return overrides.validate ?? ok()
     }
@@ -673,7 +770,11 @@ function openRunner(overrides: {
         : approvedView()
     }
     if (command === 'gh' && args[0] === 'pr' && args[1] === 'list') {
-      return ok(JSON.stringify(overrides.openPullRequests ?? []))
+      // The branch check scopes to `--head`; the live-proposal read lists them all.
+      const listed = args.includes('--head')
+        ? (overrides.openPullRequests ?? [])
+        : (overrides.livePullRequests ?? overrides.openPullRequests ?? [])
+      return ok(JSON.stringify(listed))
     }
     if (command === 'gh' && args[0] === 'pr' && args[1] === 'create') {
       return ok('https://github.com/owner/repo/pull/12\n')
@@ -682,6 +783,7 @@ function openRunner(overrides: {
       return ok(
         JSON.stringify({
           number: 12,
+          url: 'https://github.com/owner/repo/pull/12\n',
           headRefName: 'automation/change/add-thing',
           baseRefName: 'main',
           body: overrides.postedBody ?? 'Plan summary\n\nRefs #7\n',
@@ -772,6 +874,9 @@ describe('proposal pull request', () => {
     const create = stub.findCreate()
     expect(create?.args).toContain('--label')
     expect(create?.args).toContain('automation')
+    // The create answers with the app installation token, never the owner login.
+    expect(create?.env?.GH_TOKEN).toBe('installation-token')
+    expect(create?.env?.GITHUB_TOKEN).toBe('installation-token')
     const body = create?.args[create.args.indexOf('--body') + 1] ?? ''
     expect(body).toContain('Refs #7')
     expect(body).not.toMatch(/Fixes|Closes|Resolves/u)
@@ -1108,8 +1213,18 @@ interface CapState {
   readonly created: Array<{ readonly number: number; readonly head: string; readonly body: string }>
 }
 
+/** Failure switches for the cap journal retry sequence. */
+interface CapOptions {
+  /** The next `gh pr view` reports a failure while this returns true. */
+  readonly viewFails?: () => boolean
+  /** The next `gh pr create` reports a failure while this returns true. */
+  readonly createFails?: () => boolean
+  /** Hide the created pull requests from `gh pr list` (the owner closed them). */
+  readonly hideCreated?: () => boolean
+}
+
 /** A checkout and tracker stub that remembers the branches and pull requests of one run. */
-function capRunner(state: CapState): Stub {
+function capRunner(state: CapState, options: CapOptions = {}): Stub {
   return new Stub((command, args) => {
     if (command === 'gh' && args[0] === 'issue' && args[1] === 'list') {
       return ok(
@@ -1121,6 +1236,7 @@ function capRunner(state: CapState): Stub {
     }
     if (command === 'gh' && args[0] === 'issue' && args[1] === 'view') return approvedView()
     if (command === 'gh' && args[0] === 'pr' && args[1] === 'list') {
+      if (options.hideCreated?.() === true) return ok('[]')
       return ok(
         JSON.stringify(
           state.created.map((made) => ({
@@ -1132,6 +1248,7 @@ function capRunner(state: CapState): Stub {
       )
     }
     if (command === 'gh' && args[0] === 'pr' && args[1] === 'create') {
+      if (options.createFails?.() === true) return failed('create failed')
       const head = args[args.indexOf('--head') + 1] ?? ''
       const body = args[args.indexOf('--body') + 1] ?? ''
       const number = 20 + state.created.length
@@ -1139,11 +1256,13 @@ function capRunner(state: CapState): Stub {
       return ok(`https://github.com/owner/repo/pull/${String(number)}\n`)
     }
     if (command === 'gh' && args[0] === 'pr' && args[1] === 'view') {
+      if (options.viewFails?.() === true) return failed('view failed')
       const number = Number(args[2])
       const made = state.created.find((entry) => entry.number === number)
       return ok(
         JSON.stringify({
           number,
+          url: `https://github.com/owner/repo/pull/${String(number)}\n`,
           headRefName: made?.head,
           baseRefName: 'main',
           body: made?.body,
@@ -1324,7 +1443,8 @@ describe('proposal run authority', () => {
       monitorLogin: 'dsh-agent[bot]',
     })
     const state: CapState = { branch: 'main', created: [] }
-    const stub = capRunner(state)
+    let hideCreated = false
+    const stub = capRunner(state, { hideCreated: () => hideCreated })
     const config = parseBacklogConfig(
       JSON.stringify({ jobs: [{ id: 'proposal', cap: 1 }] }),
       directory,
@@ -1356,7 +1476,9 @@ describe('proposal run authority', () => {
     })
 
     // The same run may not open a second pull request for the same issue on
-    // another branch.
+    // another branch. The owner closed the first pull request, so the live
+    // proposal gate no longer excludes the issue and the run journal must.
+    hideCreated = true
     await tool.execute({ action: 'prepare', name: 'add-b', runId: 'run-1' }, exec)
     await writePlan(directory, 'add-b', 'Fixes #7\n')
     await expect(
@@ -1366,6 +1488,7 @@ describe('proposal run authority', () => {
       ),
     ).rejects.toThrow(/already opened a proposal pull request for issue #7/u)
     expect(state.created).toHaveLength(1)
+    hideCreated = false
 
     // A repeated select counts the published proposal and offers no third issue.
     const again = (await tool.execute({ action: 'select', runId: 'run-1' }, exec)) as {
@@ -1450,5 +1573,169 @@ describe('proposal run authority', () => {
       body: 'Related work: Refs #7',
     })) as { number: number }
     expect(opened.number).toBe(12)
+  })
+
+  it('refuses to prepare when an active change appeared on the target branch after select', async () => {
+    const directory = await tempRoot()
+    await holdLock(directory)
+    // The reviewer's start: #7 is selected from a target tree with no owner.
+    const selecting = openRunner({ issues: [issue(7, 'Seven', ['approved for work'])] })
+    const selection = (await proposalTool(directory, selecting).execute(
+      { action: 'select', runId: 'run-1' },
+      exec,
+    )) as { candidates: Array<{ issue: number }> }
+    expect(selection.candidates.map((candidate) => candidate.issue)).toEqual([7])
+    // Another plan that fixes #7 appears on the fetched target branch.
+    const preparing = new Stub((command, args) => {
+      if (command === 'gh' && args[0] === 'issue' && args[1] === 'view') return approvedView()
+      if (command === 'gh' && args[0] === 'pr' && args[1] === 'list') return ok('[]')
+      if (command === 'git' && args[0] === 'fetch') return ok()
+      if (command === 'git' && args[0] === 'ls-tree') {
+        return ok('openspec/changes/add-other/proposal.md')
+      }
+      if (command === 'git' && args[0] === 'show') return ok('Fixes #7\n')
+      return failed(`unsupported ${command} ${args.join(' ')}`)
+    })
+    await expect(
+      proposalTool(directory, preparing).execute(
+        { action: 'prepare', name: 'add-a', runId: 'run-1' },
+        exec,
+      ),
+    ).rejects.toThrow(/is named by the active change "add-other" on main/u)
+    expect(preparing.calls.some((call) => call.args[0] === 'switch')).toBe(false)
+  })
+
+  it('refuses to publish when an active change appeared on the target branch after select', async () => {
+    const stub = openRunner({
+      target: [{ path: 'openspec/changes/add-other/proposal.md', body: 'Fixes #7\n' }],
+    })
+    await expect(openFixture(stub, { reviews: passReviews() })).rejects.toThrow(
+      /is named by the active change "add-other" on main/u,
+    )
+    expect(stub.findPush()).toBeUndefined()
+    expect(stub.findCreate()).toBeUndefined()
+  })
+
+  it('refuses to publish when another branch already has an open proposal for the issue', async () => {
+    const stub = openRunner({
+      livePullRequests: [{ number: 40, headRefName: 'automation/change/other', body: 'Refs #7\n' }],
+    })
+    await expect(openFixture(stub, { reviews: passReviews() })).rejects.toThrow(
+      /already named by the open proposal pull request #40/u,
+    )
+    expect(stub.findPush()).toBeUndefined()
+    expect(stub.findCreate()).toBeUndefined()
+  })
+
+  it('refuses a created pull request that the app did not author', async () => {
+    const stub = openRunner({ author: 'owner' })
+    await expect(openFixture(stub, { reviews: passReviews() })).rejects.toThrow(
+      /not authored by the app dsh-agent\[bot\]/u,
+    )
+    expect(stub.findCreate()).toBeDefined()
+  })
+
+  it('journals the cap before the read-back and recovers the pull request on retry', async () => {
+    const directory = await tempRoot()
+    await writeIdentity(directory, {
+      appLogin: 'dsh-agent[bot]',
+      ownerLogin: 'owner',
+      monitorLogin: 'dsh-agent[bot]',
+    })
+    const state: CapState = { branch: 'main', created: [] }
+    let viewFails = true
+    const stub = capRunner(state, { viewFails: () => viewFails })
+    const config = parseBacklogConfig(
+      JSON.stringify({ jobs: [{ id: 'proposal', cap: 1 }] }),
+      directory,
+    )
+    await holdLock(directory)
+    const tool = proposalTool(directory, stub, { config, reviews: passEveryReview() })
+    const selection = (await tool.execute({ action: 'select', runId: 'run-1' }, exec)) as {
+      candidates: Array<{ issue: number }>
+    }
+    expect(selection.candidates.map((candidate) => candidate.issue)).toEqual([7])
+    await tool.execute({ action: 'prepare', name: 'add-a', runId: 'run-1' }, exec)
+    await writePlan(directory, 'add-a', 'Fixes #7\n')
+    // The reviewer's sequence: the pull request is created, then `gh pr view` fails.
+    await expect(
+      tool.execute(
+        { action: 'open', name: 'add-a', runId: 'run-1', title: 'A', issues: [7] },
+        exec,
+      ),
+    ).rejects.toThrow(/could not be read back/u)
+    expect(state.created).toHaveLength(1)
+    // The cap and the issue are journaled before the failed check, so the run
+    // can never choose or publish a second issue past its cap.
+    expect(await readProposalRun(directory, 'run-1')).toEqual({
+      runId: 'run-1',
+      used: [7],
+      published: 1,
+      pending: {
+        change: 'add-a',
+        branch: 'automation/change/add-a',
+        issues: [7],
+        usedBefore: [],
+        publishedBefore: 0,
+        startedAt: NOW,
+      },
+    })
+    const again = (await tool.execute({ action: 'select', runId: 'run-1' }, exec)) as {
+      candidates: unknown[]
+      skipped: unknown[]
+    }
+    expect(again.candidates).toEqual([])
+    expect(again.skipped).toContainEqual({
+      issue: 7,
+      title: 'Seven',
+      reason: 'live proposal',
+      detail: '#20',
+    })
+    expect(again.skipped).toContainEqual({ issue: 8, title: 'Eight', reason: 'cap' })
+    // The retry confirms the pull request the run already created, never a second.
+    viewFails = false
+    const recovered = (await tool.execute(
+      { action: 'open', name: 'add-a', runId: 'run-1', title: 'A', issues: [7] },
+      exec,
+    )) as { number: number; branch: string }
+    expect(recovered).toMatchObject({ number: 20, branch: 'automation/change/add-a' })
+    expect(state.created).toHaveLength(1)
+    expect(await readProposalRun(directory, 'run-1')).toEqual({
+      runId: 'run-1',
+      used: [7],
+      published: 1,
+    })
+  })
+
+  it('spends nothing when the create itself reports a failure', async () => {
+    const directory = await tempRoot()
+    await writeIdentity(directory, {
+      appLogin: 'dsh-agent[bot]',
+      ownerLogin: 'owner',
+      monitorLogin: 'dsh-agent[bot]',
+    })
+    const state: CapState = { branch: 'main', created: [] }
+    const stub = capRunner(state, { createFails: () => true })
+    const config = parseBacklogConfig(
+      JSON.stringify({ jobs: [{ id: 'proposal', cap: 1 }] }),
+      directory,
+    )
+    await holdLock(directory)
+    const tool = proposalTool(directory, stub, { config, reviews: passEveryReview() })
+    await tool.execute({ action: 'select', runId: 'run-1' }, exec)
+    await tool.execute({ action: 'prepare', name: 'add-a', runId: 'run-1' }, exec)
+    await writePlan(directory, 'add-a', 'Fixes #7\n')
+    await expect(
+      tool.execute(
+        { action: 'open', name: 'add-a', runId: 'run-1', title: 'A', issues: [7] },
+        exec,
+      ),
+    ).rejects.toThrow(/pull request could not be created: create failed/u)
+    expect(state.created).toHaveLength(0)
+    expect(await readProposalRun(directory, 'run-1')).toEqual({
+      runId: 'run-1',
+      used: [],
+      published: 0,
+    })
   })
 })

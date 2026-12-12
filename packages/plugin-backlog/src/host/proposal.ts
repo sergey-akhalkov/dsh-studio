@@ -7,6 +7,8 @@ import { type BacklogConfig, jobById, readBacklogConfig } from './config.js'
 import { appTokenEnv } from './github.js'
 import {
   type IdentityRecord,
+  type PendingProposalPublication,
+  type ProposalRunRecord,
   readCheckoutLock,
   readIdentity,
   readProposalRun,
@@ -153,7 +155,7 @@ async function gh(
   })
 }
 
-async function readOpenIssues(input: SelectionInput): Promise<ProposalIssue[]> {
+async function readOpenIssues(input: GhInput): Promise<ProposalIssue[]> {
   const listed = await gh(input, [
     'issue',
     'list',
@@ -187,7 +189,7 @@ async function readOpenIssues(input: SelectionInput): Promise<ProposalIssue[]> {
 }
 
 /** Issues named by an open proposal pull request's body, with that pull request. */
-async function readLiveProposals(input: SelectionInput): Promise<Map<number, number>> {
+async function readLiveProposals(input: GhInput): Promise<Map<number, number>> {
   const listed = await gh(input, [
     'pr',
     'list',
@@ -203,6 +205,12 @@ async function readLiveProposals(input: SelectionInput): Promise<Map<number, num
   }
   const parsed = parseJson(listed.stdout, 'gh pr list')
   if (!Array.isArray(parsed)) fail('gh pr list returned a non-array')
+  // A full page cannot prove that a later pull request does not name the issue.
+  if (parsed.length >= PR_LIMIT) {
+    fail(
+      `the open pull-request list reached its ${String(PR_LIMIT)}-pull-request bound without proving absence; nothing was selected`,
+    )
+  }
   const live = new Map<number, number>()
   for (const entry of parsed) {
     if (!isRecord(entry)) continue
@@ -326,8 +334,10 @@ function firstAfter(times: readonly string[], after: string): string | undefined
  * The archived change paths a release closeout already closed this issue for.
  * A closeout comment alone is no proof: the publisher comments and then closes,
  * so a failed close leaves the issue open with the comment. Released therefore
- * needs a close after the comment and a reopen after that close, which is what
- * an open issue the release actually shipped and the owner reopened shows.
+ * needs the release close (a `completed` close is the one the closeout performs)
+ * after the comment and a reopen after that close, which is what an open issue
+ * the release actually shipped and the owner reopened shows. A manual close with
+ * another reason is the owner's own action and proves nothing about a release.
  */
 async function closeoutReleased(input: GhInput, issue: number): Promise<ReadonlySet<string>> {
   const released = new Set<string>()
@@ -348,7 +358,7 @@ async function closeoutReleased(input: GhInput, issue: number): Promise<Readonly
     if (!isRecord(event)) continue
     const at = typeof event.created_at === 'string' ? event.created_at : ''
     if (event.event === 'closed' && at !== '') {
-      closes.push(at)
+      if (event.state_reason === 'completed') closes.push(at)
       continue
     }
     if (event.event === 'reopened' && at !== '') {
@@ -387,6 +397,7 @@ export async function selectProposalCandidates(input: SelectionInput): Promise<P
     approval,
     now: input.now ?? Date.now,
     gh: input.gh,
+    git: input.git,
     token: input.token,
     ...(input.signal === undefined ? {} : { signal: input.signal }),
   }
@@ -554,6 +565,7 @@ export async function prepareChange(input: PrepareInput): Promise<PreparedChange
     approval: input.approval,
     now,
     gh: input.gh,
+    git: input.git,
     token: input.token,
     ...(input.signal === undefined ? {} : { signal: input.signal }),
   }
@@ -744,6 +756,7 @@ interface RunAuthority {
   readonly approval: string
   readonly now: () => number
   readonly gh: CommandRunner
+  readonly git: CommandRunner
   readonly token: string
   readonly signal?: AbortSignal
 }
@@ -800,11 +813,36 @@ async function requireCurrentApproval(
 }
 
 /**
+ * Stop unless no active target-branch change and no open proposal pull request
+ * already owns an issue about to be named. The target branch is fetched again,
+ * so an owner that appeared after the selection cannot become a second proposal
+ * for the same issue.
+ */
+async function requireUnownedIssues(run: RunAuthority, issues: readonly number[]): Promise<void> {
+  const changes = await readTargetChanges(run.git, run.root, TARGET_BRANCH, run.signal)
+  const live = await readLiveProposals(run)
+  for (const issue of new Set(issues)) {
+    const active = changes.active.get(issue)
+    if (active !== undefined) {
+      fail(
+        `issue #${String(issue)} is named by the active change "${active}" on ${TARGET_BRANCH}; a proposal may not resolve an issue an active change already fixes`,
+      )
+    }
+    const pullRequest = live.get(issue)
+    if (pullRequest !== undefined) {
+      fail(
+        `issue #${String(issue)} is already named by the open proposal pull request #${String(pullRequest)}; one issue gets one proposal`,
+      )
+    }
+  }
+}
+
+/**
  * The one authority gate for the whole proposal run: the recorded automation
- * checkout, the live proposal lock, and the current approval label of every
- * issue about to be named. Each step calls it immediately before its write, so
- * the lock or the approval this run lost while it read cannot drift into a
- * selection, a branch, a push, or a pull request.
+ * checkout, the live proposal lock, the current approval label, and the current
+ * owner facts of every issue about to be named. Each step calls it immediately
+ * before its write, so the lock, the approval, or an owner this run read past
+ * cannot drift into a selection, a branch, a push, or a pull request.
  */
 async function requireRunAuthority(
   run: RunAuthority,
@@ -813,6 +851,7 @@ async function requireRunAuthority(
   await requireAutomationCheckout(run.root)
   await requireProposalLock(run.root, run.runId, run.now())
   await requireCurrentApproval(run, issues)
+  if (issues.length > 0) await requireUnownedIssues(run, issues)
 }
 
 /** Stop unless the issues are exactly the candidates the run's selection recorded. */
@@ -859,6 +898,144 @@ function prNumber(url: string): number {
   return Number(match[1])
 }
 
+/** The app login every automation pull request of this run must be authored by. */
+async function appLoginOf(input: {
+  readonly root: string
+  readonly identity?: IdentityRecord
+}): Promise<string> {
+  const identity = input.identity ?? (await readIdentity(input.root))
+  if (identity === undefined) {
+    fail(
+      'the app identity is not recorded in this checkout; run `backlog_admin` with action "bootstrap" from the main checkout',
+    )
+  }
+  return identity.appLogin
+}
+
+interface ConfirmProposalInput extends GhInput {
+  readonly number: number
+  readonly branch: string
+  readonly issues: readonly number[]
+  readonly label: string
+  readonly appLogin: string
+}
+
+/**
+ * Read one created pull request back and verify every public fact the create
+ * claimed. The run journal already counts it, so a failed confirmation errors and
+ * the next `open` resolves that same pull request instead of creating another.
+ */
+async function confirmProposalPullRequest(input: ConfirmProposalInput): Promise<OpenedProposal> {
+  const readBack = await gh(input, [
+    'pr',
+    'view',
+    String(input.number),
+    '--json',
+    'number,url,headRefName,baseRefName,body,labels,author,state',
+  ])
+  if (readBack.exitCode !== 0) {
+    fail(`the created pull request could not be read back: ${firstLine(readBack.stderr)}`)
+  }
+  const viewed = parseJson(readBack.stdout, 'gh pr view')
+  if (
+    !isRecord(viewed) ||
+    numberField(viewed.number, 'the created pull request') !== input.number
+  ) {
+    fail('the created pull request read back another number')
+  }
+  if (viewed.headRefName !== input.branch || viewed.baseRefName !== TARGET_BRANCH) {
+    fail('the created pull request read back the wrong branch pair')
+  }
+  if (viewed.state !== 'OPEN') fail('the created pull request read back not open')
+  const labels = labelsOf(viewed.labels)
+  if (!labels.includes(input.label)) {
+    fail(`the created pull request read back without the "${input.label}" label`)
+  }
+  const readBody = typeof viewed.body === 'string' ? viewed.body : ''
+  if (CLOSING_KEYWORD.test(readBody)) {
+    fail('the created pull request read back with a GitHub issue-closing keyword')
+  }
+  for (const issue of input.issues) {
+    if (!readBody.includes(`Refs #${String(issue)}`)) {
+      fail(`the created pull request read back without "Refs #${String(issue)}"`)
+    }
+  }
+  const author = isRecord(viewed.author) ? viewed.author.login : undefined
+  if (typeof author !== 'string' || !isAppLogin(author, input.appLogin)) {
+    fail(
+      `the created pull request was not authored by the app ${input.appLogin}; close it and check the app token`,
+    )
+  }
+  const url = typeof viewed.url === 'string' ? viewed.url.trim() : ''
+  if (url === '') fail('the created pull request read back without its URL')
+  return { number: input.number, url, branch: input.branch, head: input.branch }
+}
+
+/**
+ * Resolve the journal's unfinished publication from the tracker. A retry that
+ * finds the pull request confirms it and counts the publication exactly once; a
+ * retry that finds none proves the create never landed and clears the intent so
+ * the ordinary path can create it.
+ */
+async function resolvePendingPublication(
+  input: OpenProposalInput,
+  run: RunAuthority,
+  pending: PendingProposalPublication,
+): Promise<OpenedProposal | undefined> {
+  const listed = await gh(input, [
+    'pr',
+    'list',
+    '--state',
+    'all',
+    '--head',
+    pending.branch,
+    '--json',
+    'number',
+  ])
+  if (listed.exitCode !== 0) {
+    fail(
+      `the pull requests of ${pending.branch} could not be read while resolving the unfinished publication: ${firstLine(listed.stderr)}`,
+    )
+  }
+  const parsed = parseJson(listed.stdout, 'gh pr list')
+  if (!Array.isArray(parsed)) fail('gh pr list returned a non-array')
+  const numbers = parsed.flatMap((entry) =>
+    isRecord(entry) ? [numberField(entry.number, 'the unfinished publication')] : [],
+  )
+  if (numbers.length === 0) {
+    // No pull request exists from the journaled attempt: the create never landed.
+    await writeProposalRun(input.root, {
+      runId: run.runId,
+      used: pending.usedBefore,
+      published: pending.publishedBefore,
+    })
+    return undefined
+  }
+  const number = numbers[0]
+  if (numbers.length > 1 || number === undefined) {
+    fail(
+      `branch ${pending.branch} has ${String(numbers.length)} pull requests; the unfinished proposal publication of run "${run.runId}" needs an owner decision`,
+    )
+  }
+  const confirmed = await confirmProposalPullRequest({
+    root: input.root,
+    gh: input.gh,
+    token: input.token,
+    ...(input.signal === undefined ? {} : { signal: input.signal }),
+    number,
+    branch: pending.branch,
+    issues: pending.issues,
+    label: input.config.labels.automation,
+    appLogin: await appLoginOf(input),
+  })
+  await writeProposalRun(input.root, {
+    runId: run.runId,
+    used: [...new Set([...pending.usedBefore, ...pending.issues])],
+    published: pending.publishedBefore + 1,
+  })
+  return confirmed
+}
+
 /**
  * Verify the committed plan, run the strict OpenSpec validation and the current
  * whole-spec `PASS` gate, then push the branch and open the one app-authored
@@ -880,20 +1057,41 @@ export async function openProposal(input: OpenProposalInput): Promise<OpenedProp
     approval,
     now: input.now ?? Date.now,
     gh: input.gh,
+    git: input.git,
     token: input.token,
     ...(input.signal === undefined ? {} : { signal: input.signal }),
   }
-  // The gate and the run's selection are checked before any HEAD or index work,
-  // so a run outside the recorded checkout, one that lost the lock, or one that
-  // never selected these issues cannot validate, push, or publish anything.
+  // The gate is checked before any HEAD or index work, so a run outside the
+  // recorded checkout or one that lost the lock cannot validate, push, or
+  // publish anything.
   await requireRunAuthority(run)
+  // The run journal answers for the cap and the used issues. An unfinished
+  // publication is resolved from the tracker before the cap, the selection, or a
+  // fresh create can answer, so a retry confirms the pull request this run
+  // already created instead of creating a second one.
+  let usage = await readProposalRun(input.root, runId)
+  const branch = proposalBranch(name)
+  const pending = usage?.pending
+  if (pending !== undefined) {
+    if (
+      pending.branch !== branch ||
+      pending.issues.length !== issues.length ||
+      pending.issues.some((issue) => !wanted.has(issue))
+    ) {
+      fail(
+        `run "${runId}" has an unfinished proposal publication on ${pending.branch} for issue(s) ${pending.issues.join(', ')}; resolve it with the same open call before opening ${branch}`,
+      )
+    }
+    const resolved = await resolvePendingPublication(input, run, pending)
+    if (resolved !== undefined) return resolved
+    usage = await readProposalRun(input.root, runId)
+  }
   await requireSelection(input.root, runId, issues)
   // The cap and the used issues are per run: a second proposal of the same run
   // may neither reuse an issue nor exceed the registry cap, whichever branch it
   // would open from.
   const job = jobById(input.config, 'proposal')
   if (job === undefined) fail('the registry has no "proposal" job')
-  const usage = await readProposalRun(input.root, runId)
   if (usage !== undefined) {
     const reused = issues.filter((issue) => usage.used.includes(issue))
     if (reused.length > 0) {
@@ -927,7 +1125,6 @@ export async function openProposal(input: OpenProposalInput): Promise<OpenedProp
       )
     }
   }
-  const branch = proposalBranch(name)
   const options = {
     cwd: input.root,
     ...(input.signal === undefined ? {} : { signal: input.signal }),
@@ -1012,12 +1209,7 @@ export async function openProposal(input: OpenProposalInput): Promise<OpenedProp
   const summaries = await input.reviews.summaries(input.root, [name])
   const gate = wholeSpecGate(summaries[name], name)
   if (!gate.ok) fail(`${gate.reason}; no pull request was opened`)
-  const identity = input.identity ?? (await readIdentity(input.root))
-  if (identity === undefined) {
-    fail(
-      'the app identity is not recorded in this checkout; run `backlog_admin` with action "bootstrap" from the main checkout',
-    )
-  }
+  const appLogin = await appLoginOf(input)
 
   const existing = await input.gh.run(
     'gh',
@@ -1059,6 +1251,28 @@ export async function openProposal(input: OpenProposalInput): Promise<OpenedProp
   }
   const refs = issues.map((issue) => `Refs #${String(issue)}`).join('\n')
   const pullRequestBody = body === '' ? `${refs}\n` : `${body}\n\n${refs}\n`
+  // The run journal is ordered around the create: the intent is written before
+  // the external write, the cap and the issue numbers immediately after a
+  // successful create and before the read-back, and the intent is cleared only
+  // once the pull request is confirmed. A failed check at any later point leaves
+  // a journal the retry resolves from the tracker, so no attempt can spend the
+  // cap twice or create a second pull request.
+  const usedBefore = usage?.used ?? []
+  const publishedBefore = usage?.published ?? 0
+  const intent: PendingProposalPublication = {
+    change: name,
+    branch,
+    issues,
+    usedBefore,
+    publishedBefore,
+    startedAt: run.now(),
+  }
+  await writeProposalRun(input.root, {
+    runId,
+    used: usedBefore,
+    published: publishedBefore,
+    pending: intent,
+  })
   const created = await input.gh.run(
     'gh',
     [
@@ -1082,62 +1296,37 @@ export async function openProposal(input: OpenProposalInput): Promise<OpenedProp
     },
   )
   if (created.exitCode !== 0) {
+    // The CLI reported no successful create, so no pull request exists from this
+    // attempt: drop the intent, spend nothing, and let a retry create normally.
+    await writeProposalRun(input.root, { runId, used: usedBefore, published: publishedBefore })
     fail(`the proposal pull request could not be created: ${firstLine(created.stderr)}`)
   }
-  const number = prNumber(created.stdout)
-  const readBack = await input.gh.run(
-    'gh',
-    [
-      'pr',
-      'view',
-      String(number),
-      '--json',
-      'number,headRefName,baseRefName,body,labels,author,state',
-    ],
-    {
-      cwd: input.root,
-      env: appTokenEnv(input.token),
-      ...(input.signal === undefined ? {} : { signal: input.signal }),
-    },
-  )
-  if (readBack.exitCode !== 0) {
-    fail(`the created pull request could not be read back: ${firstLine(readBack.stderr)}`)
+  const counted: ProposalRunRecord = {
+    runId,
+    used: [...new Set([...usedBefore, ...issues])],
+    published: publishedBefore + 1,
+    pending: intent,
   }
-  const viewed = parseJson(readBack.stdout, 'gh pr view')
-  if (!isRecord(viewed) || numberField(viewed.number, 'the created pull request') !== number) {
-    fail('the created pull request read back another number')
-  }
-  if (viewed.headRefName !== branch || viewed.baseRefName !== TARGET_BRANCH) {
-    fail(`the created pull request read back the wrong branch pair`)
-  }
-  if (viewed.state !== 'OPEN') fail('the created pull request read back not open')
-  const labels = labelsOf(viewed.labels)
-  if (!labels.includes(input.config.labels.automation)) {
-    fail(`the created pull request read back without the "${input.config.labels.automation}" label`)
-  }
-  const readBody = typeof viewed.body === 'string' ? viewed.body : ''
-  if (CLOSING_KEYWORD.test(readBody)) {
-    fail('the created pull request read back with a GitHub issue-closing keyword')
-  }
-  for (const issue of issues) {
-    if (!readBody.includes(`Refs #${String(issue)}`)) {
-      fail(`the created pull request read back without "Refs #${String(issue)}"`)
-    }
-  }
-  const author = isRecord(viewed.author) ? viewed.author.login : undefined
-  if (typeof author !== 'string' || !isAppLogin(author, identity.appLogin)) {
-    fail(
-      `the created pull request was not authored by the app ${identity.appLogin}; close it and check the app token`,
-    )
-  }
-  // The run's cap record is written only after the app authored the pull
-  // request: a failed create or read-back spends nothing and blocks nothing.
+  await writeProposalRun(input.root, counted)
+  const confirmed = await confirmProposalPullRequest({
+    root: input.root,
+    gh: input.gh,
+    token: input.token,
+    ...(input.signal === undefined ? {} : { signal: input.signal }),
+    number: prNumber(created.stdout),
+    branch,
+    issues,
+    label: input.config.labels.automation,
+    appLogin,
+  })
+  // The confirmed pull request is the only one this run will ever open for these
+  // issues; the intent may go now that the read-back agrees with it.
   await writeProposalRun(input.root, {
     runId,
-    used: [...new Set([...(usage?.used ?? []), ...issues])],
-    published: (usage?.published ?? 0) + 1,
+    used: counted.used,
+    published: counted.published,
   })
-  return { number, url: created.stdout.trim(), branch, head: branch }
+  return confirmed
 }
 
 // ---------------------------------------------------------------------------
