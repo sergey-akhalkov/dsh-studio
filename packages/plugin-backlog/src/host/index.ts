@@ -143,7 +143,12 @@ export function apply(ctx: Context): void {
     buildAdminTool(seams),
     buildClaimTool(seams),
     buildLockTool(seams),
-    buildBoardTool({ resolveRoot: workspaceOf, gh: defaultCommandRunner, token }),
+    buildBoardTool({
+      resolveRoot: workspaceOf,
+      gh: defaultCommandRunner,
+      token,
+      readConfig,
+    }),
     buildPublishTool({ resolveRoot: workspaceOf, gh: defaultCommandRunner, token }),
   ]
   for (const tool of tools) ctx.tools.register(tool)

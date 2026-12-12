@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import type { FileHandle } from 'node:fs/promises'
-import { mkdir, open, readdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
+import { mkdir, open, readdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import type { CommandRunner } from './command.js'
 
@@ -84,6 +84,62 @@ async function readEphemeral<T>(file: string): Promise<T | undefined> {
   }
 }
 
+/** How long one read-check-write state operation waits for another process. */
+const STATE_LOCK_TIMEOUT_MS = 10_000
+/** A guard left by a dead process is dropped after this long. */
+const STATE_LOCK_STALE_MS = 5_000
+
+function sleepFor(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms)
+  })
+}
+
+/**
+ * Run one read-check-write state operation exclusively. The guard file is
+ * created with `wx`, so two runs can never both recover the same lease or
+ * checkout lock, and a recovery re-checks the owner it is about to replace.
+ */
+async function withStateLock<T>(file: string, action: () => Promise<T>): Promise<T> {
+  const guard = `${file}.guard`
+  await mkdir(dirname(guard), { recursive: true })
+  const deadline = Date.now() + STATE_LOCK_TIMEOUT_MS
+  for (;;) {
+    let handle: FileHandle
+    try {
+      handle = await open(guard, 'wx')
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
+      let stale = false
+      try {
+        const info = await stat(guard)
+        stale = Date.now() - info.mtimeMs > STATE_LOCK_STALE_MS
+      } catch {
+        // The guard disappeared between the open and the stat: retry at once.
+        continue
+      }
+      if (stale) {
+        await unlink(guard).catch(() => undefined)
+        continue
+      }
+      if (Date.now() >= deadline) {
+        throw new Error(
+          `backlog: the state operation on "${file}" stayed busy; remove "${guard}" if no run is active`,
+        )
+      }
+      await sleepFor(5)
+      continue
+    }
+    await handle.close()
+    break
+  }
+  try {
+    return await action()
+  } finally {
+    await unlink(guard).catch(() => undefined)
+  }
+}
+
 export interface LeaseRecord {
   readonly job: string
   readonly runId: string
@@ -119,24 +175,29 @@ export async function acquireLease(input: {
     acquiredAt: now,
     expiresAt: now + input.ttlMs,
   }
-  // The first writer wins; an existing lease is refreshed only when it is ours
-  // or expired, so two simultaneous starts cannot both take one job.
-  if (await createJsonFile(file, lease)) return { acquired: true, lease }
-  const existing = await readEphemeral<LeaseRecord>(file)
-  if (existing !== undefined && existing.runId !== input.runId && existing.expiresAt > now) {
-    return { acquired: false, lease: existing }
-  }
-  await writeJsonFile(file, lease)
-  return { acquired: true, lease }
+  // The first writer wins. Under the one exclusive operation, a run that lost
+  // the create re-reads the winner's record, so two simultaneous starts of an
+  // expired lease can never both acquire it.
+  return withStateLock(file, async () => {
+    if (await createJsonFile(file, lease)) return { acquired: true, lease }
+    const existing = await readEphemeral<LeaseRecord>(file)
+    if (existing !== undefined && existing.runId !== input.runId && existing.expiresAt > now) {
+      return { acquired: false, lease: existing }
+    }
+    await writeJsonFile(file, lease)
+    return { acquired: true, lease }
+  })
 }
 
 /** Release one job lease when this run owns it. */
 export async function releaseLease(root: string, job: string, runId: string): Promise<boolean> {
   const file = leaseFile(root, job)
-  const lease = await readEphemeral<LeaseRecord>(file)
-  if (lease === undefined || lease.runId !== runId) return false
-  await unlink(file)
-  return true
+  return withStateLock(file, async () => {
+    const lease = await readEphemeral<LeaseRecord>(file)
+    if (lease === undefined || lease.runId !== runId) return false
+    await unlink(file)
+    return true
+  })
 }
 
 /** Read a job lease and whether it is still live. */
@@ -215,20 +276,6 @@ async function tryAcquireLock(
   now: number,
 ): Promise<{ readonly created: boolean; readonly holder?: LockRecord }> {
   const file = checkoutLockFile(request.root)
-  let existing: LockRecord | undefined
-  try {
-    existing = await readJsonFile<LockRecord>(file)
-  } catch {
-    // An unreadable lock is ephemeral state; dropping it is the only recovery.
-    await unlink(file).catch(() => undefined)
-    existing = undefined
-  }
-  if (existing !== undefined && existing.expiresAt <= now) {
-    // An expired holder is gone by contract; removing its lock is the recovery.
-    await unlink(file).catch(() => undefined)
-  } else if (existing !== undefined) {
-    return { created: false, holder: existing }
-  }
   const lock: LockRecord = {
     job: request.job,
     runId: request.runId,
@@ -237,12 +284,18 @@ async function tryAcquireLock(
     expiresAt: now + request.ttlMs,
     pid: process.pid,
   }
-  const created = await createJsonFile(file, lock)
-  if (!created) {
-    const holder = await readEphemeral<LockRecord>(file)
-    return { created: false, ...(holder === undefined ? {} : { holder }) }
-  }
-  return { created: true }
+  return withStateLock(file, async () => {
+    if (await createJsonFile(file, lock)) return { created: true }
+    // Re-read inside the exclusive operation: the lock another run installed
+    // after our first check is live, so its owner is never replaced.
+    const existing = await readEphemeral<LockRecord>(file)
+    if (existing !== undefined && existing.expiresAt > now) {
+      return { created: false, holder: existing }
+    }
+    // An expired (or unreadable ephemeral) holder is gone by contract.
+    await writeJsonFile(file, lock)
+    return { created: true }
+  })
 }
 
 /**
@@ -269,8 +322,15 @@ export async function acquireCheckoutLock(request: LockRequest): Promise<LockRes
         return { acquired: false, reason: 'branch', expected: request.expectedBranch, branch }
       }
       const lock = await readEphemeral<LockRecord>(checkoutLockFile(request.root))
-      if (lock === undefined)
-        throw new Error('backlog: the checkout lock disappeared after acquisition')
+      if (lock === undefined || lock.runId !== request.runId) {
+        // Our lock expired and another run recovered it while the branch was
+        // read; this caller must not proceed as an owner.
+        return {
+          acquired: false,
+          reason: 'busy',
+          ...(lock === undefined ? {} : { holder: lock }),
+        }
+      }
       return { acquired: true, branch, lock }
     }
     const remaining = deadline - now()
@@ -285,13 +345,31 @@ export async function acquireCheckoutLock(request: LockRequest): Promise<LockRes
   }
 }
 
+/** Extend a held checkout lock; false when this run no longer owns it. */
+export async function renewCheckoutLock(
+  root: string,
+  runId: string,
+  ttlMs: number,
+  now: number = Date.now(),
+): Promise<boolean> {
+  const file = checkoutLockFile(root)
+  return withStateLock(file, async () => {
+    const lock = await readEphemeral<LockRecord>(file)
+    if (lock === undefined || lock.runId !== runId) return false
+    await writeJsonFile(file, { ...lock, expiresAt: now + ttlMs })
+    return true
+  })
+}
+
 /** Release the checkout lock when this run owns it. */
 export async function releaseCheckoutLock(root: string, runId: string): Promise<boolean> {
   const file = checkoutLockFile(root)
-  const lock = await readEphemeral<LockRecord>(file)
-  if (lock === undefined || lock.runId !== runId) return false
-  await unlink(file)
-  return true
+  return withStateLock(file, async () => {
+    const lock = await readEphemeral<LockRecord>(file)
+    if (lock === undefined || lock.runId !== runId) return false
+    await unlink(file)
+    return true
+  })
 }
 
 /** Run one HEAD/index action while holding the checkout lock and always release it. */
@@ -318,9 +396,22 @@ export async function withCheckoutLock<T>(
           ...(result.holder === undefined ? {} : { holder: result.holder }),
         }
   }
+  // Extend the lease for the whole action: a running owner keeps the lock past
+  // its ttl, while a crashed owner's lease still expires and is recovered.
+  const now = request.now ?? Date.now
+  const heartbeat = setInterval(
+    () => {
+      void renewCheckoutLock(request.root, request.runId, request.ttlMs, now()).catch(
+        () => undefined,
+      )
+    },
+    Math.max(25, Math.floor(request.ttlMs / 3)),
+  )
+  heartbeat.unref?.()
   try {
     return { acquired: true, value: await action(result.branch, result.lock) }
   } finally {
+    clearInterval(heartbeat)
     await releaseCheckoutLock(request.root, request.runId)
   }
 }
@@ -391,6 +482,25 @@ export interface BatchRecord {
   readonly lanes: readonly string[]
   readonly startedAt: string
   readonly updatedAt: string
+}
+
+/** The scheduled tasks one main checkout owns, keyed by registry job id. */
+export interface TaskBinding {
+  readonly checkout: string
+  readonly jobs: Readonly<Record<string, string>>
+}
+
+/** The persisted task binding of the main checkout that ran bootstrap or sync. */
+export function taskBindingFile(root: string): string {
+  return join(stateDirectory(root), 'tasks.json')
+}
+
+export function readTaskBinding(root: string): Promise<TaskBinding | undefined> {
+  return readJsonFile<TaskBinding>(taskBindingFile(root))
+}
+
+export async function writeTaskBinding(root: string, binding: TaskBinding): Promise<void> {
+  await writeJsonFile(taskBindingFile(root), binding)
 }
 
 /** Store one batch journal entry. */

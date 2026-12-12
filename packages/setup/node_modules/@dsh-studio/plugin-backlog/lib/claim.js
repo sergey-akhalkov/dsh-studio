@@ -21,6 +21,9 @@ function refsPath(repository) {
 function deletePath(repository, change) {
     return `/repos/${repository}/git/refs/heads/automation/claim/${encodeURIComponent(change)}`;
 }
+function refPath(repository, change) {
+    return `/repos/${repository}/git/ref/heads/automation/claim/${encodeURIComponent(change)}`;
+}
 function validate(repository, change, sha) {
     if (!REPOSITORY.test(repository))
         throw new Error('backlog: the repository must be "owner/name"');
@@ -43,10 +46,26 @@ async function clearOwnClaim(root, change, runId) {
     if (record?.runId === runId)
         await clearClaimRecord(root, change);
 }
+/** Read the existing claim ref; 404 means the ref is absent. */
+async function readRef(input, change) {
+    const response = await input.api.request({
+        method: 'GET',
+        path: refPath(input.repository, change),
+        token: input.token,
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+    });
+    return {
+        status: response.status,
+        ...(typeof response.data.ref === 'string' ? { ref: response.data.ref } : {}),
+        ...(typeof response.data.object?.sha === 'string' ? { sha: response.data.object.sha } : {}),
+    };
+}
 /**
- * Create or take over a change claim. A live claim is refused untouched; an
- * expired claim releases its stale ref first, then records the new run and
- * lease before the Create Reference call.
+ * Create or take over a change claim. A live claim is refused untouched; a
+ * same-run claim whose Create Reference response was lost is compared with the
+ * existing ref before anything is re-created, so a crashed response can never
+ * orphan the ref or delete the record. An expired claim releases its stale ref
+ * first, then records the new run and lease before the Create Reference call.
  */
 export async function createClaim(input) {
     validate(input.repository, input.change, input.sha);
@@ -58,11 +77,33 @@ export async function createClaim(input) {
         existing.expiresAt > now) {
         return { created: true, claim: existing };
     }
-    if (existing !== undefined &&
-        existing.runId !== input.runId &&
-        existing.expiresAt > now &&
-        existing.refSha !== undefined) {
+    // A live claim of another run is never overwritten, not even while its own
+    // Create Reference outcome is still unknown: the ref must be resolved by its
+    // owner or after its lease expires.
+    if (existing !== undefined && existing.runId !== input.runId && existing.expiresAt > now) {
         return { created: false, reason: 'claimed', claim: existing };
+    }
+    const unresolved = existing !== undefined && existing.runId === input.runId && existing.refSha === undefined;
+    if (unresolved && existing.expiresAt > now) {
+        if (existing.sha !== input.sha) {
+            throw new Error(`backlog: the pending claim of "${input.change}" records commit ${existing.sha}, not ${input.sha}; release it or wait for the lease to expire`);
+        }
+        // The lease is still ours but the response was lost: the ref may already
+        // exist. Compare it with the record before re-creating, and keep the record
+        // whenever the outcome is not known.
+        const remote = await readRef(input, input.change);
+        if (remote.status === 200) {
+            if (remote.ref === claimRef(input.change) && remote.sha === input.sha) {
+                const claim = { ...existing, refSha: input.sha };
+                await writeClaimRecord(input.root, claim);
+                return { created: true, claim };
+            }
+            await clearOwnClaim(input.root, input.change, input.runId);
+            return { created: false, reason: 'ref-exists', status: 200 };
+        }
+        if (remote.status !== 404) {
+            throw new Error(`backlog: the claim ref "${claimRef(input.change)}" could not be read (HTTP ${String(remote.status)}); the recorded claim is kept`);
+        }
     }
     if (existing !== undefined && existing.expiresAt <= now) {
         const status = await deleteRef(input, input.change);

@@ -162,6 +162,172 @@ describe('implementation claim', () => {
     expect(await readClaimRecord(root, 'one')).toBeUndefined()
   })
 
+  it('keeps a lost create response and compares the existing ref before re-creating', async () => {
+    const root = await tempRoot()
+    let refCreated = false
+    const { api, requests } = fakeApi((request) => {
+      if (request.method === 'POST') {
+        refCreated = true
+        throw new Error('connection reset by peer')
+      }
+      if (request.method === 'GET') {
+        return refCreated
+          ? { status: 200, data: { ref: claimRef('one'), object: { sha: SHA } } }
+          : { status: 404, data: {} }
+      }
+      return { status: 500, data: {} }
+    })
+    const create = (now: number) =>
+      createClaim({
+        root,
+        repository: REPOSITORY,
+        change: 'one',
+        sha: SHA,
+        runId: 'run-1',
+        ttlMs: 60_000,
+        token: 'app-token',
+        api,
+        now,
+      })
+    await expect(create(1_000)).rejects.toThrow(/connection reset/u)
+    // The unresolved claim stays recorded, so a crash cannot orphan the ref.
+    const pending = await readClaimRecord(root, 'one')
+    expect(pending?.runId).toBe('run-1')
+    expect(pending?.refSha).toBeUndefined()
+    const retry = await create(2_000)
+    expect(retry).toMatchObject({ created: true, claim: { runId: 'run-1', refSha: SHA } })
+    expect(requests.filter((request) => request.method === 'POST')).toHaveLength(1)
+    expect(requests.filter((request) => request.method === 'GET')).toHaveLength(1)
+    expect(requests[1]).toMatchObject({
+      method: 'GET',
+      path: '/repos/owner/name/git/ref/heads/automation/claim/one',
+    })
+    expect(await activeClaim(root, 'one', 2_500)).toMatchObject({ runId: 'run-1', refSha: SHA })
+  })
+
+  it('releases a lost-response ref after the lease and lets the next run create', async () => {
+    const root = await tempRoot()
+    let refSha: string | undefined
+    let posts = 0
+    const { api } = fakeApi((request) => {
+      if (request.method === 'POST') {
+        posts += 1
+        refSha = SHA
+        if (posts === 1) throw new Error('connection reset by peer')
+        return { status: 201, data: { ref: claimRef('one'), object: { sha: SHA } } }
+      }
+      if (request.method === 'GET') {
+        return refSha === undefined
+          ? { status: 404, data: {} }
+          : { status: 200, data: { ref: claimRef('one'), object: { sha: refSha } } }
+      }
+      if (request.method === 'DELETE') {
+        const existed = refSha !== undefined
+        refSha = undefined
+        return { status: existed ? 204 : 404, data: {} }
+      }
+      return { status: 500, data: {} }
+    })
+    await expect(
+      createClaim({
+        root,
+        repository: REPOSITORY,
+        change: 'one',
+        sha: SHA,
+        runId: 'run-1',
+        ttlMs: 600,
+        token: 'app-token',
+        api,
+        now: 1_000,
+      }),
+    ).rejects.toThrow(/connection reset/u)
+    expect(await readClaimRecord(root, 'one')).toMatchObject({ runId: 'run-1' })
+    // After the lease the recovery deletes the ref the lost response created.
+    expect(
+      await releaseClaim({
+        root,
+        repository: REPOSITORY,
+        change: 'one',
+        token: 'app-token',
+        api,
+        runId: 'run-1',
+        now: 2_000,
+      }),
+    ).toEqual({ released: true })
+    expect(refSha).toBeUndefined()
+    expect(await readClaimRecord(root, 'one')).toBeUndefined()
+    const next = await createClaim({
+      root,
+      repository: REPOSITORY,
+      change: 'one',
+      sha: SHA,
+      runId: 'run-2',
+      ttlMs: 60_000,
+      token: 'app-token',
+      api,
+      now: 3_000,
+    })
+    expect(next).toMatchObject({ created: true, claim: { runId: 'run-2', refSha: SHA } })
+  })
+
+  it('refuses a live run whose claim outcome is still unresolved', async () => {
+    const root = await tempRoot()
+    const { api, requests } = fakeApi(() => ({ status: 201, data: {} }))
+    await writeClaimRecord(root, {
+      change: 'one',
+      ref: claimRef('one'),
+      sha: SHA,
+      runId: 'run-1',
+      acquiredAt: 1_000,
+      expiresAt: 9_000,
+    })
+    const result = await createClaim({
+      root,
+      repository: REPOSITORY,
+      change: 'one',
+      sha: SHA,
+      runId: 'run-2',
+      ttlMs: 60_000,
+      token: 'app-token',
+      api,
+      now: 2_000,
+    })
+    expect(result).toMatchObject({
+      created: false,
+      reason: 'claimed',
+      claim: { runId: 'run-1' },
+    })
+    expect((result as { claim: { refSha?: string } }).claim.refSha).toBeUndefined()
+    expect(requests).toHaveLength(0)
+  })
+
+  it('keeps the recorded claim when the ref cannot be read', async () => {
+    const root = await tempRoot()
+    const { api } = fakeApi(() => ({ status: 500, data: { message: 'boom' } }))
+    await writeClaimRecord(root, {
+      change: 'one',
+      ref: claimRef('one'),
+      sha: SHA,
+      runId: 'run-1',
+      acquiredAt: 1_000,
+      expiresAt: 9_000,
+    })
+    await expect(
+      createClaim({
+        root,
+        repository: REPOSITORY,
+        change: 'one',
+        sha: SHA,
+        runId: 'run-1',
+        ttlMs: 60_000,
+        token: 'app-token',
+        api,
+        now: 2_000,
+      }),
+    ).rejects.toThrow(/could not be read.*recorded claim is kept/u)
+    expect(await readClaimRecord(root, 'one')).toMatchObject({ runId: 'run-1' })
+  })
+
   it('deletes an expired ref before recording and creating the next claim', async () => {
     const root = await tempRoot()
     await writeClaimRecord(root, {

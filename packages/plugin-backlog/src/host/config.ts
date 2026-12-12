@@ -124,6 +124,7 @@ export const DEFAULT_JOBS: readonly JobConfig[] = [
 ]
 
 const JOB_ID = /^[a-z][a-z0-9-]{0,63}$/u
+const REPOSITORY = /^[^/\s]+\/[^/\s]+$/u
 const RRULE_START = /^DTSTART(?:;TZID=[A-Za-z0-9_+/-]+)?:\d{8}T\d{6}Z?$/u
 const RRULE_RULE =
   /^RRULE:FREQ=(?:MINUTELY|HOURLY|DAILY|WEEKLY|MONTHLY|YEARLY)(?:;[A-Z][A-Z0-9_]*=[^;\s]+)*$/u
@@ -201,7 +202,7 @@ function validateJob(job: JobConfig): JobConfig {
     fail(`"${key}.kind" is "${job.kind}"; accepted kinds: ${JOB_KINDS.join(', ')}`)
   }
   if (typeof job.enabled !== 'boolean') fail(`"${key}.enabled" must be a boolean`)
-  if (job.kind !== 'monitor' && job.skill.trim() === '') {
+  if (job.skill.trim() === '') {
     fail(`"${key}.skill" must be a non-empty string`)
   }
   if (
@@ -241,8 +242,8 @@ export function parseBacklogConfig(text: string | undefined, root: string): Back
   const tracker = raw.tracker === undefined ? 'github' : nonEmptyString(raw.tracker, 'tracker')
   const repository =
     raw.repository === undefined ? undefined : nonEmptyString(raw.repository, 'repository')
-  if (repository !== undefined && /\s/u.test(repository)) {
-    fail('"repository" must be a single "owner/name" value')
+  if (repository !== undefined && !REPOSITORY.test(repository)) {
+    fail('"repository" must be "owner/name"')
   }
   const checkout = raw.checkout === undefined ? undefined : nonEmptyString(raw.checkout, 'checkout')
 

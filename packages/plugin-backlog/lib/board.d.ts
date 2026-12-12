@@ -1,5 +1,6 @@
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools';
 import type { CommandRunner } from './command.js';
+import { type BacklogConfig } from './config.js';
 import { type ApprovalRecord, type ClaimRecord } from './state.js';
 /**
  * The read-only owner board: one row per change, its proposal and
@@ -33,11 +34,13 @@ export declare function buildBoard(pullRequests: readonly PullRequestInfo[], rec
 /** Render the board as a short text table. */
 export declare function formatBoard(rows: readonly BoardRow[]): string;
 export interface BoardToolDeps {
-    /** The automation checkout this session belongs to. */
+    /** The session's working directory; the registry is read from here. */
     readonly resolveRoot: (exec: ToolRunContext) => string;
     readonly gh: CommandRunner;
     /** Mint the app installation token for this read. */
     readonly token: (root: string, signal?: AbortSignal) => Promise<string>;
+    /** Registry reader; the board state lives in the configured checkout. */
+    readonly readConfig?: (root: string) => BacklogConfig;
 }
 /** The read-only board tool; it lists pull requests and reads local records only. */
 export declare function buildBoardTool(deps: BoardToolDeps): ToolDefinition;

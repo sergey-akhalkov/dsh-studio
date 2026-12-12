@@ -1,7 +1,22 @@
+import { existsSync } from 'node:fs';
+import { readBacklogConfig } from './config.js';
 import { appTokenEnv } from './github.js';
 import { listClaimRecords, readApproval } from './state.js';
 const PROPOSAL_PREFIX = 'automation/change/';
 const IMPLEMENTATION_PREFIX = 'automation/impl/';
+const STATE_RANK = {
+    OPEN: 2,
+    MERGED: 1,
+    CLOSED: 0,
+};
+/**
+ * The current pull request of one type: an open one wins, then a merged one,
+ * then the highest closed number. A stale closed record never hides the live
+ * pull request of the same change.
+ */
+function current(pullRequests) {
+    return [...pullRequests].sort((left, right) => STATE_RANK[right.state] - STATE_RANK[left.state] || right.number - left.number)[0];
+}
 function changeOf(headRefName) {
     if (headRefName.startsWith(PROPOSAL_PREFIX)) {
         const change = headRefName.slice(PROPOSAL_PREFIX.length);
@@ -27,7 +42,7 @@ export function buildBoard(pullRequests, records = {}, now = Date.now()) {
         const existing = groups.get(change);
         if (existing !== undefined)
             return existing;
-        const created = { claimed: false };
+        const created = { proposals: [], implementations: [], claimed: false };
         groups.set(change, created);
         return created;
     };
@@ -37,9 +52,9 @@ export function buildBoard(pullRequests, records = {}, now = Date.now()) {
             continue;
         const group = groupOf(split.change);
         if (split.kind === 'proposal')
-            group.proposal = pullRequest;
+            group.proposals.push(pullRequest);
         else
-            group.implementation = pullRequest;
+            group.implementations.push(pullRequest);
     }
     for (const claim of records.claims ?? []) {
         const group = groupOf(claim.change);
@@ -48,8 +63,8 @@ export function buildBoard(pullRequests, records = {}, now = Date.now()) {
     }
     const rows = [];
     for (const [change, group] of [...groups].sort(([left], [right]) => left.localeCompare(right))) {
-        const proposal = group.proposal;
-        const implementation = group.implementation;
+        const proposal = current(group.proposals);
+        const implementation = current(group.implementations);
         const stateParts = [];
         if (proposal !== undefined)
             stateParts.push(`proposal ${label(proposal)}`);
@@ -59,17 +74,7 @@ export function buildBoard(pullRequests, records = {}, now = Date.now()) {
             stateParts.push(group.claimed ? 'claimed' : 'no pull request');
         }
         let nextAction = 'None';
-        if (proposal?.state === 'OPEN') {
-            if (approvedAt(records, proposal)) {
-                stateParts.push('proposal approved; merge pending');
-                nextAction = `Wait for the monitor to merge proposal pull request #${String(proposal.number)}`;
-            }
-            else {
-                stateParts.push('proposal awaits the owner review');
-                nextAction = `Approve proposal pull request #${String(proposal.number)} with the standard GitHub review`;
-            }
-        }
-        else if (implementation?.state === 'OPEN') {
+        if (implementation?.state === 'OPEN') {
             if (approvedAt(records, implementation)) {
                 stateParts.push('implementation head approved; archive and merge pending');
                 nextAction = `Wait for the monitor to archive and merge implementation pull request #${String(implementation.number)}`;
@@ -79,9 +84,32 @@ export function buildBoard(pullRequests, records = {}, now = Date.now()) {
                 nextAction = `Approve the presented head of implementation pull request #${String(implementation.number)} with the standard GitHub review`;
             }
         }
+        else if (proposal?.state === 'OPEN') {
+            if (approvedAt(records, proposal)) {
+                stateParts.push('proposal approved; merge pending');
+                nextAction = `Wait for the monitor to merge proposal pull request #${String(proposal.number)}`;
+            }
+            else {
+                stateParts.push('proposal awaits the owner review');
+                nextAction = `Approve proposal pull request #${String(proposal.number)} with the standard GitHub review`;
+            }
+        }
+        else if (implementation?.state === 'CLOSED' && (implementation.mergedAt ?? null) === null) {
+            stateParts.push('implementation closed without a merge');
+            nextAction = 'Wait for the implementation job to retry';
+        }
         else if (proposal?.state === 'CLOSED' && (proposal.mergedAt ?? null) === null) {
             stateParts.push('proposal closed without a merge');
             nextAction = 'Re-propose the change';
+        }
+        else if (group.claimed && proposal?.state === 'MERGED') {
+            // The plan merged and a run holds the change; nothing waits on the owner.
+            stateParts.push('implementation claimed');
+            nextAction = `Wait for the implementation pull request for change "${change}"`;
+        }
+        else if (proposal?.state === 'MERGED' && implementation === undefined) {
+            stateParts.push('proposal merged');
+            nextAction = 'Wait for the implementation job to select the change';
         }
         else if (implementation === undefined && group.claimed) {
             nextAction = 'Wait for the proposal pull request';
@@ -143,6 +171,7 @@ const OUTPUT = {
 };
 /** The read-only board tool; it lists pull requests and reads local records only. */
 export function buildBoardTool(deps) {
+    const readConfig = deps.readConfig ?? readBacklogConfig;
     return {
         name: 'backlog_board',
         description: 'Read-only owner board for the backlog automation. For each change it lists the proposal pull request, the implementation pull request, the current state, and the next expected owner action. It reads GitHub and the local backlog state only.',
@@ -160,6 +189,10 @@ export function buildBoardTool(deps) {
                 ? args.change
                 : undefined;
             const root = deps.resolveRoot(exec);
+            // The approval and claim records belong to the dedicated checkout, even
+            // when this call arrives from the main checkout without an agent session.
+            const configured = readConfig(root).checkoutPath;
+            const stateRoot = existsSync(configured) ? configured : root;
             const token = await deps.token(root, exec.signal);
             const listed = await deps.gh.run('gh', [
                 'pr',
@@ -170,7 +203,7 @@ export function buildBoardTool(deps) {
                 '100',
                 '--json',
                 'number,headRefName,state,headRefOid,mergedAt,url',
-            ], { cwd: root, env: appTokenEnv(token), signal: exec.signal });
+            ], { cwd: stateRoot, env: appTokenEnv(token), signal: exec.signal });
             if (listed.exitCode !== 0) {
                 throw new Error(`backlog: the owner board could not list pull requests (gh exit ${String(listed.exitCode)}): ${listed.stderr.trim().slice(0, 300)}`);
             }
@@ -207,11 +240,11 @@ export function buildBoardTool(deps) {
             }
             const approvals = {};
             for (const pullRequest of pullRequests) {
-                const approval = await readApproval(root, pullRequest.number);
+                const approval = await readApproval(stateRoot, pullRequest.number);
                 if (approval !== undefined)
                     approvals[pullRequest.number] = approval;
             }
-            const claims = await listClaimRecords(root);
+            const claims = await listClaimRecords(stateRoot);
             const rows = buildBoard(pullRequests, { approvals, claims }).filter((row) => change === undefined || row.change === change);
             return { rows };
         },

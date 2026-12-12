@@ -1,5 +1,7 @@
+import { existsSync } from 'node:fs'
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import type { CommandRunner } from './command.js'
+import { type BacklogConfig, readBacklogConfig } from './config.js'
 import { appTokenEnv } from './github.js'
 import { type ApprovalRecord, type ClaimRecord, listClaimRecords, readApproval } from './state.js'
 
@@ -38,6 +40,23 @@ export interface BoardRow {
 const PROPOSAL_PREFIX = 'automation/change/'
 const IMPLEMENTATION_PREFIX = 'automation/impl/'
 
+const STATE_RANK: Readonly<Record<PullRequestState, number>> = {
+  OPEN: 2,
+  MERGED: 1,
+  CLOSED: 0,
+}
+
+/**
+ * The current pull request of one type: an open one wins, then a merged one,
+ * then the highest closed number. A stale closed record never hides the live
+ * pull request of the same change.
+ */
+function current(pullRequests: readonly PullRequestInfo[]): PullRequestInfo | undefined {
+  return [...pullRequests].sort(
+    (left, right) => STATE_RANK[right.state] - STATE_RANK[left.state] || right.number - left.number,
+  )[0]
+}
+
 function changeOf(
   headRefName: string,
 ): { kind: 'proposal' | 'implementation'; change: string } | undefined {
@@ -68,15 +87,15 @@ export function buildBoard(
   now: number = Date.now(),
 ): BoardRow[] {
   interface Group {
-    proposal?: PullRequestInfo
-    implementation?: PullRequestInfo
+    proposals: PullRequestInfo[]
+    implementations: PullRequestInfo[]
     claimed: boolean
   }
   const groups = new Map<string, Group>()
   const groupOf = (change: string): Group => {
     const existing = groups.get(change)
     if (existing !== undefined) return existing
-    const created: Group = { claimed: false }
+    const created: Group = { proposals: [], implementations: [], claimed: false }
     groups.set(change, created)
     return created
   }
@@ -84,8 +103,8 @@ export function buildBoard(
     const split = changeOf(pullRequest.headRefName)
     if (split === undefined) continue
     const group = groupOf(split.change)
-    if (split.kind === 'proposal') group.proposal = pullRequest
-    else group.implementation = pullRequest
+    if (split.kind === 'proposal') group.proposals.push(pullRequest)
+    else group.implementations.push(pullRequest)
   }
   for (const claim of records.claims ?? []) {
     const group = groupOf(claim.change)
@@ -94,8 +113,8 @@ export function buildBoard(
 
   const rows: BoardRow[] = []
   for (const [change, group] of [...groups].sort(([left], [right]) => left.localeCompare(right))) {
-    const proposal = group.proposal
-    const implementation = group.implementation
+    const proposal = current(group.proposals)
+    const implementation = current(group.implementations)
     const stateParts: string[] = []
     if (proposal !== undefined) stateParts.push(`proposal ${label(proposal)}`)
     if (implementation !== undefined) stateParts.push(`implementation ${label(implementation)}`)
@@ -104,15 +123,7 @@ export function buildBoard(
     }
 
     let nextAction = 'None'
-    if (proposal?.state === 'OPEN') {
-      if (approvedAt(records, proposal)) {
-        stateParts.push('proposal approved; merge pending')
-        nextAction = `Wait for the monitor to merge proposal pull request #${String(proposal.number)}`
-      } else {
-        stateParts.push('proposal awaits the owner review')
-        nextAction = `Approve proposal pull request #${String(proposal.number)} with the standard GitHub review`
-      }
-    } else if (implementation?.state === 'OPEN') {
+    if (implementation?.state === 'OPEN') {
       if (approvedAt(records, implementation)) {
         stateParts.push('implementation head approved; archive and merge pending')
         nextAction = `Wait for the monitor to archive and merge implementation pull request #${String(implementation.number)}`
@@ -120,9 +131,27 @@ export function buildBoard(
         stateParts.push('implementation awaits the owner approval review')
         nextAction = `Approve the presented head of implementation pull request #${String(implementation.number)} with the standard GitHub review`
       }
+    } else if (proposal?.state === 'OPEN') {
+      if (approvedAt(records, proposal)) {
+        stateParts.push('proposal approved; merge pending')
+        nextAction = `Wait for the monitor to merge proposal pull request #${String(proposal.number)}`
+      } else {
+        stateParts.push('proposal awaits the owner review')
+        nextAction = `Approve proposal pull request #${String(proposal.number)} with the standard GitHub review`
+      }
+    } else if (implementation?.state === 'CLOSED' && (implementation.mergedAt ?? null) === null) {
+      stateParts.push('implementation closed without a merge')
+      nextAction = 'Wait for the implementation job to retry'
     } else if (proposal?.state === 'CLOSED' && (proposal.mergedAt ?? null) === null) {
       stateParts.push('proposal closed without a merge')
       nextAction = 'Re-propose the change'
+    } else if (group.claimed && proposal?.state === 'MERGED') {
+      // The plan merged and a run holds the change; nothing waits on the owner.
+      stateParts.push('implementation claimed')
+      nextAction = `Wait for the implementation pull request for change "${change}"`
+    } else if (proposal?.state === 'MERGED' && implementation === undefined) {
+      stateParts.push('proposal merged')
+      nextAction = 'Wait for the implementation job to select the change'
     } else if (implementation === undefined && group.claimed) {
       nextAction = 'Wait for the proposal pull request'
     }
@@ -188,15 +217,18 @@ const OUTPUT = {
 } satisfies ToolDefinition['output']
 
 export interface BoardToolDeps {
-  /** The automation checkout this session belongs to. */
+  /** The session's working directory; the registry is read from here. */
   readonly resolveRoot: (exec: ToolRunContext) => string
   readonly gh: CommandRunner
   /** Mint the app installation token for this read. */
   readonly token: (root: string, signal?: AbortSignal) => Promise<string>
+  /** Registry reader; the board state lives in the configured checkout. */
+  readonly readConfig?: (root: string) => BacklogConfig
 }
 
 /** The read-only board tool; it lists pull requests and reads local records only. */
 export function buildBoardTool(deps: BoardToolDeps): ToolDefinition {
+  const readConfig = deps.readConfig ?? readBacklogConfig
   return {
     name: 'backlog_board',
     description:
@@ -216,6 +248,10 @@ export function buildBoardTool(deps: BoardToolDeps): ToolDefinition {
           ? (args as { change: string }).change
           : undefined
       const root = deps.resolveRoot(exec)
+      // The approval and claim records belong to the dedicated checkout, even
+      // when this call arrives from the main checkout without an agent session.
+      const configured = readConfig(root).checkoutPath
+      const stateRoot = existsSync(configured) ? configured : root
       const token = await deps.token(root, exec.signal)
       const listed = await deps.gh.run(
         'gh',
@@ -229,7 +265,7 @@ export function buildBoardTool(deps: BoardToolDeps): ToolDefinition {
           '--json',
           'number,headRefName,state,headRefOid,mergedAt,url',
         ],
-        { cwd: root, env: appTokenEnv(token), signal: exec.signal },
+        { cwd: stateRoot, env: appTokenEnv(token), signal: exec.signal },
       )
       if (listed.exitCode !== 0) {
         throw new Error(
@@ -269,10 +305,10 @@ export function buildBoardTool(deps: BoardToolDeps): ToolDefinition {
       }
       const approvals: Record<number, ApprovalRecord> = {}
       for (const pullRequest of pullRequests) {
-        const approval = await readApproval(root, pullRequest.number)
+        const approval = await readApproval(stateRoot, pullRequest.number)
         if (approval !== undefined) approvals[pullRequest.number] = approval
       }
-      const claims = await listClaimRecords(root)
+      const claims = await listClaimRecords(stateRoot)
       const rows = buildBoard(pullRequests, { approvals, claims }).filter(
         (row) => change === undefined || row.change === change,
       )
