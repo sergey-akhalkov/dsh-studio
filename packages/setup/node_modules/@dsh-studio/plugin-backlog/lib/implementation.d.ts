@@ -1,0 +1,349 @@
+import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools';
+import type { CommandRunner } from './command.js';
+import { type BacklogConfig } from './config.js';
+import { type ArchiveRecord, type MonitorRecord } from './state.js';
+/**
+ * The implementation job and the archive path it shares with the monitor. The
+ * selection reads the fetched remote target branch's exact tree, composes the
+ * capped batch, dispatches the lane worktrees and review starts, opens the one
+ * app-authored implementation pull request, and runs the release planning. The
+ * archive commit is made here after the agent session ran the standard
+ * `openspec archive` shell command through the workflows gate.
+ */
+/** The implementation target branch. The proposal job uses the same base. */
+export declare const TARGET_BRANCH = "main";
+/** The implementation branch prefix. */
+export declare const IMPLEMENTATION_PREFIX = "automation/impl/";
+/** The release pull-request branch prefix. */
+export declare const RELEASE_PREFIX = "automation/release/";
+/**
+ * shortcut: one configured cap covers changes, and the lane cap is fixed here;
+ * add a `lanes` registry key when a repository needs another lane bound.
+ */
+export declare const LANE_CAP = 4;
+/** The review-status service the workflows engine provides. */
+export interface ReviewStatusApi {
+    summaries(workspace: string, changes: readonly string[]): Promise<Readonly<Record<string, unknown>>>;
+    /** The current integration-review PASS the archive needs; read-only. */
+    integrationPass?(workspace: string, change: string): Promise<boolean>;
+}
+/** The read-only receipt check and the signing action the workflows Host provides. */
+export interface AutomationReceiptApi {
+    verify(input: {
+        readonly workspace: string;
+        readonly change: string;
+        readonly digest?: string;
+        readonly commit?: string;
+        readonly signal?: AbortSignal;
+    }): Promise<{
+        readonly ok: true;
+        readonly digest: string;
+        readonly kind: string;
+    } | {
+        readonly ok: false;
+        readonly reason: string;
+    }>;
+    planDigest(input: {
+        readonly workspace: string;
+        readonly change: string;
+        readonly commit: string;
+        readonly signal?: AbortSignal;
+    }): Promise<string | undefined>;
+    /** The owner-review signing action; the monitor never supplies review facts. */
+    issue(input: {
+        readonly workspace: string;
+        readonly change: string;
+        readonly presentation: {
+            readonly headSha: string;
+            readonly presentedAt: string;
+        };
+        readonly reviews: readonly {
+            readonly id: number;
+            readonly login: string;
+            readonly state: string;
+            readonly commitId: string;
+            readonly submittedAt: string;
+        }[];
+        readonly checks: readonly {
+            readonly name: string;
+            readonly status: string;
+            readonly conclusion: string | null;
+        }[];
+        readonly ownerLogin: string;
+        readonly appLogin: string;
+        readonly signal?: AbortSignal;
+    }): Promise<{
+        readonly ok: true;
+        readonly digest: string;
+        readonly kind: string;
+    } | {
+        readonly ok: false;
+        readonly reason: string;
+    }>;
+}
+/** One file of a change read from the target tree. */
+export interface TreeChange {
+    readonly change: string;
+    /** Change-relative slash paths to their text. */
+    readonly files: ReadonlyMap<string, string>;
+    readonly created?: string;
+    readonly capabilities: readonly string[];
+    readonly packages: readonly string[];
+    /** tasks.md level-2 sections with at least one unchecked task. */
+    readonly lanes: readonly string[];
+    readonly complete: boolean;
+    readonly unchecked: boolean;
+}
+/** Read one commit's change directories without touching the working copy. */
+export declare function readTargetTree(input: {
+    readonly root: string;
+    readonly git: CommandRunner;
+    readonly branch?: string;
+    readonly signal?: AbortSignal;
+}): Promise<{
+    readonly sha: string;
+    readonly changes: ReadonlyMap<string, TreeChange>;
+}>;
+/** One change eligible for implementation this tick. */
+export interface ImplementationCandidate {
+    readonly change: string;
+    readonly created: string;
+    readonly digest: string;
+    readonly capabilities: readonly string[];
+    readonly packages: readonly string[];
+    readonly lanes: readonly string[];
+}
+export type ImplementationSkipReason = 'incomplete plan' | 'no unchecked tasks' | 'strict validation' | 'receipt' | 'open implementation pull request' | 'live claim';
+export interface ImplementationSkipped {
+    readonly change: string;
+    readonly reason: ImplementationSkipReason;
+    readonly detail?: string;
+}
+export interface ImplementationSelection {
+    readonly targetBranch: string;
+    readonly sha: string;
+    readonly candidates: readonly ImplementationCandidate[];
+    readonly skipped: readonly ImplementationSkipped[];
+}
+export interface SelectionInput {
+    readonly root: string;
+    readonly config: BacklogConfig;
+    readonly git: CommandRunner;
+    readonly gh: CommandRunner;
+    readonly openspec: CommandRunner;
+    readonly token: string;
+    readonly receipts: AutomationReceiptApi;
+    /** The run that holds the checkout lock; selection switches the checkout. */
+    readonly runId: string;
+    readonly now?: number;
+    readonly signal?: AbortSignal;
+}
+/**
+ * Select the changes one implementation tick may start. Selection is made from
+ * the fetched remote target branch's exact tree, so a local branch behind the
+ * remote cannot hide a merged plan; every skipped change is reported.
+ */
+export declare function selectEligibleChanges(input: SelectionInput): Promise<ImplementationSelection>;
+export interface BatchPlan {
+    /** The batch this tick starts: the oldest capped slot. */
+    readonly batch: readonly ImplementationCandidate[];
+    /** Eligible changes that wait for a later tick. */
+    readonly waiting: readonly ImplementationCandidate[];
+}
+/**
+ * Compose the one batch this tick may start. Candidates are already oldest
+ * first; a change sharing a package or a capability never joins a batch, the
+ * change cap bounds the batch, and the lane cap counts the tasks.md sections
+ * with unchecked work. The rest of the candidates wait for a later tick.
+ */
+export declare function composeBatches(candidates: readonly ImplementationCandidate[], options: {
+    readonly changeCap: number;
+    readonly laneCap?: number;
+}): BatchPlan;
+/** The lane worktree branch of one change lane. */
+export declare function laneBranch(change: string, lane: number): string;
+/** The implementation branch of one change. */
+export declare function implementationBranch(change: string): string;
+export interface LaneDispatch {
+    readonly change: string;
+    readonly lane: number;
+    readonly title: string;
+    readonly branch: string;
+    readonly worktree: string;
+    /** The tagged worker name and its `lane-tag: <change>#<n>` description. */
+    readonly worker: string;
+    readonly tag: string;
+}
+export interface DispatchInput {
+    readonly root: string;
+    readonly change: string;
+    readonly git: CommandRunner;
+    /** The lane titles the tasks.md sections name; one lane each. */
+    readonly lanes: readonly string[];
+    readonly signal?: AbortSignal;
+}
+/**
+ * Create the implementation branch and one worktree per lane. The lane workers
+ * stay outside the checkout lock; only the integration of their branches later
+ * touches the implementation branch.
+ */
+export declare function dispatchLanes(input: DispatchInput): Promise<LaneDispatch[]>;
+/** One explicit `workflows start` the skill must issue for a due unit. */
+export interface LaneReviewStart {
+    readonly change: string;
+    readonly definition: 'task-review';
+    readonly section: string;
+}
+/** The explicit review starts for a dispatched set of lanes. */
+export declare function laneReviewStarts(change: string, lanes: readonly string[]): LaneReviewStart[];
+export type LaneVerdict = 'PASS' | 'FINDINGS' | 'ERROR' | 'PENDING';
+export interface LaneReview {
+    readonly change: string;
+    readonly unit: string;
+    readonly verdict: LaneVerdict;
+}
+export interface LaneAdvance {
+    readonly done: boolean;
+    /** The first non-PASS verdict; the run stops and writes no verdict of its own. */
+    readonly stop?: LaneReview;
+    readonly pending: readonly LaneReview[];
+}
+/**
+ * Advance the lane wait. Only a current `PASS` completes a lane; a `FINDINGS`
+ * or `ERROR` stops the run with the engine's verdict, and a pending unit keeps
+ * the wait. The job never writes a verdict.
+ */
+export declare function advanceLanes(reviews: readonly LaneReview[]): LaneAdvance;
+/** Map the workflows task coverage to one verdict per due lane. */
+export declare function laneReviewsFromSummary(change: string, lanes: readonly string[], summary: unknown): LaneReview[];
+/** The `git push` environment the app installation token travels in, never an argument. */
+export declare function pushEnvironment(token: string, base?: NodeJS.ProcessEnv): NodeJS.ProcessEnv;
+export interface ImplementationPullRequestInput {
+    readonly root: string;
+    readonly config: BacklogConfig;
+    readonly change: string;
+    readonly git: CommandRunner;
+    readonly gh: CommandRunner;
+    readonly token: string;
+    readonly title: string;
+    readonly body?: string;
+    readonly signal?: AbortSignal;
+}
+export interface OpenedPullRequest {
+    readonly number: number;
+    readonly url: string;
+    readonly branch: string;
+    readonly head: string;
+    readonly issues: readonly number[];
+}
+/**
+ * Open the one app-authored implementation pull request for a change after the
+ * lane integration. The plan stays under `openspec/changes/<name>/` (never
+ * archived), the shared version is unchanged, every task is checked with its
+ * committed review record, and the body uses `Refs #<n>` only.
+ */
+export declare function openImplementationPullRequest(input: ImplementationPullRequestInput): Promise<OpenedPullRequest>;
+export interface ArchiveIo {
+    readonly root: string;
+    readonly change: string;
+    readonly pullRequest: number;
+    readonly git: CommandRunner;
+    readonly receipts: AutomationReceiptApi;
+    readonly runId: string;
+    /** The app installation token for the ordinary push. */
+    readonly token: string;
+    readonly now?: number;
+    readonly signal?: AbortSignal;
+}
+/**
+ * Verify the H1 approval, the archive-time receipt digest, and the branch head,
+ * then leave the standard archive command to the agent session so the workflows
+ * pre-execute gate applies. Nothing is committed here.
+ */
+export declare function prepareArchive(input: ArchiveIo): Promise<{
+    readonly ok: boolean;
+    readonly reason?: string;
+    readonly h1?: string;
+    readonly branch?: string;
+    readonly command?: string;
+}>;
+export interface ArchiveCommitInput extends ArchiveIo {
+    /** The owner-approved pre-archive head; the archive is made on it. */
+    readonly h1: string;
+}
+/**
+ * Commit and push the archive the agent session produced with the standard
+ * `openspec archive` command. The change directory must have moved under
+ * `openspec/changes/archive/` and the working tree must contain no other staged
+ * change; the archive commit is the H2 the owner reviews before the merge.
+ */
+export declare function commitArchive(input: ArchiveCommitInput): Promise<{
+    readonly ok: boolean;
+    readonly reason?: string;
+    readonly h2?: string;
+    readonly record?: ArchiveRecord;
+}>;
+/**
+ * The unarchive path: a remark after the archive commit cancels the pending
+ * merge, restores the change under `openspec/changes/<name>/`, and pushes a new
+ * head. The affected reviews re-run and a new approval is required.
+ */
+export declare function unarchiveChange(input: ArchiveIo): Promise<{
+    readonly ok: boolean;
+    readonly reason?: string;
+    readonly head?: string;
+}>;
+export type ReleaseBump = 'patch' | 'minor';
+export interface ReleasePlan {
+    readonly action: 'none' | 'open' | 'update' | 'stop';
+    readonly reason: string;
+    readonly merged: readonly number[];
+    readonly bump?: ReleaseBump;
+    readonly version?: string;
+    readonly major?: string;
+}
+export interface ReleaseInput {
+    readonly root: string;
+    readonly git: CommandRunner;
+    readonly gh: CommandRunner;
+    readonly token: string;
+    readonly now?: number;
+    readonly signal?: AbortSignal;
+}
+/**
+ * Recompute the release batch: the implementation pull requests merged after
+ * the last release, the open release pull request, and the version rule. The
+ * app never opens a release without a new merge and never merges one itself; a
+ * major change stops for the owner.
+ */
+export declare function planRelease(input: ReleaseInput): Promise<ReleasePlan>;
+export interface ReleasePullRequestInput extends ReleaseInput {
+    readonly config: BacklogConfig;
+    readonly version: string;
+    readonly body: string;
+}
+/** Open the one app-authored release pull request; the owner merges it. */
+export declare function openReleasePullRequest(input: ReleasePullRequestInput): Promise<{
+    readonly ok: boolean;
+    readonly reason?: string;
+    readonly number?: number;
+}>;
+export interface ImplementationToolDeps {
+    readonly resolveRoot: (exec: ToolRunContext) => string;
+    readonly gh: CommandRunner;
+    readonly git: CommandRunner;
+    readonly openspec: CommandRunner;
+    readonly token: (root: string, signal?: AbortSignal) => Promise<string>;
+    readonly reviews: () => ReviewStatusApi | undefined;
+    readonly receipts: () => AutomationReceiptApi | undefined;
+    readonly readConfig?: (root: string) => BacklogConfig;
+    readonly now?: () => number;
+}
+/**
+ * The implementation job tool: select, plan, dispatch, status, open, release,
+ * and the archive path shared with the monitor. Every GitHub and command call
+ * goes through a seam, and the Host never writes a review verdict.
+ */
+export declare function buildImplementationTool(deps: ImplementationToolDeps): ToolDefinition;
+/** Re-exported for the monitor; the archive record is written by `commitArchive`. */
+export type { ArchiveRecord, MonitorRecord };

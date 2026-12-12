@@ -213,6 +213,11 @@ export interface WorkflowsReviewStatusService {
     summaries(workspace: string, changes: readonly string[]): Promise<Record<string, ChangeReviewSummary>>;
     /** Live entries for one workspace; an orphaned run is not returned. */
     live(workspace: string): Promise<readonly ReviewLiveEntry[]>;
+    /**
+     * Whether the change's completed plan has a current integration-review PASS.
+     * The automation monitor reads this before the archive; it writes nothing.
+     */
+    integrationPass(workspace: string, change: string): Promise<boolean>;
 }
 /** The documented bound on retained settlements in the review feed. */
 export declare const MAX_RETAINED_REVIEWS = 200;

@@ -7,6 +7,7 @@ import { adoptChange } from './adoption.js';
 import { registerWorkflowRoutes } from './api.js';
 import { installDefinition, loadApprovedDefinitions } from './approval-store.js';
 import { authorizeUserArchive, decideArchiveAuthorization, } from './archive-authorization.js';
+import { createAutomationReceiptService, } from './automation-receipt.js';
 import { createBatchClaims } from './batch-claims.js';
 import { CHANGE_NAME, isNonArchiveOpenSpecCommand, parseArchiveCommand } from './command-parse.js';
 import { runWorkflowCommand } from './commands.js';
@@ -1297,11 +1298,30 @@ export function apply(ctx, config = {}) {
         const reviewStatusService = {
             summaries: (workspace, changes) => reviewStatusSummaries(workspace, changes),
             live: async (workspace) => (await liveReviewsIn(workspace)).live,
+            // The automation monitor reads the same integration obligation the agent
+            // archive path enforces; a refusal means the current PASS is missing.
+            integrationPass: async (workspace, change) => (await integrationArchiveRefusal(workspace, change, await definitionsFor(workspace))) ===
+                undefined,
         };
         ctx.provide('workflowsReviewStatus', reviewStatusService);
     }
     catch (error) {
         console.error(`workflows: the review status service could not be provided (${error instanceof Error ? error.message.slice(0, 300) : String(error).slice(0, 300)})`);
+    }
+    // The backlog monitor signs the standard adoption receipt for the owner's
+    // GitHub review; the implementation job verifies the same receipt without
+    // writing and reads the plan digest of a remote commit tree. Both run inside
+    // the backlog Host tools, never from a model-supplied review record.
+    try {
+        const automationReceiptService = createAutomationReceiptService({
+            auth: async () => storedAuth ?? (await ensureAuth()),
+            runGit: defaultGit,
+            now: () => Date.now(),
+        });
+        ctx.provide('workflowsAutomationReceipt', automationReceiptService);
+    }
+    catch (error) {
+        console.error(`workflows: the automation receipt service could not be provided (${error instanceof Error ? error.message.slice(0, 300) : String(error).slice(0, 300)})`);
     }
     /**
      * The clicked-archive path the OpenSpec host route calls. The carrier admits
@@ -7907,7 +7927,9 @@ export function apply(ctx, config = {}) {
                 });
                 trace?.end('shared-wait');
             }
-            if (couldAct && preparedRuns !== undefined && runStoreRevision(workspace) !== preparedRevision) {
+            if (couldAct &&
+                preparedRuns !== undefined &&
+                runStoreRevision(workspace) !== preparedRevision) {
                 // The store keeps moving: verify under the hold rather than reserve
                 // from a listing another writer already superseded.
                 preparedRuns = undefined;

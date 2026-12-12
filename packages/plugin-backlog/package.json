@@ -31,7 +31,9 @@
     "assets/backlog-proposal/SKILL.md",
     "assets/backlog-exploratory/SKILL.md",
     "assets/backlog-refactoring/SKILL.md",
-    "assets/backlog-retro/SKILL.md"
+    "assets/backlog-retro/SKILL.md",
+    "assets/backlog-implementation/SKILL.md",
+    "assets/backlog-monitor/SKILL.md"
   ],
   "engines": {
     "dsh": ">=0.2.2-rc.2 <0.3.0"

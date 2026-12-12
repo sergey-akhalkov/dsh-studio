@@ -119,7 +119,7 @@ describe('backlog plugin', () => {
     expect(plugin.inject).toEqual(['credentials', 'skills', 'tools'])
   })
 
-  it('registers the seven Host tools without spawning or using the network', async () => {
+  it('registers the nine Host tools without spawning or using the network', async () => {
     const plugin = await loadPlugin()
     const { ctx, tools } = createContext()
     plugin.apply(ctx)
@@ -128,7 +128,9 @@ describe('backlog plugin', () => {
       'backlog_board',
       'backlog_claim',
       'backlog_config',
+      'backlog_implementation',
       'backlog_lock',
+      'backlog_monitor',
       'backlog_proposal',
       'backlog_publish',
     ])
@@ -152,7 +154,7 @@ describe('backlog plugin', () => {
     const provider = providers[0]
     expect(provider?.name).toBe('dsh-studio-backlog')
     const candidates = (await provider?.list()) ?? []
-    expect(candidates).toHaveLength(5)
+    expect(candidates).toHaveLength(7)
     const candidate = candidates[0]
     expect(candidate).toMatchObject({
       name: 'backlog',
@@ -175,6 +177,8 @@ describe('backlog plugin', () => {
       'backlog-exploratory',
       'backlog-refactoring',
       'backlog-retro',
+      'backlog-implementation',
+      'backlog-monitor',
     ])
     for (const candidate of candidates) {
       const asset = readFileSync(join(packageDir, 'assets', candidate.name, 'SKILL.md'), 'utf8')

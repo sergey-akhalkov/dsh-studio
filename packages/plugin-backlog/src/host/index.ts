@@ -13,6 +13,11 @@ import {
   mintInstallationToken,
   readPrivateKey,
 } from './github.js'
+import {
+  type AutomationReceiptApi,
+  buildImplementationTool,
+} from './implementation.js'
+import { buildMonitorTool } from './monitor.js'
 import { buildProposalTool, type ReviewStatusApi } from './proposal.js'
 import { buildPublishTool } from './publisher.js'
 import type { ScheduleApi } from './schedule.js'
@@ -84,6 +89,18 @@ const SKILLS: readonly SkillAsset[] = [
     description:
       'Backlog retrospective job: run the existing session-retro method on the configured cadence from the owner main checkout. Use for the main-checkout evidence root, the preserved .dsh/session-retro publisher progress, the bundled session_retro_publish tool, and the migration from the old weekly task; it creates no change.',
   },
+  {
+    name: 'backlog-implementation',
+    directory: 'backlog-implementation',
+    description:
+      'Backlog implementation job: select the merged changes whose receipt matches the current whole-spec PASS, compose the capped batch, run one tagged worker and one worktree per lane, start the task reviews explicitly, open one app-authored implementation pull request per change, run the owner H1 approval, the shell archive and the H2 approval, merge on green, and open the batched release pull request. Use for the implementation, archive, unarchive, and release boundaries; it writes no review verdict and never force-pushes.',
+  },
+  {
+    name: 'backlog-monitor',
+    directory: 'backlog-monitor',
+    description:
+      'Backlog monitor job: process every open automation pull request. Use for the presentation head, the owner APPROVED review filter, the host-signing receipt, the proposal merge, the implementation H1/H2 approvals, the archive and unarchive path, the remark update, the conflict base merge, the check wait, and the one escalation per stall or repeated failure.',
+  },
 ]
 
 const skillsRoot = fileURLToPath(new URL('../assets', import.meta.url))
@@ -146,7 +163,7 @@ function workspaceOf(exec: ToolRunContext): string {
   return typeof cwd === 'string' && cwd.trim() !== '' ? cwd : process.cwd()
 }
 
-/** Register the on-demand skill and the shared Host tools; no scan runs at registration. */
+/** Register the on-demand skills and the shared Host tools; no scan runs at registration. */
 export function apply(ctx: Context): void {
   ctx.skills.registerProvider(() => createSkillProvider(skillAdapterNote()))
 
@@ -180,6 +197,22 @@ export function apply(ctx: Context): void {
     ).token
   }
 
+  /** The workflows services are optional; the job stops with a remedy when absent. */
+  const reviews = (): ReviewStatusApi | undefined => {
+    try {
+      return ctx.get('workflowsReviewStatus') as ReviewStatusApi | undefined
+    } catch {
+      return undefined
+    }
+  }
+  const receipts = (): AutomationReceiptApi | undefined => {
+    try {
+      return ctx.get('workflowsAutomationReceipt') as AutomationReceiptApi | undefined
+    } catch {
+      return undefined
+    }
+  }
+
   const tools: ToolDefinition[] = [
     buildConfigTool(seams),
     buildAdminTool(seams),
@@ -206,6 +239,28 @@ export function apply(ctx: Context): void {
         }
       },
       readConfig,
+    }),
+    buildImplementationTool({
+      resolveRoot: workspaceOf,
+      gh: defaultCommandRunner,
+      git: defaultCommandRunner,
+      openspec: defaultCommandRunner,
+      token,
+      reviews,
+      receipts,
+      readConfig,
+      now: () => Date.now(),
+    }),
+    buildMonitorTool({
+      resolveRoot: workspaceOf,
+      gh: defaultCommandRunner,
+      git: defaultCommandRunner,
+      token,
+      api,
+      reviews,
+      receipts,
+      readConfig,
+      now: () => Date.now(),
     }),
   ]
   for (const tool of tools) ctx.tools.register(tool)

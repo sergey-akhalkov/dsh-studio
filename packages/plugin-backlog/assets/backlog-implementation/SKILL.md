@@ -1,0 +1,94 @@
+---
+name: backlog-implementation
+description: >
+  Backlog implementation job: select the merged changes whose receipt matches the current whole-spec
+  PASS, compose the capped batch, run one tagged worker and one worktree per lane, start the task
+  reviews explicitly, open one app-authored implementation pull request per change, run the owner H1
+  approval, the shell archive and the H2 approval, merge on green, and open the batched release pull
+  request. Use for the implementation, archive, unarchive, and release boundaries; it writes no review
+  verdict and never force-pushes.
+---
+
+# Backlog implementation job
+
+This job implements the merged change plans whose owner-approved receipt is still current. It runs in
+the dedicated automation checkout. The monitor owns every review and merge decision; this job starts
+the work and stops at the owner's review.
+
+## Inputs
+
+- Registry: `.dsh/backlog.json` in the automation checkout. Read it fresh each run.
+- Job: the `implementation` entry (`cap` is the per-batch change cap; the lane cap is fixed at four).
+- Tools: `backlog_implementation`, `backlog_claim`, `backlog_lock`, `backlog_config`, plus the
+  `workflows` tool for review starts.
+
+## Preflight
+
+Run `backlog_config` and confirm the `implementation` job is enabled, the tracker is `github`, and the
+repository resolves. Mint the app installation token through the Host tool paths; never print the app
+private key or a token. If the workflows review-status or automation-receipt service is unavailable,
+stop and name the `dsh-studio-workflows` row as the remedy.
+
+## The tick
+
+1. Acquire the checkout lock with `backlog_lock` for job `implementation` and the run id. Everything
+   below that moves HEAD, the index, or the implementation branches happens under that lock; lane
+   worktrees never take it.
+2. `backlog_implementation` with `action: "select"` reads the fetched remote target branch SHA and its
+   exact tree. It reports every skipped change with its reason: an incomplete plan, no unchecked
+   task, a failed `openspec validate <name> --strict`, a receipt that does not match the current
+   whole-spec `PASS`, an open implementation pull request, or a live claim. Select nothing else, and
+   start no worker for a skipped change.
+3. `action: "plan"` composes the one batch this tick may start: the change cap, the lane cap, no two
+   changes sharing a package or a capability, and the oldest plan by `.openspec.yaml` created date
+   winning a capped slot. Everything not in the batch waits for a later tick.
+4. Claim each change of the batch with `backlog_claim` (`action: "create"`, the full 40-character
+   target SHA, the run id). A live claim refuses the change; never replace it. Release the claim with
+   `action: "release"` only after the implementation pull request is open.
+5. For each change: `action: "dispatch"` creates `automation/impl/<name>` and one worktree per lane.
+   Start exactly one tagged worker per lane from the returned list: name it `lane-<change>-<n>` and
+   put `lane-tag: <change>#<n>` in its description. The worker works only in its returned worktree.
+   Start each due task review explicitly with `workflows` `action: "start"`, `definitionId` as returned
+   (`task-review`), and `change` plus `section`. Never enable review autostart and never write a verdict.
+6. `action: "status"` maps the review coverage to the lane wait. Only a current `PASS` completes a
+   lane; a `FINDINGS` or `ERROR` stops the run and is reported as the engine's verdict. Do not
+   implement around a failed lane.
+7. Integrate the lane branches onto `automation/impl/<name>` with ordinary commits, run the
+   repository's build and generation for every changed package, tick each task only after its review
+   `PASS`, and commit the review records under `openspec/changes/<name>/reviews/`.
+8. `action: "open"` verifies the committed branch and opens the one app-authored implementation pull
+   request: the code, the refreshed generated files, the checked tasks, and the review records; the
+   change stays under `openspec/changes/<name>/` and the shared version does not move. The body uses
+   `Refs #<n>` only. The monitor presents the head; the owner approves it with the standard GitHub
+   review.
+
+## Archive path
+
+The owner's `APPROVED` review on the implementation head H1 is the permission to archive; it never
+authorizes the archive commit's merge.
+
+1. The monitor presents the implementation head. Once the owner approves it, `action:
+   "archive-prepare"` checks the H1 approval against the presented head, checks the receipt digest
+   against the current whole-spec `PASS`, and checks out the implementation branch.
+2. Run `openspec archive <name> --yes` from this session's shell. The workflows pre-execute gate is the
+   authority: a missing current integration `PASS`, an open required step, or a receipt for another
+   plan refuses the command and nothing moves. Never work around a refusal.
+3. `action: "archive-commit"` verifies the change moved under `openspec/changes/archive/`, commits the
+   archive and the synced specs as one commit, and pushes it as H2. The monitor presents H2; the owner
+   approves H2 with a new standard review. A green check set and the H2 approval are the merge
+   permission; the monitor merges, not this job.
+
+A remark after the archive commit cancels the pending merge: the monitor's `unarchive` step restores
+the change under `openspec/changes/<name>/`, the affected reviews re-run, and a new approval is
+required. Never amend or force-push; every update is an ordinary commit.
+
+## Release
+
+After an implementation pull request merges, `action: "release"` reports whether a new merge exists
+after the last release and whether a release pull request is open. Open one release pull request only
+when a new merge exists and no release PR is open. Patch for fixes and documentation, minor for a new
+capability; a removed capability or requirement stops the run and asks the owner for the major version.
+
+Prepare the release on its branch with the repository's `pnpm release:prepare --version X.Y.Z`, then
+`pnpm build` and `pnpm gen`, commit, and run `action: "open-release"` with the version. The app authors
+the release pull request and the owner merges it; the app never merges a release pull request.

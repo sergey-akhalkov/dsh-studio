@@ -1,0 +1,118 @@
+import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools';
+import type { CommandRunner } from './command.js';
+import { type BacklogConfig } from './config.js';
+import type { GithubApi } from './github.js';
+import { type AutomationReceiptApi, type ReviewStatusApi } from './implementation.js';
+import { type ApprovalRecord, type MonitorRecord, type PresentationRecord } from './state.js';
+/**
+ * The one automation monitor. It reads every open automation pull request,
+ * filters the owner's review (the app's own and foreign accounts never count),
+ * presents the head, signs the owner approval's receipt through the workflows
+ * Host, and merges only a proposal whose checks are green or an implementation
+ * archive commit the owner approved. A remark updates the branch under the
+ * checkout lock, a conflict is resolved by a base merge with an ordinary push,
+ * and a stall or a repeated failure escalates once.
+ */
+/** One pull-request review as the GitHub API reports it. */
+export interface MonitorReview {
+    readonly id: number;
+    readonly login: string;
+    readonly state: string;
+    readonly commitId: string;
+    readonly submittedAt: string;
+}
+/** One pull-request check as the GitHub API reports it. */
+export interface MonitorCheck {
+    readonly name: string;
+    readonly status: string;
+    readonly conclusion: string | null;
+}
+/** One owner issue comment, the remark surface besides a review. */
+export interface MonitorComment {
+    readonly id: number;
+    readonly login: string;
+    readonly createdAt: string;
+}
+/** One open automation pull request and the state the monitor read for it. */
+export interface MonitorEntry {
+    readonly pullRequest: {
+        readonly number: number;
+        readonly headRefName: string;
+        readonly headRefOid: string;
+        readonly baseRefName: string;
+        readonly mergeable?: string | null;
+    };
+    readonly reviews: readonly MonitorReview[];
+    readonly comments: readonly MonitorComment[];
+    readonly checks: readonly MonitorCheck[];
+    readonly presentation?: PresentationRecord;
+    readonly approval?: ApprovalRecord;
+    readonly monitor?: MonitorRecord;
+    /** Whether the workflows receipt check accepts the change's receipt. */
+    readonly receipt: 'match' | 'mismatch' | 'missing';
+    /** Whether the current integration review PASS exists for the change. */
+    readonly integration: boolean;
+}
+export type MonitorAction = 'ignore' | 'present' | 'approve' | 'archive' | 'merge' | 'update' | 'unarchive' | 'escalate' | 'wait';
+export interface MonitorDecision {
+    readonly number: number;
+    readonly kind: 'proposal' | 'implementation' | 'unknown';
+    readonly change?: string;
+    readonly head: string;
+    readonly action: MonitorAction;
+    readonly reasons: readonly string[];
+    /** The review-filter outcomes the owner may need to see. */
+    readonly ignored: readonly string[];
+}
+export interface MonitorSnapshot {
+    readonly entries: readonly MonitorEntry[];
+    readonly identity: {
+        readonly ownerLogin: string;
+        readonly appLogin: string;
+    };
+    readonly now: number;
+    /** The inactivity window before one escalation. */
+    readonly staleMs?: number;
+    /** The monitor's prior decisions are not part of the decision input. */
+    readonly escalationShown?: ReadonlySet<number>;
+}
+/** The automation branch a pull request belongs to. */
+export declare function pullRequestKind(headRefName: string): {
+    readonly kind: 'proposal' | 'implementation';
+    readonly change: string;
+} | undefined;
+/** The latest APPROVED owner review on the presented head after the presentation. */
+export declare function acceptedMonitorApproval(input: {
+    readonly reviews: readonly MonitorReview[];
+    readonly presentation: PresentationRecord | undefined;
+    readonly ownerLogin: string;
+    readonly appLogin: string;
+}): MonitorReview | undefined;
+/** The ignored-review lines for one entry: app, foreign, stale-head, pre-presentation. */
+export declare function ignoredReviewLines(input: {
+    readonly reviews: readonly MonitorReview[];
+    readonly presentation: PresentationRecord | undefined;
+    readonly ownerLogin: string;
+    readonly appLogin: string;
+}): string[];
+/** Whether every check is green; a queued or failed check is not. */
+export declare function monitorChecksGreen(checks: readonly MonitorCheck[]): boolean;
+/** Plan the monitor decisions; pure over the read snapshot, so it can be tested. */
+export declare function planMonitor(input: MonitorSnapshot): MonitorDecision[];
+export interface MonitorToolDeps {
+    readonly resolveRoot: (exec: ToolRunContext) => string;
+    readonly gh: CommandRunner;
+    readonly git: CommandRunner;
+    readonly token: (root: string, signal?: AbortSignal) => Promise<string>;
+    readonly api: GithubApi;
+    readonly receipts: () => AutomationReceiptApi | undefined;
+    readonly reviews: () => ReviewStatusApi | undefined;
+    readonly readConfig?: (root: string) => BacklogConfig;
+    readonly now?: () => number;
+}
+/**
+ * The monitor tool: scan, present, approve, archive, merge, update, unarchive,
+ * and escalate. Every GitHub read and write uses the app installation token;
+ * the review facts come from the reads, never from the model arguments.
+ */
+export declare function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition;

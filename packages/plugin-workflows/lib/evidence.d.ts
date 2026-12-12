@@ -132,6 +132,12 @@ export declare function declaresSkipSpecsText(text: string): boolean;
  */
 export declare function declaresSkipSpecs(changeDir: string): Promise<boolean>;
 /**
+ * The change artifact digest over an already-read file set, keyed by the
+ * change-relative slash path. The caller excludes `reviews/` and harness state.
+ * The commit-tree read hashes the exact same set without a checkout.
+ */
+export declare function hashSpecArtifactFiles(files: ReadonlyMap<string, string>, skipSpecs: boolean): string;
+/**
  * The change artifact digest: it hashes every file under the change directory
  * (except the portable `reviews/` directory), normalizing `tasks.md` checkbox
  * state and binding the effective `skip_specs` declaration, so adding, changing,

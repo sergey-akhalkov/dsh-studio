@@ -426,13 +426,32 @@ export async function declaresSkipSpecs(changeDir) {
     }
 }
 /**
+ * The change artifact digest over an already-read file set, keyed by the
+ * change-relative slash path. The caller excludes `reviews/` and harness state.
+ * The commit-tree read hashes the exact same set without a checkout.
+ */
+export function hashSpecArtifactFiles(files, skipSpecs) {
+    const parts = ['change-artifacts-v1'];
+    for (const name of [...files.keys()].sort()) {
+        if (name === '.openspec.yaml')
+            continue;
+        let content = files.get(name) ?? '';
+        if (name === 'tasks.md')
+            content = content.replace(/^(\s*-\s*)\[[xX]\]/gm, '$1[ ]');
+        parts.push(name, content);
+    }
+    if (skipSpecs)
+        parts.push('skip_specs: true');
+    return hashParts(parts);
+}
+/**
  * The change artifact digest: it hashes every file under the change directory
  * (except the portable `reviews/` directory), normalizing `tasks.md` checkbox
  * state and binding the effective `skip_specs` declaration, so adding, changing,
  * or removing the marker invalidates a review record.
  */
 export async function specDigest(changeDir) {
-    const files = [];
+    const files = new Map();
     const walk = async (directory) => {
         const entries = await readdir(directory, { withFileTypes: true });
         for (const entry of entries) {
@@ -448,25 +467,12 @@ export async function specDigest(changeDir) {
                 await walk(path);
             }
             else if (entry.isFile()) {
-                files.push(path);
+                files.set(name, await readFile(path, 'utf8'));
             }
         }
     };
     await walk(changeDir);
-    files.sort();
-    const parts = ['change-artifacts-v1'];
-    for (const file of files) {
-        const name = relative(changeDir, file).split(sep).join('/');
-        if (name === '.openspec.yaml')
-            continue;
-        let content = await readFile(file, 'utf8');
-        if (name === 'tasks.md')
-            content = content.replace(/^(\s*-\s*)\[[xX]\]/gm, '$1[ ]');
-        parts.push(name, content);
-    }
-    if (await declaresSkipSpecs(changeDir))
-        parts.push('skip_specs: true');
-    return hashParts(parts);
+    return hashSpecArtifactFiles(files, await declaresSkipSpecs(changeDir));
 }
 /** The current digest of one change, or undefined when it does not exist. */
 export async function currentSpecDigest(workspace, change) {

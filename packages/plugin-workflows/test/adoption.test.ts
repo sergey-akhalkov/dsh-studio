@@ -524,7 +524,8 @@ describe('adoption of existing changes', () => {
           evidence: {
             kind: 'record',
             path: '.dsh/workflows/records/spec-review/auth/spec.json',
-            digest: 'a'.repeat(64),
+            // The signed plan digest and the current PASS must be the same plan.
+            digest: receipt?.digest ?? 'a'.repeat(64),
           },
         },
       }).kind,

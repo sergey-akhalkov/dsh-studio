@@ -21,6 +21,10 @@ import {
   decideArchiveAuthorization,
   type WorkflowsArchiveGateService,
 } from './archive-authorization.js'
+import {
+  createAutomationReceiptService,
+  type WorkflowsAutomationReceiptService,
+} from './automation-receipt.js'
 import { createBatchClaims } from './batch-claims.js'
 import { CHANGE_NAME, isNonArchiveOpenSpecCommand, parseArchiveCommand } from './command-parse.js'
 import { runWorkflowCommand, type WorkflowCommandHost } from './commands.js'
@@ -1882,11 +1886,33 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
     const reviewStatusService: WorkflowsReviewStatusService = {
       summaries: (workspace, changes) => reviewStatusSummaries(workspace, changes),
       live: async (workspace) => (await liveReviewsIn(workspace)).live,
+      // The automation monitor reads the same integration obligation the agent
+      // archive path enforces; a refusal means the current PASS is missing.
+      integrationPass: async (workspace, change) =>
+        (await integrationArchiveRefusal(workspace, change, await definitionsFor(workspace))) ===
+        undefined,
     }
     ctx.provide('workflowsReviewStatus', reviewStatusService)
   } catch (error) {
     console.error(
       `workflows: the review status service could not be provided (${error instanceof Error ? error.message.slice(0, 300) : String(error).slice(0, 300)})`,
+    )
+  }
+  // The backlog monitor signs the standard adoption receipt for the owner's
+  // GitHub review; the implementation job verifies the same receipt without
+  // writing and reads the plan digest of a remote commit tree. Both run inside
+  // the backlog Host tools, never from a model-supplied review record.
+  try {
+    const automationReceiptService: WorkflowsAutomationReceiptService =
+      createAutomationReceiptService({
+        auth: async () => storedAuth ?? (await ensureAuth()),
+        runGit: defaultGit,
+        now: () => Date.now(),
+      })
+    ctx.provide('workflowsAutomationReceipt', automationReceiptService)
+  } catch (error) {
+    console.error(
+      `workflows: the automation receipt service could not be provided (${error instanceof Error ? error.message.slice(0, 300) : String(error).slice(0, 300)})`,
     )
   }
   /**
@@ -9497,7 +9523,8 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
         // second run that the restart cleanup then supersedes.
         await recoverIfNeeded(workspace)
         const trace = phaseTrace(sessionId)
-        const seed = (): Promise<void> => seedTriggerIdentities(workspace, sessionId).catch(() => undefined)
+        const seed = (): Promise<void> =>
+          seedTriggerIdentities(workspace, sessionId).catch(() => undefined)
         await (trace === undefined ? seed() : trace.measure('history-seeding', seed))
         const observed: DefinitionEvent = {
           kind: 'tool.pre-execute',
@@ -9556,7 +9583,11 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
           })
           trace?.end('shared-wait')
         }
-        if (couldAct && preparedRuns !== undefined && runStoreRevision(workspace) !== preparedRevision) {
+        if (
+          couldAct &&
+          preparedRuns !== undefined &&
+          runStoreRevision(workspace) !== preparedRevision
+        ) {
           // The store keeps moving: verify under the hold rather than reserve
           // from a listing another writer already superseded.
           preparedRuns = undefined
