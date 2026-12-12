@@ -2,9 +2,9 @@
 name: session-retro
 description: >
   Session retrospective: turns evidence from completed repository sessions into
-  durable, testable process improvement issues. Opt-in weekly; one bounded Host
-  digest, one synthesis, at most three new issues per window. Needs the gh CLI
-  and the OpenSpec CLI.
+  durable, testable process improvement issues. Opt-in and scheduled; one bounded
+  Host digest, one synthesis, at most three new issues per window. Needs the gh
+  CLI and the OpenSpec CLI.
 ---
 
 # Session retrospective
@@ -19,30 +19,32 @@ publishes a report anywhere. The owner controls activation and cadence.
 
 ## When to use it
 
-Use it when the owner has created the weekly Harness task for this repository and the run starts in a
-fresh session, or when the owner explicitly asks for a retrospective window.
+Use it when the scheduled task runs (the backlog `retro` job, or the owner's own Harness task for
+this repository) and the run starts in a fresh session, or when the owner explicitly asks for a
+retrospective window.
 
 Do not use it to fix an issue, triage the open backlog (that is `issue-triage`), review a change, or
 run interactively mid-task. One run is one window.
 
 ## Preflight
 
-Run:
+Call the bundled publisher tool:
 
 ```text
-node scripts/session-retro.ts preflight --json
+session_retro_publish(action: "preflight", root: <the owner's main checkout when this session runs in another checkout>)
 ```
 
-Stop before any public write when it reports a failure, and print its one-line remedy verbatim. A
-failed prerequisite prints to stderr and exits `2`; a successful preflight prints JSON (or the
-two-line summary) to stdout and exits `0`; any other operational failure prints to stderr and exits
-`1`. Never read a failure as a window.
-
-It verifies the repository identity, `gh` authentication, the OpenSpec root, the three labels `retro`,
-`retro:repeat`, and `retro:hot`, and returns the frozen window:
+Stop before any public write when it reports a failure, and print its one-line remedy verbatim. The
+tool throws that remedy and sends no write; a successful preflight returns JSON with the frozen
+window:
 
 - `ok`, `window: { from, to }`, `firstRun`, `pending`, and `processed` in the success JSON;
-- a one-line remedy on stderr when a prerequisite is missing.
+- one remedy line when a prerequisite is missing.
+
+It verifies the repository identity, `gh` authentication, the OpenSpec root, and the three labels
+`retro`, `retro:repeat`, and `retro:hot`, and freezes the window. The publisher ships with this
+bundle, so no checkout needs a copied `scripts/session-retro.ts`; the repository is the one the
+checkout reports through `gh repo view --json nameWithOwner`, never a hardcoded slug.
 
 The evidence tool `session_retro_evidence` must also be available in this session. If it is not,
 stop: the `dsh-studio-session-retro` row is disabled, and the owner enables it in the profile patch
@@ -62,16 +64,16 @@ new one.
 - A missed invocation extends the next window. It does not create extra quiet weeks.
 - Private progress lives under `.dsh/session-retro/`: cutoffs, the pending window, processed event
   positions, and recent window boundaries. It never holds candidate text or an idea backlog; the
-  script deletes the plan file after a successful publication.
+  publisher deletes the plan file after a successful publication.
 
 ## Evidence
 
 Call the tool once per window. On the first run omit `since`, because `window.from` is null; on every
-later run pass `window.from` as `since`. Always pass `window.to` as `until` and the `processed` map
-that preflight returned:
+later run pass `window.from` as `since`. Always pass `window.to` as `until`, the `processed` map that
+preflight returned, and the same `root` you passed to preflight:
 
 ```text
-session_retro_evidence(since: <window.from>, until: <window.to>, processed: <preflight processed>)
+session_retro_evidence(since: <window.from>, until: <window.to>, processed: <preflight processed>, root: <main checkout>)
 ```
 
 The tool returns the bounded digest. It also stores the event positions this window examined in a
@@ -101,7 +103,7 @@ one finding class as a cause: `missing-test (142)` is not a proposal until the e
 shared trigger, the intervention, and what could have caught it earlier.
 
 The public Evidence section may contain only aggregate counts, repository facts, and a synthetic
-example. Never put a session quote in it. The script rejects any paired quotation — straight or
+example. Never put a session quote in it. The publisher rejects any paired quotation — straight or
 curly, in prose or in a blockquote, however short — because a quote has no verifiable public
 provenance; use a paraphrase or a backticked synthetic label instead.
 
@@ -130,7 +132,7 @@ them; label anything else as an expectation, not an observation.
 Before synthesis writes anything public, read the canonical inventory:
 
 ```text
-node scripts/session-retro.ts inventory --json
+session_retro_publish(action: "inventory", root: <main checkout>)
 ```
 
 It returns every open and closed issue, including issues without `retro`, with labels, bodies, and
@@ -156,7 +158,7 @@ Check active changes with `openspec list --json`, read each change's proposal an
 
 ## The issue template
 
-Every new issue carries these five sections plus hidden markers. The script appends the markers; do
+Every new issue carries these five sections plus hidden markers. The publisher appends the markers; do
 not add them yourself.
 
 | Field            | Sufficient public content                                                                                                        |
@@ -238,23 +240,24 @@ deleting the facts needed to implement it is not publishing it.
 
 ## Publication
 
-One repository-side entry point owns every public write:
+One bundled entry point owns every public write:
 
 ```text
-node scripts/session-retro.ts publish --plan .dsh/session-retro/plan.json
+session_retro_publish(action: "publish", root: <main checkout>, plan: <the complete plan JSON>)
 ```
 
-Write the plan file with the JSON shape the script documents. Every public create, comment, label,
-close, and reopen goes through this script; never call `gh issue create`, `gh issue comment`,
-`gh issue edit`, `gh issue close`, or `gh issue reopen` yourself. The tool stored this window's event
-positions privately; publication reads them, so the plan needs no `processed` map.
+The tool writes the plan to the private `.dsh/session-retro/plan.json` and the publisher consumes it.
+Write the plan with the JSON shape the publisher documents. Every public create, comment, label,
+close, and reopen goes through this publisher; never call `gh issue create`, `gh issue comment`,
+`gh issue edit`, `gh issue close`, or `gh issue reopen` yourself. The evidence tool stored this
+window's event positions privately; publication reads them, so the plan needs no `processed` map.
 
-The script refuses a create whose body lacks a non-empty What, Evidence, Proposed change, Acceptance,
-or Environment section, re-runs preflight, re-reads the whole inventory and active changes, validates
-the exact outgoing title, body, hidden markers, and comments with `scanMachinePaths`, `scanSecrets`,
-and the additional session-identifier, credential, absolute-path, traversal, untracked-path, and
-foreign-project rules, then applies one change at a time. A failed validation sends no write and
-prints only the failing rule, never the rejected value.
+The publisher refuses a create whose body lacks a non-empty What, Evidence, Proposed change,
+Acceptance, or Environment section, re-runs preflight, re-reads the whole inventory and active
+changes, validates the exact outgoing title, body, hidden markers, and comments with
+`scanMachinePaths`, `scanSecrets`, and the additional session-identifier, credential, absolute-path,
+traversal, untracked-path, and foreign-project rules, then applies one change at a time. A failed
+validation sends no write and prints only the failing rule, never the rejected value.
 
 Publication outcomes:
 
@@ -263,14 +266,14 @@ Publication outcomes:
 - `withheld` — overflow, ambiguous ownership, or unverified public provenance;
 - `quiet` — per-issue quiet-window state.
 
-The script reads the stored issue and comment back after every write and compares the full stored
+The publisher reads the stored issue and comment back after every write and compares the full stored
 title, body, and marked comment text with the approved plan; a difference keeps the plan and the
 pending window instead of recording the window as successful. Replaying a completed window creates no
 issue and posts no second comment.
 
-After the script reports success, read each created issue once and verify that all five sections are
-complete, that the acceptance check runs from the issue and the tracked checkout alone, and that no
-fact depends on a local session or `.dsh` state. Report a gap in the private report; never edit the
+After the publisher reports success, read each created issue once and verify that all five sections
+are complete, that the acceptance check runs from the issue and the tracked checkout alone, and that
+no fact depends on a local session or `.dsh` state. Report a gap in the private report; never edit the
 issue with `gh` to repair it.
 
 ## Recurrence and priority
@@ -309,7 +312,7 @@ an overflow report.
 End with a private report, not a public one:
 
 - the window (`from`, `to`, first run or pending retry) and the digest's coverage gaps;
-- the public actions the script performed, with issue numbers;
+- the public actions the publisher performed, with issue numbers;
 - candidates withheld for safety, ambiguity, ownership, or the cap;
 - the quiet-window state and any issue due to close or reopen.
 
@@ -322,9 +325,9 @@ One table with the action, issue number, labels, and reason is enough.
 - An ambiguous `gh` create response may still have created the issue. Rerun; the inventory finds the
   issue by its hidden key and window marker, and no second create is sent.
 - An interruption between a comment, a label, and a state update is reconciled on rerun: the window
-  marker prevents a duplicate comment, and the script adds the missing labels and corrects the state.
+  marker prevents a duplicate comment, and the publisher adds the missing labels and corrects the state.
 - A stale publisher lock is a real overlap. Wait for the other run or stop it; do not delete the lock
-  while a publisher may still be alive. The script prints the exact lock path and the removal
+  while a publisher may still be alive. The publisher prints the exact lock path and the removal
   command.
 - If the private progress is lost, GitHub retains the backlog and occurrence history. Rebuild coverage
   from the retained corpus and collect four verifiable quiet windows before closing anything.
@@ -332,13 +335,13 @@ One table with the action, issue number, labels, and reason is enough.
 ## Safety
 
 - The only public write scope is retro issues and their comments, labels, and open/closed state in
-  `sergey-akhalkov/dsh-studio`.
+  the checkout's own repository.
 - Never create an OpenSpec change, implement a recommendation, publish a report elsewhere, or maintain
   a local or Hindsight idea backlog.
 - Never put a session identifier, a session quote, an absolute path, a machine path, a credential, a
   token, a foreign project name, or an untracked path — including a bare root-level file name — into
   public content, including hidden HTML comments. A quote has no verifiable public provenance, so the
-  script rejects every paired quotation, wherever it appears and however short. The script validates
-  hidden markers too.
-- The owner controls activation and cadence. To stop future runs, disable the weekly Harness task and
-  the `dsh-studio-session-retro` row.
+  publisher rejects every paired quotation, wherever it appears and however short. The publisher
+  validates hidden markers too.
+- The owner controls activation and cadence. To stop future runs, disable the scheduled backlog retro
+  job (or the owner's own Harness task) and the `dsh-studio-session-retro` row.

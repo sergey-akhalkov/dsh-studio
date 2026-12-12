@@ -32,14 +32,15 @@ describe('session-retro skill content', () => {
   })
 
   it('runs the checked preflight and stops with its remedy before any public write', () => {
-    expect(prose).toContain('node scripts/session-retro.ts preflight --json')
+    expect(prose).toContain('session_retro_publish(action: "preflight"')
     expect(prose).toContain('Stop before any public write when it reports a failure')
     expect(prose).toContain('print its one-line remedy verbatim')
-    expect(prose).toContain('A failed prerequisite prints to stderr and exits `2`')
-    expect(prose).toContain('any other operational failure prints to stderr and exits `1`')
+    expect(prose).toContain('The tool throws that remedy and sends no write')
+    expect(prose).toContain('a successful preflight returns JSON with the frozen window')
     expect(prose).toContain('Preflight writes nothing to GitHub and no tracked file')
     expect(prose).toContain('freezes the pending window in the private progress')
     expect(prose).toContain('`retro`, `retro:repeat`, and `retro:hot`')
+    expect(prose).toContain('no checkout needs a copied `scripts/session-retro.ts`')
   })
 
   it('freezes one window, reuses a pending window, and covers retained history first', () => {
@@ -55,7 +56,7 @@ describe('session-retro skill content', () => {
     expect(prose).toContain('On the first run omit `since`, because `window.from` is null')
     expect(prose).toContain('on every later run pass `window.from` as `since`')
     expect(prose).toContain(
-      'session_retro_evidence(since: <window.from>, until: <window.to>, processed: <preflight processed>)',
+      'session_retro_evidence(since: <window.from>, until: <window.to>, processed: <preflight processed>, root: <main checkout>)',
     )
     expect(prose).toContain('The tool returns the bounded digest')
     expect(prose).toContain(
@@ -68,7 +69,7 @@ describe('session-retro skill content', () => {
     expect(prose).toContain('`complete` and `gaps`')
     expect(prose).toContain('per source (`sessions`, `reviews`, `checkpoints`, `changes`)')
     expect(prose).toContain('only aggregate counts, repository facts, and a synthetic')
-    expect(prose).toContain('The script rejects any paired quotation')
+    expect(prose).toContain('The publisher rejects any paired quotation')
   })
 
   it('requires one synthesis and refuses a finding class as a proposal', () => {
@@ -86,7 +87,7 @@ describe('session-retro skill content', () => {
   })
 
   it('reads the canonical inventory and blocks every create on an incomplete one', () => {
-    expect(prose).toContain('node scripts/session-retro.ts inventory --json')
+    expect(prose).toContain('session_retro_publish(action: "inventory"')
     expect(prose).toContain(
       'It returns every open and closed issue, including issues without `retro`',
     )
@@ -122,7 +123,7 @@ describe('session-retro skill content', () => {
     for (const field of ['What', 'Evidence', 'Proposed change', 'Acceptance', 'Environment']) {
       expect(skill, field).toMatch(new RegExp(`^\\| ${field} +\\|`, 'mu'))
     }
-    expect(prose).toContain('The script appends the markers; do not add them yourself.')
+    expect(prose).toContain('The publisher appends the markers; do not add them yourself.')
     expect(prose).toContain('Use synthetic examples for session material')
     expect(prose).toContain('never quote a real session or name a foreign project')
     // A complete synthetic issue example proves the five sections without a
@@ -145,23 +146,23 @@ describe('session-retro skill content', () => {
     )
   })
 
-  it('routes every public write through the checked script and validates exact content', () => {
+  it('routes every public write through the checked publisher and validates exact content', () => {
+    expect(prose).toContain('session_retro_publish(action: "publish"')
     expect(prose).toContain(
-      'node scripts/session-retro.ts publish --plan .dsh/session-retro/plan.json',
-    )
-    expect(prose).toContain(
-      'Every public create, comment, label, close, and reopen goes through this script',
+      'Every public create, comment, label, close, and reopen goes through this publisher',
     )
     expect(prose).toContain('never call `gh issue create`')
     expect(prose).toContain(
-      "The tool stored this window's event positions privately; publication reads them",
+      "The evidence tool stored this window's event positions privately; publication reads them",
     )
     expect(prose).toContain(
       'refuses a create whose body lacks a non-empty What, Evidence, Proposed change, Acceptance, or Environment section',
     )
     expect(prose).toContain('`scanMachinePaths`, `scanSecrets`')
     expect(prose).toContain('prints only the failing rule, never the rejected value')
-    expect(prose).toContain('The script reads the stored issue and comment back after every write')
+    expect(prose).toContain(
+      'The publisher reads the stored issue and comment back after every write',
+    )
     expect(prose).toContain(
       'compares the full stored title, body, and marked comment text with the approved plan',
     )
@@ -210,13 +211,11 @@ describe('session-retro skill content', () => {
     )
     expect(prose).toContain('Never create an OpenSpec change')
     expect(prose).toContain('including hidden HTML comments')
-    expect(prose).toContain(
-      'disable the weekly Harness task and the `dsh-studio-session-retro` row',
-    )
+    expect(prose).toContain('disable the scheduled backlog retro job')
   })
 
   it('documents recovery for a lost response, a partial write, and the publisher lock', () => {
-    expect(prose).toContain('the script deletes the plan file after a successful publication.')
+    expect(prose).toContain('the publisher deletes the plan file after a successful publication.')
     expect(prose).toContain('An ambiguous `gh` create response may still have created the issue')
     expect(prose).toContain('the window marker prevents a duplicate comment')
     expect(prose).toContain('A stale publisher lock is a real overlap.')

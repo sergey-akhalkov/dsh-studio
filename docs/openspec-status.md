@@ -1503,3 +1503,19 @@ Archive row after a root switch or an access denial. Tasks 1.5, 2.8, 3.1, 3.6 an
 two-session directory probe need a live GUI this session must not reload. Host-side p95 measured on
 a 5 active / 154 archived / 35 spec workspace: cold active paint 2593 ms, warm paint 0.8 ms, change
 header 10.8 ms, and task save to CLI-confirmed counts 1724 ms.
+
+Backlog automation work (2026-12-12): the `add-backlog-automation` change (lane `lane/backlog-jobs`)
+adds the `backlog-automation` capability and modifies `session-retro`. The checked retrospective
+publisher moved into `packages/plugin-session-retro` as the `session_retro_publish` Host tool, so no
+checkout needs a copied repository script; the retro job reads evidence and keeps publisher progress in
+the owner main checkout's `.dsh/session-retro`, and a completed window and a pending retry both resume
+without a second publisher state. The worktree cleanup is reused unchanged: no code in
+`packages/plugin-worktrees` changed, and the documented configuration matches the plugin defaults
+(`staleDays: 7`, `sweepAt: "04:00"`, `autoRemove: managed`, `minIdleMinutes: 15`); a plain-clone
+automation checkout is outside the sweep. The unimplemented `add-autobatch` change is superseded by the
+implementation job and retired as history only: it moved to the dated history entry
+`2026-12-12-add-autobatch` without syncing its deltas, its `/approve` comment requirement never reached
+`openspec/specs/`, and the `backlog-automation` spec is the single source. Narrow evidence on this
+lane: `pnpm exec vitest run packages/plugin-backlog packages/plugin-session-retro` 275 tests passed,
+`pnpm exec tsc -p` both packages clean, and Biome clean on the touched files; the full gate remains the
+integration batch's.

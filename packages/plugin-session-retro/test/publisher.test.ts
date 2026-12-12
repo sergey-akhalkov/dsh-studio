@@ -6,11 +6,8 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, it } from 'vitest'
-import {
-  collectEvidence,
-  type SessionQuery,
-} from '../../packages/plugin-session-retro/src/host/evidence.ts'
-import { buildEvidenceTool } from '../../packages/plugin-session-retro/src/host/index.ts'
+import { collectEvidence, type SessionQuery } from '../src/host/evidence.ts'
+import { buildEvidenceTool, buildPublishTool, PUBLISH_TOOL } from '../src/host/index.ts'
 import {
   type Command,
   type CommandResult,
@@ -28,7 +25,7 @@ import {
   sanitizePublic,
   saveProgress,
   windowFor,
-} from '../session-retro.ts'
+} from '../src/host/publisher.ts'
 
 const NOW = Date.parse('2026-12-08T12:00:00.000Z')
 const DAY = 24 * 60 * 60 * 1000
@@ -407,18 +404,21 @@ describe('session-retro sanitizer', () => {
   const sessionId = ['123e4567', 'e89b', '12d3', 'a456', '426614174000'].join('-')
   const token = ['ghp', '_', 'abcdefghijklmnopqrst'].join('')
 
+  // Every case sanitizes against this repository's tracked set: the checkout's
+  // own owner/name pair is never a foreign project reference.
+  const options = { tracked, repository: REPOSITORY }
+  const optionsWith = (set: ReadonlySet<string>) => ({ tracked: set, repository: REPOSITORY })
+
   it('accepts ordinary content with a tracked repository-relative path', () => {
-    expect(sanitizePublic('See `scripts/x.ts` and `docs/plugins.md`.', { tracked })).toEqual([])
-    expect(sanitizePublic('See README.md for the install steps.', { tracked })).toEqual([])
+    expect(sanitizePublic('See `scripts/x.ts` and `docs/plugins.md`.', options)).toEqual([])
+    expect(sanitizePublic('See README.md for the install steps.', options)).toEqual([])
     // Markup does not turn a safe word pair or this repository's own owner/name
     // into an untracked path.
+    expect(sanitizePublic('Use `input/output` and `sergey-akhalkov/dsh-studio`.', options)).toEqual(
+      [],
+    )
     expect(
-      sanitizePublic('Use `input/output` and `sergey-akhalkov/dsh-studio`.', { tracked }),
-    ).toEqual([])
-    expect(
-      sanitizePublic('See https://github.com/sergey-akhalkov/dsh-studio for the pattern.', {
-        tracked,
-      }),
+      sanitizePublic('See https://github.com/sergey-akhalkov/dsh-studio for the pattern.', options),
     ).toEqual([])
   })
 
@@ -488,7 +488,7 @@ describe('session-retro sanitizer', () => {
       { content: '   ', rule: 'empty content' },
     ]
     for (const entry of cases) {
-      const rules = sanitizePublic(entry.content, { tracked }).map((issue) => issue.rule)
+      const rules = sanitizePublic(entry.content, options).map((issue) => issue.rule)
       expect(rules.join('; '), entry.rule).toContain(entry.rule)
       // The diagnostic names the rule only; never the rejected value.
       expect(rules.join(' ')).not.toContain('Someone')
@@ -500,68 +500,65 @@ describe('session-retro sanitizer', () => {
   })
 
   it('reports an untracked reference that hides inside an HTML comment', () => {
-    const rules = sanitizePublic('<!-- see packages/missing/file.ts -->', { tracked }).map(
+    const rules = sanitizePublic('<!-- see packages/missing/file.ts -->', options).map(
       (issue) => issue.rule,
     )
     expect(rules).toContain('untracked path reference')
   })
 
   it('treats a closing HTML tag and an abbreviation as ordinary markup', () => {
-    expect(
-      sanitizePublic('Use <details><summary>Evidence</summary></details>.', { tracked }),
-    ).toEqual([])
-    expect(sanitizePublic('The tag `</summary>` closes the disclosure.', { tracked })).toEqual([])
-    expect(
-      sanitizePublic('For example, e.g. a fixture renders the blank cell.', { tracked }),
-    ).toEqual([])
+    expect(sanitizePublic('Use <details><summary>Evidence</summary></details>.', options)).toEqual(
+      [],
+    )
+    expect(sanitizePublic('The tag `</summary>` closes the disclosure.', options)).toEqual([])
+    expect(sanitizePublic('For example, e.g. a fixture renders the blank cell.', options)).toEqual(
+      [],
+    )
   })
 
   it('checks a recognized root-level file whatever its extension', () => {
     const withCsv = new Set([...tracked, 'fixture.csv'])
-    expect(sanitizePublic('See fixture.csv for the shape.', { tracked: withCsv })).toEqual([])
+    expect(sanitizePublic('See fixture.csv for the shape.', optionsWith(withCsv))).toEqual([])
     expect(
-      sanitizePublic('See private-data.csv for the shape.', { tracked }).map((i) => i.rule),
+      sanitizePublic('See private-data.csv for the shape.', options).map((i) => i.rule),
     ).toContain('untracked path reference')
   })
 
   it('recognizes a one-letter extension but not a manifest field or an abbreviation', () => {
     const withC = new Set([...tracked, 'fixture.c'])
-    expect(sanitizePublic('See fixture.c for the shape.', { tracked: withC })).toEqual([])
+    expect(sanitizePublic('See fixture.c for the shape.', optionsWith(withC))).toEqual([])
     expect(
-      sanitizePublic('See scratch.c for the shape.', { tracked }).map((issue) => issue.rule),
+      sanitizePublic('See scratch.c for the shape.', options).map((issue) => issue.rule),
     ).toContain('untracked path reference')
     expect(
-      sanitizePublic('A manifest without an `engines.node` field renders a blank cell.', {
-        tracked,
-      }),
+      sanitizePublic('A manifest without an `engines.node` field renders a blank cell.', options),
     ).toEqual([])
-    expect(
-      sanitizePublic('For example, e.g. a fixture renders the blank cell.', { tracked }),
-    ).toEqual([])
+    expect(sanitizePublic('For example, e.g. a fixture renders the blank cell.', options)).toEqual(
+      [],
+    )
   })
 
   it('checks a Markdown link destination in angle brackets as a path, not as a tag', () => {
-    const rules = sanitizePublic('See [example](</tmp/someone/notes.md>) for the output.', {
-      tracked,
-    }).map((issue) => issue.rule)
+    const rules = sanitizePublic(
+      'See [example](</tmp/someone/notes.md>) for the output.',
+      options,
+    ).map((issue) => issue.rule)
     expect(rules).toContain('absolute path')
-    expect(
-      sanitizePublic('See <details><summary>Evidence</summary></details>.', { tracked }),
-    ).toEqual([])
+    expect(sanitizePublic('See <details><summary>Evidence</summary></details>.', options)).toEqual(
+      [],
+    )
   })
 
   it('checks a Markdown link target against Git whatever it is named', () => {
-    expect(sanitizePublic('See [the readme](README.md) for the steps.', { tracked })).toEqual([])
+    expect(sanitizePublic('See [the readme](README.md) for the steps.', options)).toEqual([])
     expect(
-      sanitizePublic('See [the collected table](engines.csv) for the shape.', { tracked }).map(
+      sanitizePublic('See [the collected table](engines.csv) for the shape.', options).map(
         (issue) => issue.rule,
       ),
     ).toContain('untracked path reference')
     // A manifest field in ordinary text stays configuration, not a link target.
     expect(
-      sanitizePublic('A manifest without an `engines.node` field renders a blank cell.', {
-        tracked,
-      }),
+      sanitizePublic('A manifest without an `engines.node` field renders a blank cell.', options),
     ).toEqual([])
   })
 })
@@ -589,7 +586,9 @@ describe('session-retro preflight and inventory', () => {
   it('stops when the repository identity or authentication is wrong', async () => {
     const root = await tempRepo()
     const wrongRepo = new FakeGitHub()
-    wrongRepo.repoName = 'someone/elsewhere'
+    // No hardcoded slug: any checkout repository is valid, but an unreadable
+    // owner/name response is not.
+    wrongRepo.repoName = 'someone'
     const errors: string[] = []
     expect(
       main(['preflight'], {
@@ -599,7 +598,7 @@ describe('session-retro preflight and inventory', () => {
         err: (line) => errors.push(line),
       }),
     ).toBe(2)
-    expect(errors.join(' ')).toContain('must target sergey-akhalkov/dsh-studio')
+    expect(errors.join(' ')).toContain('reported no repository')
 
     const unauthenticated = new FakeGitHub()
     unauthenticated.authOk = false
@@ -707,7 +706,7 @@ describe('session-retro preflight and inventory', () => {
 
   it('runs preflight under plain Node without a TypeScript transform', async () => {
     const root = await tempRepo()
-    const script = fileURLToPath(new URL('../session-retro.ts', import.meta.url))
+    const script = fileURLToPath(new URL('../src/host/publisher.ts', import.meta.url))
     const result = spawnSync(process.execPath, [script, 'preflight', '--json'], {
       cwd: root,
       encoding: 'utf8',
@@ -1040,7 +1039,7 @@ describe('session-retro publication', () => {
   })
 
   it('accepts the complete synthetic SKILL example against the real tracked list', async () => {
-    const repoRoot = fileURLToPath(new URL('../..', import.meta.url))
+    const repoRoot = fileURLToPath(new URL('../../..', import.meta.url))
     const skill = readFileSync(
       join(repoRoot, 'packages/plugin-session-retro/assets/session-retro/SKILL.md'),
       'utf8',
@@ -1054,7 +1053,7 @@ describe('session-retro publication', () => {
         .map((line) => line.trim())
         .filter((line) => line !== ''),
     )
-    expect(sanitizePublic(example, { tracked })).toEqual([])
+    expect(sanitizePublic(example, { tracked, repository: REPOSITORY })).toEqual([])
 
     const root = await tempRepo()
     const fake = new FakeGitHub()
@@ -2197,5 +2196,167 @@ describe('session-retro evidence positions sidecar', () => {
     expect(digest.ownerFeedback.map((entry) => entry.text)).toContain(
       'Fresh evidence in the next window.',
     )
+  })
+})
+
+describe('session_retro_publish tool', () => {
+  const unusableRoot = (): string => join(tmpdir(), 'session-retro-elsewhere')
+
+  it('runs the bundled preflight in a foreign checkout with no copied script', async () => {
+    const root = await tempRepo()
+    const fake = new FakeGitHub()
+    const tool = buildPublishTool({
+      resolveRoot: () => root,
+      command: fake.command,
+      now: () => NOW,
+    })
+    expect(tool.name).toBe(PUBLISH_TOOL)
+    const result = (await tool.execute({ action: 'preflight' }, {} as never)) as {
+      ok: boolean
+      repository: string
+      window: { from: string | null; to: string }
+      pending: boolean
+    }
+    // The target checkout has no scripts/ directory at all: the publisher came
+    // from the bundle, and the preflight still froze the window in it.
+    expect(existsSync(join(root, 'scripts', 'session-retro.ts'))).toBe(false)
+    expect(result.ok).toBe(true)
+    expect(result.repository).toBe(REPOSITORY)
+    expect(result.pending).toBe(false)
+    expect(loadProgress(progressFile(root)).pending).toEqual(result.window)
+
+    // The second call reuses the frozen pending window instead of moving it.
+    const retry = (await tool.execute({ action: 'preflight' }, {} as never)) as {
+      window: { from: string | null; to: string }
+      pending: boolean
+    }
+    expect(retry.window).toEqual(result.window)
+    expect(retry.pending).toBe(true)
+    expect(fake.mutations()).toEqual([])
+  })
+
+  it('publishes a plan through the root argument and writes no tracked file', async () => {
+    const root = await tempRepo()
+    const fake = new FakeGitHub()
+    const window = firstWindow()
+    const tool = buildPublishTool({
+      resolveRoot: unusableRoot,
+      command: fake.command,
+      now: () => NOW,
+    })
+    await tool.execute({ action: 'preflight', root }, {} as never)
+    const plan = planFor(window, [safeCandidate('acceptance', 1)])
+    const result = (await tool.execute(
+      { action: 'publish', root, plan: JSON.stringify(plan) },
+      {} as never,
+    )) as { created: number[]; commented: number[] }
+    expect(result.created).toHaveLength(1)
+    expect(result.commented).toEqual([])
+    expect(loadProgress(progressFile(root)).pending).toBeUndefined()
+    // The plan file is deleted after success and no source file was written.
+    expect(existsSync(defaultPlanFile(root))).toBe(false)
+    expect(readdirSync(root).sort()).toEqual(['.dsh', 'openspec'])
+  })
+
+  it('refuses a relative root and a publish without a plan', async () => {
+    const tool = buildPublishTool({ resolveRoot: unusableRoot, now: () => NOW })
+    await expect(
+      tool.execute({ action: 'preflight', root: 'relative/checkout' }, {} as never),
+    ).rejects.toThrow(/"root" must be an absolute checkout path/u)
+    await expect(tool.execute({ action: 'publish' }, {} as never)).rejects.toThrow(
+      /needs the complete "plan" JSON/u,
+    )
+  })
+
+  it('resumes a completed window from the saved cutoff and a pending retry from its window', async () => {
+    const root = await tempRepo()
+    const completed = firstWindow()
+    const cutoff = new Date(NOW - 9 * DAY).toISOString()
+    saveProgress(progressFile(root), {
+      version: 1,
+      lastCutoff: cutoff,
+      processed: { session: 4 },
+      quiet: {},
+      recentWindows: [
+        {
+          id: completed.id,
+          from: completed.from,
+          to: completed.to,
+          fullyObserved: true,
+          at: cutoff,
+        },
+      ],
+    })
+    const fake = new FakeGitHub()
+    const tool = buildPublishTool({
+      resolveRoot: () => root,
+      command: fake.command,
+      now: () => NOW,
+    })
+    const resumed = (await tool.execute({ action: 'preflight' }, {} as never)) as {
+      window: { from: string | null; to: string }
+      pending: boolean
+    }
+    expect(resumed.pending).toBe(false)
+    expect(resumed.window.from).toBe(cutoff)
+    expect(resumed.window.to).toBe(new Date(NOW - DAY).toISOString())
+
+    // A pending retry keeps the frozen window instead of moving the cutoff.
+    const pendingWindow = firstWindow()
+    saveProgress(progressFile(root), {
+      version: 1,
+      lastCutoff: cutoff,
+      pending: pendingWindow,
+      processed: { session: 4 },
+      quiet: {},
+      recentWindows: [],
+    })
+    const retried = (await tool.execute({ action: 'preflight' }, {} as never)) as {
+      window: { from: string | null; to: string }
+      pending: boolean
+    }
+    expect(retried.pending).toBe(true)
+    expect(retried.window).toEqual(pendingWindow)
+    // One publisher state only: the main checkout's progress file.
+    const directory = join(root, '.dsh', 'session-retro')
+    expect(readdirSync(directory).filter((name) => name.endsWith('.json'))).toEqual([
+      'progress.json',
+    ])
+  })
+
+  it('reads the owner sessions through the main checkout root', async () => {
+    const main = await tempRepo()
+    const automation = await mkdtemp(join(tmpdir(), 'session-retro-automation-'))
+    cleanups.push(async () => {
+      await rm(automation, { recursive: true, force: true })
+    })
+    const start = NOW - 3 * DAY
+    const query = completedSessionsQuery(main, [
+      {
+        id: 'owner-session',
+        events: [
+          ownerText('The owner asked for the review gate.', start),
+          turnEndEvent(start + HOUR),
+        ],
+      },
+    ])
+    const tool = buildEvidenceTool(() => query)
+    const exec = { agent: { session: { header: { cwd: automation } } } } as never
+    const window = firstWindow()
+    const result = (await tool.execute({ until: window.to, root: main }, exec)) as {
+      digest: string
+      processed: string
+    }
+    const digest = JSON.parse(result.digest) as {
+      sessions: { examined: number }
+      ownerFeedback: Array<{ text: string }>
+    }
+    expect(digest.sessions.examined).toBe(1)
+    expect(digest.ownerFeedback.map((entry) => entry.text)).toContain(
+      'The owner asked for the review gate.',
+    )
+    // The positions and progress stay in the owner checkout, not the job's.
+    expect(existsSync(join(main, '.dsh', 'session-retro'))).toBe(true)
+    expect(existsSync(join(automation, '.dsh', 'session-retro'))).toBe(false)
   })
 })

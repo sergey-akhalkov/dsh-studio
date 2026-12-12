@@ -1,10 +1,12 @@
 import type { Context } from '@deepseek-ai/cordis';
-import type { ToolDefinition } from '@deepseek-ai/dsh-tools';
+import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools';
 import { type SessionQuery } from './evidence.js';
+import { type Command } from './publisher.js';
 /**
- * Session-retro plugin: registers the opt-in `session-retro` skill and one
- * on-demand evidence tool. Registration starts no scan, timer, GitHub call, or
- * always-on prompt contribution. The tool reads only when it is invoked.
+ * Session-retro plugin: registers the opt-in `session-retro` skill, the
+ * on-demand evidence tool, and the bundled publisher tool. Registration starts
+ * no scan, timer, GitHub call, or always-on prompt contribution. Both tools act
+ * only when invoked.
  */
 /** Cordis plugin name, equal to the package name. */
 export declare const name = "@dsh-studio/plugin-session-retro";
@@ -12,10 +14,24 @@ export declare const name = "@dsh-studio/plugin-session-retro";
 export declare const inject: string[];
 /** Evidence tool the skill invokes once per window. */
 export declare const EVIDENCE_TOOL = "session_retro_evidence";
+/** The bundled publisher's one entry point: preflight, inventory, or publish. */
+export declare const PUBLISH_TOOL = "session_retro_publish";
 /**
  * Build the one evidence tool. It is a thin wrapper over `collectEvidence`, so
  * the tool schema and the digest fields stay the documented contract.
  */
 export declare function buildEvidenceTool(query: () => SessionQuery): ToolDefinition;
-/** Register the on-demand skill and evidence tool; no scan runs at registration. */
+export interface PublishToolDeps {
+    readonly resolveRoot: (exec: ToolRunContext) => string;
+    /** Test seam for the `gh`/`openspec` process launcher; production spawns in the root. */
+    readonly command?: Command;
+    readonly now?: () => number;
+}
+/**
+ * Build the bundled publisher tool. It carries the checked publisher into the
+ * bundle, so a checkout outside this repository never needs a copied script;
+ * `gh` and `openspec` run in the target checkout.
+ */
+export declare function buildPublishTool(deps: PublishToolDeps): ToolDefinition;
+/** Register the on-demand skill and the two tools; no scan runs at registration. */
 export declare function apply(ctx: Context): void;

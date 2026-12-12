@@ -298,6 +298,11 @@ export function checkoutLockFile(root: string): string {
   return join(stateDirectory(root), 'checkout.lock')
 }
 
+/** The current checkout lock record, when one exists; a corrupt record reads as absent. */
+export function readCheckoutLock(root: string): Promise<LockRecord | undefined> {
+  return readEphemeral<LockRecord>(checkoutLockFile(root))
+}
+
 export interface LockRequest {
   readonly root: string
   readonly job: string

@@ -1,17 +1,19 @@
 import { createHash } from 'node:crypto'
 import { mkdirSync, renameSync, writeFileSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
-import { dirname, join } from 'node:path'
+import { dirname, isAbsolute, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { Context } from '@deepseek-ai/cordis'
 import type { SkillCandidate, SkillProvider } from '@deepseek-ai/dsh-skill'
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { collectEvidence, type SessionQuery, serializeDigest } from './evidence.js'
+import { type Command, defaultPlanFile, main, processCommand } from './publisher.js'
 
 /**
- * Session-retro plugin: registers the opt-in `session-retro` skill and one
- * on-demand evidence tool. Registration starts no scan, timer, GitHub call, or
- * always-on prompt contribution. The tool reads only when it is invoked.
+ * Session-retro plugin: registers the opt-in `session-retro` skill, the
+ * on-demand evidence tool, and the bundled publisher tool. Registration starts
+ * no scan, timer, GitHub call, or always-on prompt contribution. Both tools act
+ * only when invoked.
  */
 
 /** Cordis plugin name, equal to the package name. */
@@ -29,6 +31,9 @@ const PROVIDER_NAME = 'dsh-studio-session-retro'
 /** Evidence tool the skill invokes once per window. */
 export const EVIDENCE_TOOL = 'session_retro_evidence'
 
+/** The bundled publisher's one entry point: preflight, inventory, or publish. */
+export const PUBLISH_TOOL = 'session_retro_publish'
+
 /** Evidence window length: a session must be idle this long before it is eligible. */
 const IDLE_WINDOW_MS = 24 * 60 * 60 * 1000
 
@@ -40,7 +45,7 @@ const BUNDLED_SKILL_RANK = 600
 
 /** Catalog text; a test keeps it identical to the asset's frontmatter. */
 const SKILL_DESCRIPTION =
-  'Session retrospective: turns evidence from completed repository sessions into durable, testable process improvement issues. Opt-in weekly; one bounded Host digest, one synthesis, at most three new issues per window. Needs the gh CLI and the OpenSpec CLI.'
+  'Session retrospective: turns evidence from completed repository sessions into durable, testable process improvement issues. Opt-in and scheduled; one bounded Host digest, one synthesis, at most three new issues per window. Needs the gh CLI and the OpenSpec CLI.'
 
 const assetsDirectory = fileURLToPath(new URL('../assets/session-retro', import.meta.url))
 const skillFile = join(assetsDirectory, 'SKILL.md')
@@ -53,7 +58,7 @@ function skillAdapterNote(): string {
     '',
     '---',
     '',
-    'DeepSeek Harness adapter: this skill ships inside @dsh-studio/plugin-session-retro as first-party guidance for this Harness; it is not pinned upstream text. It runs `gh`, the `openspec` CLI, and `scripts/session-retro.ts` from the verified checkout.',
+    'DeepSeek Harness adapter: this skill ships inside @dsh-studio/plugin-session-retro as first-party guidance for this Harness; it is not pinned upstream text. It runs `gh`, the `openspec` CLI, and the bundled `session_retro_publish` publisher tool; no repository-local script is required.',
   ].join('\n')
 }
 
@@ -126,10 +131,28 @@ function workspaceOf(exec: ToolRunContext): string {
 }
 
 /**
+ * The optional checkout a call targets. When the retro job runs in another
+ * checkout (the backlog automation checkout), the owner's main checkout is
+ * passed explicitly so evidence and progress stay there.
+ */
+function rootArgument(args: Record<string, unknown>): string | undefined {
+  const value = args.root
+  if (value === undefined) return undefined
+  if (typeof value !== 'string' || value.trim() === '') {
+    throw new Error('session-retro: "root" must be an absolute checkout path')
+  }
+  const root = value.trim()
+  if (!isAbsolute(root)) {
+    throw new Error('session-retro: "root" must be an absolute checkout path')
+  }
+  return root
+}
+
+/**
  * Private positions directory the publication script consumes. The map never
  * rides the model text: it is the one piece of tool state the synthesizing agent
  * does not need to see, and the digest alone is measured against its bound. The
- * path must match `scripts/session-retro.ts`.
+ * path must match the bundled publisher's `PROGRESS_DIRECTORY`.
  */
 const POSITIONS_DIRECTORY = join('.dsh', 'session-retro')
 
@@ -193,7 +216,7 @@ export function buildEvidenceTool(query: () => SessionQuery): ToolDefinition {
   return {
     name: EVIDENCE_TOOL,
     description:
-      'Collect the bounded evidence digest for one session-retrospective window. Returns session coverage counters, direct owner-message excerpts (redacted and truncated), tool-error counts, review-finding classes with bounded examples, checkpoints, change context, and coverage gaps. Stores the event positions for the next run privately, outside the model text; the publication script consumes them. Never returns a transcript. Call once per window; do not call it during registration.',
+      'Collect the bounded evidence digest for one session-retrospective window. Returns session coverage counters, direct owner-message excerpts (redacted and truncated), tool-error counts, review-finding classes with bounded examples, checkpoints, change context, and coverage gaps. Stores the event positions for the next run privately, outside the model text; the bundled publisher consumes them. Never returns a transcript. Call once per window; do not call it during registration.',
     parameters: {
       type: 'object',
       properties: {
@@ -213,6 +236,11 @@ export function buildEvidenceTool(query: () => SessionQuery): ToolDefinition {
             'Per-session highest already-examined event seq, copied from the previous digest.',
           additionalProperties: { type: 'number' },
         },
+        root: {
+          type: 'string',
+          description:
+            'Absolute path of the checkout to read evidence from. Omit in an ordinary session; the backlog retro job passes the owner main checkout, because the job itself runs in the automation checkout.',
+        },
       },
       additionalProperties: false,
     },
@@ -222,7 +250,7 @@ export function buildEvidenceTool(query: () => SessionQuery): ToolDefinition {
       const since = isoArgument(args, 'since')
       const until = isoArgument(args, 'until') ?? Date.now() - IDLE_WINDOW_MS
       const processed = processedArgument(args)
-      const root = workspaceOf(exec)
+      const root = rootArgument(args) ?? workspaceOf(exec)
       const evidence = await collectEvidence(query(), {
         repoRoot: root,
         until,
@@ -238,8 +266,123 @@ export function buildEvidenceTool(query: () => SessionQuery): ToolDefinition {
   }
 }
 
-/** Register the on-demand skill and evidence tool; no scan runs at registration. */
+/** The publisher's one output declaration: the parsed JSON it printed. */
+const PUBLISH_OUTPUT = {
+  schema: { type: 'object', additionalProperties: true },
+  render: (_args: unknown, value: unknown) => [
+    { type: 'text' as const, text: JSON.stringify(value, null, 2) },
+  ],
+} satisfies ToolDefinition['output']
+
+/** Largest plan the model may hand to the publisher in one call. */
+const MAX_PLAN_BYTES = 256 * 1024
+
+export interface PublishToolDeps {
+  readonly resolveRoot: (exec: ToolRunContext) => string
+  /** Test seam for the `gh`/`openspec` process launcher; production spawns in the root. */
+  readonly command?: Command
+  readonly now?: () => number
+}
+
+/** Run one publisher mode and return the JSON it printed; a non-zero exit throws its remedy. */
+function runPublisher(
+  deps: PublishToolDeps,
+  root: string,
+  mode: 'preflight' | 'inventory' | 'publish',
+  argv: readonly string[],
+): unknown {
+  const output: string[] = []
+  const errors: string[] = []
+  const code = main([...argv], {
+    root,
+    out: (line) => output.push(line),
+    err: (line) => errors.push(line),
+    // The CLI runs in the target checkout; a Host tool may run anywhere, so
+    // every gh and openspec call is bound to the root explicitly.
+    command: deps.command ?? processCommand(root),
+    ...(deps.now === undefined ? {} : { now: deps.now() }),
+  })
+  if (code !== 0) {
+    throw new Error(
+      errors.join('\n').trim() ||
+        `session-retro: the publisher ${mode} failed with exit ${String(code)}`,
+    )
+  }
+  try {
+    return JSON.parse(output.join('\n').trim())
+  } catch {
+    throw new Error(`session-retro: the publisher ${mode} returned unreadable output`)
+  }
+}
+
+/**
+ * Build the bundled publisher tool. It carries the checked publisher into the
+ * bundle, so a checkout outside this repository never needs a copied script;
+ * `gh` and `openspec` run in the target checkout.
+ */
+export function buildPublishTool(deps: PublishToolDeps): ToolDefinition {
+  return {
+    name: PUBLISH_TOOL,
+    description:
+      'Run the bundled session-retrospective publisher: "preflight" verifies the repository, gh auth, OpenSpec root, and retro labels and freezes the window; "inventory" reads every open and closed issue; "publish" applies one plan with read-back and commits the window. It writes no tracked file and targets the checkout reported by gh repo view. Pass "root" when the session runs in another checkout: the owner main checkout holds the progress.',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['preflight', 'inventory', 'publish'],
+          description: 'Which publisher mode to run.',
+        },
+        root: {
+          type: 'string',
+          description:
+            'Absolute checkout to run the publisher in. Omit in an ordinary session; the backlog retro job passes the owner main checkout.',
+        },
+        plan: {
+          type: 'string',
+          description:
+            'The complete plan JSON for "publish". The tool writes it to the private .dsh/session-retro plan file and the publisher deletes it after a successful publication.',
+        },
+      },
+      required: ['action'],
+      additionalProperties: false,
+    },
+    output: PUBLISH_OUTPUT,
+    execute: async (args, exec) => {
+      if (!isRecord(args)) throw new Error('session-retro: arguments must be an object')
+      const action = args.action
+      if (action !== 'preflight' && action !== 'inventory' && action !== 'publish') {
+        throw new Error('session-retro: "action" must be preflight, inventory, or publish')
+      }
+      const root = rootArgument(args) ?? deps.resolveRoot(exec)
+      const argv = [action, '--json']
+      if (action === 'publish') {
+        const plan = typeof args.plan === 'string' ? args.plan : ''
+        if (plan.trim() === '') {
+          throw new Error('session-retro: "publish" needs the complete "plan" JSON')
+        }
+        if (Buffer.byteLength(plan, 'utf8') > MAX_PLAN_BYTES) {
+          throw new Error(
+            `session-retro: the plan exceeds ${String(MAX_PLAN_BYTES)} bytes; split the window instead`,
+          )
+        }
+        const file = defaultPlanFile(root)
+        mkdirSync(dirname(file), { recursive: true })
+        writeFileSync(file, plan.endsWith('\n') ? plan : `${plan}\n`, 'utf8')
+        argv.push('--plan', file)
+      }
+      return runPublisher(deps, root, action, argv)
+    },
+  }
+}
+
+/** Register the on-demand skill and the two tools; no scan runs at registration. */
 export function apply(ctx: Context): void {
   ctx.skills.registerProvider(() => createSkillProvider(skillAdapterNote()))
   ctx.tools.register(buildEvidenceTool(() => ctx.sessionQuery))
+  ctx.tools.register(
+    buildPublishTool({
+      resolveRoot: workspaceOf,
+    }),
+  )
 }

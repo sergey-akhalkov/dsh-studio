@@ -19,14 +19,18 @@ started with.
 
 ## Tools
 
-| Tool              | What it does                                                                                  |
-| ----------------- | --------------------------------------------------------------------------------------------- |
-| `backlog_config`  | Print the resolved registry: defaults merged with `.dsh/backlog.json`.                        |
-| `backlog_admin`   | `checkout`, `preflight`, `bootstrap`, or `sync`. Bootstrap creates the checkout and tasks.     |
-| `backlog_claim`   | `create`, `release`, or `read` the Create Reference claim for one change.                      |
-| `backlog_lock`    | `acquire` or `release` the one checkout lock over HEAD and index work.                         |
-| `backlog_board`   | Read-only owner board: both pull requests, state, and the next owner action per change.        |
-| `backlog_publish` | Sanitize and publish one finding as an app-authored issue, or comment on the canonical one.   |
+| Tool                | What it does                                                                                  |
+| ------------------- | --------------------------------------------------------------------------------------------- |
+| `backlog_config`    | Print the resolved registry: defaults merged with `.dsh/backlog.json`.                        |
+| `backlog_admin`     | `checkout`, `preflight`, `bootstrap`, or `sync`. Bootstrap creates the checkout and tasks.     |
+| `backlog_claim`     | `create`, `release`, or `read` the Create Reference claim for one change.                      |
+| `backlog_lock`      | `acquire` or `release` the one checkout lock over HEAD and index work.                         |
+| `backlog_board`     | Read-only owner board: both pull requests, state, and the next owner action per change.        |
+| `backlog_proposal`  | `select`, `prepare`, or `open` the proposal job's change and pull request.                     |
+| `backlog_publish`   | Sanitize and publish one finding as an app-authored issue, or comment on the canonical one.   |
+
+The job skills are `backlog-proposal`, `backlog-exploratory`, `backlog-refactoring`, and
+`backlog-retro`; the implementation and monitor jobs ship their own skills.
 
 ## Activation
 
