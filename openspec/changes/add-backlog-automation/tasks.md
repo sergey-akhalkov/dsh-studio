@@ -30,7 +30,7 @@
 - [x] 1.10 Implement the missing-prerequisite preflight (`gh auth status`, the GitHub App installation and
       token, OpenSpec root, labels, the retro row for an enabled retro job) and verify it stops with one remedy
       line and writes nothing.
-- [ ] 1.11 Implement the read-only owner board that lists for each change the proposal pull request, the
+- [x] 1.11 Implement the read-only owner board that lists for each change the proposal pull request, the
       implementation pull request, the current state, and the next owner action; verify one change shows both
       pull requests and the board reads without an agent session.
 

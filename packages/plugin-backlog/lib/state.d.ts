@@ -147,6 +147,8 @@ export interface ClaimRecord {
 /** Record a claim before its Create Reference call. */
 export declare function writeClaimRecord(root: string, record: ClaimRecord): Promise<void>;
 export declare function readClaimRecord(root: string, change: string): Promise<ClaimRecord | undefined>;
+/** Every persisted claim record, for the read-only owner board. */
+export declare function listClaimRecords(root: string): Promise<ClaimRecord[]>;
 /** Remove a released claim record. */
 export declare function clearClaimRecord(root: string, change: string): Promise<void>;
 export interface PublicationFinding {

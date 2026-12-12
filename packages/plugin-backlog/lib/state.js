@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir, open, readFile, rename, unlink, writeFile } from 'node:fs/promises';
+import { mkdir, open, readdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 /**
  * The run state under the automation checkout's git-ignored `.dsh/backlog/`:
@@ -269,6 +269,27 @@ export async function writeClaimRecord(root, record) {
 }
 export function readClaimRecord(root, change) {
     return readJsonFile(recordFile(root, 'claims', change));
+}
+/** Every persisted claim record, for the read-only owner board. */
+export async function listClaimRecords(root) {
+    let names;
+    try {
+        names = await readdir(join(stateDirectory(root), 'claims'));
+    }
+    catch (error) {
+        if (error.code === 'ENOENT')
+            return [];
+        throw error;
+    }
+    const records = [];
+    for (const name of names) {
+        if (!name.endsWith('.json'))
+            continue;
+        const record = await readJsonFile(join(stateDirectory(root), 'claims', name));
+        if (record !== undefined)
+            records.push(record);
+    }
+    return records;
 }
 /** Remove a released claim record. */
 export async function clearClaimRecord(root, change) {

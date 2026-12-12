@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import type { FileHandle } from 'node:fs/promises'
-import { mkdir, open, readFile, rename, unlink, writeFile } from 'node:fs/promises'
+import { mkdir, open, readdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import type { CommandRunner } from './command.js'
 
@@ -415,6 +415,24 @@ export async function writeClaimRecord(root: string, record: ClaimRecord): Promi
 
 export function readClaimRecord(root: string, change: string): Promise<ClaimRecord | undefined> {
   return readJsonFile<ClaimRecord>(recordFile(root, 'claims', change))
+}
+
+/** Every persisted claim record, for the read-only owner board. */
+export async function listClaimRecords(root: string): Promise<ClaimRecord[]> {
+  let names: string[]
+  try {
+    names = await readdir(join(stateDirectory(root), 'claims'))
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []
+    throw error
+  }
+  const records: ClaimRecord[] = []
+  for (const name of names) {
+    if (!name.endsWith('.json')) continue
+    const record = await readJsonFile<ClaimRecord>(join(stateDirectory(root), 'claims', name))
+    if (record !== undefined) records.push(record)
+  }
+  return records
 }
 
 /** Remove a released claim record. */

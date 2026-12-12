@@ -1,0 +1,219 @@
+import { appTokenEnv } from './github.js';
+import { listClaimRecords, readApproval } from './state.js';
+const PROPOSAL_PREFIX = 'automation/change/';
+const IMPLEMENTATION_PREFIX = 'automation/impl/';
+function changeOf(headRefName) {
+    if (headRefName.startsWith(PROPOSAL_PREFIX)) {
+        const change = headRefName.slice(PROPOSAL_PREFIX.length);
+        return change === '' ? undefined : { kind: 'proposal', change };
+    }
+    if (headRefName.startsWith(IMPLEMENTATION_PREFIX)) {
+        const change = headRefName.slice(IMPLEMENTATION_PREFIX.length);
+        return change === '' ? undefined : { kind: 'implementation', change };
+    }
+    return undefined;
+}
+function label(pullRequest) {
+    return `#${String(pullRequest.number)} ${pullRequest.state.toLowerCase()}`;
+}
+function approvedAt(records, pullRequest) {
+    const approval = records.approvals?.[pullRequest.number];
+    return approval !== undefined && approval.commitSha === pullRequest.headRefOid;
+}
+/** Build the board rows; only automation branches appear, newest state wins. */
+export function buildBoard(pullRequests, records = {}, now = Date.now()) {
+    const groups = new Map();
+    const groupOf = (change) => {
+        const existing = groups.get(change);
+        if (existing !== undefined)
+            return existing;
+        const created = { claimed: false };
+        groups.set(change, created);
+        return created;
+    };
+    for (const pullRequest of pullRequests) {
+        const split = changeOf(pullRequest.headRefName);
+        if (split === undefined)
+            continue;
+        const group = groupOf(split.change);
+        if (split.kind === 'proposal')
+            group.proposal = pullRequest;
+        else
+            group.implementation = pullRequest;
+    }
+    for (const claim of records.claims ?? []) {
+        const group = groupOf(claim.change);
+        if (claim.expiresAt > now)
+            group.claimed = true;
+    }
+    const rows = [];
+    for (const [change, group] of [...groups].sort(([left], [right]) => left.localeCompare(right))) {
+        const proposal = group.proposal;
+        const implementation = group.implementation;
+        const stateParts = [];
+        if (proposal !== undefined)
+            stateParts.push(`proposal ${label(proposal)}`);
+        if (implementation !== undefined)
+            stateParts.push(`implementation ${label(implementation)}`);
+        if (proposal === undefined && implementation === undefined) {
+            stateParts.push(group.claimed ? 'claimed' : 'no pull request');
+        }
+        let nextAction = 'None';
+        if (proposal?.state === 'OPEN') {
+            if (approvedAt(records, proposal)) {
+                stateParts.push('proposal approved; merge pending');
+                nextAction = `Wait for the monitor to merge proposal pull request #${String(proposal.number)}`;
+            }
+            else {
+                stateParts.push('proposal awaits the owner review');
+                nextAction = `Approve proposal pull request #${String(proposal.number)} with the standard GitHub review`;
+            }
+        }
+        else if (implementation?.state === 'OPEN') {
+            if (approvedAt(records, implementation)) {
+                stateParts.push('implementation head approved; archive and merge pending');
+                nextAction = `Wait for the monitor to archive and merge implementation pull request #${String(implementation.number)}`;
+            }
+            else {
+                stateParts.push('implementation awaits the owner approval review');
+                nextAction = `Approve the presented head of implementation pull request #${String(implementation.number)} with the standard GitHub review`;
+            }
+        }
+        else if (proposal?.state === 'CLOSED' && (proposal.mergedAt ?? null) === null) {
+            stateParts.push('proposal closed without a merge');
+            nextAction = 'Re-propose the change';
+        }
+        else if (implementation === undefined && group.claimed) {
+            nextAction = 'Wait for the proposal pull request';
+        }
+        rows.push({
+            change,
+            ...(proposal === undefined ? {} : { proposal: label(proposal) }),
+            ...(implementation === undefined ? {} : { implementation: label(implementation) }),
+            state: stateParts.join('; '),
+            nextAction,
+        });
+    }
+    return rows;
+}
+/** Render the board as a short text table. */
+export function formatBoard(rows) {
+    if (rows.length === 0)
+        return 'No automation pull requests.';
+    return rows
+        .map((row) => [
+        `${row.change}: ${row.state}`,
+        `  proposal: ${row.proposal ?? '-'}`,
+        `  implementation: ${row.implementation ?? '-'}`,
+        `  next: ${row.nextAction}`,
+    ].join('\n'))
+        .join('\n\n');
+}
+const OUTPUT = {
+    schema: {
+        type: 'object',
+        properties: {
+            rows: {
+                type: 'array',
+                items: {
+                    type: 'object',
+                    properties: {
+                        change: { type: 'string' },
+                        proposal: { type: 'string' },
+                        implementation: { type: 'string' },
+                        state: { type: 'string' },
+                        nextAction: { type: 'string' },
+                    },
+                    required: ['change', 'state', 'nextAction'],
+                    additionalProperties: false,
+                },
+            },
+        },
+        required: ['rows'],
+        additionalProperties: false,
+    },
+    render: (_args, value) => {
+        const rows = typeof value === 'object' &&
+            value !== null &&
+            Array.isArray(value.rows)
+            ? (value.rows ?? [])
+            : [];
+        return [{ type: 'text', text: formatBoard(rows) }];
+    },
+};
+/** The read-only board tool; it lists pull requests and reads local records only. */
+export function buildBoardTool(deps) {
+    return {
+        name: 'backlog_board',
+        description: 'Read-only owner board for the backlog automation. For each change it lists the proposal pull request, the implementation pull request, the current state, and the next expected owner action. It reads GitHub and the local backlog state only.',
+        parameters: {
+            change: {
+                type: 'string',
+                description: 'Show only this change name; omit for every automation change.',
+            },
+        },
+        output: OUTPUT,
+        async execute(args, exec) {
+            const change = typeof args === 'object' &&
+                args !== null &&
+                typeof args.change === 'string'
+                ? args.change
+                : undefined;
+            const root = deps.resolveRoot(exec);
+            const token = await deps.token(exec.signal);
+            const listed = await deps.gh.run('gh', [
+                'pr',
+                'list',
+                '--state',
+                'all',
+                '--limit',
+                '100',
+                '--json',
+                'number,headRefName,state,headRefOid,mergedAt,url',
+            ], { cwd: root, env: appTokenEnv(token), signal: exec.signal });
+            if (listed.exitCode !== 0) {
+                throw new Error(`backlog: the owner board could not list pull requests (gh exit ${String(listed.exitCode)}): ${listed.stderr.trim().slice(0, 300)}`);
+            }
+            let parsed;
+            try {
+                parsed = JSON.parse(listed.stdout);
+            }
+            catch {
+                throw new Error('backlog: the owner board received an unreadable pull-request list');
+            }
+            const pullRequests = [];
+            if (Array.isArray(parsed)) {
+                for (const entry of parsed) {
+                    if (typeof entry !== 'object' || entry === null)
+                        continue;
+                    const record = entry;
+                    const state = record.state;
+                    if (typeof record.number !== 'number' ||
+                        typeof record.headRefName !== 'string' ||
+                        (state !== 'OPEN' && state !== 'CLOSED' && state !== 'MERGED')) {
+                        continue;
+                    }
+                    pullRequests.push({
+                        number: record.number,
+                        headRefName: record.headRefName,
+                        state,
+                        ...(typeof record.headRefOid === 'string' ? { headRefOid: record.headRefOid } : {}),
+                        ...(typeof record.mergedAt === 'string' || record.mergedAt === null
+                            ? { mergedAt: record.mergedAt }
+                            : {}),
+                        ...(typeof record.url === 'string' ? { url: record.url } : {}),
+                    });
+                }
+            }
+            const approvals = {};
+            for (const pullRequest of pullRequests) {
+                const approval = await readApproval(root, pullRequest.number);
+                if (approval !== undefined)
+                    approvals[pullRequest.number] = approval;
+            }
+            const claims = await listClaimRecords(root);
+            const rows = buildBoard(pullRequests, { approvals, claims }).filter((row) => change === undefined || row.change === change);
+            return { rows };
+        },
+    };
+}

@@ -1,0 +1,43 @@
+import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools';
+import type { CommandRunner } from './command.js';
+import { type ApprovalRecord, type ClaimRecord } from './state.js';
+/**
+ * The read-only owner board: one row per change, its proposal and
+ * implementation pull requests, the current state, and the next expected owner
+ * action. It reads GitHub and the local state; it starts no session and writes
+ * nothing.
+ */
+export type PullRequestState = 'OPEN' | 'CLOSED' | 'MERGED';
+export interface PullRequestInfo {
+    readonly number: number;
+    readonly headRefName: string;
+    readonly state: PullRequestState;
+    readonly headRefOid?: string;
+    readonly mergedAt?: string | null;
+    readonly url?: string;
+}
+export interface BoardRecords {
+    /** The accepted owner approval by pull-request number. */
+    readonly approvals?: Readonly<Record<number, ApprovalRecord>>;
+    readonly claims?: readonly ClaimRecord[];
+}
+export interface BoardRow {
+    readonly change: string;
+    readonly proposal?: string;
+    readonly implementation?: string;
+    readonly state: string;
+    readonly nextAction: string;
+}
+/** Build the board rows; only automation branches appear, newest state wins. */
+export declare function buildBoard(pullRequests: readonly PullRequestInfo[], records?: BoardRecords, now?: number): BoardRow[];
+/** Render the board as a short text table. */
+export declare function formatBoard(rows: readonly BoardRow[]): string;
+export interface BoardToolDeps {
+    /** The automation checkout this session belongs to. */
+    readonly resolveRoot: (exec: ToolRunContext) => string;
+    readonly gh: CommandRunner;
+    /** Mint the app installation token for this read. */
+    readonly token: (signal?: AbortSignal) => Promise<string>;
+}
+/** The read-only board tool; it lists pull requests and reads local records only. */
+export declare function buildBoardTool(deps: BoardToolDeps): ToolDefinition;
