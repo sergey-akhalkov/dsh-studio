@@ -170,6 +170,8 @@ export async function applyBacklogTasks(
       removed.push(job.id)
     }
     if (task.prompt !== prompt || task.rrule !== job.rrule) {
+      // shortcut: sync compares the prompt and rrule, not the delivery cwd;
+      // recreate the task after changing the checkout path.
       await input.schedule.edit(
         {
           id: task.id,

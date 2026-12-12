@@ -16,6 +16,7 @@ import { applyBacklogTasks, type ScheduleApi } from './schedule.js'
 import {
   acquireCheckoutLock,
   checkoutLockFile,
+  ensureStateDirectory,
   readClaimRecord,
   releaseCheckoutLock,
   writeIdentity,
@@ -141,6 +142,7 @@ export function buildAdminTool(seams: HostSeams): ToolDefinition {
           git: seams.git,
           ...(exec.signal === undefined ? {} : { signal: exec.signal }),
         })
+        await ensureStateDirectory(provisioned.path)
         await copyRegistryToCheckout(mainRoot, provisioned.path)
         return { ok: true, action, checkout: provisioned.path, created: provisioned.created }
       }
@@ -185,6 +187,7 @@ export function buildAdminTool(seams: HostSeams): ToolDefinition {
         })
         checkout = provisioned.path
       }
+      await ensureStateDirectory(checkout)
       await copyRegistryToCheckout(mainRoot, checkout)
       const preflight = await runPreflight({
         root: checkout,

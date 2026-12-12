@@ -5,7 +5,7 @@ import { copyRegistryToCheckout } from './config.js';
 import { appTokenEnv, mintInstallationToken, readPrivateKey, } from './github.js';
 import { runPreflight } from './preflight.js';
 import { applyBacklogTasks } from './schedule.js';
-import { acquireCheckoutLock, checkoutLockFile, readClaimRecord, releaseCheckoutLock, writeIdentity, } from './state.js';
+import { acquireCheckoutLock, checkoutLockFile, ensureStateDirectory, readClaimRecord, releaseCheckoutLock, writeIdentity, } from './state.js';
 const JSON_OUTPUT = {
     schema: { type: 'object', additionalProperties: true },
     render: (_args, value) => [
@@ -88,6 +88,7 @@ export function buildAdminTool(seams) {
                     git: seams.git,
                     ...(exec.signal === undefined ? {} : { signal: exec.signal }),
                 });
+                await ensureStateDirectory(provisioned.path);
                 await copyRegistryToCheckout(mainRoot, provisioned.path);
                 return { ok: true, action, checkout: provisioned.path, created: provisioned.created };
             }
@@ -127,6 +128,7 @@ export function buildAdminTool(seams) {
                 });
                 checkout = provisioned.path;
             }
+            await ensureStateDirectory(checkout);
             await copyRegistryToCheckout(mainRoot, checkout);
             const preflight = await runPreflight({
                 root: checkout,

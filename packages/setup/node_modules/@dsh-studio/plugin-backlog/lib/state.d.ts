@@ -7,7 +7,7 @@ import type { CommandRunner } from './command.js';
  */
 /** State directory of one checkout. */
 export declare function stateDirectory(root: string): string;
-/** Create the state directory and its self-ignoring marker; returns its path. */
+/** Create the state directory and a self-ignoring `.dsh` marker; returns its path. */
 export declare function ensureStateDirectory(root: string): Promise<string>;
 /** Write one state file atomically (temp file + rename). */
 export declare function writeJsonFile(file: string, value: unknown): Promise<void>;

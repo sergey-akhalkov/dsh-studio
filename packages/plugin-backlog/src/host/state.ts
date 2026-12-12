@@ -20,12 +20,14 @@ function recordFile(root: string, kind: string, id: string): string {
   return join(stateDirectory(root), kind, `${id}.json`)
 }
 
-/** Create the state directory and its self-ignoring marker; returns its path. */
+/** Create the state directory and a self-ignoring `.dsh` marker; returns its path. */
 export async function ensureStateDirectory(root: string): Promise<string> {
   const directory = stateDirectory(root)
   await mkdir(directory, { recursive: true })
+  // shortcut: an existing `.dsh/.gitignore` is left as-is; a repository that
+  // tracks files under `.dsh/` must ignore the backlog copy itself.
   try {
-    await writeFile(join(directory, '.gitignore'), '*\n', { flag: 'wx' })
+    await writeFile(join(root, '.dsh', '.gitignore'), '*\n', { flag: 'wx' })
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
   }

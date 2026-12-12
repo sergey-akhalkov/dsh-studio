@@ -12,9 +12,10 @@ The automation turns the owner's issues into reviewable OpenSpec change pull req
 implementation pull requests, all authored by one GitHub App and merged only after the owner's
 standard GitHub review. This skill owns the shared machinery; each job has its own skill.
 
-**The registry is machine-local.** Read and write only `<checkout>/.dsh/backlog.json`. Never commit
-it: `.dsh/` is git-ignored. Configuration is read at each invocation; a running job keeps the values
-it started with.
+**The registry is machine-local.** The owner edits `<main checkout>/.dsh/backlog.json`; the bootstrap
+and sync copy it into the automation checkout, where every job reads the same values. Never commit it:
+`.dsh/` is git-ignored. Configuration is read at each invocation; a running job keeps the values it
+started with.
 
 ## Tools
 

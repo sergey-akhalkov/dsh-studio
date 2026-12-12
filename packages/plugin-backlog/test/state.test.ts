@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { CommandRunner } from '../src/host/command.ts'
+import { defaultCommandRunner } from '../src/host/command.ts'
 import {
   acquireCheckoutLock,
   acquireLease,
@@ -63,9 +64,11 @@ function fakeGit(branch = 'automation/change/A') {
 describe('backlog state', () => {
   it('creates a self-ignored state directory and round-trips every record', async () => {
     const root = await tempRoot()
+    const init = await defaultCommandRunner.run('git', ['init', '--quiet'], { cwd: root })
+    expect(init.exitCode).toBe(0)
     const directory = await ensureStateDirectory(root)
     expect(directory).toBe(stateDirectory(root))
-    expect(await readFile(join(directory, '.gitignore'), 'utf8')).toBe('*\n')
+    expect(await readFile(join(root, '.dsh', '.gitignore'), 'utf8')).toBe('*\n')
 
     await writePresentation(root, 7, {
       headSha: 'head-1',
@@ -139,6 +142,9 @@ describe('backlog state', () => {
         readFile(join(directory, 'broken.json'), 'utf8'),
       ),
     ).resolves.toContain('"ok": true')
+    const status = await defaultCommandRunner.run('git', ['status', '--porcelain'], { cwd: root })
+    expect(status.exitCode).toBe(0)
+    expect(status.stdout.trim()).toBe('')
   })
 
   it('takes one lease, refuses a live second run, and recovers an expired one', async () => {
