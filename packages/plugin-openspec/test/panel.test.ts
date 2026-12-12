@@ -3306,6 +3306,92 @@ describe('OpenSpec panel snapshot paint', () => {
     body.destroy()
   })
 
+  it('re-reads a second session reply older than an archive this page performed', async () => {
+    const done = row('done-move', 'complete', 1, 1, EMPTY_PRESENCE, { phase: 'complete' })
+    const archivedRow = row('2026-11-11-done-move', 'complete', 1, 1, EMPTY_PRESENCE, {
+      phase: 'archived',
+      archived: true,
+      archivedAt: '2026-11-11',
+    })
+    let version = 0
+    const stale = deferred<Response>()
+    let secondSessionReads = 0
+    const listBody = (): Response =>
+      response({
+        changes: version === 0 ? [done] : [],
+        archived: version === 0 ? [] : [archivedRow],
+        counts: { active: version === 0 ? 1 : 0, archived: version === 0 ? 0 : 1, capabilities: 0 },
+        workspace: 'w',
+        version,
+      })
+    const fetchMock = vi.fn((url: string, init?: { method?: string }) => {
+      const target = String(url)
+      if (init?.method === 'POST') {
+        version = 1
+        return Promise.resolve(response({ ok: true, name: '2026-11-11-done-move' }))
+      }
+      if (!target.includes('session=s2')) return Promise.resolve(listBody())
+      if (target.includes('active=1')) secondSessionReads += 1
+      if (secondSessionReads === 1) return Promise.resolve(listBody())
+      if (secondSessionReads === 2) return stale.promise
+      // The stale completion was re-read against the archive's version.
+      return Promise.resolve(listBody())
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const firstTab = fakeTab(ROOT_ADDRESS)
+    const first = mount(RootBody as never, rootBodyProps({ tab: firstTab.tab }) as never)
+    first.render()
+    await settle()
+    first.render()
+    const secondTab = fakeTab(ROOT_ADDRESS)
+    const second = mount(
+      RootBody as never,
+      rootBodyProps({ sessionId: 's2', tab: secondTab.tab }) as never,
+    )
+    second.render()
+    await settle()
+    second.render()
+    expect(textOf(RootView(viewProps(second.tree, RootView) as never))).toContain('done-move')
+
+    // The second session's refresh is in flight when the first archives.
+    secondTab.commands[0]?.refresh?.()
+    const card = cardButtons(RootView(viewProps(first.tree, RootView) as never))[0]
+    if (card === undefined) throw new Error('card missing')
+    const archiveButton = rowButton(card, 'Archive')
+    ;(archiveButton.props.onClick as (event: { stopPropagation(): void }) => void)({
+      stopPropagation: () => {},
+    })
+    await settle()
+    first.render()
+    expect(version).toBe(1)
+
+    // Its reply predates the archive: the panel re-reads instead of painting it.
+    const staleBody = response({
+      changes: [done],
+      archived: [],
+      counts: { active: 1, archived: 0, capabilities: 0 },
+      workspace: 'w',
+      version: 0,
+    })
+    stale.resolve(staleBody)
+    await settle()
+    second.render()
+    expect(secondSessionReads).toBe(3)
+    const shown = viewProps(second.tree, RootView).changes as {
+      value?: { changes: Array<{ name: string }> }
+    }
+    expect(shown.value?.changes).toEqual([])
+    expect(
+      (
+        segmented(RootView(viewProps(second.tree, RootView) as never)).props.options as Array<{
+          label: string
+        }>
+      ).map((option) => option.label),
+    ).toEqual(['Changes 0', 'Specs 0', 'Archive 1'])
+    first.destroy()
+    second.destroy()
+  })
+
   it('clears the body as soon as the session loses access', () => {
     const state = { openState: 'open' as 'open' | 'loading' }
     const mounted = mount(
