@@ -259,6 +259,10 @@ export async function readLease(root, job, now = Date.now()) {
 export function checkoutLockFile(root) {
     return join(stateDirectory(root), 'checkout.lock');
 }
+/** The current checkout lock record, when one exists; a corrupt record reads as absent. */
+export function readCheckoutLock(root) {
+    return readEphemeral(checkoutLockFile(root));
+}
 const defaultSleep = (ms) => new Promise((resolve) => {
     setTimeout(resolve, ms);
 });
@@ -424,6 +428,12 @@ export async function writeApproval(root, pullRequest, record) {
 }
 export function readApproval(root, pullRequest) {
     return readJsonFile(recordFile(root, 'approvals', String(pullRequest)));
+}
+export function readMonitorRecord(root, pullRequest) {
+    return readJsonFile(recordFile(root, 'monitor', String(pullRequest)));
+}
+export function writeMonitorRecord(root, pullRequest, record) {
+    return writeJsonFile(recordFile(root, 'monitor', String(pullRequest)), record);
 }
 /** Store the identities the approval filter and read-back compare. */
 export async function writeIdentity(root, record) {
