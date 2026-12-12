@@ -33,7 +33,9 @@ function seams(root: string, branch: string, now = () => 1_000): HostSeams {
     run: () => Promise.resolve({ exitCode: 1, stdout: '', stderr: 'unused' }),
   }
   const api: GithubApi = {
-    request: () => Promise.resolve({ status: 500, data: {} }),
+    request<T>() {
+      return Promise.resolve({ status: 500, data: {} as T })
+    },
   }
   return {
     resolveRoot: () => root,

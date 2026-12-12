@@ -1,6 +1,12 @@
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { buildBoardTool } from './board.js';
+import { defaultCommandRunner } from './command.js';
+import { readBacklogConfig } from './config.js';
+import { fetchGithubApi, mintInstallationToken, readPrivateKey, } from './github.js';
+import { buildPublishTool } from './publisher.js';
+import { buildAdminTool, buildClaimTool, buildConfigTool, buildLockTool, } from './tools.js';
 /**
  * Backlog-automation plugin: registers the machine-local job registry and the
  * shared Host machinery. Nothing runs at registration: no scan, timer, GitHub
@@ -64,7 +70,49 @@ function createSkillProvider(note) {
         },
     };
 }
-/** Register the on-demand skill; the tools are wired with the job machinery. */
+/** The session's effective working directory, or the process directory as a fallback. */
+function workspaceOf(exec) {
+    const agent = exec.agent;
+    const cwd = agent?.session?.header?.cwd;
+    return typeof cwd === 'string' && cwd.trim() !== '' ? cwd : process.cwd();
+}
+/** Register the on-demand skill and the shared Host tools; no scan runs at registration. */
 export function apply(ctx) {
     ctx.skills.registerProvider(() => createSkillProvider(skillAdapterNote()));
+    const credentials = ctx.get('credentials');
+    const api = fetchGithubApi();
+    const readConfig = readBacklogConfig;
+    const seams = {
+        resolveRoot: workspaceOf,
+        gh: defaultCommandRunner,
+        openspec: defaultCommandRunner,
+        git: defaultCommandRunner,
+        api,
+        credentials: credentials ?? { readRecord: () => Promise.resolve(undefined) },
+        schedule: () => ctx.get('schedule'),
+        tools: { get: (toolName) => ctx.tools.get(toolName) },
+        readConfig,
+        now: () => Date.now(),
+    };
+    const token = async (root, signal) => {
+        const config = readConfig(root);
+        const privateKey = await readPrivateKey(seams.credentials, config.app.privateKeySecret);
+        return (await mintInstallationToken({
+            appId: config.app.appId,
+            installationId: config.app.installationId,
+            privateKey,
+            api,
+            ...(signal === undefined ? {} : { signal }),
+        })).token;
+    };
+    const tools = [
+        buildConfigTool(seams),
+        buildAdminTool(seams),
+        buildClaimTool(seams),
+        buildLockTool(seams),
+        buildBoardTool({ resolveRoot: workspaceOf, gh: defaultCommandRunner, token }),
+        buildPublishTool({ resolveRoot: workspaceOf, gh: defaultCommandRunner, token }),
+    ];
+    for (const tool of tools)
+        ctx.tools.register(tool);
 }
