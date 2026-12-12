@@ -1,9 +1,22 @@
 import { generateKeyPairSync } from 'node:crypto'
-import { describe, expect, it } from 'vitest'
+import { existsSync } from 'node:fs'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
 import type { CommandResult, CommandRunner } from '../src/host/command.ts'
 import { parseBacklogConfig } from '../src/host/config.ts'
 import type { CredentialReader, GithubApi } from '../src/host/github.ts'
 import { runPreflight } from '../src/host/preflight.ts'
+
+const cleanups: Array<() => Promise<void>> = []
+
+afterEach(async () => {
+  while (cleanups.length > 0) {
+    const cleanup = cleanups.pop()
+    if (cleanup !== undefined) await cleanup()
+  }
+})
 
 const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 })
 const PRIVATE_PEM = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString()
@@ -162,15 +175,20 @@ describe('backlog preflight', () => {
   })
 
   it('stops on a failed gh auth status with one remedy and no further command', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'backlog-preflight-'))
+    cleanups.push(async () => {
+      await rm(root, { recursive: true, force: true })
+    })
     const { runner: gh, calls } = fakeRunner({
       'gh auth status': { exitCode: 1, stderr: 'not logged in' },
     })
     const { value } = input()
-    const result = await runPreflight({ ...value, gh })
+    const result = await runPreflight({ ...value, root, gh })
     expect(result.ok).toBe(false)
     if (result.ok) return
     expect(result.remedy).toMatch(/gh auth login/u)
     expect(calls.map((call) => call.args.join(' '))).toEqual(['auth status'])
+    expect(existsSync(join(root, '.dsh'))).toBe(false)
   })
 
   it('stops when the private-key profile secret is missing', async () => {
