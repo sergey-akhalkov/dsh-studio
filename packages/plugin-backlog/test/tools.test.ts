@@ -9,7 +9,13 @@ import type { CommandResult, CommandRunner } from '../src/host/command.ts'
 import { parseBacklogConfig, readBacklogConfig } from '../src/host/config.ts'
 import type { CredentialReader, GithubApi } from '../src/host/github.ts'
 import type { ScheduleApi } from '../src/host/schedule.ts'
-import { acquireLease, readTaskBinding } from '../src/host/state.ts'
+import {
+  acquireLease,
+  readClaimRecord,
+  readLease,
+  readTaskBinding,
+  writeClaimRecord,
+} from '../src/host/state.ts'
 import { buildAdminTool, buildClaimTool, buildLockTool, type HostSeams } from '../src/host/tools.ts'
 
 const cleanups: Array<() => Promise<void>> = []
@@ -560,6 +566,104 @@ describe('backlog admin', () => {
 })
 
 describe('backlog claim tool', () => {
+  interface ClaimCall {
+    method: string
+    path: string
+    body?: unknown
+  }
+
+  /** A claim-capable harness: a mintable token, a fake ref store, and a clock. */
+  function claimWriter(root: string): {
+    seams: HostSeams
+    calls: ClaimCall[]
+    clock: { now: number }
+  } {
+    const calls: ClaimCall[] = []
+    const clock = { now: 1_000 }
+    let refSha: string | undefined
+    const api: GithubApi = {
+      request<T>(request: {
+        readonly method: 'GET' | 'POST' | 'PATCH' | 'DELETE'
+        readonly path: string
+        readonly token: string
+        readonly body?: unknown
+      }): Promise<{ readonly status: number; readonly data: T }> {
+        calls.push({
+          method: request.method,
+          path: request.path,
+          ...(request.body === undefined ? {} : { body: request.body }),
+        })
+        if (request.path.endsWith('/access_tokens')) {
+          return Promise.resolve({
+            status: 201,
+            data: { token: 'ghs_app', expires_at: '2026-12-13T00:00:00Z' } as T,
+          })
+        }
+        if (request.path === '/app') {
+          return Promise.resolve({ status: 200, data: { slug: 'dsh-agent' } as T })
+        }
+        if (request.path.startsWith('/installation/repositories')) {
+          return Promise.resolve({
+            status: 200,
+            data: { repositories: [{ full_name: 'owner/name' }] } as T,
+          })
+        }
+        if (request.method === 'POST' && request.path === '/repos/owner/name/git/refs') {
+          const body = request.body as { ref?: unknown; sha?: unknown } | undefined
+          if (refSha !== undefined || typeof body?.sha !== 'string') {
+            return Promise.resolve({ status: 422, data: {} as T })
+          }
+          refSha = body.sha
+          return Promise.resolve({
+            status: 201,
+            data: { ref: body.ref, object: { sha: body.sha } } as T,
+          })
+        }
+        if (request.method === 'GET' && request.path.startsWith('/repos/owner/name/git/ref/')) {
+          return Promise.resolve(
+            refSha === undefined
+              ? { status: 404, data: {} as T }
+              : {
+                  status: 200,
+                  data: {
+                    ref: request.path.replace('/repos/owner/name/git/ref/', 'refs/'),
+                    object: { sha: refSha },
+                  } as T,
+                },
+          )
+        }
+        if (request.method === 'DELETE') {
+          const existed = refSha !== undefined
+          refSha = undefined
+          return Promise.resolve({ status: existed ? 204 : 404, data: {} as T })
+        }
+        return Promise.resolve({ status: 500, data: {} as T })
+      },
+    }
+    const unused: CommandRunner = {
+      run: () => Promise.resolve({ exitCode: 1, stdout: '', stderr: 'unused' }),
+    }
+    return {
+      calls,
+      clock,
+      seams: {
+        resolveRoot: () => root,
+        gh: unused,
+        openspec: unused,
+        git: unused,
+        api,
+        credentials: {
+          readRecord: () =>
+            Promise.resolve({ kind: 'grant', payload: { privateKey: ADMIN_PRIVATE_PEM } }),
+        },
+        schedule: () => undefined,
+        tools: undefined,
+        readConfig: readBacklogConfig,
+        now: () => clock.now,
+      },
+    }
+  }
+
   function claimHarness(root: string): {
     seams: HostSeams
     requests: RecordedRequest[]
@@ -615,7 +719,10 @@ describe('backlog claim tool', () => {
 
   it('refuses a claim from a run that does not hold the implementation lease', async () => {
     const root = await tempRoot()
-    await config(root, { repository: 'owner/name' })
+    await config(root, {
+      repository: 'owner/name',
+      app: { appId: '12345', installationId: '67890' },
+    })
     await acquireLease({ root, job: 'implementation', runId: 'run-b', ttlMs: 60_000, now: 1_000 })
     const harness = claimHarness(root)
     const tool = buildClaimTool(harness.seams)
@@ -627,5 +734,98 @@ describe('backlog claim tool', () => {
     expect(String(result.remedy)).toMatch(/run "run-b"/u)
     expect(harness.requests).toHaveLength(0)
     expect(harness.credentialReads).toHaveLength(0)
+  })
+
+  it('acquires the lease on create and refuses a second run its own claim', async () => {
+    const root = await tempRoot()
+    await config(root, {
+      repository: 'owner/name',
+      app: { appId: '12345', installationId: '67890' },
+    })
+    const harness = claimWriter(root)
+    const tool = buildClaimTool(harness.seams)
+    const first = (await tool.execute(
+      { action: 'create', change: 'one', sha: 'a'.repeat(40), runId: 'run-b' },
+      exec,
+    )) as Record<string, unknown>
+    expect(first).toMatchObject({ action: 'create', created: true })
+    // The run owns the implementation lease for the rest of the run.
+    expect(await readLease(root, 'implementation', harness.clock.now)).toMatchObject({
+      active: true,
+      lease: { runId: 'run-b' },
+    })
+    const second = (await tool.execute(
+      { action: 'create', change: 'two', sha: 'b'.repeat(40), runId: 'run-c' },
+      exec,
+    )) as Record<string, unknown>
+    expect(second).toMatchObject({ ok: false, reason: 'lease' })
+    expect(String(second.remedy)).toMatch(/run "run-b"/u)
+    const posts = harness.calls.filter(
+      (call) => call.method === 'POST' && call.path === '/repos/owner/name/git/refs',
+    )
+    expect(posts).toHaveLength(1)
+    expect(await readClaimRecord(root, 'two')).toBeUndefined()
+  })
+
+  it('requires a run id for release and cleans up an expired claim after the lease', async () => {
+    const root = await tempRoot()
+    await config(root, {
+      repository: 'owner/name',
+      app: { appId: '12345', installationId: '67890' },
+    })
+    const harness = claimWriter(root)
+    const tool = buildClaimTool(harness.seams)
+    await expect(tool.execute({ action: 'release', change: 'one' }, exec)).rejects.toThrow(
+      /need a runId/u,
+    )
+    const created = (await tool.execute(
+      { action: 'create', change: 'one', sha: 'a'.repeat(40), runId: 'run-b', ttlMinutes: 1 },
+      exec,
+    )) as Record<string, unknown>
+    expect(created).toMatchObject({ created: true })
+    // A live lease still owns the change, so another run deletes nothing.
+    const refused = (await tool.execute(
+      { action: 'release', change: 'one', runId: 'run-c' },
+      exec,
+    )) as Record<string, unknown>
+    expect(refused).toMatchObject({ ok: false, reason: 'lease' })
+    expect(harness.calls.filter((call) => call.method === 'DELETE')).toHaveLength(0)
+    // After the lease and the claim expire, a later run may run the cleanup.
+    harness.clock.now += 61_000
+    const cleaned = (await tool.execute(
+      { action: 'release', change: 'one', runId: 'run-c' },
+      exec,
+    )) as Record<string, unknown>
+    expect(cleaned).toMatchObject({ action: 'release', released: true })
+    expect(harness.calls.filter((call) => call.method === 'DELETE')).toHaveLength(1)
+    expect(await readClaimRecord(root, 'one')).toBeUndefined()
+    // The cleanup run released its own lease with the claim.
+    expect(await readLease(root, 'implementation', harness.clock.now)).toBeUndefined()
+  })
+
+  it('never releases a live claim record that another run owns', async () => {
+    const root = await tempRoot()
+    await config(root, {
+      repository: 'owner/name',
+      app: { appId: '12345', installationId: '67890' },
+    })
+    await writeClaimRecord(root, {
+      change: 'one',
+      ref: 'refs/heads/automation/claim/one',
+      sha: 'a'.repeat(40),
+      runId: 'run-b',
+      acquiredAt: 1_000,
+      expiresAt: 9_000,
+      refSha: 'a'.repeat(40),
+    })
+    const harness = claimWriter(root)
+    const tool = buildClaimTool(harness.seams)
+    const result = (await tool.execute(
+      { action: 'release', change: 'one', runId: 'run-c' },
+      exec,
+    )) as Record<string, unknown>
+    expect(result).toMatchObject({ action: 'release', released: false, reason: 'not-owner' })
+    expect(harness.calls.filter((call) => call.method === 'DELETE')).toHaveLength(0)
+    expect(await readClaimRecord(root, 'one')).toMatchObject({ runId: 'run-b' })
   })
 })
