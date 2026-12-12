@@ -159,19 +159,28 @@ function bounded(text, max = 1200) {
 const MAX_BATCH_UNIT_LINES = 12;
 /** Longest one batch report line, label and refusal reason included. */
 const MAX_BATCH_LINE_CHARS = 200;
-function batchLine(text, max = MAX_BATCH_LINE_CHARS) {
+/** Per-field room a unit line reserves so the outcome never hides an identity. */
+const MAX_BATCH_CHANGE_CHARS = 48;
+const MAX_BATCH_UNIT_CHARS = 52;
+const MAX_BATCH_REASON_CHARS = 60;
+/** One single-line field clipped to its own budget. */
+function clipField(text, max) {
     const single = text.replace(/\s+/gu, ' ').trim();
     return single.length <= max ? single : `${single.slice(0, max - 1)}…`;
 }
-/** One unit line: the outcome and a clipped reason survive a long label. */
+/** A final whole-line guard; the field clips already keep lines inside the bound. */
+function batchLine(text, max = MAX_BATCH_LINE_CHARS) {
+    return clipField(text, max);
+}
+/**
+ * One unit line. Every field keeps its own share, so a long change name or
+ * reason never clips away the definition, the unit, or the outcome.
+ */
 function batchUnitLine(entry) {
-    const tail = entry.outcome === 'refused'
-        ? `: refused (${batchLine(entry.reason ?? 'no reason', 120)})`
-        : `: ${entry.outcome}`;
-    const head = `- ${entry.label}`;
-    const room = MAX_BATCH_LINE_CHARS - tail.length;
-    const clippedHead = head.length <= room ? head : `${head.slice(0, Math.max(room - 1, 1))}…`;
-    return batchLine(`${clippedHead}${tail}`);
+    const reason = clipField(entry.reason ?? 'no reason', MAX_BATCH_REASON_CHARS);
+    const tail = entry.outcome === 'refused' ? `: refused (${reason})` : `: ${entry.outcome}`;
+    const head = `- ${clipField(entry.change, MAX_BATCH_CHANGE_CHARS)} ${clipField(entry.definition, 24)} ${clipField(entry.unit, MAX_BATCH_UNIT_CHARS)}`;
+    return batchLine(`${head}${tail}`);
 }
 /**
  * The batch form of `start`: every selected unit's start is issued before any
@@ -185,21 +194,26 @@ async function startDueReviews(host, at) {
     const due = await host.dueReviewStarts();
     if (due.length === 0)
         return 'no due review units';
+    const fields = (unit) => ({
+        change: unit.change,
+        definition: unit.definition,
+        unit: unit.unit,
+    });
     const issued = due.map(async (unit) => {
         if (unit.live === true)
-            return { outcome: 'live', label: unit.label };
+            return { ...fields(unit), outcome: 'live' };
         const definition = host.definitions.find((entry) => entry.id === unit.definition);
         if (definition === undefined) {
             return {
+                ...fields(unit),
                 outcome: 'refused',
-                label: unit.label,
                 reason: `no definition "${unit.definition}" is installed`,
             };
         }
         if (!definition.settings.allowModelStart) {
             return {
+                ...fields(unit),
                 outcome: 'refused',
-                label: unit.label,
                 reason: `definition "${definition.id}" refuses a model start; the user must run /workflows run ${definition.id}`,
             };
         }
@@ -207,8 +221,8 @@ async function startDueReviews(host, at) {
         // the per-unit form's direct user yes.
         if (definition.settings.risk === 'high') {
             return {
+                ...fields(unit),
                 outcome: 'refused',
-                label: unit.label,
                 reason: `the high-risk start of "${definition.id}" needs a direct user yes; nothing started`,
             };
         }
@@ -219,19 +233,19 @@ async function startDueReviews(host, at) {
             const failed = started.run.steps.find((step) => step.state === 'failed');
             if (failed !== undefined || started.run.status === 'failed') {
                 return {
+                    ...fields(unit),
                     outcome: 'refused',
-                    label: unit.label,
                     reason: failed?.reason ??
                         started.run.reason ??
                         `run ${started.run.id} failed before its reviewer started`,
                 };
             }
-            return { outcome: started.reused === true ? 'live' : 'started', label: unit.label };
+            return { ...fields(unit), outcome: started.reused === true ? 'live' : 'started' };
         }
         catch (error) {
             return {
+                ...fields(unit),
                 outcome: 'refused',
-                label: unit.label,
                 reason: error instanceof Error ? error.message : String(error),
             };
         }
@@ -240,8 +254,10 @@ async function startDueReviews(host, at) {
     const outcomes = settled.map((result, index) => result.status === 'fulfilled'
         ? result.value
         : {
+            change: due[index]?.change ?? '',
+            definition: due[index]?.definition ?? '',
+            unit: due[index]?.unit ?? '',
             outcome: 'refused',
-            label: due[index]?.label ?? '',
             reason: result.reason instanceof Error ? result.reason.message : String(result.reason),
         });
     const started = outcomes.filter((entry) => entry.outcome === 'started').length;

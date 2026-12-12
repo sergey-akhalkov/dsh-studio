@@ -105,9 +105,9 @@ import { advanceIntake } from './intake.js'
 import {
   type InvolvementSnapshot,
   involvementSnapshot,
+  mergeInvolvement,
   readInvolvement,
   readInvolvementResult,
-  writeInvolvement,
 } from './involvement.js'
 import {
   Journal,
@@ -2062,12 +2062,9 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
   }
   /** Every change a session is involved in, for turn-close conditions. */
   const involvedChangesBySession = new Map<string, Set<string>>()
-  /** One read-merge-write of a session's involvement, in call order. */
-  const involvementWrites = new Map<string, Promise<void>>()
   /**
    * Bind one change to a session's involvement and persist it, so a successful
-   * note attributes the change even in a session that wrote nothing else. Two
-   * concurrent batch starts would otherwise merge and write the same record.
+   * note attributes the change even in a session that wrote nothing else.
    */
   const rememberInvolvement = async (
     workspace: string,
@@ -2075,29 +2072,17 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
     change: string,
   ): Promise<void> => {
     const key = `${workspace}\0${session}`
-    const previous = involvementWrites.get(key) ?? Promise.resolve()
-    const write = previous
-      .catch(() => undefined)
-      .then(async () => {
-        const stored = await readInvolvementResult(workspace, session)
-        // A failed read must not replace the persisted record with a partial set; the
-        // caller retries instead.
-        if (stored === undefined) {
-          throw new Error(
-            'the session involvement record could not be read; no attribution was written. Retry the call.',
-          )
-        }
-        const changes = new Set(involvedChangesBySession.get(key) ?? [])
-        for (const changeName of stored) changes.add(changeName)
-        changes.add(change)
-        involvedChangesBySession.set(key, changes)
-        await writeInvolvement(workspace, session, [...changes])
-      })
-    involvementWrites.set(key, write)
-    try {
-      await write
-    } finally {
-      if (involvementWrites.get(key) === write) involvementWrites.delete(key)
+    const merged = await mergeInvolvement(
+      workspace,
+      session,
+      [change],
+      [...(involvedChangesBySession.get(key) ?? [])],
+    )
+    involvedChangesBySession.set(key, new Set(merged.changes))
+    if (merged.unreadable) {
+      throw new Error(
+        'the session involvement record could not be read; no attribution was written. Retry the call.',
+      )
     }
   }
   /**
@@ -3700,18 +3685,19 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
       const pendingChanges = attributedChangeNames(workspace, sessionWrites, input.turn)
       const sessionKey = `${workspace}\0${input.session}`
       const known = involvedChangesBySession.get(sessionKey)
-      // Merge before writing: a restarted host's persisted changes must not be
-      // replaced by the one change this turn happened to touch. A failed read is
-      // kept in memory but never written, so the next close retries the merge
-      // instead of replacing the record with a partial set.
-      const storedInvolvement =
-        conditionalDefinitions.length > 0 || known !== undefined
-          ? await readInvolvementResult(workspace, input.session)
-          : []
-      const involvedSet = new Set([...(storedInvolvement ?? []), ...(known ?? [])])
+      // The merge-write shares the batch start's queue and re-reads the record
+      // inside it, so a concurrent start's change is never replaced by this
+      // handler's snapshot.
+      const needsInvolvement =
+        conditionalDefinitions.length > 0 || known !== undefined || pendingChanges.length > 0
+      const involvedSet = new Set(
+        needsInvolvement
+          ? (await mergeInvolvement(workspace, input.session, pendingChanges, [...(known ?? [])]))
+              .changes
+          : [],
+      )
+      if (needsInvolvement) involvedChangesBySession.set(sessionKey, involvedSet)
       if (pendingChanges.length > 0) {
-        for (const change of pendingChanges) involvedSet.add(change)
-        involvedChangesBySession.set(sessionKey, involvedSet)
         const writes = specWritesBySession.get(sessionKey) ?? {
           turn: input.turn,
           changes: new Set<string>(),
@@ -3722,14 +3708,6 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
         }
         for (const change of pendingChanges) writes.changes.add(change)
         specWritesBySession.set(sessionKey, writes)
-      }
-      // A later close with no new edit still flushes a merge deferred by a failed
-      // read, so the attribution cannot be lost at the next restart.
-      if (
-        storedInvolvement !== undefined &&
-        (pendingChanges.length > 0 || involvedSet.size !== storedInvolvement.length)
-      ) {
-        await writeInvolvement(workspace, input.session, [...involvedSet])
       }
       // A persisted involvement outlives the change's archive: an archived or
       // deleted change is not involved, so no conditional definition (the
@@ -12411,9 +12389,8 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
           }
           starts.push({
             definition: row.definition,
-            label: `${row.change} ${row.definition} ${
-              row.unit === 'tasks' ? (row.label ?? row.unitKey ?? row.unit) : row.unit
-            }`,
+            change: row.change,
+            unit: row.unit === 'tasks' ? (row.label ?? row.unitKey ?? row.unit) : row.unit,
             selection: { change: row.change, ...selector },
             ...(uncoveredDueReviews([row], feed.live, []).length === 0 ? { live: true } : {}),
           })
@@ -12425,11 +12402,11 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
           return reviewPhase(step?.review?.scope ?? 'whole', step?.review?.phase)
         }
         // Whole-scope units first by phase and change, then task units by change
-        // and label, so the report is deterministic.
+        // and unit, so the report is deterministic.
         const keyOf = (unit: DueReviewStart): string =>
           unit.selection.task === undefined && unit.selection.section === undefined
-            ? `0\u0000${phaseOf(unit.definition)}\u0000${unit.selection.change}`
-            : `1\u0000${unit.selection.change}\u0000${unit.label}`
+            ? `0\u0000${phaseOf(unit.definition)}\u0000${unit.change}`
+            : `1\u0000${unit.change}\u0000${unit.unit}`
         return starts.sort((left, right) => keyOf(left).localeCompare(keyOf(right)))
       },
       startRun: async (definition, _at, selection) => {

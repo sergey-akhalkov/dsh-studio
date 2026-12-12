@@ -500,16 +500,18 @@ describe('batch review start', () => {
     const calls: Calls = { starts: 0, resumes: 0, cancels: 0 }
     const asks: string[] = []
     const due: DueReviewStart[] = [
-      { definition: 'spec-review', label: 'auth spec-review spec', selection: { change: 'auth' } },
-      { definition: 'no-start', label: 'auth no-start spec', selection: { change: 'auth' } },
+      { definition: 'spec-review', change: 'auth', unit: 'spec', selection: { change: 'auth' } },
+      { definition: 'no-start', change: 'auth', unit: 'spec', selection: { change: 'auth' } },
       {
         definition: 'high-risk',
-        label: 'auth high-risk integration',
+        change: 'auth',
+        unit: 'integration',
         selection: { change: 'auth' },
       },
       {
         definition: 'spec-review',
-        label: 'auth spec-review spec-live',
+        change: 'auth',
+        unit: 'spec-live',
         selection: { change: 'auth' },
         live: true,
       },
@@ -543,7 +545,8 @@ describe('batch review start', () => {
       dueReviewStarts: async () => [
         {
           definition: 'task-review',
-          label: 'auth task-review 1.1 Task',
+          change: 'auth',
+          unit: '1.1 Task',
           selection: { change: 'auth', task: 'task-1' },
         },
       ],
@@ -564,7 +567,8 @@ describe('batch review start', () => {
     const entry = definition('task-review', { settings: settings() })
     const due: DueReviewStart[] = Array.from({ length: 15 }, (_, index) => ({
       definition: 'task-review',
-      label: `change-${String(index)} task-review 1.${String(index)} Task${index === 9 || index === 10 ? ` ${'x'.repeat(300)}` : ''}`,
+      change: `change-${String(index)}`,
+      unit: `1.${String(index)} Task${index === 9 || index === 10 ? ` ${'x'.repeat(300)}` : ''}`,
       selection: { change: `change-${String(index)}`, task: `task-${String(index)}` },
     }))
     const target: WorkflowsToolHost = {
@@ -604,12 +608,14 @@ describe('batch review start', () => {
       dueReviewStarts: async () => [
         {
           definition: 'task-review',
-          label: 'auth task-review 1.1 Task',
+          change: 'auth',
+          unit: '1.1 Task',
           selection: { change: 'auth', task: 'task-1' },
         },
         {
           definition: 'task-review',
-          label: 'auth task-review 1.2 Task',
+          change: 'auth',
+          unit: '1.2 Task',
           selection: { change: 'auth', task: 'task-2' },
         },
       ],
@@ -639,6 +645,45 @@ describe('batch review start', () => {
     expect(text.split('\n')[0]).toBe('2 due review units: 1 started, 1 refused, 0 already live')
     expect(text).toContain('refused (the host subagent service is unavailable)')
     expect(calls.starts).toBe(2)
+  })
+
+  it('keeps the definition and the unit distinguishable in a refusal line', async () => {
+    const calls: Calls = { starts: 0, resumes: 0, cancels: 0 }
+    const entry = definition('task-review', { settings: settings() })
+    // A long shared change name would previously clip the definition and both
+    // task numbers, making two refusals read the same.
+    const longChange = 'c'.repeat(61)
+    const target: WorkflowsToolHost = {
+      ...host([entry], [], calls),
+      dueReviewStarts: async () => [
+        {
+          definition: 'task-review',
+          change: longChange,
+          unit: '1.1 Task',
+          selection: { change: longChange, task: 'task-1' },
+        },
+        {
+          definition: 'task-review',
+          change: longChange,
+          unit: '1.2 Task',
+          selection: { change: longChange, task: 'task-2' },
+        },
+      ],
+      startRun: async () => {
+        throw new Error('the reviewer provider is unavailable')
+      },
+    }
+    const text = await executeWorkflowsTool({ action: 'start', all: true }, target)
+    const lines = text.split('\n').slice(1)
+    expect(lines).toHaveLength(2)
+    expect(lines[0]).not.toBe(lines[1])
+    expect(lines[0]).toContain('task-review')
+    expect(lines[0]).toContain('1.1 Task')
+    expect(lines[1]).toContain('1.2 Task')
+    for (const line of lines) {
+      expect(line.length).toBeLessThanOrEqual(200)
+      expect(line).toContain('refused (the reviewer provider is unavailable)')
+    }
   })
 
   it('reports no due units without failing the call', async () => {

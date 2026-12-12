@@ -51,8 +51,10 @@ export interface ReviewLiveness {
 export interface DueReviewStart {
     /** The installed definition whose explicit start reviews the unit. */
     readonly definition: string;
-    /** The report label: the change, the definition, and the unit. */
-    readonly label: string;
+    /** The change the unit belongs to. */
+    readonly change: string;
+    /** The unit within the change: a section title, a numbered task, or the scope. */
+    readonly unit: string;
     /** The explicit start's selector. */
     readonly selection: {
         readonly change: string;

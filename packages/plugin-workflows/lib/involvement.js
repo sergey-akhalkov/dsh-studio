@@ -84,3 +84,39 @@ export function involvementSnapshot(tracked, stored, active) {
     }
     return { changes, complete: stored !== undefined && active !== undefined };
 }
+/** One serialized read-merge-write per record path, in call order. */
+const pendingMerges = new Map();
+/**
+ * Merge changes into a session's persisted involvement record as one queued
+ * read-merge-write. The batch start and the tool-result handler both write this
+ * record; a writer that merged a stale read would otherwise replace a change
+ * the other just persisted.
+ */
+export async function mergeInvolvement(workspace, session, changes, known = []) {
+    if (!SESSION_ID.test(session)) {
+        return { changes: [...new Set([...known, ...changes])], unreadable: false };
+    }
+    const path = involvementPath(workspace, session);
+    const previous = pendingMerges.get(path) ?? Promise.resolve();
+    const pending = previous
+        .catch(() => undefined)
+        .then(async () => {
+        const stored = await readInvolvementResult(workspace, session);
+        const merged = [...new Set([...known, ...(stored ?? []), ...changes])].filter((entry) => CHANGE_NAME.test(entry));
+        // A failed read must not replace the persisted record with a partial set;
+        // the caller retries instead.
+        if (stored === undefined)
+            return { changes: merged, unreadable: true };
+        // Flush only when this call adds a change or the record is behind the
+        // in-memory set; an unchanged record is not rewritten.
+        if (changes.length > 0 || merged.length !== stored.length) {
+            await writeInvolvement(workspace, session, merged);
+        }
+        return { changes: merged, unreadable: false };
+    });
+    pendingMerges.set(path, pending);
+    return pending.finally(() => {
+        if (pendingMerges.get(path) === pending)
+            pendingMerges.delete(path);
+    });
+}

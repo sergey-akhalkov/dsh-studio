@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
   involvementSnapshot,
+  mergeInvolvement,
   readInvolvement,
   readInvolvementResult,
   writeInvolvement,
@@ -79,6 +80,22 @@ describe('session involvement', () => {
     const stored = await readInvolvement(root, 'session-1')
     expect(stored).toHaveLength(1)
     expect(stored[0]).toMatch(/^change-\d+$/u)
+  })
+
+  it('keeps a concurrent merge update from replacing the other writer', async () => {
+    const root = await workspace()
+    await writeInvolvement(root, 'session-1', ['alpha'])
+    // The tool-result handler and a batch start merge the same record: each
+    // re-reads inside the queue, so neither replaces the other's change.
+    await Promise.all([
+      mergeInvolvement(root, 'session-1', ['beta'], ['alpha']),
+      mergeInvolvement(root, 'session-1', ['gamma'], ['alpha']),
+    ])
+    expect([...(await readInvolvement(root, 'session-1'))].sort()).toEqual([
+      'alpha',
+      'beta',
+      'gamma',
+    ])
   })
 
   it('treats a missing record and a parsed directory as a confirmed empty set', () => {

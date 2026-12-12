@@ -26,3 +26,16 @@ export interface InvolvementSnapshot {
 }
 /** Merge the involvement sources, distinguishing a failed read from an empty set. */
 export declare function involvementSnapshot(tracked: readonly string[], stored: readonly string[] | undefined, active: ReadonlySet<string> | undefined): InvolvementSnapshot;
+/** The merged set and whether the persisted record could be read. */
+export interface InvolvementMerge {
+    readonly changes: readonly string[];
+    /** The persisted record could not be read; nothing was written. */
+    readonly unreadable: boolean;
+}
+/**
+ * Merge changes into a session's persisted involvement record as one queued
+ * read-merge-write. The batch start and the tool-result handler both write this
+ * record; a writer that merged a stale read would otherwise replace a change
+ * the other just persisted.
+ */
+export declare function mergeInvolvement(workspace: string, session: string, changes: readonly string[], known?: readonly string[]): Promise<InvolvementMerge>;
