@@ -139,6 +139,30 @@ describe('backlog registry', () => {
     ).toThrow(/exactly one entry of kind "monitor"/u)
   })
 
+  it('refuses a malformed repository and a monitor without a skill', () => {
+    expect(() => config(JSON.stringify({ repository: 'wrong' }))).toThrow(
+      /"repository" must be "owner\/name"/u,
+    )
+    expect(() => config(JSON.stringify({ repository: 'owner/name/extra' }))).toThrow(
+      /"repository" must be "owner\/name"/u,
+    )
+    expect(config(JSON.stringify({ repository: 'owner/name' })).repository).toBe('owner/name')
+    expect(() =>
+      config(
+        JSON.stringify({
+          jobs: [
+            {
+              id: 'night-monitor',
+              kind: 'monitor',
+              rrule: 'DTSTART:20270101T000000Z\nRRULE:FREQ=HOURLY',
+              cap: 1,
+            },
+          ],
+        }),
+      ),
+    ).toThrow(/"jobs\.night-monitor\.skill" must be a non-empty string/u)
+  })
+
   it('copies the machine-local registry into the automation checkout and drops a stale copy', async () => {
     const main = await tempRoot('backlog-main-')
     const checkout = await tempRoot('backlog-checkout-')
