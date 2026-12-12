@@ -25,7 +25,7 @@ the design and can proceed independently.
 - [ ] 3.3 Verify the packaged setup in an isolated session with a throwaway `DSH_HOME` and a project without local guidance. Confirm the working contract contains both tactics before any skill loads and the loaded apply skill agrees. Check one workspace with several due units and separate lane worktrees against the existing batch and worktree behavior. Verify a current portable approval travels with its branch while the originating run remains local.
 - [ ] 3.4 After live reviews settle, run `pnpm validate:repo` and use the integration batch's single `pnpm check` on the pinned combined revision. Verify the checks pass and generated output remains clean. Record the tested revision and results.
 
-## Workflow follow-up
+### Workflow follow-up
 
 - Start each due review wave from its owning workspace and collect the resulting records.
   Commit every checked task's current portable `PASS` before handoff.
