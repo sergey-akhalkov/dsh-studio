@@ -447,14 +447,16 @@ export async function releaseCheckoutLock(root: string, runId: string): Promise<
 
 /**
  * Renew a held checkout lock until the protected operation ends. A run that
- * lost the lock stops renewing; the timer never keeps the process alive, so a
- * crashed owner still leaves an expiring lock.
+ * lost the lock stops renewing, and a cancelled run stops at once; the timer
+ * never keeps the process alive, so a crashed owner still leaves an expiring
+ * lock.
  */
 export function holdCheckoutLock(
   root: string,
   runId: string,
   ttlMs: number,
   now: () => number = Date.now,
+  signal?: AbortSignal,
 ): () => void {
   const heartbeat = setInterval(
     () => {
@@ -467,7 +469,12 @@ export function holdCheckoutLock(
     Math.max(25, Math.floor(ttlMs / 3)),
   )
   heartbeat.unref()
-  return () => clearInterval(heartbeat)
+  const stop = (): void => {
+    clearInterval(heartbeat)
+    signal?.removeEventListener('abort', stop)
+  }
+  signal?.addEventListener('abort', stop, { once: true })
+  return stop
 }
 
 /** Run one HEAD/index action while holding the checkout lock and always release it. */
