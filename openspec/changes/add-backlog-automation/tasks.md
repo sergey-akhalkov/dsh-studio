@@ -4,7 +4,7 @@
 
 - [x] 1.1 Scaffold `packages/plugin-backlog` (manifest, Host entry, patch fragment, tsconfig reference, README
       row) and verify `pnpm gen` regenerates the fragment and `pnpm build` emits `lib/`.
-- [ ] 1.2 Implement the `.dsh/backlog.json` registry reader with the four job kinds, the proposed defaults, the
+- [x] 1.2 Implement the `.dsh/backlog.json` registry reader with the four job kinds, the proposed defaults, the
       label map, the monitor entry, the app settings, and validation that names a bad key; verify tests cover
       defaults, precedence, an unknown kind, a disabled monitor, and an invalid value.
 - [x] 1.3 Add the bundle dependency, the `disabled: true` row, and the skill registration to `packages/setup`,
