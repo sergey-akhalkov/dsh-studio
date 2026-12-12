@@ -106,6 +106,15 @@ describe('owner board', () => {
     expect(rows[0]?.state).not.toContain('#9')
   })
 
+  it('names a re-proposal when the current proposal closed without a merge', () => {
+    const rows = buildBoard([
+      { number: 9, headRefName: 'automation/change/one', state: 'CLOSED', mergedAt: null },
+    ])
+    expect(rows[0]).toMatchObject({ change: 'one', proposal: '#9 closed' })
+    expect(rows[0]?.state).toContain('proposal closed without a merge')
+    expect(rows[0]?.nextAction).toBe('Re-propose the change')
+  })
+
   it('waits for the implementation pull request when the merged proposal is claimed', () => {
     const now = 10_000
     const rows = buildBoard(
