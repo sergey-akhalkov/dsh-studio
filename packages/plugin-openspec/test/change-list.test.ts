@@ -1,7 +1,7 @@
 import { EventEmitter } from 'node:events'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, dirname, join, sep } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   archiveWorkspaceChange,
@@ -21,11 +21,32 @@ import {
 } from '../src/host/change-list.ts'
 import { CHANGES_ROUTE, registerChangeRoute } from '../src/host/index.ts'
 
-const { spawnMock, execFileMock } = vi.hoisted(() => ({
+const { spawnMock, execFileMock, readdirMock, readFileMock, actualFs } = vi.hoisted(() => ({
   spawnMock: vi.fn(),
   execFileMock: vi.fn(),
+  readdirMock: vi.fn(),
+  readFileMock: vi.fn(),
+  actualFs: { readdirSync: undefined as unknown, readFile: undefined as unknown },
 }))
 vi.mock('node:child_process', () => ({ spawn: spawnMock, execFile: execFileMock }))
+// The archive tree is expensive; instrument the two calls that reach it so a
+// test can assert exactly which archived cards a view read, and when.
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs')>()
+  actualFs.readdirSync = actual.readdirSync
+  return {
+    ...actual,
+    readdirSync: (...args: unknown[]) => (readdirMock as (...a: unknown[]) => unknown)(...args),
+  }
+})
+vi.mock('node:fs/promises', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs/promises')>()
+  actualFs.readFile = actual.readFile
+  return {
+    ...actual,
+    readFile: (...args: unknown[]) => (readFileMock as (...a: unknown[]) => unknown)(...args),
+  }
+})
 
 class FakeStream extends EventEmitter {
   setEncoding(): void {}
@@ -189,6 +210,25 @@ async function withPlatform(platform: NodeJS.Platform, run: () => Promise<void>)
     Object.defineProperty(process, 'platform', { value: original, configurable: true })
   }
 }
+
+/** Every path the source read under an archive directory; both calls pass through. */
+function archiveAccess(): string[] {
+  const paths = [
+    ...readdirMock.mock.calls.map((call) => String(call[0])),
+    ...readFileMock.mock.calls.map((call) => String(call[0])),
+  ]
+  return paths.filter(
+    (path) => path.includes(`${sep}archive${sep}`) || path.endsWith(`${sep}archive`),
+  )
+}
+
+// The instrumented calls stay real; each test asserts over their recorded calls.
+readdirMock.mockImplementation((...args: unknown[]) =>
+  (actualFs.readdirSync as (...a: unknown[]) => unknown)(...args),
+)
+readFileMock.mockImplementation((...args: unknown[]) =>
+  (actualFs.readFile as (...a: unknown[]) => unknown)(...args),
+)
 
 beforeEach(() => {
   vi.clearAllMocks()
@@ -1184,7 +1224,7 @@ describe('change list route', () => {
     expect(execFileMock).toHaveBeenCalled()
   })
 
-  it('enriches only the latest three archived rows for the empty Changes view', async () => {
+  it('returns the empty active list before any archive or total read', async () => {
     const cwd = workspace(true)
     for (const day of ['01', '02', '03', '04', '05']) {
       writeChange(cwd, `2026-10-${day}-old-${day}`, { proposal: `# Why\n\nDay ${day}.\n` }, true)
@@ -1196,15 +1236,41 @@ describe('change list route', () => {
     )
     expect(children).toHaveLength(1)
     complete(children[0], 0, listOutput(cwd, []))
-    await vi.waitFor(() => {
-      expect(children).toHaveLength(2)
-    })
+    const response = await pending
+    expect(response.status).toBe(200)
+    const body = (await response.json()) as {
+      changes: unknown[]
+      archived: unknown[]
+      counts: unknown
+      pending: string[]
+    }
+    // The confirmed empty list answers alone; the preview and totals are later
+    // reads, so the first paint waits for neither.
+    expect(body.changes).toEqual([])
+    expect(body.archived).toEqual([])
+    expect(body.pending).toEqual(['archive', 'specs'])
+    expect(children).toHaveLength(1)
+    expect(archiveAccess()).toEqual([])
+  })
+
+  it('reads exactly the three newest archived cards for the empty preview', async () => {
+    const cwd = workspace(true)
+    const days = ['01', '02', '03', '04', '05']
+    for (const day of days) {
+      writeChange(cwd, `2026-10-${day}-old-${day}`, { proposal: `# Why\n\nDay ${day}.\n` }, true)
+    }
+    const harness = routeHarness(new Map([['s1', cwd]]))
+    const children = spawnQueue()
+    const pending = harness.route.fetch(
+      new Request(`http://localhost${CHANGES_ROUTE}?session=s1&preview=1`, { method: 'GET' }),
+    )
+    expect(children).toHaveLength(1)
     complete(
-      children[1],
+      children[0],
       0,
       listOutput(
         cwd,
-        ['01', '02', '03', '04', '05'].map((day) => ({
+        days.map((day) => ({
           name: `2026-10-${day}-old-${day}`,
           completedTasks: 1,
           totalTasks: 1,
@@ -1218,7 +1284,7 @@ describe('change list route', () => {
     const body = (await response.json()) as {
       changes: unknown[]
       archived: Array<{ name: string; summary: string }>
-      counts: unknown
+      counts: { archived: number }
       pending: string[]
     }
     expect(body.changes).toEqual([])
@@ -1228,25 +1294,32 @@ describe('change list route', () => {
       '2026-10-03-old-03',
     ])
     expect(body.archived[0]?.summary).toBe('Day 05.')
-    expect(body.counts).toMatchObject({ active: 0, archived: 5, capabilities: 0 })
-    expect(body.pending).toEqual(['specs'])
+    expect(body.counts.archived).toBe(5)
+    // Exactly the three newest cards' proposal files were read under the archive.
+    const accessed = archiveAccess()
+    expect(accessed.map((path) => basename(path))).toEqual([
+      'proposal.md',
+      'proposal.md',
+      'proposal.md',
+    ])
+    expect(accessed.map((path) => basename(dirname(path))).sort()).toEqual([
+      '2026-10-03-old-03',
+      '2026-10-04-old-04',
+      '2026-10-05-old-05',
+    ])
   })
 
-  it('enriches every archived row for the empty Changes view when fewer than three exist', async () => {
+  it('reads every archived card for the empty preview when fewer than three exist', async () => {
     const cwd = workspace(true)
     writeChange(cwd, '2026-10-01-old-a', { proposal: '# Why\n\nOnly one.\n' }, true)
     writeChange(cwd, '2026-10-02-old-b', { proposal: '# Why\n\nOnly two.\n' }, true)
     const harness = routeHarness(new Map([['s1', cwd]]))
     const children = spawnQueue()
     const pending = harness.route.fetch(
-      new Request(`http://localhost${CHANGES_ROUTE}?session=s1&active=1`, { method: 'GET' }),
+      new Request(`http://localhost${CHANGES_ROUTE}?session=s1&preview=1`, { method: 'GET' }),
     )
-    complete(children[0], 0, listOutput(cwd, []))
-    await vi.waitFor(() => {
-      expect(children).toHaveLength(2)
-    })
     complete(
-      children[1],
+      children[0],
       0,
       listOutput(cwd, [
         {
@@ -1267,6 +1340,58 @@ describe('change list route', () => {
     )
     const body = (await (await pending).json()) as { archived: Array<{ name: string }> }
     expect(body.archived.map((row) => row.name)).toEqual(['2026-10-02-old-b', '2026-10-01-old-a'])
+    expect(archiveAccess()).toHaveLength(2)
+  })
+
+  it('counts each family alone so a failing inventory keeps the archive total', async () => {
+    const cwd = workspace(true)
+    writeChange(cwd, '2026-10-01-old', { proposal: '# Why\n\nOld.\n' }, true)
+    const harness = routeHarness(new Map([['s1', cwd]]))
+
+    const archiveChildren = spawnQueue()
+    const archivePending = harness.route.fetch(
+      new Request(`http://localhost${CHANGES_ROUTE}?session=s1&totals=1&segment=archive`, {
+        method: 'GET',
+      }),
+    )
+    expect(archiveChildren).toHaveLength(1)
+    complete(
+      archiveChildren[0],
+      0,
+      listOutput(cwd, [
+        {
+          name: '2026-10-01-old',
+          completedTasks: 1,
+          totalTasks: 1,
+          status: 'complete',
+          archived: true,
+        },
+      ]),
+    )
+    const archiveBody = await (await archivePending).json()
+    expect(archiveBody.counts).toEqual({ archived: 1 })
+    expect(spawnedCommands()).toEqual([['list', '--all', '--json']])
+
+    // The Specs family fails on its own; the archive count above is untouched.
+    const specsChildren = spawnQueue()
+    const specsPending = harness.route.fetch(
+      new Request(`http://localhost${CHANGES_ROUTE}?session=s1&totals=1&segment=specs`, {
+        method: 'GET',
+      }),
+    )
+    expect(specsChildren).toHaveLength(1)
+    complete(specsChildren[0], 1, '', 'inventory unavailable')
+    const specsResponse = await specsPending
+    expect(specsResponse.status).toBe(500)
+    await expect(specsResponse.json()).resolves.toEqual({
+      error: '`openspec list --specs` failed: inventory unavailable',
+    })
+    expect(
+      spawnedCommands().filter((command) => command[1] === '--all' || command[1] === '--specs'),
+    ).toEqual([
+      ['list', '--all', '--json'],
+      ['list', '--specs', '--json'],
+    ])
   })
 
   it('keeps the active read failures readable and the no-root refusal CLI-free', async () => {

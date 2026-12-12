@@ -675,11 +675,13 @@ function registerRoutes(ctx: Context): void {
         const mode =
           params.get('active') === '1'
             ? 'active'
-            : params.get('totals') === '1'
-              ? 'totals'
-              : params.get('archive') === '1'
-                ? 'archive'
-                : 'full'
+            : params.get('preview') === '1'
+              ? 'preview'
+              : params.get('totals') === '1'
+                ? 'totals'
+                : params.get('archive') === '1'
+                  ? 'archive'
+                  : 'full'
         try {
           if (mode === 'full') {
             const result = await routeRead(reads, workspace, request, 'changes', async (fresh) => {
@@ -698,13 +700,25 @@ function registerRoutes(ctx: Context): void {
               ...readResponse(workspace, result.version),
             })
           }
+          const totalsSegment = params.get('segment')
           const result = await routeRead(
             reads,
             workspace,
             request,
-            `changes:${mode}`,
+            mode === 'totals' ? `changes:totals:${totalsSegment ?? 'all'}` : `changes:${mode}`,
             async (fresh): Promise<WorkspaceChangeList | Record<string, unknown>> => {
               if (mode === 'totals') {
+                // Each family is counted by its own read, so one failing
+                // inventory leaves the other total usable.
+                const segment = totalsSegment
+                if (segment === 'archive') {
+                  const rows = await workspaceMembership(reads, workspace, fresh)
+                  return { counts: { archived: rows.value.archived.length }, pending: [] }
+                }
+                if (segment === 'specs') {
+                  const capabilities = await workspaceCapabilities(reads, workspace, fresh)
+                  return { counts: { capabilities: capabilities.value.length }, pending: [] }
+                }
                 const [rows, capabilities] = await Promise.all([
                   workspaceMembership(reads, workspace, fresh),
                   workspaceCapabilities(reads, workspace, fresh),
@@ -716,6 +730,28 @@ function registerRoutes(ctx: Context): void {
                     capabilities: capabilities.value.length,
                   },
                   pending: [],
+                }
+              }
+              if (mode === 'preview') {
+                // The empty Changes view previews the newest archived cards; its
+                // own read keeps them off the active paint and the counters.
+                const all = await workspaceMembership(reads, workspace, fresh)
+                const capabilitiesKnown = reads.retained<CapabilitySummary[]>(
+                  workspace,
+                  'capabilities',
+                )
+                return {
+                  changes: [],
+                  archived: await enrichArchivedChanges(workspace, all.value.archived, 3),
+                  counts: {
+                    active: 0,
+                    archived: all.value.archived.length,
+                    ...(capabilitiesKnown === undefined
+                      ? {}
+                      : { capabilities: capabilitiesKnown.value.length }),
+                  },
+                  pending: [],
+                  preview: true,
                 }
               }
               if (mode === 'archive') {
@@ -736,7 +772,8 @@ function registerRoutes(ctx: Context): void {
               }
               // Active paint: one active CLI list and active-row file facts. A
               // known total is used as is; an unknown one is reported as pending
-              // and loaded by the totals read after paint.
+              // and loaded by its own totals read after paint. The empty view's
+              // archive preview is another after-paint read, never a wait here.
               const active = await workspaceActiveRows(reads, workspace, fresh)
               const changes = await enrichActiveChanges(workspace, active.value)
               const archivedKnown = reads.retained<WorkspaceChangeRows>(workspace, 'rows')
@@ -744,22 +781,14 @@ function registerRoutes(ctx: Context): void {
                 workspace,
                 'capabilities',
               )
-              let archived: WorkspaceChangeList['archived'] = []
-              let archivedCount = archivedKnown?.value.archived.length
-              if (changes.length === 0) {
-                // The empty view previews the newest archived cards; their rows
-                // also supply the count without enriching the rest.
-                const all = await workspaceMembership(reads, workspace, fresh)
-                archivedCount = all.value.archived.length
-                archived = await enrichArchivedChanges(workspace, all.value.archived, 3)
-              }
+              const archivedCount = archivedKnown?.value.archived.length
               const pending: ('archive' | 'specs')[] = []
               if (archivedCount === undefined) pending.push('archive')
               if (capabilitiesKnown === undefined) pending.push('specs')
               return withReviewFacts(
                 {
                   changes,
-                  archived,
+                  archived: [],
                   counts: {
                     active: changes.length,
                     archived: archivedCount ?? 0,

@@ -3120,6 +3120,184 @@ describe('OpenSpec panel snapshot paint', () => {
     body.destroy()
   })
 
+  it('paints the empty Changes list before its archive preview settles', async () => {
+    const preview = deferred<Response>()
+    const fetchMock = vi.fn((url: string) => {
+      const target = String(url)
+      if (target.includes('totals=1')) {
+        return Promise.resolve(
+          response({
+            counts: target.includes('segment=archive') ? { archived: 2 } : { capabilities: 1 },
+            pending: [],
+            workspace: 'w',
+            version: 0,
+          }),
+        )
+      }
+      if (target.includes('preview=1')) return preview.promise
+      return Promise.resolve(
+        response({
+          changes: [],
+          archived: [],
+          counts: { active: 0, archived: 0, capabilities: 0 },
+          pending: ['archive', 'specs'],
+          workspace: 'w',
+          version: 0,
+        }),
+      )
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const body = mount(RootBody as never, rootBodyProps() as never)
+    const rootTree = (): unknown => RootView(viewProps(body.tree, RootView) as never)
+    const labels = (): unknown[] =>
+      (segmented(rootTree()).props.options as Array<{ label: string }>).map(
+        (option) => option.label,
+      )
+    body.render()
+    await settle()
+    body.render()
+    await settle()
+    body.render()
+    // The confirmed empty list and both totals are on screen while the preview
+    // is still pending, so its read never blocks the paint.
+    expect(textOf(rootTree())).toContain('Explore')
+    expect(labels()).toEqual(['Changes 0', 'Specs 1', 'Archive 2'])
+    expect(textOf(rootTree())).not.toContain(ARCHIVED_ROW.name)
+
+    preview.resolve(
+      response({
+        changes: [],
+        archived: [ARCHIVED_ROW],
+        counts: { active: 0, archived: 2, capabilities: 1 },
+        pending: [],
+        workspace: 'w',
+        version: 0,
+      }),
+    )
+    await settle()
+    body.render()
+    expect(textOf(rootTree())).toContain(ARCHIVED_ROW.name)
+    body.destroy()
+  })
+
+  it('reports a failed archive preview with a working Retry', async () => {
+    let previewFails = true
+    const fetchMock = vi.fn(async (url: string) => {
+      const target = String(url)
+      if (target.includes('totals=1')) {
+        return response({
+          counts: { active: 0, archived: 2, capabilities: 1 },
+          pending: [],
+          workspace: 'w',
+          version: 0,
+        })
+      }
+      if (target.includes('preview=1')) {
+        return previewFails
+          ? response({ error: 'the preview read failed' }, false)
+          : response({
+              changes: [],
+              archived: [ARCHIVED_ROW],
+              counts: { active: 0, archived: 2, capabilities: 1 },
+              pending: [],
+              workspace: 'w',
+              version: 0,
+            })
+      }
+      return response({
+        changes: [],
+        archived: [],
+        counts: { active: 0, archived: 0, capabilities: 0 },
+        pending: ['archive', 'specs'],
+        workspace: 'w',
+        version: 0,
+      })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const body = mount(RootBody as never, rootBodyProps() as never)
+    const rootTree = (): unknown => RootView(viewProps(body.tree, RootView) as never)
+    body.render()
+    await settle()
+    body.render()
+    await settle()
+    body.render()
+    // The empty view still answers; the failed preview states its cause.
+    expect(textOf(rootTree())).toContain('Explore')
+    expect(textOf(rootTree())).toContain('the preview read failed')
+    expect(buttonByText(rootTree(), 'Retry')).toBeDefined()
+
+    previewFails = false
+    click(buttonByText(rootTree(), 'Retry') as Found)
+    await settle()
+    body.render()
+    await settle()
+    body.render()
+    expect(textOf(rootTree())).not.toContain('the preview read failed')
+    expect(textOf(rootTree())).toContain(ARCHIVED_ROW.name)
+    body.destroy()
+  })
+
+  it('publishes each total as it arrives and keeps the successful sibling', async () => {
+    let specsFails = true
+    const activeRow = row('add-auth', 'in-progress', 1, 2)
+    const fetchMock = vi.fn(async (url: string) => {
+      const target = String(url)
+      if (target.includes('totals=1')) {
+        if (target.includes('segment=archive')) {
+          return response({
+            counts: { archived: 5 },
+            pending: [],
+            workspace: 'w',
+            version: 0,
+          })
+        }
+        return specsFails
+          ? response({ error: 'the inventory read failed' }, false)
+          : response({
+              counts: { capabilities: 3 },
+              pending: [],
+              workspace: 'w',
+              version: 0,
+            })
+      }
+      return response({
+        changes: [activeRow],
+        archived: [],
+        counts: { active: 1, archived: 0, capabilities: 0 },
+        pending: ['archive', 'specs'],
+        workspace: 'w',
+        version: 0,
+      })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const body = mount(RootBody as never, rootBodyProps() as never)
+    const rootTree = (): unknown => RootView(viewProps(body.tree, RootView) as never)
+    const labels = (): unknown[] =>
+      (segmented(rootTree()).props.options as Array<{ label: string }>).map(
+        (option) => option.label,
+      )
+    body.render()
+    await settle()
+    body.render()
+    await settle()
+    body.render()
+    // The archive family resolved and stays; only the failed family shows its cause.
+    expect(labels()).toEqual(['Changes 1', 'Specs …', 'Archive 5'])
+    expect(textOf(rootTree())).toContain('the inventory read failed')
+
+    specsFails = false
+    click(buttonByText(rootTree(), 'Retry') as Found)
+    await settle()
+    body.render()
+    await settle()
+    body.render()
+    await settle()
+    body.render()
+    expect(labels()).toEqual(['Changes 1', 'Specs 3', 'Archive 5'])
+    expect(textOf(rootTree())).not.toContain('the inventory read failed')
+    body.destroy()
+  })
+
   it('clears the body as soon as the session loses access', () => {
     const state = { openState: 'open' as 'open' | 'loading' }
     const mounted = mount(

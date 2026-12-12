@@ -187,9 +187,10 @@ export interface ChangeListResponse {
   readonly reviewAvailable?: boolean
 }
 
-/** The totals read: the counts after the missing segment loads. */
+/** The totals read: the counts a family's own read resolved. */
 export interface CountsResponse {
-  readonly counts: WorkspaceCounts
+  /** Only the fields this read resolved; a family fails alone. */
+  readonly counts: Partial<WorkspaceCounts>
   readonly pending: readonly TotalsSegment[]
   readonly workspace?: string
   readonly version?: number
@@ -1233,17 +1234,21 @@ function decodeChangeList(body: Record<string, unknown>): ChangeListResponse | u
   }
 }
 
-/** Decode the totals response a fast Changes paint requested afterwards. */
+/** Decode the totals response; a segment read may carry only its own count. */
 export function decodeCountsResponse(body: Record<string, unknown>): CountsResponse | undefined {
-  if (!isRecord(body.counts)) return undefined
-  const active = integer(body.counts.active)
-  const archived = integer(body.counts.archived)
-  const capabilities = integer(body.counts.capabilities)
-  if (active === undefined || archived === undefined || capabilities === undefined) return undefined
+  const record = isRecord(body.counts) ? body.counts : undefined
+  const active = integer(record?.active)
+  const archived = integer(record?.archived)
+  const capabilities = integer(record?.capabilities)
+  if (active === undefined && archived === undefined && capabilities === undefined) return undefined
   const workspace = typeof body.workspace === 'string' ? body.workspace : undefined
   const version = integer(body.version)
   return {
-    counts: { active, archived, capabilities },
+    counts: {
+      ...(active === undefined ? {} : { active }),
+      ...(archived === undefined ? {} : { archived }),
+      ...(capabilities === undefined ? {} : { capabilities }),
+    },
     pending: decodePending(body.pending),
     ...(workspace === undefined ? {} : { workspace }),
     ...(version === undefined ? {} : { version }),
@@ -1505,11 +1510,6 @@ export function mergeCapabilityDetail(
   }
 }
 
-/** Apply the totals read without touching the painted rows. */
-export function mergeCounts(list: ChangeListResponse, totals: CountsResponse): ChangeListResponse {
-  return { ...list, counts: totals.counts, pending: totals.pending }
-}
-
 /** The view kinds a stored read is kept per. */
 export type ReadView = 'changes' | 'archive' | 'specs' | 'change' | 'capability'
 
@@ -1736,17 +1736,39 @@ export async function requestChangeList(
   )
 }
 
-/** Read the segment totals the fast Changes paint reported as pending. */
-export async function requestTotals(sessionId: string, fresh = false): Promise<CountsResponse> {
+/** Read one segment total; each family is counted and fails on its own. */
+export async function requestTotalSegment(
+  sessionId: string,
+  segment: TotalsSegment,
+  fresh = false,
+): Promise<CountsResponse> {
   return request(
     sessionId,
     'changes',
     '',
     false,
-    `${CHANGES_PATH}?session=${encodeURIComponent(sessionId)}&totals=1${freshness(sessionId, fresh)}`,
+    `${CHANGES_PATH}?session=${encodeURIComponent(sessionId)}&totals=1&segment=${segment}${freshness(sessionId, fresh)}`,
     'The OpenSpec totals request failed',
     'The OpenSpec totals response was not understood.',
     decodeCountsResponse,
+    false,
+  )
+}
+
+/** Read the bounded archive preview the empty Changes view shows after paint. */
+export async function requestPreview(
+  sessionId: string,
+  fresh = false,
+): Promise<ChangeListResponse> {
+  return request(
+    sessionId,
+    'changes',
+    '',
+    false,
+    `${CHANGES_PATH}?session=${encodeURIComponent(sessionId)}&preview=1${freshness(sessionId, fresh)}`,
+    'The OpenSpec archive preview request failed',
+    'The OpenSpec archive preview response was not understood.',
+    decodeChangeList,
     false,
   )
 }

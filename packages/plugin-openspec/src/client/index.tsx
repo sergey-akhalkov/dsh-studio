@@ -72,7 +72,6 @@ import {
   matchesQuery,
   mergeCapabilityDetail,
   mergeChangeDetail,
-  mergeCounts,
   OPENSPEC_ID,
   OPENSPEC_KIND,
   observedChange,
@@ -107,7 +106,8 @@ import {
   requestChangeList,
   requestChangeRest,
   requestLiveReviews,
-  requestTotals,
+  requestPreview,
+  requestTotalSegment,
   reviewUnits,
   type SegmentStorage,
   SessionLostError,
@@ -119,6 +119,8 @@ import {
   summaryText,
   type TaskFile,
   type TaskLine,
+  type TotalsSegment,
+  type WorkspaceCounts,
   workspaceOf,
   writeSegment,
 } from './panel.ts'
@@ -1165,28 +1167,123 @@ export function RootBody(props: RootBodyProps): ReactNode {
       view: 'specs',
     },
   )
-  // Missing totals load after the active rows paint, without a segment switch.
-  const [totals, setTotals] = useState<CountsResponse | undefined>(undefined)
-  const totalsKey = useRef<string | undefined>(undefined)
+  // Missing totals load after the active rows paint, each family on its own: a
+  // completed count publishes at once, a failed one keeps its sibling and
+  // reports its cause for Retry.
+  const [totals, setTotals] = useState<{
+    workspace?: string
+    version?: number
+    counts: Partial<WorkspaceCounts>
+    failure?: { segment: TotalsSegment; message: string }
+  }>({ counts: {} })
+  const totalsRequests = useRef(new Set<string>())
   const list = changes.state.phase === 'ready' ? changes.state.value : undefined
   const pending = list?.pending ?? []
   const listKey =
     list === undefined ? undefined : `${list.workspace ?? ''}\u0000${String(list.version ?? '')}`
+  const listRef = useRef<ChangeListResponse | undefined>(undefined)
+  listRef.current = list
+  const mergeTotals = (response: CountsResponse): void => {
+    const current = listRef.current
+    if (current === undefined) return
+    if (response.workspace !== current.workspace || response.version !== current.version) return
+    setTotals((previous) => ({
+      workspace: current.workspace,
+      version: current.version,
+      counts: { ...previous.counts, ...response.counts },
+      ...(previous.failure === undefined ? {} : { failure: previous.failure }),
+    }))
+  }
   useEffect(() => {
-    if (list === undefined || pending.length === 0) return
-    if (totalsKey.current === listKey) return
-    totalsKey.current = listKey
-    requestTotals(sessionId).then(setTotals, () => {
-      totalsKey.current = undefined
-    })
+    if (list === undefined || listKey === undefined) return
+    // Forget the previous list version's request marks so a new version may ask
+    // its own totals while a stale segment reply is ignored by mergeTotals.
+    for (const key of [...totalsRequests.current]) {
+      if (!key.startsWith(`${listKey}\u0000`)) totalsRequests.current.delete(key)
+    }
+    for (const segment of pending) {
+      const requestKey = `${listKey}\u0000${segment}`
+      if (totalsRequests.current.has(requestKey)) continue
+      totalsRequests.current.add(requestKey)
+      requestTotalSegment(sessionId, segment).then(
+        (response) => mergeTotals(response),
+        (error: unknown) => {
+          setTotals((previous) => ({
+            ...previous,
+            failure: {
+              segment,
+              message: error instanceof Error ? error.message : String(error),
+            },
+          }))
+        },
+      )
+    }
+  })
+  // The empty Changes view loads its bounded archive preview after paint, on a
+  // read that never delays the active rows or either total.
+  const [preview, setPreview] = useState<{
+    key: string
+    cards: readonly ChangeRow[]
+  }>()
+  const [previewFailure, setPreviewFailure] = useState<string | undefined>(undefined)
+  const previewRequests = useRef(new Set<string>())
+  useEffect(() => {
+    if (list === undefined || listKey === undefined || list.changes.length > 0) return
+    if (preview?.key === listKey || previewRequests.current.has(listKey)) return
+    previewRequests.current.add(listKey)
+    requestPreview(sessionId).then(
+      (response) => {
+        const current = listRef.current
+        if (current === undefined) return
+        if (response.workspace !== current.workspace || response.version !== current.version) return
+        setPreview({ key: listKey, cards: response.archived })
+        setPreviewFailure(undefined)
+        setTotals((previous) => ({
+          workspace: current.workspace,
+          version: current.version,
+          counts: { ...previous.counts, ...response.counts },
+          ...(previous.failure === undefined ? {} : { failure: previous.failure }),
+        }))
+      },
+      (error: unknown) => setPreviewFailure(error instanceof Error ? error.message : String(error)),
+    )
   })
   const mergedList =
-    list !== undefined &&
-    totals !== undefined &&
-    totals.workspace === list.workspace &&
-    totals.version === list.version
-      ? mergeCounts(list, totals)
-      : list
+    list === undefined
+      ? undefined
+      : {
+          ...list,
+          archived:
+            preview !== undefined && preview.key === listKey ? preview.cards : list.archived,
+          counts: {
+            ...list.counts,
+            ...(totals.workspace === list.workspace && totals.version === list.version
+              ? totals.counts
+              : {}),
+          },
+          pending: (list.pending ?? []).filter((segment) =>
+            segment === 'archive'
+              ? totals.workspace !== list.workspace ||
+                totals.version !== list.version ||
+                totals.counts.archived === undefined
+              : totals.workspace !== list.workspace ||
+                totals.version !== list.version ||
+                totals.counts.capabilities === undefined,
+          ),
+        }
+  const backgroundFailure = totals.failure?.message ?? previewFailure
+  const retryBackground = (): void => {
+    if (totals.failure !== undefined) {
+      for (const key of [...totalsRequests.current]) {
+        if (key.endsWith(`\u0000${totals.failure.segment}`)) totalsRequests.current.delete(key)
+      }
+      setTotals((previous) => ({ ...previous, failure: undefined }))
+    }
+    if (previewFailure !== undefined) {
+      if (listKey !== undefined) previewRequests.current.delete(listKey)
+      setPreviewFailure(undefined)
+    }
+  }
   const mergedState: ReadState<ChangeListResponse> =
     changes.state.phase === 'ready'
       ? { phase: 'ready', value: mergedList ?? changes.state.value }
@@ -1284,8 +1381,11 @@ export function RootBody(props: RootBodyProps): ReactNode {
   const confirmedWorkspace = useRef<string | undefined>(undefined)
   useEffect(() => {
     const dropSegments = (): void => {
-      setTotals(undefined)
-      totalsKey.current = undefined
+      setTotals({ counts: {} })
+      setPreview(undefined)
+      setPreviewFailure(undefined)
+      totalsRequests.current.clear()
+      previewRequests.current.clear()
       started.current = { specs: false, archive: false }
       if (archive.state.phase !== 'error') archive.reset()
       if (capabilities.state.phase !== 'error') capabilities.reset()
@@ -1330,7 +1430,11 @@ export function RootBody(props: RootBodyProps): ReactNode {
         // Clear busy so the next card's action is not blocked; the fresh
         // re-reads move the row into Archive and refresh every total.
         setArchiveState({ busy: false })
-        totalsKey.current = undefined
+        setTotals({ counts: {} })
+        setPreview(undefined)
+        setPreviewFailure(undefined)
+        totalsRequests.current.clear()
+        previewRequests.current.clear()
         changes.reload(true)
         archive.reload(true)
         if (started.current.specs) capabilities.reload(true)
@@ -1380,6 +1484,8 @@ export function RootBody(props: RootBodyProps): ReactNode {
           archive: archive.failure,
           specs: capabilities.failure,
         }}
+        backgroundError={backgroundFailure}
+        onRetryBackground={retryBackground}
         specQuery={specQuery}
         archiveQuery={archiveQuery}
         t={t}
@@ -1673,6 +1779,9 @@ export interface RootViewProps {
   readonly refreshing?: boolean
   /** Retained content with a failed background read; each view shows its cause. */
   readonly failures?: Readonly<Partial<Record<RootSegment, string | undefined>>>
+  /** A failed after-paint totals or archive-preview read; the rows stay. */
+  readonly backgroundError?: string
+  onRetryBackground?(): void
   readonly specQuery: string
   readonly archiveQuery: string
   readonly specOrder: SpecOrder
@@ -1804,6 +1913,13 @@ export function RootView(props: RootViewProps): ReactNode {
         label={t('segment.label')}
         className="dsh-openspec-segments"
       />
+      {props.backgroundError === undefined
+        ? null
+        : errorState({
+            message: props.backgroundError,
+            t,
+            onRetry: props.onRetryBackground ?? props.onRetry,
+          })}
       <div className="dsh-openspec-scroll">{body}</div>
     </div>
   )

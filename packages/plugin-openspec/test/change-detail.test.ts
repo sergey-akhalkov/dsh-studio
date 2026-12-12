@@ -2062,7 +2062,10 @@ describe('openspec read routes', () => {
 
     const lost = await harness.request(CHANGES_ROUTE, '?session=s2')
     expect(lost.status).toBe(400)
-    await expect(lost.json()).resolves.toEqual({ error: 'The session is not live in this host.' })
+    await expect(lost.json()).resolves.toEqual({
+      error: 'The session is not live in this host.',
+      code: 'session',
+    })
     expect(spawnedCommands()).toHaveLength(2)
 
     const missingRoot = workspace(false)
@@ -2812,11 +2815,15 @@ describe('openspec read routes', () => {
     for (const path of [CHANGES_ROUTE, CHANGE_DETAIL_ROUTE, SPECS_ROUTE]) {
       const missing = await harness.request(path, '')
       expect(missing.status).toBe(400)
-      await expect(missing.json()).resolves.toEqual({ error: 'A session id is required.' })
+      await expect(missing.json()).resolves.toEqual({
+        error: 'A session id is required.',
+        code: 'session',
+      })
       const unknown = await harness.request(path, '?session=missing')
       expect(unknown.status).toBe(400)
       await expect(unknown.json()).resolves.toEqual({
         error: 'The session is not live in this host.',
+        code: 'session',
       })
     }
     expect(spawnMock).not.toHaveBeenCalled()
