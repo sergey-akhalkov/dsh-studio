@@ -6,37 +6,43 @@
       reference, README row) and verify `pnpm gen` regenerates the fragment and `pnpm build` emits
       `lib/`.
 - [ ] 1.2 Implement the repository configuration reader (change and lane caps, approval command,
-      quiet interval, release settings) with machine-local overrides; verify tests cover precedence,
-      defaults, and an invalid value naming its key.
+      quiet interval, release settings, dedicated worktree path) with machine-local overrides; verify
+      tests cover precedence, defaults, and an invalid value naming its key.
 - [ ] 1.3 Add the bundle dependency, the `disabled: true` row, and the skill registration to
       `packages/setup`, then verify `pnpm gen`, `pnpm gen:check`, and `pnpm validate:repo` pass.
 
-## 2. Batch board and claims — `packages/plugin-autobatch/src/host/board.ts`, `packages/plugin-autobatch/src/host/claims.ts`
+## 2. Board, claims, and selection — `packages/plugin-autobatch/src/host/board.ts`, `packages/plugin-autobatch/src/host/claims.ts`, `packages/plugin-autobatch/src/host/select.ts`
 
 - [ ] 2.1 Implement the durable board under `.dsh/autobatch/` (leases, comment watermarks, batch
-      journal) with atomic writes; verify tests cover claim, heartbeat, expiry, and recovery from a
-      partial file.
-- [ ] 2.2 Implement the git claim ref `automation/claim/<change>` as a non-forced push, released on
-      success and on a caught failure; verify a second claim fails, a finished claim deletes its ref,
-      and an expired claim with no open pull request is reclaimed, all against a temporary
-      repository.
-- [ ] 2.3 Implement the selection step over `openspec list --json` (artifact completeness, strict
-      validation, intake or adoption receipt, claim and lease checks, priority order); verify
-      fixture-based tests skip an incomplete plan, a plan without an intake receipt, a claimed change,
-      and a change with no unchecked task.
+      journal, last released version and merges since it) with atomic writes; verify tests cover
+      claim, heartbeat, expiry, recovery from a partial file, and the released-set fields.
+- [ ] 2.2 Implement the claim through the GitHub refs API (`POST /repos/{owner}/{repo}/git/refs`),
+      kept until the pull request merges or closes, deleted on failure, and reclaimed only after its
+      lease expired with no open automation PR; verify a same-SHA second claim is refused, a
+      successful merge deletes the ref, and the refs stub covers 422 and the reclaim rule.
+- [ ] 2.3 Implement selection over `openspec list --json`: artifacts, strict validation, authority
+      state, open automation PR, claim and lease; derive packages from the backticked paths in tasks
+      level-2 headings, capabilities from the delta spec directory, and priority from the
+      `.openspec.yaml` creation date; verify fixtures skip a plan without a receipt, a plan with an
+      open PR, a claimed change, and a change with no unchecked task, and order two changes by date.
+- [ ] 2.4 Read intake, adoption, and integration states through the `workflows` model tool and the
+      committed records, and keep the plugin parsing only; verify a missing receipt blocks selection,
+      an unverifiable record is refused, and no HMAC verification is implemented in the plugin.
 
-## 3. Implementation tick — `packages/plugin-autobatch/src/host/tick.ts`, `packages/plugin-autobatch/src/host/lanes.ts`
+## 3. Implementation tick — `packages/plugin-autobatch/src/host/tick.ts`, `packages/plugin-autobatch/src/host/lanes.ts`, `packages/plugin-autobatch/assets/`
 
-- [ ] 3.1 Implement batch composition (caps, shared-package and shared-capability exclusion) and
-      verify two overlapping candidates land in different batches.
-- [ ] 3.2 Implement lane dispatch with one tagged worker and one worktree per lane, then integration
-      into `automation/<change>`; verify a fixture run produces one branch per change and no worker
-      writes outside its lane.
-- [ ] 3.3 Record the review orchestration in the skill: the session calls the `workflows` model tool
-      `start` per due unit and waits for `PASS`, and the Host module exposes only board, selection,
-      parsing, and polling helpers with no start route; verify the skill text names the exact call and
-      the Host exports contain no review start.
-- [ ] 3.4 Open the pull request with `gh pr create` (automation label, body with tasks and review
+- [ ] 3.1 Implement batch composition with the configured caps and the shared-package and
+      shared-capability exclusion; verify two realistic fixture changes that both touch one package
+      land in different batches.
+- [ ] 3.2 Prepare lane roots and validate owned paths in the Host; the tick session dispatches one
+      tagged worker per lane and integrates into `automation/<change>`; verify the skill names the
+      dispatch, the Host exports no worker start, and a fixture run produces one branch per change.
+- [ ] 3.3 Record the whole orchestration in the `autobatch` skill (model tools, shell commands,
+      worker dispatch, no Host start routes); verify the skill text names the exact calls and the
+      module exports contain no review, archive, or worker start.
+- [ ] 3.4 Implement the clean-checkout precondition and the dedicated worktree path; verify a dirty
+      checkout stops before any branch switch with the named remedy.
+- [ ] 3.5 Open the pull request with `gh pr create` (automation label, body with tasks and review
       records) and verify the argument shape against a stubbed `gh`.
 
 ## 4. Approval, archive, and merge — `packages/plugin-autobatch/src/host/approval.ts`, `packages/plugin-autobatch/src/host/review-gate.ts`, `packages/plugin-autobatch/src/host/archive.ts`
@@ -44,11 +50,12 @@
 - [ ] 4.1 Implement `/approve` parsing across issue comments, review bodies, and inline comments with
       the owner check and the comment watermark; verify tests cover the exact line, case variants, a
       foreign author, and a replay.
-- [ ] 4.2 Implement the review-gate helper that reports the current integration-review state on the
-      branch and refuses the archive without a fresh `PASS`; verify a remark-then-approve fixture
-      re-runs the review and a stale `PASS` blocks the archive commit.
-- [ ] 4.3 Implement the archive step (`openspec archive`, one commit, push) and verify the branch
-      gains exactly one commit and the change directory moves under `changes/archive/`.
+- [ ] 4.2 Read the integration-review state through the `workflows` tool and require a fresh `PASS`
+      on the final branch state; verify a stale `PASS` blocks the archive and a remark-then-approve
+      fixture re-runs the review.
+- [ ] 4.3 Run `openspec archive` from the tick session's shell so the pre-execute gate applies, then
+      push exactly one commit; verify a refused gate pushes nothing and a green gate moves the change
+      under `changes/archive/` in one commit.
 - [ ] 4.4 Implement the check wait and the merge (`gh pr checks`, `gh pr merge --merge`) and verify a
       red check refuses the merge while a green one merges.
 - [ ] 4.5 Implement the unarchive path for a remark that arrives after the archive commit; verify the
@@ -58,7 +65,8 @@
 ## 5. Monitor and escalation — `packages/plugin-autobatch/src/host/monitor.ts`, `packages/plugin-autobatch/src/host/escalation.ts`
 
 - [ ] 5.1 Poll open automation pull requests (new comments, mergeability, checks, last activity) and
-      verify fixture states classify as remark, conflict, failure, or stall.
+      renew the claim lease while a pull request is open; verify fixture states classify as remark,
+      conflict, failure, or stall, and an open PR is never re-selected.
 - [ ] 5.2 Implement the rebase and regenerate step for a conflicted pull request; verify a temporary
       repository conflict resolves, the branch is force-pushed with a lease, and the affected task
       reviews plus the integration review are marked due again after the update.
@@ -67,18 +75,23 @@
 
 ## 6. Release pull request — `packages/plugin-autobatch/src/host/release.ts`
 
-- [ ] 6.1 Implement the quiet-interval release step (`pnpm release:prepare`, one bump commit, one
-      pull request) and verify a temporary repository changes the version and the regenerated setup
-      tree in one commit.
-- [ ] 6.2 Verify the release pull request never merges itself and that a change pull request never
+- [ ] 6.1 Implement the released-set state and the open-release guard: open a release pull request
+      only when at least one change pull request merged since the last released version and none is
+      open; verify a second quiet interval and a quiet repository both open nothing.
+- [ ] 6.2 Implement the bump rule (patch for fixes and documentation, minor for a new capability, no
+      automatic major) and run `pnpm release:prepare --version <computed>`; verify the version and the
+      regenerated setup tree change in one commit, and a major batch opens no pull request.
+- [ ] 6.3 Verify the release pull request never merges itself and that a change pull request never
       contains a version change; document the boundary in `packages/plugin-autobatch/README.md`.
 
 ## 7. Skill, bootstrap command, and documentation — `packages/plugin-autobatch/assets/`, `docs/autobatch.md`, `docs/plugins.md`
 
 - [ ] 7.1 Write the `autobatch` skill (tick protocol, one PR per change, `/approve`, monitor,
-      escalation, release boundary) and verify the skill loads and names the exact commands.
-- [ ] 7.2 Add the bootstrap command that prints the `schedule_create` call; verify the printed call
-      names the checkout directory, the preset, and the tick prompt.
+      escalation, clean checkout, shell archive, release boundary) and verify the skill loads and
+      names the exact commands and tool calls.
+- [ ] 7.2 Add the bootstrap command that prints one Harness task whose prompt names the checkout and
+      the tick prompt, and states that the preset is inherited from the creating session; verify the
+      printed prompt.
 - [ ] 7.3 Document activation, configuration, and rollback in `docs/autobatch.md`, add the
       `docs/plugins.md` row, and verify `pnpm exec biome check --write` on the touched files.
 

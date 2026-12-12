@@ -21,8 +21,9 @@ request the owner can approve or annotate without starting a session.
   merge.
 - A monitor pass inspects every open automation pull request for new remarks, conflicts, failed
   checks, and inactivity, and escalates an unresolved condition to the owner.
-- A separate release pull request bumps the one shared version after a quiet interval, so a merged
-  batch releases once and merging the release PR is the publication.
+- A separate release pull request bumps the one shared version after a quiet interval, only when
+  changes merged since the last release, so a merged batch releases once and merging the release PR
+  is the publication.
 - The bundle is portable: a repository config file with machine-local overrides, and the setup
   installs the row disabled and creates no timer or scheduled task.
 

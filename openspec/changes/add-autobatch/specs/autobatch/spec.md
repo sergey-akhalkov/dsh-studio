@@ -11,13 +11,14 @@ implements and monitors, and the owner keeps the approval and the release merge.
 ### Requirement: Eligible change selection
 
 The dispatcher SHALL select a change only when its plan artifacts are complete, its tasks include
-unchecked work, strict validation passes, it holds an authenticated intake or adoption receipt, and
-no live claim or lease covers it. It SHALL report the reason for every skipped change.
+unchecked work, strict validation passes, it holds an authenticated intake or adoption receipt, no
+open automation pull request covers it, and no live claim or lease covers it. It SHALL report the
+reason for every skipped change.
 
 #### Scenario: A complete plan becomes a candidate
 
 - **WHEN** a change has its proposal, design, delta spec, and tasks, has unchecked tasks, passes
-  `openspec validate --strict`, holds an intake receipt, and has no claim
+  `openspec validate --strict`, holds an intake receipt, and has no claim or open pull request
 - **THEN** the change becomes a batch candidate
 
 #### Scenario: A complete plan without intake evidence is skipped
@@ -25,10 +26,10 @@ no live claim or lease covers it. It SHALL report the reason for every skipped c
 - **WHEN** a complete plan holds no authenticated intake or adoption receipt
 - **THEN** the dispatcher skips it and names adoption as the remedy
 
-#### Scenario: An incomplete plan is skipped
+#### Scenario: An open pull request blocks selection
 
-- **WHEN** a change lacks an artifact or fails strict validation
-- **THEN** the dispatcher skips it and reports that reason
+- **WHEN** an open automation pull request covers a change
+- **THEN** the dispatcher skips it and names that pull request
 
 #### Scenario: A claimed change is skipped
 
@@ -37,8 +38,10 @@ no live claim or lease covers it. It SHALL report the reason for every skipped c
 
 ### Requirement: Batch composition
 
-The dispatcher SHALL cap one batch at the configured number of changes and lanes, and SHALL NOT place
-two changes that share a package or a capability in the same batch.
+The dispatcher SHALL cap one batch at the configured change and lane limits and SHALL NOT place two
+changes that share a package or a capability in the same batch. A change's packages are the
+backticked paths in its tasks level-2 headings and its capability is its delta spec directory;
+priority is the creation date in its `.openspec.yaml`, oldest first.
 
 #### Scenario: Shared paths are split
 
@@ -49,6 +52,11 @@ two changes that share a package or a capability in the same batch.
 
 - **WHEN** candidates exceed the configured change or lane cap
 - **THEN** only the highest-priority candidates are taken and the rest wait
+
+#### Scenario: The oldest change goes first
+
+- **WHEN** two eligible changes share no path
+- **THEN** the one with the earlier creation date is taken first
 
 ### Requirement: One pull request per change
 
@@ -95,15 +103,20 @@ process a comment twice.
 
 ### Requirement: Archive commit and merge
 
-Before the archive the dispatcher SHALL start the integration review on the final branch state and
-SHALL require its PASS. On the approval command it SHALL archive the change as one separate commit
-in the same branch, wait for that commit's pull request checks, and merge only when every check
-passes.
+Through the tick session the dispatcher SHALL run `openspec archive` as a shell command so the
+pre-execute archive gate applies, and SHALL start the integration review on the final branch state
+and require its `PASS` first. It SHALL push the archive as one commit, wait for that commit's pull
+request checks, and merge only when every check passes.
 
 #### Scenario: The archive lands as one commit
 
-- **WHEN** the approval command is seen
+- **WHEN** the approval command is seen and the integration review passes
 - **THEN** the dispatcher archives the change and pushes one commit to the same branch
+
+#### Scenario: A refused gate blocks the archive
+
+- **WHEN** the pre-execute archive gate refuses
+- **THEN** no commit is pushed and the refusal reason is reported
 
 #### Scenario: A remark re-runs the integration review
 
@@ -122,19 +135,51 @@ passes.
 
 ### Requirement: Batched release pull request
 
-A change pull request SHALL NOT change the shared version. After the configured quiet interval
-without a merge, the dispatcher SHALL open one release pull request that bumps the shared version and
-regenerates the setup tree.
+A change pull request SHALL NOT change the shared version. After the configured quiet interval the
+dispatcher SHALL open one release pull request only when at least one change pull request merged
+since the last released version and no release pull request is open, bumping the shared version and
+regenerating the setup tree.
 
 #### Scenario: One release pull request per batch
 
-- **WHEN** one or more change pull requests merged and the quiet interval passed without a new merge
+- **WHEN** one or more change pull requests merged since the last release and the quiet interval
+  passed without a new merge
 - **THEN** one release pull request is opened for the merged set
+
+#### Scenario: A released set opens nothing
+
+- **WHEN** the quiet interval passes again after a release and no change pull request merged since it
+- **THEN** no release pull request is opened
+
+#### Scenario: A quiet repository opens nothing
+
+- **WHEN** no change pull request merged since the last release
+- **THEN** no release pull request is opened
 
 #### Scenario: The release merge publishes
 
 - **WHEN** the release pull request merges
 - **THEN** the existing release workflow tags and publishes that version
+
+### Requirement: Release bump rule
+
+The automatic bump SHALL be patch for fixes and documentation and minor for a new capability. A major
+bump SHALL NOT be automatic.
+
+#### Scenario: Fixes bump the patch
+
+- **WHEN** a batch contains only fixes and documentation
+- **THEN** the release pull request bumps the patch version
+
+#### Scenario: A new capability bumps the minor
+
+- **WHEN** a batch adds a capability
+- **THEN** the release pull request bumps the minor version
+
+#### Scenario: A breaking change waits for the owner
+
+- **WHEN** a batch needs a major bump
+- **THEN** the dispatcher opens no release pull request and asks the owner
 
 ### Requirement: Monitor and escalation
 
@@ -175,13 +220,28 @@ GitHub with `gh`.
 
 #### Scenario: A missing prerequisite stops the run
 
-- **WHEN** `gh` or the OpenSpec CLI is unavailable
+- **WHEN** `gh`, the OpenSpec CLI, or the Git remote is unavailable
 - **THEN** the run stops and one line names the remedy
+
+### Requirement: Clean checkout precondition
+
+The dispatcher SHALL start work only in a clean checkout or a dedicated worktree and SHALL stop with
+a named remedy when the checkout holds uncommitted changes or another session's files.
+
+#### Scenario: A dirty checkout stops the tick
+
+- **WHEN** the checkout holds uncommitted changes
+- **THEN** the tick stops before any branch switch and names the dedicated-worktree remedy
+
+#### Scenario: A dedicated worktree proceeds
+
+- **WHEN** the tick runs in its own clean worktree
+- **THEN** it selects and implements changes without touching the owner's checkout
 
 ### Requirement: No scheduled work at install
 
 Installing the bundle SHALL create no timer, scheduled task, or background scan. The bootstrap
-command SHALL print the exact Harness task for the owner to create.
+command SHALL print one Harness task whose prompt names the checkout for the owner to create.
 
 #### Scenario: Installation schedules nothing
 
@@ -191,18 +251,23 @@ command SHALL print the exact Harness task for the owner to create.
 #### Scenario: The bootstrap prints the task
 
 - **WHEN** the owner runs the bootstrap command
-- **THEN** it prints one Harness task with the checkout directory and the tick prompt
+- **THEN** it prints one Harness task whose prompt names the checkout and the tick prompt
 
 ### Requirement: Claim release and reclaim
 
-The dispatcher SHALL release a claim when its work ends or fails, and SHALL reclaim a claim whose
-board lease has expired when no open automation pull request covers it. The manual release is
-`git push origin :refs/heads/automation/claim/<change>`.
+The dispatcher SHALL keep a claim until its pull request merges or closes and SHALL release it on
+failure. It SHALL reclaim a claim whose board lease expired only when no open automation pull request
+covers the change.
 
-#### Scenario: A finished claim is released
+#### Scenario: A merged pull request releases the claim
 
-- **WHEN** the work for a claimed change ends or fails
+- **WHEN** the pull request merges or closes
 - **THEN** the claim ref is deleted
+
+#### Scenario: A failure releases the claim
+
+- **WHEN** the work fails before a pull request exists
+- **THEN** the claim ref is deleted and the change becomes selectable again
 
 #### Scenario: An abandoned claim is reclaimed
 

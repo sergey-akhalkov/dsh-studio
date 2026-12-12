@@ -7,8 +7,11 @@ See `proposal.md` for motivation. Current state the approach depends on:
 - `openspec list --json` is the queue: it reports name, completed and total tasks, status, and the
   repository root. `openspec validate <change> --strict` decides whether a plan is implementable.
 - Reviews and gates belong to the `workflows` engine: a checked task needs a committed
-  `reviews/<taskId>.json` task-review `PASS`, the archive gate refuses `openspec archive` without
-  them, and `reviewAutostart` ships `false`, so a due unit needs an explicit `workflows start`.
+  `reviews/<taskId>.json` task-review `PASS`, the pre-execute archive gate refuses `openspec archive`
+  without them, and `reviewAutostart` ships `false`, so a due unit needs an explicit `workflows start`.
+- The engine exposes the `workflows` model tool and only the `workflowsDefinitions`,
+  `workflowsArchiveGate`, and `workflowsReviewStatus` Host services; receipts are HMAC-signed with a
+  key outside the workspace, and the public review status reports spec and task state only.
 - Adoption of a pre-existing change needs a host-authenticated receipt after the owner answers the
   question UI; a change created through the intake gate needs none.
 - The release is batched: a push without a new version is not a release request, and CI tags and
@@ -23,11 +26,12 @@ See `proposal.md` for motivation. Current state the approach depends on:
 
 Goals: unattended selection and implementation, one review PR per change, owner remarks and an
 explicit `/approve` command, an archive commit before merge, a monitored feedback loop, a batched
-release PR, and portability to other checkouts and other OpenSpec repositories.
+release PR that never loops, and portability to other checkouts and other OpenSpec repositories.
 
 Non-goals: creating OpenSpec changes from issues, installing a release into the desktop profile,
-non-GitHub hosts, non-OpenSpec projects, more than one batch in flight per checkout, and any review
-verdict written by the dispatcher itself.
+non-GitHub hosts, non-OpenSpec projects, more than one batch in flight per checkout, any review
+verdict or gate decision written by the dispatcher itself, and a new Host read service in
+`workflows` (the session uses the existing tool).
 
 ## Decisions
 
@@ -56,58 +60,78 @@ watermark because its own comments use the same account. Alternatives: a label (
 comments are also the remark channel), a bot account (a new credential and repository access, left
 as an owner option).
 
-### D4. Archive is a separate commit before the merge
+### D4. Archive runs through the session's shell, before the merge
 
-The archive gate is local, so the dispatcher archives in the pull request branch after the command,
-pushing one commit, waiting for that commit's checks, and merging only on green. This keeps the
-promise that the PR carries the archived change. Auxiliary decision: the archive commit is the last
-code commit; if remarks arrive before the command the branch is amended without any unarchive, and
-an unarchive is needed only if a remark arrives after the archive commit and before the merge.
-The integration-review record binds the current worktree digest, so every remark or conflict
-resolution that touches the change's files stales it; the dispatcher therefore starts
-`integration-review` on the final branch state and waits for `PASS` immediately before the archive
-commit, and re-runs it with the affected task reviews after every branch update.
+The archive gate is a pre-execute gate over the model's `openspec archive` shell command. A child
+process spawned by a Host module would bypass it, so the tick session runs `openspec archive` itself
+and the Host only prepares the tree and waits. The integration-review record binds the current
+worktree digest, so a remark or rebase stales it: the session starts `integration-review` on the
+final branch state and waits for `PASS` before the archive commit, and re-runs it with the affected
+task reviews after every branch update. The archive commit is the last code commit; a remark that
+arrives between the archive commit and the merge takes the unarchive path.
 Alternative: archive on `main` after the merge (rejected: the PR would not carry the archive and the
 merge would not be the last step).
 
-### D5. The release stays a separate pull request
+### D5. The release is a separate PR with a released-set state and a bump rule
 
 A version bump inside a change PR would release on every merge and would make concurrent PRs collide
-on the version files. One release PR after a quiet interval bumps the one shared version, regenerates
-the setup tree, and its merge is the publication. Alternative: bump per change PR (rejected: one
-release per change, conflicting version files).
+on the version files. The board stores the last released version and the merges since it; the
+dispatcher opens a release PR only when at least one change PR merged since that version and no
+release PR is open, after the quiet interval. The bump follows the batch: patch for fixes and
+documentation, minor for a new capability; a major bump is never automatic and asks the owner. The
+release uses `pnpm release:prepare --version <computed>` because the script refuses to run without a
+version. Alternative: bump per change PR (rejected: one release per change, conflicting files), a
+bare interval (rejected: a quiet repository would release forever).
 
-### D6. Durable state on disk, claims in Git
+### D6. Claims are atomic GitHub refs, released by lifecycle, not by a lease alone
 
-The board under `.dsh/autobatch/` holds leases, watermarks, and the batch journal; it is machine-local
-and git-ignored. Cross-machine ownership uses a pushed ref `automation/claim/<change>`: a non-forced
-push is a compare-and-swap, and a rejected push means the change is taken. A claim is released when
-its work ends or fails, and a claim whose board lease has expired is reclaimed when no open
-automation pull request covers the change; `git push origin :refs/heads/automation/claim/<change>`
-is the manual remedy. The `coordinator` tool is Host-local and advisory, so it cannot arbitrate
-between machines. Alternatives: a committed board (rejected: machine data in the repository), the
-coordinator lease table (rejected: one Host only).
+Cross-machine ownership uses a claim ref created with the GitHub refs API
+(`POST /repos/{owner}/{repo}/git/refs`), which returns 422 when the ref exists: an atomic
+compare-and-set across machines. A plain push of the same object exits successfully, so it cannot
+arbitrate. The claim lives until its pull request merges or closes and is deleted on failure; an
+abandoned claim is reclaimed only after its board lease expired and no open automation PR covers the
+change. The manual remedy is `git push origin :refs/heads/automation/claim/<change>`. The board is
+machine-local; the ref is the cross-machine truth. Alternatives: a committed board (rejected:
+machine data in the repository), the coordinator lease table (rejected: one Host only), a non-forced
+push (rejected: not atomic for an identical object).
 
 ### D7. The setup ships the row disabled and creates no schedule
 
-The bundle mounts its row `disabled: true`, and the bootstrap command prints the exact
-`schedule_create` call for the owner. This follows the shipped `session-retro` precedent and keeps
-installation side-effect free. Alternative: the plugin registers a timer (rejected: it contradicts
-the owner's rule that nothing in the setup schedules work and hides the cost from the owner).
+The bundle mounts its row `disabled: true`, and the bootstrap command prints one Harness task whose
+prompt names the checkout. The task is created from a session in that checkout, so the working
+directory and the preset are captured by the existing target semantics; the tool has no field for
+either, so the prompt carries the checkout and the design states the preset is inherited. This
+follows the shipped `session-retro` precedent. Alternative: the plugin registers a timer (rejected:
+it contradicts the owner's rule that nothing in the setup schedules work and hides the cost).
 
-### D8. Reviews are started explicitly, and one tick shape does the orchestration
+### D8. One tick shape: the session orchestrates, the Host only prepares and polls
 
-One tick shape: a fresh agent session (D1) performs the orchestration, and the Host tool only
-provides the durable board, selection, parsing, and polling helpers. The session calls the `workflows`
-model tool (`start` per due unit) and waits for `PASS`; the engine exposes no Host start route, so the
-plugin adds none. The session never flips `reviewAutostart`, never writes a verdict, and never reviews
-its own work; `workflows` owns every verdict.
+A fresh agent session performs every orchestration step: it calls the `workflows` model tool, runs
+shell commands (including `openspec archive`), and dispatches one tagged worker per lane. The Host
+tool provides the durable board, selection, parsing, and polling helpers and starts no review, no
+archive, and no worker; the engine has no Host start route for reviews, so the plugin adds none.
+This keeps every gate in the model path where the engine enforces it.
 
 ### D9. The dispatcher is a plugin, not a repository script
 
 A script committed in this repository would not exist in other projects, which the owner requires.
 The bundle ships the Host tool, the skill, and the command, so any checkout that installs the setup
 gets the protocol; the repository configuration only names commands and limits.
+
+### D10. Authority and evidence come from the engine's tool, never from a re-implemented check
+
+Authenticated receipts and the integration-review state are not exposed by the public Host services,
+and re-implementing the HMAC boundary in the plugin would duplicate a security boundary. The tick
+session reads intake, adoption, and integration state through the `workflows` tool and the committed
+records, and the plugin parses only files it is handed; it never decides review authority.
+Alternative: add a read service to `workflows` (deferred: it changes another plugin and its gate
+model, out of this change's scope).
+
+### D11. Clean checkout or a dedicated worktree
+
+The repository allows concurrent sessions, and a tick that switches branches or commits in the
+owner's checkout would stage another session's files. The tick therefore refuses a dirty checkout and
+runs in its own clean worktree when the checkout is busy, naming that remedy.
 
 ## Risks / Trade-offs
 
@@ -117,16 +141,16 @@ gets the protocol; the repository configuration only names commands and limits.
   comment-id watermark, never an author-only check.
 - [A merge could land with red checks because `main` is unprotected] → the dispatcher merges only
   after `gh pr checks` for the archive commit pass, and it never force-merges.
-- [Every PR and every archive commit runs the full CI gate] → the dispatcher waits instead of
-  merging early; the batch cap bounds the number of open PRs.
-- [Open PRs collide on the generated setup tree] → batch selection keeps shared paths apart; the
-  monitor rebases and regenerates a conflicted PR.
-- [Remarks after the archive commit need an unarchive] → the archive commit is the last step before
-  the merge; the unarchive path restores the change and re-runs the affected task reviews.
+- [The release interval could loop] → the released-set state and the open-release-PR guard.
 - [A branch update stales the integration-review PASS] → the integration review runs on the final
-  branch state immediately before the archive commit and after every remark or rebase.
-- [A crashed tick leaves a claim ref behind] → the claim is released on success and on a caught
-  failure; an abandoned claim is reclaimed after its lease expires when no open PR covers it.
+  branch state before the archive commit and after every remark or rebase.
+- [A Host-side archive would bypass the gate] → the tick session runs `openspec archive` as a shell
+  command and the Host only prepares and waits.
+- [A same-object claim push is not a lock] → the GitHub refs API returns 422 on an existing ref.
+- [A released claim could re-select a change with an open PR] → selection requires no open automation
+  PR, and the claim lives until merge or close.
+- [A dirty checkout would stage another session's files] → the clean-checkout precondition and the
+  dedicated worktree.
 - [Pre-existing changes need an adoption answer] → the tick selects only intake-created changes; a
   pre-existing change waits for one owner adoption.
 - [Escalation has no push channel] → the monitor posts the report to the pull request and the tick
@@ -135,24 +159,24 @@ gets the protocol; the repository configuration only names commands and limits.
 ## Risk posture
 
 The change touches review gates, persisted review state, credentials, and an external boundary. It
-writes no verdict: the review engine decides, and the dispatcher only starts reviews and waits. It
-adds no credential: it reuses the owner's authenticated `gh`. Its write scope is limited to
-`automation/` branches, automation-labelled pull requests, and the ignored `.dsh/autobatch/` board.
-Merging requires the owner's exact command and green checks, so a bad batch cannot reach `main` from
-the dispatcher alone. Claims and leases are disposable: a claim is released when its work ends or
-fails, and an abandoned claim is reclaimed once its lease expires, so a crash leaves no authority
-behind; the owner stops the process by disabling the row or deleting the Harness task.
+writes no verdict: the review engine decides, the session starts reviews, and the archive runs through
+the engine's own pre-execute gate. It adds no credential: it reuses the owner's authenticated `gh`.
+Its write scope is limited to `automation/` branches, automation-labelled pull requests, claim refs,
+and the ignored `.dsh/autobatch/` board. Merging requires the owner's exact command and green checks,
+so a bad batch cannot reach `main` from the dispatcher alone. Claims are disposable: released on
+success or failure and reclaimed once a lease expires, so a crash leaves no authority behind; the
+owner stops the process by disabling the row or deleting the Harness task.
 
 ## Migration Plan
 
 Installation adds one bundle dependency and one disabled row; no existing profile value changes.
-Activation is deliberate: enable the row, run the bootstrap command, create the Harness task. Rollback
-is disabling the row and deleting the task; open branches and claim refs are deleted, and no main
-branch or published version is touched. The release procedure is unchanged.
+Activation is deliberate: enable the row, run the bootstrap command from the target checkout, create
+the Harness task. Rollback is disabling the row and deleting the task; open branches and claim refs
+are deleted, and no main branch or published version is touched. The release procedure is unchanged.
 
 ## Open Questions
 
-- The default quiet interval may need tuning after the first batches; it is a configuration value and
-  changes no requirement.
+- The quiet interval and the batch caps may need tuning after the first batches; they are
+  configuration values and change no requirement.
 - Whether the monitor runs as a second Harness task or as a second phase of one tick is an operational
   choice; the protocol and requirements are identical.
