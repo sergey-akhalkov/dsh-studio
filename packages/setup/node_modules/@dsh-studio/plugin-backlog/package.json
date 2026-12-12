@@ -27,7 +27,11 @@
     "lib/*.d.ts",
     "cordis.patch.yml",
     "cordis.fragment.yml",
-    "assets/backlog/SKILL.md"
+    "assets/backlog/SKILL.md",
+    "assets/backlog-proposal/SKILL.md",
+    "assets/backlog-exploratory/SKILL.md",
+    "assets/backlog-refactoring/SKILL.md",
+    "assets/backlog-retro/SKILL.md"
   ],
   "engines": {
     "dsh": ">=0.2.2-rc.2 <0.3.0"

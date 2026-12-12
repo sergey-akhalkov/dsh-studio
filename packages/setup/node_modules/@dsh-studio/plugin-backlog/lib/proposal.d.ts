@@ -1,0 +1,128 @@
+import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools';
+import type { CommandRunner } from './command.js';
+import { type BacklogConfig } from './config.js';
+import { type IdentityRecord } from './state.js';
+/**
+ * The proposal job: approved-only issue selection, change artifact creation on
+ * a proposal branch, and the app-authored plan pull request. Every selection
+ * exclusion, the per-run cap, and the `Fixes`/`Refs` split live here so two
+ * runs can never disagree about what the automation is allowed to propose.
+ */
+/**
+ * shortcut: the proposal target branch is `main`; make it a registry key when a
+ * repository needs another base branch.
+ */
+export declare const TARGET_BRANCH = "main";
+/** One GitHub issue as the selection reads it. */
+export interface ProposalIssue {
+    readonly number: number;
+    readonly title: string;
+    readonly labels: readonly string[];
+}
+/** Why one approved (or waiting) issue produced no candidate. */
+export type ProposalSkipReason = 'approval' | 'live proposal' | 'active change' | 'archived unreleased' | 'cap';
+export interface ProposalCandidate {
+    readonly issue: number;
+    readonly title: string;
+}
+export interface ProposalSkipped {
+    readonly issue: number;
+    readonly title: string;
+    readonly reason: ProposalSkipReason;
+    readonly detail?: string;
+}
+export interface ProposalSelection {
+    readonly targetBranch: string;
+    readonly candidates: readonly ProposalCandidate[];
+    readonly skipped: readonly ProposalSkipped[];
+}
+export interface SelectionInput {
+    readonly root: string;
+    readonly config: BacklogConfig;
+    readonly gh: CommandRunner;
+    readonly git: CommandRunner;
+    readonly token: string;
+    readonly signal?: AbortSignal;
+}
+export interface TargetChanges {
+    readonly active: ReadonlyMap<number, string>;
+    readonly archived: ReadonlyMap<number, string>;
+}
+/**
+ * Read the change directories on the fetched target branch and the issues their
+ * active and archived `Fixes #<n>` lines name. The remote tree is the authority,
+ * so a local branch behind the remote cannot hide an owner.
+ */
+export declare function readTargetChanges(git: CommandRunner, root: string, targetBranch?: string, signal?: AbortSignal): Promise<TargetChanges>;
+/**
+ * Select the approved issues one proposal run may propose. Every approved issue
+ * that produces no candidate is reported with the exclusion that stopped it.
+ */
+export declare function selectProposalCandidates(input: SelectionInput): Promise<ProposalSelection>;
+/** The proposal branch of one change. */
+export declare function proposalBranch(name: string): string;
+export interface PrepareInput {
+    readonly root: string;
+    readonly name: string;
+    readonly git: CommandRunner;
+    readonly runId: string;
+    readonly now?: number;
+    readonly signal?: AbortSignal;
+}
+export interface PreparedChange {
+    readonly change: string;
+    readonly branch: string;
+    readonly created: string;
+}
+/**
+ * Create the proposal branch from the fetched target branch and write the plan's
+ * created date. The skill holds the checkout lock for the run, so a branch
+ * switch cannot land in the middle of another session's HEAD work.
+ */
+export declare function prepareChange(input: PrepareInput): Promise<PreparedChange>;
+/** The optional review-status service the workflows engine provides. */
+export interface ReviewStatusApi {
+    summaries(workspace: string, changes: readonly string[]): Promise<Readonly<Record<string, unknown>>>;
+}
+export interface OpenProposalInput {
+    readonly root: string;
+    readonly config: BacklogConfig;
+    readonly name: string;
+    readonly issues: readonly number[];
+    readonly title: string;
+    readonly body?: string;
+    readonly gh: CommandRunner;
+    readonly git: CommandRunner;
+    readonly openspec: CommandRunner;
+    readonly token: string;
+    readonly reviews?: ReviewStatusApi;
+    readonly identity?: IdentityRecord;
+    readonly signal?: AbortSignal;
+}
+export interface OpenedProposal {
+    readonly number: number;
+    readonly url: string;
+    readonly branch: string;
+    readonly head: string;
+}
+/** The `git push` environment the app installation token travels in, never an argument. */
+export declare function pushEnvironment(token: string, base?: NodeJS.ProcessEnv): NodeJS.ProcessEnv;
+/**
+ * Verify the committed plan, run the strict OpenSpec validation and the current
+ * whole-spec `PASS` gate, then push the branch and open the one app-authored
+ * `Refs`-only pull request for this change.
+ */
+export declare function openProposal(input: OpenProposalInput): Promise<OpenedProposal>;
+export interface ProposalToolDeps {
+    readonly resolveRoot: (exec: ToolRunContext) => string;
+    readonly gh: CommandRunner;
+    readonly git: CommandRunner;
+    readonly openspec: CommandRunner;
+    readonly token: (root: string, signal?: AbortSignal) => Promise<string>;
+    readonly reviews: () => ReviewStatusApi | undefined;
+    /** Registry reader used by the tool; tests replace it. */
+    readonly readConfig?: (root: string) => BacklogConfig;
+    readonly now?: () => number;
+}
+/** The proposal job tool: select, prepare, and open. */
+export declare function buildProposalTool(deps: ProposalToolDeps): ToolDefinition;

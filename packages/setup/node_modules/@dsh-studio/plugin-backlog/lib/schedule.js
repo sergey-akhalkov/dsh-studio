@@ -38,17 +38,26 @@ function markerOf(task) {
         return undefined;
     }
 }
-/** The job prompt: the skill, its registry entry, its owner marker, and the shared boundaries. */
-export function jobPrompt(job, checkoutPath, registry) {
+/**
+ * The job prompt: the skill, its registry entry, its owner marker, and the shared
+ * boundaries. The retro job also names the owner main checkout, because its
+ * evidence and publisher progress stay there while the job runs in the
+ * automation checkout.
+ */
+export function jobPrompt(job, checkoutPath, registry, options = {}) {
     const kindNote = job.kind === 'monitor'
         ? 'Process every open automation pull request through the monitor protocol.'
         : `Run its discovery or implementation protocol for kind "${job.kind}" and stop at the owner gate.`;
-    return [
+    const lines = [
         `Run the "${job.skill}" skill in this checkout for the backlog job "${job.id}".`,
         kindNote,
         `Task marker: ${backlogTaskMarker(job.id, checkoutPath, registry)}.`,
         'Read the registry from .dsh/backlog.json, mint the app token for each write, acquire the checkout lock through backlog_lock before any HEAD or index work, and never write to another checkout.',
-    ].join(' ');
+    ];
+    if (job.id === 'retro' && options.mainRoot !== undefined) {
+        lines.push(`Evidence root and publisher progress: ${options.mainRoot}. Read the owner's sessions there and pass that path as "root" to session_retro_evidence and session_retro_publish.`);
+    }
+    return lines.join(' ');
 }
 const PAGE_SIZE = 100;
 const MAX_PAGES = 20;
@@ -105,7 +114,7 @@ export async function applyBacklogTasks(input) {
     };
     for (const job of enabledJobs.values()) {
         const title = backlogTaskTitle(job.id);
-        const prompt = jobPrompt(job, input.checkoutPath, registry);
+        const prompt = jobPrompt(job, input.checkoutPath, registry, { mainRoot: input.registryRoot });
         const owned = existing.filter((task) => owns(task, job.id));
         const task = owned.find((entry) => entry.id === binding?.jobs[job.id]) ?? owned[0];
         let taskId;

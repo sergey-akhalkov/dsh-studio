@@ -259,6 +259,10 @@ export async function readLease(root, job, now = Date.now()) {
 export function checkoutLockFile(root) {
     return join(stateDirectory(root), 'checkout.lock');
 }
+/** The current checkout lock record, when one exists; a corrupt record reads as absent. */
+export function readCheckoutLock(root) {
+    return readEphemeral(checkoutLockFile(root));
+}
 const defaultSleep = (ms) => new Promise((resolve) => {
     setTimeout(resolve, ms);
 });
