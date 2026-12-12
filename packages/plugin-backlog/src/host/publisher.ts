@@ -50,9 +50,11 @@ const SECRET_PATTERNS = [
 ]
 
 const MACHINE_PATH_PATTERNS = [
-  // A drive-letter absolute path with either separator; `=` is a diagnostic
-  // boundary too, because a tool prints an absolute path after `cwd=`.
-  /(?:^|[\s`([{"'=>])[A-Za-z]:[\\/]/u,
+  // A drive-letter absolute path with either separator. Any non-word character
+  // is a boundary: a diagnostic prints the path after `cwd=`, `cwd:` or
+  // `/out:`, while a URL scheme stays excluded because its letter follows a
+  // word character (`https:/` never matches on `s`).
+  /(?:^|[^A-Za-z0-9+.-])[A-Za-z]:[\\/]/u,
   /\\\\[A-Za-z0-9._-]+\\[A-Za-z0-9$._-]+/u,
   /(?:^|[\s`([{"'=>])~[\\/]/u,
   /\/Users\/[A-Za-z0-9._-]+\//u,
@@ -515,6 +517,15 @@ export async function publishDraft(input: PublishInput): Promise<PublishResult> 
   const occurrence = input.occurrence?.trim() || input.runId?.trim() || 'manual'
   const labels = labelsForJob(input.config, job.id, input.labels ?? [])
   assertNoApprovalLabel(labels, input.config.labels.approval)
+  const primaryLabel = labels[0]
+  if (primaryLabel === undefined) {
+    // An unlabelled issue sits outside the public record scope design.md sets,
+    // so a repeat could adopt what an earlier run published; stop before any
+    // read, write, or record with the configuration as the remedy.
+    throw new Error(
+      `backlog publish: no label remains for job "${job.id}" after the owner's approval label "${input.config.labels.approval}" is excluded; configure a job or automation label other than the approval label; nothing was sent`,
+    )
+  }
   // The calling tool can lower the cap but never raise the registry's cap.
   const cap = Math.max(1, Math.min(input.cap ?? job.cap, job.cap))
   const runId = input.runId?.trim() || occurrence
@@ -522,14 +533,13 @@ export async function publishDraft(input: PublishInput): Promise<PublishResult> 
 
   await ensureStateDirectory(input.root)
   const record = recordOf(await readPublication(input.root, job.id))
-  const primaryLabel = labels[0] ?? input.config.labels.automation
   let canonical = await storedIssueOf(input, record, job.id, fingerprint, identity)
   if (canonical !== undefined) {
     // A canonical issue that lost the configured label left the public record
     // scope design.md sets; stop with a private diagnostic instead of reopening
     // an unlabeled issue or creating a duplicate.
     const seen = labelNames(canonical.labels)
-    if (labels.length > 0 && !seen.includes(primaryLabel)) {
+    if (!seen.includes(primaryLabel)) {
       throw new Error(
         `backlog publish: the canonical issue #${String(numberOf(canonical))} no longer carries the label "${primaryLabel}"; re-add the label or remove the saved publication record, nothing was sent`,
       )

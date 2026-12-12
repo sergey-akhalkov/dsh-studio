@@ -399,6 +399,24 @@ describe('issue publisher', () => {
     expect(sanitizePublicContent('A clean finding with no private material.')).toEqual({ ok: true })
   })
 
+  it('refuses a drive path after any diagnostic boundary through the public tool', async () => {
+    const { root, github, config } = await setup()
+    const tool = publishTool(root, github, config)
+    // The reviewer's probes: a diagnostic after `cwd:`, after `/out:`, and the
+    // `=` boundary added last round. Each must name the rule and send nothing.
+    const bodies = [
+      ['cwd:', 'C:', '\\', 'work', '\\', 'project'].join(''),
+      ['/out:', 'C:', '\\', 'work', '\\', 'project', '\\', 'log.txt'].join(''),
+      ['cwd=', 'C:', '\\', 'work', '\\', 'project', '\\', 'log.txt'].join(''),
+    ]
+    for (const body of bodies) {
+      await expect(
+        tool.execute({ job: 'exploratory', title: 'Slow checkout', body }, exec),
+      ).rejects.toMatchObject({ name: 'PublicationRejectedError', rule: 'machine path' })
+      expect(github.calls).toHaveLength(0)
+    }
+  })
+
   it('records a publication read back as the CLI bot identity', async () => {
     const { root, github, config } = await setup()
     const tool = publishTool(root, github, config)
@@ -480,25 +498,31 @@ describe('issue publisher', () => {
       }
     }
     expect(create).toContain('exploratory testing')
-    // The fallback label is checked too: when the configured automation label is
-    // the approval label itself, the create sends no label instead of approving.
+    // The fallback cannot leave the label scope: when the configured automation
+    // label is the owner's approval label, no allowed label remains, so the
+    // first publication and its repeat both refuse before any GitHub call.
     const fallbackConfig = parseBacklogConfig(
       JSON.stringify({ labels: { automation: 'Approved For Work' } }),
       root,
     )
     const fallbackTool = publishTool(root, github, fallbackConfig)
-    const fallback = await fallbackTool.execute(
-      {
-        job: 'retro',
-        title: 'Weekly retrospective',
-        body: 'A finding.',
-      },
-      exec,
-    )
-    expect(fallback).toMatchObject({ action: 'created' })
-    const fallbackCreate = callsOf(github, 'issue', 'create')[1] ?? []
-    expect(fallbackCreate).not.toContain('--label')
-    expect(fallbackCreate.join(' ').toLowerCase()).not.toContain('approved for work')
+    const fallbackCalls = github.calls.length
+    for (const occurrence of ['window-1', 'window-2']) {
+      await expect(
+        fallbackTool.execute(
+          {
+            job: 'retro',
+            title: 'Weekly retrospective',
+            body: 'A finding.',
+            occurrence,
+          },
+          exec,
+        ),
+      ).rejects.toThrow(/no label remains.*nothing was sent/u)
+    }
+    expect(github.calls).toHaveLength(fallbackCalls)
+    expect(callsOf(github, 'issue', 'create')).toHaveLength(1)
+    expect(await readPublication(root, 'retro')).toBeUndefined()
   })
 
   it('never publishes a raw occurrence in a marker', async () => {
