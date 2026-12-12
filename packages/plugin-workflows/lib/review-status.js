@@ -1,15 +1,17 @@
 import { readdir, readFile, realpath, stat } from 'node:fs/promises';
 import { join, relative } from 'node:path';
 import { CHANGE_NAME } from './command-parse.js';
-import { DEFINITION_ID, reviewStoreOf } from './definitions.js';
-import { currentSpecDigest, MAX_REVIEW_RECORD_BYTES, readWorkspaceFile } from './evidence.js';
+import { DEFINITION_ID, resolveOwnership, reviewStoreOf, } from './definitions.js';
+import { currentSpecDigest, MAX_REVIEW_RECORD_BYTES, readWorkspaceFile, resolveEvidenceText, reviewDigest, scopedCurrentWorktreeDigest, } from './evidence.js';
 import { isInside } from './fs-change.js';
+import { defaultGit } from './git.js';
 import { SESSION_ID } from './involvement.js';
 import { checkedTaskLines, portableTaskReview, reviewerBinding, } from './parity.js';
 import { localRecordError } from './projection.js';
 import { concentratedFindingClasses, sanitizeReviewText, workspacePattern } from './review.js';
+import { reviewInputTree } from './review-snapshot.js';
 import { RUN_ID } from './runs.js';
-import { sectionRecordId, taskOf } from './tasks.js';
+import { numberedTasks, sectionRecordId, taskOf } from './tasks.js';
 /**
  * The explicit start one due unit names, in the close gate's `reviewUnitText`
  * action format so the panel and the refusal steer agree. `selector` is a
@@ -237,6 +239,75 @@ async function readSpecState(workspace, change, currentDigest) {
         ...(model === undefined ? {} : { model }),
     };
 }
+/**
+ * The local integration record when it is a readable whole-scope record of the
+ * installed definition, judged current at the digest the archive gate binds: the
+ * record's scoped worktree digest when it carries one, otherwise the full
+ * reviewed-input tree digest. A failed digest computation is not current.
+ */
+async function readIntegrationState(workspace, change, currentDigest, evidence, runGit) {
+    const context = { workspace, values: { name: change } };
+    const rule = resolveEvidenceText(evidence.rule, context);
+    if (!rule.ok)
+        return undefined;
+    const phase = evidence.phase === undefined
+        ? { ok: true, text: 'spec' }
+        : resolveEvidenceText(evidence.phase, context);
+    if (!phase.ok)
+        return undefined;
+    // The installed definition names the record; a custom path or rule governs.
+    const path = evidence.path === undefined
+        ? {
+            ok: true,
+            text: `.dsh/workflows/records/${rule.text}/${change}/${phase.text}.json`,
+        }
+        : resolveEvidenceText(evidence.path, context);
+    if (!path.ok)
+        return undefined;
+    const record = await readWorkspaceFile(workspace, path.text, MAX_REVIEW_RECORD_BYTES);
+    // The obligation exists but nothing has run: not run, never a failed review.
+    if (record === undefined)
+        return null;
+    let raw;
+    try {
+        raw = JSON.parse(record.text);
+    }
+    catch {
+        return undefined;
+    }
+    if (!isRecord(raw) || localRecordError(raw) !== undefined)
+        return undefined;
+    if (raw.rule !== rule.text || raw.change !== change || raw.phase !== phase.text)
+        return undefined;
+    if (raw.scope !== 'whole')
+        return undefined;
+    let current = false;
+    if (currentDigest !== undefined) {
+        // The gate's two branches: a scoped record binds only the change's owned
+        // paths, an older record the full reviewed-input tree.
+        if (typeof raw.scopeDigest === 'string') {
+            const scoped = await scopedCurrentWorktreeDigest(workspace, change, currentDigest, runGit).catch(() => undefined);
+            current = scoped !== undefined && raw.scopeDigest === scoped;
+        }
+        else {
+            const tree = await reviewInputTree(workspace, { dir: join(workspace, 'openspec', 'changes', change) }, runGit, AbortSignal.timeout(60_000)).catch(() => undefined);
+            const digest = tree === undefined
+                ? undefined
+                : reviewDigest({ scope: 'whole', specDigest: currentDigest, tree });
+            current = digest !== undefined && raw.digest === digest;
+        }
+    }
+    const target = isRecord(raw.target) ? raw.target : {};
+    const model = nonEmpty(target.model);
+    return {
+        verdict: raw.verdict,
+        current,
+        at: String(raw.time),
+        findings: Array.isArray(raw.findings) ? raw.findings.length : 0,
+        reviewer: nonEmpty(raw.reviewer) ?? nonEmpty(target.provider) ?? 'reviewer',
+        ...(model === undefined ? {} : { model }),
+    };
+}
 /** Checked-task coverage by the archive gate's portable approval match. */
 function taskCoverage(workspace, change, markdown, binding) {
     const rule = binding?.taskRule ?? 'task-review';
@@ -274,10 +345,25 @@ function taskCoverage(workspace, change, markdown, binding) {
     }
     return { checked, passed, missing, ...(at === undefined ? {} : { at }) };
 }
+/**
+ * The record evidence of the workspace's installed, owned `integration-review`
+ * definition, or undefined when the definition is absent, foreign, or
+ * disabled. Ownership is the same resolution the archive gate applies.
+ */
+export function integrationReviewEvidence(definitions, legacy) {
+    const definition = definitions.find((entry) => entry.id === 'integration-review');
+    if (definition === undefined)
+        return undefined;
+    if (resolveOwnership(definition, legacy.installed, legacy.enabled).ownership !== 'own') {
+        return undefined;
+    }
+    const step = definition.steps.find((entry) => entry.executor === 'review');
+    return step?.evidence?.kind === 'record' ? step.evidence : undefined;
+}
 /** One change's static review state; an unknown or unreadable change is undefined. */
 export async function reviewSummary(workspace, change, 
 /** Test seam for the artifact digest read; production uses `currentSpecDigest`. */
-digestOf = currentSpecDigest) {
+digestOf = currentSpecDigest, options = {}) {
     if (!CHANGE_NAME.test(change))
         return undefined;
     // A change directory that resolves outside the workspace is never a row: a
@@ -296,22 +382,32 @@ digestOf = currentSpecDigest) {
     const currentDigest = await digestOf(workspace, change).catch(() => undefined);
     const spec = await readSpecState(workspace, change, currentDigest);
     let tasks = null;
+    let plan;
     try {
-        const markdown = await readFile(join(workspace, 'openspec', 'changes', change, 'tasks.md'), 'utf8');
-        tasks = taskCoverage(workspace, change, markdown, binding);
+        plan = await readFile(join(workspace, 'openspec', 'changes', change, 'tasks.md'), 'utf8');
+        tasks = taskCoverage(workspace, change, plan, binding);
     }
     catch {
         // An unreadable tasks file omits the task unit instead of claiming coverage.
         tasks = null;
     }
-    return { spec, tasks };
+    // The obligation starts when a non-empty plan is fully checked and the
+    // installed definition is owned: the same condition the archive gate binds.
+    let integration;
+    if (options.integration !== undefined && plan !== undefined) {
+        const numbered = numberedTasks(plan);
+        if (numbered.length > 0 && numbered.every((task) => task.checked)) {
+            integration = await readIntegrationState(workspace, change, currentDigest, options.integration, options.runGit ?? defaultGit).catch(() => undefined);
+        }
+    }
+    return { spec, tasks, ...(integration === undefined ? {} : { integration }) };
 }
 /** Per-change summaries; an unknown or unreadable row is omitted, never thrown. */
-export async function summaries(workspace, changes) {
+export async function summaries(workspace, changes, options = {}) {
     const result = {};
     for (const change of changes) {
         try {
-            const summary = await reviewSummary(workspace, change);
+            const summary = await reviewSummary(workspace, change, currentSpecDigest, options);
             if (summary !== undefined)
                 result[change] = summary;
         }

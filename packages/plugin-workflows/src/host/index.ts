@@ -233,6 +233,7 @@ import {
 import {
   createSettledReviewCache,
   discardSettledReview,
+  integrationReviewEvidence,
   MAX_RETAINED_REVIEWS,
   mergeSettledReviews,
   type ReviewDueEntry,
@@ -1884,7 +1885,16 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
   // card and session rows poll the live half from the review scheduler below.
   try {
     const reviewStatusService: WorkflowsReviewStatusService = {
-      summaries: (workspace, changes) => reviewStatusSummaries(workspace, changes),
+      // The card's settled integration unit is gated by the same installed,
+      // owned definition the agent archive gate enforces.
+      summaries: async (workspace, changes) =>
+        reviewStatusSummaries(workspace, changes, {
+          integration: integrationReviewEvidence(
+            await definitionsFor(workspace),
+            legacySignalState(),
+          ),
+          runGit: defaultGit,
+        }),
       live: async (workspace) => (await liveReviewsIn(workspace)).live,
       // The automation monitor reads the same integration obligation the agent
       // archive path enforces; a refusal means the current PASS is missing.

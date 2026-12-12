@@ -80,6 +80,7 @@ window.__ModuleLoader__.load({
     }
     function repairDraft(action, name, findings = 0) {
       const review = `workflows(action: "start", definitionId: "spec-review", change: "${name}")`;
+      const integration = `workflows(action: "start", definitionId: "integration-review", change: "${name}")`;
       switch (action) {
         case "finish-planning":
           return `Finish the plan for the OpenSpec change ${name}: complete its design, delta specs and tasks so it is ready to apply.`;
@@ -91,6 +92,14 @@ window.__ModuleLoader__.load({
           return `The AI spec review of the OpenSpec change ${name} reported ${String(findings)} findings. Fix them, then re-run the review with ${review} and report the verdict.`;
         case "retry-review":
           return `The AI spec review of the OpenSpec change ${name} failed. Re-run it with ${review} and report the verdict; if it fails again, report why.`;
+        case "start-integration-review":
+          return `Review the OpenSpec change ${name} if it has no current integration review PASS: start it with ${integration} and report the verdict.`;
+        case "refresh-integration-review":
+          return `The AI integration review of the OpenSpec change ${name} is outdated because the worktree changed after the review. Re-run it with ${integration} and report the verdict.`;
+        case "fix-integration-findings":
+          return `The AI integration review of the OpenSpec change ${name} reported ${String(findings)} findings. Fix them, then re-run the review with ${integration} and report the verdict.`;
+        case "retry-integration-review":
+          return `The AI integration review of the OpenSpec change ${name} failed. Re-run it with ${integration} and report the verdict; if it fails again, report why.`;
       }
     }
     var CHANGE_SEGMENT = "dsh-resource://openspec/change/";
@@ -385,16 +394,61 @@ window.__ModuleLoader__.load({
         missing: tasks.missing
       };
     }
+    function reviewIntegrationUnit(integration, t, now) {
+      if (integration === null) {
+        return {
+          label: t("review.integrationMissing"),
+          dot: "warning",
+          tooltip: t("review.integrationMissingTooltip"),
+          action: "start-integration-review"
+        };
+      }
+      if (integration.verdict === "PASS" && integration.current) {
+        const relative = relativeLabel(integration.at, now);
+        const reviewer = integration.model === void 0 ? integration.reviewer : `${integration.reviewer} (${integration.model})`;
+        return {
+          label: t("review.integrationPass"),
+          dot: "done",
+          tooltip: `${t("review.integrationPassTooltip")} ${reviewer}${relative === null ? "" : ` \xB7 ${relative}`}`
+        };
+      }
+      if (!integration.current) {
+        return {
+          label: t("review.integrationOutdated"),
+          dot: "warning",
+          tooltip: t("review.integrationStaleTooltip"),
+          action: "refresh-integration-review"
+        };
+      }
+      if (integration.verdict === "FINDINGS") {
+        return {
+          label: `${t("review.integrationFindings")}: ${String(integration.findings)} ${t("review.findings")}`,
+          dot: "error",
+          tooltip: t("review.integrationFindingsTooltip"),
+          action: "fix-integration-findings",
+          findings: integration.findings
+        };
+      }
+      return {
+        label: t("review.integrationError"),
+        dot: "error",
+        tooltip: t("review.integrationErrorTooltip"),
+        action: "retry-integration-review"
+      };
+    }
     function reviewUnits(review, live, t, now = /* @__PURE__ */ new Date()) {
       const liveOf = (unit) => live?.find((entry) => entry.unit === unit);
       const units = [];
       const specLive = liveOf("spec");
       if (specLive !== void 0) units.push(reviewLiveUnit(specLive, t, now));
       else if (review !== void 0) units.push(reviewSpecUnit(review.spec, t, now));
-      const tasksLive = liveOf("tasks");
-      if (tasksLive !== void 0) units.push(reviewLiveUnit(tasksLive, t, now));
       const integrationLive = liveOf("integration");
       if (integrationLive !== void 0) units.push(reviewLiveUnit(integrationLive, t, now));
+      else if (review?.integration !== void 0) {
+        units.push(reviewIntegrationUnit(review.integration, t, now));
+      }
+      const tasksLive = liveOf("tasks");
+      if (tasksLive !== void 0) units.push(reviewLiveUnit(tasksLive, t, now));
       return units;
     }
     function isoDate(value) {
@@ -585,7 +639,13 @@ window.__ModuleLoader__.load({
       if (rawSpec !== null && rawSpec !== void 0 && spec === null) return void 0;
       const tasks = rawTasks === null || rawTasks === void 0 ? null : decodeReviewTasks(rawTasks);
       if (rawTasks !== null && rawTasks !== void 0 && tasks === null) return void 0;
-      return { spec, tasks };
+      let integration;
+      const rawIntegration = value.integration;
+      if (rawIntegration === null) integration = null;
+      else if (rawIntegration !== void 0) {
+        integration = decodeReviewSpec(rawIntegration) ?? void 0;
+      }
+      return { spec, tasks, ...integration === void 0 ? {} : { integration } };
     }
     function decodeDeltaCapabilities(value) {
       if (value === void 0) return void 0;
@@ -1631,6 +1691,11 @@ window.__ModuleLoader__.load({
       "review.findings": "findings",
       "review.specError": "AI spec review failed",
       "review.specMissing": "AI spec review not run",
+      "review.integrationPass": "AI integration review passed",
+      "review.integrationMissing": "AI integration review not run",
+      "review.integrationOutdated": "AI integration review outdated",
+      "review.integrationFindings": "AI integration review",
+      "review.integrationError": "AI integration review failed",
       "review.running": "AI spec review running \xB7",
       "review.tasksUnit": "AI task review",
       "review.integrationUnit": "AI code review \xB7",
@@ -1641,6 +1706,11 @@ window.__ModuleLoader__.load({
       "review.missingSpecTooltip": "Click to ask the agent to run it. Archive needs it",
       "review.findingsTooltip": "Click to ask the agent to fix the findings and re-run the review",
       "review.errorTooltip": "Click to ask the agent to retry the review",
+      "review.integrationPassTooltip": "AI integration review of the worktree \xB7",
+      "review.integrationMissingTooltip": "Click to ask the agent to run it. Archive needs it",
+      "review.integrationStaleTooltip": "Click to ask the agent to refresh it: the worktree changed after the review, and archive needs it",
+      "review.integrationFindingsTooltip": "Click to ask the agent to fix the findings and re-run the review",
+      "review.integrationErrorTooltip": "Click to ask the agent to retry the review",
       "review.planningHint": "Click to ask the agent to finish the plan",
       "review.liveTooltip": "Started",
       "review.waitTooltip": "Waiting for the AI reviewer to start"

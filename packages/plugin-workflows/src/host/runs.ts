@@ -514,7 +514,6 @@ async function readStoredReporting(
     // A path outside the store is not ours; that is not a transient failure.
     if (!isInside(root, target)) return { complete: true }
     raw = await readFile(target, 'utf8')
-
   } catch (error) {
     // Only a missing file means absent history; anything else leaves the
     // listing incomplete, and an incomplete listing must never gate a close.

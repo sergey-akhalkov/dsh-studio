@@ -162,6 +162,7 @@ import {
   phaseTone,
   type Requirement,
   type ReviewLiveEntry,
+  type ReviewSpecState,
   ROOT_ADDRESS,
   readSegment,
   relativeLabel,
@@ -285,16 +286,28 @@ const COPY: Record<string, string> = {
   'review.findings': 'findings',
   'review.specError': 'AI spec review failed',
   'review.specMissing': 'AI spec review not run',
+  'review.integrationPass': 'AI integration review passed',
+  'review.integrationMissing': 'AI integration review not run',
+  'review.integrationOutdated': 'AI integration review outdated',
+  'review.integrationFindings': 'AI integration review',
+  'review.integrationError': 'AI integration review failed',
   'review.running': 'AI spec review running ·',
   'review.tasksUnit': 'AI task review',
   'review.integrationUnit': 'AI code review ·',
   'review.waiting': 'Waiting for the AI reviewer',
   'review.passTooltip': 'AI spec review of the plan ·',
+  'review.integrationPassTooltip': 'AI integration review of the worktree ·',
   'review.staleTooltip': 'Click to ask the agent to refresh it: the plan changed after the review',
+  'review.integrationStaleTooltip':
+    'Click to ask the agent to refresh it: the worktree changed after the review, and archive needs it',
   'review.missingTooltip': 'No AI review yet for tasks',
   'review.missingSpecTooltip': 'Click to ask the agent to run it. Archive needs it',
+  'review.integrationMissingTooltip': 'Click to ask the agent to run it. Archive needs it',
   'review.findingsTooltip': 'Click to ask the agent to fix the findings and re-run the review',
+  'review.integrationFindingsTooltip':
+    'Click to ask the agent to fix the findings and re-run the review',
   'review.errorTooltip': 'Click to ask the agent to retry the review',
+  'review.integrationErrorTooltip': 'Click to ask the agent to retry the review',
   'review.planningHint': 'Click to ask the agent to finish the plan',
   'review.liveTooltip': 'Started',
   'review.waitTooltip': 'Waiting for the AI reviewer to start',
@@ -8907,6 +8920,81 @@ describe('OpenSpec panel visual contract', () => {
     expect(repaired).toEqual([['add-auth', 'fix-findings', 2]])
   })
 
+  it('renders a passed integration unit as a fact and the missing one as a repair', () => {
+    const passedState = {
+      spec: {
+        verdict: 'PASS' as const,
+        current: true,
+        at: '2026-11-05T15:00:00',
+        findings: 0,
+        reviewer: 'codex',
+      },
+      integration: {
+        verdict: 'PASS' as const,
+        current: true,
+        at: '2026-11-05T16:00:00',
+        findings: 0,
+        reviewer: 'codex',
+      },
+      tasks: { checked: 12, passed: 12, missing: [] },
+    }
+    const passed = RootView(
+      rootProps({
+        changes: {
+          phase: 'ready',
+          value: listOf([
+            row('add-auth', 'complete', 12, 12, EMPTY_PRESENCE, {
+              phase: 'complete',
+              review: passedState,
+            }),
+          ]),
+        },
+        now: NOW,
+      }),
+    )
+    const passedCard = cardButtons(passed)[0]
+    if (passedCard === undefined) throw new Error('card missing')
+    expect(textOf(passedCard)).toContain('AI integration review passed')
+    expect(
+      nodes(passedCard).find(
+        (node) => node.type === 'button' && textOf(node) === 'AI integration review passed',
+      ),
+    ).toBeUndefined()
+
+    // The missing record is the warning state: its click fills the draft and
+    // never opens the change.
+    const repaired: string[] = []
+    const opened: string[] = []
+    const missing = RootView(
+      rootProps({
+        changes: {
+          phase: 'ready',
+          value: listOf([
+            row('add-auth', 'complete', 12, 12, EMPTY_PRESENCE, {
+              phase: 'complete',
+              review: { ...passedState, integration: null },
+            }),
+          ]),
+        },
+        now: NOW,
+        onRepair: (name, action) => repaired.push(`${name}:${action}`),
+        onOpenChange: (name) => opened.push(name),
+      }),
+    )
+    const missingCard = cardButtons(missing)[0]
+    if (missingCard === undefined) throw new Error('card missing')
+    const status = nodes(missingCard).find(
+      (node) => node.type === 'button' && textOf(node) === 'AI integration review not run',
+    )
+    if (status === undefined) throw new Error('integration repair missing')
+    expect(String(status.props.className)).toContain('dsh-openspec-change-repair-action')
+    ;(status.props.onClick as (event: { stopPropagation(): void }) => void)({
+      stopPropagation: () => {},
+    })
+    expect(repaired).toEqual(['add-auth:start-integration-review'])
+    expect(opened).toEqual([])
+  })
+
   it('keeps a long live-review fact on one line with its full text in the tooltip', () => {
     const section =
       '1. Change row markup and styles (owns packages/plugin-openspec/src/client/index.tsx)'
@@ -9145,6 +9233,123 @@ describe('OpenSpec review state', () => {
     ])
   })
 
+  function integrationState(overrides: Partial<ReviewSpecState> = {}): ReviewSpecState {
+    return {
+      verdict: 'PASS',
+      current: true,
+      at: '2026-11-05T16:00:00',
+      findings: 0,
+      reviewer: 'codex',
+      model: 'gpt-5.1-codex',
+      ...overrides,
+    }
+  }
+
+  it('renders the settled integration unit after the whole-spec unit', () => {
+    const units = reviewUnits(summary({ integration: integrationState() }), undefined, t, NOW)
+    expect(units.map((unit) => [unit.label, unit.dot])).toEqual([
+      ['AI spec review passed', 'done'],
+      ['AI integration review passed', 'done'],
+    ])
+    expect(units[1]?.tooltip).toBe(
+      'AI integration review of the worktree · codex (gpt-5.1-codex) · 1h ago',
+    )
+    // A passed review is a fact, not a repair: no action.
+    expect(units[1]?.action).toBeUndefined()
+  })
+
+  it('reads a missing integration record as not run with its start action', () => {
+    const units = reviewUnits(summary({ integration: null }), undefined, t, NOW)
+    expect(units[1]).toEqual({
+      label: 'AI integration review not run',
+      dot: 'warning',
+      tooltip: 'Click to ask the agent to run it. Archive needs it',
+      action: 'start-integration-review',
+    })
+  })
+
+  it('renders the integration outdated, findings, and error states with their repairs', () => {
+    const outdated = reviewUnits(
+      summary({ integration: integrationState({ current: false }) }),
+      undefined,
+      t,
+      NOW,
+    )
+    expect(outdated[1]).toMatchObject({
+      label: 'AI integration review outdated',
+      dot: 'warning',
+      action: 'refresh-integration-review',
+    })
+    expect(outdated[1]?.tooltip).toBe(
+      'Click to ask the agent to refresh it: the worktree changed after the review, and archive needs it',
+    )
+    const findings = reviewUnits(
+      summary({ integration: integrationState({ verdict: 'FINDINGS', findings: 2 }) }),
+      undefined,
+      t,
+      NOW,
+    )
+    expect(findings[1]).toMatchObject({
+      label: 'AI integration review: 2 findings',
+      dot: 'error',
+      action: 'fix-integration-findings',
+      findings: 2,
+    })
+    const error = reviewUnits(
+      summary({ integration: integrationState({ verdict: 'ERROR', findings: 0 }) }),
+      undefined,
+      t,
+      NOW,
+    )
+    expect(error[1]).toMatchObject({
+      label: 'AI integration review failed',
+      dot: 'error',
+      action: 'retry-integration-review',
+    })
+    expect(error[1]?.tooltip).toBe('Click to ask the agent to retry the review')
+  })
+
+  it('lets a live integration review replace only its own unit', () => {
+    const integration: ReviewLiveEntry = {
+      session: 's1',
+      change: 'add-auth',
+      definition: 'integration-review',
+      unit: 'integration',
+      state: 'live',
+      attempt: 1,
+      runId: 'run-5',
+      since: '2026-11-05T16:00:00',
+    }
+    const units = reviewUnits(summary({ integration: integrationState() }), [integration], t, NOW)
+    expect(units.map((unit) => unit.label)).toEqual(['AI spec review passed', 'AI code review · 1'])
+    expect(units[1]).toMatchObject({ dot: 'ongoing', spinning: true })
+    // Without the live entry the settled integration unit returns.
+    expect(
+      reviewUnits(summary({ integration: integrationState() }), [], t, NOW).map(
+        (unit) => unit.label,
+      ),
+    ).toEqual(['AI spec review passed', 'AI integration review passed'])
+  })
+
+  it('decodes the optional integration unit and drops only it when malformed', () => {
+    const integration = {
+      verdict: 'FINDINGS',
+      current: true,
+      at: '2026-11-05T16:00:00Z',
+      findings: 2,
+      reviewer: 'codex',
+      model: 'gpt-5.1-codex',
+    }
+    expect(decodeReview({ spec: null, tasks: null, integration })?.integration).toEqual(integration)
+    expect(decodeReview({ spec: null, tasks: null, integration: null })?.integration).toBeNull()
+    // A malformed unit drops only the field, never the row's other units.
+    const malformed = decodeReview({ spec: null, tasks: null, integration: { verdict: 'BROKEN' } })
+    expect(malformed).toEqual({ spec: null, tasks: null })
+    expect(malformed).not.toHaveProperty('integration')
+    // An older host without the field still decodes.
+    expect(decodeReview({ spec: null, tasks: null })).toEqual({ spec: null, tasks: null })
+  })
+
   it('writes one repair draft per status action', () => {
     const start = `workflows(action: "start", definitionId: "spec-review", change: "add-auth")`
     expect(repairDraft('finish-planning', 'add-auth')).toContain(
@@ -9161,6 +9366,19 @@ describe('OpenSpec review state', () => {
     )
     expect(repairDraft('retry-review', 'add-auth')).toBe(
       `The AI spec review of the OpenSpec change add-auth failed. Re-run it with ${start} and report the verdict; if it fails again, report why.`,
+    )
+    const integration = `workflows(action: "start", definitionId: "integration-review", change: "add-auth")`
+    expect(repairDraft('start-integration-review', 'add-auth')).toBe(
+      `Review the OpenSpec change add-auth if it has no current integration review PASS: start it with ${integration} and report the verdict.`,
+    )
+    expect(repairDraft('refresh-integration-review', 'add-auth')).toBe(
+      `The AI integration review of the OpenSpec change add-auth is outdated because the worktree changed after the review. Re-run it with ${integration} and report the verdict.`,
+    )
+    expect(repairDraft('fix-integration-findings', 'add-auth', 2)).toBe(
+      `The AI integration review of the OpenSpec change add-auth reported 2 findings. Fix them, then re-run the review with ${integration} and report the verdict.`,
+    )
+    expect(repairDraft('retry-integration-review', 'add-auth')).toBe(
+      `The AI integration review of the OpenSpec change add-auth failed. Re-run it with ${integration} and report the verdict; if it fails again, report why.`,
     )
   })
 
@@ -9259,8 +9477,8 @@ describe('OpenSpec review state', () => {
       dot: 'ongoing',
     })
     expect(waiting[1]).not.toHaveProperty('spinning')
-    // A settled integration verdict adds no new settled unit: the card keeps
-    // exactly its spec label once the live entry is gone.
+    // This summary carries no settled integration field: once the live entry is
+    // gone the card keeps exactly its spec label.
     expect(reviewUnits(summary(), [], t, NOW)).toEqual(reviewUnits(summary(), undefined, t, NOW))
     expect(reviewUnits(summary(), [], t, NOW).map((unit) => unit.label)).toEqual([
       'AI spec review passed',

@@ -683,7 +683,7 @@ export function reviewDigest(input: {
 }
 
 /** The scoped whole-worktree digest a scoped integration record binds. */
-async function scopedCurrentWorktreeDigest(
+export async function scopedCurrentWorktreeDigest(
   workspace: string,
   change: string,
   specDigest: string | undefined,

@@ -1,13 +1,22 @@
+import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { mkdir, mkdtemp, rm, symlink, utimes, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, symlink, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { type Definition, loadShippedDefinitions } from '../src/host/definitions.ts'
-import { currentSpecDigest } from '../src/host/evidence.ts'
+import {
+  type Definition,
+  loadShippedDefinitions,
+  type RecordEvidence,
+  withSource,
+} from '../src/host/definitions.ts'
+import { currentSpecDigest, reviewDigest } from '../src/host/evidence.ts'
+import { defaultGit } from '../src/host/git.ts'
+import { reviewInputTree, scopedReviewTree } from '../src/host/review-snapshot.ts'
 import {
   createSettledReviewCache,
   forgetDueReviews,
+  integrationReviewEvidence,
   live,
   MAX_RETAINED_REVIEWS,
   mergeSettledReviews,
@@ -29,7 +38,7 @@ import {
   uncoveredDueReviews,
 } from '../src/host/review-status.ts'
 import { createRun, type RunStep, type WorkflowRun } from '../src/host/runs.ts'
-import { sectionRecordId } from '../src/host/tasks.ts'
+import { reviewOwnedPaths, sectionRecordId } from '../src/host/tasks.ts'
 
 /**
  * The review read model: the whole-spec record at its digest and the portable
@@ -306,6 +315,262 @@ function definitionOf(id: string): Definition {
   if (definition === undefined) throw new Error(`the shipped definition "${id}" is missing`)
   return definition
 }
+
+/** The shipped integration-review definition's record contract. */
+function shippedIntegrationEvidence(): RecordEvidence {
+  const evidence = integrationReviewEvidence(shipped, { installed: new Set(), enabled: new Set() })
+  if (evidence === undefined) throw new Error('the shipped integration-review evidence is missing')
+  return evidence
+}
+
+const INTEGRATION_RECORD = `.dsh/workflows/records/integration-review/${CHANGE}/integration.json`
+
+function integrationValue(
+  digest: string,
+  overrides: Record<string, unknown> = {},
+): Record<string, unknown> {
+  return {
+    rule: 'integration-review',
+    change: CHANGE,
+    phase: 'integration',
+    scope: 'whole',
+    verdict: 'PASS',
+    digest,
+    findings: [],
+    reviewer: 'codex',
+    target: { provider: 'codex-subagent', model: 'gpt-5.1-codex' },
+    time: '2026-11-18T21:00:00.000Z',
+    ...overrides,
+  }
+}
+
+/** A committed Git worktree; the review digests need a repository root. */
+function gitRepo(workspace: string): void {
+  const git = (...args: string[]): void => {
+    execFileSync('git', args, { cwd: workspace, stdio: 'ignore' })
+  }
+  git('init')
+  git('config', 'user.name', 'review-status-test')
+  git('config', 'user.email', 'review-status-test@example.test')
+  git('add', '-A')
+  git('commit', '-m', 'init')
+}
+
+/** A fully checked plan whose single lane owns `src/**`. */
+async function completePlan(workspace: string): Promise<string> {
+  await writeArtifact(workspace, `openspec/changes/${CHANGE}/proposal.md`, '# Proposal\n')
+  await writeArtifact(workspace, `openspec/changes/${CHANGE}/design.md`, '# Design\n')
+  await writeTasks(
+    workspace,
+    `# Tasks\n\n## 1. Lane (lane 1, owns \`src/**\`)\n\n- [x] 1.1 First task\n`,
+  )
+  await writeArtifact(workspace, 'src/engine.ts', 'export const engine = 1\n')
+  return (await currentSpecDigest(workspace, CHANGE)) as string
+}
+
+/** The scoped worktree digest this plan and worktree bind now. */
+async function scopedDigestOf(workspace: string, specDigest: string): Promise<string> {
+  const markdown = await readFile(join(workspace, `openspec/changes/${CHANGE}/tasks.md`), 'utf8')
+  const owned = reviewOwnedPaths(markdown)
+  expect(owned).toEqual(['src/**'])
+  const tree = await scopedReviewTree(
+    workspace,
+    join(workspace, 'openspec', 'changes', CHANGE),
+    owned,
+    defaultGit,
+    AbortSignal.timeout(10_000),
+  )
+  expect(tree).toBeDefined()
+  return reviewDigest({ scope: 'whole', specDigest, tree })
+}
+
+/** The full reviewed-input tree digest this worktree binds now. */
+async function treeDigestOf(workspace: string, specDigest: string): Promise<string> {
+  const tree = await reviewInputTree(
+    workspace,
+    { dir: join(workspace, 'openspec', 'changes', CHANGE) },
+    defaultGit,
+    AbortSignal.timeout(10_000),
+  )
+  return reviewDigest({ scope: 'whole', specDigest, tree })
+}
+
+describe('integration review summary', () => {
+  it('reports a current scoped integration PASS and keeps the spec and task units', async () => {
+    const workspace = await tempWorkspace()
+    const specDigest = await completePlan(workspace)
+    gitRepo(workspace)
+    const scopeDigest = await scopedDigestOf(workspace, specDigest)
+    await writeJson(
+      workspace,
+      INTEGRATION_RECORD,
+      integrationValue('a'.repeat(64), { scopeDigest }),
+    )
+    const summary = await reviewSummary(workspace, CHANGE, undefined, {
+      integration: shippedIntegrationEvidence(),
+    })
+    expect(summary?.integration).toMatchObject({
+      verdict: 'PASS',
+      current: true,
+      findings: 0,
+      reviewer: 'codex',
+      model: 'gpt-5.1-codex',
+    })
+    // The surface stays additive: no whole-spec record, the task unit as before.
+    expect(summary?.spec).toBeNull()
+    expect(summary?.tasks).toMatchObject({ checked: 1, passed: 0, missing: ['1.1'] })
+  })
+
+  it('reports a current legacy full-tree integration PASS', async () => {
+    const workspace = await tempWorkspace()
+    const specDigest = await completePlan(workspace)
+    gitRepo(workspace)
+    await writeJson(
+      workspace,
+      INTEGRATION_RECORD,
+      integrationValue(await treeDigestOf(workspace, specDigest)),
+    )
+    const summary = await reviewSummary(workspace, CHANGE, undefined, {
+      integration: shippedIntegrationEvidence(),
+    })
+    expect(summary?.integration).toMatchObject({ verdict: 'PASS', current: true })
+  })
+
+  it('reports current findings and a current engine error', async () => {
+    const workspace = await tempWorkspace()
+    const specDigest = await completePlan(workspace)
+    gitRepo(workspace)
+    const scopeDigest = await scopedDigestOf(workspace, specDigest)
+    await writeJson(
+      workspace,
+      INTEGRATION_RECORD,
+      integrationValue('b'.repeat(64), {
+        scopeDigest,
+        verdict: 'FINDINGS',
+        findings: [{ severity: 'P1', title: 'A gap', evidence: 'x', fix: 'y' }],
+      }),
+    )
+    const findings = await reviewSummary(workspace, CHANGE, undefined, {
+      integration: shippedIntegrationEvidence(),
+    })
+    expect(findings?.integration).toMatchObject({
+      verdict: 'FINDINGS',
+      current: true,
+      findings: 1,
+    })
+    await writeJson(
+      workspace,
+      INTEGRATION_RECORD,
+      integrationValue('c'.repeat(64), {
+        scopeDigest,
+        verdict: 'ERROR',
+        error: 'provider did not start',
+      }),
+    )
+    const error = await reviewSummary(workspace, CHANGE, undefined, {
+      integration: shippedIntegrationEvidence(),
+    })
+    expect(error?.integration).toMatchObject({ verdict: 'ERROR', current: true })
+  })
+
+  it('marks a PASS outdated when the scoped worktree moved', async () => {
+    const workspace = await tempWorkspace()
+    const specDigest = await completePlan(workspace)
+    gitRepo(workspace)
+    await writeJson(
+      workspace,
+      INTEGRATION_RECORD,
+      integrationValue('d'.repeat(64), {
+        scopeDigest: 'e'.repeat(64),
+      }),
+    )
+    const summary = await reviewSummary(workspace, CHANGE, undefined, {
+      integration: shippedIntegrationEvidence(),
+    })
+    expect(summary?.integration).toMatchObject({ verdict: 'PASS', current: false })
+    expect(specDigest).toHaveLength(64)
+  })
+
+  it('reads a missing record as not run and omits the unit for an incomplete or empty plan', async () => {
+    const workspace = await tempWorkspace()
+    await completePlan(workspace)
+    const missing = await reviewSummary(workspace, CHANGE, undefined, {
+      integration: shippedIntegrationEvidence(),
+    })
+    expect(missing?.integration).toBeNull()
+
+    const incomplete = await tempWorkspace()
+    await writeArtifact(incomplete, `openspec/changes/${CHANGE}/proposal.md`, '# Proposal\n')
+    await writeTasks(incomplete, '- [x] 1.1 First task\n- [ ] 1.2 Pending task\n')
+    const partial = await reviewSummary(incomplete, CHANGE, undefined, {
+      integration: shippedIntegrationEvidence(),
+    })
+    expect(partial).not.toHaveProperty('integration')
+
+    const empty = await tempWorkspace()
+    await writeArtifact(empty, `openspec/changes/${CHANGE}/proposal.md`, '# Proposal\n')
+    await writeTasks(empty, '# Tasks\n\nNo numbered task yet.\n')
+    const unplanned = await reviewSummary(empty, CHANGE, undefined, {
+      integration: shippedIntegrationEvidence(),
+    })
+    expect(unplanned).not.toHaveProperty('integration')
+  })
+
+  it('drops the unit but keeps the row for a malformed record', async () => {
+    const workspace = await tempWorkspace()
+    await completePlan(workspace)
+    await writeArtifact(workspace, INTEGRATION_RECORD, '{')
+    const summary = await reviewSummary(workspace, CHANGE, undefined, {
+      integration: shippedIntegrationEvidence(),
+    })
+    expect(summary).toBeDefined()
+    expect(summary).not.toHaveProperty('integration')
+    expect(summary?.tasks).toMatchObject({ checked: 1 })
+  })
+
+  it('resolves the definition only when it is installed and owned', () => {
+    expect(shippedIntegrationEvidence()).toMatchObject({
+      kind: 'record',
+      rule: 'integration-review',
+      phase: 'integration',
+      scope: 'whole',
+    })
+    // Absent.
+    expect(
+      integrationReviewEvidence([], { installed: new Set(), enabled: new Set() }),
+    ).toBeUndefined()
+    const definition = definitionOf('integration-review')
+    // Foreign: the definition defers to a legacy plugin the profile does not have.
+    const foreign = {
+      ...definition,
+      settings: {
+        ...definition.settings,
+        gateOwnership: 'defer',
+        legacy: { plugin: 'legacy-owner', signal: 'review' },
+      },
+    } as Definition
+    expect(
+      integrationReviewEvidence([foreign], { installed: new Set(), enabled: new Set() }),
+    ).toBeUndefined()
+    // Disabled: the shipped review definition defers to an enabled legacy gate.
+    const disabled = withSource(
+      {
+        ...definition,
+        settings: {
+          ...definition.settings,
+          legacy: { plugin: 'legacy-owner', signal: 'review' },
+        },
+      } as Definition,
+      'shipped',
+    )
+    expect(
+      integrationReviewEvidence([disabled], {
+        installed: new Set(['legacy-owner']),
+        enabled: new Set(['legacy-owner/review']),
+      }),
+    ).toBeUndefined()
+  })
+})
 
 /** One pending review run of a shipped review definition. */
 function reviewRun(input: {

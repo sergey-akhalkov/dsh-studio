@@ -507,7 +507,7 @@ export function reviewDigest(input) {
         : hashParts(['whole-review-worktree-v1', input.specDigest, input.tree]);
 }
 /** The scoped whole-worktree digest a scoped integration record binds. */
-async function scopedCurrentWorktreeDigest(workspace, change, specDigest, runGit) {
+export async function scopedCurrentWorktreeDigest(workspace, change, specDigest, runGit) {
     if (specDigest === undefined)
         return undefined;
     const plan = await readWorkspaceFile(workspace, `openspec/changes/${change}/tasks.md`);

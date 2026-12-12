@@ -1,4 +1,5 @@
-import { type Definition } from './definitions.js';
+import { type Definition, type RecordEvidence } from './definitions.js';
+import { type GitRunner } from './git.js';
 import { type WorkflowRun } from './runs.js';
 import type { ReviewLiveness } from './tools.js';
 /**
@@ -14,6 +15,21 @@ export interface ChangeReviewSummary {
     readonly spec: {
         readonly verdict: 'PASS' | 'FINDINGS' | 'ERROR';
         /** The record digest equals the current change-artifact digest. */
+        readonly current: boolean;
+        /** ISO timestamp of the record. */
+        readonly at: string;
+        readonly findings: number;
+        readonly reviewer: string;
+        readonly model?: string;
+    } | null;
+    /**
+     * The last local integration record while the archive gate's obligation
+     * exists, null when that record is missing. Absent when the obligation does
+     * not exist: the plan is incomplete, or the definition is absent or unowned.
+     */
+    readonly integration?: {
+        readonly verdict: 'PASS' | 'FINDINGS' | 'ERROR';
+        /** The record binds the current scoped or full reviewed-input tree digest. */
         readonly current: boolean;
         /** ISO timestamp of the record. */
         readonly at: string;
@@ -227,12 +243,32 @@ export declare const MAX_RETAINED_REVIEWS = 200;
  * path into the feed.
  */
 export declare function validReviewIdentity(value: string): boolean;
+/** The host facts one summary read needs beyond the workspace itself. */
+export interface ReviewSummaryOptions {
+    /**
+     * The installed, owned `integration-review` definition's record evidence.
+     * Absent when the definition is absent, foreign, or disabled: the unit is
+     * omitted because the archive gate enforces no obligation.
+     */
+    readonly integration?: RecordEvidence;
+    /** Test seam for the reviewed-input tree digest; production uses the host. */
+    readonly runGit?: GitRunner;
+}
+/**
+ * The record evidence of the workspace's installed, owned `integration-review`
+ * definition, or undefined when the definition is absent, foreign, or
+ * disabled. Ownership is the same resolution the archive gate applies.
+ */
+export declare function integrationReviewEvidence(definitions: readonly Definition[], legacy: {
+    readonly installed: ReadonlySet<string>;
+    readonly enabled: ReadonlySet<string>;
+}): RecordEvidence | undefined;
 /** One change's static review state; an unknown or unreadable change is undefined. */
 export declare function reviewSummary(workspace: string, change: string, 
 /** Test seam for the artifact digest read; production uses `currentSpecDigest`. */
-digestOf?: (workspace: string, change: string) => Promise<string | undefined>): Promise<ChangeReviewSummary | undefined>;
+digestOf?: (workspace: string, change: string) => Promise<string | undefined>, options?: ReviewSummaryOptions): Promise<ChangeReviewSummary | undefined>;
 /** Per-change summaries; an unknown or unreadable row is omitted, never thrown. */
-export declare function summaries(workspace: string, changes: readonly string[]): Promise<Record<string, ChangeReviewSummary>>;
+export declare function summaries(workspace: string, changes: readonly string[], options?: ReviewSummaryOptions): Promise<Record<string, ChangeReviewSummary>>;
 /**
  * The bounded label the live route may return. User text never carries a machine
  * path off the host: the requesting workspace is the path the route knows, and a

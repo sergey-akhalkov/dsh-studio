@@ -158,6 +158,8 @@ export declare function reviewDigest(input: {
     /** The frozen change-artifact digest a task review also binds to. */
     readonly artifactDigest?: string;
 }): string;
+/** The scoped whole-worktree digest a scoped integration record binds. */
+export declare function scopedCurrentWorktreeDigest(workspace: string, change: string, specDigest: string | undefined, runGit: GitRunner): Promise<string | undefined>;
 /** The logical `shell` tool maps to the host's registered foreground shell. */
 export declare function hostToolName(name: string): string;
 /** Whether an observed tool is the declared tool; `shell` matches the host shell. */

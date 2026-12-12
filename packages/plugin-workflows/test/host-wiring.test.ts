@@ -39,7 +39,7 @@ vi.mock('../src/host/parity.ts', async (importOriginal) => {
 
 import { afterAll, afterEach, describe, expect, it, vi } from 'vitest'
 import { auditActive } from '../../../scripts/reviews-check.ts'
-import { validateDefinition } from '../src/host/definitions.ts'
+import { type Definition, validateDefinition } from '../src/host/definitions.ts'
 import { apply, definitionEventsOf, inject, startingReviewUnitIdOf } from '../src/host/index.ts'
 import { definitionsRegistry } from '../src/host/registry.ts'
 
@@ -17464,6 +17464,107 @@ describe('agent archive integration review requirement', () => {
     expect(stale?.kind).toBe('deny')
     expect(stale?.reason).toContain('integration-review')
     expect(stale?.reason).not.toContain('concentrated classes')
+  })
+})
+
+describe('review status service integration unit', () => {
+  it('emits the unit for an owned definition only while the plan is complete', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await tempWorkspace()
+    const change = join(workspace, 'openspec', 'changes', 'auth')
+    await mkdir(change, { recursive: true })
+    await writeFile(join(change, 'proposal.md'), '# artifact\n', 'utf8')
+    await writeFile(join(change, 'tasks.md'), '- [x] 1.1 Complete work\n', 'utf8')
+    await mkdir(join(workspace, 'src'), { recursive: true })
+    await writeFile(join(workspace, 'src', 'engine.ts'), 'export const engine = 1\n', 'utf8')
+    const git = (...args: string[]): void => {
+      execFileSync('git', args, { cwd: workspace, stdio: 'ignore' })
+    }
+    git('init')
+    git('config', 'user.name', 'review-status-test')
+    git('config', 'user.email', 'review-status-test@example.test')
+    git('add', '-A')
+    git('commit', '-m', 'init')
+    const { currentSpecDigest, reviewDigest } = await import('../src/host/evidence.ts')
+    const { defaultGit } = await import('../src/host/git.ts')
+    const { reviewInputTree } = await import('../src/host/review-snapshot.ts')
+    const specDigest = await currentSpecDigest(workspace, 'auth')
+    const tree = await reviewInputTree(
+      workspace,
+      { dir: change },
+      defaultGit,
+      AbortSignal.timeout(10_000),
+    )
+    const digest = reviewDigest({
+      scope: 'whole',
+      specDigest: specDigest as string,
+      tree,
+    })
+    const record = join(workspace, '.dsh', 'workflows', 'records', 'integration-review', 'auth')
+    await mkdir(record, { recursive: true })
+    await writeFile(
+      join(record, 'integration.json'),
+      `${JSON.stringify({ rule: 'integration-review', change: 'auth', phase: 'integration', scope: 'whole', verdict: 'PASS', digest, findings: [], reviewer: 'codex', target: { provider: 'codex-subagent', model: 'gpt-5.1-codex' }, time: '2026-11-08T00:00:00.000Z' })}\n`,
+      'utf8',
+    )
+    const host = fakeHost(workspace)
+    apply(host.ctx as never)
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    const service = (host.ctx.get as (name: string) => unknown)('workflowsReviewStatus') as
+      | {
+          summaries(
+            workspace: string,
+            changes: readonly string[],
+          ): Promise<Record<string, { integration?: unknown }>>
+        }
+      | undefined
+    if (service === undefined) throw new Error('the review status service was not provided')
+    const summaries = await service.summaries(workspace, ['auth'])
+    expect(summaries.auth).toMatchObject({
+      integration: { verdict: 'PASS', current: true, reviewer: 'codex' },
+    })
+    // A reopened plan removes the obligation: the unit disappears with it.
+    await writeFile(join(change, 'tasks.md'), '- [ ] 1.1 Complete work\n', 'utf8')
+    const reopened = await service.summaries(workspace, ['auth'])
+    expect(reopened.auth).not.toHaveProperty('integration')
+    // The service resolves the definition through this helper, the same
+    // ownership rule the archive gate applies: an absent, foreign (deferred), or
+    // disabled (legacy-switch) definition passes no evidence, so no unit.
+    const { integrationReviewEvidence } = await import('../src/host/review-status.ts')
+    const { loadShippedDefinitions, withSource } = await import('../src/host/definitions.ts')
+    const integration = loadShippedDefinitions().find((entry) => entry.id === 'integration-review')
+    if (integration === undefined)
+      throw new Error('the shipped integration-review definition is missing')
+    expect(
+      integrationReviewEvidence([], { installed: new Set(), enabled: new Set() }),
+    ).toBeUndefined()
+    const foreign = {
+      ...integration,
+      settings: {
+        ...integration.settings,
+        gateOwnership: 'defer' as const,
+        legacy: { plugin: 'legacy-owner', signal: 'review' },
+      },
+    } as Definition
+    expect(
+      integrationReviewEvidence([foreign], { installed: new Set(), enabled: new Set() }),
+    ).toBeUndefined()
+    const disabled = withSource(
+      {
+        ...integration,
+        settings: {
+          ...integration.settings,
+          legacy: { plugin: 'legacy-owner', signal: 'review' },
+        },
+      } as Definition,
+      'shipped',
+    )
+    expect(
+      integrationReviewEvidence([disabled], {
+        installed: new Set(['legacy-owner']),
+        enabled: new Set(['legacy-owner/review']),
+      }),
+    ).toBeUndefined()
   })
 })
 
