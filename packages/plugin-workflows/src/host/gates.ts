@@ -1055,6 +1055,17 @@ export function evaluateArchiveGate(input: ArchiveGateInput): ArchiveGateDecisio
       reason: `the archive of "${input.change}" is refused: ${parts.join('; ')}`,
     }
   }
+  // A receipt signs one plan. The current PASS must be that plan: a receipt
+  //whose signed digest differs authorizes another plan under the same name.
+  if (receipt !== undefined && input.specRecord.ok) {
+    const passDigest = input.specRecord.evidence.digest
+    if (passDigest === undefined || passDigest !== receipt.digest) {
+      return {
+        kind: 'deny',
+        reason: `the archive of "${input.change}" is refused: the host receipt signs plan digest ${receipt.digest.slice(0, 12)}… but the current whole-spec PASS is for another plan; the owner must approve the current plan before it can be archived`,
+      }
+    }
+  }
   if (input.taskReview !== undefined && !input.taskReview.ok) {
     const relatedRun = related.find((run) => run.definition.id === 'task-review')
     return {
