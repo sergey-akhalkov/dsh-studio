@@ -53,17 +53,22 @@ function harness(base: Partial<AttentionFacts> = {}): {
 }
 
 describe('finished edge', () => {
-  it('signals a stop after the debounce and the coalescing window', () => {
+  it('signals a stop after exactly 2000 ms of quiet and 5000 ms of grouping', () => {
     const h = harness()
     h.at(T0)
     h.observe([root('s1', false)])
     h.observe([root('s1', true)])
     h.at(T0 + 1000)
     expect(h.observe([root('s1', false)])).toEqual([])
-    h.at(T0 + 1000 + FINISH_DEBOUNCE_MS)
+    h.at(T0 + 1000 + 1999)
+    expect(h.flush()).toEqual([])
+    expect(h.engine.trace()).toEqual({ sessions: [], count: 0 })
+    h.at(T0 + 1000 + 2000)
     expect(h.flush()).toEqual([])
     expect(h.engine.trace()).toEqual({ sessions: ['s1'], count: 1 })
-    h.at(T0 + 1000 + FINISH_DEBOUNCE_MS + BURST_WINDOW_MS)
+    h.at(T0 + 1000 + 2000 + 4999)
+    expect(h.flush()).toEqual([])
+    h.at(T0 + 1000 + 2000 + 5000)
     const events = h.flush()
     expect(events).toHaveLength(1)
     expect(events[0]).toMatchObject({
@@ -105,13 +110,23 @@ describe('finished edge', () => {
     h.at(T0 + 1000)
     const restarted = h.observe([root('s1', true)])
     expect(restarted).toEqual([])
+    // The first stop's deadline passes during the resumed turn: no signal.
+    h.at(T0 + 500 + 2000)
+    expect(h.flush()).toEqual([])
+    expect(h.engine.trace().count).toBe(0)
+
     h.at(T0 + 3000)
     const stoppedAgain = h.observe([root('s1', false)])
     expect(stoppedAgain).toEqual([])
 
-    h.at(T0 + 3000 + FINISH_DEBOUNCE_MS - 1)
+    h.at(T0 + 3000 + 1999)
     expect(h.flush()).toEqual([])
-    h.at(T0 + 3000 + FINISH_DEBOUNCE_MS + BURST_WINDOW_MS)
+    h.at(T0 + 3000 + 2000)
+    expect(h.flush()).toEqual([])
+    expect(h.engine.trace()).toEqual({ sessions: ['s1'], count: 1 })
+    h.at(T0 + 3000 + 2000 + 4999)
+    expect(h.flush()).toEqual([])
+    h.at(T0 + 3000 + 2000 + 5000)
     const events = h.flush()
     expect(events).toHaveLength(1)
     expect(events[0]).toMatchObject({ kind: 'finished', sessionIds: ['s1'] })
@@ -298,12 +313,65 @@ describe('bursts and the rate limit', () => {
     h.observe(stopped)
     h.observe(ids.map((id) => root(id, true)))
     h.observe(stopped)
-    h.at(T0 + FINISH_DEBOUNCE_MS + BURST_WINDOW_MS)
+    h.at(T0 + 1999)
+    expect(h.flush()).toEqual([])
+    expect(h.engine.trace().count).toBe(0)
+    h.at(T0 + 2000)
+    expect(h.flush()).toEqual([])
+    expect(h.engine.trace()).toEqual({ sessions: ['a', 'b', 'c'], count: 3 })
+    h.at(T0 + 2000 + 4999)
+    expect(h.flush()).toEqual([])
+    h.at(T0 + 2000 + 5000)
     expect(h.flush()).toEqual([
       expect.objectContaining({
         kind: 'finished',
         sessionIds: ['a', 'b', 'c'],
         channels: { system: true, sound: false },
+      }),
+    ])
+  })
+
+  it('treats 15000 ms as a short turn and 15001 ms as long', () => {
+    for (const [duration, sound] of [
+      [15_000, false],
+      [15_001, true],
+    ] as const) {
+      const h = harness()
+      h.observe([root('s1', false)])
+      h.observe([root('s1', true)])
+      h.at(T0 + duration)
+      h.observe([root('s1', false)])
+      h.at(T0 + duration + 2000 + 5000)
+      expect(h.flush()).toEqual([
+        expect.objectContaining({
+          kind: 'finished',
+          sessionIds: ['s1'],
+          channels: { system: true, sound },
+        }),
+      ])
+    }
+  })
+
+  it('keeps a long turn long when the same session finishes again short in the group', () => {
+    const h = harness()
+    h.observe([root('s1', false)])
+    h.observe([root('s1', true)])
+    h.at(T0 + 16_000)
+    h.observe([root('s1', false)])
+    h.at(T0 + 18_000)
+    expect(h.flush()).toEqual([])
+    h.at(T0 + 19_000)
+    h.observe([root('s1', true)])
+    h.at(T0 + 20_000)
+    h.observe([root('s1', false)])
+    h.at(T0 + 22_000)
+    expect(h.flush()).toEqual([])
+    h.at(T0 + 23_000)
+    expect(h.flush()).toEqual([
+      expect.objectContaining({
+        kind: 'finished',
+        sessionIds: ['s1'],
+        channels: { system: true, sound: true },
       }),
     ])
   })
@@ -381,6 +449,49 @@ describe('delivery-time recheck', () => {
     expect(h.engine.trace().count).toBe(0)
     h.at(T0 + FINISH_DEBOUNCE_MS + BURST_WINDOW_MS)
     expect(h.flush()).toEqual([])
+  })
+
+  it('drops a completion that was viewed when the owner leaves the chat', () => {
+    const h = harness()
+    const viewingA = { focused: true, conversationPanel: true, visibleSessionId: 'a' }
+    h.observe([root('a', true)], viewingA)
+    h.observe([root('a', false)], viewingA)
+    h.at(T0 + 500)
+    h.observe([root('a', false)], {
+      focused: true,
+      conversationPanel: true,
+      visibleSessionId: 'b',
+    })
+    h.at(T0 + 2000)
+    expect(h.flush()).toEqual([])
+    expect(h.engine.trace()).toEqual({ sessions: [], count: 0 })
+    h.at(T0 + 7000)
+    expect(h.flush()).toEqual([])
+    expect(h.engine.trace().count).toBe(0)
+  })
+
+  it('counts a viewed session that finishes again once in one group', () => {
+    const h = harness()
+    const stopped = [root('a', false), root('b', false)]
+    h.observe([root('a', true), root('b', true)])
+    h.at(T0 + 1000)
+    h.observe(stopped)
+    h.at(T0 + 3000)
+    expect(h.flush()).toEqual([])
+    expect(h.engine.trace().count).toBe(2)
+    h.at(T0 + 3100)
+    h.observe(stopped, { focused: true, conversationPanel: true, visibleSessionId: 'a' })
+    expect(h.engine.trace().count).toBe(1)
+    h.observe([root('a', true), root('b', false)], { focused: false })
+    h.at(T0 + 4000)
+    h.observe(stopped)
+    h.at(T0 + 6000)
+    expect(h.flush()).toEqual([])
+    h.at(T0 + 8000)
+    const events = h.flush()
+    expect(events).toHaveLength(1)
+    expect((events[0] as { sessionIds: readonly string[] }).sessionIds).toHaveLength(2)
+    expect(h.engine.trace().count).toBe(2)
   })
 
   it('keeps a session opened and left again out of the burst', () => {

@@ -95,7 +95,6 @@ interface PendingFinish {
 interface Burst {
   readonly due: number
   readonly members: Map<string, { readonly long: boolean }>
-  readonly order: string[]
 }
 
 /** The catalog root test: a projected child row carries a parent or a subagent origin. */
@@ -177,10 +176,6 @@ export class AttentionEngine {
       root.add(observation.id)
     }
 
-    if (facts.visibleSessionId !== undefined && viewing(facts, facts.visibleSessionId)) {
-      this.markViewed(facts.visibleSessionId)
-    }
-
     for (const observation of observations) {
       const id = observation.id
       if (!root.has(id)) {
@@ -189,6 +184,12 @@ export class AttentionEngine {
       }
       this.observeRun(id, observation.running, now)
       this.observeWaiting(id, observation.pendingInteraction, facts, now, events)
+    }
+
+    // After the run transitions: a completion observed while its chat is open
+    // is viewed, and leaving that chat before the debounce must not re-queue it.
+    if (facts.visibleSessionId !== undefined && viewing(facts, facts.visibleSessionId)) {
+      this.markViewed(facts.visibleSessionId)
     }
 
     for (const id of [...this.runs.keys(), ...this.waiting.keys(), ...this.finishedTrace]) {
@@ -243,9 +244,7 @@ export class AttentionEngine {
       this.burst = undefined
       const ids: string[] = []
       const longs = new Map<string, boolean>()
-      for (const id of burst.order) {
-        const member = burst.members.get(id)
-        if (member === undefined) continue
+      for (const [id, member] of burst.members) {
         if (viewing(facts, id)) {
           this.markViewed(id)
           continue
@@ -334,21 +333,14 @@ export class AttentionEngine {
   }
 
   private enqueueBurst(id: string, long: boolean, readyAt: number, now: number): void {
+    const ready = readyAt + BURST_WINDOW_MS
     if (this.burst === undefined) {
-      this.burst = {
-        due: Math.max(now, readyAt + BURST_WINDOW_MS),
-        members: new Map(),
-        order: [],
-      }
-    } else if (readyAt + BURST_WINDOW_MS < this.burst.due) {
-      this.burst = {
-        due: Math.max(now, readyAt + BURST_WINDOW_MS),
-        members: this.burst.members,
-        order: this.burst.order,
-      }
+      this.burst = { due: Math.max(now, ready), members: new Map() }
+    } else if (ready < this.burst.due) {
+      this.burst = { due: Math.max(now, ready), members: this.burst.members }
     }
-    if (!this.burst.members.has(id)) this.burst.order.push(id)
-    this.burst.members.set(id, { long })
+    const previous = this.burst.members.get(id)
+    this.burst.members.set(id, { long: long || previous?.long === true })
   }
 
   private takeSound(eligible: boolean, now: number): boolean {
