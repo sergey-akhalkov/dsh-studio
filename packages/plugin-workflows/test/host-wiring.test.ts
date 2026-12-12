@@ -17244,12 +17244,12 @@ describe('public review start through the workflows tool', { timeout: 120_000 },
   it('starts every due review unit concurrently in one batch call', async () => {
     process.env.DSH_WORKFLOWS_HOST_KEY = KEY
     const { dir } = await reviewWorkspace()
-    // An unchecked task keeps the plan incomplete, so only the whole-spec and
-    // the task lane are due; no close has run yet, so the batch's own feed read
-    // seeds both rows from the persisted involvement.
+    // Two checked tasks in one level-2 section keep the plan incomplete (so the
+    // integration unit stays out) and make the task lane one section unit that
+    // must reach the reviewer through its `id:<recordId>` selector.
     await writeFile(
       join(dir, 'openspec', 'changes', 'auth', 'tasks.md'),
-      '# Tasks\n\n- [x] 1.1 Task\n- [ ] 1.2 Later\n',
+      '# Tasks\n\n## 1. Engine\n\n- [x] 1.1 Task\n- [x] 1.2 Second\n- [ ] 1.3 Later\n',
       'utf8',
     )
     await mkdir(join(dir, '.dsh', 'workflows', 'involvement'), { recursive: true })
@@ -17299,7 +17299,24 @@ describe('public review start through the workflows tool', { timeout: 120_000 },
     expect(activations).toHaveLength(2)
     expect(text.split('\n')[0]).toBe('2 due review units: 2 started, 0 refused, 0 already live')
     expect(text).toContain('auth spec-review spec: started')
-    expect(text).toContain('auth task-review 1.1 Task: started')
+    expect(text).toContain('auth task-review 1. Engine: started')
+    // The section selector reached one reviewer that names both covered tasks.
+    const section = activations.find((instruction) => instruction.includes('review:auth:section:1'))
+    expect(section).toContain('1.1 Task')
+    expect(section).toContain('1.2 Second')
+    // The registered schema keeps the batch field and never requires it.
+    const schema = (
+      host.toolDefinitions.find((entry) => entry.name === 'workflows') as
+        | {
+            parameters?: {
+              properties?: Record<string, unknown>
+              required?: readonly string[]
+            }
+          }
+        | undefined
+    )?.parameters
+    expect(schema?.properties?.all).toMatchObject({ type: 'boolean' })
+    expect(schema?.required ?? []).not.toContain('all')
     delete process.env.DSH_WORKFLOWS_HOST_KEY
   }, 120_000)
 })

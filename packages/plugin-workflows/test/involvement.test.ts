@@ -67,6 +67,20 @@ describe('session involvement', () => {
     })
   })
 
+  it('keeps every concurrent write of one session resolvable', async () => {
+    const root = await workspace()
+    // Concurrent starts of one session share the record: every write must
+    // resolve, and the last one leaves a readable change set.
+    await Promise.all(
+      Array.from({ length: 16 }, (_, index) =>
+        writeInvolvement(root, 'session-1', [`change-${String(index)}`]),
+      ),
+    )
+    const stored = await readInvolvement(root, 'session-1')
+    expect(stored).toHaveLength(1)
+    expect(stored[0]).toMatch(/^change-\d+$/u)
+  })
+
   it('treats a missing record and a parsed directory as a confirmed empty set', () => {
     expect(involvementSnapshot([], [], new Set())).toEqual({
       changes: new Set(),

@@ -564,7 +564,7 @@ describe('batch review start', () => {
     const entry = definition('task-review', { settings: settings() })
     const due: DueReviewStart[] = Array.from({ length: 15 }, (_, index) => ({
       definition: 'task-review',
-      label: `change-${String(index)} task-review 1.${String(index)} Task${index === 9 ? ` ${'x'.repeat(300)}` : ''}`,
+      label: `change-${String(index)} task-review 1.${String(index)} Task${index === 9 || index === 10 ? ` ${'x'.repeat(300)}` : ''}`,
       selection: { change: `change-${String(index)}`, task: `task-${String(index)}` },
     }))
     const target: WorkflowsToolHost = {
@@ -572,7 +572,7 @@ describe('batch review start', () => {
       dueReviewStarts: async () => due,
       startRun: async (_definition, _at, selection) => {
         calls.starts += 1
-        if (selection?.change === 'change-4') {
+        if (selection?.change === 'change-9') {
           throw new Error('the reviewer provider is unavailable')
         }
         return {
@@ -587,11 +587,58 @@ describe('batch review start', () => {
     expect(lines).toHaveLength(1 + 12 + 1)
     expect(lines.at(-1)).toBe('- and 3 more due review units not shown')
     for (const line of lines.slice(1)) expect(line.length).toBeLessThanOrEqual(200)
-    expect(text).toContain('refused (the reviewer provider is unavailable)')
-    // An oversized unit line is clipped instead of growing the report.
-    expect(lines.some((line) => line.endsWith('…'))).toBe(true)
+    // The outcome and the reason survive a long label; only the label is clipped.
+    expect(lines.some((line) => line.includes('…: started'))).toBe(true)
+    expect(
+      lines.some((line) => line.includes('…: refused (the reviewer provider is unavailable)')),
+    ).toBe(true)
     // One failure never fails the call or stops another unit's start.
     expect(calls.starts).toBe(15)
+  })
+
+  it('reports a run that failed before activation as refused with its reason', async () => {
+    const calls: Calls = { starts: 0, resumes: 0, cancels: 0 }
+    const entry = definition('task-review', { settings: settings() })
+    const target: WorkflowsToolHost = {
+      ...host([entry], [], calls),
+      dueReviewStarts: async () => [
+        {
+          definition: 'task-review',
+          label: 'auth task-review 1.1 Task',
+          selection: { change: 'auth', task: 'task-1' },
+        },
+        {
+          definition: 'task-review',
+          label: 'auth task-review 1.2 Task',
+          selection: { change: 'auth', task: 'task-2' },
+        },
+      ],
+      startRun: async (_definition, _at, selection) => {
+        calls.starts += 1
+        const run = runFor('/workspace', `run-${String(calls.starts)}`)
+        if (selection?.task === 'task-1') {
+          return {
+            run: {
+              ...run,
+              status: 'failed',
+              steps: [
+                {
+                  id: 'requirements',
+                  state: 'failed' as const,
+                  reason: 'the host subagent service is unavailable',
+                },
+              ],
+            },
+            firstStep: 'requirements',
+          }
+        }
+        return { run, firstStep: 'requirements' }
+      },
+    }
+    const text = await executeWorkflowsTool({ action: 'start', all: true }, target)
+    expect(text.split('\n')[0]).toBe('2 due review units: 1 started, 1 refused, 0 already live')
+    expect(text).toContain('refused (the host subagent service is unavailable)')
+    expect(calls.starts).toBe(2)
   })
 
   it('reports no due units without failing the call', async () => {

@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { CHANGE_NAME } from './command-parse.js';
@@ -33,6 +34,11 @@ export async function readInvolvementResult(workspace, session) {
         return error.code === 'ENOENT' ? [] : undefined;
     }
 }
+/**
+ * One atomic write per record path, in call order: two concurrent starts of one
+ * session would otherwise race the same destination rename on Windows.
+ */
+const pendingWrites = new Map();
 export async function writeInvolvement(workspace, session, changes) {
     if (!SESSION_ID.test(session))
         return;
@@ -40,14 +46,29 @@ export async function writeInvolvement(workspace, session, changes) {
     if (valid.length === 0)
         return;
     const path = involvementPath(workspace, session);
-    await mkdir(dirname(path), { recursive: true });
-    const temporary = `${path}.${String(process.pid)}.${String(Date.now())}.tmp`;
+    const previous = pendingWrites.get(path) ?? Promise.resolve();
+    const write = previous
+        .catch(() => undefined)
+        .then(async () => {
+        await mkdir(dirname(path), { recursive: true });
+        // A unique name per write: a shared temp name let the first rename consume
+        // it and the second fail with ENOENT.
+        const temporary = `${path}.${String(process.pid)}.${randomUUID()}.tmp`;
+        try {
+            await writeFile(temporary, `${JSON.stringify({ changes: valid, at: Date.now() }, null, 2)}\n`, 'utf8');
+            await rename(temporary, path);
+        }
+        finally {
+            await unlink(temporary).catch(() => undefined);
+        }
+    });
+    pendingWrites.set(path, write);
     try {
-        await writeFile(temporary, `${JSON.stringify({ changes: valid, at: Date.now() }, null, 2)}\n`, 'utf8');
-        await rename(temporary, path);
+        await write;
     }
     finally {
-        await unlink(temporary).catch(() => undefined);
+        if (pendingWrites.get(path) === write)
+            pendingWrites.delete(path);
     }
 }
 /** Merge the involvement sources, distinguishing a failed read from an empty set. */

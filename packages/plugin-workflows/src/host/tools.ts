@@ -267,17 +267,27 @@ const MAX_BATCH_UNIT_LINES = 12
 /** Longest one batch report line, label and refusal reason included. */
 const MAX_BATCH_LINE_CHARS = 200
 
-function batchLine(text: string): string {
+function batchLine(text: string, max = MAX_BATCH_LINE_CHARS): string {
   const single = text.replace(/\s+/gu, ' ').trim()
-  return single.length <= MAX_BATCH_LINE_CHARS
-    ? single
-    : `${single.slice(0, MAX_BATCH_LINE_CHARS - 1)}…`
+  return single.length <= max ? single : `${single.slice(0, max - 1)}…`
 }
 
 interface BatchOutcome {
   readonly outcome: 'started' | 'live' | 'refused'
   readonly label: string
   readonly reason?: string
+}
+
+/** One unit line: the outcome and a clipped reason survive a long label. */
+function batchUnitLine(entry: BatchOutcome): string {
+  const tail =
+    entry.outcome === 'refused'
+      ? `: refused (${batchLine(entry.reason ?? 'no reason', 120)})`
+      : `: ${entry.outcome}`
+  const head = `- ${entry.label}`
+  const room = MAX_BATCH_LINE_CHARS - tail.length
+  const clippedHead = head.length <= room ? head : `${head.slice(0, Math.max(room - 1, 1))}…`
+  return batchLine(`${clippedHead}${tail}`)
 }
 
 /**
@@ -318,6 +328,19 @@ async function startDueReviews(host: WorkflowsToolHost, at: number): Promise<str
     }
     try {
       const started = await host.startRun(definition, at, unit.selection)
+      // A review whose activation failed resolves with the failed run instead
+      // of throwing: its step carries the refusal reason.
+      const failed = started.run.steps.find((step) => step.state === 'failed')
+      if (failed !== undefined || started.run.status === 'failed') {
+        return {
+          outcome: 'refused',
+          label: unit.label,
+          reason:
+            failed?.reason ??
+            started.run.reason ??
+            `run ${started.run.id} failed before its reviewer started`,
+        }
+      }
       return { outcome: started.reused === true ? 'live' : 'started', label: unit.label }
     } catch (error) {
       return {
@@ -344,15 +367,7 @@ async function startDueReviews(host: WorkflowsToolHost, at: number): Promise<str
     `${String(outcomes.length)} due review unit${outcomes.length === 1 ? '' : 's'}: ${String(started)} started, ${String(outcomes.length - started - live)} refused, ${String(live)} already live`,
   ]
   for (const entry of outcomes.slice(0, MAX_BATCH_UNIT_LINES)) {
-    lines.push(
-      batchLine(
-        `- ${
-          entry.outcome === 'refused'
-            ? `${entry.label}: refused (${entry.reason})`
-            : `${entry.label}: ${entry.outcome}`
-        }`,
-      ),
-    )
+    lines.push(batchUnitLine(entry))
   }
   const hidden = outcomes.length - MAX_BATCH_UNIT_LINES
   if (hidden > 0) lines.push(`- and ${String(hidden)} more due review units not shown`)

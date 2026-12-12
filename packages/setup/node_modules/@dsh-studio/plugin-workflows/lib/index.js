@@ -1468,24 +1468,40 @@ export function apply(ctx, config = {}) {
     };
     /** Every change a session is involved in, for turn-close conditions. */
     const involvedChangesBySession = new Map();
+    /** One read-merge-write of a session's involvement, in call order. */
+    const involvementWrites = new Map();
     /**
      * Bind one change to a session's involvement and persist it, so a successful
-     * note attributes the change even in a session that wrote nothing else.
+     * note attributes the change even in a session that wrote nothing else. Two
+     * concurrent batch starts would otherwise merge and write the same record.
      */
     const rememberInvolvement = async (workspace, session, change) => {
         const key = `${workspace}\0${session}`;
-        const stored = await readInvolvementResult(workspace, session);
-        // A failed read must not replace the persisted record with a partial set; the
-        // caller retries instead.
-        if (stored === undefined) {
-            throw new Error('the session involvement record could not be read; no attribution was written. Retry the call.');
+        const previous = involvementWrites.get(key) ?? Promise.resolve();
+        const write = previous
+            .catch(() => undefined)
+            .then(async () => {
+            const stored = await readInvolvementResult(workspace, session);
+            // A failed read must not replace the persisted record with a partial set; the
+            // caller retries instead.
+            if (stored === undefined) {
+                throw new Error('the session involvement record could not be read; no attribution was written. Retry the call.');
+            }
+            const changes = new Set(involvedChangesBySession.get(key) ?? []);
+            for (const changeName of stored)
+                changes.add(changeName);
+            changes.add(change);
+            involvedChangesBySession.set(key, changes);
+            await writeInvolvement(workspace, session, [...changes]);
+        });
+        involvementWrites.set(key, write);
+        try {
+            await write;
         }
-        const changes = new Set(involvedChangesBySession.get(key) ?? []);
-        for (const changeName of stored)
-            changes.add(changeName);
-        changes.add(change);
-        involvedChangesBySession.set(key, changes);
-        await writeInvolvement(workspace, session, [...changes]);
+        finally {
+            if (involvementWrites.get(key) === write)
+                involvementWrites.delete(key);
+        }
     };
     /**
      * This turn's change-artifact writes, kept per session beyond the bounded
