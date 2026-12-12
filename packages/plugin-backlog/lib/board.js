@@ -160,7 +160,7 @@ export function buildBoardTool(deps) {
                 ? args.change
                 : undefined;
             const root = deps.resolveRoot(exec);
-            const token = await deps.token(exec.signal);
+            const token = await deps.token(root, exec.signal);
             const listed = await deps.gh.run('gh', [
                 'pr',
                 'list',

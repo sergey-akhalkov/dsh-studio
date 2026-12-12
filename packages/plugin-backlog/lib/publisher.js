@@ -332,7 +332,7 @@ export function buildPublishTool(deps) {
             const record = args;
             const root = deps.resolveRoot(exec);
             const config = readConfig(root);
-            const token = await deps.token(exec.signal);
+            const token = await deps.token(root, exec.signal);
             const identity = await readIdentity(root);
             const labels = Array.isArray(record.labels)
                 ? record.labels.filter((label) => typeof label === 'string')

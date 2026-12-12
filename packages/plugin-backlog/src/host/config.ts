@@ -1,4 +1,5 @@
 import { readFileSync } from 'node:fs'
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 
 /**
@@ -348,6 +349,36 @@ export function readBacklogConfig(root: string): BacklogConfig {
     text = undefined
   }
   return parseBacklogConfig(text, root)
+}
+
+/**
+ * Copy the machine-local registry into the automation checkout, whose `.dsh/`
+ * is not tracked and so is not cloned. The copy is private runtime data; the
+ * main checkout stays the place the owner edits. Returns whether a copy exists.
+ */
+export async function copyRegistryToCheckout(mainRoot: string, checkout: string): Promise<boolean> {
+  if (resolve(mainRoot) === resolve(checkout)) {
+    try {
+      return (
+        readFileSync(join(mainRoot, CONFIG_RELATIVE_PATH), { encoding: 'utf8' }).trim().length > 0
+      )
+    } catch {
+      return false
+    }
+  }
+  const target = join(checkout, CONFIG_RELATIVE_PATH)
+  let text: string
+  try {
+    text = await readFile(join(mainRoot, CONFIG_RELATIVE_PATH), 'utf8')
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+    // Removing a stale copy keeps a registry deletion effective in the checkout.
+    await rm(target, { force: true })
+    return false
+  }
+  await mkdir(dirname(target), { recursive: true })
+  await writeFile(target, text, 'utf8')
+  return true
 }
 
 /** The one job with this id, or undefined. */

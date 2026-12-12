@@ -188,7 +188,7 @@ describe('GitHub App identity', () => {
     const keyMarker = ['-----BEGIN ', '(?:RSA |EC |DSA |OPENSSH )', 'PRIVATE KEY-----'].join('')
     const tokenMarkers = [
       ['gh', '[pousr]_', '[A-Za-z0-9]{20,}'].join(''),
-      ['github', '_pat_'].join(''),
+      ['github', '_pat_', '[A-Za-z0-9_]{20,}'].join(''),
       ['sk', '-', '[A-Za-z0-9]{20,}'].join(''),
     ]
     const patterns = [new RegExp(keyMarker), ...tokenMarkers.map((pattern) => new RegExp(pattern))]

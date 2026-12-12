@@ -8,5 +8,5 @@ import type { Context } from '@deepseek-ai/cordis';
 export declare const name = "@dsh-studio/plugin-backlog";
 /** Services the registrations depend on. */
 export declare const inject: string[];
-/** Register the on-demand skill; the tools are wired with the job machinery. */
+/** Register the on-demand skill and the shared Host tools; no scan runs at registration. */
 export declare function apply(ctx: Context): void;

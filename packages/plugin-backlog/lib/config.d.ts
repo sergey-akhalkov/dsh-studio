@@ -58,6 +58,12 @@ export declare function resolveCheckoutPath(root: string, configured?: string): 
 export declare function parseBacklogConfig(text: string | undefined, root: string): BacklogConfig;
 /** Read the registry from `<root>/.dsh/backlog.json`; an absent file means defaults. */
 export declare function readBacklogConfig(root: string): BacklogConfig;
+/**
+ * Copy the machine-local registry into the automation checkout, whose `.dsh/`
+ * is not tracked and so is not cloned. The copy is private runtime data; the
+ * main checkout stays the place the owner edits. Returns whether a copy exists.
+ */
+export declare function copyRegistryToCheckout(mainRoot: string, checkout: string): Promise<boolean>;
 /** The one job with this id, or undefined. */
 export declare function jobById(config: BacklogConfig, id: string): JobConfig | undefined;
 /** Every enabled job, in registry order. */

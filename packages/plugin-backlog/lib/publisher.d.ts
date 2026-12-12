@@ -52,7 +52,7 @@ export declare function publishDraft(input: PublishInput): Promise<PublishResult
 export interface PublishToolDeps {
     readonly resolveRoot: (exec: ToolRunContext) => string;
     readonly gh: CommandRunner;
-    readonly token: (signal?: AbortSignal) => Promise<string>;
+    readonly token: (root: string, signal?: AbortSignal) => Promise<string>;
     /** Registry reader used by the tool; tests replace it. */
     readonly readConfig?: (root: string) => BacklogConfig;
 }

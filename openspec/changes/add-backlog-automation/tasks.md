@@ -25,7 +25,7 @@
 - [x] 1.8 Provision and reuse the dedicated clean automation checkout; the first install from the main
       checkout creates it and switches the creating session to it only for the task creation; verify the tasks
       capture it and the main checkout's working tree and index stay unchanged.
-- [ ] 1.9 Extend the checkout lock to the proposal, implementation, and monitor HEAD and index operations;
+- [x] 1.9 Extend the checkout lock to the proposal, implementation, and monitor HEAD and index operations;
       verify the implementation waits while the proposal holds the lock and the branch and index survive.
 - [x] 1.10 Implement the missing-prerequisite preflight (`gh auth status`, the GitHub App installation and
       token, OpenSpec root, labels, the retro row for an enabled retro job) and verify it stops with one remedy

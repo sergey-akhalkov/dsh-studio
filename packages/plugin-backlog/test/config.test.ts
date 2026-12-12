@@ -1,11 +1,32 @@
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it } from 'vitest'
 import {
+  copyRegistryToCheckout,
   DEFAULT_JOBS,
   DEFAULT_LABELS,
   DEFAULT_SECRET_KEY,
   parseBacklogConfig,
+  readBacklogConfig,
 } from '../src/host/config.ts'
+
+const cleanups: Array<() => Promise<void>> = []
+
+afterEach(async () => {
+  while (cleanups.length > 0) {
+    const cleanup = cleanups.pop()
+    if (cleanup !== undefined) await cleanup()
+  }
+})
+
+async function tempRoot(prefix: string): Promise<string> {
+  const root = await mkdtemp(join(tmpdir(), prefix))
+  cleanups.push(async () => {
+    await rm(root, { recursive: true, force: true })
+  })
+  return root
+}
 
 const ROOT = join('work', 'checkout')
 
@@ -116,5 +137,21 @@ describe('backlog registry', () => {
         }),
       ),
     ).toThrow(/exactly one entry of kind "monitor"/u)
+  })
+
+  it('copies the machine-local registry into the automation checkout and drops a stale copy', async () => {
+    const main = await tempRoot('backlog-main-')
+    const checkout = await tempRoot('backlog-checkout-')
+    await mkdir(join(main, '.dsh'), { recursive: true })
+    await writeFile(
+      join(main, '.dsh', 'backlog.json'),
+      JSON.stringify({ labels: { approval: 'ready' } }),
+      'utf8',
+    )
+    expect(await copyRegistryToCheckout(main, checkout)).toBe(true)
+    expect(readBacklogConfig(checkout).labels.approval).toBe('ready')
+    await rm(join(main, '.dsh', 'backlog.json'))
+    expect(await copyRegistryToCheckout(main, checkout)).toBe(false)
+    expect(readBacklogConfig(checkout).labels.approval).toBe(DEFAULT_LABELS.approval)
   })
 })

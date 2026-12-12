@@ -1,7 +1,28 @@
 import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { describe, expect, it } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
+
+// Any registration-time spawn would land here and fail this suite.
+const spawned = vi.hoisted(() => [] as string[])
+vi.mock('node:child_process', () => ({
+  execFile: (command: unknown) => {
+    spawned.push(String(command))
+    throw new Error(`registration must not spawn ${String(command)}`)
+  },
+}))
+
+// Installed before the first dynamic import below, so a module-level network
+// call is caught even on the first load.
+const fetchMock = vi.fn(() => {
+  throw new Error('the backlog plugin must not use the network at registration')
+})
+beforeAll(() => {
+  vi.stubGlobal('fetch', fetchMock)
+})
+afterAll(() => {
+  vi.unstubAllGlobals()
+})
 
 const packageDir = fileURLToPath(new URL('..', import.meta.url))
 const skillAsset = readFileSync(join(packageDir, 'assets', 'backlog', 'SKILL.md'), 'utf8')
@@ -43,19 +64,39 @@ async function loadPlugin(): Promise<PluginModule> {
   return (await import(pathToFileURL(file).href)) as unknown as PluginModule
 }
 
-function createContext(): { ctx: Record<string, unknown>; providers: SkillProviderShape[] } {
+interface ToolDefinitionShape {
+  name: string
+  description: string
+  parameters: Record<string, unknown>
+  output: { render: (args: unknown, value: unknown) => Array<{ type: string; text: string }> }
+  execute: (args: unknown, exec: unknown) => Promise<unknown>
+}
+
+function createContext(): {
+  ctx: Record<string, unknown>
+  providers: SkillProviderShape[]
+  tools: ToolDefinitionShape[]
+} {
   const providers: SkillProviderShape[] = []
+  const tools: ToolDefinitionShape[] = []
+  const credentials = { readRecord: () => Promise.resolve(undefined) }
   const ctx = {
-    credentials: { readRecord: () => Promise.resolve(undefined) },
+    credentials,
     skills: {
       registerProvider(create: () => SkillProviderShape): void {
         providers.push(create())
       },
     },
-    tools: { register: () => () => undefined, get: () => undefined },
-    get: () => undefined,
+    tools: {
+      register(tool: ToolDefinitionShape): () => void {
+        tools.push(tool)
+        return () => undefined
+      },
+      get: () => undefined,
+    },
+    get: (service: string) => (service === 'credentials' ? credentials : undefined),
   }
-  return { ctx, providers }
+  return { ctx, providers, tools }
 }
 
 /** Read `description` from the asset frontmatter as one collapsed line. */
@@ -76,6 +117,29 @@ describe('backlog plugin', () => {
     const plugin = await loadPlugin()
     expect(plugin.name).toBe('@dsh-studio/plugin-backlog')
     expect(plugin.inject).toEqual(['credentials', 'skills', 'tools'])
+  })
+
+  it('registers the six Host tools without spawning or using the network', async () => {
+    const plugin = await loadPlugin()
+    const { ctx, tools } = createContext()
+    plugin.apply(ctx)
+    expect(tools.map((tool) => tool.name).sort()).toEqual([
+      'backlog_admin',
+      'backlog_board',
+      'backlog_claim',
+      'backlog_config',
+      'backlog_lock',
+      'backlog_publish',
+    ])
+    for (const tool of tools) {
+      expect(tool.description).not.toBe('')
+      expect(typeof tool.execute).toBe('function')
+      const rendered = tool.output.render({}, { action: 'unchanged', fingerprint: 'abc' })
+      expect(rendered[0]?.type).toBe('text')
+      expect(rendered[0]?.text).not.toBe('')
+    }
+    expect(spawned).toEqual([])
+    expect(fetchMock).not.toHaveBeenCalled()
   })
 
   it('lists the backlog skill with the bundled rank and its own asset directory', async () => {

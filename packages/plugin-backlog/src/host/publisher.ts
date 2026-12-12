@@ -431,7 +431,7 @@ export async function publishDraft(input: PublishInput): Promise<PublishResult> 
 export interface PublishToolDeps {
   readonly resolveRoot: (exec: ToolRunContext) => string
   readonly gh: CommandRunner
-  readonly token: (signal?: AbortSignal) => Promise<string>
+  readonly token: (root: string, signal?: AbortSignal) => Promise<string>
   /** Registry reader used by the tool; tests replace it. */
   readonly readConfig?: (root: string) => BacklogConfig
 }
@@ -505,7 +505,7 @@ export function buildPublishTool(deps: PublishToolDeps): ToolDefinition {
       const record = args as Record<string, unknown>
       const root = deps.resolveRoot(exec)
       const config = readConfig(root)
-      const token = await deps.token(exec.signal)
+      const token = await deps.token(root, exec.signal)
       const identity = await readIdentity(root)
       const labels = Array.isArray(record.labels)
         ? record.labels.filter((label): label is string => typeof label === 'string')

@@ -37,7 +37,7 @@ export interface BoardToolDeps {
     readonly resolveRoot: (exec: ToolRunContext) => string;
     readonly gh: CommandRunner;
     /** Mint the app installation token for this read. */
-    readonly token: (signal?: AbortSignal) => Promise<string>;
+    readonly token: (root: string, signal?: AbortSignal) => Promise<string>;
 }
 /** The read-only board tool; it lists pull requests and reads local records only. */
 export declare function buildBoardTool(deps: BoardToolDeps): ToolDefinition;

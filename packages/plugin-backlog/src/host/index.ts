@@ -3,6 +3,25 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { Context } from '@deepseek-ai/cordis'
 import type { SkillCandidate, SkillProvider } from '@deepseek-ai/dsh-skill'
+import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
+import { buildBoardTool } from './board.js'
+import { defaultCommandRunner } from './command.js'
+import { readBacklogConfig } from './config.js'
+import {
+  type CredentialReader,
+  fetchGithubApi,
+  mintInstallationToken,
+  readPrivateKey,
+} from './github.js'
+import { buildPublishTool } from './publisher.js'
+import type { ScheduleApi } from './schedule.js'
+import {
+  buildAdminTool,
+  buildClaimTool,
+  buildConfigTool,
+  buildLockTool,
+  type HostSeams,
+} from './tools.js'
 
 /**
  * Backlog-automation plugin: registers the machine-local job registry and the
@@ -78,7 +97,54 @@ function createSkillProvider(note: string): SkillProvider {
   }
 }
 
-/** Register the on-demand skill; the tools are wired with the job machinery. */
+/** The session's effective working directory, or the process directory as a fallback. */
+function workspaceOf(exec: ToolRunContext): string {
+  const agent = exec.agent as unknown as { session?: { header?: { cwd?: string } } } | undefined
+  const cwd = agent?.session?.header?.cwd
+  return typeof cwd === 'string' && cwd.trim() !== '' ? cwd : process.cwd()
+}
+
+/** Register the on-demand skill and the shared Host tools; no scan runs at registration. */
 export function apply(ctx: Context): void {
   ctx.skills.registerProvider(() => createSkillProvider(skillAdapterNote()))
+
+  const credentials = ctx.get('credentials') as CredentialReader | undefined
+  const api = fetchGithubApi()
+  const readConfig = readBacklogConfig
+  const seams: HostSeams = {
+    resolveRoot: workspaceOf,
+    gh: defaultCommandRunner,
+    openspec: defaultCommandRunner,
+    git: defaultCommandRunner,
+    api,
+    credentials: credentials ?? { readRecord: () => Promise.resolve(undefined) },
+    schedule: () => ctx.get('schedule') as ScheduleApi | undefined,
+    tools: { get: (toolName: string) => ctx.tools.get(toolName) },
+    readConfig,
+    now: () => Date.now(),
+  }
+
+  const token = async (root: string, signal?: AbortSignal): Promise<string> => {
+    const config = readConfig(root)
+    const privateKey = await readPrivateKey(seams.credentials, config.app.privateKeySecret)
+    return (
+      await mintInstallationToken({
+        appId: config.app.appId,
+        installationId: config.app.installationId,
+        privateKey,
+        api,
+        ...(signal === undefined ? {} : { signal }),
+      })
+    ).token
+  }
+
+  const tools: ToolDefinition[] = [
+    buildConfigTool(seams),
+    buildAdminTool(seams),
+    buildClaimTool(seams),
+    buildLockTool(seams),
+    buildBoardTool({ resolveRoot: workspaceOf, gh: defaultCommandRunner, token }),
+    buildPublishTool({ resolveRoot: workspaceOf, gh: defaultCommandRunner, token }),
+  ]
+  for (const tool of tools) ctx.tools.register(tool)
 }

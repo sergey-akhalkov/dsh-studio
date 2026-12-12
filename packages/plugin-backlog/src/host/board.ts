@@ -192,7 +192,7 @@ export interface BoardToolDeps {
   readonly resolveRoot: (exec: ToolRunContext) => string
   readonly gh: CommandRunner
   /** Mint the app installation token for this read. */
-  readonly token: (signal?: AbortSignal) => Promise<string>
+  readonly token: (root: string, signal?: AbortSignal) => Promise<string>
 }
 
 /** The read-only board tool; it lists pull requests and reads local records only. */
@@ -216,7 +216,7 @@ export function buildBoardTool(deps: BoardToolDeps): ToolDefinition {
           ? (args as { change: string }).change
           : undefined
       const root = deps.resolveRoot(exec)
-      const token = await deps.token(exec.signal)
+      const token = await deps.token(root, exec.signal)
       const listed = await deps.gh.run(
         'gh',
         [
