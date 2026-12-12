@@ -83,6 +83,8 @@ export type LockResult = {
  * covers HEAD and index work, and lane worktrees never take it.
  */
 export declare function acquireCheckoutLock(request: LockRequest): Promise<LockResult>;
+/** Extend a held checkout lock; false when this run no longer owns it. */
+export declare function renewCheckoutLock(root: string, runId: string, ttlMs: number, now?: number): Promise<boolean>;
 /** Release the checkout lock when this run owns it. */
 export declare function releaseCheckoutLock(root: string, runId: string): Promise<boolean>;
 /** Run one HEAD/index action while holding the checkout lock and always release it. */
@@ -131,6 +133,15 @@ export interface BatchRecord {
     readonly startedAt: string;
     readonly updatedAt: string;
 }
+/** The scheduled tasks one main checkout owns, keyed by registry job id. */
+export interface TaskBinding {
+    readonly checkout: string;
+    readonly jobs: Readonly<Record<string, string>>;
+}
+/** The persisted task binding of the main checkout that ran bootstrap or sync. */
+export declare function taskBindingFile(root: string): string;
+export declare function readTaskBinding(root: string): Promise<TaskBinding | undefined>;
+export declare function writeTaskBinding(root: string, binding: TaskBinding): Promise<void>;
 /** Store one batch journal entry. */
 export declare function writeBatch(root: string, record: BatchRecord): Promise<void>;
 export declare function readBatch(root: string, id: string): Promise<BatchRecord | undefined>;

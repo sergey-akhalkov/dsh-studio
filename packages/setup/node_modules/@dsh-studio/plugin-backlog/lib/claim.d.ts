@@ -36,9 +36,11 @@ export type ClaimCreateResult = {
     readonly status: number;
 };
 /**
- * Create or take over a change claim. A live claim is refused untouched; an
- * expired claim releases its stale ref first, then records the new run and
- * lease before the Create Reference call.
+ * Create or take over a change claim. A live claim is refused untouched; a
+ * same-run claim whose Create Reference response was lost is compared with the
+ * existing ref before anything is re-created, so a crashed response can never
+ * orphan the ref or delete the record. An expired claim releases its stale ref
+ * first, then records the new run and lease before the Create Reference call.
  */
 export declare function createClaim(input: ClaimCreateInput): Promise<ClaimCreateResult>;
 export interface ClaimReleaseInput {

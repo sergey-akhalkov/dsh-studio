@@ -17,5 +17,14 @@ export interface CommandRunner {
         readonly signal?: AbortSignal;
     }): Promise<CommandResult>;
 }
+/**
+ * Resolve one external CLI for `execFile`. A Windows CLI installed as a
+ * `.cmd`/`.ps1` shim (`openspec`) cannot be spawned directly, so it runs
+ * through `cmd.exe /c`; elsewhere the command is spawned as-is.
+ */
+export declare function commandInvocation(command: string, args: readonly string[], platform?: NodeJS.Platform, comspec?: string | undefined): {
+    readonly command: string;
+    readonly args: string[];
+};
 /** The real runner: no shell, bounded time and output, errors reported as exit codes. */
 export declare const defaultCommandRunner: CommandRunner;

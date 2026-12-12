@@ -18,8 +18,15 @@ export interface ProvisionResult {
     readonly created: boolean;
 }
 /**
- * Reuse a Git checkout at the configured path, or clone the main checkout into
- * it. Only the clone reads the main checkout; its working tree and index are
- * never written.
+ * Reuse a Git checkout at the configured path, or clone the main checkout's
+ * repository remote into it. Only the remote is read; the main checkout's
+ * working tree and index are never written.
  */
 export declare function provisionAutomationCheckout(input: ProvisionInput): Promise<ProvisionResult>;
+/**
+ * Validate the configured checkout before bootstrap or sync writes anything:
+ * it must be a plain clone root of the repository remote, never the main
+ * checkout, a directory inside it, a subdirectory of another checkout, or a
+ * linked worktree.
+ */
+export declare function validateAutomationCheckout(input: ProvisionInput): Promise<string>;
