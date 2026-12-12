@@ -12,7 +12,7 @@
 - [x] 1.4 Implement the GitHub App token helper (app id, installation id, private key from a profile secret,
       per-run installation token) and make every automation write use the app's token; verify no private key
       or token is tracked and a review by the app cannot count as the owner's approval.
-- [ ] 1.5 Implement the git-ignored `.dsh/backlog/` state (lease, batch journal, presentation comment and
+- [x] 1.5 Implement the git-ignored `.dsh/backlog/` state (lease, batch journal, presentation comment and
       head, the owner's approval review id and commit, the app's and monitor's identities, fingerprint, run
       report) and the checkout lock; verify tests cover claim, expiry, recovery, and a waiting branch switch.
 - [ ] 1.6 Implement the change claim through the GitHub Create Reference API with the full ref
