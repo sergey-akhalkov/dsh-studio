@@ -2,6 +2,7 @@ import { execFile, spawn } from 'node:child_process'
 import { type Dirent, readdirSync, realpathSync, statSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { delimiter, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import type { WorkspaceChangeRows } from './workspace-reads.js'
 
 /**
  * Read the workspace's OpenSpec changes through the documented CLI, then join
@@ -77,6 +78,14 @@ export interface WorkspaceChangeList {
   readonly counts: ChangeListCounts
   /** The workflows engine is present; its live route may be polled. */
   readonly reviewAvailable?: boolean
+}
+
+/**
+ * An already running CLI membership read of the same workspace, so the list and
+ * a detail read for the current version share one `openspec list` execution.
+ */
+export interface WorkspaceReadOptions {
+  readonly rows?: WorkspaceChangeRows | Promise<WorkspaceChangeRows>
 }
 
 /** One row of the capability inventory. */
@@ -652,10 +661,7 @@ function parseCliRow(entry: unknown): WorkspaceChangeRow {
  * @param workspace - absolute session working directory.
  * @throws a readable error for a missing CLI, no local root, a timeout, or malformed output.
  */
-export async function readWorkspaceChangeRows(workspace: string): Promise<{
-  readonly changes: WorkspaceChangeRow[]
-  readonly archived: WorkspaceChangeRow[]
-}> {
+export async function readWorkspaceChangeRows(workspace: string): Promise<WorkspaceChangeRows> {
   const parsed = await runOpenSpecJson(workspace, ['list', '--all', '--json'], 'list --all')
   if (!Array.isArray(parsed.changes)) throw new Error(MALFORMED_MESSAGE)
   const rows = parsed.changes.map(parseCliRow)
@@ -1007,11 +1013,16 @@ function defaultGitRunner(args: readonly string[], cwd: string): Promise<string>
  * rows travel only in `archived`, and `counts` makes the root header complete
  * before the Specs segment has ever loaded.
  * @param workspace - absolute session working directory.
+ * @param options - an already running membership read to share, when the caller
+ *   read the same workspace's CLI rows for this version.
  * @throws a readable error for a missing CLI, no local root, a timeout, or malformed output.
  */
-export async function listWorkspaceChanges(workspace: string): Promise<WorkspaceChangeList> {
+export async function listWorkspaceChanges(
+  workspace: string,
+  options: WorkspaceReadOptions = {},
+): Promise<WorkspaceChangeList> {
   const [rows, capabilities] = await Promise.all([
-    readWorkspaceChangeRows(workspace),
+    options.rows ?? readWorkspaceChangeRows(workspace),
     listWorkspaceCapabilities(workspace),
   ])
   const git = await readGitLog(workspace, ['openspec/specs', 'openspec/changes'])

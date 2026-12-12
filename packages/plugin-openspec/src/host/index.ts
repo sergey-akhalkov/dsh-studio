@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs'
+import { readFileSync, realpathSync, statSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { dirname, join, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -14,9 +14,13 @@ import {
 import {
   archiveWorkspaceChange,
   listWorkspaceChanges,
+  NO_LOCAL_ROOT_MESSAGE,
+  readWorkspaceChangeRows,
+  type WorkspaceChangeRows,
   type WorkspaceChangeList,
 } from './change-list.js'
 import { registerWorkflowsContribution } from './workflows.js'
+import { type VersionedRead, WorkspaceReads } from './workspace-reads.js'
 
 /**
  * OpenSpec plugin: registers the six generated core skills from a pinned
@@ -444,9 +448,10 @@ export const SNAPSHOT_TTL_MS = 5_000
 /** Most stored responses kept per workspace; the oldest read is dropped first. */
 export const SNAPSHOT_MAX_ENTRIES = 32
 
-/** One stored successful route response and when it was read. */
+/** One stored successful route response, the data version it describes, and when it was read. */
 interface SnapshotEntry {
   readonly at: number
+  readonly version: number
   readonly value: unknown
 }
 
@@ -456,12 +461,12 @@ interface SnapshotStore {
   readonly reads: Map<string, Promise<unknown>>
 }
 
-/** The snapshot state of one route registration, keyed by workspace. */
+/** The snapshot state of one route registration, keyed by canonical workspace. */
 type SnapshotStores = Map<string, SnapshotStore>
 
-/** The request identity the route already uses: session, view, item, family. */
-function snapshotKey(session: string, view: string, item: string, archived: boolean): string {
-  return `${session}\u0000${view}\u0000${item}\u0000${archived ? 'archived' : 'active'}`
+/** The request identity the route already uses: view, item, family. */
+function snapshotKey(view: string, item: string, archived: boolean): string {
+  return `${view}\u0000${item}\u0000${archived ? 'archived' : 'active'}`
 }
 
 /** Drop every entry past the window and every workspace store left empty. */
@@ -477,17 +482,19 @@ function pruneSnapshots(stores: SnapshotStores, now: number): void {
 /**
  * Serve one repeated read from the workspace snapshot, or run and store it.
  *
- * A stored value inside the window wins unless the request passes `fresh=1`;
- * a concurrent request joins the in-flight read for the same key. Only a
- * successful read is stored, and a newer read always replaces an older one
- * that started before it.
+ * A stored value of the current data version inside the window wins unless the
+ * request passes `fresh=1`; a concurrent request joins the in-flight read for
+ * the same key. Only a successful read is stored, and a result computed from a
+ * version a write already superseded is returned to its caller but never
+ * stored as current.
  */
 async function snapshotRead<T>(
   stores: SnapshotStores,
   workspace: string,
   key: string,
   fresh: boolean,
-  read: () => Promise<T>,
+  currentVersion: () => number,
+  read: () => Promise<VersionedRead<T>>,
 ): Promise<T> {
   pruneSnapshots(stores, Date.now())
   let store = stores.get(workspace)
@@ -497,23 +504,27 @@ async function snapshotRead<T>(
   }
   if (!fresh) {
     const stored = store.entries.get(key)
-    if (stored !== undefined) return stored.value as T
+    if (stored !== undefined && stored.version === currentVersion()) return stored.value as T
     const running = store.reads.get(key)
     if (running !== undefined) return running as Promise<T>
   }
   const run: Promise<T> = read().then(
-    (value) => {
+    (result) => {
       // A newer read for this key owns the entry; an older one never publishes.
-      if (store.reads.get(key) !== run) return value
+      if (store.reads.get(key) !== run) return result.value
       store.reads.delete(key)
-      store.entries.delete(key)
-      store.entries.set(key, { at: Date.now(), value })
-      while (store.entries.size > SNAPSHOT_MAX_ENTRIES) {
-        const oldest = store.entries.keys().next().value
-        if (oldest === undefined) break
-        store.entries.delete(oldest)
+      if (result.version === currentVersion()) {
+        store.entries.delete(key)
+        store.entries.set(key, { at: Date.now(), version: result.version, value: result.value })
+        while (store.entries.size > SNAPSHOT_MAX_ENTRIES) {
+          const oldest = store.entries.keys().next().value
+          if (oldest === undefined) break
+          store.entries.delete(oldest)
+        }
+      } else {
+        store.entries.delete(key)
       }
-      return value
+      return result.value
     },
     (error: unknown) => {
       if (store.reads.get(key) === run) store.reads.delete(key)
@@ -527,6 +538,45 @@ async function snapshotRead<T>(
 /** A completed archive drops every stored response of that workspace. */
 function clearWorkspaceSnapshots(stores: SnapshotStores, workspace: string): void {
   stores.delete(workspace)
+}
+
+/** Canonical path of one confirmed workspace; aliases of one directory share reads. */
+export function canonicalWorkspace(workspace: string): string {
+  try {
+    return realpathSync.native(workspace)
+  } catch {
+    return resolve(workspace)
+  }
+}
+
+/** A canonical workspace whose own local OpenSpec root was confirmed, or the refusal. */
+type ResolvedReadWorkspace =
+  | { readonly workspace: string }
+  | { readonly response: Response }
+
+/**
+ * Resolve the live session's workspace, canonicalize it, and confirm its own
+ * local `openspec/` root before any shared read can answer. A session that is
+ * not live, and a workspace whose root is missing, never reach shared data.
+ */
+function readWorkspaceOf(services: ChangeRouteServices, request: Request): ResolvedReadWorkspace {
+  const resolved = sessionWorkspace(services, request)
+  if ('response' in resolved) return resolved
+  const workspace = canonicalWorkspace(resolved.workspace)
+  try {
+    if (statSync(join(workspace, 'openspec')).isDirectory()) return { workspace }
+  } catch {
+    // The root is missing or unreadable; the shared stores must not answer.
+  }
+  return { response: jsonResponse(500, { error: NO_LOCAL_ROOT_MESSAGE }) }
+}
+
+/** The current-version CLI membership rows of one workspace, shared by list and detail. */
+function workspaceMembership(
+  reads: WorkspaceReads,
+  workspace: string,
+): Promise<VersionedRead<WorkspaceChangeRows>> {
+  return reads.read(workspace, 'rows', () => readWorkspaceChangeRows(workspace))
 }
 
 /**

@@ -31,6 +31,7 @@ import {
   scanArchiveProducers,
   specsRoot,
   type WorkspaceChangeRow,
+  type WorkspaceReadOptions,
 } from './change-list.js'
 
 /**
@@ -597,14 +598,16 @@ function historyEntries(
  * @param workspace - absolute session working directory.
  * @param name - a change name the CLI reports for the matching family.
  * @param archived - resolve the name against the archived list only.
+ * @param options - the current CLI membership read to share with the list route.
  * @throws a readable error when the change is unreported, escapes the root, or an artifact is unreadable.
  */
 export async function readWorkspaceChange(
   workspace: string,
   name: string,
   archived = false,
+  options: WorkspaceReadOptions = {},
 ): Promise<WorkspaceChangeDetail> {
-  const rows = await readWorkspaceChangeRows(workspace)
+  const rows = await (options.rows ?? readWorkspaceChangeRows(workspace))
   const family = archived ? rows.archived : rows.changes
   const row = family.find((change) => change.name === name)
   if (row === undefined) {
