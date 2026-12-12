@@ -56,10 +56,15 @@ export type RepairAction =
   | 'refresh-review'
   | 'fix-findings'
   | 'retry-review'
+  | 'start-integration-review'
+  | 'refresh-integration-review'
+  | 'fix-integration-findings'
+  | 'retry-integration-review'
 
 /** The composer draft for one status action; the user sends it. */
 export function repairDraft(action: RepairAction, name: string, findings = 0): string {
   const review = `workflows(action: "start", definitionId: "spec-review", change: "${name}")`
+  const integration = `workflows(action: "start", definitionId: "integration-review", change: "${name}")`
   switch (action) {
     case 'finish-planning':
       return `Finish the plan for the OpenSpec change ${name}: complete its design, delta specs and tasks so it is ready to apply.`
@@ -71,6 +76,14 @@ export function repairDraft(action: RepairAction, name: string, findings = 0): s
       return `The AI spec review of the OpenSpec change ${name} reported ${String(findings)} findings. Fix them, then re-run the review with ${review} and report the verdict.`
     case 'retry-review':
       return `The AI spec review of the OpenSpec change ${name} failed. Re-run it with ${review} and report the verdict; if it fails again, report why.`
+    case 'start-integration-review':
+      return `Review the OpenSpec change ${name} if it has no current integration review PASS: start it with ${integration} and report the verdict.`
+    case 'refresh-integration-review':
+      return `The AI integration review of the OpenSpec change ${name} is outdated because the worktree changed after the review. Re-run it with ${integration} and report the verdict.`
+    case 'fix-integration-findings':
+      return `The AI integration review of the OpenSpec change ${name} reported ${String(findings)} findings. Fix them, then re-run the review with ${integration} and report the verdict.`
+    case 'retry-integration-review':
+      return `The AI integration review of the OpenSpec change ${name} failed. Re-run it with ${integration} and report the verdict; if it fails again, report why.`
   }
 }
 
@@ -121,6 +134,8 @@ export interface ReviewTaskState {
 /** The optional `review` field an active change row may carry. */
 export interface ChangeReviewSummary {
   readonly spec: ReviewSpecState | null
+  /** Present only while the archive gate's integration obligation exists. */
+  readonly integration?: ReviewSpecState | null
   readonly tasks: ReviewTaskState | null
 }
 
@@ -865,12 +880,62 @@ export function changeProgress(row: {
   }
 }
 
+/** The integration unit: PASS, outdated, findings, error, or not reviewed. */
+function reviewIntegrationUnit(
+  integration: ReviewSpecState | null,
+  t: (key: string) => string,
+  now: Date,
+): ReviewUnit {
+  if (integration === null) {
+    return {
+      label: t('review.integrationMissing'),
+      dot: 'warning',
+      tooltip: t('review.integrationMissingTooltip'),
+      action: 'start-integration-review',
+    }
+  }
+  if (integration.verdict === 'PASS' && integration.current) {
+    const relative = relativeLabel(integration.at, now)
+    const reviewer =
+      integration.model === undefined
+        ? integration.reviewer
+        : `${integration.reviewer} (${integration.model})`
+    return {
+      label: t('review.integrationPass'),
+      dot: 'done',
+      tooltip: `${t('review.integrationPassTooltip')} ${reviewer}${relative === null ? '' : ` · ${relative}`}`,
+    }
+  }
+  if (!integration.current) {
+    return {
+      label: t('review.integrationOutdated'),
+      dot: 'warning',
+      tooltip: t('review.integrationStaleTooltip'),
+      action: 'refresh-integration-review',
+    }
+  }
+  if (integration.verdict === 'FINDINGS') {
+    return {
+      label: `${t('review.integrationFindings')}: ${String(integration.findings)} ${t('review.findings')}`,
+      dot: 'error',
+      tooltip: t('review.integrationFindingsTooltip'),
+      action: 'fix-integration-findings',
+      findings: integration.findings,
+    }
+  }
+  return {
+    label: t('review.integrationError'),
+    dot: 'error',
+    tooltip: t('review.integrationErrorTooltip'),
+    action: 'retry-integration-review',
+  }
+}
+
 /**
- * The card's review labels: the static spec verdict, with a live review
- * replacing only its own unit, so a running review is never rendered as
- * settled. Settled task coverage is the card's review progress bar, not a
- * label. An integration review has no settled unit; it shows only while it
- * runs or waits.
+ * The card's review labels: the settled whole-spec unit followed by the settled
+ * integration unit, with a live review replacing only its own unit, so a
+ * running review is never rendered as settled. Settled task coverage is the
+ * card's review progress bar, not a label.
  */
 export function reviewUnits(
   review: ChangeReviewSummary | undefined,
@@ -884,10 +949,15 @@ export function reviewUnits(
   const specLive = liveOf('spec')
   if (specLive !== undefined) units.push(reviewLiveUnit(specLive, t, now))
   else if (review !== undefined) units.push(reviewSpecUnit(review.spec, t, now))
-  const tasksLive = liveOf('tasks')
-  if (tasksLive !== undefined) units.push(reviewLiveUnit(tasksLive, t, now))
+  // The settled integration unit follows the whole-spec unit; a live integration
+  // entry replaces only its own unit and never renders as settled.
   const integrationLive = liveOf('integration')
   if (integrationLive !== undefined) units.push(reviewLiveUnit(integrationLive, t, now))
+  else if (review?.integration !== undefined) {
+    units.push(reviewIntegrationUnit(review.integration, t, now))
+  }
+  const tasksLive = liveOf('tasks')
+  if (tasksLive !== undefined) units.push(reviewLiveUnit(tasksLive, t, now))
   return units
 }
 
@@ -1207,7 +1277,15 @@ export function decodeReview(value: unknown): ChangeReviewSummary | undefined {
   if (rawSpec !== null && rawSpec !== undefined && spec === null) return undefined
   const tasks = rawTasks === null || rawTasks === undefined ? null : decodeReviewTasks(rawTasks)
   if (rawTasks !== null && rawTasks !== undefined && tasks === null) return undefined
-  return { spec, tasks }
+  // The integration unit is additive: a malformed value drops only that field,
+  // so an older host and a broken record both keep the row's other units.
+  let integration: ChangeReviewSummary['integration']
+  const rawIntegration = value.integration
+  if (rawIntegration === null) integration = null
+  else if (rawIntegration !== undefined) {
+    integration = decodeReviewSpec(rawIntegration) ?? undefined
+  }
+  return { spec, tasks, ...(integration === undefined ? {} : { integration }) }
 }
 
 /** Additive delta capability ids; a malformed value falls back to the fixed artifacts. */
