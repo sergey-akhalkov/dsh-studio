@@ -27,7 +27,7 @@
       capture it and the main checkout's working tree and index stay unchanged.
 - [ ] 1.9 Extend the checkout lock to the proposal, implementation, and monitor HEAD and index operations;
       verify the implementation waits while the proposal holds the lock and the branch and index survive.
-- [ ] 1.10 Implement the missing-prerequisite preflight (`gh auth status`, the GitHub App installation and
+- [x] 1.10 Implement the missing-prerequisite preflight (`gh auth status`, the GitHub App installation and
       token, OpenSpec root, labels, the retro row for an enabled retro job) and verify it stops with one remedy
       line and writes nothing.
 - [ ] 1.11 Implement the read-only owner board that lists for each change the proposal pull request, the

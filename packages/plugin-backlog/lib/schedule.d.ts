@@ -1,4 +1,4 @@
-import type { BacklogConfig, JobConfig } from './config.ts';
+import type { BacklogConfig, JobConfig } from './config.js';
 /**
  * The Harness schedule boundary. The bootstrap creates exactly one task per
  * enabled job plus exactly one monitor task from the registry, and the sync

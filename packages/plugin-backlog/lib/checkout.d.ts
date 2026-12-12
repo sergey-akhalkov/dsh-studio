@@ -1,4 +1,4 @@
-import type { CommandRunner } from './command.ts';
+import type { CommandRunner } from './command.js';
 /**
  * The dedicated automation checkout: one clean clone beside the main checkout,
  * shared by the proposal, implementation, and monitor sessions. It is a plain

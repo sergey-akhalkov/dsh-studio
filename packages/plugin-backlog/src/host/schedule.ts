@@ -1,4 +1,4 @@
-import type { BacklogConfig, JobConfig } from './config.ts'
+import type { BacklogConfig, JobConfig } from './config.js'
 
 /**
  * The Harness schedule boundary. The bootstrap creates exactly one task per
@@ -162,7 +162,11 @@ export async function applyBacklogTasks(
     }
     // One job owns one task; a duplicate left by an older install is removed.
     for (const duplicate of matches.slice(1)) {
-      await input.schedule.edit({ id: duplicate.id, action: 'delete' }, input.actorSessionId, input.signal)
+      await input.schedule.edit(
+        { id: duplicate.id, action: 'delete' },
+        input.actorSessionId,
+        input.signal,
+      )
       removed.push(job.id)
     }
     if (task.prompt !== prompt || task.rrule !== job.rrule) {
@@ -184,7 +188,11 @@ export async function applyBacklogTasks(
       if (job.enabled) continue
       const title = backlogTaskTitle(job.id)
       for (const task of backlog.get(title) ?? []) {
-        await input.schedule.edit({ id: task.id, action: 'delete' }, input.actorSessionId, input.signal)
+        await input.schedule.edit(
+          { id: task.id, action: 'delete' },
+          input.actorSessionId,
+          input.signal,
+        )
         removed.push(job.id)
       }
     }

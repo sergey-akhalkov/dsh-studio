@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs'
 import { mkdir } from 'node:fs/promises'
 import { dirname } from 'node:path'
-import type { CommandRunner } from './command.ts'
+import type { CommandRunner } from './command.js'
 
 /**
  * The dedicated automation checkout: one clean clone beside the main checkout,
@@ -24,7 +24,11 @@ export interface ProvisionResult {
   readonly created: boolean
 }
 
-async function isGitCheckout(git: CommandRunner, path: string, signal?: AbortSignal): Promise<boolean> {
+async function isGitCheckout(
+  git: CommandRunner,
+  path: string,
+  signal?: AbortSignal,
+): Promise<boolean> {
   const result = await git.run('git', ['rev-parse', '--git-dir'], {
     cwd: path,
     ...(signal === undefined ? {} : { signal }),
@@ -37,9 +41,7 @@ async function isGitCheckout(git: CommandRunner, path: string, signal?: AbortSig
  * it. Only the clone reads the main checkout; its working tree and index are
  * never written.
  */
-export async function provisionAutomationCheckout(
-  input: ProvisionInput,
-): Promise<ProvisionResult> {
+export async function provisionAutomationCheckout(input: ProvisionInput): Promise<ProvisionResult> {
   if (existsSync(input.checkoutPath)) {
     if (await isGitCheckout(input.git, input.checkoutPath, input.signal)) {
       return { path: input.checkoutPath, created: false }

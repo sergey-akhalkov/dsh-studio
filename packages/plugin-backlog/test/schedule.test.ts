@@ -27,14 +27,12 @@ class FakeSchedule implements ScheduleApi {
   edits: RecordedEdit[] = []
   private next = 1
 
-  create(
-    request: {
-      readonly title: string
-      readonly prompt: string
-      readonly timing: { readonly kind: 'rrule'; readonly rrule: string }
-      readonly target: { readonly kind: 'new'; readonly create: { readonly cwd: string } }
-    },
-  ): Promise<ScheduleTask> {
+  create(request: {
+    readonly title: string
+    readonly prompt: string
+    readonly timing: { readonly kind: 'rrule'; readonly rrule: string }
+    readonly target: { readonly kind: 'new'; readonly create: { readonly cwd: string } }
+  }): Promise<ScheduleTask> {
     this.creates.push({
       title: request.title,
       prompt: request.prompt,
@@ -65,19 +63,23 @@ class FakeSchedule implements ScheduleApi {
     })
   }
 
-  edit(request: {
-    readonly id: string
-    readonly action: 'delete'
-  } | {
-    readonly id: string
-    readonly action: 'update'
-    readonly patch: {
-      readonly title?: string
-      readonly prompt?: string
-      readonly timing?: { readonly kind: 'rrule'; readonly rrule: string }
-      readonly target?: { readonly kind: 'new'; readonly create: { readonly cwd: string } }
-    }
-  }): Promise<unknown> {
+  edit(
+    request:
+      | {
+          readonly id: string
+          readonly action: 'delete'
+        }
+      | {
+          readonly id: string
+          readonly action: 'update'
+          readonly patch: {
+            readonly title?: string
+            readonly prompt?: string
+            readonly timing?: { readonly kind: 'rrule'; readonly rrule: string }
+            readonly target?: { readonly kind: 'new'; readonly create: { readonly cwd: string } }
+          }
+        },
+  ): Promise<unknown> {
     this.edits.push({
       id: request.id,
       action: request.action,
@@ -123,7 +125,9 @@ describe('bootstrap and sync', () => {
     const enabled = config.jobs.filter((job) => job.enabled)
     expect(plan.created).toEqual(enabled.map((job) => job.id))
     expect(schedule.creates).toHaveLength(enabled.length)
-    expect(schedule.creates.filter((create) => create.title === backlogTaskTitle('monitor'))).toHaveLength(1)
+    expect(
+      schedule.creates.filter((create) => create.title === backlogTaskTitle('monitor')),
+    ).toHaveLength(1)
     expect(schedule.creates.every((create) => create.cwd === CHECKOUT)).toBe(true)
     expect(schedule.tasks.every((task) => task.title.startsWith('Backlog: '))).toBe(true)
     const monitor = schedule.creates.find((create) => create.title === backlogTaskTitle('monitor'))
@@ -136,7 +140,10 @@ describe('bootstrap and sync', () => {
     const before = parseBacklogConfig(undefined, ROOT)
     await applyBacklogTasks({ config: before, checkoutPath: CHECKOUT, schedule, remove: false })
     const createsBefore = schedule.creates.length
-    const after = parseBacklogConfig(JSON.stringify({ jobs: [{ id: 'monitor', enabled: false }] }), ROOT)
+    const after = parseBacklogConfig(
+      JSON.stringify({ jobs: [{ id: 'monitor', enabled: false }] }),
+      ROOT,
+    )
     const plan = await applyBacklogTasks({
       config: after,
       checkoutPath: CHECKOUT,
@@ -155,10 +162,7 @@ describe('bootstrap and sync', () => {
     const rrule = 'DTSTART:20270101T120000Z\nRRULE:FREQ=WEEKLY'
     const before = parseBacklogConfig(undefined, ROOT)
     await applyBacklogTasks({ config: before, checkoutPath: CHECKOUT, schedule, remove: false })
-    const after = parseBacklogConfig(
-      JSON.stringify({ jobs: [{ id: 'proposal', rrule }] }),
-      ROOT,
-    )
+    const after = parseBacklogConfig(JSON.stringify({ jobs: [{ id: 'proposal', rrule }] }), ROOT)
     const plan = await applyBacklogTasks({
       config: after,
       checkoutPath: CHECKOUT,
