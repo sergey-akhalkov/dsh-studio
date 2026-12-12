@@ -184,6 +184,19 @@ describe('backlog state', () => {
     // A stale record without a live owner never refuses the next scheduler.
     expect(await readLease(root, 'proposal', 4_000)).toMatchObject({ active: true })
   })
+
+  it('recovers one expired lease for exactly one of two concurrent runs', async () => {
+    const root = await tempRoot()
+    await acquireLease({ root, job: 'proposal', runId: 'run-0', ttlMs: 600, now: 0 })
+    const [first, second] = await Promise.all([
+      acquireLease({ root, job: 'proposal', runId: 'run-1', ttlMs: 60_000, now: 1_000 }),
+      acquireLease({ root, job: 'proposal', runId: 'run-2', ttlMs: 60_000, now: 1_000 }),
+    ])
+    expect([first.acquired, second.acquired].filter(Boolean)).toHaveLength(1)
+    const winner = first.acquired ? 'run-1' : 'run-2'
+    // The winner's record is the surviving one; recovery never overwrites it.
+    expect((await readLease(root, 'proposal', 1_000))?.lease.runId).toBe(winner)
+  })
 })
 
 describe('checkout lock', () => {
@@ -325,5 +338,92 @@ describe('checkout lock', () => {
     )
     expect(outcome).toMatchObject({ acquired: true, value: 'saw automation/change/A' })
     expect(await readFile(checkoutLockFile(root), 'utf8').catch(() => 'absent')).toBe('absent')
+  })
+
+  it('recovers one expired lock for exactly one of three concurrent owners', async () => {
+    const root = await tempRoot()
+    const git = fakeGit()
+    const stale = await acquireCheckoutLock({
+      root,
+      job: 'proposal',
+      runId: 'run-0',
+      git: git.runner,
+      ttlMs: 600,
+      waitMs: 0,
+      now: () => 0,
+    })
+    expect(stale.acquired).toBe(true)
+    const attempts = await Promise.all(
+      ['run-1', 'run-2', 'run-3'].map((runId) =>
+        acquireCheckoutLock({
+          root,
+          job: 'monitor',
+          runId,
+          git: git.runner,
+          ttlMs: 60_000,
+          waitMs: 0,
+          now: () => 1_000,
+        }),
+      ),
+    )
+    const owners = attempts.flatMap((attempt) => (attempt.acquired ? [attempt.lock.runId] : []))
+    expect(owners).toHaveLength(1)
+    // The recovery re-reads the owner and never deletes a lock it did not take.
+    expect(await readFile(checkoutLockFile(root), 'utf8')).toContain(`"runId": "${owners[0]}"`)
+    expect(await releaseCheckoutLock(root, 'run-0')).toBe(false)
+    expect(await releaseCheckoutLock(root, owners[0] as string)).toBe(true)
+  })
+
+  it('extends a running action past the ttl and releases it after the action', async () => {
+    const root = await tempRoot()
+    const git = fakeGit()
+    let releaseAction: (() => void) | undefined
+    const gate = new Promise<void>((resolve) => {
+      releaseAction = resolve
+    })
+    const running = withCheckoutLock(
+      {
+        root,
+        job: 'proposal',
+        runId: 'run-1',
+        git: git.runner,
+        ttlMs: 120,
+        waitMs: 0,
+      },
+      async () => {
+        await gate
+        return 'finished'
+      },
+    )
+    try {
+      // Three ttl periods pass while the action is still running.
+      await new Promise((resolve) => setTimeout(resolve, 400))
+      const contender = await acquireCheckoutLock({
+        root,
+        job: 'implementation',
+        runId: 'run-2',
+        git: git.runner,
+        ttlMs: 60_000,
+        waitMs: 0,
+      })
+      expect(contender).toMatchObject({
+        acquired: false,
+        reason: 'busy',
+        holder: { runId: 'run-1' },
+      })
+    } finally {
+      releaseAction?.()
+    }
+    expect(await running).toMatchObject({ acquired: true, value: 'finished' })
+    expect(await readFile(checkoutLockFile(root), 'utf8').catch(() => 'absent')).toBe('absent')
+    const after = await acquireCheckoutLock({
+      root,
+      job: 'implementation',
+      runId: 'run-3',
+      git: git.runner,
+      ttlMs: 60_000,
+      waitMs: 0,
+    })
+    expect(after.acquired).toBe(true)
   })
 })
