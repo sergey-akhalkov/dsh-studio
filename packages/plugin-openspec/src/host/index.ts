@@ -594,13 +594,14 @@ function routeRead<T>(
   request: Request,
   name: string,
   run: (fresh: boolean) => Promise<T>,
+  keep: readonly string[] = [],
 ): Promise<VersionedRead<T>> {
   const params = new URL(request.url).searchParams
   const fresh = params.get('fresh') === '1'
   const observed = params.get('version')
   const current = reads.versionOf(workspace)
   const reconcile = fresh && (observed === null || observed === String(current))
-  if (reconcile && observed !== null) reads.invalidate(workspace)
+  if (reconcile && observed !== null) reads.invalidate(workspace, keep)
   return reads.read(workspace, name, () => run(reconcile), { fresh: reconcile })
 }
 
@@ -694,6 +695,9 @@ function registerRoutes(ctx: Context): void {
                   ...(listed.reviewAvailable === true ? { reviewAvailable: true } : {}),
                 }
               },
+              // One active row's files changed; the archive tree did not, so its
+              // producer index stays valid across this version advance.
+              ['producers'],
             )
             return jsonResponse(200, {
               ...result.value,

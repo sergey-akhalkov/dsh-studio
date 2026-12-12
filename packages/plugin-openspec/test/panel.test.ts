@@ -120,6 +120,7 @@ import {
   applyDraft,
   archivedChangeAddress,
   type CapabilityDetail,
+  type CapabilityInventory,
   type CapabilitySummary,
   CHANGE_PATH,
   CHANGES_PATH,
@@ -180,6 +181,7 @@ import {
   sortHistory,
   summaryText,
   type WorkspaceCounts,
+  workspaceOf,
   writeSegment,
 } from '../src/client/panel.ts'
 
@@ -506,6 +508,11 @@ function listOf(
       ...counts,
     },
   }
+}
+
+/** A confirmed Specs inventory for the pure view tests. */
+function inventoryOf(rows: readonly CapabilitySummary[]): CapabilityInventory {
+  return { capabilities: rows }
 }
 
 const ARCHIVED_ROW = row('2026-10-27-add-admin-indicator', 'complete', 5, 5, EMPTY_PRESENCE, {
@@ -1337,7 +1344,9 @@ describe('OpenSpec panel data layer', () => {
         : response({ capabilities: [{ id: 'auth', requirementCount: 2 }] }),
     )
     vi.stubGlobal('fetch', fetchMock)
-    await expect(requestCapabilities('s1')).resolves.toHaveLength(1)
+    await expect(requestCapabilities('s1')).resolves.toMatchObject({
+      capabilities: [{ id: 'auth', requirementCount: 2 }],
+    })
     await expect(requestCapability('s1', 'auth')).resolves.toMatchObject({
       id: 'auth',
       requirementCount: 2,
@@ -2321,7 +2330,7 @@ describe('OpenSpec root view', () => {
       rootProps({
         segment: 'specs',
         changes: { phase: 'ready', value: listOf([], [], { capabilities: 2 }) },
-        capabilities: { phase: 'ready', value: CAPABILITY_ROWS },
+        capabilities: { phase: 'ready', value: inventoryOf(CAPABILITY_ROWS) },
         specQuery: 'right-sidebar',
       }),
     )
@@ -2331,7 +2340,7 @@ describe('OpenSpec root view', () => {
       rootProps({
         segment: 'specs',
         changes: { phase: 'ready', value: listOf([], [], { capabilities: 2 }) },
-        capabilities: { phase: 'ready', value: CAPABILITY_ROWS },
+        capabilities: { phase: 'ready', value: inventoryOf(CAPABILITY_ROWS) },
         specQuery: 'ADMIN',
       }),
     )
@@ -2341,7 +2350,7 @@ describe('OpenSpec root view', () => {
       rootProps({
         segment: 'specs',
         changes: { phase: 'ready', value: listOf([], [], { capabilities: 2 }) },
-        capabilities: { phase: 'ready', value: CAPABILITY_ROWS },
+        capabilities: { phase: 'ready', value: inventoryOf(CAPABILITY_ROWS) },
         specQuery: 'nothing-matches',
       }),
     )
@@ -2356,7 +2365,7 @@ describe('OpenSpec root view', () => {
       rootProps({
         segment: 'specs',
         changes: { phase: 'ready', value: listOf([], [], { capabilities: 2 }) },
-        capabilities: { phase: 'ready', value: CAPABILITY_ROWS },
+        capabilities: { phase: 'ready', value: inventoryOf(CAPABILITY_ROWS) },
         now: new Date('2026-10-27T12:00:00'),
       }),
     )
@@ -2412,7 +2421,7 @@ describe('OpenSpec root view', () => {
       rootProps({
         segment: 'specs',
         changes,
-        capabilities: { phase: 'ready', value: rows },
+        capabilities: { phase: 'ready', value: inventoryOf(rows) },
       }),
     )
     const newestText = cardButtons(newest).map((card) => textOf(card))
@@ -2425,7 +2434,7 @@ describe('OpenSpec root view', () => {
       rootProps({
         segment: 'specs',
         changes,
-        capabilities: { phase: 'ready', value: rows },
+        capabilities: { phase: 'ready', value: inventoryOf(rows) },
         onSpecOrder,
       }),
     )
@@ -2439,7 +2448,7 @@ describe('OpenSpec root view', () => {
       rootProps({
         segment: 'specs',
         changes,
-        capabilities: { phase: 'ready', value: rows },
+        capabilities: { phase: 'ready', value: inventoryOf(rows) },
         specOrder: 'oldest',
       }),
     )
@@ -2512,7 +2521,7 @@ describe('OpenSpec root view', () => {
     const specs = RootView(
       rootProps({
         segment: 'specs',
-        capabilities: { phase: 'ready', value: [] },
+        capabilities: { phase: 'ready', value: inventoryOf([]) },
         changes: {
           phase: 'ready',
           value: listOf([], [ARCHIVED_ROW], { archived: 1, capabilities: 0 }),
@@ -3972,6 +3981,190 @@ describe('OpenSpec panel snapshot paint', () => {
     reopened.destroy()
   })
 
+  it('rejects a late counter reply from a closed panel’s connection', async () => {
+    const activeRow = row('visible-change', 'in-progress', 1, 2)
+    const heldTotals = deferred<Response>()
+    const reopenedChanges = deferred<Response>()
+    let closed = false
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((url: string) => {
+        const target = String(url)
+        if (target.includes('totals=1')) return heldTotals.promise
+        if (closed) return reopenedChanges.promise
+        return Promise.resolve(
+          response({
+            changes: [activeRow],
+            archived: [],
+            counts: { active: 1, archived: 0, capabilities: 0 },
+            pending: ['archive', 'specs'],
+            workspace: 'w1',
+            version: 0,
+          }),
+        )
+      }),
+    )
+    const first = mount(RootBody as never, rootBodyProps() as never)
+    first.render()
+    await settle()
+    first.render()
+    expect(textOf(RootView(viewProps(first.tree, RootView) as never))).toContain('visible-change')
+    first.destroy()
+
+    // The counter replies arrive after the last view released the connection
+    // and the session's root moved to another workspace.
+    closed = true
+    heldTotals.resolve(
+      response({ counts: { archived: 0 }, pending: [], workspace: 'w1', version: 0 }),
+    )
+    await settle()
+    expect(workspaceOf('s1')).toBeUndefined()
+
+    const second = mount(RootBody as never, rootBodyProps() as never)
+    const rootTree = (): unknown => RootView(viewProps(second.tree, RootView) as never)
+    second.render()
+    // A reply from the previous connection cannot re-establish the binding, so
+    // the reopened panel's first frame has no cached rows for this connection.
+    expect(textOf(rootTree())).toContain('Loading…')
+    expect(textOf(rootTree())).not.toContain('visible-change')
+    reopenedChanges.resolve(
+      response({
+        changes: [row('other-root', 'in-progress', 1, 2)],
+        archived: [],
+        counts: { active: 1, archived: 0, capabilities: 0 },
+        pending: [],
+        workspace: 'w2',
+        version: 0,
+      }),
+    )
+    await settle()
+    second.render()
+    expect(textOf(rootTree())).toContain('other-root')
+    expect(textOf(rootTree())).not.toContain('visible-change')
+    second.destroy()
+  })
+
+  it('keeps a failed Changes cause beside the snapshot another read confirms', async () => {
+    const baseRow = row('base-change', 'in-progress', 1, 2, EMPTY_PRESENCE, {
+      summary: 'Confirmed.',
+    })
+    let changesCalls = 0
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        const target = String(url)
+        if (target.includes('session=s2') && target.includes('active=1')) {
+          changesCalls += 1
+          return response({ error: 'the change list read failed' }, false)
+        }
+        if (target.includes('session=s2') && target.includes('archive=1')) {
+          return response({
+            changes: [],
+            archived: [ARCHIVED_ROW],
+            counts: { active: 0, archived: 1, capabilities: 0 },
+            pending: [],
+            workspace: 'w1',
+            version: 0,
+          })
+        }
+        return response({
+          changes: [baseRow],
+          archived: [],
+          counts: { active: 1, archived: 0, capabilities: 0 },
+          pending: [],
+          workspace: 'w1',
+          version: 0,
+        })
+      }),
+    )
+    const first = mount(RootBody as never, rootBodyProps() as never)
+    first.render()
+    await settle()
+    first.render()
+    expect(textOf(RootView(viewProps(first.tree, RootView) as never))).toContain('base-change')
+    first.destroy()
+
+    const tab = fakeTab(ROOT_ADDRESS)
+    const second = mount(
+      RootBody as never,
+      rootBodyProps({ sessionId: 's2', tab: tab.tab }) as never,
+    )
+    const secondTree = (): unknown => RootView(viewProps(second.tree, RootView) as never)
+    second.render()
+    await settle()
+    second.render()
+    // The first read failed with nothing to show: the full error card.
+    expect(textOf(secondTree())).toContain('the change list read failed')
+    expect(buttonByText(secondTree(), 'Retry')).toBeDefined()
+
+    // Another read of the same workspace confirms the binding after that failure.
+    chooseSegment(secondTree(), 'archive')
+    second.render()
+    await settle()
+    second.render()
+    chooseSegment(secondTree(), 'changes')
+    second.render()
+    // The snapshot paints with the failure's cause and Retry; the failed read
+    // does not turn into an endless refreshing indicator and is not repeated.
+    expect(textOf(secondTree())).toContain('base-change')
+    expect(textOf(secondTree())).toContain('the change list read failed')
+    expect(buttonByText(secondTree(), 'Retry')).toBeDefined()
+    expect(viewProps(second.tree, RootView).refreshing).toBe(false)
+    expect(changesCalls).toBe(1)
+    second.destroy()
+  })
+
+  it('keeps the fresher confirmed Specs counter over an older inventory snapshot', async () => {
+    const oneRow = CAPABILITY_ROWS.slice(0, 1)
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        const target = String(url)
+        if (target.includes(SPECS_PATH)) {
+          return response({ capabilities: oneRow, workspace: 'w', version: 0 })
+        }
+        if (target.includes('session=s1')) {
+          return response({
+            changes: [],
+            archived: [],
+            counts: { active: 0, archived: 0, capabilities: 0 },
+            pending: [],
+            workspace: 'w',
+            version: 0,
+          })
+        }
+        return response({
+          changes: [],
+          archived: [],
+          counts: { active: 0, archived: 0, capabilities: 2 },
+          pending: [],
+          workspace: 'w',
+          version: 1,
+        })
+      }),
+    )
+    const first = mount(RootBody as never, rootBodyProps({ initialSegment: 'specs' }) as never)
+    first.render()
+    await settle()
+    first.render()
+    expect(textOf(RootView(viewProps(first.tree, RootView) as never))).toContain('admin-indicator')
+    first.destroy()
+
+    // A second session reads the same workspace at the newer version; the
+    // page-memory inventory of version 0 must not hide its confirmed count.
+    const second = mount(RootBody as never, rootBodyProps({ sessionId: 's2' }) as never)
+    second.render()
+    await settle()
+    second.render()
+    const labels = (
+      segmented(RootView(viewProps(second.tree, RootView) as never)).props.options as Array<{
+        label: string
+      }>
+    ).map((option) => option.label)
+    expect(labels).toEqual(['Changes 0', 'Specs 2', 'Archive 0'])
+    second.destroy()
+  })
+
   it('clears the rows when a counter read reports the session is gone', async () => {
     const activeRow = row('visible-change', 'in-progress', 1, 2)
     const heldTotals = deferred<Response>()
@@ -4340,6 +4533,67 @@ describe('OpenSpec panel snapshot paint', () => {
     await settle()
     body.render()
     expect(proposal()).toBe('# Why two')
+    body.destroy()
+  })
+
+  it('asks for the selected artifact so a refresh survives a failed bodies read', async () => {
+    let phase = 0
+    const fastBody = (design: string | null, version: number): unknown => ({
+      change: {
+        ...(deferredChangeBody() as { change: Record<string, unknown> }).change,
+        artifacts: { proposal: '# Why', design, tasks: null },
+        initial: design === null ? 'proposal' : 'design',
+      },
+      pending: ['bodies', 'deltas', 'tasks', 'commit'],
+      parts: true,
+      workspace: 'w',
+      version,
+    })
+    const fetchMock = vi.fn(async (url: string) => {
+      const target = String(url)
+      if (target.includes('part=bodies')) {
+        if (phase === 1) return response({ error: 'the bodies read failed' }, false)
+        return response({
+          bodies: {
+            artifacts: { proposal: '# Why', design: '# Design loaded', tasks: null },
+            specs: [],
+          },
+          workspace: 'w',
+          version: 0,
+        })
+      }
+      if (target.includes('part=commit')) return response({ commit: null })
+      return response(phase === 0 ? fastBody(null, 0) : fastBody('# Design one', 1))
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const tab = fakeTab(changeAddress('add-auth'))
+    const body = mount(ChangeBody as never, changeProps({ tab: tab.tab }) as never)
+    body.render()
+    await settle()
+    body.render()
+    const view = (): unknown => ChangeView(viewProps(body.tree, ChangeView) as never)
+    const shownBody = (): unknown => typed(view(), 'MarkdownText')[0]?.props.text
+    // The user selects the loaded Design artifact.
+    ;(viewProps(body.tree, ChangeView).onArtifact as (kind: string) => void)('design')
+    body.render()
+    expect(shownBody()).toBe('# Design loaded')
+
+    phase = 1
+    tab.commands[0]?.refresh?.()
+    await settle()
+    body.render()
+    await settle()
+    body.render()
+    // The fast request asks for the selected artifact, so its fresh body paints
+    // even though the deferred bodies read failed.
+    const fastUrls = fetchMock.mock.calls
+      .map(([url]) => String(url))
+      .filter((url) => url.includes('fast=1'))
+    expect(fastUrls).toHaveLength(2)
+    expect(fastUrls[1]).toContain('artifact=design')
+    expect(shownBody()).toBe('# Design one')
+    expect(textOf(body.tree)).toContain('the bodies read failed')
+    expect(buttonByText(body.tree, 'Retry')).toBeDefined()
     body.destroy()
   })
 
@@ -7391,6 +7645,210 @@ describe('OpenSpec panel capability body', () => {
     expect(opened).toEqual([
       'dsh-resource://openspec/archive-change/2026-10-27-add-admin-indicator',
     ])
+    body.destroy()
+  })
+
+  it('never moves another workspace’s spec data into a same-named capability', async () => {
+    const aRequirement: Requirement = {
+      name: 'A requirement',
+      text: 'A workspace text.',
+      scenarios: [],
+    }
+    const aHistory: HistoryEntry = {
+      name: '2026-10-01-a-producer',
+      date: '2026-10-01',
+      completedTasks: 1,
+      totalTasks: 1,
+      commit: null,
+    }
+    let switched = false
+    const aExtra = {
+      purpose: 'A purpose.',
+      requirements: [aRequirement],
+      history: [aHistory],
+      commit: null,
+    }
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        const target = String(url)
+        if (target.includes('rest=1')) {
+          return switched
+            ? response({ error: 'the show read failed' }, false)
+            : response({ extra: aExtra, workspace: 'A', version: 0 })
+        }
+        return response({
+          capability: switched
+            ? { id: 'auth', requirementCount: 1, body: '# B body', modified: '2026-10-02T00:00:00' }
+            : {
+                id: 'auth',
+                requirementCount: 1,
+                body: '# A body',
+                modified: '2026-10-01T00:00:00',
+              },
+          pending: ['purpose', 'requirements', 'history', 'commit'],
+          workspace: switched ? 'B' : 'A',
+          version: switched ? 1 : 0,
+        })
+      }),
+    )
+    const tab = fakeTab(capabilityAddress('auth'))
+    const body = mount(
+      CapabilityBody as never,
+      { tab: tab.tab, id: 'auth', sessionId: 's1', t, open: () => {} } as never,
+    )
+    const view = (): unknown => CapabilityView(viewProps(body.tree, CapabilityView) as never)
+    body.render()
+    await settle()
+    body.render()
+    expect(textOf(view())).toContain('A workspace text.')
+    expect(textOf(view())).toContain('A purpose.')
+
+    // The session's root moves to a workspace with a spec of the same name.
+    switched = true
+    tab.commands[0]?.refresh?.()
+    await settle()
+    body.render()
+    await settle()
+    body.render()
+    // The successful fast read stored its own binding; the failed second stage
+    // leaves the new body with no foreign requirements, purpose or history.
+    const shown = viewProps(body.tree, CapabilityView).capability as CapabilityDetail
+    expect(shown).toMatchObject({ body: '# B body', workspace: 'B' })
+    expect(typed(view(), 'MarkdownText')[0]?.props.text).toBe('# B body')
+    expect(textOf(view())).not.toContain('A workspace text.')
+    expect(textOf(view())).not.toContain('A purpose.')
+    expect(textOf(body.tree)).toContain('the show read failed')
+    expect(buttonByText(body.tree, 'Retry')).toBeDefined()
+    ;(viewProps(body.tree, CapabilityView).onSection as (next: string) => void)('history')
+    body.render()
+    expect(textOf(view())).toContain('No archived change produced this capability.')
+    expect(textOf(view())).not.toContain('2026-10-01-a-producer')
+    body.destroy()
+  })
+
+  it('shows the new accepted body when the file changed before the second stage fails', async () => {
+    const history: HistoryEntry = {
+      name: '2026-10-27-add-admin-indicator',
+      date: '2026-10-27',
+      completedTasks: 5,
+      totalTasks: 5,
+      commit: null,
+    }
+    let edited = false
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        const target = String(url)
+        if (target.includes('rest=1')) {
+          return edited
+            ? response({ error: 'the requirements read failed' }, false)
+            : response({
+                extra: {
+                  purpose: 'Authenticate requests.',
+                  requirements: [SIGN_IN],
+                  history: [history],
+                  commit: null,
+                },
+                workspace: 'w',
+                version: 0,
+              })
+        }
+        return response({
+          capability: {
+            id: 'auth',
+            requirementCount: 1,
+            body: edited
+              ? '# auth\n\n### Requirement: Edited\n\nThe system SHALL use the new text.\n'
+              : '# auth',
+            modified: edited ? '2026-11-05T15:20:00' : '2026-11-05T14:03:00',
+          },
+          pending: ['purpose', 'requirements', 'history', 'commit'],
+          workspace: 'w',
+          version: edited ? 1 : 0,
+        })
+      }),
+    )
+    const tab = fakeTab(capabilityAddress('auth'))
+    const body = mount(
+      CapabilityBody as never,
+      { tab: tab.tab, id: 'auth', sessionId: 's1', t, open: () => {} } as never,
+    )
+    const view = (): unknown => CapabilityView(viewProps(body.tree, CapabilityView) as never)
+    body.render()
+    await settle()
+    body.render()
+    expect(textOf(view())).toContain('Sign-in')
+    expect(textOf(view())).toContain('2026-11-05')
+
+    // The spec file changed: the new body and date paint even though the
+    // second stage fails; old requirements never sit under the new date.
+    edited = true
+    tab.commands[0]?.refresh?.()
+    await settle()
+    body.render()
+    await settle()
+    body.render()
+    expect(typed(view(), 'MarkdownText')[0]?.props.text).toContain('### Requirement: Edited')
+    expect(textOf(view())).not.toContain('Sign-in')
+    expect(textOf(view())).toContain('2026-11-05')
+    expect(textOf(body.tree)).toContain('the requirements read failed')
+    ;(viewProps(body.tree, CapabilityView).onSection as (next: string) => void)('history')
+    body.render()
+    expect(textOf(view())).toContain('2026-10-27-add-admin-indicator')
+    body.destroy()
+  })
+
+  it('never merges a second stage read for another binding', async () => {
+    const aExtra = {
+      purpose: 'A purpose.',
+      requirements: [SIGN_IN],
+      history: [],
+      commit: null,
+    }
+    let switched = false
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        const target = String(url)
+        if (target.includes('rest=1'))
+          return response({ extra: aExtra, workspace: 'A', version: 0 })
+        return response({
+          capability: switched
+            ? { id: 'auth', requirementCount: 1, body: '# B body', modified: '2026-10-02T00:00:00' }
+            : {
+                id: 'auth',
+                requirementCount: 1,
+                body: '# A body',
+                modified: '2026-10-01T00:00:00',
+              },
+          pending: ['purpose', 'requirements', 'history', 'commit'],
+          workspace: switched ? 'B' : 'A',
+          version: switched ? 1 : 0,
+        })
+      }),
+    )
+    const tab = fakeTab(capabilityAddress('auth'))
+    const body = mount(
+      CapabilityBody as never,
+      { tab: tab.tab, id: 'auth', sessionId: 's1', t, open: () => {} } as never,
+    )
+    const view = (): unknown => CapabilityView(viewProps(body.tree, CapabilityView) as never)
+    body.render()
+    await settle()
+    body.render()
+    expect(textOf(view())).toContain('Sign-in')
+
+    // The fresh header is B; the late second stage still describes A.
+    switched = true
+    tab.commands[0]?.refresh?.()
+    await settle()
+    body.render()
+    await settle()
+    body.render()
+    expect(typed(view(), 'MarkdownText')[0]?.props.text).toBe('# B body')
+    expect(textOf(view())).not.toContain('Sign-in')
+    expect(textOf(view())).not.toContain('A purpose.')
     body.destroy()
   })
 })

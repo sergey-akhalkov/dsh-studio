@@ -47,9 +47,10 @@ export declare class WorkspaceReads {
     }): Promise<VersionedRead<T>>;
     /**
      * A write: advance the workspace version so retained and in-flight values
-     * stop being current. Reads already running still resolve to their callers.
+     * stop being current. A named value the write cannot have changed is carried
+     * into the new version, so an unrelated save never repeats its read.
      */
-    invalidate(workspace: string): number;
+    invalidate(workspace: string, keep?: readonly string[]): number;
     /** Touch one workspace state, creating it and evicting the least recently used. */
     private state;
 }
