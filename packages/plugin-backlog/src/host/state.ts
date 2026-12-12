@@ -112,16 +112,19 @@ export async function acquireLease(input: {
 }): Promise<{ readonly acquired: boolean; readonly lease: LeaseRecord }> {
   const now = input.now ?? Date.now()
   const file = leaseFile(input.root, input.job)
-  const existing = await readEphemeral<LeaseRecord>(file)
-  if (existing !== undefined && existing.runId !== input.runId && existing.expiresAt > now) {
-    return { acquired: false, lease: existing }
-  }
   const lease: LeaseRecord = {
     job: input.job,
     runId: input.runId,
     checkout: input.root,
     acquiredAt: now,
     expiresAt: now + input.ttlMs,
+  }
+  // The first writer wins; an existing lease is refreshed only when it is ours
+  // or expired, so two simultaneous starts cannot both take one job.
+  if (await createJsonFile(file, lease)) return { acquired: true, lease }
+  const existing = await readEphemeral<LeaseRecord>(file)
+  if (existing !== undefined && existing.runId !== input.runId && existing.expiresAt > now) {
+    return { acquired: false, lease: existing }
   }
   await writeJsonFile(file, lease)
   return { acquired: true, lease }

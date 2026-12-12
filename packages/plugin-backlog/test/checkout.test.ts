@@ -77,6 +77,17 @@ describe('automation checkout', () => {
     ).rejects.toThrow(/not a Git checkout.*"checkout"/u)
   })
 
+  it('refuses the main checkout itself as the automation checkout', async () => {
+    const root = await tempRoot()
+    await expect(
+      provisionAutomationCheckout({
+        mainRoot: root,
+        checkoutPath: join(root, '.'),
+        git: defaultCommandRunner,
+      }),
+    ).rejects.toThrow(/separate directory from the main checkout/u)
+  })
+
   it('uses a plain clone and read-only probes, never a worktree or index write', async () => {
     const root = await tempRoot()
     const main = join(root, 'main')

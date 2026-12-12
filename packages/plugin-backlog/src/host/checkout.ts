@@ -1,6 +1,6 @@
 import { existsSync } from 'node:fs'
 import { mkdir } from 'node:fs/promises'
-import { dirname } from 'node:path'
+import { dirname, resolve } from 'node:path'
 import type { CommandRunner } from './command.js'
 
 /**
@@ -42,6 +42,13 @@ async function isGitCheckout(
  * never written.
  */
 export async function provisionAutomationCheckout(input: ProvisionInput): Promise<ProvisionResult> {
+  // The main checkout is never the automation checkout: the jobs write HEAD,
+  // the index, and `.dsh` state there, and the owner's tree must stay untouched.
+  if (resolve(input.checkoutPath) === resolve(input.mainRoot)) {
+    throw new Error(
+      'backlog: the automation checkout must be a separate directory from the main checkout; set another "checkout" value in .dsh/backlog.json',
+    )
+  }
   if (existsSync(input.checkoutPath)) {
     if (await isGitCheckout(input.git, input.checkoutPath, input.signal)) {
       return { path: input.checkoutPath, created: false }
