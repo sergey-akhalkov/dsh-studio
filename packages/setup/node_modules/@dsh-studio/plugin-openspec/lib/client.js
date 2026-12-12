@@ -1002,6 +1002,9 @@ window.__ModuleLoader__.load({
         bindingGenerations.set(sessionId, bindingGeneration(sessionId) + 1);
       };
     }
+    function sessionHeld(sessionId) {
+      return (sessionHolds.get(sessionId) ?? 0) > 0;
+    }
     var lastReads = /* @__PURE__ */ new Map();
     var sessionBindings = /* @__PURE__ */ new Map();
     var workspaceVersions = /* @__PURE__ */ new Map();
@@ -1040,7 +1043,8 @@ window.__ModuleLoader__.load({
       if (version > (workspaceVersions.get(workspace) ?? 0)) workspaceVersions.set(workspace, version);
     }
     function freshness(sessionId, fresh) {
-      if (!fresh) return "";
+      if (fresh === false) return "";
+      if (fresh === "verify") return "&fresh=1";
       const version = versionOf(sessionId);
       return version === void 0 ? "&fresh=1" : `&fresh=1&version=${String(version)}`;
     }
@@ -1052,8 +1056,35 @@ window.__ModuleLoader__.load({
       sessionBindings.delete(sessionId);
       notifyBinding({ kind: "lost", sessionId, message });
     }
+    function applyBinding(sessionId, generation, workspace, version, held) {
+      if (!held || !sessionHeld(sessionId)) return;
+      const current = workspaceOf(sessionId);
+      if (bindingGeneration(sessionId) !== generation) {
+        if (workspace !== current) {
+          throw new StaleBindingError(
+            "The OpenSpec response belongs to a workspace this panel already left."
+          );
+        }
+        return;
+      }
+      const binding = { workspace, ...version === void 0 ? {} : { version } };
+      if (current !== void 0 && current !== workspace) {
+        bindingGenerations.set(sessionId, generation + 1);
+        sessionBindings.set(sessionId, binding);
+        notifyBinding({ kind: "rebound", sessionId });
+        return;
+      }
+      sessionBindings.set(sessionId, binding);
+      notifyBinding({ kind: "confirmed", sessionId });
+    }
+    function rebindSession(sessionId) {
+      bindingGenerations.set(sessionId, bindingGeneration(sessionId) + 1);
+      sessionBindings.delete(sessionId);
+      notifyBinding({ kind: "rebound", sessionId });
+    }
     async function request(sessionId, view, item, archived, path, failure, notUnderstood, decode, store = true, stale) {
       const generation = bindingGeneration(sessionId);
+      const heldAtStart = sessionHeld(sessionId);
       const response = await fetch(path, {
         headers: { accept: "application/json" },
         credentials: "same-origin"
@@ -1074,23 +1105,7 @@ window.__ModuleLoader__.load({
       const workspace = typeof body.workspace === "string" ? body.workspace : void 0;
       const version = integer(body.version);
       if (workspace === void 0) return value;
-      const currentBinding = workspaceOf(sessionId);
-      if (bindingGeneration(sessionId) !== generation) {
-        if (workspace !== currentBinding) {
-          throw new StaleBindingError(
-            "The OpenSpec response belongs to a workspace this panel already left."
-          );
-        }
-      } else {
-        if (currentBinding !== void 0 && currentBinding !== workspace) {
-          bindingGenerations.set(sessionId, generation + 1);
-        }
-        sessionBindings.set(sessionId, {
-          workspace,
-          ...version === void 0 ? {} : { version }
-        });
-        notifyBinding({ kind: "confirmed", sessionId });
-      }
+      applyBinding(sessionId, generation, workspace, version, heldAtStart);
       const knownVersion = workspaceVersions.get(workspace);
       if (version !== void 0 && knownVersion !== void 0 && version < knownVersion) {
         if (stale !== void 0 && (version <= stale.version || stale.count >= 2)) {
@@ -1243,7 +1258,7 @@ window.__ModuleLoader__.load({
           const workspace = typeof body.workspace === "string" ? body.workspace : void 0;
           const version = integer(body.version);
           return {
-            bodies,
+            value: bodies,
             ...workspace === void 0 ? {} : { workspace },
             ...version === void 0 ? {} : { version }
           };
@@ -1260,7 +1275,17 @@ window.__ModuleLoader__.load({
         changePartPath(sessionId, name, archived, "deltas"),
         "The OpenSpec change deltas request failed",
         "The OpenSpec change deltas response was not understood.",
-        (body) => decodeDeltas(body.deltas),
+        (body) => {
+          const deltas = decodeDeltas(body.deltas);
+          if (deltas === void 0) return void 0;
+          const workspace = typeof body.workspace === "string" ? body.workspace : void 0;
+          const version = integer(body.version);
+          return {
+            value: deltas,
+            ...workspace === void 0 ? {} : { workspace },
+            ...version === void 0 ? {} : { version }
+          };
+        },
         false
       );
     }
@@ -1273,7 +1298,17 @@ window.__ModuleLoader__.load({
         changePartPath(sessionId, name, archived, "tasks"),
         "The OpenSpec change task files request failed",
         "The OpenSpec change task files response was not understood.",
-        (body) => decodeTaskFiles(body.taskFiles),
+        (body) => {
+          const taskFiles = decodeTaskFiles(body.taskFiles);
+          if (taskFiles === void 0) return void 0;
+          const workspace = typeof body.workspace === "string" ? body.workspace : void 0;
+          const version = integer(body.version);
+          return {
+            value: taskFiles,
+            ...workspace === void 0 ? {} : { workspace },
+            ...version === void 0 ? {} : { version }
+          };
+        },
         false
       );
     }
@@ -1286,7 +1321,17 @@ window.__ModuleLoader__.load({
         changePartPath(sessionId, name, archived, "commit"),
         "The OpenSpec change commit request failed",
         "The OpenSpec change commit response was not understood.",
-        (body) => body.commit === void 0 ? null : decodeCommit(body.commit),
+        (body) => {
+          const commit = body.commit === void 0 ? null : decodeCommit(body.commit);
+          if (commit === void 0) return void 0;
+          const workspace = typeof body.workspace === "string" ? body.workspace : void 0;
+          const version = integer(body.version);
+          return {
+            value: commit,
+            ...workspace === void 0 ? {} : { workspace },
+            ...version === void 0 ? {} : { version }
+          };
+        },
         false
       );
     }
@@ -1408,24 +1453,44 @@ window.__ModuleLoader__.load({
       if (entries === void 0) throw new Error("The live review response was not understood.");
       return entries;
     }
-    async function requestArchive(sessionId, name) {
+    async function requestArchive(sessionId, name, workspace) {
       const response = await fetch(ARCHIVE_PATH, {
         method: "POST",
         headers: { accept: "application/json", "content-type": "application/json" },
         credentials: "same-origin",
-        body: JSON.stringify({ session: sessionId, name })
+        body: JSON.stringify({
+          session: sessionId,
+          name,
+          ...workspace === void 0 ? {} : { workspace }
+        })
       });
       const body = await response.json().catch(() => void 0);
       if (!response.ok) {
-        const error = isRecord(body) && typeof body.error === "string" ? body.error : void 0;
-        throw new Error(error ?? `The OpenSpec archive request failed (${String(response.status)}).`);
+        const record = isRecord(body) ? body : void 0;
+        const error = record !== void 0 && typeof record.error === "string" ? record.error : void 0;
+        const message = error ?? `The OpenSpec archive request failed (${String(response.status)}).`;
+        if (response.status === 400 && isSessionLoss(message, record)) {
+          loseBinding(sessionId, message);
+          throw new SessionLostError(message);
+        }
+        if (record?.code === "workspace") {
+          rebindSession(sessionId);
+          throw new StaleBindingError(message);
+        }
+        throw new Error(message);
       }
       if (!isRecord(body) || body.ok !== true) {
         throw new Error("The OpenSpec archive response was not understood.");
       }
       const version = integer(body.version);
-      const workspace = workspaceOf(sessionId);
-      if (workspace !== void 0) invalidateWorkspaceReads(workspace, version);
+      const affected = workspace ?? workspaceOf(sessionId);
+      if (affected !== void 0) invalidateWorkspaceReads(affected, version);
+      notifyBinding({
+        kind: "invalidated",
+        sessionId,
+        ...affected === void 0 ? {} : { workspace: affected },
+        ...version === void 0 ? {} : { version }
+      });
       if (body.name === void 0) return version === void 0 ? {} : { version };
       if (typeof body.name !== "string" || body.name === "") {
         throw new Error("The OpenSpec archive response was not understood.");
@@ -1636,8 +1701,8 @@ window.__ModuleLoader__.load({
         }
       };
     }
-    async function archiveChange(sessionId, name, open) {
-      const archived = await requestArchive(sessionId, name);
+    async function archiveChange(sessionId, name, open, workspace) {
+      const archived = await requestArchive(sessionId, name, workspace);
       if (archived.name !== void 0) open(archivedChangeAddress(archived.name));
     }
     function OpenSpecTab(props) {
@@ -1723,6 +1788,22 @@ window.__ModuleLoader__.load({
         });
       }, [sessionId]);
     }
+    function useBindingEvents(sessionId, events) {
+      const latest = (0, import_react.useRef)(events);
+      latest.current = events;
+      (0, import_react.useEffect)(() => {
+        if (sessionId === void 0) return void 0;
+        return onBindingNotice((notice) => {
+          if (notice.kind === "rebound" && notice.sessionId === sessionId) {
+            latest.current.rebound();
+            return;
+          }
+          if (notice.kind !== "invalidated") return;
+          const mine = notice.workspace === void 0 ? notice.sessionId === sessionId : notice.workspace === workspaceOf(sessionId);
+          if (mine) latest.current.invalidated?.();
+        });
+      }, [sessionId]);
+    }
     function useRead(read, seed) {
       const seeded = seed === void 0 ? void 0 : confirmedSnapshot(seed.sessionId, seed.view);
       const [state, setState] = (0, import_react.useState)(
@@ -1733,11 +1814,14 @@ window.__ModuleLoader__.load({
       const sequence = (0, import_react.useRef)(0);
       const shown = (0, import_react.useRef)(seeded);
       const failed = (0, import_react.useRef)(void 0);
+      const started = (0, import_react.useRef)(false);
+      const busy = (0, import_react.useRef)(false);
       if (state.phase === "ready") shown.current = state.value;
       const reset = () => {
         sequence.current += 1;
         shown.current = void 0;
         failed.current = void 0;
+        busy.current = false;
         setState(LOADING);
         setFailure(void 0);
         setRefreshing(false);
@@ -1746,6 +1830,7 @@ window.__ModuleLoader__.load({
         sequence.current += 1;
         shown.current = void 0;
         failed.current = void 0;
+        busy.current = false;
         setState({ phase: "error", message });
         setFailure(void 0);
         setRefreshing(false);
@@ -1772,11 +1857,14 @@ window.__ModuleLoader__.load({
       const reload = (fresh = false) => {
         const current = sequence.current + 1;
         sequence.current = current;
+        started.current = true;
+        busy.current = true;
         if (shown.current === void 0) setState(LOADING);
         else setRefreshing(true);
         read(fresh).then(
           (value) => {
             if (sequence.current !== current) return;
+            busy.current = false;
             shown.current = value;
             failed.current = void 0;
             setState({ phase: "ready", value });
@@ -1785,6 +1873,7 @@ window.__ModuleLoader__.load({
           },
           (error) => {
             if (sequence.current !== current) return;
+            busy.current = false;
             if (error instanceof StaleBindingError) return;
             const message = error instanceof Error ? error.message : String(error);
             if (error instanceof SessionLostError) {
@@ -1798,6 +1887,15 @@ window.__ModuleLoader__.load({
           }
         );
       };
+      useBindingEvents(seedSession, {
+        rebound() {
+          reset();
+        },
+        invalidated() {
+          if (!started.current || busy.current || shown.current === void 0) return;
+          reload(true);
+        }
+      });
       const apply2 = (update) => {
         if (shown.current === void 0) return;
         const next = update(shown.current);
@@ -1812,15 +1910,19 @@ window.__ModuleLoader__.load({
       const [failure, setFailure] = (0, import_react.useState)(void 0);
       const sequence = (0, import_react.useRef)(0);
       const shown = (0, import_react.useRef)(void 0);
+      const started = (0, import_react.useRef)(false);
+      const busy = (0, import_react.useRef)(false);
       if (state.phase === "ready") shown.current = state.value;
       const lose = (message) => {
         sequence.current += 1;
         shown.current = void 0;
+        busy.current = false;
         setState({ phase: "error", message });
         setFailure(void 0);
         setRefreshing(false);
       };
       const fail = (error) => {
+        busy.current = false;
         if (error instanceof StaleBindingError) return;
         const message = error instanceof Error ? error.message : String(error);
         if (error instanceof SessionLostError) {
@@ -1835,6 +1937,7 @@ window.__ModuleLoader__.load({
       const reset = () => {
         sequence.current += 1;
         shown.current = void 0;
+        busy.current = false;
         setState(LOADING);
         setFailure(void 0);
         setRefreshing(false);
@@ -1842,11 +1945,14 @@ window.__ModuleLoader__.load({
       const reload = (fresh = false) => {
         const current = sequence.current + 1;
         sequence.current = current;
+        started.current = true;
+        busy.current = true;
         if (shown.current === void 0) setState(LOADING);
         else setRefreshing(true);
         options.fast(fresh).then(
           (fast) => {
             if (sequence.current !== current) return;
+            busy.current = false;
             const painted = options.initial(fast, shown.current);
             shown.current = painted;
             setState({ phase: "ready", value: painted });
@@ -1856,9 +1962,11 @@ window.__ModuleLoader__.load({
               return;
             }
             setRefreshing(true);
+            busy.current = true;
             void options.rest().then(
               (rest) => {
                 if (sequence.current !== current) return;
+                busy.current = false;
                 const merged = options.merge(fast, rest);
                 shown.current = merged;
                 setState({ phase: "ready", value: merged });
@@ -1876,6 +1984,17 @@ window.__ModuleLoader__.load({
           }
         );
       };
+      useBindingEvents(options.sessionId, {
+        rebound() {
+          if (!started.current) return;
+          reset();
+          reload();
+        },
+        invalidated() {
+          if (!started.current || busy.current || shown.current === void 0) return;
+          reload(true);
+        }
+      });
       const apply2 = (update) => {
         if (shown.current === void 0) return;
         const next = update(shown.current);
@@ -2085,6 +2204,8 @@ window.__ModuleLoader__.load({
       const failures = (0, import_react.useRef)(/* @__PURE__ */ new Map());
       const servesParts = (0, import_react.useRef)(false);
       const binding = (0, import_react.useRef)({});
+      const started = (0, import_react.useRef)(false);
+      const busy = (0, import_react.useRef)(false);
       if (state.phase === "ready") shown.current = state.value;
       const publish = () => {
         if (base.current === void 0) return;
@@ -2101,12 +2222,14 @@ window.__ModuleLoader__.load({
         requested.current.clear();
         due.current.clear();
         failures.current.clear();
+        busy.current = false;
         setState({ phase: "error", message });
         setFailure(void 0);
         setRefreshing(false);
       };
       useBindingLoss(options.sessionId, lose);
       const fail = (error) => {
+        busy.current = false;
         if (error instanceof StaleBindingError) return;
         const message = error instanceof Error ? error.message : String(error);
         if (error instanceof SessionLostError) {
@@ -2119,7 +2242,10 @@ window.__ModuleLoader__.load({
       };
       const settlePart = (part) => {
         if (!due.current.delete(part)) return;
-        if (due.current.size === 0) setRefreshing(false);
+        if (due.current.size === 0) {
+          busy.current = false;
+          setRefreshing(false);
+        }
       };
       const requestPart = (part) => {
         if (requested.current.has(part)) return;
@@ -2130,21 +2256,32 @@ window.__ModuleLoader__.load({
           (value) => {
             if (sequence.current !== current) return;
             const bound = binding.current;
+            const workspace = value.workspace ?? bound.workspace;
+            const version = value.version ?? bound.version;
             const tagged = {
-              ...bound.workspace === void 0 ? {} : { workspace: bound.workspace },
-              ...bound.version === void 0 ? {} : { version: bound.version }
+              ...workspace === void 0 ? {} : { workspace },
+              ...version === void 0 ? {} : { version }
             };
             if (part === "bodies")
               parts.current = {
                 ...parts.current,
-                bodies: value.bodies,
+                bodies: value.value,
                 ...tagged
               };
             else if (part === "deltas")
-              parts.current = { ...parts.current, deltas: value, ...tagged };
+              parts.current = {
+                ...parts.current,
+                deltas: value.value,
+                ...tagged
+              };
             else if (part === "tasks")
-              parts.current = { ...parts.current, taskFiles: value, ...tagged };
-            else parts.current = { ...parts.current, commit: value, ...tagged };
+              parts.current = {
+                ...parts.current,
+                taskFiles: value.value,
+                ...tagged
+              };
+            else
+              parts.current = { ...parts.current, commit: value.value, ...tagged };
             failures.current.delete(part);
             setFailure(
               failures.current.size === 0 ? void 0 : [...failures.current.values()].join(" ")
@@ -2175,6 +2312,8 @@ window.__ModuleLoader__.load({
       const reload = (fresh = false) => {
         const current = sequence.current + 1;
         sequence.current = current;
+        started.current = true;
+        busy.current = true;
         if (shown.current === void 0) setState(LOADING);
         else setRefreshing(true);
         options.fast(fresh).then(
@@ -2202,10 +2341,14 @@ window.__ModuleLoader__.load({
                 due.current.add(part);
               }
               ensure();
-              if (due.current.size === 0) setRefreshing(false);
+              if (due.current.size === 0) {
+                busy.current = false;
+                setRefreshing(false);
+              }
               return;
             }
             if (fast.pending.length === 0) {
+              busy.current = false;
               setRefreshing(false);
               return;
             }
@@ -2213,7 +2356,14 @@ window.__ModuleLoader__.load({
             void options.rest().then(
               (rest) => {
                 if (sequence.current !== current) return;
-                const merged = mergeChangeDetail(fast.change, rest.extra);
+                busy.current = false;
+                const header = fast.change;
+                const foreign = rest.workspace !== void 0 && header.workspace !== void 0 && rest.workspace !== header.workspace || rest.version !== void 0 && header.version !== void 0 && rest.version < header.version;
+                if (foreign) {
+                  setRefreshing(false);
+                  return;
+                }
+                const merged = mergeChangeDetail(header, rest.extra);
                 base.current = merged;
                 shown.current = merged;
                 setState({ phase: "ready", value: merged });
@@ -2240,10 +2390,18 @@ window.__ModuleLoader__.load({
         requested.current.clear();
         due.current.clear();
         failures.current.clear();
+        busy.current = false;
         setState(LOADING);
         setFailure(void 0);
         setRefreshing(false);
       };
+      useBindingEvents(options.sessionId, {
+        rebound() {
+          if (!started.current) return;
+          reset();
+          reload();
+        }
+      });
       return {
         state,
         refreshing,
@@ -2361,22 +2519,35 @@ window.__ModuleLoader__.load({
       const listKey = list === void 0 ? void 0 : `${list.workspace ?? ""}\0${String(list.version ?? "")}`;
       const listRef = (0, import_react.useRef)(void 0);
       listRef.current = list;
+      const totalsKey = (0, import_react.useRef)(void 0);
+      (0, import_react.useEffect)(() => {
+        if (listKey === void 0 || totalsKey.current === listKey) return;
+        totalsKey.current = listKey;
+        setTotals({ counts: {}, failures: {} });
+        setPreview(void 0);
+        setPreviewFailure(void 0);
+      }, [listKey]);
       const mergeTotals = (response) => {
         const current = listRef.current;
         if (current === void 0) return;
         if (response.workspace !== current.workspace || response.version !== current.version) return;
         setTotals((previous) => {
-          const failures = { ...previous.failures };
+          const sameVersion = previous.workspace === current.workspace && previous.version === current.version;
+          const failures = sameVersion ? { ...previous.failures } : {};
           if (response.counts.archived !== void 0) delete failures.archive;
           if (response.counts.capabilities !== void 0) delete failures.specs;
           return {
             workspace: current.workspace,
             version: current.version,
-            counts: { ...previous.counts, ...response.counts },
+            counts: { ...sameVersion ? previous.counts : {}, ...response.counts },
             failures
           };
         });
       };
+      const forced = (0, import_react.useRef)({
+        segments: /* @__PURE__ */ new Set(),
+        preview: false
+      });
       (0, import_react.useEffect)(() => {
         if (list === void 0 || listKey === void 0) return;
         for (const key of [...totalsRequests.current]) {
@@ -2386,17 +2557,27 @@ window.__ModuleLoader__.load({
           const requestKey = `${listKey}\0${segment2}`;
           if (totalsRequests.current.has(requestKey)) continue;
           totalsRequests.current.add(requestKey);
-          requestTotalSegment(sessionId, segment2).then(
+          const fresh = forced.current.segments.delete(segment2) ? "verify" : false;
+          requestTotalSegment(sessionId, segment2, fresh).then(
             (response) => mergeTotals(response),
             (error) => {
               if (error instanceof SessionLostError) return;
-              setTotals((previous) => ({
-                ...previous,
-                failures: {
-                  ...previous.failures,
-                  [segment2]: error instanceof Error ? error.message : String(error)
-                }
-              }));
+              const current = listRef.current;
+              if (current === void 0) return;
+              const currentKey = `${current.workspace ?? ""}\0${String(current.version ?? "")}`;
+              if (currentKey !== listKey) return;
+              setTotals((previous) => {
+                const sameVersion = previous.workspace === current.workspace && previous.version === current.version;
+                return {
+                  workspace: current.workspace,
+                  version: current.version,
+                  counts: sameVersion ? previous.counts : {},
+                  failures: {
+                    ...sameVersion ? previous.failures : {},
+                    [segment2]: error instanceof Error ? error.message : String(error)
+                  }
+                };
+              });
             }
           );
         }
@@ -2408,22 +2589,30 @@ window.__ModuleLoader__.load({
         if (list === void 0 || listKey === void 0 || list.changes.length > 0) return;
         if (preview?.key === listKey || previewRequests.current.has(listKey)) return;
         previewRequests.current.add(listKey);
-        requestPreview(sessionId).then(
+        requestPreview(sessionId, forced.current.preview ? "verify" : false).then(
           (response) => {
+            forced.current.preview = false;
             const current = listRef.current;
             if (current === void 0) return;
             if (response.workspace !== current.workspace || response.version !== current.version) return;
             setPreview({ key: listKey, cards: response.archived });
             setPreviewFailure(void 0);
-            setTotals((previous) => ({
-              workspace: current.workspace,
-              version: current.version,
-              counts: { ...previous.counts, archived: response.counts.archived },
-              failures: previous.failures
-            }));
+            setTotals((previous) => {
+              const sameVersion = previous.workspace === current.workspace && previous.version === current.version;
+              return {
+                workspace: current.workspace,
+                version: current.version,
+                counts: { ...sameVersion ? previous.counts : {}, archived: response.counts.archived },
+                failures: sameVersion ? previous.failures : {}
+              };
+            });
           },
           (error) => {
+            forced.current.preview = false;
             if (error instanceof SessionLostError) return;
+            const current = listRef.current;
+            const currentKey = current === void 0 ? void 0 : `${current.workspace ?? ""}\0${String(current.version ?? "")}`;
+            if (currentKey !== listKey) return;
             setPreviewFailure(error instanceof Error ? error.message : String(error));
           }
         );
@@ -2443,6 +2632,7 @@ window.__ModuleLoader__.load({
       const retryBackground = () => {
         const failed = Object.keys(totals.failures);
         if (failed.length > 0) {
+          for (const segment2 of failed) forced.current.segments.add(segment2);
           for (const key of [...totalsRequests.current]) {
             if (failed.some((segment2) => key.endsWith(`\0${segment2}`))) {
               totalsRequests.current.delete(key);
@@ -2451,6 +2641,7 @@ window.__ModuleLoader__.load({
           setTotals((previous) => ({ ...previous, failures: {} }));
         }
         if (previewFailure !== void 0) {
+          forced.current.preview = true;
           if (listKey !== void 0) previewRequests.current.delete(listKey);
           setPreviewFailure(void 0);
         }
@@ -2510,9 +2701,9 @@ window.__ModuleLoader__.load({
         if (start === "archive") loadArchive();
       }, []);
       useTabRefresh(tab, () => {
-        if (segment === "specs") capabilities.reload(true);
-        else if (segment === "archive") archive.reload(true);
-        else changes.reload(true);
+        if (segment === "specs") capabilities.reload("verify");
+        else if (segment === "archive") archive.reload("verify");
+        else changes.reload("verify");
       });
       const choose = (next) => {
         setSegment(next);
@@ -2520,74 +2711,57 @@ window.__ModuleLoader__.load({
         if (next === "specs" && !started.current.specs) loadSpecs();
         if (next === "archive" && !started.current.archive) loadArchive();
       };
-      const confirmedWorkspace = (0, import_react.useRef)(void 0);
+      const segmentRef = (0, import_react.useRef)(segment);
+      segmentRef.current = segment;
       (0, import_react.useEffect)(
         () => onBindingNotice((notice) => {
-          if (notice.kind !== "lost" || notice.sessionId !== sessionId) return;
-          confirmedWorkspace.current = void 0;
-          setTotals({ counts: {}, failures: {} });
-          setPreview(void 0);
-          setPreviewFailure(void 0);
-          totalsRequests.current.clear();
-          previewRequests.current.clear();
-          started.current = { specs: false, archive: false };
-        }),
-        [sessionId]
-      );
-      (0, import_react.useEffect)(() => {
-        const dropSegments = () => {
-          setTotals({ counts: {}, failures: {} });
-          setPreview(void 0);
-          setPreviewFailure(void 0);
-          totalsRequests.current.clear();
-          previewRequests.current.clear();
-          started.current = { specs: false, archive: false };
-          if (archive.state.phase !== "error") archive.reset();
-          if (capabilities.state.phase !== "error") capabilities.reset();
-        };
-        const bound = workspaceOf(sessionId);
-        if (bound === void 0) {
-          if (confirmedWorkspace.current === void 0) return;
-          confirmedWorkspace.current = void 0;
-          dropSegments();
-          if (changes.state.phase !== "error") changes.reload(true);
-          return;
-        }
-        const current = changes.state.phase === "ready" ? changes.state.value.workspace : void 0;
-        if (current === void 0) return;
-        const previous = confirmedWorkspace.current;
-        confirmedWorkspace.current = current;
-        if (bound !== current) {
-          dropSegments();
-          changes.reload(true);
-          return;
-        }
-        if (previous === void 0 || previous === current) return;
-        dropSegments();
-        if (segment === "archive") loadArchive();
-        else if (segment === "specs") loadSpecs();
-      }, [changes.state, archive.state, capabilities.state, segment]);
-      const [archiveState, setArchiveState] = (0, import_react.useState)({ busy: false });
-      const archiveChangeAction = (name) => {
-        if (archiveState.busy) return;
-        setArchiveState({ name, busy: true });
-        archiveChange(sessionId, name, open).then(
-          () => {
-            setArchiveState({ busy: false });
+          if (notice.kind === "invalidated") {
+            const mine = notice.workspace === void 0 ? notice.sessionId === sessionId : notice.workspace === workspaceOf(sessionId);
+            if (!mine) return;
             setTotals({ counts: {}, failures: {} });
             setPreview(void 0);
             setPreviewFailure(void 0);
             totalsRequests.current.clear();
             previewRequests.current.clear();
-            changes.reload(true);
-            archive.reload(true);
-            if (started.current.specs) capabilities.reload(true);
-          },
-          (error) => setArchiveState({
-            name,
-            busy: false,
-            reason: error instanceof Error ? error.message : String(error)
-          })
+            return;
+          }
+          if (notice.kind === "confirmed") return;
+          if (notice.sessionId !== sessionId) return;
+          setTotals({ counts: {}, failures: {} });
+          setPreview(void 0);
+          setPreviewFailure(void 0);
+          totalsRequests.current.clear();
+          previewRequests.current.clear();
+          if (notice.kind === "lost") {
+            started.current = { specs: false, archive: false };
+            return;
+          }
+          const current = segmentRef.current;
+          changes.reload();
+          if (current === "archive" && started.current.archive) archive.reload();
+          else if (current === "specs" && started.current.specs) capabilities.reload();
+          if (current !== "archive") started.current.archive = false;
+          if (current !== "specs") started.current.specs = false;
+        }),
+        [sessionId]
+      );
+      const [archiveState, setArchiveState] = (0, import_react.useState)({ busy: false });
+      const archiveChangeAction = (name) => {
+        if (archiveState.busy) return;
+        setArchiveState({ name, busy: true });
+        archiveChange(sessionId, name, open, mergedList?.workspace).then(
+          () => setArchiveState({ busy: false }),
+          (error) => {
+            if (error instanceof SessionLostError || error instanceof StaleBindingError) {
+              setArchiveState({ busy: false });
+              return;
+            }
+            setArchiveState({
+              name,
+              busy: false,
+              reason: error instanceof Error ? error.message : String(error)
+            });
+          }
         );
       };
       return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
@@ -2635,9 +2809,9 @@ window.__ModuleLoader__.load({
             specOrder,
             onSpecOrder: setSpecOrder,
             onRetry: () => {
-              if (segment === "specs") loadSpecs(true);
-              else if (segment === "archive") archive.reload(true);
-              else changes.reload(true);
+              if (segment === "specs") loadSpecs("verify");
+              else if (segment === "archive") archive.reload("verify");
+              else changes.reload("verify");
             },
             onOpenChange: (name, archived) => open(archived ? archivedChangeAddress(name) : changeAddress(name)),
             onOpenArtifact: (name, archived, artifact) => open(archived ? archivedChangeAddress(name, artifact) : changeAddress(name, artifact)),
@@ -2680,19 +2854,26 @@ window.__ModuleLoader__.load({
       const archive = () => {
         if (archiveState.busy) return;
         setArchiveState({ busy: true });
-        archiveChange(sessionId, name, props.open).then(
+        const workspace = read.state.phase === "ready" ? read.state.value.workspace : void 0;
+        archiveChange(sessionId, name, props.open, workspace).then(
           // Clear busy after success or refusal so the action stays usable.
           () => setArchiveState({ busy: false }),
-          (error) => setArchiveState({
-            busy: false,
-            reason: error instanceof Error ? error.message : String(error)
-          })
+          (error) => {
+            if (error instanceof SessionLostError || error instanceof StaleBindingError) {
+              setArchiveState({ busy: false });
+              return;
+            }
+            setArchiveState({
+              busy: false,
+              reason: error instanceof Error ? error.message : String(error)
+            });
+          }
         );
       };
       (0, import_react.useEffect)(() => {
         read.reload();
       }, []);
-      useTabRefresh(tab, () => read.reload(true));
+      useTabRefresh(tab, () => read.reload("verify"));
       const notify = useLiveReload(() => read.reload(true));
       const observation = useObservation(notify);
       const labels = useMarkdownLabels(t);
@@ -2723,7 +2904,7 @@ window.__ModuleLoader__.load({
         readContent(
           read.state,
           t,
-          () => read.reload(true),
+          () => read.reload("verify"),
           (change) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
             ChangeView,
             {
@@ -2774,8 +2955,9 @@ window.__ModuleLoader__.load({
           };
         },
         merge: (fast, rest) => (
-          // A second stage read for another binding cannot describe this header.
-          rest.workspace !== void 0 && fast.capability.workspace !== void 0 && rest.workspace !== fast.capability.workspace ? fast.capability : mergeCapabilityDetail(fast.capability, rest.extra)
+          // A second stage read for another binding or an older version cannot
+          // describe this header.
+          rest.workspace !== void 0 && fast.capability.workspace !== void 0 && rest.workspace !== fast.capability.workspace || rest.version !== void 0 && fast.capability.version !== void 0 && rest.version < fast.capability.version ? fast.capability : mergeCapabilityDetail(fast.capability, rest.extra)
         ),
         needsRest: (fast) => fast.pending.length > 0
       });
@@ -2784,7 +2966,7 @@ window.__ModuleLoader__.load({
       (0, import_react.useEffect)(() => {
         read.reload();
       }, []);
-      useTabRefresh(tab, () => read.reload(true));
+      useTabRefresh(tab, () => read.reload("verify"));
       const notify = useLiveReload(() => read.reload(true));
       const observation = useObservation(notify);
       const labels = useMarkdownLabels(t);
@@ -2804,7 +2986,7 @@ window.__ModuleLoader__.load({
         readContent(
           read.state,
           t,
-          () => read.reload(true),
+          () => read.reload("verify"),
           (capability) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
             CapabilityView,
             {

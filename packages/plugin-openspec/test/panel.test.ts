@@ -170,6 +170,7 @@ import {
   requestCapability,
   requestChange,
   requestChangeList,
+  requestPickerChangeList,
   reviewUnits,
   type SegmentStorage,
   SPECS_ADDRESS,
@@ -539,6 +540,24 @@ async function settle(): Promise<void> {
   for (let index = 0; index < 10; index += 1) await Promise.resolve()
 }
 
+interface Deferred<T> {
+  readonly promise: Promise<T>
+  resolve(value: T): void
+}
+
+function deferred<T>(): Deferred<T> {
+  let resolve: (value: T) => void = () => {}
+  const promise = new Promise<T>((done) => {
+    resolve = done
+  })
+  return {
+    promise,
+    resolve(value) {
+      resolve(value)
+    },
+  }
+}
+
 interface Mounted<P> {
   render(props?: P): void
   destroy(): void
@@ -687,6 +706,108 @@ function viewProps(tree: unknown, component: unknown): Record<string, unknown> {
   const found = nodes(tree).find((node) => node.type === component)
   if (found === undefined) throw new Error('view missing')
   return found.props
+}
+
+/** The view components whose output carries the panel's scroll container. */
+const SCROLL_VIEWS: ReadonlySet<unknown> = new Set([RootView, ChangeView, CapabilityView])
+
+interface ScrollNode {
+  readonly type: unknown
+  readonly key: string | null
+  readonly component: boolean
+  props: Record<string, unknown>
+  scrollTop: number
+  children: ScrollNode[]
+}
+
+/**
+ * A stand-in for the browser's DOM reconciliation of the panel's scroll
+ * container. React reuses a DOM node while the same element type stays at the
+ * same child position with the same key, so that node keeps its scroll offset;
+ * a changed type, key or position recreates it at the top. Only the three view
+ * components that paint the scroll container are expanded, leaving the hook
+ * runtime untouched.
+ */
+function scrollTree(): {
+  sync(tree: unknown): void
+  scrollContainer(): ScrollNode | undefined
+} {
+  let children: ScrollNode[] = []
+  const reconcile = (tree: unknown, previous: ScrollNode[]): ScrollNode[] => {
+    const items = Array.isArray(tree) ? (tree as unknown[]).flat(Infinity) : [tree]
+    const next: ScrollNode[] = []
+    for (const [index, item] of items.entries()) {
+      const slot = previous[index]
+      const replace = (node: Omit<ScrollNode, 'scrollTop' | 'children'>): ScrollNode => ({
+        ...node,
+        scrollTop: 0,
+        children: [],
+      })
+      if (item === null || item === undefined || typeof item === 'boolean') {
+        next.push(replace({ type: 'empty', key: null, component: false, props: {} }))
+        continue
+      }
+      if (typeof item !== 'object') {
+        next.push(replace({ type: 'text', key: null, component: false, props: {} }))
+        continue
+      }
+      const element = item as { type?: unknown; props?: Record<string, unknown> }
+      const props = element.props ?? {}
+      const type = element.type
+      const key = typeof props.key === 'string' ? props.key : null
+      if (typeof type === 'symbol') {
+        // A Fragment reconciles its children in place.
+        if (slot?.component === true && slot.type === type && slot.key === key) {
+          slot.children = reconcile(props.children, slot.children)
+          next.push(slot)
+        } else {
+          next.push({
+            ...replace({ type, key, component: true, props }),
+            children: reconcile(props.children, []),
+          })
+        }
+        continue
+      }
+      const expand = typeof type === 'function' && SCROLL_VIEWS.has(type)
+      const wantsChildren = typeof type === 'string' || expand
+      if (wantsChildren) {
+        const output = expand ? (type as (given: unknown) => unknown)(props) : props.children
+        const same =
+          slot !== undefined && slot.component === expand && slot.type === type && slot.key === key
+        if (same) {
+          slot.props = props
+          slot.children = reconcile(output, slot.children)
+          next.push(slot)
+          continue
+        }
+        next.push({
+          ...replace({ type, key, component: expand, props }),
+          children: reconcile(output, []),
+        })
+        continue
+      }
+      // Another component never carries the scroll container; keep it as a leaf.
+      next.push(
+        slot?.component === true && slot.type === type && slot.key === key
+          ? slot
+          : replace({ type, key, component: true, props }),
+      )
+    }
+    return next
+  }
+  const walk = (nodesToWalk: ScrollNode[]): ScrollNode[] =>
+    nodesToWalk.flatMap((node) => [
+      ...(String(node.props.className ?? '').includes('dsh-openspec-scroll') ? [node] : []),
+      ...walk(node.children),
+    ])
+  return {
+    sync(tree) {
+      children = reconcile(tree, children)
+    },
+    scrollContainer() {
+      return walk(children)[0]
+    },
+  }
 }
 
 /** The root's counted segmented control. */
@@ -2750,24 +2871,6 @@ describe('OpenSpec root view', () => {
 })
 
 describe('OpenSpec panel snapshot paint', () => {
-  interface Deferred<T> {
-    readonly promise: Promise<T>
-    resolve(value: T): void
-  }
-
-  function deferred<T>(): Deferred<T> {
-    let resolve: (value: T) => void = () => {}
-    const promise = new Promise<T>((done) => {
-      resolve = done
-    })
-    return {
-      promise,
-      resolve(value) {
-        resolve(value)
-      },
-    }
-  }
-
   it('paints only after the Host response and replaces it after a refresh', async () => {
     const first = deferred<Response>()
     const second = deferred<Response>()
@@ -2962,6 +3065,47 @@ describe('OpenSpec panel snapshot paint', () => {
     expect(rootText()).not.toContain('old-archive')
     expect(rootText()).toContain('new-archive')
     expect(fetchMock.mock.calls.length).toBeGreaterThan(beforeArchive)
+    body.destroy()
+  })
+
+  it('clears the old root when a total, not the Changes read, confirms the new one', async () => {
+    const oldRow = row('old-active', 'in-progress', 1, 2, EMPTY_PRESENCE, { summary: 'Old root.' })
+    const newRow = row('new-active', 'in-progress', 1, 2, EMPTY_PRESENCE, { summary: 'New root.' })
+    const totals = deferred<Response>()
+    let root = 'w1'
+    const fetchMock = vi.fn((url: string) => {
+      const target = String(url)
+      if (target.includes('totals=1')) return totals.promise
+      return Promise.resolve(
+        response({
+          changes: root === 'w1' ? [oldRow] : [newRow],
+          archived: [],
+          counts: { active: 1, archived: 0, capabilities: 0 },
+          pending: target.includes('active=1') && root === 'w1' ? ['archive', 'specs'] : [],
+          workspace: root,
+          version: 0,
+        }),
+      )
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const body = mount(RootBody as never, rootBodyProps() as never)
+    const rootText = (): string => textOf(RootView(viewProps(body.tree, RootView) as never))
+    body.render()
+    await settle()
+    body.render()
+    expect(rootText()).toContain('old-active')
+
+    // The session root moves while both counters are still in flight; a counter
+    // (not the Changes read) confirms the new workspace first.
+    root = 'w2'
+    totals.resolve(response({ counts: { archived: 2 }, pending: [], workspace: 'w2', version: 0 }))
+    await settle()
+    body.render()
+    expect(rootText()).not.toContain('old-active')
+    await settle()
+    body.render()
+    expect(rootText()).toContain('new-active')
+    expect(rootText()).not.toContain('old-active')
     body.destroy()
   })
 
@@ -3405,6 +3549,160 @@ describe('OpenSpec panel snapshot paint', () => {
     second.destroy()
   })
 
+  it('updates another session’s preloaded segments and capability history after an archive', async () => {
+    const done = row('done-move', 'complete', 1, 1, EMPTY_PRESENCE, { phase: 'complete' })
+    const archivedRow = row('2026-11-11-done-move', 'complete', 1, 1, EMPTY_PRESENCE, {
+      phase: 'archived',
+      archived: true,
+      archivedAt: '2026-11-11',
+    })
+    const producer = {
+      name: '2026-11-11-done-move',
+      date: '2026-11-11',
+      completedTasks: 1,
+      totalTasks: 1,
+      commit: null,
+    }
+    let archived = false
+    let version = 0
+    let archiveReads = 0
+    let restReads = 0
+    const listBody = (): Record<string, unknown> => ({
+      changes: archived ? [] : [done],
+      archived: [],
+      counts: { active: archived ? 0 : 1, archived: archived ? 1 : 0, capabilities: 0 },
+      pending: [],
+      workspace: 'w',
+      version,
+    })
+    const fetchMock = vi.fn(async (url: string, init?: { method?: string }) => {
+      if (init?.method === 'POST') {
+        archived = true
+        version = 1
+        return response({ ok: true, name: '2026-11-11-done-move', version: 1 })
+      }
+      const target = String(url)
+      if (target.includes('archive=1')) {
+        archiveReads += 1
+        return response({
+          changes: [],
+          archived: archived ? [archivedRow] : [],
+          counts: { active: archived ? 0 : 1, archived: archived ? 1 : 0, capabilities: 0 },
+          pending: [],
+          workspace: 'w',
+          version,
+        })
+      }
+      if (target.includes('preview=1')) {
+        return response({
+          changes: [],
+          archived: archived ? [archivedRow] : [],
+          counts: { active: 0, archived: archived ? 1 : 0, capabilities: 0 },
+          pending: [],
+          workspace: 'w',
+          version,
+        })
+      }
+      if (target.includes('/specs') && target.includes('rest=1')) {
+        restReads += 1
+        return response({
+          extra: {
+            purpose: 'Authenticate requests.',
+            requirements: [],
+            history: archived ? [producer] : [],
+            commit: null,
+          },
+          workspace: 'w',
+          version,
+        })
+      }
+      if (target.includes('/specs')) {
+        return response({
+          capability: {
+            id: 'auth',
+            requirementCount: 0,
+            body: '# auth',
+            modified: '2026-10-01T00:00:00',
+          },
+          pending: ['requirements', 'history', 'commit'],
+          workspace: 'w',
+          version,
+        })
+      }
+      return response(listBody())
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const first = mount(RootBody as never, rootBodyProps() as never)
+    const secondTab = fakeTab(ROOT_ADDRESS)
+    const second = mount(
+      RootBody as never,
+      rootBodyProps({ sessionId: 's2', tab: secondTab.tab }) as never,
+    )
+    const secondTree = (): unknown => RootView(viewProps(second.tree, RootView) as never)
+    const activeNames = (): string[] =>
+      (
+        (
+          viewProps(second.tree, RootView).changes as {
+            value?: { changes: Array<{ name: string }> }
+          }
+        ).value?.changes ?? []
+      ).map((entry) => entry.name)
+    first.render()
+    second.render()
+    await settle()
+    first.render()
+    second.render()
+    expect(activeNames()).toEqual(['done-move'])
+
+    // The second session preloads Archive and loads a capability history.
+    chooseSegment(secondTree(), 'archive')
+    second.render()
+    await settle()
+    second.render()
+    expect(archiveReads).toBe(1)
+    chooseSegment(secondTree(), 'changes')
+    second.render()
+    const capabilityTab = fakeTab(capabilityAddress('auth'))
+    const capability = mount(
+      CapabilityBody as never,
+      { tab: capabilityTab.tab, id: 'auth', sessionId: 's2', t, open: () => {} } as never,
+    )
+    capability.render()
+    await settle()
+    capability.render()
+    expect(restReads).toBe(1)
+
+    // The first session archives; the second performs no action.
+    const card = cardButtons(RootView(viewProps(first.tree, RootView) as never)).find((entry) =>
+      textOf(entry).includes('done-move'),
+    )
+    if (card === undefined) throw new Error('card missing')
+    ;(rowButton(card, 'Archive').props.onClick as (event: { stopPropagation(): void }) => void)({
+      stopPropagation: () => {},
+    })
+    await settle()
+    first.render()
+    second.render()
+    capability.render()
+    // The preloaded Archive and the capability history re-read without a switch.
+    expect(archiveReads).toBeGreaterThan(1)
+    expect(restReads).toBeGreaterThan(1)
+    expect(activeNames()).toEqual([])
+    chooseSegment(secondTree(), 'archive')
+    second.render()
+    await settle()
+    second.render()
+    expect(textOf(secondTree())).toContain('2026-11-11-done-move')
+    ;(viewProps(capability.tree, CapabilityView).onSection as (next: string) => void)('history')
+    capability.render()
+    expect(textOf(CapabilityView(viewProps(capability.tree, CapabilityView) as never))).toContain(
+      '2026-11-11-done-move',
+    )
+    first.destroy()
+    second.destroy()
+    capability.destroy()
+  })
+
   it('clears the body as soon as the session loses access', () => {
     const state = { openState: 'open' as 'open' | 'loading' }
     const mounted = mount(
@@ -3462,6 +3760,60 @@ describe('OpenSpec panel snapshot paint', () => {
     body.render()
     expect(labels()).toEqual(['Changes 1', 'Specs 3', 'Archive 5'])
     expect(viewProps(body.tree, RootView).segment).toBe('changes')
+    body.destroy()
+  })
+
+  it('starts a new list version’s totals from an empty set', async () => {
+    let version = 0
+    const fetchMock = vi.fn(async (url: string) => {
+      const target = String(url)
+      if (target.includes('totals=1')) {
+        if (target.includes('segment=specs')) {
+          return response({ counts: { capabilities: 2 }, pending: [], workspace: 'w', version })
+        }
+        return response({
+          counts: { archived: version === 0 ? 2 : 3 },
+          pending: [],
+          workspace: 'w',
+          version,
+        })
+      }
+      return response({
+        changes: [row('add-auth', 'in-progress', 1, 2)],
+        archived: [],
+        counts: { active: 1, archived: 0, capabilities: 0 },
+        // Version 1's inventory is already confirmed empty; only Archive pends.
+        pending: version === 0 ? ['archive', 'specs'] : ['archive'],
+        workspace: 'w',
+        version,
+      })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const tab = fakeTab(ROOT_ADDRESS)
+    const body = mount(RootBody as never, rootBodyProps({ tab: tab.tab }) as never)
+    const labels = (): unknown[] =>
+      (
+        segmented(RootView(viewProps(body.tree, RootView) as never)).props.options as Array<{
+          label: string
+        }>
+      ).map((option) => option.label)
+    body.render()
+    await settle()
+    body.render()
+    await settle()
+    body.render()
+    expect(labels()).toEqual(['Changes 1', 'Specs 2', 'Archive 2'])
+
+    // A write advances the version; its empty inventory confirmed, and then the
+    // Archive counter must not carry the previous version's Specs count back.
+    version = 1
+    tab.commands[0]?.refresh?.()
+    await settle()
+    body.render()
+    expect(labels()).toEqual(['Changes 1', 'Specs 0', 'Archive …'])
+    await settle()
+    body.render()
+    expect(labels()).toEqual(['Changes 1', 'Specs 0', 'Archive 3'])
     body.destroy()
   })
 
@@ -3662,6 +4014,47 @@ describe('OpenSpec panel snapshot paint', () => {
     body.destroy()
   })
 
+  it('keeps a nonzero scroll position through a background failure and Retry', async () => {
+    let failing = false
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        failing ? response({ error: 'the change read failed' }, false) : response({ change: FULL }),
+      ),
+    )
+    const tab = fakeTab(changeAddress('add-auth'))
+    const body = mount(ChangeBody as never, changeProps({ tab: tab.tab }) as never)
+    const dom = scrollTree()
+    body.render()
+    await settle()
+    body.render()
+    dom.sync(body.tree)
+    const scrolled = dom.scrollContainer()
+    if (scrolled === undefined) throw new Error('scroll container missing')
+    scrolled.scrollTop = 420
+
+    // A failed background verification keeps the container and its offset.
+    failing = true
+    tab.commands[0]?.refresh?.()
+    await settle()
+    body.render()
+    dom.sync(body.tree)
+    expect(textOf(body.tree)).toContain('the change read failed')
+    expect(dom.scrollContainer()).toBe(scrolled)
+    expect(scrolled.scrollTop).toBe(420)
+
+    // The successful Retry reuses that same container, not a new top one.
+    failing = false
+    click(buttonByText(body.tree, 'Retry') as Found)
+    await settle()
+    body.render()
+    dom.sync(body.tree)
+    expect(textOf(body.tree)).not.toContain('the change read failed')
+    expect(dom.scrollContainer()).toBe(scrolled)
+    expect(scrolled.scrollTop).toBe(420)
+    body.destroy()
+  })
+
   /** A first detail response that carries one artifact and advertises the parts. */
   function deferredChangeBody(overrides: Partial<ChangeDetail> = {}): unknown {
     return {
@@ -3716,6 +4109,97 @@ describe('OpenSpec panel snapshot paint', () => {
     body.render()
     expect(typed(ChangeView(view() as never), 'MarkdownText')[0]?.props.text).toBe('# Why revised')
     expect(view().refreshing).toBe(false)
+    body.destroy()
+  })
+
+  it('never merges a deferred part read for another workspace into the painted card', async () => {
+    const fastA = deferred<Response>()
+    const fastB = deferred<Response>()
+    const bodiesB = deferred<Response>()
+    let fastCalls = 0
+    let bodiesCalls = 0
+    let commitCalls = 0
+    const headerOf = (proposal: string, workspace: string, modified: string): unknown => ({
+      change: {
+        name: 'add-auth',
+        status: 'in-progress',
+        completedTasks: 1,
+        totalTasks: 2,
+        artifacts: { proposal, design: null, tasks: null },
+        specs: [],
+        modified,
+        presence: { proposal: true, design: false, tasks: false, specs: 0 },
+        initial: 'proposal',
+        workspace,
+        version: 0,
+      },
+      pending: ['bodies', 'commit'],
+      parts: true,
+      workspace,
+      version: 0,
+    })
+    const fetchMock = vi.fn((url: string) => {
+      const target = String(url)
+      if (target.includes('part=bodies')) {
+        bodiesCalls += 1
+        if (bodiesCalls === 1) return bodiesB.promise
+        return Promise.resolve(
+          response({
+            bodies: {
+              artifacts: { proposal: '# B revised', design: null, tasks: null },
+              specs: [],
+            },
+            workspace: 'B',
+            version: 0,
+          }),
+        )
+      }
+      if (target.includes('part=commit')) {
+        commitCalls += 1
+        // The commit read belongs to the same root as the part it serves.
+        return Promise.resolve(
+          response({ commit: null, workspace: commitCalls === 1 ? 'A' : 'B', version: 0 }),
+        )
+      }
+      fastCalls += 1
+      if (fastCalls === 1) return fastA.promise
+      if (fastCalls === 2) return fastB.promise
+      return Promise.resolve(response(headerOf('# B proposal', 'B', '2026-10-02T00:00:00')))
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const body = mount(ChangeBody as never, changeProps() as never)
+    const view = (): Record<string, unknown> => viewProps(body.tree, ChangeView)
+    body.render()
+    await settle()
+    body.render()
+    fastA.resolve(response(headerOf('# A proposal', 'A', '2026-10-01T00:00:00')))
+    await settle()
+    body.render()
+    expect(typed(ChangeView(view() as never), 'MarkdownText')[0]?.props.text).toBe('# A proposal')
+
+    // The deferred bodies read belongs to another root: no B text may appear
+    // under A's header, and the old card clears before the reload arrives.
+    bodiesB.resolve(
+      response({
+        bodies: { artifacts: { proposal: '# B text', design: null, tasks: null }, specs: [] },
+        workspace: 'B',
+        version: 0,
+      }),
+    )
+    await settle()
+    body.render()
+    expect(textOf(body.tree)).toContain('Loading…')
+    expect(textOf(body.tree)).not.toContain('# A proposal')
+
+    fastB.resolve(response(headerOf('# B proposal', 'B', '2026-10-02T00:00:00')))
+    await settle()
+    body.render()
+    await settle()
+    body.render()
+    const painted = (): unknown => typed(ChangeView(view() as never), 'MarkdownText')[0]?.props.text
+    expect(painted()).toBe('# B revised')
+    expect(painted()).not.toBe('# B text')
+    expect(painted()).not.toBe('# A proposal')
     body.destroy()
   })
 
@@ -3979,6 +4463,38 @@ describe('OpenSpec panel snapshot paint', () => {
     expect(text(reopened)).toContain('new-active')
     expect(text(reopened)).not.toContain('old-active')
     reopened.destroy()
+  })
+
+  it('grants no paint permission to a picker check that ran while the panel was closed', async () => {
+    const oldRow = row('old-active', 'in-progress', 1, 2, EMPTY_PRESENCE, { summary: 'Old root.' })
+    const newRow = row('new-active', 'in-progress', 1, 2, EMPTY_PRESENCE, { summary: 'New root.' })
+    let root = 'w1'
+    const fetchMock = vi.fn(async () =>
+      response({
+        changes: root === 'w1' ? [oldRow] : [newRow],
+        archived: [],
+        counts: { active: 1, archived: 0, capabilities: 0 },
+        workspace: root,
+        version: 0,
+      }),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+    // The apply picker verifies the active family while no panel view is open.
+    await requestPickerChangeList('s1')
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    root = 'w2'
+
+    const body = mount(RootBody as never, rootBodyProps() as never)
+    const text = (): string => textOf(RootView(viewProps(body.tree, RootView) as never))
+    body.render()
+    // The picker's check is not this connection's confirmation: no old rows.
+    expect(text()).toContain('Loading…')
+    expect(text()).not.toContain('old-active')
+    await settle()
+    body.render()
+    expect(text()).toContain('new-active')
+    expect(text()).not.toContain('old-active')
+    body.destroy()
   })
 
   it('rejects a late counter reply from a closed panel’s connection', async () => {
@@ -5540,6 +6056,88 @@ describe('OpenSpec tab bodies', () => {
     body.destroy()
   })
 
+  it('sends the card workspace with the archive click and refreshes a foreign one', async () => {
+    const done = row('done-move', 'complete', 1, 1, EMPTY_PRESENCE, { phase: 'complete' })
+    const other = row('other-change', 'in-progress', 1, 2, EMPTY_PRESENCE, {
+      summary: 'Other root.',
+    })
+    let root = 'w1'
+    let posted: Record<string, unknown> | undefined
+    const listReads: string[] = []
+    const fetchMock = vi.fn(async (_url: string, init?: { method?: string; body?: string }) => {
+      if (init?.method === 'POST') {
+        posted = JSON.parse(String(init.body)) as Record<string, unknown>
+        // The session's root moves while the card from the old one is displayed.
+        root = 'w2'
+        return response(
+          {
+            error:
+              'The change belongs to a workspace this session has left; the list was refreshed.',
+            code: 'workspace',
+          },
+          false,
+          409,
+        )
+      }
+      listReads.push(root)
+      return response({
+        changes: root === 'w1' ? [done] : [other],
+        archived: [],
+        counts: { active: 1, archived: 0, capabilities: 0 },
+        pending: [],
+        workspace: root,
+        version: 0,
+      })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const body = mount(RootBody as never, rootBodyProps() as never)
+    const rootText = (): string => textOf(RootView(viewProps(body.tree, RootView) as never))
+    body.render()
+    await settle()
+    body.render()
+    const card = cardButtons(RootView(viewProps(body.tree, RootView) as never)).find((entry) =>
+      textOf(entry).includes('done-move'),
+    )
+    if (card === undefined) throw new Error('card missing')
+    ;(rowButton(card, 'Archive').props.onClick as (event: { stopPropagation(): void }) => void)({
+      stopPropagation: () => {},
+    })
+    await settle()
+    body.render()
+    expect(posted).toEqual({ session: 's1', name: 'done-move', workspace: 'w1' })
+    // The Host's refusal refreshes the foreign binding instead of painting a
+    // refusal for a card that no longer belongs to this root.
+    expect(rootText()).not.toContain('belongs to a workspace')
+    await settle()
+    body.render()
+    expect(rootText()).toContain('other-change')
+    expect(rootText()).not.toContain('done-move')
+    expect(listReads).toContain('w2')
+    body.destroy()
+  })
+
+  it('clears the open change when the archive write reports the session gone', async () => {
+    const fetchMock = vi.fn(async (_url: string, init?: { method?: string }) =>
+      init?.method === 'POST'
+        ? response({ error: 'The session is not live in this host.', code: 'session' }, false, 400)
+        : response({ change: { ...COMPLETE, workspace: 'w', version: 0 } }),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+    const body = mount(ChangeBody as never, changeProps() as never)
+    body.render()
+    await settle()
+    body.render()
+    expect(nodes(body.tree).some((node) => node.type === ChangeView)).toBe(true)
+    click(buttonByText(ChangeView(viewProps(body.tree, ChangeView) as never), 'Archive'))
+    await settle()
+    body.render()
+    // The shared binding reset cleared the card, header and actions at once.
+    expect(nodes(body.tree).some((node) => node.type === ChangeView)).toBe(false)
+    expect(textOf(body.tree)).toContain('not live in this host')
+    expect(buttonByText(body.tree, 'Retry')).toBeDefined()
+    body.destroy()
+  })
+
   it('does not navigate when the Host cannot name the archived row', async () => {
     const fetchMock = vi.fn(async (_url: string, init?: { method?: string }) =>
       init?.method === 'POST' ? response({ ok: true }) : response({ change: COMPLETE }),
@@ -5869,6 +6467,62 @@ describe('OpenSpec tab bodies', () => {
     body.render()
     expect(fetchMock).toHaveBeenCalledTimes(2)
     expect(textOf(view())).toContain('add-auth')
+    body.destroy()
+  })
+
+  it('verifies the source on Retry instead of joining a stale-version snapshot', async () => {
+    const stale = row('add-auth', 'in-progress', 0, 1)
+    const fresh = row('add-auth', 'in-progress', 1, 1)
+    let failVerify = true
+    const listBody = (entry: ChangeRow, version: number): unknown => ({
+      changes: [entry],
+      archived: [],
+      counts: { active: 1, archived: 0, capabilities: 0 },
+      workspace: 'w',
+      version,
+    })
+    const fetchMock = vi.fn(async (url: string) => {
+      const target = String(url)
+      if (target.includes('fresh=1&version=')) {
+        // The old join shape would answer the pre-fix cached 0/1.
+        return response(listBody(stale, 1))
+      }
+      if (target.includes('fresh=1')) {
+        return failVerify
+          ? response({ error: 'the change list read failed' }, false)
+          : response(listBody(fresh, 1))
+      }
+      return response(listBody(stale, 0))
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const tab = fakeTab(ROOT_ADDRESS)
+    const body = mount(RootBody as never, rootBodyProps({ tab: tab.tab }) as never)
+    const view = (): unknown => RootView(viewProps(body.tree, RootView) as never)
+    const listUrls = (): string[] =>
+      fetchMock.mock.calls.map(([url]) => String(url)).filter((url) => url.includes('active=1'))
+    body.render()
+    await settle()
+    body.render()
+    expect(textOf(view())).toContain('0/1')
+
+    // The verify fails with the displayed version at 0; another session's read
+    // then lands at version 1 with 0/1, while the CLI moves to 1/1.
+    tab.commands[0]?.refresh?.()
+    await settle()
+    body.render()
+    expect(textOf(view())).toContain('the change list read failed')
+    failVerify = false
+    const before = listUrls().length
+    click(buttonByText(view(), 'Retry'))
+    await settle()
+    body.render()
+    const urls = listUrls()
+    expect(urls.length).toBeGreaterThan(before)
+    // Retry checks the source: no remembered version may join the stale read.
+    expect(urls.at(-1)).toContain('fresh=1')
+    expect(urls.at(-1)).not.toContain('version=')
+    expect(textOf(view())).not.toContain('the change list read failed')
+    expect(textOf(view())).toContain('1/1')
     body.destroy()
   })
 
@@ -7849,6 +8503,107 @@ describe('OpenSpec panel capability body', () => {
     expect(typed(view(), 'MarkdownText')[0]?.props.text).toBe('# B body')
     expect(textOf(view())).not.toContain('Sign-in')
     expect(textOf(view())).not.toContain('A purpose.')
+    body.destroy()
+  })
+
+  it('clears the old root when the second stage read confirms another workspace', async () => {
+    const fastA = deferred<Response>()
+    const fastB = deferred<Response>()
+    const restB = deferred<Response>()
+    let fastCalls = 0
+    let restCalls = 0
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((url: string) => {
+        const target = String(url)
+        if (target.includes('rest=1')) {
+          restCalls += 1
+          if (restCalls === 1) return restB.promise
+          return Promise.resolve(
+            response({
+              extra: { purpose: 'B purpose.', requirements: [], history: [], commit: null },
+              workspace: 'B',
+              version: 0,
+            }),
+          )
+        }
+        fastCalls += 1
+        if (fastCalls === 1) return fastA.promise
+        if (fastCalls === 2) return fastB.promise
+        return Promise.resolve(
+          response({
+            capability: {
+              id: 'auth',
+              requirementCount: 0,
+              body: '# B body',
+              modified: '2026-10-02T00:00:00',
+            },
+            pending: ['requirements', 'history', 'commit'],
+            workspace: 'B',
+            version: 0,
+          }),
+        )
+      }),
+    )
+    const tab = fakeTab(capabilityAddress('auth'))
+    const body = mount(
+      CapabilityBody as never,
+      { tab: tab.tab, id: 'auth', sessionId: 's1', t, open: () => {} } as never,
+    )
+    const view = (): unknown => CapabilityView(viewProps(body.tree, CapabilityView) as never)
+    const bodyText = (): unknown => typed(view(), 'MarkdownText')[0]?.props.text
+    body.render()
+    await settle()
+    body.render()
+    fastA.resolve(
+      response({
+        capability: {
+          id: 'auth',
+          requirementCount: 0,
+          body: '# A body',
+          modified: '2026-10-01T00:00:00',
+        },
+        pending: ['requirements', 'history', 'commit'],
+        workspace: 'A',
+        version: 0,
+      }),
+    )
+    await settle()
+    body.render()
+    expect(bodyText()).toBe('# A body')
+
+    // The rest reply belongs to another root: A's Markdown must be gone before
+    // the reload's own reply arrives.
+    restB.resolve(
+      response({
+        extra: { purpose: 'B purpose.', requirements: [], history: [], commit: null },
+        workspace: 'B',
+        version: 0,
+      }),
+    )
+    await settle()
+    body.render()
+    expect(textOf(body.tree)).toContain('Loading…')
+    expect(textOf(body.tree)).not.toContain('# A body')
+
+    fastB.resolve(
+      response({
+        capability: {
+          id: 'auth',
+          requirementCount: 0,
+          body: '# B body',
+          modified: '2026-10-02T00:00:00',
+        },
+        pending: ['requirements', 'history', 'commit'],
+        workspace: 'B',
+        version: 0,
+      }),
+    )
+    await settle()
+    body.render()
+    await settle()
+    body.render()
+    expect(bodyText()).toBe('# B body')
     body.destroy()
   })
 })

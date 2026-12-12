@@ -162,8 +162,9 @@ function localTaskFacts(root, directory) {
     return facts;
 }
 /** Read every task file the checklist must parse, active or archived. */
-async function readTaskFiles(workspace, root, directory, name, archived) {
+async function readTaskFiles(workspace, root, directory, name, archived, cliTasks) {
     let paths;
+    let statusFailure;
     if (archived) {
         paths = localTaskPaths(root, directory);
     }
@@ -171,11 +172,19 @@ async function readTaskFiles(workspace, root, directory, name, archived) {
         try {
             paths = await activeTaskPaths(workspace, name);
         }
-        catch {
+        catch (error) {
             // The status read is an optimization for custom schemas; the default and
             // nested artifacts under the change directory still answer without it.
+            statusFailure = error;
             paths = localTaskPaths(root, directory);
         }
+    }
+    // The CLI counts tasks for this change, but status could not name their file
+    // and the local walk found none: an empty list would be a fabricated "no
+    // tasks" that later reads reuse. Return the failure instead; only successes
+    // reach the shared reads, so the next read asks the CLI again.
+    if (statusFailure !== undefined && cliTasks && paths.length === 0) {
+        throw statusFailure instanceof Error ? statusFailure : new Error(String(statusFailure));
     }
     const files = [];
     for (const path of paths) {
@@ -622,8 +631,8 @@ export async function readWorkspaceChangeDeltas(workspace, name, archived = fals
 }
 /** Read the task files with their own modification times. */
 export async function readWorkspaceChangeTasks(workspace, name, archived = false, options = {}) {
-    const { root, directory } = await changeLocation(workspace, name, archived, options);
-    return readTaskFiles(workspace, root, directory, name, archived);
+    const { root, directory, row } = await changeLocation(workspace, name, archived, options);
+    return readTaskFiles(workspace, root, directory, name, archived, row.totalTasks > 0);
 }
 /** Read one change's commit fact; membership and containment are checked first. */
 export async function readWorkspaceChangeCommit(workspace, name, archived = false, options = {}) {
