@@ -19,7 +19,7 @@ import {
   readGitLog,
   TIMEOUT_MESSAGE,
 } from '../src/host/change-list.ts'
-import { CHANGES_ROUTE, registerChangeRoute } from '../src/host/index.ts'
+import { CHANGES_ROUTE, registerChangeRoute, SPECS_ROUTE } from '../src/host/index.ts'
 
 const { spawnMock, execFileMock, readdirMock, readFileMock, actualFs } = vi.hoisted(() => ({
   spawnMock: vi.fn(),
@@ -824,6 +824,8 @@ interface FetchRoute {
 
 interface RouteHarness {
   readonly route: FetchRoute
+  /** One request to any registered route, for a view this file does not own. */
+  request(path: string, query: string): Promise<Response>
 }
 
 /** A desktop shell host has `connection.fetch` but no `webServer` service. */
@@ -833,12 +835,12 @@ function routeHarness(
     summaries(workspace: string, changes: readonly string[]): Promise<Record<string, unknown>>
   },
 ): RouteHarness {
-  let route: FetchRoute | undefined
+  const routes = new Map<string, FetchRoute>()
   const services: Record<string, unknown> = {
     connection: {
       fetch: {
         register(value: FetchRoute) {
-          if (value.path === CHANGES_ROUTE) route = value
+          routes.set(value.path, value)
           return () => {}
         },
       },
@@ -867,8 +869,17 @@ function routeHarness(
     },
   }
   registerChangeRoute(ctx as never)
-  if (route === undefined) throw new Error('route not registered')
-  return { route }
+  const routeOf = (path: string): FetchRoute => {
+    const registered = routes.get(path)
+    if (registered === undefined) throw new Error(`route ${path} not registered`)
+    return registered
+  }
+  return {
+    route: routeOf(CHANGES_ROUTE),
+    request(path, query) {
+      return routeOf(path).fetch(new Request(`http://localhost${path}${query}`, { method: 'GET' }))
+    },
+  }
 }
 
 describe('change list route', () => {
@@ -1140,6 +1151,54 @@ describe('change list route', () => {
     expect(execFileMock).not.toHaveBeenCalled()
     // The active paint never walks the archive directory.
     expect(archiveAccess()).toEqual([])
+  })
+
+  it('keeps the archive producer index across one active-row update', async () => {
+    const cwd = workspace(true)
+    writeChange(cwd, 'add-auth', { proposal: '# Why\n\nActive.\n' })
+    writeChange(cwd, '2026-10-27-old', { specs: { alpha: '# Old\n' } }, true)
+    mkdirSync(join(cwd, 'openspec', 'specs', 'alpha'), { recursive: true })
+    writeFileSync(
+      join(cwd, 'openspec', 'specs', 'alpha', 'spec.md'),
+      '# Alpha\n\n## Purpose\n\nDoes alpha.\n',
+    )
+    const harness = routeHarness(new Map([['s1', cwd]]))
+    const rows = (): string =>
+      listOutput(cwd, [
+        { name: 'add-auth', completedTasks: 0, totalTasks: 1, status: 'in-progress' },
+        {
+          name: '2026-10-27-old',
+          completedTasks: 1,
+          totalTasks: 1,
+          status: 'complete',
+          archived: true,
+        },
+      ])
+
+    const inventoryRead = spawnQueue()
+    const inventory = harness.request(SPECS_ROUTE, '?session=s1')
+    expect(inventoryRead).toHaveLength(2)
+    complete(inventoryRead[0], 0, specsOutput(cwd, [{ id: 'alpha', requirementCount: 1 }]))
+    complete(inventoryRead[1], 0, rows())
+    expect(((await (await inventory).json()) as { version?: number }).version).toBe(0)
+    const scans = archiveAccess().length
+    expect(scans).toBeGreaterThan(0)
+
+    // One saved active change re-reads its row and advances the version.
+    const rowRead = spawnQueue()
+    const row = harness.request(CHANGES_ROUTE, '?session=s1&row=add-auth&fresh=1&version=0')
+    complete(rowRead[0], 0, rows())
+    expect(((await (await row).json()) as { version?: number }).version).toBe(1)
+    expect(archiveAccess()).toHaveLength(scans)
+
+    const servedRead = spawnQueue()
+    const served = harness.request(SPECS_ROUTE, '?session=s1')
+    expect(servedRead).toHaveLength(2)
+    complete(servedRead[0], 0, specsOutput(cwd, [{ id: 'alpha', requirementCount: 1 }]))
+    complete(servedRead[1], 0, rows())
+    expect(((await (await served).json()) as { version?: number }).version).toBe(1)
+    // The row update could not touch the archive tree: the scan is not repeated.
+    expect(archiveAccess()).toHaveLength(scans)
   })
 
   it('loads the missing totals after paint without enriching the archive', async () => {

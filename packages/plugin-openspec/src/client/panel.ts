@@ -353,6 +353,13 @@ export interface CapabilityDetail {
   readonly version?: number
 }
 
+/** The capability inventory and the binding its successful read confirmed. */
+export interface CapabilityInventory {
+  readonly capabilities: readonly CapabilitySummary[]
+  readonly workspace?: string
+  readonly version?: number
+}
+
 /** The fast capability response: the accepted body, with requirements and history pending. */
 export interface CapabilityHeaderResponse {
   readonly capability: CapabilityDetail
@@ -1730,6 +1737,9 @@ export function holdSessionBinding(sessionId: string): () => void {
     }
     sessionHolds.delete(sessionId)
     sessionBindings.delete(sessionId)
+    // A reply still in flight belongs to the connection that just closed: it
+    // must not re-establish the binding for the next one.
+    bindingGenerations.set(sessionId, bindingGeneration(sessionId) + 1)
   }
 }
 
@@ -2263,11 +2273,11 @@ export async function requestActiveRow(
   )
 }
 
-/** Read the workspace's capability inventory. */
+/** Read the workspace's capability inventory and the binding it confirmed. */
 export async function requestCapabilities(
   sessionId: string,
   fresh = false,
-): Promise<CapabilitySummary[]> {
+): Promise<CapabilityInventory> {
   return request(
     sessionId,
     'specs',
@@ -2276,7 +2286,17 @@ export async function requestCapabilities(
     `${SPECS_PATH}?session=${encodeURIComponent(sessionId)}${freshness(sessionId, fresh)}`,
     'The OpenSpec capability list request failed',
     'The OpenSpec capability list response was not understood.',
-    (body) => decodeCapabilityRows(body.capabilities),
+    (body) => {
+      const capabilities = decodeCapabilityRows(body.capabilities)
+      if (capabilities === undefined) return undefined
+      const workspace = typeof body.workspace === 'string' ? body.workspace : undefined
+      const version = integer(body.version)
+      return {
+        capabilities,
+        ...(workspace === undefined ? {} : { workspace }),
+        ...(version === undefined ? {} : { version }),
+      }
+    },
   )
 }
 
@@ -2318,8 +2338,15 @@ export async function requestCapabilityFast(
       const pending = decodePendingReads(body.pending)
       const workspace = typeof body.workspace === 'string' ? body.workspace : undefined
       const version = integer(body.version)
+      // The accepted body carries its binding so retained parts can be matched
+      // to it: a same-named spec of another workspace is not this one.
+      const bound: CapabilityDetail = {
+        ...(pending.length === 0 ? capability : { ...capability, pending }),
+        ...(workspace === undefined ? {} : { workspace }),
+        ...(version === undefined ? {} : { version }),
+      }
       return {
-        capability: pending.length === 0 ? capability : { ...capability, pending },
+        capability: bound,
         pending,
         ...(workspace === undefined ? {} : { workspace }),
         ...(version === undefined ? {} : { version }),

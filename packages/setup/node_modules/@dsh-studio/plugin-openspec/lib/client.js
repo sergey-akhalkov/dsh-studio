@@ -999,6 +999,7 @@ window.__ModuleLoader__.load({
         }
         sessionHolds.delete(sessionId);
         sessionBindings.delete(sessionId);
+        bindingGenerations.set(sessionId, bindingGeneration(sessionId) + 1);
       };
     }
     var lastReads = /* @__PURE__ */ new Map();
@@ -1323,7 +1324,17 @@ window.__ModuleLoader__.load({
         `${SPECS_PATH}?session=${encodeURIComponent(sessionId)}${freshness(sessionId, fresh)}`,
         "The OpenSpec capability list request failed",
         "The OpenSpec capability list response was not understood.",
-        (body) => decodeCapabilityRows(body.capabilities)
+        (body) => {
+          const capabilities = decodeCapabilityRows(body.capabilities);
+          if (capabilities === void 0) return void 0;
+          const workspace = typeof body.workspace === "string" ? body.workspace : void 0;
+          const version = integer(body.version);
+          return {
+            capabilities,
+            ...workspace === void 0 ? {} : { workspace },
+            ...version === void 0 ? {} : { version }
+          };
+        }
       );
     }
     async function requestCapabilityFast(sessionId, id, fresh = false) {
@@ -1341,8 +1352,13 @@ window.__ModuleLoader__.load({
           const pending = decodePendingReads(body.pending);
           const workspace = typeof body.workspace === "string" ? body.workspace : void 0;
           const version = integer(body.version);
+          const bound = {
+            ...pending.length === 0 ? capability : { ...capability, pending },
+            ...workspace === void 0 ? {} : { workspace },
+            ...version === void 0 ? {} : { version }
+          };
           return {
-            capability: pending.length === 0 ? capability : { ...capability, pending },
+            capability: bound,
             pending,
             ...workspace === void 0 ? {} : { workspace },
             ...version === void 0 ? {} : { version }
@@ -1716,10 +1732,12 @@ window.__ModuleLoader__.load({
       const [failure, setFailure] = (0, import_react.useState)(void 0);
       const sequence = (0, import_react.useRef)(0);
       const shown = (0, import_react.useRef)(seeded);
+      const failed = (0, import_react.useRef)(void 0);
       if (state.phase === "ready") shown.current = state.value;
       const reset = () => {
         sequence.current += 1;
         shown.current = void 0;
+        failed.current = void 0;
         setState(LOADING);
         setFailure(void 0);
         setRefreshing(false);
@@ -1727,6 +1745,7 @@ window.__ModuleLoader__.load({
       const lose = (message) => {
         sequence.current += 1;
         shown.current = void 0;
+        failed.current = void 0;
         setState({ phase: "error", message });
         setFailure(void 0);
         setRefreshing(false);
@@ -1743,7 +1762,11 @@ window.__ModuleLoader__.load({
           if (snapshot === void 0) return;
           shown.current = snapshot;
           setState({ phase: "ready", value: snapshot });
-          setRefreshing(true);
+          if (failed.current === void 0) {
+            setRefreshing(true);
+            return;
+          }
+          setFailure(failed.current);
         });
       }, [seedSession, seedView]);
       const reload = (fresh = false) => {
@@ -1755,6 +1778,7 @@ window.__ModuleLoader__.load({
           (value) => {
             if (sequence.current !== current) return;
             shown.current = value;
+            failed.current = void 0;
             setState({ phase: "ready", value });
             setFailure(void 0);
             setRefreshing(false);
@@ -1767,6 +1791,7 @@ window.__ModuleLoader__.load({
               lose(message);
               return;
             }
+            failed.current = message;
             if (shown.current === void 0) setState({ phase: "error", message });
             else setFailure(message);
             setRefreshing(false);
@@ -2632,16 +2657,18 @@ window.__ModuleLoader__.load({
       const { tab, name, sessionId, t, draft } = props;
       const archived = props.archived === true;
       useSessionHold(sessionId);
+      const [artifact, setArtifact] = (0, import_react.useState)(props.initialArtifact);
+      const selected = (0, import_react.useRef)(props.initialArtifact);
+      selected.current = artifact ?? props.initialArtifact;
       const read = useChangeRead({
         sessionId,
-        fast: (fresh) => requestChangeFast(sessionId, name, archived, fresh, props.initialArtifact ?? "auto"),
+        fast: (fresh) => requestChangeFast(sessionId, name, archived, fresh, selected.current ?? "auto"),
         rest: () => requestChangeRest(sessionId, name, archived),
         bodies: () => requestChangeBodies(sessionId, name, archived),
         deltas: () => requestChangeDeltas(sessionId, name, archived),
         tasks: () => requestChangeTasks(sessionId, name, archived),
         commit: () => requestChangeCommit(sessionId, name, archived)
       });
-      const [artifact, setArtifact] = (0, import_react.useState)(props.initialArtifact);
       const [delta, setDelta] = (0, import_react.useState)(void 0);
       const [requirementQuery, setRequirementQuery] = (0, import_react.useState)("");
       (0, import_react.useEffect)(() => {
@@ -2729,18 +2756,27 @@ window.__ModuleLoader__.load({
         fast: (fresh) => requestCapabilityFast(sessionId, id, fresh),
         rest: () => requestCapabilityRest(sessionId, id),
         initial: (fast, previous) => {
-          if (previous === void 0) return fast.capability;
-          const deferred = new Set(fast.pending);
           const painted = fast.capability;
+          if (previous === void 0) return painted;
+          if (painted.workspace !== void 0 && previous.workspace !== void 0 && painted.workspace !== previous.workspace) {
+            return painted;
+          }
+          const deferred = new Set(fast.pending);
+          const sameFile = painted.modified === previous.modified;
           return {
             ...painted,
-            ...deferred.has("requirements") && previous.requirements !== void 0 ? { requirements: previous.requirements } : {},
+            ...deferred.has("requirements") && sameFile && previous.requirements !== void 0 ? { requirements: previous.requirements } : {},
+            // History lists archived producers, not the accepted body: it survives a
+            // file edit until the extra read replaces it.
             ...deferred.has("history") && previous.history !== void 0 ? { history: previous.history } : {},
-            ...deferred.has("purpose") && painted.purpose === void 0 && previous.purpose !== void 0 ? { purpose: previous.purpose } : {},
+            ...deferred.has("purpose") && sameFile && painted.purpose === void 0 && previous.purpose !== void 0 ? { purpose: previous.purpose } : {},
             ...deferred.has("commit") && painted.commit === void 0 && previous.commit !== void 0 ? { commit: previous.commit } : {}
           };
         },
-        merge: (fast, rest) => mergeCapabilityDetail(fast.capability, rest.extra),
+        merge: (fast, rest) => (
+          // A second stage read for another binding cannot describe this header.
+          rest.workspace !== void 0 && fast.capability.workspace !== void 0 && rest.workspace !== fast.capability.workspace ? fast.capability : mergeCapabilityDetail(fast.capability, rest.extra)
+        ),
         needsRest: (fast) => fast.pending.length > 0
       });
       const [section, setSection] = (0, import_react.useState)("requirements");
@@ -2818,7 +2854,7 @@ window.__ModuleLoader__.load({
     function RootView(props) {
       const { t } = props;
       const list = props.changes.phase === "ready" ? props.changes.value : void 0;
-      const capabilityRows = props.capabilities.phase === "ready" ? props.capabilities.value : void 0;
+      const inventory = props.capabilities.phase === "ready" ? props.capabilities.value : void 0;
       const archiveRows = props.archive?.phase === "ready" ? props.archive.value : void 0;
       const pending = list?.pending ?? [];
       const labels = {
@@ -2827,9 +2863,10 @@ window.__ModuleLoader__.load({
         archive: t("segment.archive")
       };
       const archiveFromOwnRead = archiveRows !== void 0 && (list === void 0 || archiveRows.workspace === list.workspace) && (list === void 0 || (archiveRows.version ?? 0) >= (list.version ?? 0));
+      const specsFromOwnRead = inventory !== void 0 && (list === void 0 || inventory.workspace === list.workspace) && (list === void 0 || (inventory.version ?? 0) >= (list.version ?? 0));
       const totals = {
         changes: list === void 0 ? void 0 : list.counts.active,
-        specs: capabilityRows !== void 0 ? capabilityRows.length : pending.includes("specs") ? "pending" : list?.counts.capabilities,
+        specs: inventory !== void 0 && specsFromOwnRead ? inventory.capabilities.length : pending.includes("specs") ? "pending" : list?.counts.capabilities,
         archive: archiveFromOwnRead ? archiveRows.counts.archived : pending.includes("archive") ? "pending" : list?.counts.archived
       };
       const options = ROOT_SEGMENTS.map((value) => {
@@ -2853,7 +2890,7 @@ window.__ModuleLoader__.load({
           props.capabilities,
           t,
           props.onRetry,
-          (rows) => specsBody(rows, props, list),
+          (inventoryValue) => specsBody(inventoryValue.capabilities, props, list),
           props.failures?.specs
         );
       } else {

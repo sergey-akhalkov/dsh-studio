@@ -40,6 +40,7 @@ import {
   type CapabilityDetail,
   type CapabilityExtraResponse,
   type CapabilityHeaderResponse,
+  type CapabilityInventory,
   type CapabilitySummary,
   type ChangeBodiesResponse,
   type ChangeDetail,
@@ -670,10 +671,13 @@ function useRead<T>(
   const [failure, setFailure] = useState<string | undefined>(undefined)
   const sequence = useRef(0)
   const shown = useRef<T | undefined>(seeded)
+  // The last read's cause, so a snapshot seeded by another view keeps it.
+  const failed = useRef<string | undefined>(undefined)
   if (state.phase === 'ready') shown.current = state.value
   const reset = (): void => {
     sequence.current += 1
     shown.current = undefined
+    failed.current = undefined
     setState(LOADING)
     setFailure(undefined)
     setRefreshing(false)
@@ -681,6 +685,7 @@ function useRead<T>(
   const lose = (message: string): void => {
     sequence.current += 1
     shown.current = undefined
+    failed.current = undefined
     setState({ phase: 'error', message })
     setFailure(undefined)
     setRefreshing(false)
@@ -699,7 +704,13 @@ function useRead<T>(
       if (snapshot === undefined) return
       shown.current = snapshot
       setState({ phase: 'ready', value: snapshot })
-      setRefreshing(true)
+      if (failed.current === undefined) {
+        setRefreshing(true)
+        return
+      }
+      // This view's read failed and nothing is in flight: the snapshot paints
+      // with its cause and Retry, not an endless refreshing indicator.
+      setFailure(failed.current)
     })
   }, [seedSession, seedView])
   const reload = (fresh = false): void => {
@@ -711,6 +722,7 @@ function useRead<T>(
       (value) => {
         if (sequence.current !== current) return
         shown.current = value
+        failed.current = undefined
         setState({ phase: 'ready', value })
         setFailure(undefined)
         setRefreshing(false)
@@ -723,6 +735,7 @@ function useRead<T>(
           lose(message)
           return
         }
+        failed.current = message
         if (shown.current === undefined) setState({ phase: 'error', message })
         else setFailure(message)
         setRefreshing(false)
@@ -1475,7 +1488,7 @@ export function RootBody(props: RootBodyProps): ReactNode {
     sessionId,
     view: 'archive',
   })
-  const capabilities = useRead<CapabilitySummary[]>(
+  const capabilities = useRead<CapabilityInventory>(
     (fresh) => requestCapabilities(sessionId, fresh),
     {
       sessionId,
@@ -1882,17 +1895,21 @@ export function ChangeBody(props: ChangeBodyProps): ReactNode {
   const { tab, name, sessionId, t, draft } = props
   const archived = props.archived === true
   useSessionHold(sessionId)
+  const [artifact, setArtifact] = useState<ArtifactKind | undefined>(props.initialArtifact)
+  // A refresh asks for the artifact the user selected, so its fresh body arrives
+  // with the new header instead of a deferred part that may fail.
+  const selected = useRef<ArtifactKind | undefined>(props.initialArtifact)
+  selected.current = artifact ?? props.initialArtifact
   const read = useChangeRead({
     sessionId,
     fast: (fresh) =>
-      requestChangeFast(sessionId, name, archived, fresh, props.initialArtifact ?? 'auto'),
+      requestChangeFast(sessionId, name, archived, fresh, selected.current ?? 'auto'),
     rest: () => requestChangeRest(sessionId, name, archived),
     bodies: () => requestChangeBodies(sessionId, name, archived),
     deltas: () => requestChangeDeltas(sessionId, name, archived),
     tasks: () => requestChangeTasks(sessionId, name, archived),
     commit: () => requestChangeCommit(sessionId, name, archived),
   })
-  const [artifact, setArtifact] = useState<ArtifactKind | undefined>(props.initialArtifact)
   const [delta, setDelta] = useState<string | undefined>(undefined)
   const [requirementQuery, setRequirementQuery] = useState('')
   // Each named read starts only when the selected artifact needs it.
@@ -2005,19 +2022,33 @@ export function CapabilityBody(props: CapabilityBodyProps): ReactNode {
     initial: (fast, previous) => {
       // The fast response carries the header only; keep the loaded requirements
       // and history (and any fallback purpose) until the extra read replaces
-      // them, so a failed second stage never blanks the selected section.
-      if (previous === undefined) return fast.capability
-      const deferred = new Set(fast.pending)
+      // them, so a failed second stage never blanks the selected section. Data
+      // another workspace or another file version produced never moves here.
       const painted = fast.capability
+      if (previous === undefined) return painted
+      if (
+        painted.workspace !== undefined &&
+        previous.workspace !== undefined &&
+        painted.workspace !== previous.workspace
+      ) {
+        return painted
+      }
+      const deferred = new Set(fast.pending)
+      // Old requirements would disagree with the new date shown beside them; the
+      // fresh accepted body stands in until the extra read replaces them.
+      const sameFile = painted.modified === previous.modified
       return {
         ...painted,
-        ...(deferred.has('requirements') && previous.requirements !== undefined
+        ...(deferred.has('requirements') && sameFile && previous.requirements !== undefined
           ? { requirements: previous.requirements }
           : {}),
+        // History lists archived producers, not the accepted body: it survives a
+        // file edit until the extra read replaces it.
         ...(deferred.has('history') && previous.history !== undefined
           ? { history: previous.history }
           : {}),
         ...(deferred.has('purpose') &&
+        sameFile &&
         painted.purpose === undefined &&
         previous.purpose !== undefined
           ? { purpose: previous.purpose }
@@ -2027,7 +2058,13 @@ export function CapabilityBody(props: CapabilityBodyProps): ReactNode {
           : {}),
       }
     },
-    merge: (fast, rest) => mergeCapabilityDetail(fast.capability, rest.extra),
+    merge: (fast, rest) =>
+      // A second stage read for another binding cannot describe this header.
+      rest.workspace !== undefined &&
+      fast.capability.workspace !== undefined &&
+      rest.workspace !== fast.capability.workspace
+        ? fast.capability
+        : mergeCapabilityDetail(fast.capability, rest.extra),
     needsRest: (fast) => fast.pending.length > 0,
   })
   const [section, setSection] = useState<'requirements' | 'history'>('requirements')
@@ -2157,7 +2194,7 @@ export interface RootViewProps {
   readonly changes: ReadState<ChangeListResponse>
   /** Archived cards load when the Archive segment opens. */
   readonly archive?: ReadState<ChangeListResponse>
-  readonly capabilities: ReadState<CapabilitySummary[]>
+  readonly capabilities: ReadState<CapabilityInventory>
   /** The engine's live reviews, keyed by change; merged into each card's line. */
   readonly live?: Readonly<Record<string, readonly ReviewLiveEntry[]>>
   /** A background re-read is in flight; the shown rows stay on screen. */
@@ -2204,7 +2241,7 @@ type SpecOrder = 'newest' | 'oldest'
 export function RootView(props: RootViewProps): ReactNode {
   const { t } = props
   const list = props.changes.phase === 'ready' ? props.changes.value : undefined
-  const capabilityRows = props.capabilities.phase === 'ready' ? props.capabilities.value : undefined
+  const inventory = props.capabilities.phase === 'ready' ? props.capabilities.value : undefined
   // The Archive segment's own confirmed read owns its count once it has one; the
   // first Changes response only fills it in while Archive has not been read.
   const archiveRows = props.archive?.phase === 'ready' ? props.archive.value : undefined
@@ -2221,11 +2258,17 @@ export function RootView(props: RootViewProps): ReactNode {
     archiveRows !== undefined &&
     (list === undefined || archiveRows.workspace === list.workspace) &&
     (list === undefined || (archiveRows.version ?? 0) >= (list.version ?? 0))
+  // The Specs count likewise comes from the newer confirmed read: an inventory
+  // snapshot stored before a Changes refresh must not hide the fresher count.
+  const specsFromOwnRead =
+    inventory !== undefined &&
+    (list === undefined || inventory.workspace === list.workspace) &&
+    (list === undefined || (inventory.version ?? 0) >= (list.version ?? 0))
   const totals: Record<RootSegment, number | 'pending' | undefined> = {
     changes: list === undefined ? undefined : list.counts.active,
     specs:
-      capabilityRows !== undefined
-        ? capabilityRows.length
+      inventory !== undefined && specsFromOwnRead
+        ? inventory.capabilities.length
         : pending.includes('specs')
           ? 'pending'
           : list?.counts.capabilities,
@@ -2261,7 +2304,7 @@ export function RootView(props: RootViewProps): ReactNode {
       props.capabilities,
       t,
       props.onRetry,
-      (rows) => specsBody(rows, props, list),
+      (inventoryValue) => specsBody(inventoryValue.capabilities, props, list),
       props.failures?.specs,
     )
   } else {

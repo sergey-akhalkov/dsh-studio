@@ -399,14 +399,14 @@ function workspaceProducers(reads, workspace, fresh = false) {
  * version is older than the current one already has a post-write read in hand:
  * it joins that version instead of starting another CLI run.
  */
-function routeRead(reads, workspace, request, name, run) {
+function routeRead(reads, workspace, request, name, run, keep = []) {
     const params = new URL(request.url).searchParams;
     const fresh = params.get('fresh') === '1';
     const observed = params.get('version');
     const current = reads.versionOf(workspace);
     const reconcile = fresh && (observed === null || observed === String(current));
     if (reconcile && observed !== null)
-        reads.invalidate(workspace);
+        reads.invalidate(workspace, keep);
     return reads.read(workspace, name, () => run(reconcile), { fresh: reconcile });
 }
 /** The additive response fields every read route carries. */
@@ -492,7 +492,10 @@ function registerRoutes(ctx) {
                                 row: listed.changes[0] ?? null,
                                 ...(listed.reviewAvailable === true ? { reviewAvailable: true } : {}),
                             };
-                        });
+                        }, 
+                        // One active row's files changed; the archive tree did not, so its
+                        // producer index stays valid across this version advance.
+                        ['producers']);
                         return jsonResponse(200, {
                             ...result.value,
                             ...readResponse(workspace, result.version),

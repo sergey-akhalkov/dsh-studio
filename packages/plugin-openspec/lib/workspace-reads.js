@@ -71,12 +71,19 @@ export class WorkspaceReads {
     }
     /**
      * A write: advance the workspace version so retained and in-flight values
-     * stop being current. Reads already running still resolve to their callers.
+     * stop being current. A named value the write cannot have changed is carried
+     * into the new version, so an unrelated save never repeats its read.
      */
-    invalidate(workspace) {
+    invalidate(workspace, keep = []) {
         const state = this.state(workspace);
+        const kept = keep.flatMap((name) => {
+            const retained = state.retained.get(name);
+            return retained === undefined ? [] : [{ name, value: retained.value }];
+        });
         state.version += 1;
         state.retained.clear();
+        for (const entry of kept)
+            state.retained.set(entry.name, { version: state.version, value: entry.value });
         return state.version;
     }
     /** Touch one workspace state, creating it and evicting the least recently used. */
