@@ -21,7 +21,7 @@ const SECRET_PATTERNS = [
     /\b(?:api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|token|secret|password|passwd)\b["']?\s*[:=]\s*["']?[^\s"',;]{1,}/iu,
 ];
 const MACHINE_PATH_PATTERNS = [
-    // A drive-letter absolute path with either separator (`C:\...` or `D:/...`).
+    // A drive-letter absolute path with either separator.
     /(?:^|[\s`([{"'>])[A-Za-z]:[\\/]/u,
     /\\\\[A-Za-z0-9._-]+\\[A-Za-z0-9$._-]+/u,
     /(?:^|[\s`([{"'>])~[\\/]/u,
