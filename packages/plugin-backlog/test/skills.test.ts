@@ -77,5 +77,21 @@ describe('backlog job skills', () => {
     expect(text).toContain('a pending retry reuses the pending window')
     expect(text).toContain('Never call `gh issue create`')
     expect(text).toContain('creates no OpenSpec change')
+    // The migration gate: the daily task waits for the owner, and the run stops
+    // while the old weekly task is active instead of publishing alongside it.
+    expect(text).toContain('The bootstrap withholds the daily `Backlog: retro` task')
+    expect(text).toContain('never edits, disables, or deletes it')
+    expect(text).toContain(
+      'When the run finds the old task still active, stop the retrospective and report it once',
+    )
+    expect(text).toContain('an already-disabled old task is not a blocker')
+    // The publisher enforces the configured cap under the global ceiling.
+    expect(text).toContain(
+      'the smaller of the configured `retro.cap` and the global ceiling of three',
+    )
+    expect(text).toContain('counting the issues this window already created')
+    // The automatic publication writes as the app.
+    expect(text).toContain('mints the GitHub App installation token')
+    expect(text).toContain("never writes with the owner's `gh` login")
   })
 })

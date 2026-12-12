@@ -16,7 +16,8 @@
  *    registration.
  * 2. The driver plays the synthesizing agent over a deterministic fixture
  *    corpus using the installed plugin's `session_retro_evidence` tool, then
- *    runs the shipped `scripts/session-retro.ts` with a fake `gh` and a fake
+ *    runs the shipped bundled publisher
+ *    (`packages/plugin-session-retro/lib/publisher.js`) with a fake `gh` and a fake
  *    `openspec` on `PATH`. Nine weekly windows exercise creation, semantic and
  *    comment duplicates, active ownership, the three-create ceiling, partial
  *    evidence, repeat, hot, four consecutive quiet windows, a quiet close, a
@@ -1033,8 +1034,10 @@ function retroEnvironment(fakeName) {
   return env
 }
 
+const publisherEntry = join(repoRoot, 'packages', 'plugin-session-retro', 'lib', 'publisher.js')
+
 function runRetro(fakeName, workspace, args, timeout = 180_000) {
-  return run(process.execPath, [join(repoRoot, 'scripts', 'session-retro.ts'), ...args], {
+  return run(process.execPath, [publisherEntry, ...args], {
     cwd: workspace,
     env: retroEnvironment(fakeName),
     timeout,

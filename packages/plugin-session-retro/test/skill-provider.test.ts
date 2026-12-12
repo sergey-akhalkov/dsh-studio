@@ -275,6 +275,28 @@ describe('session-retro plugin', () => {
     expect(publisher?.description).not.toContain('scripts/session-retro.ts')
   })
 
+  it('refuses an automatic publication when the app installation token cannot be obtained', async () => {
+    const plugin = await loadPlugin()
+    const { ctx, tools } = createContext()
+    plugin.apply(ctx)
+    const publisher = tools[1]
+    if (publisher === undefined) throw new Error('the publisher tool is not registered')
+    const root = await tempRepo()
+    await expect(
+      publisher.execute(
+        {
+          action: 'publish',
+          root,
+          plan: JSON.stringify({ window: { from: null, to: '2026-12-08T00:00:00.000Z' } }),
+        },
+        { agent: { session: { header: { cwd: root } } } },
+      ),
+    ).rejects.toThrow(/GitHub App installation token could not be obtained/u)
+    // The refusal happens before any child process or network call.
+    expect(spawned).toEqual([])
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+
   it('reads no evidence, spawns no gh, and uses no network during registration', async () => {
     const plugin = await loadPlugin()
     const { ctx } = createContext()

@@ -5,7 +5,7 @@ import { buildBoardTool } from './board.js';
 import { defaultCommandRunner } from './command.js';
 import { readBacklogConfig } from './config.js';
 import { fetchGithubApi, mintInstallationToken, readPrivateKey, } from './github.js';
-import { buildImplementationTool, } from './implementation.js';
+import { buildImplementationTool } from './implementation.js';
 import { buildMonitorTool } from './monitor.js';
 import { buildProposalTool } from './proposal.js';
 import { buildPublishTool } from './publisher.js';
@@ -134,6 +134,7 @@ export function apply(ctx) {
         credentials: credentials ?? { readRecord: () => Promise.resolve(undefined) },
         schedule: () => ctx.get('schedule'),
         tools: { get: (toolName) => ctx.tools.get(toolName) },
+        skills: { list: (request) => ctx.skills.list(request) },
         readConfig,
         now: () => Date.now(),
     };

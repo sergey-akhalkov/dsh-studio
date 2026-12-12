@@ -169,8 +169,14 @@ export interface TaskPlan {
   readonly created: readonly string[]
   readonly updated: readonly string[]
   readonly removed: readonly string[]
+  /** Enabled jobs withheld because the owner's old weekly retro task is active. */
+  readonly blocked: readonly string[]
   readonly tasks: readonly ScheduleTask[]
 }
+
+/** The one remedy for the retro job's migration gate. */
+export const OLD_RETRO_REMEDY =
+  "Disable the owner's old weekly session-retro task; the daily retro job starts once that schedule is inactive"
 
 const PAGE_SIZE = 100
 const MAX_PAGES = 20
@@ -189,6 +195,22 @@ async function listAll(schedule: ScheduleApi, signal?: AbortSignal): Promise<Sch
   return tasks
 }
 
+/** A task the Host still runs; a paused or ended task is not active. */
+function isActiveTask(task: ScheduleTask): boolean {
+  return task.status === undefined || task.status === 'active'
+}
+
+/**
+ * The owner's old weekly session-retro task: an active schedule this registry
+ * does not manage whose title or prompt names the method. The daily retro job
+ * waits until the owner disables it, because both tasks would share one
+ * publisher window.
+ */
+function isOldRetroTask(task: ScheduleTask, managed: (task: ScheduleTask) => boolean): boolean {
+  if (!isActiveTask(task) || managed(task)) return false
+  return /session-retro/iu.test(`${task.title}\n${task.prompt ?? ''}`)
+}
+
 /**
  * Apply the registry to the schedule. A task of a job that is disabled or was
  * removed from the registry is deleted on bootstrap and sync alike: the
@@ -199,8 +221,17 @@ export async function applyBacklogTasks(input: TaskPlanInput): Promise<TaskPlan>
   const existing = await listAll(input.schedule, input.signal)
   const binding = await readTaskBinding(input.checkoutPath)
   const registry = registryIdOf(input.registryRoot)
+  const isManaged = (task: ScheduleTask): boolean =>
+    markerOf(task)?.registry === registry || Object.values(binding?.jobs ?? {}).includes(task.id)
+  const blocked = new Set<string>()
+  const retro = input.config.jobs.find((job) => job.id === 'retro')
+  if (retro?.enabled === true && existing.some((task) => isOldRetroTask(task, isManaged))) {
+    blocked.add('retro')
+  }
   const enabledJobs = new Map(
-    input.config.jobs.filter((job) => job.enabled).map((job) => [job.id, job]),
+    input.config.jobs
+      .filter((job) => job.enabled && !blocked.has(job.id))
+      .map((job) => [job.id, job]),
   )
   const owns = (task: ScheduleTask, jobId: string): boolean => {
     if (binding?.jobs[jobId] === task.id) return true
@@ -286,5 +317,11 @@ export async function applyBacklogTasks(input: TaskPlanInput): Promise<TaskPlan>
 
   await writeTaskBinding(input.checkoutPath, { checkout: input.checkoutPath, jobs: next })
   const tasks = await listAll(input.schedule, input.signal)
-  return { created, updated, removed, tasks }
+  return {
+    created,
+    updated,
+    removed,
+    blocked: [...blocked],
+    tasks,
+  }
 }

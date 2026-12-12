@@ -14,9 +14,15 @@ export interface PreflightInput {
     readonly api: GithubApi;
     readonly gh: CommandRunner;
     readonly openspec: CommandRunner;
-    /** The Host tool registry; an enabled retro job needs its evidence tool. */
+    /** The Host tool registry; an enabled retro job needs both retro tools. */
     readonly tools?: {
         get(name: string): unknown;
+    };
+    /** The Host skill registry; an enabled retro job needs the bundled skill. */
+    readonly skills?: {
+        list(request: {
+            readonly cwd: string;
+        }): Promise<readonly unknown[]>;
     };
     readonly now?: number;
     readonly signal?: AbortSignal;

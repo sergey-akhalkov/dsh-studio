@@ -26,6 +26,12 @@ export interface PublishToolDeps {
     /** Test seam for the `gh`/`openspec` process launcher; production spawns in the root. */
     readonly command?: Command;
     readonly now?: () => number;
+    /**
+     * Mint the GitHub App installation token for one call. An automatic
+     * publication is refused when this is absent or throws, so the owner's
+     * stored login can never author a retro write.
+     */
+    readonly token?: (root: string) => Promise<string>;
 }
 /**
  * Build the bundled publisher tool. It carries the checked publisher into the

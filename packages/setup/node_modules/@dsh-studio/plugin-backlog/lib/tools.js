@@ -4,7 +4,7 @@ import { activeClaim, createClaim, holdsOpenClaim, releaseClaim } from './claim.
 import { copyRegistryToCheckout } from './config.js';
 import { appTokenEnv, mintInstallationToken, readPrivateKey, } from './github.js';
 import { runPreflight } from './preflight.js';
-import { applyBacklogTasks } from './schedule.js';
+import { applyBacklogTasks, OLD_RETRO_REMEDY } from './schedule.js';
 import { acquireCheckoutLock, acquireLease, checkoutLockFile, ensureStateDirectory, holdCheckoutLock, readClaimRecord, releaseCheckoutLock, releaseLease, writeIdentity, } from './state.js';
 const JSON_OUTPUT = {
     schema: { type: 'object', additionalProperties: true },
@@ -104,6 +104,7 @@ export function buildAdminTool(seams) {
                     gh: seams.gh,
                     openspec: seams.openspec,
                     ...(seams.tools === undefined ? {} : { tools: seams.tools }),
+                    ...(seams.skills === undefined ? {} : { skills: seams.skills }),
                     now: seams.now(),
                     ...(exec.signal === undefined ? {} : { signal: exec.signal }),
                 });
@@ -147,6 +148,7 @@ export function buildAdminTool(seams) {
                 gh: seams.gh,
                 openspec: seams.openspec,
                 ...(seams.tools === undefined ? {} : { tools: seams.tools }),
+                ...(seams.skills === undefined ? {} : { skills: seams.skills }),
                 now: seams.now(),
                 ...(exec.signal === undefined ? {} : { signal: exec.signal }),
             });
@@ -182,7 +184,9 @@ export function buildAdminTool(seams) {
                 created: plan.created,
                 updated: plan.updated,
                 removed: plan.removed,
+                blocked: plan.blocked,
                 tasks: plan.tasks.map((task) => task.title),
+                ...(plan.blocked.length === 0 ? {} : { remedy: OLD_RETRO_REMEDY }),
             };
         },
     };

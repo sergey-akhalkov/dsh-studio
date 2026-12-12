@@ -1,11 +1,12 @@
 import { createHash } from 'node:crypto'
-import { mkdirSync, renameSync, writeFileSync } from 'node:fs'
+import { mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { dirname, isAbsolute, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { Context } from '@deepseek-ai/cordis'
 import type { SkillCandidate, SkillProvider } from '@deepseek-ai/dsh-skill'
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
+import { appInstallationToken, installationTokenEnv, type SecretReader } from './app-token.js'
 import { collectEvidence, type SessionQuery, serializeDigest } from './evidence.js'
 import { type Command, defaultPlanFile, main, processCommand } from './publisher.js'
 
@@ -282,15 +283,38 @@ export interface PublishToolDeps {
   /** Test seam for the `gh`/`openspec` process launcher; production spawns in the root. */
   readonly command?: Command
   readonly now?: () => number
+  /**
+   * Mint the GitHub App installation token for one call. An automatic
+   * publication is refused when this is absent or throws, so the owner's
+   * stored login can never author a retro write.
+   */
+  readonly token?: (root: string) => Promise<string>
+}
+
+/** Mint the token or refuse the call with one remedy; no fallback identity exists. */
+async function installationToken(deps: PublishToolDeps, root: string): Promise<string> {
+  if (deps.token === undefined) {
+    throw new Error(
+      'session-retro: the GitHub App installation token is unavailable: configure app.appId and app.installationId in .dsh/backlog.json and store the private key in its profile secret',
+    )
+  }
+  try {
+    return await deps.token(root)
+  } catch (error) {
+    throw new Error(
+      `session-retro: the GitHub App installation token could not be obtained (${error instanceof Error ? error.message : String(error)}); the publication is refused`,
+    )
+  }
 }
 
 /** Run one publisher mode and return the JSON it printed; a non-zero exit throws its remedy. */
-function runPublisher(
+async function runPublisher(
   deps: PublishToolDeps,
   root: string,
   mode: 'preflight' | 'inventory' | 'publish',
   argv: readonly string[],
-): unknown {
+): Promise<unknown> {
+  const token = await installationToken(deps, root)
   const output: string[] = []
   const errors: string[] = []
   const code = main([...argv], {
@@ -298,8 +322,10 @@ function runPublisher(
     out: (line) => output.push(line),
     err: (line) => errors.push(line),
     // The CLI runs in the target checkout; a Host tool may run anywhere, so
-    // every gh and openspec call is bound to the root explicitly.
+    // every gh and openspec call is bound to the root and the app token
+    // explicitly.
     command: deps.command ?? processCommand(root),
+    env: installationTokenEnv(token),
     ...(deps.now === undefined ? {} : { now: deps.now() }),
   })
   if (code !== 0) {
@@ -366,13 +392,33 @@ export function buildPublishTool(deps: PublishToolDeps): ToolDefinition {
             `session-retro: the plan exceeds ${String(MAX_PLAN_BYTES)} bytes; split the window instead`,
           )
         }
+        // Stage the submission beside the saved plan. The publisher validates
+        // the plan and its window under the lock and only then replaces
+        // `.dsh/session-retro/plan.json`, so a rejected retry keeps the plan a
+        // recovery needs.
         const file = defaultPlanFile(root)
+        const incoming = `${file}.${String(process.pid)}.incoming`
         mkdirSync(dirname(file), { recursive: true })
-        writeFileSync(file, plan.endsWith('\n') ? plan : `${plan}\n`, 'utf8')
-        argv.push('--plan', file)
+        writeFileSync(incoming, plan.endsWith('\n') ? plan : `${plan}\n`, 'utf8')
+        argv.push('--plan', incoming)
+        try {
+          return await runPublisher(deps, root, action, argv)
+        } finally {
+          rmSync(incoming, { force: true })
+        }
       }
       return runPublisher(deps, root, action, argv)
     },
+  }
+}
+
+/** Read the profile credentials service lazily; the tool acts only when invoked. */
+function secretReader(ctx: Context): SecretReader | undefined {
+  try {
+    const get = (ctx as unknown as { get?: (name: string) => unknown }).get
+    return typeof get === 'function' ? (get.call(ctx, 'credentials') as SecretReader) : undefined
+  } catch {
+    return undefined
   }
 }
 
@@ -383,6 +429,7 @@ export function apply(ctx: Context): void {
   ctx.tools.register(
     buildPublishTool({
       resolveRoot: workspaceOf,
+      token: (root) => appInstallationToken(root, secretReader(ctx)),
     }),
   )
 }

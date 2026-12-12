@@ -31,6 +31,7 @@ const NOW = Date.parse('2026-12-08T12:00:00.000Z')
 const DAY = 24 * 60 * 60 * 1000
 const HOUR = 60 * 60 * 1000
 const REPOSITORY = 'sergey-akhalkov/dsh-studio'
+const APP_TOKEN = 'ghs_retro_installation'
 
 const cleanups: Array<() => Promise<void>> = []
 
@@ -76,12 +77,13 @@ function failed(text = 'stub failure'): CommandResult {
 
 /** An in-memory `gh` that records every invocation and persists mutations. */
 class FakeGitHub {
-  readonly calls: Array<{ program: string; args: string[] }> = []
+  readonly calls: Array<{ program: string; args: string[]; env?: NodeJS.ProcessEnv }> = []
   readonly issues: FakeIssue[] = []
   labels = ['retro', 'retro:repeat', 'retro:hot']
   pageSize = 100
   nextNumber = 100
   lostCreateResponse = false
+  failCreates = false
   apiFailure = false
   authOk = true
   repoName = REPOSITORY
@@ -92,8 +94,8 @@ class FakeGitHub {
   /** How `openspec list` fails, when it does. */
   openspecFailure: 'missing-cli' | 'no-root' | undefined
 
-  readonly command: Command = (program, args) => {
-    this.calls.push({ program, args: [...args] })
+  readonly command: Command = (program, args, env) => {
+    this.calls.push({ program, args: [...args], ...(env === undefined ? {} : { env }) })
     return this.handle(program, args)
   }
 
@@ -152,6 +154,7 @@ class FakeGitHub {
       )
     }
     if (group === 'issue' && action === 'create') {
+      if (this.failCreates) return failed('create refused')
       const title = option(rest, '--title') ?? ''
       const body = option(rest, '--body') ?? ''
       const labels = optionAll(rest, '--label')
@@ -210,7 +213,7 @@ class FakeGitHub {
     return issue
   }
 
-  mutations(): Array<{ program: string; args: string[] }> {
+  mutations(): Array<{ program: string; args: string[]; env?: NodeJS.ProcessEnv }> {
     return this.calls.filter(
       (call) =>
         call.program === 'gh' &&
@@ -219,7 +222,7 @@ class FakeGitHub {
     )
   }
 
-  creates(): Array<{ program: string; args: string[] }> {
+  creates(): Array<{ program: string; args: string[]; env?: NodeJS.ProcessEnv }> {
     return this.mutations().filter((call) => call.args[1] === 'create')
   }
 }
@@ -721,6 +724,21 @@ describe('session-retro preflight and inventory', () => {
     // before main() runs; preflight prints its remedy and exits 2 instead.
     expect(result.stderr).toContain('session-retro:')
     expect(result.stderr).not.toContain('ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX')
+  })
+
+  it('ships the bundled publisher entry the acceptance harness runs', () => {
+    // The manual acceptance driver starts this built file; a moved entry or a
+    // missing build makes the harness fail before its first check.
+    const entry = fileURLToPath(new URL('../lib/publisher.js', import.meta.url))
+    expect(existsSync(entry)).toBe(true)
+    const result = spawnSync(process.execPath, [entry, '--help'], {
+      encoding: 'utf8',
+      timeout: 60_000,
+      env: { ...process.env, PATH: '' },
+    })
+    expect(result.error).toBeUndefined()
+    expect(result.status).toBe(2)
+    expect(result.stderr).toContain('usage: session-retro')
   })
 
   it('reads every inventory page and preserves an incomplete inventory as a failure', async () => {
@@ -1316,6 +1334,54 @@ describe('session-retro publication', () => {
       'Add an acceptance fixture for idea-cap-0002',
       'Add an acceptance fixture for idea-cap-0001',
       'Add an acceptance fixture for idea-cap-0004',
+    ])
+  })
+
+  it('honours a configured retro cap below the global ceiling', async () => {
+    const root = await tempRepo()
+    await writeRepoFile(
+      root,
+      '.dsh/backlog.json',
+      JSON.stringify({ jobs: [{ id: 'retro', cap: 1 }] }),
+    )
+    const fake = new FakeGitHub()
+    const planFile = await writePlan(
+      root,
+      planFor(firstWindow(), [
+        safeCandidate('idea-cap-one-1', 1),
+        safeCandidate('idea-cap-one-2', 2),
+      ]),
+    )
+    const { result } = runPublish(fake, root, planFile)
+    expect(fake.creates()).toHaveLength(1)
+    expect(result?.created).toHaveLength(1)
+    expect(result?.withheld).toEqual([
+      { key: 'idea-cap-one-2', reason: 'beyond the 1-create ceiling for this window' },
+    ])
+  })
+
+  it('keeps the global ceiling when the configured cap is higher', async () => {
+    const root = await tempRepo()
+    await writeRepoFile(
+      root,
+      '.dsh/backlog.json',
+      JSON.stringify({ jobs: [{ id: 'retro', cap: 9 }] }),
+    )
+    const fake = new FakeGitHub()
+    const planFile = await writePlan(
+      root,
+      planFor(firstWindow(), [
+        safeCandidate('idea-cap-many-1', 1),
+        safeCandidate('idea-cap-many-2', 2),
+        safeCandidate('idea-cap-many-3', 3),
+        safeCandidate('idea-cap-many-4', 4),
+      ]),
+    )
+    const { result } = runPublish(fake, root, planFile)
+    expect(fake.creates()).toHaveLength(3)
+    expect(result?.created).toHaveLength(3)
+    expect(result?.withheld).toEqual([
+      { key: 'idea-cap-many-4', reason: 'beyond the 3-create ceiling for this window' },
     ])
   })
 
@@ -2209,6 +2275,7 @@ describe('session_retro_publish tool', () => {
       resolveRoot: () => root,
       command: fake.command,
       now: () => NOW,
+      token: () => Promise.resolve(APP_TOKEN),
     })
     expect(tool.name).toBe(PUBLISH_TOOL)
     const result = (await tool.execute({ action: 'preflight' }, {} as never)) as {
@@ -2243,6 +2310,7 @@ describe('session_retro_publish tool', () => {
       resolveRoot: unusableRoot,
       command: fake.command,
       now: () => NOW,
+      token: () => Promise.resolve(APP_TOKEN),
     })
     await tool.execute({ action: 'preflight', root }, {} as never)
     const plan = planFor(window, [safeCandidate('acceptance', 1)])
@@ -2256,6 +2324,110 @@ describe('session_retro_publish tool', () => {
     // The plan file is deleted after success and no source file was written.
     expect(existsSync(defaultPlanFile(root))).toBe(false)
     expect(readdirSync(root).sort()).toEqual(['.dsh', 'openspec'])
+  })
+
+  it('mints the app installation token into every gh environment and refuses without it', async () => {
+    const root = await tempRepo()
+    const fake = new FakeGitHub()
+    const window = firstWindow()
+    const tool = buildPublishTool({
+      resolveRoot: () => root,
+      command: fake.command,
+      now: () => NOW,
+      token: () => Promise.resolve(APP_TOKEN),
+    })
+    await tool.execute({ action: 'preflight' }, {} as never)
+    await tool.execute(
+      {
+        action: 'publish',
+        root,
+        plan: JSON.stringify(planFor(window, [safeCandidate('app-token-01', 1)])),
+      },
+      {} as never,
+    )
+    const ghCalls = fake.calls.filter((call) => call.program === 'gh')
+    expect(ghCalls.length).toBeGreaterThan(0)
+    // Every app-authored read and write carries the installation token; no
+    // call can inherit and use the owner's stored gh login.
+    expect(
+      ghCalls.every(
+        (call) => call.env?.GH_TOKEN === APP_TOKEN && call.env?.GITHUB_TOKEN === APP_TOKEN,
+      ),
+    ).toBe(true)
+    expect(fake.creates()).toHaveLength(1)
+
+    // No token source and a failed mint both refuse the call before any write.
+    const callsBefore = fake.calls.length
+    const noToken = buildPublishTool({
+      resolveRoot: () => root,
+      command: fake.command,
+      now: () => NOW,
+    })
+    await expect(
+      noToken.execute(
+        {
+          action: 'publish',
+          root,
+          plan: JSON.stringify(planFor(window, [safeCandidate('app-token-02', 1)])),
+        },
+        {} as never,
+      ),
+    ).rejects.toThrow(/GitHub App installation token is unavailable/u)
+    const refusedMint = buildPublishTool({
+      resolveRoot: () => root,
+      command: fake.command,
+      now: () => NOW,
+      token: () => Promise.reject(new Error('the private key secret is missing')),
+    })
+    await expect(
+      refusedMint.execute(
+        {
+          action: 'publish',
+          root,
+          plan: JSON.stringify(planFor(window, [safeCandidate('app-token-03', 1)])),
+        },
+        {} as never,
+      ),
+    ).rejects.toThrow(/could not be obtained.*publication is refused/u)
+    expect(fake.calls).toHaveLength(callsBefore)
+  })
+
+  it('keeps the saved plan when a retry plan is rejected for its window', async () => {
+    const root = await tempRepo()
+    const fake = new FakeGitHub()
+    const window = firstWindow()
+    const tool = buildPublishTool({
+      resolveRoot: () => root,
+      command: fake.command,
+      now: () => NOW,
+      token: () => Promise.resolve(APP_TOKEN),
+    })
+    await tool.execute({ action: 'preflight', root }, {} as never)
+
+    // A refused create leaves the original plan for the recovery retry.
+    fake.failCreates = true
+    const firstPlan = `${JSON.stringify(planFor(window, [safeCandidate('retry-plan-1', 1)]))}\n`
+    await expect(
+      tool.execute({ action: 'publish', root, plan: firstPlan }, {} as never),
+    ).rejects.toThrow(/create refused/u)
+    expect(readFileSync(defaultPlanFile(root), 'utf8')).toBe(firstPlan)
+
+    // A stale plan from an earlier window is refused by the pending-window
+    // check; it must not overwrite the plan the recovery needs.
+    const stale = JSON.stringify(
+      planFor({ from: null, to: new Date(NOW - 2 * DAY).toISOString() }, [
+        safeCandidate('retry-plan-2', 1),
+      ]),
+    )
+    await expect(
+      tool.execute({ action: 'publish', root, plan: stale }, {} as never),
+    ).rejects.toThrow(/does not match the pending window/u)
+    expect(readFileSync(defaultPlanFile(root), 'utf8')).toBe(firstPlan)
+    expect(loadProgress(progressFile(root)).pending).toEqual(window)
+    // The staged submission is consumed; only the saved recovery plan remains.
+    expect(
+      readdirSync(join(root, '.dsh', 'session-retro')).filter((name) => name.endsWith('.incoming')),
+    ).toEqual([])
   })
 
   it('refuses a relative root and a publish without a plan', async () => {
@@ -2292,6 +2464,7 @@ describe('session_retro_publish tool', () => {
       resolveRoot: () => root,
       command: fake.command,
       now: () => NOW,
+      token: () => Promise.resolve(APP_TOKEN),
     })
     const resumed = (await tool.execute({ action: 'preflight' }, {} as never)) as {
       window: { from: string | null; to: string }

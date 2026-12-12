@@ -46,6 +46,13 @@ It verifies the repository identity, `gh` authentication, the OpenSpec root, and
 bundle, so no checkout needs a copied `scripts/session-retro.ts`; the repository is the one the
 checkout reports through `gh repo view --json nameWithOwner`, never a hardcoded slug.
 
+Every read and write is authored by the GitHub App, not the owner: the tool mints a short-lived
+installation token from the `app` settings in `.dsh/backlog.json` and the private key in the profile
+secret that registry names, and passes it to `gh` through the child environment. When the token
+cannot be obtained (no registry, no app id or installation id, no secret, or a refused request), the
+tool refuses the call with that one remedy and sends nothing; never fall back to the owner's `gh`
+login.
+
 The evidence tool `session_retro_evidence` must also be available in this session. If it is not,
 stop: the `dsh-studio-session-retro` row is disabled, and the owner enables it in the profile patch
 (`disabled: false`) and starts a fresh session.
@@ -302,10 +309,11 @@ issue with one comment containing `retro:one-off` and records the quiet state pr
 
 ## The cap and overflow
 
-At most three new issues per window, including retries. Count issues already created in the pending
-window against the cap. Process recurrences and lifecycle updates first, then the three highest-ranked
-new ideas. Report every remaining candidate privately; never create a fourth issue and never publish
-an overflow report.
+At most the configured job cap of new issues per window, and never more than three, including
+retries: the publisher applies the smaller of `retro.cap` in `.dsh/backlog.json` and that global
+ceiling. Count issues already created in the pending window against the cap. Process recurrences and
+lifecycle updates first, then the highest-ranked new ideas. Report every remaining candidate
+privately; never exceed the cap and never publish an overflow report.
 
 ## Report
 
