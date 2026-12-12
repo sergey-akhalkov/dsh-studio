@@ -770,9 +770,13 @@ when the agent can answer or proceed itself, and `blocker` only when the answer 
 authority only the user has. An operational classification SHALL carry the declared default,
 `reversible: true`, and a `resource`: `workspace` for a reversible means inside the agent's own
 workspace, or `granted` for a reversible restore-after change to a user-owned resource a dated
-standing grant covers. A user-performed physical action, an irreversible environment change, a
-product decision, a credential, and a publication are `user-only`. A denial SHALL name one concrete
-next action the agent can take now.
+structured grant covers. The `granted` classification SHALL be confirmed by the host only against a
+`grants.json` entry whose `question` equals the dispatched `questions[0].question`, whose `option`
+equals the recommended label, and whose `resource` is a whole token in the question; `action` is a
+required description and SHALL NOT widen it. A prose grant is not evidence. A
+user-performed physical action, an irreversible environment change, a product decision, a credential,
+and a publication are `user-only`. A denial SHALL name one concrete next action the agent can take
+now.
 
 #### Scenario: Bounded redacted subject
 
@@ -781,7 +785,7 @@ next action the agent can take now.
 
 #### Scenario: Discoverable answer
 
-- **WHEN** the objective, the workspace instructions, a standing grant, or the recorded tool results already decide the question
+- **WHEN** the objective, the workspace instructions, a structured grant, or the recorded tool results already decide the question
 - **THEN** the verdict is `not-blocker` and the next action is to act on that answer
 
 #### Scenario: Scope-reduction question
@@ -796,10 +800,21 @@ next action the agent can take now.
 
 #### Scenario: Grant-covered reversible fixture is operational
 
-- **WHEN** the question declares a reversible restore-after fixture on a resource the standing grant
-  covers and the user's answer is genuinely needed
+- **WHEN** the question declares a reversible restore-after fixture and a `grants.json` entry dated
+  with a `question` and recommended `option` that both match it exactly and a `resource` that appears
+  as a whole token in the question
 - **THEN** the classification is `blocker` with `classification.kind: operational`, `resource: granted`,
   the declared default, and `reversible: true`
+
+#### Scenario: Prose grant is not evidence
+
+- **WHEN** the only permission for the action is a dated sentence in `AGENTS.md`
+- **THEN** the host does not confirm a `granted` assumption and the pending withholding stays
+
+#### Scenario: Partial structured grant is not evidence
+
+- **WHEN** the structured grant names the resource but a different recommended option or question
+- **THEN** the host does not confirm the assumption and the pending withholding stays
 
 #### Scenario: User-performed physical action stays user-only
 
@@ -892,9 +907,14 @@ Before deciding continuation, the supervisor SHALL read the latest successful `w
 
 A fresh plan that declares `outcome: done` MUST stop and write a done withholding. A plan that names
 a `user_decision` bottleneck MUST stop when the decision is unresolved or pending; an `answered` or
-eligible `assumed` decision MUST continue. A pending ask with no outcome MUST write a pending-decision
-withholding and start no round. A user-aborted goal round and a terminal end reason keep their own
-record. The phase MUST NOT change.
+eligible `assumed` decision MUST continue only while it is current for the pending ask and no direct
+user message has revoked it. A current-format `assumed` decision additionally needs its readable,
+authentic question review; only a pre-v2 record's explicit legacy marker may keep a receipt-only
+fallback. The workflows close MUST apply the same per-decision check to every assumed decision in the
+saved checkpoint. Any direct user message after the assumption revokes it; there is no
+status-query exception. A pending ask with no outcome MUST write a pending-decision withholding and
+start no round. A user-aborted goal round and a terminal end reason keep their own record. The phase
+MUST NOT change.
 
 #### Scenario: Terminal end reason keeps its own stop
 
@@ -918,12 +938,28 @@ record. The phase MUST NOT change.
 
 #### Scenario: Assumed default continues
 
-- **WHEN** the latest fresh plan names a `user_decision` bottleneck and carries an eligible `assumed` decision authenticated by its ask call and declared default
+- **WHEN** the latest fresh plan names a `user_decision` bottleneck and carries an eligible `assumed` decision authenticated by its ask call and declared default, with no direct user message since the assumption
 - **THEN** the supervisor continues, the notice names the assumed option, and no second question is asked
+
+#### Scenario: Assumption continuation with no user message
+
+- **WHEN** the assumption is current, the turn ends without a direct user message, and the next
+  autonomous round starts
+- **THEN** the next round proceeds on the assumption and its checkpoint merges the assumed decision
+
+#### Scenario: Revoked assumption withholds the next round
+
+- **WHEN** any direct user message follows the assumption and the plan still names that decision
+- **THEN** the supervisor writes the pending-decision withholding and starts no next goal round
+
+#### Scenario: Status message revokes the assumption
+
+- **WHEN** the direct user message asks for status after the assumption is recorded
+- **THEN** the assumption no longer authorizes the next round and the withholding applies
 
 #### Scenario: Host assumption continues without a plan entry
 
-- **WHEN** a timed ask returned `pending` and an authenticated host assumption covers its declared default before any checkpoint carries it
+- **WHEN** a timed ask returned `pending`, an authenticated, unrevoked host assumption covers its declared default, and no direct user message has intervened before any checkpoint carries it
 - **THEN** the supervisor starts the next round, writes no pending-decision withholding, and the next checkpoint merges the assumption
 
 #### Scenario: Pending ask without an assumption withholds the round
@@ -944,13 +980,28 @@ record. The phase MUST NOT change.
 
 #### Scenario: Persisted late answer is read
 
-- **WHEN** a late answer is persisted into the checkpoint record without a model-supplied decision
+- **WHEN** a late answer from the same turn is persisted into the checkpoint record without a model-supplied decision
 - **THEN** the supervisor reads the persisted decision, releases the withholding, and starts the next round
 
 #### Scenario: Pending ask withholds
 
 - **WHEN** a timed ask returned `pending` and no outcome is recorded
 - **THEN** the supervisor writes the pending-decision withholding and starts no next round
+
+#### Scenario: Unreadable evidence keeps the hold
+
+- **WHEN** an assumed decision's question review, or an accepted-amendment journal that authenticates
+  a saved answered decision, exists but cannot be read
+- **THEN** the supervisor keeps the hold and the close refuses the saved checkpoint even though it
+  carries the answer
+
+#### Scenario: A current-format assumed decision needs its review
+
+- **WHEN** a saved checkpoint's assumed decision has no readable question-review record
+- **THEN** the supervisor keeps the pending-decision hold and the close refuses
+- **AND** only the explicitly supported pre-v2 (version 1) marker with a confirmed old-format result
+  keeps the receipt-only fallback; an unknown version or an ambiguous record without that provenance
+  needs verified review evidence or a new checkpoint
 
 #### Scenario: Resumable plan stops nothing
 
@@ -1206,10 +1257,13 @@ exactly one resume MUST result per attempt.
 
 The plugin SHALL record the provisional decision when an agent-initiated turn question is dispatched,
 keyed by the normalized question subject plus the current bottleneck id, before any outcome exists.
-It SHALL deny a second ask for the same subject, including a new round, a notification-driven turn,
-or a restart, and allow a different subject. A review-denied question records no assumption and names
-the next action. A direct turn is not gated. An ask made before any goal exists is outside the guard
-until the first adoption; the replay records that limit.
+It SHALL deny a second ask for the same subject while the original question is open, including a new
+round, a notification-driven turn, or a restart, and allow a different subject. It SHALL allow one
+fresh ask after the original question is settled and its answer is no longer usable, or after a reply
+skipped that question without a choice; the fresh ask binds a new call id and its reply is the fresh
+answer. A review-denied question records no assumption
+and names the next action. A direct turn is not gated. An ask made before any goal exists is outside
+the guard until the first adoption; the replay records that limit.
 
 #### Scenario: Second ask after timeout is denied
 
@@ -1218,12 +1272,14 @@ until the first adoption; the replay records that limit.
 
 #### Scenario: New goal round is still gated
 
-- **WHEN** the next goal round starts before a checkpoint and repeats the decision
+- **WHEN** the next goal round starts before a checkpoint and repeats the decision while the original
+  question is open
 - **THEN** the ask is denied
 
 #### Scenario: Notification-driven turn is gated
 
-- **WHEN** a subagent settlement or a loop-guard notice starts a turn that repeats the decision
+- **WHEN** a subagent settlement or a loop-guard notice starts a turn that repeats the decision while
+  the original question is open
 - **THEN** the ask is denied
 
 #### Scenario: Pre-goal ask is unguarded
@@ -1248,8 +1304,51 @@ until the first adoption; the replay records that limit.
 
 #### Scenario: Two call ids for one subject are denied
 
-- **WHEN** the same normalized question is asked twice with different call ids
+- **WHEN** the same normalized question is asked twice with different call ids while the first is open
 - **THEN** the second ask is denied
+
+#### Scenario: Re-ask after a closed question is allowed
+
+- **WHEN** the original question is settled, its answer is no longer usable, and the decision still
+  blocks the lane
+- **THEN** one fresh ask for the same subject with a new call id is allowed and its reply releases the
+  lane
+
+#### Scenario: Re-ask after a skipped question
+
+- **WHEN** a reply answered one sibling and skipped another question in the same ask
+- **THEN** one fresh ask for the skipped question is allowed and its reply releases that question; a
+  fresh ask that repeats the answered question is denied
+
+#### Scenario: A partial re-ask replaces only its question
+
+- **WHEN** a fresh ask repeats one question of an original call and the original call still holds
+  another answered question
+- **THEN** the replacement covers only the repeated question, and the original call may still record
+  its other answer; the close merges confirmations per question from both calls
+
+#### Scenario: The skipped question's original hold clears
+
+- **WHEN** the fresh ask for the skipped question is answered and a checkpoint records that answer
+- **THEN** the original call's hold for that question clears and the other answered questions keep their coverage
+
+#### Scenario: Restart re-ask after an unrecorded answer
+
+- **WHEN** a restart leaves the guard pending although the journal holds the final answer and this
+  process has no live observation of that reply
+- **THEN** one fresh ask is allowed; a live process still amends the reply instead
+
+#### Scenario: Re-ask supersedes the earlier call
+
+- **WHEN** the fresh ask is dispatched for a decision whose earlier call is settled
+- **THEN** the new call supersedes the earlier call for that decision, the close and supervisor read
+  the newest authenticated answer as current, and the earlier answer is recorded as superseded
+
+#### Scenario: A re-ask that needs a fresh human answer is not assumed
+
+- **WHEN** the fresh ask returns `pending` and its purpose is a fresh human answer
+- **THEN** no automatic assumption is recorded, the withholding stays, and a later human reply to the
+  new call releases it
 
 #### Scenario: Direct turn is not gated
 
@@ -1265,9 +1364,10 @@ until the first adoption; the replay records that limit.
 
 The plugin SHALL support `assumptionPolicy: operational | reversible` with one eligibility rule used
 by every consumer: `resource: workspace` is admissible under either policy, `resource: granted` only
-under `reversible` with a covering grant, and `user-only` never. An invalid value MUST fail plugin
-load; with `defaultOnPending: false` no assumption is recorded. The setup SHALL ship `reversible`; the
-plugin default SHALL be `operational`.
+under `reversible` with a covering structured grant from `grants.json`, and `user-only` never. A prose
+grant SHALL NOT make `resource: granted` admissible. An invalid value MUST fail plugin load; with
+`defaultOnPending: false` no assumption is recorded. The setup SHALL ship `reversible`; the plugin
+default SHALL be `operational`.
 
 #### Scenario: Workspace default under both policies
 
@@ -1277,12 +1377,17 @@ plugin default SHALL be `operational`.
 
 #### Scenario: Granted default only under reversible
 
-- **WHEN** the review records `operational` with `resource: granted` and a covering standing grant
+- **WHEN** the review records `operational` with `resource: granted` and a covering structured grant
 - **THEN** the pending result is assumption-eligible under `reversible` and not under `operational`
+
+#### Scenario: Prose grant is not a covering grant
+
+- **WHEN** the only source is a dated prose grant in `AGENTS.md`
+- **THEN** `resource: granted` is not admissible under either policy
 
 #### Scenario: The policies differ observably
 
-- **WHEN** the identical grant-backed question is asked under `operational` and under `reversible`
+- **WHEN** the identical structured-grant question is asked under `operational` and under `reversible`
 - **THEN** the first keeps the pending withholding and the second records the assumption
 
 #### Scenario: Irreversible classes never take a default
@@ -1400,9 +1505,14 @@ on its own. A forged or modified record MUST be rejected.
 ### Requirement: Assumption trust across resume and restart
 
 The trust SHALL survive an ordinary resume or round increment and SHALL be invalidated by a goal
-edit, pause, clear, completion, or objective-changing direct message. After a restart the gate SHALL
-re-review the restored ask once, charge the per-goal bound, and restore trust only on success; the
-cached file alone MUST NOT. A failed or unavailable review keeps the withholding.
+edit, pause, clear, completion, or any direct user message after the assumption is recorded. There is
+no status-query exception: a message that asks for status is a direct message. After a restart the
+gate SHALL re-review the restored ask once, charge the per-goal bound, and restore trust only on
+success; the cached file alone MUST NOT. A restored ask whose assumption was recorded under an
+earlier material epoch SHALL NOT be re-reviewed into the new epoch: the record is left at its original
+epoch and the fresh-decision wait stays. A failed or unavailable review keeps the withholding. A fresh
+answer SHALL be a new `user-question-reply` to the ask call or the immediate `tool/result` answer for a
+newly dispatched call; both are checked for the call, turn, and epoch.
 
 #### Scenario: Ordinary resume preserves trust
 
@@ -1414,6 +1524,20 @@ cached file alone MUST NOT. A failed or unavailable review keeps the withholding
 - **WHEN** the goal is edited, paused, cleared, completed, or a direct message changes the objective
 - **THEN** the assumption no longer releases dependent work
 
+#### Scenario: Status message invalidates trust
+
+- **WHEN** a direct user message asks for status after the assumption is recorded
+- **THEN** the assumption no longer releases dependent work and the pending withholding stays
+
+#### Scenario: New turn requires a fresh answer
+
+- **WHEN** the assumption was recorded and a direct user message precedes or ends the turn without a
+  matching `user-question-reply` for the ask
+- **THEN** the first new `user-question-reply` event received in the current turn, or the immediate
+  `tool/result` answer for a newly dispatched call, releases the dependent lane; an answer already
+  recorded in an earlier turn is not reused, and the duplicate-ask guard allows one fresh ask when the
+  original question is settled
+
 #### Scenario: Restart re-establishes trust
 
 - **WHEN** the process restarts after an assumption write and before the first checkpoint merge
@@ -1424,6 +1548,17 @@ cached file alone MUST NOT. A failed or unavailable review keeps the withholding
 
 - **WHEN** the restart re-review is unavailable or denies
 - **THEN** the pending withholding stays and the dependent work waits
+
+#### Scenario: Restart after a revocation withholds
+
+- **WHEN** an assumption is recorded, a direct user message revokes it, and the process restarts
+  before the checkpoint
+- **THEN** the fresh review does not restore trust and the dependent lane waits for a new reply
+
+#### Scenario: Restart after an objective edit does not restore trust
+
+- **WHEN** an assumption was recorded under epoch 0, the objective is edited, and the process restarts
+- **THEN** the gate charges no re-review, leaves the record at epoch 0, and the fresh-decision wait stays
 
 ### Requirement: Armed restart hold
 
@@ -1486,58 +1621,92 @@ record, not only the call arguments.
 
 #### Scenario: Model-supplied assumed needs host trust
 
-- **WHEN** the model supplies an `assumed` entry without a matching, still-pending ask outcome and trusted host assumption
+- **WHEN** the model supplies an `assumed` entry and no matching trusted host assumption exists
 - **THEN** the entry is rejected and the dependent work stays withheld
 
 #### Scenario: Contradictory answer changes the next route
 
-- **WHEN** the user selects another option after a default was assumed and the fixture already restored
-- **THEN** the next round applies the selected route as a new action and the checkpoint records the answer and correction
+- **WHEN** the user selects another option after the default was assumed and the fixture already restored
+- **THEN** the next round applies the selected route as a new action, not a repeat, and the checkpoint
+  records both the answered decision and the correction
 
 #### Scenario: Host assumption is merged
 
-- **WHEN** a checkpoint names a `user_decision` bottleneck whose pending ask has an authenticated host assumption and the model supplied no decision for it
+- **WHEN** a checkpoint names a `user_decision` bottleneck whose pending ask has an authenticated host
+  assumption and the model supplied no decision for it
 - **THEN** the record stores the assumption as an `assumed` decision and the digest covers it
+
+#### Scenario: Original open ask answer is merged
+
+- **WHEN** a checkpoint runs in the turn a human reply answers the original open ask and its review
+  recorded no assumption
+- **THEN** the answered decision is merged into the checkpoint under the same call, turn, and
+  revocation checks
+
+#### Scenario: Replaced call answer is not merged
+
+- **WHEN** a confirmed re-ask replaced the earlier call, the successor is still pending, and the
+  predecessor receives a reply in the current turn
+- **THEN** the host merge adds no decision for the predecessor and only the current call is eligible
 
 #### Scenario: Model entry wins
 
 - **WHEN** the model supplies an authenticated `assumed` or `answered` decision for the same ask
-- **THEN** the tool keeps that entry without duplicating or overriding it
+- **THEN** the tool keeps the model's entry and the host record does not override it
 
 #### Scenario: Persisted decision is read without a model entry
 
-- **WHEN** the host persists an eligible merged `assumed` or `answered` decision and the model supplied none
-- **THEN** the supervisor and close gate read the persisted decision when evaluating that checkpoint
+- **WHEN** the host persists a merged `assumed` or `answered` decision and the model supplied none
+- **THEN** the supervisor and the close gate read the persisted decision and do not withhold
 
 #### Scenario: Late answer supersedes
 
-- **WHEN** a pending ask receives a human reply after its default was assumed
-- **THEN** a checkpoint recording that reply stores the actual answer form and marks the assumption superseded
+- **WHEN** the user answers a pending ask in the same turn that recorded the ask
+- **THEN** the checkpoint records the actual answer form, the assumption is marked superseded, and it
+  never appears as a human answer
 
 #### Scenario: Late answer across a turn boundary is not carried
 
-- **WHEN** a later turn supplies no explicit amendment and receives no fresh reply
-- **THEN** the host does not automatically merge the earlier human answer, including after a restart
+- **WHEN** the user answered in the turn that recorded the ask and the next turn starts without a new
+  reply event
+- **THEN** the checkpoint carries no carried answer and the dependent lane waits for a new reply
+  event
 
 #### Scenario: First reply in a later turn is accepted
 
-- **WHEN** a still-open ask receives its first structured reply in a later turn
-- **THEN** the reply can be authenticated and recorded in the turn that received it
+- **WHEN** the question is still open and the first `user-question-reply` (or the ask's immediate
+  `tool/result` answer) arrives in a later turn
+- **THEN** it is accepted in the turn it is received and releases the dependent lane
 
 #### Scenario: Contradictory answer reverses the reversible part
 
-- **WHEN** a late human answer selects a different option
-- **THEN** the next round reverses the reversible part as applicable and records the answered decision
+- **WHEN** the late answer selects another option
+- **THEN** the next round reverses the reversible part and records the answered decision
 
 #### Scenario: Model-supplied old answer is rejected
 
-- **WHEN** a later checkpoint supplies an answer that has been revoked, superseded, recorded in an earlier checkpoint turn, or invalidated by a goal epoch change
-- **THEN** the tool refuses the entry with the applicable reason and writes no successful amendment
+- **WHEN** the `work_checkpoint` call supplies an `answered` decision for an ask recorded in an earlier
+  turn and no matching fresh reply exists
+- **THEN** the entry is rejected and the dependent lane stays withheld; the only exception is the first
+  explicit amendment of the reply the host observed when it arrived in the same epoch
+
+#### Scenario: Bare explicit amendment is rejected
+
+- **WHEN** the checkpoint supplies an `answered` decision for a reply present only in a restored or
+  seeded history and the host did not observe it arrive
+- **THEN** the entry is rejected and the lane waits for a fresh answer
 
 #### Scenario: Recorded answer is not reused
 
-- **WHEN** one turn records an answer and a later turn needs a fresh decision but only the earlier receipt exists
-- **THEN** the supervisor recognizes historical settlement of the original ask and the earlier receipt does not authorize the new decision
+- **WHEN** turn 1 records an answered decision, turn 2 ends without a new `user-question-reply`, and the
+  supervisor reads the previous checkpoint plan
+- **THEN** the previous answer does not release the lane and the pending withholding stays
+
+#### Scenario: Inadmissible ask is not merged
+
+- **WHEN** the pending ask has no reversible default, an inadmissible resource, or no authenticated host
+  assumption
+- **THEN** the checkpoint carries no merged decision and the pending withholding stays
 
 #### Scenario: A replaced plan keeps the first amendment
 
@@ -1634,11 +1803,6 @@ record, not only the call arguments.
 - **WHEN** a checkpoint names an answer received in an earlier turn while no goal is active
 - **THEN** the entry is refused and no decision is recorded
 
-#### Scenario: Inadmissible ask is not merged
-
-- **WHEN** a pending ask has no reversible default, an inadmissible resource, or no authenticated host assumption
-- **THEN** the checkpoint carries no merged assumption and dependent work stays withheld
-
 #### Scenario: First explicit amendment in a later turn
 
 - **WHEN** a human selects an option in turn N, the host observed that reply when it arrived, the turn closes without recording it, and a later `continue` checkpoint explicitly names the same outstanding ask and question with the actual choice in the same epoch
@@ -1661,44 +1825,29 @@ record, not only the call arguments.
 - **WHEN** the first amendment fails to persist and the same human reply remains current
 - **THEN** the failed attempt gives no coverage and a successful retry can record the reply
 
-#### Scenario: Original open ask answer is merged
-
-- **WHEN** a checkpoint runs in the turn a human reply answers the original open ask and its review
-  recorded no assumption
-- **THEN** the answered decision is merged into the checkpoint under the same call, turn, and
-  revocation checks
-
-#### Scenario: Replaced call answer is not merged
-
-- **WHEN** a confirmed re-ask replaced the earlier call, the successor is still pending, and the
-  predecessor receives a reply in the current turn
-- **THEN** the host merge adds no decision for the predecessor and only the current call is eligible
-
-#### Scenario: Bare explicit amendment is rejected
-
-- **WHEN** the checkpoint supplies an `answered` decision for a reply present only in a restored or
-  seeded history and the host did not observe it arrive
-- **THEN** the entry is rejected and the lane waits for a fresh answer
-
 ### Requirement: Assumption grant revalidation
 
-Before confirming a `resource: granted` assumption, the supervisor SHALL re-read the standing grant(s)
-and confirm the same dated grant still covers the action. A grant withdrawn or changed during the
-timed wait keeps the withholding, even when the review digest still matches.
+Before confirming a `resource: granted` assumption, the supervisor SHALL re-read
+`.dsh/goal-continuity/grants.json` and confirm the same dated entry still names the same `question`,
+recommended `option`, and `resource` token that the review matched. A grant withdrawn or changed
+during the timed wait keeps the withholding, even when the review digest still matches. Prose grants
+and verb lists SHALL NOT participate in the confirmation.
 
 #### Scenario: Grant withdrawn during the wait
 
-- **WHEN** the owner withdraws the grant after the review and before the ask returns `pending`
+- **WHEN** the owner removes the grant after the review and before the ask returns `pending`
 - **THEN** no assumption is confirmed and the pending withholding stays
 
 #### Scenario: Grant scope changed during the wait
 
-- **WHEN** the grant no longer names the resource or action at confirmation time
+- **WHEN** the entry no longer names the same question, recommended option, or resource token at
+  confirmation time
 - **THEN** no assumption is confirmed and a fresh review is required
 
 #### Scenario: Unchanged grant confirms
 
-- **WHEN** the same dated grant still covers the action at confirmation time
+- **WHEN** the same dated structured grant still matches the question, option, and resource token at
+  confirmation time
 - **THEN** the assumption is confirmed
 
 ### Requirement: Assumption epoch binding
@@ -1726,15 +1875,22 @@ the epoch.
 
 ### Requirement: Checkpoint goal epoch
 
-A checkpoint containing an assumed decision SHALL carry the goal epoch (goal id, objective digest,
-and the material-change counter). Any objective edit after the write, including a revert, SHALL make
+A checkpoint containing an assumed or answered decision SHALL carry the goal epoch (goal id, objective
+digest, and the material-change counter) when a goal exists; a genuine answered decision recorded
+before the first goal carries none and is not carried into the adopted goal's epoch. Any objective
+edit after the write, including a revert, or a direct-message revocation after the write SHALL make
 the decision stale and the close MUST refuse until an amended checkpoint; an ordinary resume, round
-increment, or round-cap extension preserves the epoch. The workflows verifier SHALL receive the
-current epoch through `checkpointOptions`.
+increment, or round-cap extension preserves the epoch. A saved receipt settles an answered reply only
+when the checkpoint's write order follows that reply's event; an earlier write cannot settle a later
+answer. The workflows verifier SHALL receive the
+current epoch through `checkpointOptions` and the sequence number of the last direct user message;
+an answered checkpoint written before that sequence, including one with no goal epoch, MUST refuse
+the close until an amended checkpoint.
 
 #### Scenario: Goal edit after the merge refuses the close
 
-- **WHEN** a checkpoint with an assumed decision is written and the objective is edited before the close
+- **WHEN** a checkpoint with an assumed or answered decision is written and the objective is edited
+  before the close
 - **THEN** the close refuses the stale decision and requires an amended checkpoint
 
 #### Scenario: Edit and revert before close refuses
@@ -1742,6 +1898,51 @@ current epoch through `checkpointOptions`.
 - **WHEN** the objective changes from A to B and back to A before the close
 - **THEN** the advanced material counter makes the checkpoint stale and the close requires an amended
   checkpoint
+
+#### Scenario: An earlier receipt does not settle a later answer
+
+- **WHEN** one ask receives a later reply after a saved checkpoint and the close reads only that earlier receipt
+- **THEN** the close requires a checkpoint written after the later reply before it releases the lane
+
+#### Scenario: A reply to one sibling does not close the set
+
+- **WHEN** the sent ask named two questions and the reply answered only one, even if a checkpoint records that answer
+- **THEN** the close keeps the unanswered question open and does not release the dependent lane
+
+#### Scenario: A pending ask blocks the close
+
+- **WHEN** a timed ask of the current goal is still pending and a checkpoint requests the close
+- **THEN** the close refuses until the question is answered or an amended checkpoint records it
+
+#### Scenario: A done plan has no live dependency
+
+- **WHEN** the latest confirmed checkpoint declares `done`
+- **THEN** the close does not inherit the previous plan's `user_decision` dependency
+
+#### Scenario: Only selected questions are answered
+
+- **WHEN** a reply carries an empty selection for a sibling
+- **THEN** that sibling is not counted as answered, and its hold stays until a confirmed answer
+
+#### Scenario: A receipt of another answer gives no coverage
+
+- **WHEN** a confirmed receipt names the question but not the reply's observed answer sequence/digest
+- **THEN** the close treats the question as uncovered and holds, while a receipt naming exactly that pair settles only that question
+
+#### Scenario: A confirmed receipt that cannot be read refuses the close
+
+- **WHEN** a previously confirmed receipt of the current turn exists but its read fails
+- **THEN** the close refuses with the unreadable receipt named, instead of counting an unverifiable plan; a missing receipt still defers to the step evidence
+
+#### Scenario: A pending ask covered by an active assumption does not block
+
+- **WHEN** a timed ask is still pending but the supervisor reports no held question for it because a re-verified assumed decision covers it
+- **THEN** the close does not demand an answer for that ask; only an ask the supervisor still holds keeps the close blocked
+
+#### Scenario: A revoked answer with no live dependency closes
+
+- **WHEN** a direct message revokes an answer and the last plan no longer names its question
+- **THEN** the done close does not re-demand an amendment for the revoked answer
 
 #### Scenario: Ordinary resume preserves the epoch
 
@@ -1762,6 +1963,36 @@ current epoch through `checkpointOptions`.
 
 - **WHEN** a checkpoint carries an assumed decision but no goal epoch
 - **THEN** the tool rejects it at write time
+
+#### Scenario: Answered decision epoch is checked
+
+- **WHEN** an answered decision was written with epoch 1 and the current epoch is 2 before the close
+- **THEN** the close refuses and requires an amended checkpoint
+
+#### Scenario: Answered decision without an epoch before the first goal
+
+- **WHEN** a genuine answered decision is recorded before any goal exists and the checkpoint has no
+  epoch
+- **THEN** the checkpoint is accepted for that first turn, and the answer is not carried into the
+  adopted goal's epoch
+
+#### Scenario: Pre-goal answered revocation refuses the close
+
+- **WHEN** a pre-goal answered checkpoint is written and a later direct user message revokes the
+  choice before the close
+- **THEN** the close refuses and requires an amended checkpoint
+
+#### Scenario: Revocation after the write refuses the close
+
+- **WHEN** a direct user message revokes the answered decision after the checkpoint write and before
+  the close
+- **THEN** the close refuses and requires an amended checkpoint
+
+#### Scenario: Close revalidates every assumed decision
+
+- **WHEN** the saved checkpoint carries several assumed decisions and any one of their grants is
+  withdrawn or changed, even when the bottleneck names another one
+- **THEN** the close refuses and requires an amended checkpoint with a fresh decision
 
 ### Requirement: Eligible goal adoption
 
@@ -2049,3 +2280,112 @@ When an outstanding human answer is provably revoked, superseded, or outside the
 
 - **WHEN** a question returns an empty selection and no custom answer and the only subsequent event is a turn boundary
 - **THEN** the writer refuses an `answered` entry for the skipped question and the decision remains withheld
+
+### Requirement: Structured standing grant
+
+The host SHALL authorize a `granted` assumption only from a dated
+`.dsh/goal-continuity/grants.json` entry whose `question` equals `questions[0].question`, whose
+`option` equals the recommended label, and whose `resource` is a whole token in the question, all
+normalized. `action` is a required description and SHALL NOT widen it. `AGENTS.md` prose SHALL NOT
+authorize it. A malformed entry SHALL be ignored; the host SHALL revalidate before confirming.
+
+#### Scenario: Exact recommended option is authorized
+
+- **WHEN** the entry's `question` equals the question subject, its `option` equals the recommended
+  option label, and its `resource` appears as a whole token in the question
+- **THEN** the host confirms the `granted` assumption
+
+#### Scenario: Different question with the same label is rejected
+
+- **WHEN** the entry names the same resource and option label but a different question subject, such
+  as a read question and a switch question
+- **THEN** the host does not confirm the assumption
+
+#### Scenario: Rephrased action is accepted
+
+- **WHEN** the entry's `question`, `option`, and `resource` match exactly but its descriptive `action`
+  is phrased differently
+- **THEN** the host confirms the assumption
+
+#### Scenario: Composite option is rejected
+
+- **WHEN** the entry names only `read stand status` but the recommended option is
+  `read stand status and switch stand mode`
+- **THEN** the host does not confirm the assumption
+
+#### Scenario: Identifier prefix does not match
+
+- **WHEN** the entry names `rack-1` and the question asks about `rack-10`
+- **THEN** the host does not confirm the assumption
+
+#### Scenario: Missing option is ignored
+
+- **WHEN** an entry has a date and resource but no `option` or no `question`
+- **THEN** the entry authorizes nothing
+
+#### Scenario: Prose grant is ignored
+
+- **WHEN** the only permission is a dated sentence in `AGENTS.md`
+- **THEN** the host does not confirm the assumption
+
+#### Scenario: Malformed entry is ignored
+
+- **WHEN** an entry lacks `date`, `resource`/`scope`, or `action`, or a value is not a string
+- **THEN** the entry authorizes nothing
+
+### Requirement: Owner resume acknowledgment coverage
+
+A successful owner `/goal resume` acknowledgment SHALL cover only the questions whose reply carried a
+selection or custom text. A skipped sibling SHALL keep its hold and SHALL NOT be covered by the
+acknowledgment.
+
+#### Scenario: Skipped sibling stays held
+
+- **WHEN** a reply answers one question, skips its sibling, and the owner resumes with the
+  acknowledgment built from that reply
+- **THEN** only the answered question is acknowledged and the skipped sibling's hold remains
+
+### Requirement: Direct-message decision revocation
+
+Any direct user message after an assumption is recorded SHALL revoke it; no classifier MAY decide
+that a message is informational. A `user-question-reply` matching the ask's call id records an
+`answered` decision and supersedes that assumption; an ordinary message is not a confirmation. A
+reply to one ask is not a direct message for another ask. A new turn requires a fresh reply, except
+the first explicit later-turn amendment of the observed reply.
+
+#### Scenario: Status message revokes
+
+- **WHEN** a direct user message asks for status after the assumption
+- **THEN** the assumption is revoked and no next round starts
+
+#### Scenario: Confirmation is not a revocation
+
+- **WHEN** a `user-question-reply` matches the pending ask's call id and the already selected option
+- **THEN** the checkpoint records an `answered` decision, the assumption is marked superseded, and the
+  route continues
+
+#### Scenario: Independent replies do not revoke each other
+
+- **WHEN** two independent asks are outstanding and one receives its `user-question-reply`
+- **THEN** the other ask's assumption and answer epoch stay valid, and only the replied ask settles
+
+#### Scenario: Ordinary direct message is not a confirmation
+
+- **WHEN** an ordinary direct user message says "Yes, continue" without a matching reply event
+- **THEN** the message is a direct message and the assumption is revoked
+
+#### Scenario: Explicit revocation wins
+
+- **WHEN** the direct user message withdraws the selected option
+- **THEN** no later checkpoint carries the assumed decision and the withholding stays
+
+#### Scenario: No text classifier
+
+- **WHEN** a message mixes a status phrase with a directive or a revocation
+- **THEN** the message is treated as a direct message and the assumption is revoked
+
+#### Scenario: New turn needs a fresh answer
+
+- **WHEN** a new turn starts and the pending ask was answered in an earlier turn
+- **THEN** only a fresh answered decision, or the first explicit amendment of the reply the host
+  observed when it arrived in the same epoch, releases the dependent lane

@@ -3,14 +3,14 @@
   "change": "fix-goal-completion-involvement",
   "scope": "task",
   "taskId": "09be561f84711a86",
-  "digest": "794f4a3a604c6199d1ad1b3e3bbd6fb023622938e54ef5148d90f8f611c53e8a",
-  "worktreeDigest": "f64e5a5b315b83395aefdcb9b48634a05f207f45513684f81132e5ad04166c9d",
+  "digest": "c6a5204bee345672c27066f8e80f5428160ba8d9d17c480b7306bcb6b7a0a444",
+  "worktreeDigest": "b194671261e86aa8a038f7d342ca63dd8b7128d63a0ee8142152105c3adceec2",
   "verdict": "PASS",
   "findings": [],
   "target": {
     "provider": "spawn",
-    "model": "gpt-6.2-astra",
-    "reasoningEffort": "xhigh"
+    "model": "deepseek-flash",
+    "reasoningEffort": "max"
   },
-  "time": "2026-12-10T15:21:36.916Z"
+  "time": "2026-12-11T23:37:35.280Z"
 }

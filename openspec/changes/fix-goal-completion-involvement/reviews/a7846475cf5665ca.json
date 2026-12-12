@@ -1,0 +1,16 @@
+{
+  "rule": "task-review",
+  "change": "fix-goal-completion-involvement",
+  "scope": "task",
+  "taskId": "a7846475cf5665ca",
+  "digest": "c6a5204bee345672c27066f8e80f5428160ba8d9d17c480b7306bcb6b7a0a444",
+  "worktreeDigest": "b194671261e86aa8a038f7d342ca63dd8b7128d63a0ee8142152105c3adceec2",
+  "verdict": "PASS",
+  "findings": [],
+  "target": {
+    "provider": "spawn",
+    "model": "deepseek-flash",
+    "reasoningEffort": "max"
+  },
+  "time": "2026-12-11T23:37:35.280Z"
+}
