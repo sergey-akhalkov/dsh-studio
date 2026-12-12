@@ -10,6 +10,9 @@
       name: "@dsh-studio/plugin-admin-indicator"
     - id: dsh-studio-answer-page
       name: "@dsh-studio/plugin-answer-page"
+    - id: dsh-studio-backlog
+      name: "@dsh-studio/plugin-backlog"
+      disabled: true
     - id: dsh-studio-codex-subagent
       name: "@dsh-studio/plugin-codex-subagent"
     - id: dsh-studio-coordinator

@@ -2,12 +2,12 @@
 
 ## 1. Package, registry, GitHub App, and host foundation — `packages/plugin-backlog/`, `packages/setup/`
 
-- [ ] 1.1 Scaffold `packages/plugin-backlog` (manifest, Host entry, patch fragment, tsconfig reference, README
+- [x] 1.1 Scaffold `packages/plugin-backlog` (manifest, Host entry, patch fragment, tsconfig reference, README
       row) and verify `pnpm gen` regenerates the fragment and `pnpm build` emits `lib/`.
 - [ ] 1.2 Implement the `.dsh/backlog.json` registry reader with the four job kinds, the proposed defaults, the
       label map, the monitor entry, the app settings, and validation that names a bad key; verify tests cover
       defaults, precedence, an unknown kind, a disabled monitor, and an invalid value.
-- [ ] 1.3 Add the bundle dependency, the `disabled: true` row, and the skill registration to `packages/setup`,
+- [x] 1.3 Add the bundle dependency, the `disabled: true` row, and the skill registration to `packages/setup`,
       then verify `pnpm gen`, `pnpm gen:check`, and `pnpm validate:repo` pass.
 - [ ] 1.4 Implement the GitHub App token helper (app id, installation id, private key from a profile secret,
       per-run installation token) and make every automation write use the app's token; verify no private key

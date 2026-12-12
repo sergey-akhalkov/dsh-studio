@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Backlog automation",
+    "description": "A machine-local registry of backlog jobs and one scheduled task per enabled job: the GitHub App identity, the dedicated automation checkout and lock, the preflight, the issue publisher, the Create Reference claim, and a read-only owner board. Ships disabled."
+  }
+}
