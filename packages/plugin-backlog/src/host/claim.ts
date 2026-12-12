@@ -123,6 +123,7 @@ export async function createClaim(input: ClaimCreateInput): Promise<ClaimCreateR
   }
   const unresolved =
     existing !== undefined && existing.runId === input.runId && existing.refSha === undefined
+  let pendingRetry: ClaimRecord | undefined
   if (unresolved && existing.expiresAt > now) {
     if (existing.sha !== input.sha) {
       throw new Error(
@@ -147,6 +148,9 @@ export async function createClaim(input: ClaimCreateInput): Promise<ClaimCreateR
         `backlog: the claim ref "${claimRef(input.change)}" could not be read (HTTP ${String(remote.status)}); the recorded claim is kept`,
       )
     }
+    // The ref was absent a moment ago, so the first create may still complete
+    // after this retry; a conflict on it must not discard the record.
+    pendingRetry = existing
   }
   if (existing !== undefined && existing.expiresAt <= now) {
     const status = await deleteRef(input, input.change)
@@ -191,6 +195,32 @@ export async function createClaim(input: ClaimCreateInput): Promise<ClaimCreateR
     return { created: true, claim }
   }
   if (response.status === 422 || response.status === 409) {
+    // A retry whose first response was lost can conflict with the ref that
+    // create itself made: compare it again and keep the record while the
+    // outcome is unknown, so a later release can delete the ref it owns.
+    if (pendingRetry !== undefined) {
+      const remote = await readRef(input, input.change)
+      if (
+        remote.status === 200 &&
+        remote.ref === claimRef(input.change) &&
+        remote.sha === input.sha
+      ) {
+        const claim: ClaimRecord = { ...pendingRetry, refSha: input.sha }
+        await writeClaimRecord(input.root, claim)
+        return { created: true, claim }
+      }
+      if (remote.status !== 200 && remote.status !== 404) {
+        throw new Error(
+          `backlog: the claim ref "${claimRef(input.change)}" could not be read (HTTP ${String(remote.status)}); the recorded claim is kept`,
+        )
+      }
+      if (remote.status === 200) {
+        // Another run's ref answered: this run never made it.
+        await clearOwnClaim(input.root, input.change, input.runId)
+        return { created: false, reason: 'ref-exists', status: response.status }
+      }
+      return { created: false, reason: 'ref-exists', status: response.status }
+    }
     // Another run won the ref; never overwrite its record with ours.
     await clearOwnClaim(input.root, input.change, input.runId)
     return { created: false, reason: 'ref-exists', status: response.status }
