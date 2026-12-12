@@ -25,7 +25,7 @@ export interface ProvisionResult {
 }
 
 /** Compare two paths the way the platform does. */
-function samePath(left: string, right: string): boolean {
+export function samePath(left: string, right: string): boolean {
   const a = resolve(left)
   const b = resolve(right)
   return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b

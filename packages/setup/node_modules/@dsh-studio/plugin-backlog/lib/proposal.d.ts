@@ -44,6 +44,8 @@ export interface SelectionInput {
     readonly token: string;
     /** The run this selection belongs to; `prepare` and `open` answer to it. */
     readonly runId: string;
+    /** The clock the run authority is checked against; tests pin it. */
+    readonly now?: () => number;
     readonly signal?: AbortSignal;
 }
 /** One archived change that names an issue, with its target-branch directory. */
@@ -74,8 +76,12 @@ export interface PrepareInput {
     readonly root: string;
     readonly name: string;
     readonly git: CommandRunner;
+    readonly gh: CommandRunner;
+    readonly token: string;
+    /** The approval label every selected issue must still carry. */
+    readonly approval: string;
     readonly runId: string;
-    readonly now?: number;
+    readonly now?: () => number;
     readonly signal?: AbortSignal;
 }
 export interface PreparedChange {
@@ -85,10 +91,12 @@ export interface PreparedChange {
 }
 /**
  * Create the proposal branch from the fetched target branch and write the plan's
- * created date. The skill holds the checkout lock for the run, so a branch
- * switch cannot land in the middle of another session's HEAD work. A change that
- * already exists on the target branch or in the working copy is refused before
- * the switch, and the metadata is created exclusively so it is never overwritten.
+ * created date. The run gate holds the checkout lock and the current approval
+ * label for the whole step, so a branch switch cannot land in the middle of
+ * another session's HEAD work and a revoked issue creates no branch. A change
+ * that already exists on the target branch or in the working copy is refused
+ * before the switch, and the metadata is created exclusively so it is never
+ * overwritten.
  */
 export declare function prepareChange(input: PrepareInput): Promise<PreparedChange>;
 /** The optional review-status service the workflows engine provides. */
@@ -110,7 +118,8 @@ export interface OpenProposalInput {
     readonly runId: string;
     readonly reviews?: ReviewStatusApi;
     readonly identity?: IdentityRecord;
-    readonly now?: number;
+    /** The clock the run authority is checked against; tests pin it. */
+    readonly now?: () => number;
     readonly signal?: AbortSignal;
 }
 export interface OpenedProposal {

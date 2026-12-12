@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, open, readdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 /**
@@ -448,6 +448,21 @@ export function readSelection(root) {
 }
 export async function writeSelection(root, record) {
     await writeJsonFile(selectionFile(root), record);
+}
+/**
+ * The cap record of one run. A later run's selection and the one selection
+ * file never erase it, so a repeated select or open still answers to what this
+ * run already published.
+ */
+export function proposalRunFile(root, runId) {
+    return recordFile(root, 'proposal-runs', createHash('sha256').update(runId).digest('hex'));
+}
+export async function readProposalRun(root, runId) {
+    const record = await readJsonFile(proposalRunFile(root, runId));
+    return record?.runId === runId ? record : undefined;
+}
+export async function writeProposalRun(root, record) {
+    await writeJsonFile(proposalRunFile(root, record.runId), record);
 }
 /** Store the identities the approval filter and read-back compare. */
 export async function writeIdentity(root, record) {
