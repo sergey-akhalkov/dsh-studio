@@ -33,15 +33,15 @@ describe('preferences', () => {
     }
   })
 
-  it('restores a stored value and persists a change', () => {
+  it('restores a stored value and persists a change under the fixed key', () => {
     const page = storage({
-      [PREFERENCES_KEY]: '{"enabled":false,"sound":true,"system":false}',
+      'dsh-setup-notifications': '{"enabled":false,"sound":true,"system":false}',
     })
     const store = createPreferences(page)
     expect(store.getSnapshot()).toEqual({ enabled: false, sound: true, system: false })
     store.set('sound', false)
     expect(store.getSnapshot().sound).toBe(false)
-    expect(JSON.parse(page.values[PREFERENCES_KEY] ?? '{}')).toEqual({
+    expect(JSON.parse(page.values['dsh-setup-notifications'] ?? '{}')).toEqual({
       enabled: false,
       sound: false,
       system: false,

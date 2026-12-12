@@ -66,6 +66,22 @@ describe('system notification adapter', () => {
     expect(notification?.closed).toBe(true)
   })
 
+  it('uses a fixed event body for every waiting kind', () => {
+    reset()
+    const notifier = createNotifier(scope, t)
+    const kinds = [
+      ['approval', 'Approval needed'],
+      ['question', 'A question needs your answer'],
+      ['plan-review', 'A plan needs your review'],
+    ] as const
+    for (const [kind, body] of kinds) {
+      expect(notifier.waiting('Fix the parser', kind, `waiting:${kind}`, () => {})).toBe(true)
+      expect(FakeNotification.instances.at(-1)?.title).toBe('Fix the parser')
+      expect(FakeNotification.instances.at(-1)?.options.body).toBe(body)
+    }
+    expect(FakeNotification.instances).toHaveLength(kinds.length)
+  })
+
   it('adds only the integer count to a summary title', () => {
     reset()
     const notifier = createNotifier(scope, t)
