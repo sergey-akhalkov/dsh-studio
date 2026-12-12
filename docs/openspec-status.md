@@ -1475,7 +1475,8 @@ required injections and an absent panel source reads as the conversation, covere
 `withLayout: false` test. Delivery keeps the settings row id `dsh-studio-notifications`, its three
 enabled defaults, the `dsh-setup-notifications` key, the page-title counter, root-session filtering
 and privacy. 12 of 17 tasks are checked: `pnpm dogfood` stops on the unrelated live-profile row
-`dsh-setup-goal-continuity` (the documented pre-rebrand id the installer never rewrites), so 4.1
+`dsh-setup-goal-continuity` (the documented pre-rebrand id the installer never rewrites, tracked as
+issue #50), so 4.1
 stays open, while 4.2/4.3 need the owner's native-Windows-toast check and 5.1/5.2 are the integration
 gate. Narrow evidence: 92 tests across the package's 8 files after a rebuild, `pnpm typecheck` clean,
 `gen:check` 889 files across 29 plugins, and Biome clean. The three task reviews started on the
