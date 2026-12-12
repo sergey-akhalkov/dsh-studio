@@ -1,0 +1,94 @@
+import { describe, expect, it } from 'vitest'
+import { EN } from '../src/client/locale.ts'
+import { call, elements, loadClientModules, text } from './client-harness.ts'
+
+/**
+ * The Step preparation surface renders only host-journaled pairs: a measured
+ * duration, a measured zero, an unpaired mark as "Not measured", an interrupted
+ * step, and a legacy step without marks. Reading it performs no request here and
+ * starts nothing.
+ */
+
+const ui = loadClientModules(['overview.tsx'])
+
+/** The shipped copy, not the test's key-echoing translator. */
+const english = (key: string): string => EN[key] ?? key
+
+function phaseRows(node: unknown): Array<Record<string, unknown>> {
+  return elements(node)
+    .filter((element) => element.type === 'tr' && element.props['data-phase'] !== undefined)
+    .map((element) => element.props)
+}
+
+describe('step preparation surface', () => {
+  it('distinguishes a measured duration, a measured zero, and an unpaired mark', () => {
+    const rendered = call(ui, 'StepPreparation', {
+      t: english,
+      steps: [
+        {
+          turn: 4,
+          step: 2,
+          at: 1_700_000_000_000,
+          interrupted: false,
+          phases: [
+            { phase: 'queue-wait', start: 100, end: 100 },
+            { phase: 'recorder', start: 100, end: 420 },
+            { phase: 'intent', start: 421 },
+          ],
+        },
+      ],
+    })
+    const rows = phaseRows(rendered)
+    expect(rows.map((row) => row['data-phase'])).toEqual(['queue-wait', 'recorder', 'intent'])
+    expect(rows.map((row) => row['data-unmeasured'])).toEqual(['false', 'false', 'true'])
+    const body = text(rendered)
+    expect(body).toContain('0 ms')
+    expect(body).toContain('320 ms')
+    expect(body).toContain('Not measured')
+    expect(body).toContain(EN['phases.heading'] ?? '')
+    // Each row documents its own boundary, including the delegation sides.
+    expect(body).toContain(EN['phases.boundary.queue-wait'] ?? '')
+    const boundary = ui.phaseBoundary as (phase: string, t: (key: string) => string) => string
+    expect(boundary('listener:agent/pre-step:before', english)).toContain('agent/pre-step')
+    expect(boundary('unrecorded-phase', english)).toBe(EN['phases.boundary.unknown'])
+  })
+
+  it('marks an interrupted step and a legacy step instead of inventing durations', () => {
+    const interrupted = call(ui, 'StepPreparation', {
+      t: english,
+      steps: [
+        { turn: 1, step: 1, at: 10, interrupted: true, phases: [{ phase: 'recorder', start: 1 }] },
+      ],
+    })
+    const body = text(interrupted)
+    expect(body).toContain(EN['phases.interrupted'] ?? '')
+    expect(body).toContain('Not measured')
+    const legacy = call(ui, 'StepPreparation', {
+      t: english,
+      steps: [{ turn: 1, step: 2, at: 20, interrupted: false, phases: [] }],
+    })
+    expect(text(legacy)).toContain(EN['phases.legacy'] ?? '')
+    // A journal with no phase record is the legacy sample of the whole surface.
+    const empty = call(ui, 'StepPreparation', { t: english, steps: [] })
+    expect(text(empty)).toContain(EN['phases.empty'] ?? '')
+  })
+
+  it('reads pairs without mutating them and keeps the section read-only', () => {
+    const phases = Object.freeze([Object.freeze({ phase: 'queue-wait', start: 5, end: 9 })])
+    const steps = Object.freeze([
+      Object.freeze({ turn: 2, step: 1, at: 40, interrupted: false, phases }),
+    ])
+    const rendered = call(ui, 'StepPreparation', { t: english, steps })
+    expect(text(rendered)).toContain('4 ms')
+    expect(phaseRows(rendered)).toHaveLength(1)
+    // The surface offers no control: a read-only section of the existing view.
+    const interactive = elements(rendered).filter(
+      (element) =>
+        element.type === 'button' ||
+        element.type === 'input' ||
+        element.type === 'form' ||
+        element.type === 'segmented',
+    )
+    expect(interactive).toEqual([])
+  })
+})

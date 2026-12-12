@@ -360,6 +360,122 @@ export async function storedRuns(workspace) {
     }
     return entries.sort((left, right) => left.mtimeMs - right.mtimeMs || left.id.localeCompare(right.id));
 }
+/**
+ * The store revision of one listing: a digest over every run file's identity.
+ * It is only a *change detector*; the verified runs bound to it are what the
+ * host key signs, so a listing alone can never authorize anything.
+ */
+export function listingRevision(entries) {
+    const text = entries.map((entry) => `${entry.id}:${entry.size}:${entry.mtimeMs}`).join('\n');
+    return createHash('sha256').update(text).digest('hex');
+}
+/**
+ * A cheap cross-process change probe for the run store: its own directory's
+ * identity. Every durable write renames a fresh file into the directory, so any
+ * legitimate addition, replacement, or deletion moves this value.
+ */
+export async function runsDirectoryProbe(workspace) {
+    try {
+        const info = await stat(runsDirectory(workspace));
+        return `${info.ino ?? 0}:${info.mtimeMs}`;
+    }
+    catch (error) {
+        return error.code === 'ENOENT' ? 'absent' : 'unreadable';
+    }
+}
+/** Domain separation for the verified-listing snapshot. */
+const SNAPSHOT_DOMAIN = 'workflows/run-snapshot/v1';
+/** One snapshot version; a reader ignores a version it does not understand. */
+const SNAPSHOT_VERSION = 1;
+/** Above this many runs the snapshot is not written; full verification stands. */
+const MAX_SNAPSHOT_RUNS = 4000;
+/** The snapshot file of one workspace; outside the run directory it describes. */
+export function verifiedSnapshotPath(workspace) {
+    return join(workspace, '.dsh', 'workflows', 'runs.verified.json');
+}
+/**
+ * The whole-history verification result another process already obtained at
+ * one revision, or undefined when this process must verify the history itself:
+ * another workspace, another revision, another signing authority, or a record
+ * that does not verify as this key's own.
+ */
+export async function readVerifiedSnapshot(workspace, auth, revision) {
+    let raw;
+    try {
+        raw = await readFile(verifiedSnapshotPath(workspace), 'utf8');
+    }
+    catch {
+        return undefined;
+    }
+    let record;
+    try {
+        const parsed = JSON.parse(raw);
+        if (typeof parsed !== 'object' || parsed === null)
+            return undefined;
+        record = parsed;
+    }
+    catch {
+        return undefined;
+    }
+    const { signature, ...rest } = record;
+    if (rest.v !== SNAPSHOT_VERSION ||
+        typeof rest.authority !== 'string' ||
+        typeof rest.workspaceKey !== 'string' ||
+        typeof rest.revision !== 'string' ||
+        typeof rest.complete !== 'boolean' ||
+        !Array.isArray(rest.runs)) {
+        return undefined;
+    }
+    if (rest.authority !== auth.authority())
+        return undefined;
+    if (!sameWorkspace(String(rest.workspaceKey), workspace))
+        return undefined;
+    if (rest.revision !== revision)
+        return undefined;
+    if (!auth.verify(SNAPSHOT_DOMAIN, rest, signature))
+        return undefined;
+    const runs = rest.runs.filter((value) => {
+        if (typeof value !== 'object' || value === null)
+            return false;
+        const candidate = value;
+        return typeof candidate.id === 'string' && typeof candidate.status === 'string';
+    });
+    if (runs.length !== rest.runs.length)
+        return undefined;
+    return { runs, complete: rest.complete };
+}
+/** Publish one verified listing for the other processes of this workspace. */ export async function writeVerifiedSnapshot(workspace, auth, revision, runs, complete) {
+    if (runs.length > MAX_SNAPSHOT_RUNS)
+        return;
+    const body = {
+        v: SNAPSHOT_VERSION,
+        authority: auth.authority(),
+        workspaceKey: runStoreKey(workspace),
+        revision,
+        complete,
+        runs,
+    };
+    const record = {
+        ...body,
+        signature: auth.sign(SNAPSHOT_DOMAIN, body),
+    };
+    const directory = join(workspace, '.dsh', 'workflows');
+    await mkdir(directory, { recursive: true });
+    const target = verifiedSnapshotPath(workspace);
+    const temporary = `${target}.${String(process.pid)}.${randomBytes(4).toString('hex')}.tmp`;
+    await writeFile(temporary, `${JSON.stringify(record)}\n`, 'utf8');
+    try {
+        await rename(temporary, target);
+    }
+    catch (error) {
+        await unlink(temporary).catch(() => undefined);
+        throw error;
+    }
+}
+/** The one key two spellings of one workspace share. */
+function runStoreKey(value) {
+    return workspaceStoreKey(value);
+}
 /** Every readable run in one workspace, oldest first (display only). */
 export async function listRuns(workspace) {
     const runs = [];
@@ -371,10 +487,20 @@ export async function listRuns(workspace) {
     return runs.sort((left, right) => left.createdAt - right.createdAt || left.id.localeCompare(right.id));
 }
 /** Every run that authenticates against the host key, with its read completeness. */
-export async function listAuthenticatedRunsReporting(workspace, auth) {
+export async function listAuthenticatedRunsReporting(workspace, auth, options = {}) {
+    const entries = await storedRuns(workspace);
+    const revision = listingRevision(entries);
+    // Reuse what another process verified at this exact revision: the snapshot is
+    // signed by the current signing authority, so a forged or foreign one is a
+    // miss and the history is read again.
+    const snapshot = await readVerifiedSnapshot(workspace, auth, revision);
+    if (snapshot?.complete === true) {
+        return { runs: [...snapshot.runs], complete: true };
+    }
+    options.onFullVerification?.();
     const runs = [];
     let complete = true;
-    for (const entry of await storedRuns(workspace)) {
+    for (const entry of entries) {
         const read = await readStoredReporting(workspace, entry.id);
         if (!read.complete)
             complete = false;
@@ -391,10 +517,11 @@ export async function listAuthenticatedRunsReporting(workspace, auth) {
             continue;
         runs.push(parsed.run);
     }
-    return {
-        runs: runs.sort((left, right) => left.createdAt - right.createdAt || left.id.localeCompare(right.id)),
-        complete,
-    };
+    const sorted = runs.sort((left, right) => left.createdAt - right.createdAt || left.id.localeCompare(right.id));
+    if (complete) {
+        await writeVerifiedSnapshot(workspace, auth, revision, sorted, true).catch(() => undefined);
+    }
+    return { runs: sorted, complete };
 }
 /** Every run that authenticates against the host key. */
 export async function listAuthenticatedRuns(workspace, auth) {

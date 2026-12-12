@@ -1,4 +1,5 @@
 import type { ToolExecutionResult } from '@deepseek-ai/dsh-tools';
+import type { PhaseSpan } from './phases.js';
 /**
  * Bounded per-session event journal: one JSONL line per observed process
  * event, an index of the session log rather than a copy of it. Everything here
@@ -41,6 +42,8 @@ export interface JournalRecord {
     readonly at: number;
     readonly session: string;
     readonly turn?: number;
+    /** The turn's step number the record belongs to, when one does. */
+    readonly step?: number;
     readonly kind: string;
     readonly subject: string;
     readonly callId?: string;
@@ -49,12 +52,16 @@ export interface JournalRecord {
     readonly bytes: number;
     readonly truncated: boolean;
     readonly triggers?: readonly TriggerEvaluationRecord[];
+    /** Paired phase marks of one step; never prompt text. */
+    readonly phases?: readonly PhaseSpan[];
 }
 /** The fields a producer supplies; the journal stamps the rest. */
 export interface JournalInput {
     readonly at: number;
     readonly session: string;
     readonly turn?: number;
+    /** The turn's step number the record belongs to, when one does. */
+    readonly step?: number;
     readonly kind: string;
     readonly subject: string;
     readonly callId?: string;
@@ -63,6 +70,7 @@ export interface JournalInput {
     readonly bytes: number;
     readonly truncated: boolean;
     readonly triggers?: readonly TriggerEvaluationRecord[];
+    readonly phases?: readonly PhaseSpan[];
 }
 export type AppendResult = {
     readonly ok: true;

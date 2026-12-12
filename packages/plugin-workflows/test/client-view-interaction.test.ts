@@ -414,6 +414,7 @@ const HISTORY = {
 
 /** The initial read of the overview's own endpoints. */
 function overviewResponse(url: string): Response | undefined {
+  if (url.includes('/api/workflows/phases')) return json({ session: 'session-1', steps: [] })
   if (url.includes('/api/workflows/definitions')) {
     return url.includes('id=')
       ? json({ definition: DEFINITION, revision: null, source: 'shipped' })

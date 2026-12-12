@@ -4533,10 +4533,10 @@ describe('turn-close lane dispatch', () => {
     const pausedGate = new Promise<void>((resolve) => {
       paused = resolve
     })
-    // The close's own record reads both seeded runs twice before the
-    // not-applicable completion: once to seed trigger identities and once for
-    // the stable snapshot. The fifth store read is the completion's
-    // authenticated re-read inside the run lock.
+    // The close's own record reads both seeded runs once to seed trigger
+    // identities; the stable snapshot then reuses that verified revision, so the
+    // third store read is the completion's authenticated re-read inside the run
+    // lock.
     let storeReads = 0
     let pausedPath: string | undefined
     runStoreFaults.pauseNextRead = readGate
@@ -4544,7 +4544,7 @@ describe('turn-close lane dispatch', () => {
     runStoreFaults.pauseReadFor = (path) => {
       if (!path.includes('/.dsh/workflows/runs/') || !path.endsWith('.json')) return false
       storeReads += 1
-      if (storeReads !== 5) return false
+      if (storeReads !== 3) return false
       pausedPath = path
       return true
     }
@@ -4555,7 +4555,7 @@ describe('turn-close lane dispatch', () => {
       signal: controller.signal,
     })
     await pausedGate
-    expect(storeReads).toBe(5)
+    expect(storeReads).toBe(3)
     expect(pausedPath).toContain('/.dsh/workflows/runs/')
     expect([retro.id, verify.id].some((id) => pausedPath?.endsWith(`/${id}.json`))).toBe(true)
     // The stop lands after the completion read was issued but before it settles.

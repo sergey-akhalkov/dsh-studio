@@ -148,6 +148,7 @@ import {
   taskReviewCompletion,
   withVerifySettings,
 } from './parity.js'
+import { listenerAfterPhase, listenerBeforePhase, PhaseTrace } from './phases.js'
 import { registerActiveRunsContext } from './prompt.js'
 import { issueCompletionReceipt, listReceipts } from './receipts.js'
 import { definitionsRegistry, type WorkflowsDefinitionsService } from './registry.js'
@@ -264,6 +265,7 @@ import {
   reviewContextWithinBound,
   runFailure,
   runStoreRevision,
+  runsDirectoryProbe,
   setRunStatus,
   settleStep,
   storedRuns,
@@ -3427,25 +3429,34 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
   /**
    * The last authenticated snapshot per workspace. Every event used to re-read
    * and verify the whole run history under the admission lock; the snapshot is
-   * exact until the store revision moves.
-   * shortcut: a write by another process is invisible until this one writes.
+   * exact until the store revision moves. The directory probe is the cheap
+   * cross-process signal: a write by another process renames a file into the
+   * store, so it moves even though this process's counter did not.
    */
   const stableSnapshots = new Map<
     string,
-    { readonly revision: number; readonly value: Awaited<ReturnType<typeof stableRuns>> }
+    {
+      readonly revision: number
+      readonly probe: string
+      readonly value: Awaited<ReturnType<typeof stableRuns>>
+    }
   >()
   const stableRunsCached = async (
     workspace: string,
     auth: HostAuth,
   ): Promise<Awaited<ReturnType<typeof stableRuns>>> => {
-    const revision = runStoreRevision(workspace)
     const key = workspaceStoreKey(workspace)
+    const probe = await runsDirectoryProbe(workspace)
     const cached = stableSnapshots.get(key)
-    if (cached !== undefined && cached.revision === revision) return cached.value
+    if (cached !== undefined && cached.revision === runStoreRevision(workspace)) {
+      if (cached.probe === probe) return cached.value
+      stableSnapshots.delete(key)
+    }
+    const revision = runStoreRevision(workspace)
     const value = await stableRuns(workspace, auth)
     // A store write during the read makes this pairing stale: never memoize it.
     if (value.stable && runStoreRevision(workspace) === revision) {
-      stableSnapshots.set(key, { revision, value })
+      stableSnapshots.set(key, { revision, probe: await runsDirectoryProbe(workspace), value })
     }
     return value
   }
@@ -3575,8 +3586,12 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
     // A watcher event must never persist a partial map over the rows a restart
     // had already saved for other changes.
     await ensureDueLoaded(workspace)
+    const trace = phaseTrace(input.session)
+    const seed = (): Promise<void> => seedTriggerIdentities(workspace, input.session)
     try {
-      await seedTriggerIdentities(workspace, input.session)
+      // The seed runs whether or not a step trace is open; only its timing is
+      // conditional, so a missing trace can never skip restoring identities.
+      await (trace === undefined ? seed() : trace.measure('history-seeding', seed))
     } catch {
       // A later event retries the seed; evaluation still proceeds.
     }
@@ -3594,7 +3609,18 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
         // A run start is suppressed and journaled if the key cannot load.
       }
     }
-    const releaseAdmission = await acquireAdmission(workspace)
+    trace?.begin('shared-wait')
+    const releaseAdmission = await acquireAdmission(workspace, {
+      session: input.session,
+      ...(input.turn === undefined ? {} : { turn: input.turn }),
+    })
+    trace?.end('shared-wait')
+    // A stop that lands while this event waits for shared access starts nothing.
+    if (stopped()) {
+      releaseAdmission()
+      return
+    }
+    trace?.begin('shared-hold')
     try {
       // The run history is read only when a trigger actually starts or resumes a
       // run: reading every stored run before each step dominated the step start.
@@ -4429,6 +4455,7 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
       })
       watchChanges(workspace)
     } finally {
+      trace?.end('shared-hold')
       releaseAdmission()
     }
   }
@@ -4449,6 +4476,114 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
   /** A turn's cancellation state, looked up by the turn that owns the start. */
   const turnCancelled = (sessionId: string, turn: number | undefined): boolean =>
     turn !== undefined && stoppedTurnKeys.has(`${sessionId}\u0000${turn}`)
+
+  /**
+   * Callers parked in a pre-step wait, by stop key. A stop releases them at once
+   * so a queued turn leaves while its predecessor keeps the queue, instead of
+   * waiting for that predecessor to finish.
+   */
+  const stopWaiters = new Map<string, Set<() => void>>()
+
+  /** Mark one turn stopped and wake every wait that turn still holds. */
+  const markStopped = (stopKey: string): void => {
+    stoppedTurnKeys.add(stopKey)
+    const waiters = stopWaiters.get(stopKey)
+    if (waiters === undefined) return
+    stopWaiters.delete(stopKey)
+    for (const release of [...waiters]) release()
+  }
+
+  /**
+   * A wait a stop can end early. `woken` settles on the turn's stop key or the
+   * caller's own signal, whichever comes first; `done` unregisters it.
+   */
+  const parkStop = (
+    session: string,
+    turn: number | undefined,
+    signal?: AbortSignal,
+  ): { readonly woken: Promise<void>; done(): void } => {
+    let release!: () => void
+    const woken = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    const stopKey = turn === undefined ? undefined : `${session}\u0000${turn}`
+    const cleared = (): void => {
+      if (stopKey === undefined) return
+      stopWaiters.get(stopKey)?.delete(release)
+    }
+    if (signal?.aborted === true) release()
+    else signal?.addEventListener('abort', release, { once: true })
+    if (stopKey !== undefined) {
+      const waiters = stopWaiters.get(stopKey) ?? new Set<() => void>()
+      waiters.add(release)
+      stopWaiters.set(stopKey, waiters)
+    }
+    return {
+      woken,
+      done: () => {
+        cleared()
+        signal?.removeEventListener('abort', release)
+      },
+    }
+  }
+
+  /**
+   * The step whose phase trace is still open, per session. A step's trace stays
+   * open past its own pre-step listener so the tool listeners it spans record
+   * their own pairs into the same trace.
+   */
+  const stepTraces = new Map<
+    string,
+    { readonly turn: number; readonly step: number; readonly trace: PhaseTrace }
+  >()
+  /** The open trace of one session, if a step is being measured there. */
+  const phaseTrace = (session: string): PhaseTrace | undefined => stepTraces.get(session)?.trace
+  /** Start measuring one step; the trace reads the journal's own clock. */
+  const beginStepPhases = (session: string, turn: number, step: number): PhaseTrace => {
+    const trace = new PhaseTrace(() => journal.time())
+    stepTraces.set(session, { turn, step, trace })
+    return trace
+  }
+  /**
+   * Journal one step's paired marks and close its trace. An unfinished pair is
+   * journaled with its start only, so an interrupted step stays distinguishable
+   * from a measured zero.
+   */
+  const flushStepPhases = async (workspace: string, session: string): Promise<void> => {
+    const open = stepTraces.get(session)
+    if (open === undefined) return
+    stepTraces.delete(session)
+    const { spans, dropped } = open.trace.snapshot()
+    if (spans.length === 0) return
+    const interrupted = open.trace.unfinished()
+    const summary = `step ${String(open.step)} ${interrupted ? 'interrupted' : 'measured'}`
+    const { record: bounded } = journal.record({
+      at: journal.time(),
+      session,
+      turn: open.turn,
+      step: open.step,
+      kind: 'agent/step-phases',
+      subject: interrupted ? 'interrupted' : 'complete',
+      summary,
+      bytes: Buffer.byteLength(summary, 'utf8'),
+      truncated: dropped,
+      phases: spans,
+    })
+    // Queued behind the session's own records so a surviving event of the step
+    // is never overtaken by its timing record.
+    const previous = recordQueues.get(session) ?? Promise.resolve()
+    const write = previous
+      .then(async () => {
+        const result = await journal.append(workspace, bounded)
+        if (result.ok) return
+        healthFor(workspace).setJournalWritable(false)
+        healthFor(workspace).recordError(result.error)
+      })
+      .catch(() => undefined)
+    recordQueues.set(session, write)
+    await write
+  }
+
   const record = (
     workspace: string,
     input: JournalInput,
@@ -4457,12 +4592,20 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
     deferReviewDispatch = false,
   ): Promise<void> => {
     batchClaims.begin(workspace, event.batch)
+    // Observed to queued: the wait behind earlier events of the same session.
+    const trace = phaseTrace(input.session)
+    trace?.begin('queue-wait')
     const previous = recordQueues.get(input.session) ?? Promise.resolve()
-    const next = previous
+    const stop = cancelled === undefined ? undefined : parkStop(input.session, input.turn)
+    const next = (
+      stop === undefined ? previous : Promise.race([previous, stop.woken]).then(() => undefined)
+    )
       // A stopped turn starts no review: the queued evaluation re-checks the
       // caller's signal before it can create a run. A deferred review dispatch
       // still journals and reconciles due work; only the review start waits.
       .then(async () => {
+        stop?.done()
+        trace?.end('queue-wait')
         if (cancelled?.() === true) return
         await recordNow(workspace, input, event, cancelled, deferReviewDispatch)
       })
@@ -4575,6 +4718,20 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
   listen(() =>
     ctx.on('agent/pre-step', async (payload, next) => {
       let workspace: string | undefined
+      let trace: PhaseTrace | undefined
+      /**
+       * Delegate with the listener's own work paired on each side of `next()`.
+       * Every exit path uses this, so a stop can never leave a start mark open.
+       */
+      const delegate = async (): ReturnType<typeof next> => {
+        trace?.end(listenerBeforePhase('agent/pre-step'))
+        trace?.begin(listenerAfterPhase('agent/pre-step'))
+        try {
+          return await next()
+        } finally {
+          trace?.end(listenerAfterPhase('agent/pre-step'))
+        }
+      }
       try {
         const session = payload.agent.session
         workspace = workspaceFor(services, session)
@@ -4585,15 +4742,19 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
         const preStepSignal = payload.signal
         if (preStepSignal !== undefined && !watchedTurnSignals.has(preStepSignal)) {
           watchedTurnSignals.add(preStepSignal)
-          if (preStepSignal.aborted) stoppedTurnKeys.add(stopKey)
+          if (preStepSignal.aborted) markStopped(stopKey)
           else
-            preStepSignal.addEventListener('abort', () => stoppedTurnKeys.add(stopKey), {
+            preStepSignal.addEventListener('abort', () => markStopped(stopKey), {
               once: true,
             })
         }
         if (workspace !== undefined) {
           const activeWorkspace = workspace
           const sessionId = String(session.id)
+          // Close the previous step's pairs before this one starts measuring.
+          await flushStepPhases(activeWorkspace, sessionId)
+          trace = beginStepPhases(sessionId, payload.turn, payload.step)
+          trace.begin(listenerBeforePhase('agent/pre-step'))
           const previousTurn = turns.get(sessionId)
           turns.set(sessionId, payload.turn)
           recoveredTurns.delete(sessionId)
@@ -4608,7 +4769,17 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
             implementationBaseline.get(sessionId)?.turn !== payload.turn
           ) {
             if (origin === 'root') {
-              const fingerprint = await implementationFingerprint(activeWorkspace, defaultGit)
+              let fingerprint: string | undefined
+              try {
+                // The turn's own stop cancels the repository walk instead of
+                // holding the step open for it.
+                fingerprint = await trace.measure('fingerprint', () =>
+                  implementationFingerprint(activeWorkspace, defaultGit, payload.signal),
+                )
+              } catch (error) {
+                if (payload.signal?.aborted === true) return delegate()
+                throw error
+              }
               implementationBaseline.set(sessionId, {
                 turn: payload.turn,
                 ...(fingerprint === undefined ? {} : { fingerprint }),
@@ -4618,23 +4789,26 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
             }
           }
           const summary = `step ${String(payload.step)}`
-          await record(
-            workspace,
-            {
-              at: journal.time(),
-              session: String(session.id),
-              turn: payload.turn,
-              kind: 'agent/pre-step',
-              subject: origin,
-              summary,
-              bytes: Buffer.byteLength(summary, 'utf8'),
-              truncated: false,
-            },
-            { kind: 'agent.turn-start', subject: origin },
+          await trace.measure('recorder', () =>
+            record(
+              activeWorkspace,
+              {
+                at: journal.time(),
+                session: String(session.id),
+                turn: payload.turn,
+                kind: 'agent/pre-step',
+                subject: origin,
+                summary,
+                bytes: Buffer.byteLength(summary, 'utf8'),
+                truncated: false,
+              },
+              { kind: 'agent.turn-start', subject: origin },
+            ),
           )
           const text = lastUserText(payload.messages as readonly unknown[])
           if (text !== undefined && intentTurns.get(sessionId) !== payload.turn) {
             intentTurns.set(sessionId, payload.turn)
+            trace.begin('intent')
             const classification = classifyIntent(text)
             const definitions = await definitionsFor(activeWorkspace)
             const intentDefinitions = definitions.filter(
@@ -4642,7 +4816,15 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
             )
             if (classification !== undefined && intentDefinitions.length > 0) {
               await recoverIfNeeded(activeWorkspace)
-              const releaseIntentAdmission = await acquireAdmission(activeWorkspace)
+              const intentAborted = (): boolean => payload.signal?.aborted === true
+              trace?.begin('shared-wait')
+              const releaseIntentAdmission = await acquireAdmission(activeWorkspace, {
+                session: sessionId,
+                turn: payload.turn,
+                ...(payload.signal === undefined ? {} : { signal: payload.signal }),
+              })
+              trace?.end('shared-wait')
+              trace?.begin('shared-hold')
               try {
                 const intentAuth = storedAuth
                 const intentRuns =
@@ -4683,6 +4865,10 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
                     }
                     reserveStart(activeWorkspace)
                     try {
+                      // The stop wins over starting a workflow intent run.
+                      if (intentAborted()) {
+                        return { ok: false, reason: 'the turn was stopped; no run was started' }
+                      }
                       const key = intentDedupeKey(definition, classification, {
                         session: sessionId,
                         turn: payload.turn,
@@ -4723,7 +4909,23 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
                             )
                           : run,
                         auth,
+                        { cancelled: intentAborted },
                       )
+                      if (intentAborted()) {
+                        // The stop landed during the write: the unresumed run is
+                        // left interrupted rather than announced as started.
+                        writeRunSync(
+                          activeWorkspace,
+                          setRunStatus(
+                            run,
+                            'interrupted',
+                            journal.time(),
+                            'the turn was stopped before the run started',
+                          ),
+                          auth,
+                        )
+                        return { ok: false, reason: 'the turn was stopped; no run was started' }
+                      }
                       _lifecycleEpoch += 1
                       intentStarted += 1
                       return { ok: true, runId: run.id }
@@ -4752,9 +4954,11 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
                   })),
                 )
               } finally {
+                trace?.end('shared-hold')
                 releaseIntentAdmission()
               }
             }
+            trace.end('intent')
           }
           // The first retained task tick evaluates the owned lane gate before the
           // close: the close stays the backstop, and this non-blocking steer
@@ -4771,11 +4975,11 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
             if (metrics !== undefined && metrics.turn === payload.turn && metrics.ticked.size > 0) {
               const signal = payload.signal
               // A stopped turn does no git work and sends nothing.
-              if (signal.aborted) return next()
+              if (signal.aborted) return delegate()
               // A tick outside an active change is not the trigger and must not
               // consume the turn's one evaluation.
               const active = await activeChangeNames(activeWorkspace)
-              if (signal.aborted) return next()
+              if (signal.aborted) return delegate()
               const tickedChanges = [...metrics.ticked.keys()].filter((change) =>
                 active.has(change),
               )
@@ -4795,10 +4999,10 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
                       : await implementationFingerprint(activeWorkspace, defaultGit, signal)
                 } catch (error) {
                   // A user stop cancels the fingerprint instead of failing the step.
-                  if (signal.aborted) return next()
+                  if (signal.aborted) return delegate()
                   throw error
                 }
-                if (signal.aborted) return next()
+                if (signal.aborted) return delegate()
                 const implementationChanged =
                   currentFingerprint !== undefined && currentFingerprint !== baselineFingerprint
                 const codeChanged =
@@ -4812,7 +5016,7 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
                 for (const change of tickedChanges) changes.add(change)
                 const texts: string[] = []
                 for (const change of [...changes].sort()) {
-                  if (signal.aborted) return next()
+                  if (signal.aborted) return delegate()
                   const text = await ownedLaneRefusal(
                     activeWorkspace,
                     sessionId,
@@ -4858,10 +5062,13 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
           )
         }
       } catch (error) {
+        // A phase cut off by a throw is measured work, not an unfinished step:
+        // close the pairs the failure left open before the flush reads them.
+        for (const phase of ['intent', 'shared-wait', 'shared-hold']) trace?.end(phase)
         // An observer never fails a step, but its failure stays visible.
         publishListenerError(workspace, error)
       }
-      return next()
+      return delegate()
     }),
   )
 
@@ -4873,6 +5080,9 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
         workspace = workspaceFor(services, session)
         if (workspace === undefined) return
         turns.set(String(session.id), payload.turn)
+        // The turn's last step closes here; a stop leaves its open pair started
+        // so the surface reports it as unfinished rather than measured.
+        await flushStepPhases(workspace, String(session.id))
         const summary = `turn ${String(payload.turn)} stop attempt`
         if (payload.signal?.aborted === true) return
         void record(
@@ -5668,7 +5878,16 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
     liveSlotCount(runs) + (reservedStarts.get(workspace) ?? 0) >= maxRuns
   /** Serialize capacity read, admission, and persistence across sessions. */
   const admissionTails = new Map<string, Promise<void>>()
-  const acquireAdmission = async (workspace: string): Promise<() => void> => {
+  /**
+   * Enter the workspace's shared access. With a turn named, the wait ends at
+   * once when that turn stops: the reservation is released immediately so the
+   * successor proceeds, and the caller sees its own cancellation and starts
+   * nothing. The returned release is always safe to call, including twice.
+   */
+  const acquireAdmission = async (
+    workspace: string,
+    stop?: { readonly session: string; readonly turn?: number; readonly signal?: AbortSignal },
+  ): Promise<() => void> => {
     const previous = admissionTails.get(workspace) ?? Promise.resolve()
     let release!: () => void
     const hold = new Promise<void>((resolve) => {
@@ -5678,7 +5897,26 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
       workspace,
       previous.then(() => hold),
     )
-    await previous
+    if (
+      stop !== undefined &&
+      (turnCancelled(stop.session, stop.turn) || stop.signal?.aborted === true)
+    ) {
+      // The turn already stopped: never park behind work that may still be slow.
+      release()
+      return release
+    }
+    const parked = stop === undefined ? undefined : parkStop(stop.session, stop.turn, stop.signal)
+    if (parked === undefined) {
+      await previous
+      return release
+    }
+    await Promise.race([previous, parked.woken])
+    parked.done()
+    if (turnCancelled(stop?.session ?? '', stop?.turn) || stop?.signal?.aborted === true) {
+      // Leave the wait now; the successor's hold is not blocked by this one.
+      release()
+      return release
+    }
     return release
   }
   /** Dedupe keys whose triggering call has not finished starting its run yet. */
@@ -8251,6 +8489,10 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
   const REVIEW_START_DEFERRED_REASON =
     'the originating turn has no live cancellation state; the review stays due for the next owner event'
 
+  /** The refusal a tool admission reports once its turn stopped while preparing. */
+  const STOPPED_ADMISSION_REASON =
+    'workflows: the turn was stopped before its workflow admission, so no run was started for this call and the call was not run'
+
   /**
    * The resume-aware review start shared by the model tool, the close, the
    * tasks.md watcher, and the pre-execute command path. It resumes a resumable
@@ -9254,27 +9496,86 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
         // and a matching command with a new trigger identity would create a
         // second run that the restart cleanup then supersedes.
         await recoverIfNeeded(workspace)
-        await seedTriggerIdentities(workspace, sessionId).catch(() => undefined)
-        const releaseAdmission = await acquireAdmission(workspace)
+        const trace = phaseTrace(sessionId)
+        const seed = (): Promise<void> => seedTriggerIdentities(workspace, sessionId).catch(() => undefined)
+        await (trace === undefined ? seed() : trace.measure('history-seeding', seed))
+        const observed: DefinitionEvent = {
+          kind: 'tool.pre-execute',
+          subject: exec.name,
+          tool: exec.name,
+          workspace,
+          session: sessionId,
+          ...(exec.callId === undefined ? {} : { callId: String(exec.callId) }),
+          ...(entryTurn === undefined ? {} : { turn: entryTurn }),
+          ...(command === undefined ? {} : { command }),
+        }
+        // Prepare outside the shared hold: only an event that can start or resume
+        // work needs the verified history, and that read happens before admission
+        // so a slow one never blocks an independent admission. The in-process
+        // snapshot keeps the common case free; its probe re-checks the store.
+        const prepareHistory = async (): Promise<WorkflowRun[]> =>
+          auth === undefined ? [] : [...(await stableRunsCached(workspace, auth)).runs]
+        let preparedRuns: WorkflowRun[] | undefined
+        let preparedRevision = runStoreRevision(workspace)
+        const couldAct = definitions.some(
+          (definition) =>
+            evaluateDefinitionTrigger(definition, observed, { isDuplicate: () => false }).matched,
+        )
+        if (couldAct) {
+          preparedRuns =
+            trace === undefined
+              ? await prepareHistory()
+              : await trace.measure('history-verification', prepareHistory)
+          preparedRevision = runStoreRevision(workspace)
+        }
+        if (cancelled()) {
+          // The turn stopped during preparation: no run is started for it, and
+          // the gate stays closed so the stopped call runs no guarded work.
+          return { kind: 'deny', reason: STOPPED_ADMISSION_REASON }
+        }
+        trace?.begin('shared-wait')
+        let releaseAdmission = await acquireAdmission(workspace, {
+          session: sessionId,
+          ...(entryTurn === undefined ? {} : { turn: entryTurn }),
+          ...(exec.signal === undefined ? {} : { signal: exec.signal }),
+        })
+        trace?.end('shared-wait')
+        // A prepared listing authorizes a reservation only at the revision it was
+        // read at: when another admission wrote meanwhile, release access and
+        // refresh outside the hold before checking coverage again.
+        for (let attempt = 0; attempt < 2 && couldAct && preparedRuns !== undefined; attempt += 1) {
+          if (runStoreRevision(workspace) === preparedRevision) break
+          releaseAdmission()
+          preparedRuns = await prepareHistory()
+          preparedRevision = runStoreRevision(workspace)
+          trace?.begin('shared-wait')
+          releaseAdmission = await acquireAdmission(workspace, {
+            session: sessionId,
+            ...(entryTurn === undefined ? {} : { turn: entryTurn }),
+            ...(exec.signal === undefined ? {} : { signal: exec.signal }),
+          })
+          trace?.end('shared-wait')
+        }
+        if (couldAct && preparedRuns !== undefined && runStoreRevision(workspace) !== preparedRevision) {
+          // The store keeps moving: verify under the hold rather than reserve
+          // from a listing another writer already superseded.
+          preparedRuns = undefined
+        }
+        if (cancelled()) {
+          releaseAdmission()
+          return { kind: 'deny', reason: STOPPED_ADMISSION_REASON }
+        }
+        trace?.begin('shared-hold')
         try {
           // The full run history is read only when a definition can actually act:
           // most tool admissions never touch it.
-          let knownRunsCache: Awaited<ReturnType<typeof listAuthenticatedRuns>> | undefined
+          let knownRunsCache: Awaited<ReturnType<typeof listAuthenticatedRuns>> | undefined =
+            preparedRuns
           const knownRuns = async (): Promise<Awaited<ReturnType<typeof listAuthenticatedRuns>>> =>
             (knownRunsCache ??=
               auth === undefined ? [] : await listAuthenticatedRuns(workspace, auth))
           const sessionSeen = seen.get(sessionId) ?? new Map<string, number>()
           seen.set(sessionId, sessionSeen)
-          const observed: DefinitionEvent = {
-            kind: 'tool.pre-execute',
-            subject: exec.name,
-            tool: exec.name,
-            workspace,
-            session: sessionId,
-            ...(exec.callId === undefined ? {} : { callId: String(exec.callId) }),
-            ...(entryTurn === undefined ? {} : { turn: entryTurn }),
-            ...(command === undefined ? {} : { command }),
-          }
           const currentMetrics = turnMetrics.get(sessionId)
           const triggerRows: TriggerEvaluationRecord[] = []
           let startedThisEvent = 0
@@ -9397,6 +9698,7 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
                         entry,
                         { name },
                         dedupeKey,
+                        cancelled,
                       )
                       startedThisEvent += 1
                       return { runId: run.id }
@@ -9599,6 +9901,7 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
             return { kind: 'deny', reason: capacityReason }
           }
         } finally {
+          trace?.end('shared-hold')
           releaseAdmission()
         }
         if (command !== undefined) {
@@ -10079,11 +10382,11 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
         // keeps the pre-existing behavior.
         const stopSignal: AbortSignal | undefined = payload.signal
         const stopKey = `${String(payload.agent.session.id)}\u0000${String(payload.turn)}`
-        const markStopped = (): void => {
-          stoppedTurnKeys.add(stopKey)
+        const markTurnStopped = (): void => {
+          markStopped(stopKey)
         }
-        if (stopSignal?.aborted === true) markStopped()
-        else stopSignal?.addEventListener('abort', markStopped, { once: true })
+        if (stopSignal?.aborted === true) markTurnStopped()
+        else stopSignal?.addEventListener('abort', markTurnStopped, { once: true })
         // A function, not a narrowed property read: an abort can land during any
         // await of this listener.
         const stopped = (): boolean => stopSignal?.aborted === true

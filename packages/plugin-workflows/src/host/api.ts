@@ -5,6 +5,7 @@ import { MAX_REVIEW_RECORD_BYTES } from './evidence.js'
 import { isInside } from './fs-change.js'
 import type { WorkflowHealth } from './health.js'
 import type { Journal, TriggerEvaluationRecord } from './journal.js'
+import type { PhaseSpan } from './phases.js'
 import { type RunView, sessionRuns } from './projection.js'
 import type { WorkflowReceipt } from './receipts.js'
 import { redactPayload, redactValue } from './redact.js'
@@ -38,10 +39,14 @@ export const RECEIPTS_ROUTE = '/api/workflows/receipts'
 export const LIVE_REVIEWS_ROUTE = '/api/workflows/reviews/live'
 /** POST a live run id to stop that review; the workspace's run is fenced. */
 export const REVIEW_CANCEL_ROUTE = '/api/workflows/reviews/cancel'
+/** The newest measured pre-step durations of one session; read-only. */
+export const PHASES_ROUTE = '/api/workflows/phases'
 
 /** Default and maximum page sizes. */
 export const DEFAULT_LIMIT = 50
 export const MAX_LIMIT = 200
+/** How many measured steps one phases response returns. */
+export const MAX_PHASE_STEPS = 5
 /** Most session ids one live-reviews request may name. */
 export const MAX_LIVE_SESSIONS = 100
 /** Every method the carrier must dispatch so a non-GET reaches the 405 guard. */
@@ -132,6 +137,45 @@ function parsePaging(url: URL): { cursor: number; limit: number } | { response: 
 type Resolved =
   | { readonly workspace: string; readonly session: string }
   | { readonly response: Response }
+
+/** One measured step as the phases route serves it: pairs only, never prompt text. */
+export interface PhaseStepEntry {
+  readonly turn?: number
+  readonly step?: number
+  readonly at: number
+  readonly interrupted: boolean
+  readonly phases: readonly PhaseSpan[]
+}
+
+/**
+ * The newest measured steps of one session. The journal is the only source, so
+ * the read starts no work and creates no second timing log; a record without
+ * pairs is a legacy or interrupted sample the surface renders as unmeasured.
+ */
+async function measuredSteps(
+  services: WorkflowApiServices,
+  workspace: string,
+  session: string,
+): Promise<PhaseStepEntry[]> {
+  const steps: PhaseStepEntry[] = []
+  let cursor = 0
+  for (;;) {
+    const page = await services.journal.read(workspace, session, cursor, MAX_LIMIT)
+    for (const record of page.records) {
+      if (record.kind !== 'agent/step-phases' || record.phases === undefined) continue
+      steps.push({
+        ...(record.turn === undefined ? {} : { turn: record.turn }),
+        ...(record.step === undefined ? {} : { step: record.step }),
+        at: record.at,
+        interrupted: record.subject === 'interrupted',
+        phases: record.phases,
+      })
+    }
+    if (page.next === undefined) break
+    cursor = Number(page.next)
+  }
+  return steps.slice(-MAX_PHASE_STEPS).reverse()
+}
 
 function resolveSession(services: WorkflowApiServices, request: Request): Resolved {
   const session = new URL(request.url).searchParams.get('session')
@@ -578,6 +622,12 @@ export function createWorkflowRoutes(services: WorkflowApiServices): FetchRoute[
           issuedAt: receipt.issuedAt,
         })),
       })
+    }),
+    route(PHASES_ROUTE, async (request) => {
+      const resolved = resolveSession(services, request)
+      if ('response' in resolved) return resolved.response
+      const steps = await measuredSteps(services, resolved.workspace, resolved.session)
+      return json(200, { session: resolved.session, steps })
     }),
     route(HEALTH_ROUTE, async (request) => {
       const resolved = resolveSession(services, request)

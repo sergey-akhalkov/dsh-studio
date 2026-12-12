@@ -15,6 +15,7 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { apply } from '../src/host/index.ts'
 import { eventsDirectory, Journal } from '../src/host/journal.ts'
+import { PhaseTrace } from '../src/host/phases.ts'
 import { definitionsRegistry } from '../src/host/registry.ts'
 import { openspecWorkflowAssets } from './intake-definition.ts'
 
@@ -288,16 +289,20 @@ describe('workflow event recorder', { timeout: 300_000 }, () => {
       stopReason: 'completed',
     })
 
-    await waitFor(
-      async () => (await journal.read(workspace, 'session-1', 0, 50)).records.length === 5,
+    await waitFor(async () =>
+      (await journal.read(workspace, 'session-1', 0, 50)).records.some(
+        (record) => record.kind === 'subagent/end',
+      ),
     )
     const { records } = await journal.read(workspace, 'session-1', 0, 50)
     expect(records.map((record) => record.kind)).toEqual([
       'agent/pre-step',
       'tools/result',
-      'agent/turn-stopping',
+      'agent/step-phases',
       'subagent/start',
       'subagent/end',
+      // A stop attempt is recorded without blocking the turn's close.
+      'agent/turn-stopping',
     ])
     for (const record of records) {
       expect(record.v).toBe(1)
@@ -315,6 +320,7 @@ describe('workflow event recorder', { timeout: 300_000 }, () => {
     expect(records[1]?.ok).toBe(true)
     expect(records[1]?.turn).toBe(2)
     expect(records[1]?.triggers).toHaveLength(13)
+    expect(records[2]?.step).toBe(3)
     expect(records[3]?.subject).toBe('child-9')
     expect(records[3]?.turn).toBe(2)
     expect(records[4]?.subject).toBe('child-9')
@@ -350,17 +356,22 @@ describe('workflow event recorder', { timeout: 300_000 }, () => {
     await step(host, host.agent, 1, 2)
 
     await waitFor(
-      async () => (await journal.read(workspace, 'session-1', 0, 50)).records.length === 3,
+      async () =>
+        (await journal.read(workspace, 'session-1', 0, 50)).records.filter(
+          (record) => record.kind === 'agent/pre-step',
+        ).length === 2,
     )
     const { records } = await journal.read(workspace, 'session-1', 0, 50)
     expect(records.map((record) => record.kind)).toEqual([
       'agent/pre-step',
-      'agent/turn-stopping',
+      'agent/step-phases',
       'agent/pre-step',
+      'agent/turn-stopping',
     ])
     expect(records[0]?.turn).toBe(1)
+    expect(records[1]?.step).toBe(1)
     expect(records[2]?.turn).toBe(1)
-    expect(records[1]?.summary).toContain('stop attempt')
+    expect(records[3]?.summary).toContain('stop attempt')
     expect(records.some((record) => record.kind.includes('turn/end'))).toBe(false)
     // The recorder never steered; only the fake gate did.
     expect(host.steers).toHaveLength(1)
@@ -1206,5 +1217,91 @@ describe('workflow event recorder', { timeout: 300_000 }, () => {
       )
     })
     expect((await readHealth())?.journalWritable).toBe(false)
+  })
+})
+
+describe('step phase timing', { timeout: 300_000 }, () => {
+  it('journals paired marks that separate queue wait, seeding, shared access, intent, and the delegation sides', async () => {
+    const workspace = await tempWorkspace()
+    const host = createHost(workspace)
+    apply(host.ctx as never)
+    const journal = new Journal()
+    const messages = [{ role: 'user', content: 'please create a new change for the bench' }]
+
+    const emitStep = async (number: number, text: readonly unknown[]): Promise<unknown> =>
+      host.emit(
+        'agent/pre-step',
+        {
+          agent: host.agent,
+          turn: 1,
+          step: number,
+          messages: text,
+          signal: new AbortController().signal,
+          modelSelection: { provider: 'p', model: 'm' },
+        },
+        async () => ({ kind: 'continue' }),
+      )
+
+    await emitStep(1, messages)
+    // The next step closes the previous one's pairing and journals it.
+    await emitStep(2, [])
+    host.emit('agent/turn-stopping', {
+      agent: host.agent,
+      turn: 1,
+      signal: new AbortController().signal,
+    })
+
+    const phaseRecords = async (): Promise<Array<Record<string, unknown>>> =>
+      (await journal.read(workspace, 'session-1', 0, 50)).records.filter(
+        (record) => record.kind === 'agent/step-phases',
+      ) as unknown as Array<Record<string, unknown>>
+    await waitFor(async () => (await phaseRecords()).length === 2)
+    const [first, second] = await phaseRecords()
+    expect(first?.step).toBe(1)
+    expect(first?.turn).toBe(1)
+    expect(first?.subject).toBe('complete')
+    const spans = (first?.phases ?? []) as Array<{ phase: string; start: number; end?: number }>
+    const names = spans.map((span) => span.phase)
+    for (const phase of [
+      'queue-wait',
+      'history-seeding',
+      'shared-wait',
+      'shared-hold',
+      'intent',
+      'fingerprint',
+      'recorder',
+      'listener:agent/pre-step:before',
+      'listener:agent/pre-step:after',
+    ]) {
+      expect(names).toContain(phase)
+    }
+    // Every pair is closed on the journal's clock and never runs backwards.
+    for (const span of spans) {
+      expect(typeof span.start).toBe('number')
+      expect(typeof span.end).toBe('number')
+      expect(span.end as number).toBeGreaterThanOrEqual(span.start)
+    }
+    // The first record of a session waits for nothing: a measured zero, not a miss.
+    const queueWait = spans.find((span) => span.phase === 'queue-wait')
+    expect(queueWait).toBeDefined()
+    expect(second?.step).toBe(2)
+    // No prompt text reaches a timing record.
+    expect(JSON.stringify(first)).not.toContain('bench')
+  })
+
+  it('keeps an unfinished pair visible as started when the turn stops mid-step', async () => {
+    const trace = new PhaseTrace(() => 0)
+    trace.begin('recorder')
+    expect(trace.snapshot().spans).toEqual([{ phase: 'recorder', start: 0 }])
+    expect(trace.unfinished()).toBe(true)
+    trace.end('missing')
+    expect(trace.unfinished()).toBe(true)
+    trace.end('recorder')
+    expect(trace.unfinished()).toBe(false)
+    const zero = new PhaseTrace(() => 7)
+    zero.begin('queue-wait')
+    zero.end('queue-wait')
+    expect(zero.snapshot().spans).toEqual([{ phase: 'queue-wait', start: 7, end: 7 }])
+    expect(zero.unfinished()).toBe(false)
   })
 })

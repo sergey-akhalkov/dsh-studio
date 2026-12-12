@@ -181,10 +181,40 @@ export interface StoredRunEntry {
  * cannot read an unreadable store as an empty one.
  */
 export declare function storedRuns(workspace: string): Promise<StoredRunEntry[]>;
+/**
+ * The store revision of one listing: a digest over every run file's identity.
+ * It is only a *change detector*; the verified runs bound to it are what the
+ * host key signs, so a listing alone can never authorize anything.
+ */
+export declare function listingRevision(entries: readonly StoredRunEntry[]): string;
+/**
+ * A cheap cross-process change probe for the run store: its own directory's
+ * identity. Every durable write renames a fresh file into the directory, so any
+ * legitimate addition, replacement, or deletion moves this value.
+ */
+export declare function runsDirectoryProbe(workspace: string): Promise<string>;
+/** The snapshot file of one workspace; outside the run directory it describes. */
+export declare function verifiedSnapshotPath(workspace: string): string;
+/**
+ * The whole-history verification result another process already obtained at
+ * one revision, or undefined when this process must verify the history itself:
+ * another workspace, another revision, another signing authority, or a record
+ * that does not verify as this key's own.
+ */
+export declare function readVerifiedSnapshot(workspace: string, auth: HostAuth, revision: string): Promise<{
+    readonly runs: readonly WorkflowRun[];
+    readonly complete: boolean;
+} | undefined>;
+/** Publish one verified listing for the other processes of this workspace. */ export declare function writeVerifiedSnapshot(workspace: string, auth: HostAuth, revision: string, runs: readonly WorkflowRun[], complete: boolean): Promise<void>;
 /** Every readable run in one workspace, oldest first (display only). */
 export declare function listRuns(workspace: string): Promise<WorkflowRun[]>;
 /** Every run that authenticates against the host key, with its read completeness. */
-export declare function listAuthenticatedRunsReporting(workspace: string, auth: HostAuth): Promise<{
+export interface ListReportingOptions {
+    /** Test seam: called when the history is verified instead of reused. */
+    readonly onFullVerification?: () => void;
+}
+/** Every run that authenticates against the host key, with its read completeness. */
+export declare function listAuthenticatedRunsReporting(workspace: string, auth: HostAuth, options?: ListReportingOptions): Promise<{
     readonly runs: WorkflowRun[];
     readonly complete: boolean;
 }>;

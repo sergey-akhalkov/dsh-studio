@@ -7,13 +7,13 @@
 
 ## 2. Attribute the delay
 
-- [ ] 2.1 Add paired timing at the step and interaction boundaries in the design. Verify a trace distinguishes queue wait, history seeding, shared wait and hold, intent handling, work on both sides of each listener’s `next()`, and recorder return.
-- [ ] 2.2 Expose measured durations in the existing Workflows surface and document their boundaries. Verify complete, zero-duration, interrupted, and legacy samples, including that the view exposes no prompt text and opening it has no effect on a turn.
+- [x] 2.1 Add paired timing at the step and interaction boundaries in the design. Verify a trace distinguishes queue wait, history seeding, shared wait and hold, intent handling, work on both sides of each listener’s `next()`, and recorder return.
+- [x] 2.2 Expose measured durations in the existing Workflows surface and document their boundaries. Verify complete, zero-duration, interrupted, and legacy samples, including that the view exposes no prompt text and opening it has no effect on a turn.
 - [ ] 2.3 Hold a predecessor in a session queue and verify the induced delay appears under queue wait. Capture an unforced slow step separately and identify the dominant interval and its owner before changing it.
 
 ## 3. Reduce pre-step work and honor Stop
 
-- [ ] 3.1 Reuse authenticated run results by revision across processes. Verify a second process avoids full-history revalidation on a hit and handles replacement, deletion, tampering, and a change of signing authority without trusting stale evidence.
+- [x] 3.1 Reuse authenticated run results by revision across processes. Verify a second process avoids full-history revalidation on a hit and handles replacement, deletion, tampering, and a change of signing authority without trusting stale evidence.
 - [ ] 3.2 Move preparation outside shared access and keep the final check and reservation atomic. Verify independent admission proceeds during a slow read and two processes racing for the same review dispatch exactly one reviewer.
 - [ ] 3.3 Propagate turn cancellation through fingerprinting, session and shared-access waits, history work, and intent preparation. Stop a queued turn while its predecessor remains blocked. Verify prompt exit, no later dispatch, ordered surviving events, and completed cleanup.
 - [ ] 3.4 Replay the unforced slow case from 2.3. If the preceding changes leave the confirmed bottleneck in place, correct it in its owning plugin or DSH component. Verify the reduction with the same pair of marks and document the before-and-after interval.

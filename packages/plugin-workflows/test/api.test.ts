@@ -12,6 +12,7 @@ import {
   HEALTH_ROUTE,
   LIVE_REVIEWS_ROUTE,
   MAX_LIVE_SESSIONS,
+  PHASES_ROUTE,
   RECEIPTS_ROUTE,
   REVIEW_CANCEL_ROUTE,
   RUNS_ROUTE,
@@ -208,6 +209,7 @@ describe('workflows read API', () => {
       DEFINITIONS_ROUTE,
       TEMPLATES_ROUTE,
       RECEIPTS_ROUTE,
+      PHASES_ROUTE,
       HEALTH_ROUTE,
       REVIEW_CANCEL_ROUTE,
       LIVE_REVIEWS_ROUTE,
@@ -761,6 +763,82 @@ describe('workflows read API', () => {
     expect(missing.status).toBe(404)
     const empty = await request(value, EVIDENCE_ROUTE, { session: 's1' })
     expect(empty.status).toBe(400)
+  })
+
+  it('serves the newest measured phase pairs and keeps zero, missing, interrupted, and legacy samples apart', async () => {
+    const value = await setup()
+    const phaseRecord = (
+      overrides: Partial<JournalInput> & {
+        phases?: readonly { phase: string; start: number; end?: number }[]
+      },
+    ): JournalInput =>
+      input({
+        kind: 'agent/step-phases',
+        subject: 'complete',
+        summary: 'step 1 measured',
+        turn: 1,
+        step: 1,
+        ...overrides,
+      })
+    await value.journal.append(
+      value.workspaceOne,
+      value.journal.record(
+        phaseRecord({
+          at: 1_762_500_000_000,
+          phases: [
+            { phase: 'queue-wait', start: 100, end: 100 },
+            { phase: 'recorder', start: 100, end: 420 },
+          ],
+        }),
+      ).record,
+    )
+    await value.journal.append(
+      value.workspaceOne,
+      value.journal.record(
+        phaseRecord({
+          at: 1_762_500_060_000,
+          step: 2,
+          subject: 'interrupted',
+          summary: 'step 2 interrupted',
+          phases: [
+            { phase: 'recorder', start: 900, end: 950 },
+            { phase: 'intent', start: 951 },
+          ],
+        }),
+      ).record,
+    )
+    // A legacy record carries no pairs; the route never invents one for it.
+    await value.journal.append(
+      value.workspaceOne,
+      value.journal.record(
+        input({ at: 1_762_500_120_000, kind: 'agent/pre-step', summary: 'step 3' }),
+      ).record,
+    )
+    const before = (await value.journal.read(value.workspaceOne, 's1', 0, 200)).records.length
+    const response = await request(value, PHASES_ROUTE, { session: 's1' })
+    expect(response.status).toBe(200)
+    const body = response.body as {
+      steps: Array<{
+        turn?: number
+        step?: number
+        interrupted: boolean
+        phases: Array<{ phase: string; start: number; end?: number }>
+      }>
+    }
+    expect(body.steps.map((entry) => entry.step)).toEqual([2, 1])
+    expect(body.steps[0]?.interrupted).toBe(true)
+    expect(body.steps[0]?.phases.find((span) => span.phase === 'intent')?.end).toBeUndefined()
+    expect(body.steps[1]?.interrupted).toBe(false)
+    // A measured zero stays a pair; it never reads as a missing measurement.
+    expect(body.steps[1]?.phases[0]).toEqual({ phase: 'queue-wait', start: 100, end: 100 })
+    // No summary, subject, or other record text reaches the timing surface.
+    expect(JSON.stringify(body)).not.toContain('step 3')
+    expect(JSON.stringify(body)).not.toContain('measured')
+    // Opening the surface is a read: it appends nothing and starts no work.
+    const after = (await value.journal.read(value.workspaceOne, 's1', 0, 200)).records.length
+    expect(after).toBe(before)
+    expect((await request(value, PHASES_ROUTE, {})).status).toBe(400)
+    expect((await request(value, PHASES_ROUTE, { session: 's1', method: 'POST' })).status).toBe(405)
   })
 
   it('rejects a non-GET and bounds an internal error body', async () => {

@@ -53,3 +53,31 @@ projected records from `.dsh/work-checkpoints` and `.dsh/workflows/records`, and
 OpenSpec review records. Secrets are redacted before a record is stored or
 served, and record links are served only from allowed record directories inside
 the session workspace.
+
+## Step preparation timing
+
+`agent/step-phases` journal records carry the paired marks of one recorded step,
+and the Workflows view shows them under **Step preparation**. One record per step
+is written when the next step starts or the turn stops, so the list of surviving
+events keeps its order and a running turn stays readable. Every mark shares the
+journal clock; a phase with a start and an end is measured, a mark with no end is
+shown as `Not measured`, and a measured zero stays `0 ms`. Prompt text is never
+part of a timing record.
+
+| Phase                     | Interval                                                                                              |
+| ------------------------- | ----------------------------------------------------------------------------------------------------- |
+| `queue-wait`              | the event was observed until its record started: time spent behind earlier events of the same session |
+| `history-seeding`         | reading the authenticated run history to restore the session's trigger identities                     |
+| `history-verification`    | verifying the authenticated run history for a tool admission, before shared access                    |
+| `shared-wait`             | from requesting the workspace's shared admission access until it was acquired                         |
+| `shared-hold`             | from acquiring shared admission access until releasing it (other admissions wait for this interval)   |
+| `intent`                  | classifying the step's intent and preparing its runs                                                  |
+| `fingerprint`             | the implementation fingerprint taken before the recorder, entry to return                             |
+| `recorder`                | the recorder's own work, from `record()` entry to its return                                          |
+| `listener:<event>:before` | the listener's own work before it delegates with `next()`                                             |
+| `listener:<event>:after`  | the listener's own work after `next()` returned, until it exits                                       |
+
+An unfinished pair marks the step `interrupted`; a journal written before phase
+timing has no such record, so the section reports no measured step instead of
+inventing one. Reading the section is a plain GET of the existing journal and
+starts, steers, or delays nothing.

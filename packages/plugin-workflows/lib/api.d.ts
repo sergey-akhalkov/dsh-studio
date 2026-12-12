@@ -1,6 +1,7 @@
 import { type Definition } from './definitions.js';
 import type { WorkflowHealth } from './health.js';
 import type { Journal } from './journal.js';
+import type { PhaseSpan } from './phases.js';
 import type { WorkflowReceipt } from './receipts.js';
 import type { InstalledDefinition, InstalledTrigger } from './registry.js';
 import { type ReviewFeed } from './review-status.js';
@@ -23,9 +24,13 @@ export declare const RECEIPTS_ROUTE = "/api/workflows/receipts";
 export declare const LIVE_REVIEWS_ROUTE = "/api/workflows/reviews/live";
 /** POST a live run id to stop that review; the workspace's run is fenced. */
 export declare const REVIEW_CANCEL_ROUTE = "/api/workflows/reviews/cancel";
+/** The newest measured pre-step durations of one session; read-only. */
+export declare const PHASES_ROUTE = "/api/workflows/phases";
 /** Default and maximum page sizes. */
 export declare const DEFAULT_LIMIT = 50;
 export declare const MAX_LIMIT = 200;
+/** How many measured steps one phases response returns. */
+export declare const MAX_PHASE_STEPS = 5;
 /** Most session ids one live-reviews request may name. */
 export declare const MAX_LIVE_SESSIONS = 100;
 /** Every method the carrier must dispatch so a non-GET reaches the 405 guard. */
@@ -84,6 +89,14 @@ export interface WorkflowApiServices {
     readonly reviewFeedFor?: (workspace: string, sessions?: readonly string[]) => Promise<ReviewFeed>;
     /** Stop one admitted live review run of the workspace; false when it is not live. */
     readonly cancelReviewFor?: (workspace: string, session: string, runId: string) => Promise<boolean>;
+}
+/** One measured step as the phases route serves it: pairs only, never prompt text. */
+export interface PhaseStepEntry {
+    readonly turn?: number;
+    readonly step?: number;
+    readonly at: number;
+    readonly interrupted: boolean;
+    readonly phases: readonly PhaseSpan[];
 }
 /** Build the read-only routes. */
 export declare function createWorkflowRoutes(services: WorkflowApiServices): FetchRoute[];

@@ -100,6 +100,15 @@ export class HostAuth {
       .digest('hex')
   }
 
+  /**
+   * The key's own identity: equal exactly when two signers share the key, so a
+   * cached result can prove it belongs to the current signing authority without
+   * exposing the key itself.
+   */
+  authority(): string {
+    return this.sign('workflows/authority/v1', 'host')
+  }
+
   /** Verify a signature; a missing, short, or forged value is simply false. */
   verify(domain: string, payload: unknown, signature: unknown): boolean {
     if (typeof signature !== 'string' || !/^[a-f0-9]{64}$/u.test(signature)) return false
