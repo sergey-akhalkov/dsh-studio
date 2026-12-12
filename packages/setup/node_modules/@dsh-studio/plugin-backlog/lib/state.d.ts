@@ -171,17 +171,35 @@ export declare function readClaimRecord(root: string, change: string): Promise<C
 export declare function listClaimRecords(root: string): Promise<ClaimRecord[]>;
 /** Remove a released claim record. */
 export declare function clearClaimRecord(root: string, change: string): Promise<void>;
+/** One create that reached the tracker but whose read-back has not confirmed it yet. */
+export interface PendingPublication {
+    readonly runId: string;
+    readonly occurrence: string;
+    readonly startedAt: string;
+}
 export interface PublicationFinding {
     readonly issue: number;
     readonly lastOccurrence: string;
     readonly updatedAt: string;
+    /** Every confirmed event id; absent on a record written before the field existed. */
+    readonly occurrences?: readonly string[];
 }
 /** What one job has already published, keyed by the stable finding fingerprint. */
 export interface PublicationRecord {
     readonly findings: Record<string, PublicationFinding>;
     readonly runs: Record<string, number>;
+    /** An unfinished create per fingerprint; recovered on the retry that finds its issue. */
+    readonly pending?: Readonly<Record<string, PendingPublication>>;
 }
+/** The one publication record file of a job; also the state lock that serializes its writes. */
+export declare function publicationFile(root: string, job: string): string;
 export declare function readPublication(root: string, job: string): Promise<PublicationRecord | undefined>;
+/**
+ * Run one job's publication exclusively: from reading its record through
+ * confirming the tracker write and saving the result, no second publication of
+ * the same job can read or overwrite the record in between.
+ */
+export declare function withPublicationLock<T>(root: string, job: string, action: () => Promise<T>): Promise<T>;
 /** Update one job's publication record atomically. */
 export declare function writePublication(root: string, job: string, record: PublicationRecord): Promise<void>;
 export declare function emptyPublication(): PublicationRecord;

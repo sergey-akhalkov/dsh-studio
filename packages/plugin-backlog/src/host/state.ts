@@ -90,6 +90,8 @@ const STATE_LOCK_TIMEOUT_MS = 10_000
 const STATE_LOCK_STALE_MS = 5_000
 /** A recovery guard left by a dead process is dropped after this longer bound. */
 const RECOVERY_STALE_MS = 30_000
+/** A publication guard covers tracker calls, so its owner is presumed alive this long. */
+const PUBLICATION_LOCK_STALE_MS = 15 * 60_000
 
 function sleepFor(ms: number): Promise<void> {
   return new Promise((resolve) => {
@@ -170,9 +172,15 @@ async function removeStaleGuard(
  * created with `wx`, so two runs can never both recover the same lease or
  * checkout lock. Recovering a stale guard is itself exclusive through a
  * recovery guard, and it re-checks the exact instance it removes; the release
- * removes only the guard instance this operation created.
+ * removes only the guard instance this operation created. A long operation
+ * passes a longer stale bound so its live guard is never recovered as dead.
  */
-async function withStateLock<T>(file: string, action: () => Promise<T>): Promise<T> {
+async function withStateLock<T>(
+  file: string,
+  action: () => Promise<T>,
+  options: { readonly staleMs?: number } = {},
+): Promise<T> {
+  const staleMs = options.staleMs ?? STATE_LOCK_STALE_MS
   const guard = `${file}.guard`
   const recovery = `${guard}.recovery`
   const token = `${process.pid}-${randomUUID()}`
@@ -185,10 +193,10 @@ async function withStateLock<T>(file: string, action: () => Promise<T>): Promise
       // The guard disappeared between the open and the read: retry at once.
       continue
     }
-    if (observed.ageMs > STATE_LOCK_STALE_MS) {
+    if (observed.ageMs > staleMs) {
       if (await createGuard(recovery, token)) {
         try {
-          await removeStaleGuard(guard, observed)
+          await removeStaleGuard(guard, observed, staleMs)
         } finally {
           await removeOwnGuard(recovery, token)
         }
@@ -659,22 +667,57 @@ export async function clearClaimRecord(root: string, change: string): Promise<vo
   })
 }
 
+/** One create that reached the tracker but whose read-back has not confirmed it yet. */
+export interface PendingPublication {
+  readonly runId: string
+  readonly occurrence: string
+  readonly startedAt: string
+}
+
 export interface PublicationFinding {
   readonly issue: number
   readonly lastOccurrence: string
   readonly updatedAt: string
+  /** Every confirmed event id; absent on a record written before the field existed. */
+  readonly occurrences?: readonly string[]
 }
 
 /** What one job has already published, keyed by the stable finding fingerprint. */
 export interface PublicationRecord {
   readonly findings: Record<string, PublicationFinding>
   readonly runs: Record<string, number>
+  /** An unfinished create per fingerprint; recovered on the retry that finds its issue. */
+  readonly pending?: Readonly<Record<string, PendingPublication>>
 }
 
 const EMPTY_PUBLICATION: PublicationRecord = { findings: {}, runs: {} }
 
+/** The one publication record file of a job; also the state lock that serializes its writes. */
+export function publicationFile(root: string, job: string): string {
+  return recordFile(root, 'publications', job)
+}
+
 export function readPublication(root: string, job: string): Promise<PublicationRecord | undefined> {
-  return readJsonFile<PublicationRecord>(recordFile(root, 'publications', job))
+  return readJsonFile<PublicationRecord>(publicationFile(root, job))
+}
+
+/**
+ * Run one job's publication exclusively: from reading its record through
+ * confirming the tracker write and saving the result, no second publication of
+ * the same job can read or overwrite the record in between.
+ */
+export function withPublicationLock<T>(
+  root: string,
+  job: string,
+  action: () => Promise<T>,
+): Promise<T> {
+  // A publication holds the record across its tracker reads and writes, so its
+  // live guard must outlive a slow command and never be recovered as dead.
+  // shortcut: a crashed publisher blocks its job for this bound; upgrade to a
+  // guard heartbeat if a run can legitimately outlive it.
+  return withStateLock(publicationFile(root, job), action, {
+    staleMs: PUBLICATION_LOCK_STALE_MS,
+  })
 }
 
 /** Update one job's publication record atomically. */
@@ -683,7 +726,7 @@ export async function writePublication(
   job: string,
   record: PublicationRecord,
 ): Promise<void> {
-  await writeJsonFile(recordFile(root, 'publications', job), record)
+  await writeJsonFile(publicationFile(root, job), record)
 }
 
 export function emptyPublication(): PublicationRecord {
