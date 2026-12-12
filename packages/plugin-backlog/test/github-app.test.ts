@@ -142,14 +142,16 @@ describe('GitHub App identity', () => {
         privateKey: PRIVATE_PEM,
         api,
       }),
-    ).rejects.toThrow(/installation token was refused.*install the app.*app id and installation id/u)
+    ).rejects.toThrow(
+      /installation token was refused.*install the app.*app id and installation id/u,
+    )
   })
 
   it('resolves the app bot login from the authenticated app record', async () => {
     const api = fakeApi([{ status: 200, data: { slug: 'dsh-agent' } }])
-    expect(
-      await appLoginOf({ appId: '12345', privateKey: PRIVATE_PEM, api }),
-    ).toBe('dsh-agent[bot]')
+    expect(await appLoginOf({ appId: '12345', privateKey: PRIVATE_PEM, api })).toBe(
+      'dsh-agent[bot]',
+    )
     expect(api.requests[0]).toMatchObject({ method: 'GET', path: '/app' })
   })
 
@@ -159,7 +161,10 @@ describe('GitHub App identity', () => {
     globalThis.fetch = ((url: string, init: RequestInit) => {
       calls.push({ url, init })
       return Promise.resolve(
-        new Response(JSON.stringify({ ok: true }), { status: 201, headers: { 'content-type': 'application/json' } }),
+        new Response(JSON.stringify({ ok: true }), {
+          status: 201,
+          headers: { 'content-type': 'application/json' },
+        }),
       )
     }) as typeof fetch
     try {

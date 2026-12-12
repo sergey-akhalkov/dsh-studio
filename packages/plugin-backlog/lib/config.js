@@ -82,7 +82,13 @@ const RRULE_RULE = /^RRULE:FREQ=(?:MINUTELY|HOURLY|DAILY|WEEKLY|MONTHLY|YEARLY)(
 const SECRET_KEY = /^[^/\s]+\/[^/\s]+$/u;
 const TOP_KEYS = new Set(['tracker', 'repository', 'checkout', 'app', 'labels', 'jobs']);
 const APP_KEYS = new Set(['appId', 'installationId', 'privateKeySecret']);
-const LABEL_KEYS = new Set(['approval', 'automation', 'exploratory', 'refactoring', 'priorityPrefix']);
+const LABEL_KEYS = new Set([
+    'approval',
+    'automation',
+    'exploratory',
+    'refactoring',
+    'priorityPrefix',
+]);
 const JOB_KEYS = new Set(['id', 'kind', 'skill', 'enabled', 'rrule', 'cap']);
 function isRecord(value) {
     return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -146,7 +152,10 @@ function validateJob(job) {
     if (job.kind !== 'monitor' && job.skill.trim() === '') {
         fail(`"${key}.skill" must be a non-empty string`);
     }
-    if (typeof job.cap !== 'number' || !Number.isSafeInteger(job.cap) || job.cap < 1 || job.cap > 100) {
+    if (typeof job.cap !== 'number' ||
+        !Number.isSafeInteger(job.cap) ||
+        job.cap < 1 ||
+        job.cap > 100) {
         fail(`"${key}.cap" must be an integer between 1 and 100`);
     }
     return {

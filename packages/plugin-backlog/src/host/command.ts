@@ -18,7 +18,11 @@ export interface CommandRunner {
   run(
     command: string,
     args: readonly string[],
-    options?: { readonly cwd?: string; readonly env?: NodeJS.ProcessEnv; readonly signal?: AbortSignal },
+    options?: {
+      readonly cwd?: string
+      readonly env?: NodeJS.ProcessEnv
+      readonly signal?: AbortSignal
+    },
   ): Promise<CommandResult>
 }
 

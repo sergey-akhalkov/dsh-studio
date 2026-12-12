@@ -124,12 +124,19 @@ export const DEFAULT_JOBS: readonly JobConfig[] = [
 
 const JOB_ID = /^[a-z][a-z0-9-]{0,63}$/u
 const RRULE_START = /^DTSTART(?:;TZID=[A-Za-z0-9_+/-]+)?:\d{8}T\d{6}Z?$/u
-const RRULE_RULE = /^RRULE:FREQ=(?:MINUTELY|HOURLY|DAILY|WEEKLY|MONTHLY|YEARLY)(?:;[A-Z][A-Z0-9_]*=[^;\s]+)*$/u
+const RRULE_RULE =
+  /^RRULE:FREQ=(?:MINUTELY|HOURLY|DAILY|WEEKLY|MONTHLY|YEARLY)(?:;[A-Z][A-Z0-9_]*=[^;\s]+)*$/u
 const SECRET_KEY = /^[^/\s]+\/[^/\s]+$/u
 
 const TOP_KEYS = new Set(['tracker', 'repository', 'checkout', 'app', 'labels', 'jobs'])
 const APP_KEYS = new Set(['appId', 'installationId', 'privateKeySecret'])
-const LABEL_KEYS = new Set(['approval', 'automation', 'exploratory', 'refactoring', 'priorityPrefix'])
+const LABEL_KEYS = new Set([
+  'approval',
+  'automation',
+  'exploratory',
+  'refactoring',
+  'priorityPrefix',
+])
 const JOB_KEYS = new Set(['id', 'kind', 'skill', 'enabled', 'rrule', 'cap'])
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -145,7 +152,11 @@ function requireRecord(value: unknown, key: string): Record<string, unknown> {
   return value
 }
 
-function rejectUnknownKeys(record: Record<string, unknown>, allowed: ReadonlySet<string>, key: string): void {
+function rejectUnknownKeys(
+  record: Record<string, unknown>,
+  allowed: ReadonlySet<string>,
+  key: string,
+): void {
   for (const name of Object.keys(record)) {
     if (!allowed.has(name)) fail(`unknown key "${key === '' ? name : `${key}.${name}`}"`)
   }
@@ -192,7 +203,12 @@ function validateJob(job: JobConfig): JobConfig {
   if (job.kind !== 'monitor' && job.skill.trim() === '') {
     fail(`"${key}.skill" must be a non-empty string`)
   }
-  if (typeof job.cap !== 'number' || !Number.isSafeInteger(job.cap) || job.cap < 1 || job.cap > 100) {
+  if (
+    typeof job.cap !== 'number' ||
+    !Number.isSafeInteger(job.cap) ||
+    job.cap < 1 ||
+    job.cap > 100
+  ) {
     fail(`"${key}.cap" must be an integer between 1 and 100`)
   }
   return {

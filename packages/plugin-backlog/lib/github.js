@@ -79,12 +79,15 @@ export async function mintInstallationToken(input) {
         token: jwt,
         ...(input.signal === undefined ? {} : { signal: input.signal }),
     });
-    if ((response.status !== 201 && response.status !== 200) || typeof response.data.token !== 'string') {
+    if ((response.status !== 201 && response.status !== 200) ||
+        typeof response.data.token !== 'string') {
         throw new Error(`backlog: the GitHub App installation token was refused (HTTP ${String(response.status)}); install the app on the repository and check the app id and installation id`);
     }
     return {
         token: response.data.token,
-        expiresAt: typeof response.data.expires_at === 'string' ? response.data.expires_at : new Date().toISOString(),
+        expiresAt: typeof response.data.expires_at === 'string'
+            ? response.data.expires_at
+            : new Date().toISOString(),
     };
 }
 /** The app bot login (`<slug>[bot]`) from the authenticated app record. */

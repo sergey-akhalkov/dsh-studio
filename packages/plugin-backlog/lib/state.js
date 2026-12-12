@@ -222,7 +222,11 @@ export async function withCheckoutLock(request, action) {
     if (!result.acquired) {
         return result.reason === 'branch'
             ? { acquired: false, reason: 'branch', expected: result.expected, branch: result.branch }
-            : { acquired: false, reason: 'busy', ...(result.holder === undefined ? {} : { holder: result.holder }) };
+            : {
+                acquired: false,
+                reason: 'busy',
+                ...(result.holder === undefined ? {} : { holder: result.holder }),
+            };
     }
     try {
         return { acquired: true, value: await action(result.branch, result.lock) };

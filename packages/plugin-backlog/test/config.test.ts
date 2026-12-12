@@ -85,9 +85,9 @@ describe('backlog registry', () => {
     expect(() => config(JSON.stringify({ jobs: [{ id: 'proposal', enabled: 'yes' }] }))).toThrow(
       /jobs\[0\]\.enabled/u,
     )
-    expect(() =>
-      config(JSON.stringify({ jobs: [{ id: 'extra', skill: 'x', cap: 1 }] })),
-    ).toThrow(/jobs\.extra\.kind/u)
+    expect(() => config(JSON.stringify({ jobs: [{ id: 'extra', skill: 'x', cap: 1 }] }))).toThrow(
+      /jobs\.extra\.kind/u,
+    )
   })
 
   it('refuses an unknown key instead of ignoring it', () => {

@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto'
-import { mkdir, open, readFile, rename, unlink, writeFile } from 'node:fs/promises'
 import type { FileHandle } from 'node:fs/promises'
+import { mkdir, open, readFile, rename, unlink, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
-import type { CommandRunner } from './command.ts'
+import type { CommandRunner } from './command.js'
 
 /**
  * The run state under the automation checkout's git-ignored `.dsh/backlog/`:
@@ -264,7 +264,8 @@ export async function acquireCheckoutLock(request: LockRequest): Promise<LockRes
         return { acquired: false, reason: 'branch', expected: request.expectedBranch, branch }
       }
       const lock = await readEphemeral<LockRecord>(checkoutLockFile(request.root))
-      if (lock === undefined) throw new Error('backlog: the checkout lock disappeared after acquisition')
+      if (lock === undefined)
+        throw new Error('backlog: the checkout lock disappeared after acquisition')
       return { acquired: true, branch, lock }
     }
     const remaining = deadline - now()
@@ -295,13 +296,22 @@ export async function withCheckoutLock<T>(
 ): Promise<
   | { readonly acquired: true; readonly value: T }
   | { readonly acquired: false; readonly reason: 'busy'; readonly holder?: LockRecord }
-  | { readonly acquired: false; readonly reason: 'branch'; readonly expected: string; readonly branch: string }
+  | {
+      readonly acquired: false
+      readonly reason: 'branch'
+      readonly expected: string
+      readonly branch: string
+    }
 > {
   const result = await acquireCheckoutLock(request)
   if (!result.acquired) {
     return result.reason === 'branch'
       ? { acquired: false, reason: 'branch', expected: result.expected, branch: result.branch }
-      : { acquired: false, reason: 'busy', ...(result.holder === undefined ? {} : { holder: result.holder }) }
+      : {
+          acquired: false,
+          reason: 'busy',
+          ...(result.holder === undefined ? {} : { holder: result.holder }),
+        }
   }
   try {
     return { acquired: true, value: await action(result.branch, result.lock) }
@@ -428,10 +438,7 @@ export interface PublicationRecord {
 
 const EMPTY_PUBLICATION: PublicationRecord = { findings: {}, runs: {} }
 
-export function readPublication(
-  root: string,
-  job: string,
-): Promise<PublicationRecord | undefined> {
+export function readPublication(root: string, job: string): Promise<PublicationRecord | undefined> {
   return readJsonFile<PublicationRecord>(recordFile(root, 'publications', job))
 }
 

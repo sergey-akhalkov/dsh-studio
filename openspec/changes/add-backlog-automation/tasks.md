@@ -15,7 +15,7 @@
 - [x] 1.5 Implement the git-ignored `.dsh/backlog/` state (lease, batch journal, presentation comment and
       head, the owner's approval review id and commit, the app's and monitor's identities, fingerprint, run
       report) and the checkout lock; verify tests cover claim, expiry, recovery, and a waiting branch switch.
-- [ ] 1.6 Implement the change claim through the GitHub Create Reference API with the full ref
+- [x] 1.6 Implement the change claim through the GitHub Create Reference API with the full ref
       `refs/heads/automation/claim/<change>`, the run id and lease recorded before the create, the actual 201
       response read back, and the ref deleted after the lease; verify a second Create Reference fails and a
       restart can read the claim record.

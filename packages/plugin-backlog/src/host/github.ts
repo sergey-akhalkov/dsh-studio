@@ -46,9 +46,7 @@ export function appJwt(appId: string, privateKey: string, now: number = Date.now
   if (appId.trim() === '') throw new Error('backlog: the GitHub App id is not configured')
   const seconds = Math.floor(now / 1000)
   const header = base64url(JSON.stringify({ alg: 'RS256', typ: 'JWT' }))
-  const payload = base64url(
-    JSON.stringify({ iat: seconds - 60, exp: seconds + 540, iss: appId }),
-  )
+  const payload = base64url(JSON.stringify({ iat: seconds - 60, exp: seconds + 540, iss: appId }))
   const signer = createSign('RSA-SHA256')
   signer.update(`${header}.${payload}`)
   signer.end()
@@ -147,7 +145,10 @@ export async function mintInstallationToken(input: {
     token: jwt,
     ...(input.signal === undefined ? {} : { signal: input.signal }),
   })
-  if ((response.status !== 201 && response.status !== 200) || typeof response.data.token !== 'string') {
+  if (
+    (response.status !== 201 && response.status !== 200) ||
+    typeof response.data.token !== 'string'
+  ) {
     throw new Error(
       `backlog: the GitHub App installation token was refused (HTTP ${String(response.status)}); install the app on the repository and check the app id and installation id`,
     )
@@ -155,7 +156,9 @@ export async function mintInstallationToken(input: {
   return {
     token: response.data.token,
     expiresAt:
-      typeof response.data.expires_at === 'string' ? response.data.expires_at : new Date().toISOString(),
+      typeof response.data.expires_at === 'string'
+        ? response.data.expires_at
+        : new Date().toISOString(),
   }
 }
 
@@ -187,6 +190,9 @@ export async function appLoginOf(input: {
  * `gh` cannot fall back to the owner's stored login; the token is never passed
  * as an argument.
  */
-export function appTokenEnv(token: string, base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+export function appTokenEnv(
+  token: string,
+  base: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
   return { ...base, GH_TOKEN: token, GITHUB_TOKEN: token }
 }

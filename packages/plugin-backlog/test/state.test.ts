@@ -6,8 +6,8 @@ import type { CommandRunner } from '../src/host/command.ts'
 import {
   acquireCheckoutLock,
   acquireLease,
-  clearClaimRecord,
   checkoutLockFile,
+  clearClaimRecord,
   emptyPublication,
   ensureStateDirectory,
   readApproval,
@@ -143,7 +143,13 @@ describe('backlog state', () => {
 
   it('takes one lease, refuses a live second run, and recovers an expired one', async () => {
     const root = await tempRoot()
-    const first = await acquireLease({ root, job: 'proposal', runId: 'run-1', ttlMs: 60_000, now: 1_000 })
+    const first = await acquireLease({
+      root,
+      job: 'proposal',
+      runId: 'run-1',
+      ttlMs: 60_000,
+      now: 1_000,
+    })
     expect(first.acquired).toBe(true)
     const refused = await acquireLease({
       root,
@@ -211,7 +217,9 @@ describe('checkout lock', () => {
     })
     expect(acquired).toMatchObject({ acquired: true, branch: 'automation/change/A' })
     // Acquisition never switches HEAD or writes the index.
-    expect(git.calls.every((call) => call.join(' ') === 'git rev-parse --abbrev-ref HEAD')).toBe(true)
+    expect(git.calls.every((call) => call.join(' ') === 'git rev-parse --abbrev-ref HEAD')).toBe(
+      true,
+    )
   })
 
   it('waits while the proposal holds the lock and finds the expected branch after it', async () => {

@@ -1,4 +1,4 @@
-import type { CommandRunner } from './command.ts';
+import type { CommandRunner } from './command.js';
 /**
  * The run state under the automation checkout's git-ignored `.dsh/backlog/`:
  * one lease per job, the checkout lock, presentations, approvals, identities,
