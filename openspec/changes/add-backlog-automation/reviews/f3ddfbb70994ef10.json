@@ -1,0 +1,16 @@
+{
+  "rule": "task-review",
+  "change": "add-backlog-automation",
+  "scope": "task",
+  "taskId": "f3ddfbb70994ef10",
+  "digest": "65b4f2fbe1fca840ff2d51b8a3be79894e522b8afa8265a9a2bf83c5574be6b1",
+  "worktreeDigest": "2a3ab971d2ecc80569f080ee157019f159f6e7f7cffb0c29a22bcb10db392e14",
+  "verdict": "PASS",
+  "findings": [],
+  "target": {
+    "provider": "spawn",
+    "model": "gpt-6.3-astra",
+    "reasoningEffort": "xhigh"
+  },
+  "time": "2026-12-12T21:12:16.417Z"
+}
