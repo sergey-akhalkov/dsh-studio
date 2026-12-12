@@ -41,6 +41,10 @@ describe('session-retro skill content', () => {
     expect(prose).toContain('freezes the pending window in the private progress')
     expect(prose).toContain('`retro`, `retro:repeat`, and `retro:hot`')
     expect(prose).toContain('no checkout needs a copied `scripts/session-retro.ts`')
+    expect(prose).toContain('Every read and write is authored by the GitHub App, not the owner')
+    expect(prose).toContain('mints a short-lived installation token')
+    expect(prose).toContain('the tool refuses the call with that one remedy and sends nothing')
+    expect(prose).toContain("never fall back to the owner's `gh` login")
   })
 
   it('freezes one window, reuses a pending window, and covers retained history first', () => {
@@ -197,11 +201,15 @@ describe('session-retro skill content', () => {
     expect(prose).toContain('cannot close an issue and does not count as a quiet window')
   })
 
-  it('caps creates at three and keeps overflow private', () => {
-    expect(prose).toContain('At most three new issues per window, including retries')
+  it('caps creates at the configured job limit and never above three', () => {
+    expect(prose).toContain('At most the configured job cap of new issues per window')
+    expect(prose).toContain('never more than three, including retries')
+    expect(prose).toContain(
+      'the publisher applies the smaller of `retro.cap` in `.dsh/backlog.json` and that global ceiling',
+    )
     expect(prose).toContain('Count issues already created in the pending window against the cap.')
     expect(prose).toContain('Report every remaining candidate privately')
-    expect(prose).toContain('never create a fourth issue and never publish an overflow report')
+    expect(prose).toContain('never exceed the cap and never publish an overflow report')
   })
 
   it('reports privately and keeps the public write boundary', () => {

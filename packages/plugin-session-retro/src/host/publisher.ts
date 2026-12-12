@@ -31,6 +31,13 @@
  * a label or state changed before its comment. A publisher lock means another
  * invocation is live: wait for it, or after confirming no publisher is running,
  * remove the lock file the diagnostic names and retry.
+ *
+ * Identity
+ * --------
+ * The Host tool mints the GitHub App installation token for the call and passes
+ * it through `MainOptions.env`; every `gh` child then runs with `GH_TOKEN` and
+ * `GITHUB_TOKEN` set to that token, so no automation write can fall back to the
+ * owner's stored login. A direct CLI run inherits its caller's environment.
  */
 
 import { spawnSync } from 'node:child_process'
@@ -110,7 +117,7 @@ export const REQUIRED_LABELS = ['retro', 'retro:repeat', 'retro:hot'] as const
 /** A session must be idle this long before its activity is eligible. */
 const IDLE_WINDOW_MS = 24 * 60 * 60 * 1000
 
-/** New issues allowed per window, including retries. */
+/** New issues allowed per window by default, including retries. */
 export const MAX_CREATES = 3
 
 /** Consecutive fully observed windows that close an issue. */
@@ -137,14 +144,24 @@ export interface CommandResult {
   stderr: string
 }
 
-export type Command = (command: string, args: readonly string[]) => CommandResult
+export type Command = (
+  command: string,
+  args: readonly string[],
+  env?: NodeJS.ProcessEnv,
+) => CommandResult
 
 /** Quote one argument for the `cmd.exe /c` line an npm-installed `openspec` shim needs. */
 function windowsArgument(value: string): string {
   return `"${value.replaceAll('"', '""')}"`
 }
 
-function spawnIn(cwd: string | undefined, command: string, args: readonly string[]): CommandResult {
+function spawnIn(
+  cwd: string | undefined,
+  env: NodeJS.ProcessEnv | undefined,
+  command: string,
+  args: readonly string[],
+): CommandResult {
+  const environment = env === undefined ? {} : { env }
   const windowsShim = process.platform === 'win32' && command === 'openspec'
   const result = windowsShim
     ? spawnSync(
@@ -155,12 +172,14 @@ function spawnIn(cwd: string | undefined, command: string, args: readonly string
           windowsHide: true,
           windowsVerbatimArguments: true,
           ...(cwd === undefined ? {} : { cwd }),
+          ...environment,
         },
       )
     : spawnSync(command, [...args], {
         encoding: 'utf8',
         windowsHide: true,
         ...(cwd === undefined ? {} : { cwd }),
+        ...environment,
       })
   return { status: result.status, stdout: result.stdout ?? '', stderr: result.stderr ?? '' }
 }
@@ -170,11 +189,16 @@ function spawnIn(cwd: string | undefined, command: string, args: readonly string
  * shim that cannot be spawned directly, so the CLI is resolved through the
  * command processor the same way `packages/plugin-openspec` does.
  */
-const spawn: Command = (command, args) => spawnIn(undefined, command, args)
+const spawn: Command = (command, args, env) => spawnIn(undefined, env, command, args)
 
 /** The same launcher bound to one checkout, for a Host tool that may run elsewhere. */
 export function processCommand(cwd: string): Command {
-  return (command, args) => spawnIn(cwd, command, args)
+  return (command, args, env) => spawnIn(cwd, env, command, args)
+}
+
+/** Bind one environment to a launcher: every child sees the token, never the caller's login. */
+function withEnv(command: Command, env: NodeJS.ProcessEnv | undefined): Command {
+  return env === undefined ? command : (program, args) => command(program, args, env)
 }
 
 /** One failure with the exit code the CLI reports. */
@@ -300,6 +324,62 @@ export function lockFile(root: string): string {
 /** Absolute default plan path under one checkout. */
 export function defaultPlanFile(root: string): string {
   return resolve(root, PROGRESS_DIRECTORY, 'plan.json')
+}
+
+/** The machine-local backlog registry; only the retro job's cap is read here. */
+const BACKLOG_REGISTRY = join('.dsh', 'backlog.json')
+
+/**
+ * The configured retro job cap, lowered by the global ceiling of three. The
+ * registry is owner state shared with the backlog automation; an unreadable or
+ * invalid one refuses publication instead of guessing a cap.
+ */
+export function retroJobCap(root: string): number {
+  const file = resolve(root, BACKLOG_REGISTRY)
+  let text: string
+  try {
+    text = readFileSync(file, 'utf8')
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return MAX_CREATES
+    throw new RetroError(
+      `the backlog registry is unreadable: ${file}; fix it before the publication`,
+    )
+  }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(text)
+  } catch {
+    throw new RetroError(
+      `the backlog registry is not valid JSON: ${file}; fix it before the publication`,
+    )
+  }
+  if (!isRecord(parsed)) {
+    throw new RetroError(
+      `the backlog registry is malformed: ${file}; fix it before the publication`,
+    )
+  }
+  const jobs = Array.isArray(parsed.jobs) ? parsed.jobs : []
+  const retro = jobs.find((job) => isRecord(job) && job.id === 'retro')
+  const cap = isRecord(retro) ? retro.cap : undefined
+  if (cap === undefined) return MAX_CREATES
+  if (typeof cap !== 'number' || !Number.isSafeInteger(cap) || cap < 1 || cap > 100) {
+    throw new RetroError(
+      `the backlog registry's retro cap must be an integer between 1 and 100: ${file}`,
+    )
+  }
+  return Math.min(cap, MAX_CREATES)
+}
+
+/**
+ * Persist a validated plan as the saved recovery plan, atomically and only
+ * while the publisher lock is held, so a rejected retry never replaces it.
+ */
+function persistPlan(file: string, text: string): string {
+  mkdirSync(dirname(file), { recursive: true })
+  const temporary = `${file}.${String(process.pid)}.tmp`
+  writeFileSync(temporary, text, 'utf8')
+  renameSync(temporary, file)
+  return file
 }
 
 /** Read private progress; malformed state is reported, never silently reset. */
@@ -1675,9 +1755,11 @@ export function publishPlan(options: PublishOptions): PublishResult {
       options.root,
       options.now,
     )
+    let planText: string
     let plan: Plan
     try {
-      plan = parsePlan(readFileSync(options.planFile, 'utf8'))
+      planText = readFileSync(options.planFile, 'utf8')
+      plan = parsePlan(planText)
     } catch (error) {
       if (error instanceof RetroError) throw error
       throw new RetroError(`the plan could not be read: ${options.planFile}`)
@@ -1687,6 +1769,15 @@ export function publishPlan(options: PublishOptions): PublishResult {
         `the plan window (${plan.window.from ?? 'start'}..${plan.window.to}) does not match the pending window (${window.id}); rerun preflight and rebuild the plan`,
       )
     }
+    // A validated plan becomes the saved recovery plan only here, under the
+    // lock and after the window check; a rejected retry leaves the previous
+    // plan untouched.
+    const savedPlan = defaultPlanFile(options.root)
+    const consumedPlan =
+      resolve(options.planFile) === resolve(savedPlan)
+        ? savedPlan
+        : persistPlan(savedPlan, planText)
+    const cap = retroJobCap(options.root)
     const storedPositions = readStoredPositions(options.root, window, options.readPositionsFile)
     const inventory = readInventory(options.command, repository).issues
     const changes = readActiveChanges(options.command, options.root)
@@ -1819,12 +1910,12 @@ export function publishPlan(options: PublishOptions): PublishResult {
       }
       creates.push(candidate)
     }
-    const remaining = Math.max(0, MAX_CREATES - createdInWindow.length)
+    const remaining = Math.max(0, cap - createdInWindow.length)
     for (const candidate of creates) {
       if (state.created.length >= remaining) {
         state.withheld.push({
           key: candidate.key,
-          reason: `beyond the ${String(MAX_CREATES)}-create ceiling for this window`,
+          reason: `beyond the ${String(cap)}-create ceiling for this window`,
         })
         continue
       }
@@ -1852,9 +1943,10 @@ export function publishPlan(options: PublishOptions): PublishResult {
     }
     delete next.pending
     saveProgress(progressFile(options.root), next)
-    // The window's positions are now committed; the plan and this window's own
-    // positions file are consumed, while another window's file stays for it.
-    rmSync(options.planFile, { force: true })
+    // The window's positions are now committed; the saved plan and this
+    // window's own positions file are consumed, while another window's file
+    // stays for it.
+    rmSync(consumedPlan, { force: true })
     if (storedPositions.file !== undefined) rmSync(storedPositions.file, { force: true })
 
     const quiet: Record<string, readonly string[]> = {}
@@ -1884,6 +1976,11 @@ export interface MainOptions {
   root?: string
   command?: Command
   now?: number
+  /**
+   * The child environment for every `gh`/`openspec` call. The Host tool passes
+   * the minted installation token here; the direct CLI inherits its caller.
+   */
+  env?: NodeJS.ProcessEnv
   out?: (line: string) => void
   err?: (line: string) => void
 }
@@ -1927,7 +2024,7 @@ function parseArguments(argv: readonly string[]): ParsedArguments {
 export function main(argv: readonly string[], options: MainOptions = {}): number {
   const out = options.out ?? console.log
   const err = options.err ?? console.error
-  const command = options.command ?? spawn
+  const command = withEnv(options.command ?? spawn, options.env)
   const root = options.root ?? process.cwd()
   const now = options.now ?? Date.now()
   try {

@@ -19,9 +19,14 @@ the issue cap. The `dsh-studio-session-retro` row must be enabled, or the run st
 
 ## Run order
 
-1. **Load the method.** Read the `session-retro` skill and follow it; this skill only supplies the
+1. **Check the migration gate.** List the active schedules. When an active task other than
+   `Backlog: retro` still names the `session-retro` method (the owner's old weekly task), stop before
+   any publisher call: report the task and its title once, and say the owner must disable it. Never
+   disable, edit, or delete that task yourself. Continue with the window only when no such task is
+   active; an already-disabled old task is not a blocker.
+2. **Load the method.** Read the `session-retro` skill and follow it; this skill only supplies the
    job's root, cadence, and migration rules. Do not invent a second retrospective implementation.
-2. **Use the main checkout everywhere.** Pass the evidence root the task prompt names as `root` to
+3. **Use the main checkout everywhere.** Pass the evidence root the task prompt names as `root` to
    both `session_retro_publish` and `session_retro_evidence`:
    - `session_retro_publish(action: "preflight", root: <main checkout>)` freezes the window and reads
      the saved cutoff, processed positions, and pending window from the main checkout's
@@ -31,26 +36,31 @@ the issue cap. The `dsh-studio-session-retro` row must be enabled, or the run st
    - `session_retro_publish(action: "inventory", root: <main checkout>)` reads the canonical issues;
    - `session_retro_publish(action: "publish", root: <main checkout>, plan: <plan JSON>)` commits the
      window there.
-   The backlog state stays in the automation checkout; the publisher state never moves.
-3. **Keep the window.** Do not widen or move a pending window on a retry, do not reopen the retained
+   The backlog state stays in the automation checkout; the publisher state never moves. The bundled
+   publisher mints the GitHub App installation token from this registry and the profile secret; the
+   run never writes with the owner's `gh` login.
+4. **Keep the window.** Do not widen or move a pending window on a retry, do not reopen the retained
    history, and do not create a second publisher state. A run that failed or was interrupted resumes
    its pending window from the same progress file.
-4. **Publish through the bundle.** Never call `gh issue create`, `gh issue comment`, `gh issue edit`,
+5. **Publish through the bundle.** Never call `gh issue create`, `gh issue comment`, `gh issue edit`,
    `gh issue close`, or `gh issue reopen` directly. The bundled publisher owns every public retro
-   write and the issue cap.
+   write and the issue cap: it applies the smaller of the configured `retro.cap` and the global
+   ceiling of three, counting the issues this window already created.
 
 ## Migration from the old weekly task
 
-The old weekly Harness task is the owner's; the automation never edits or deletes it. Before the first
-daily run the owner disables it, and then:
+The old weekly Harness task is the owner's; the automation never edits, disables, or deletes it. The
+bootstrap withholds the daily `Backlog: retro` task while that old task is active, and the run checks
+again before it publishes. Before the daily task can start, the owner disables the old weekly task:
+the automation reports it and does not disable it. Then:
 
 - a completed window resumes at the saved cutoff, so the retained history is not reopened;
 - a pending retry reuses the pending window, so a failed run does not move the cutoff;
 - no second publisher state is created: the progress stays in the main checkout's `.dsh/session-retro`
   that the weekly task already used.
 
-When the run finds the old task still active, report it once and continue with the window; the owner
-disables it.
+When the run finds the old task still active, stop the retrospective and report it once; process no
+window and write nothing until the owner disables it.
 
 ## Boundaries
 

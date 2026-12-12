@@ -200,6 +200,92 @@ describe('bootstrap and sync', () => {
     }
   })
 
+  it('withholds the daily retro task while the old weekly task is active', async () => {
+    const schedule = new FakeSchedule()
+    schedule.tasks.push({
+      id: 'owner-weekly',
+      title: 'Weekly session-retro',
+      prompt: 'Run the session-retro skill in this checkout weekly.',
+      rrule: 'DTSTART:20260104T010000Z\nRRULE:FREQ=WEEKLY',
+      status: 'active',
+    })
+    const checkout = await tempCheckout()
+    const config = parseBacklogConfig(
+      JSON.stringify({ jobs: [{ id: 'retro', enabled: true }] }),
+      ROOT,
+    )
+    const plan = await applyBacklogTasks({
+      config,
+      checkoutPath: checkout,
+      registryRoot: ROOT,
+      schedule,
+    })
+    expect(plan.blocked).toEqual(['retro'])
+    expect(schedule.creates.some((create) => create.title === backlogTaskTitle('retro'))).toBe(
+      false,
+    )
+    // Disabling the owner's old task stays the owner's decision.
+    expect(schedule.edits).toEqual([])
+    expect(schedule.tasks.find((task) => task.id === 'owner-weekly')?.status).toBe('active')
+    expect((await readTaskBinding(checkout))?.jobs.retro).toBeUndefined()
+  })
+
+  it('creates the daily retro task after the old weekly task is disabled', async () => {
+    const schedule = new FakeSchedule()
+    schedule.tasks.push({
+      id: 'owner-weekly',
+      title: 'Weekly session-retro',
+      prompt: 'Run the session-retro skill in this checkout weekly.',
+      rrule: 'DTSTART:20260104T010000Z\nRRULE:FREQ=WEEKLY',
+      status: 'paused',
+    })
+    const checkout = await tempCheckout()
+    const config = parseBacklogConfig(
+      JSON.stringify({ jobs: [{ id: 'retro', enabled: true }] }),
+      ROOT,
+    )
+    const plan = await applyBacklogTasks({
+      config,
+      checkoutPath: checkout,
+      registryRoot: ROOT,
+      schedule,
+    })
+    expect(plan.blocked).toEqual([])
+    const retro = schedule.creates.find((create) => create.title === backlogTaskTitle('retro'))
+    expect(retro).toBeDefined()
+    expect(schedule.tasks.find((task) => task.id === 'owner-weekly')?.status).toBe('paused')
+    expect((await readTaskBinding(checkout))?.jobs.retro).toBeDefined()
+  })
+
+  it('stops an already-created daily retro task when the old weekly task returns', async () => {
+    const schedule = new FakeSchedule()
+    const checkout = await tempCheckout()
+    const config = parseBacklogConfig(
+      JSON.stringify({ jobs: [{ id: 'retro', enabled: true }] }),
+      ROOT,
+    )
+    await applyBacklogTasks({ config, checkoutPath: checkout, registryRoot: ROOT, schedule })
+    expect((await readTaskBinding(checkout))?.jobs.retro).toBeDefined()
+    schedule.tasks.push({
+      id: 'owner-weekly',
+      title: 'Weekly session-retro',
+      prompt: 'Run the session-retro skill in this checkout weekly.',
+      rrule: 'DTSTART:20260104T010000Z\nRRULE:FREQ=WEEKLY',
+      status: 'active',
+    })
+    const plan = await applyBacklogTasks({
+      config,
+      checkoutPath: checkout,
+      registryRoot: ROOT,
+      schedule,
+    })
+    expect(plan.blocked).toEqual(['retro'])
+    expect(plan.removed).toEqual(['retro'])
+    expect(schedule.tasks.some((task) => task.title === backlogTaskTitle('retro'))).toBe(false)
+    expect(schedule.tasks.some((task) => task.id === 'owner-weekly')).toBe(true)
+    expect((await readTaskBinding(checkout))?.jobs.retro).toBeUndefined()
+  })
+
   it('removes the monitor task on a re-bootstrap, then leaves it removed on sync', async () => {
     const schedule = new FakeSchedule()
     const checkout = await tempCheckout()

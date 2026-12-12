@@ -11,8 +11,9 @@ import {
   mintInstallationToken,
   readPrivateKey,
 } from './github.js'
+import type { PreflightInput } from './preflight.js'
 import { runPreflight } from './preflight.js'
-import { applyBacklogTasks, type ScheduleApi } from './schedule.js'
+import { applyBacklogTasks, OLD_RETRO_REMEDY, type ScheduleApi } from './schedule.js'
 import {
   acquireCheckoutLock,
   acquireLease,
@@ -42,6 +43,7 @@ export interface HostSeams {
   readonly credentials: CredentialReader
   readonly schedule: () => ScheduleApi | undefined
   readonly tools: { get(name: string): unknown } | undefined
+  readonly skills?: PreflightInput['skills']
   readonly readConfig: (root: string) => BacklogConfig
   readonly now: () => number
 }
@@ -162,6 +164,7 @@ export function buildAdminTool(seams: HostSeams): ToolDefinition {
           gh: seams.gh,
           openspec: seams.openspec,
           ...(seams.tools === undefined ? {} : { tools: seams.tools }),
+          ...(seams.skills === undefined ? {} : { skills: seams.skills }),
           now: seams.now(),
           ...(exec.signal === undefined ? {} : { signal: exec.signal }),
         })
@@ -210,6 +213,7 @@ export function buildAdminTool(seams: HostSeams): ToolDefinition {
         gh: seams.gh,
         openspec: seams.openspec,
         ...(seams.tools === undefined ? {} : { tools: seams.tools }),
+        ...(seams.skills === undefined ? {} : { skills: seams.skills }),
         now: seams.now(),
         ...(exec.signal === undefined ? {} : { signal: exec.signal }),
       })
@@ -250,7 +254,9 @@ export function buildAdminTool(seams: HostSeams): ToolDefinition {
         created: plan.created,
         updated: plan.updated,
         removed: plan.removed,
+        blocked: plan.blocked,
         tasks: plan.tasks.map((task) => task.title),
+        ...(plan.blocked.length === 0 ? {} : { remedy: OLD_RETRO_REMEDY }),
       }
     },
   }

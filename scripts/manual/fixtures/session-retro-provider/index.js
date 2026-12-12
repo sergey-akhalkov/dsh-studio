@@ -184,7 +184,7 @@ async function run(ctx) {
     contentIncludesHeading: definition?.content.includes('# Session retrospective') === true,
     hasAdapterNote:
       definition?.content.includes('DeepSeek Harness adapter') === true &&
-      definition?.content.includes('scripts/session-retro.ts') === true,
+      definition?.content.includes('session_retro_publish') === true,
   }
 
   const schemas = ctx.tools.schemas?.() ?? []

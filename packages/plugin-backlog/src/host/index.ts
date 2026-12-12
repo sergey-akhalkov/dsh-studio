@@ -13,10 +13,7 @@ import {
   mintInstallationToken,
   readPrivateKey,
 } from './github.js'
-import {
-  type AutomationReceiptApi,
-  buildImplementationTool,
-} from './implementation.js'
+import { type AutomationReceiptApi, buildImplementationTool } from './implementation.js'
 import { buildMonitorTool } from './monitor.js'
 import { buildProposalTool, type ReviewStatusApi } from './proposal.js'
 import { buildPublishTool } from './publisher.js'
@@ -179,6 +176,7 @@ export function apply(ctx: Context): void {
     credentials: credentials ?? { readRecord: () => Promise.resolve(undefined) },
     schedule: () => ctx.get('schedule') as ScheduleApi | undefined,
     tools: { get: (toolName: string) => ctx.tools.get(toolName) },
+    skills: { list: (request) => ctx.skills.list(request) },
     readConfig,
     now: () => Date.now(),
   }

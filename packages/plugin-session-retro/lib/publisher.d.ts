@@ -31,10 +31,17 @@
  * a label or state changed before its comment. A publisher lock means another
  * invocation is live: wait for it, or after confirming no publisher is running,
  * remove the lock file the diagnostic names and retry.
+ *
+ * Identity
+ * --------
+ * The Host tool mints the GitHub App installation token for the call and passes
+ * it through `MainOptions.env`; every `gh` child then runs with `GH_TOKEN` and
+ * `GITHUB_TOKEN` set to that token, so no automation write can fall back to the
+ * owner's stored login. A direct CLI run inherits its caller's environment.
  */
 /** Labels preflight requires and publication applies. */
 export declare const REQUIRED_LABELS: readonly ["retro", "retro:repeat", "retro:hot"];
-/** New issues allowed per window, including retries. */
+/** New issues allowed per window by default, including retries. */
 export declare const MAX_CREATES = 3;
 /** Consecutive fully observed windows that close an issue. */
 export declare const QUIET_WINDOWS = 4;
@@ -45,7 +52,7 @@ export interface CommandResult {
     stdout: string;
     stderr: string;
 }
-export type Command = (command: string, args: readonly string[]) => CommandResult;
+export type Command = (command: string, args: readonly string[], env?: NodeJS.ProcessEnv) => CommandResult;
 /** The same launcher bound to one checkout, for a Host tool that may run elsewhere. */
 export declare function processCommand(cwd: string): Command;
 /** One failure with the exit code the CLI reports. */
@@ -104,6 +111,12 @@ export type PositionsReader = (file: string) => string;
 export declare function lockFile(root: string): string;
 /** Absolute default plan path under one checkout. */
 export declare function defaultPlanFile(root: string): string;
+/**
+ * The configured retro job cap, lowered by the global ceiling of three. The
+ * registry is owner state shared with the backlog automation; an unreadable or
+ * invalid one refuses publication instead of guessing a cap.
+ */
+export declare function retroJobCap(root: string): number;
 /** Read private progress; malformed state is reported, never silently reset. */
 export declare function loadProgress(file: string): Progress;
 /** Write private progress atomically. */
@@ -266,6 +279,11 @@ export interface MainOptions {
     root?: string;
     command?: Command;
     now?: number;
+    /**
+     * The child environment for every `gh`/`openspec` call. The Host tool passes
+     * the minted installation token here; the direct CLI inherits its caller.
+     */
+    env?: NodeJS.ProcessEnv;
     out?: (line: string) => void;
     err?: (line: string) => void;
 }

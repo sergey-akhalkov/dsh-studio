@@ -2,6 +2,7 @@ import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools';
 import type { CommandRunner } from './command.js';
 import { type BacklogConfig } from './config.js';
 import { type CredentialReader, type GithubApi } from './github.js';
+import type { PreflightInput } from './preflight.js';
 import { type ScheduleApi } from './schedule.js';
 /**
  * The Host tool surface of the backlog automation: the registry read, the
@@ -21,6 +22,7 @@ export interface HostSeams {
     readonly tools: {
         get(name: string): unknown;
     } | undefined;
+    readonly skills?: PreflightInput['skills'];
     readonly readConfig: (root: string) => BacklogConfig;
     readonly now: () => number;
 }

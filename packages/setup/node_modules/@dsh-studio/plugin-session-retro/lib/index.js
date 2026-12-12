@@ -1,8 +1,9 @@
 import { createHash } from 'node:crypto';
-import { mkdirSync, renameSync, writeFileSync } from 'node:fs';
+import { mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { appInstallationToken, installationTokenEnv } from './app-token.js';
 import { collectEvidence, serializeDigest } from './evidence.js';
 import { defaultPlanFile, main, processCommand } from './publisher.js';
 /**
@@ -238,8 +239,21 @@ const PUBLISH_OUTPUT = {
 };
 /** Largest plan the model may hand to the publisher in one call. */
 const MAX_PLAN_BYTES = 256 * 1024;
+/** Mint the token or refuse the call with one remedy; no fallback identity exists. */
+async function installationToken(deps, root) {
+    if (deps.token === undefined) {
+        throw new Error('session-retro: the GitHub App installation token is unavailable: configure app.appId and app.installationId in .dsh/backlog.json and store the private key in its profile secret');
+    }
+    try {
+        return await deps.token(root);
+    }
+    catch (error) {
+        throw new Error(`session-retro: the GitHub App installation token could not be obtained (${error instanceof Error ? error.message : String(error)}); the publication is refused`);
+    }
+}
 /** Run one publisher mode and return the JSON it printed; a non-zero exit throws its remedy. */
-function runPublisher(deps, root, mode, argv) {
+async function runPublisher(deps, root, mode, argv) {
+    const token = await installationToken(deps, root);
     const output = [];
     const errors = [];
     const code = main([...argv], {
@@ -247,8 +261,10 @@ function runPublisher(deps, root, mode, argv) {
         out: (line) => output.push(line),
         err: (line) => errors.push(line),
         // The CLI runs in the target checkout; a Host tool may run anywhere, so
-        // every gh and openspec call is bound to the root explicitly.
+        // every gh and openspec call is bound to the root and the app token
+        // explicitly.
         command: deps.command ?? processCommand(root),
+        env: installationTokenEnv(token),
         ...(deps.now === undefined ? {} : { now: deps.now() }),
     });
     if (code !== 0) {
@@ -309,14 +325,35 @@ export function buildPublishTool(deps) {
                 if (Buffer.byteLength(plan, 'utf8') > MAX_PLAN_BYTES) {
                     throw new Error(`session-retro: the plan exceeds ${String(MAX_PLAN_BYTES)} bytes; split the window instead`);
                 }
+                // Stage the submission beside the saved plan. The publisher validates
+                // the plan and its window under the lock and only then replaces
+                // `.dsh/session-retro/plan.json`, so a rejected retry keeps the plan a
+                // recovery needs.
                 const file = defaultPlanFile(root);
+                const incoming = `${file}.${String(process.pid)}.incoming`;
                 mkdirSync(dirname(file), { recursive: true });
-                writeFileSync(file, plan.endsWith('\n') ? plan : `${plan}\n`, 'utf8');
-                argv.push('--plan', file);
+                writeFileSync(incoming, plan.endsWith('\n') ? plan : `${plan}\n`, 'utf8');
+                argv.push('--plan', incoming);
+                try {
+                    return await runPublisher(deps, root, action, argv);
+                }
+                finally {
+                    rmSync(incoming, { force: true });
+                }
             }
             return runPublisher(deps, root, action, argv);
         },
     };
+}
+/** Read the profile credentials service lazily; the tool acts only when invoked. */
+function secretReader(ctx) {
+    try {
+        const get = ctx.get;
+        return typeof get === 'function' ? get.call(ctx, 'credentials') : undefined;
+    }
+    catch {
+        return undefined;
+    }
 }
 /** Register the on-demand skill and the two tools; no scan runs at registration. */
 export function apply(ctx) {
@@ -324,5 +361,6 @@ export function apply(ctx) {
     ctx.tools.register(buildEvidenceTool(() => ctx.sessionQuery));
     ctx.tools.register(buildPublishTool({
         resolveRoot: workspaceOf,
+        token: (root) => appInstallationToken(root, secretReader(ctx)),
     }));
 }

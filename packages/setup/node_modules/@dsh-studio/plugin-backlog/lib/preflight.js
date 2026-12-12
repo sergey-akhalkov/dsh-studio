@@ -146,8 +146,28 @@ export async function runPreflight(input) {
         }
     }
     const retro = input.config.jobs.find((job) => job.id === 'retro');
-    if (retro?.enabled === true && input.tools?.get('session_retro_evidence') === undefined) {
-        return failure('Enable the dsh-studio-session-retro row in the profile and start a fresh session for the enabled retro job');
+    if (retro?.enabled === true) {
+        const missing = ['session_retro_evidence', 'session_retro_publish'].filter((name) => input.tools?.get(name) === undefined);
+        if (input.skills !== undefined) {
+            let listed = false;
+            try {
+                listed = (await input.skills.list({ cwd: input.root })).some((entry) => isRecord(entry) && entry.name === 'session-retro');
+            }
+            catch {
+                listed = false;
+            }
+            if (!listed)
+                missing.push('session-retro skill');
+        }
+        else {
+            missing.push('session-retro skill');
+        }
+        if (missing.length > 0) {
+            return failure(`Enable the dsh-studio-session-retro row in the profile and start a fresh session for the enabled retro job (missing: ${missing.join(', ')})`);
+        }
     }
     return { ok: true, repository, ownerLogin, appLogin };
+}
+function isRecord(value) {
+    return typeof value === 'object' && value !== null && !Array.isArray(value);
 }

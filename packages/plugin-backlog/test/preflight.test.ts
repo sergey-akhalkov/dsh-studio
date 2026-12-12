@@ -367,10 +367,81 @@ describe('backlog preflight', () => {
       gh,
       api,
       tools: { get: () => undefined },
+      skills: { list: () => Promise.resolve([{ name: 'session-retro' }]) },
     })
     expect(result.ok).toBe(false)
     if (result.ok) return
     expect(result.remedy).toContain('dsh-studio-session-retro')
+  })
+
+  it('stops when the enabled retro job holds only the evidence tool', async () => {
+    const { value } = input()
+    const config = parseBacklogConfig(
+      JSON.stringify({
+        app: { appId: '12345', installationId: '67890' },
+        jobs: [{ id: 'retro', enabled: true }],
+      }),
+      'checkout',
+    )
+    const { runner: gh } = fakeRunner(GH_COMMANDS)
+    const { api } = fakeApi()
+    const result = await runPreflight({
+      ...value,
+      config,
+      gh,
+      api,
+      tools: { get: (name) => (name === 'session_retro_evidence' ? {} : undefined) },
+      skills: { list: () => Promise.resolve([{ name: 'session-retro' }]) },
+    })
+    expect(result.ok).toBe(false)
+    if (result.ok) return
+    expect(result.remedy).toContain('session_retro_publish')
+  })
+
+  it('stops when the retro skill is missing from the Host registry', async () => {
+    const { value } = input()
+    const config = parseBacklogConfig(
+      JSON.stringify({
+        app: { appId: '12345', installationId: '67890' },
+        jobs: [{ id: 'retro', enabled: true }],
+      }),
+      'checkout',
+    )
+    const { runner: gh } = fakeRunner(GH_COMMANDS)
+    const { api } = fakeApi()
+    const result = await runPreflight({
+      ...value,
+      config,
+      gh,
+      api,
+      tools: { get: () => ({}) },
+      skills: { list: () => Promise.resolve([{ name: 'other' }]) },
+    })
+    expect(result.ok).toBe(false)
+    if (result.ok) return
+    expect(result.remedy).toContain('session-retro skill')
+  })
+
+  it('accepts an enabled retro job with both tools and the skill', async () => {
+    const { value } = input()
+    const config = parseBacklogConfig(
+      JSON.stringify({
+        app: { appId: '12345', installationId: '67890' },
+        jobs: [{ id: 'retro', enabled: true }],
+      }),
+      'checkout',
+    )
+    const { runner: gh } = fakeRunner(GH_COMMANDS)
+    const { api } = fakeApi()
+    const result = await runPreflight({
+      ...value,
+      config,
+      gh,
+      api,
+      tools: { get: () => ({}) },
+      skills: { list: () => Promise.resolve([{ name: 'session-retro' }]) },
+    })
+    expect(result).toMatchObject({ ok: true, repository: 'owner/name' })
   })
 
   it('stops with one remedy for a tracker without an adapter', async () => {

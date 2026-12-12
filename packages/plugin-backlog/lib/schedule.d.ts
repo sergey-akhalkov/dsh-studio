@@ -96,8 +96,12 @@ export interface TaskPlan {
     readonly created: readonly string[];
     readonly updated: readonly string[];
     readonly removed: readonly string[];
+    /** Enabled jobs withheld because the owner's old weekly retro task is active. */
+    readonly blocked: readonly string[];
     readonly tasks: readonly ScheduleTask[];
 }
+/** The one remedy for the retro job's migration gate. */
+export declare const OLD_RETRO_REMEDY = "Disable the owner's old weekly session-retro task; the daily retro job starts once that schedule is inactive";
 /**
  * Apply the registry to the schedule. A task of a job that is disabled or was
  * removed from the registry is deleted on bootstrap and sync alike: the
