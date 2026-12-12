@@ -14,6 +14,21 @@ export declare class PublicationRejectedError extends Error {
     readonly rule: SanitizerRule;
     constructor(rule: SanitizerRule);
 }
+/** One public-content rule: its name, its matchers, and the corpus that proves it. */
+export interface SanitizerRuleSpec {
+    readonly name: SanitizerRule;
+    readonly patterns: readonly RegExp[];
+    /** Drafts this rule must refuse; the public-tool test publishes each one. */
+    readonly refused: readonly string[];
+    /** Public drafts this rule must not refuse. */
+    readonly accepted: readonly string[];
+}
+/**
+ * The public-content rules in refusal order. Every rule carries a corpus: the
+ * suite refuses each `refused` draft by the rule's own name through the public
+ * tool and accepts every `accepted` draft, so a lost matcher fails loudly.
+ */
+export declare const SANITIZER_RULES: readonly SanitizerRuleSpec[];
 /** Reject a draft that would publish a secret, a machine path, or session material. */
 export declare function sanitizePublicContent(text: string): {
     ok: true;
@@ -46,7 +61,9 @@ export interface PublishResult {
 }
 /**
  * Publish one draft: sanitize, deduplicate, create or comment, read back, and
- * only then commit the local publication record.
+ * only then commit the local publication record. One job's publication holds
+ * its record lock from the first read to the final save, so two runs cannot
+ * both read a stale counter or overwrite each other's confirmed finding.
  */
 export declare function publishDraft(input: PublishInput): Promise<PublishResult>;
 export interface PublishToolDeps {

@@ -11,6 +11,7 @@ import {
   PublicationRejectedError,
   type PublishInput,
   publishDraft,
+  SANITIZER_RULES,
   sanitizePublicContent,
 } from '../src/host/publisher.ts'
 import { readPublication, writeIdentity, writePublication } from '../src/host/state.ts'
@@ -72,12 +73,19 @@ class FakeGithub {
   failViews = 0
   /** Report a successful reopen without changing the issue state. */
   ignoreReopen = false
+  /** Delay every labelled list, widening the window a concurrent read could use. */
+  listDelayMs = 0
   private next = 1
   readonly runner: CommandRunner = {
     run: (command, args, options) => {
       this.calls.push({ args, ...(options?.env === undefined ? {} : { env: options.env }) })
       if (command !== 'gh') return Promise.resolve({ exitCode: 1, stdout: '', stderr: 'not gh' })
-      return Promise.resolve(this.handle(args))
+      const slowList =
+        this.listDelayMs > 0 && args[0] === 'issue' && args[1] === 'list' ? this.listDelayMs : 0
+      if (slowList === 0) return Promise.resolve(this.handle(args))
+      return new Promise((resolve) => {
+        setTimeout(() => resolve(this.handle(args)), slowList)
+      })
     },
   }
 
@@ -171,6 +179,18 @@ class FakeGithub {
         stderr: '',
       }
     }
+    if (area === 'issue' && action === 'edit') {
+      const number = Number(args[2])
+      const issue = this.issues.find((entry) => entry.number === number)
+      if (issue === undefined) return { exitCode: 1, stdout: '', stderr: 'not found' }
+      for (let index = 0; index < args.length; index += 1) {
+        if (args[index] === '--add-label') {
+          const label = args[index + 1] ?? ''
+          if (label !== '' && !issue.labels.includes(label)) issue.labels.push(label)
+        }
+      }
+      return { exitCode: 0, stdout: '', stderr: '' }
+    }
     if (area === 'issue' && action === 'reopen') {
       const issue = this.issues.find((entry) => entry.number === Number(args[2]))
       if (issue === undefined) return { exitCode: 1, stdout: '', stderr: 'not found' }
@@ -192,6 +212,7 @@ class FakeGithub {
           stdout: JSON.stringify({
             number: issue.number,
             state: issue.state,
+            labels: issue.labels.map((name) => ({ name })),
             comments: issue.comments.map((body) => ({ body })),
           }),
           stderr: '',
@@ -232,6 +253,10 @@ const IDENTITY = {
 }
 
 const exec = { signal: new AbortController().signal } as unknown as ToolRunContext
+
+/** A tool context with the Host session the run identity comes from. */
+const sessionExec = (id: string): ToolRunContext =>
+  ({ signal: new AbortController().signal, agent: { id } }) as unknown as ToolRunContext
 
 function publishTool(
   root: string,
@@ -487,6 +512,7 @@ describe('issue publisher', () => {
         title: 'Slow checkout',
         body: 'A finding.',
         labels: ['Approved For Work'],
+        runId: 'run-1',
       },
       exec,
     )
@@ -835,5 +861,304 @@ describe('issue publisher', () => {
     expect(callsOf(github, 'issue', 'reopen')).toHaveLength(0)
     expect(callsOf(github, 'issue', 'comment')).toHaveLength(0)
     expect(callsOf(github, 'issue', 'create')).toHaveLength(0)
+  })
+
+  it('keeps one named rule and a provable corpus for every sanitizer rule', () => {
+    // A lost, renamed, or reordered rule fails here before any publication test.
+    expect(SANITIZER_RULES.map((rule) => rule.name)).toEqual([
+      'secret',
+      'machine path',
+      'session identifier',
+      'session quote',
+    ])
+    for (const rule of SANITIZER_RULES) {
+      expect(rule.patterns.length, rule.name).toBeGreaterThan(0)
+      expect(rule.refused.length, rule.name).toBeGreaterThanOrEqual(4)
+      expect(rule.accepted.length, rule.name).toBeGreaterThanOrEqual(2)
+      for (const text of rule.refused) {
+        expect(
+          rule.patterns.some((pattern) => pattern.test(text)),
+          `${rule.name}: ${text}`,
+        ).toBe(true)
+        expect(sanitizePublicContent(text), `${rule.name}: ${text}`).toEqual({
+          ok: false,
+          rule: rule.name,
+        })
+      }
+      for (const text of rule.accepted) {
+        expect(sanitizePublicContent(text), `${rule.name}: ${text}`).toEqual({ ok: true })
+      }
+    }
+  })
+
+  it('refuses every rule corpus example on create and on the follow-up comment', async () => {
+    const { root, github, config } = await setup()
+    const tool = publishTool(root, github, config)
+    // The canonical issue exists first, so one attempt per example takes the
+    // create path and the canonical title takes the comment path.
+    await tool.execute(
+      {
+        job: 'exploratory',
+        title: 'Slow checkout',
+        body: 'The checkout is slow.',
+        occurrence: 'window-0',
+        runId: 'run-0',
+      },
+      exec,
+    )
+    expect(callsOf(github, 'issue', 'create')).toHaveLength(1)
+    for (const rule of SANITIZER_RULES) {
+      for (const text of rule.refused) {
+        for (const title of ['Slow checkout', `Finding ${rule.name}`]) {
+          const before = github.calls.length
+          await expect(
+            tool.execute(
+              {
+                job: 'exploratory',
+                title,
+                body: text,
+                occurrence: 'window-1',
+                runId: 'run-1',
+              },
+              exec,
+            ),
+          ).rejects.toMatchObject({ name: 'PublicationRejectedError', rule: rule.name })
+          expect(github.calls, `${rule.name}: ${text}`).toHaveLength(before)
+        }
+      }
+    }
+    expect(callsOf(github, 'issue', 'comment')).toHaveLength(0)
+    expect(callsOf(github, 'issue', 'create')).toHaveLength(1)
+  })
+
+  it('stops on a tracker without an adapter before minting a token or calling gh', async () => {
+    const root = await tempRoot()
+    await writeIdentity(root, IDENTITY)
+    const github = new FakeGithub()
+    const config = parseBacklogConfig(JSON.stringify({ tracker: 'onedev' }), root)
+    let tokens = 0
+    const tool = buildPublishTool({
+      resolveRoot: () => root,
+      gh: github.runner,
+      token: () => {
+        tokens += 1
+        return Promise.resolve('ghs_app')
+      },
+      readConfig: () => config,
+    })
+    await expect(
+      tool.execute({ job: 'exploratory', title: 'Slow checkout', body: 'A finding.' }, exec),
+    ).rejects.toThrow(/tracker "github".*onedev/u)
+    expect(tokens).toBe(0)
+    expect(github.calls).toHaveLength(0)
+  })
+
+  it('does not lose a concurrent publication or exceed the cap', async () => {
+    const root = await tempRoot()
+    await writeIdentity(root, IDENTITY)
+    const github = new FakeGithub()
+    const config = parseBacklogConfig(
+      JSON.stringify({ jobs: [{ id: 'exploratory', cap: 2 }] }),
+      root,
+    )
+    const stored = await publishDraft(
+      input(root, github, config, { cap: 2, runId: 'run-1', occurrence: 'window-0' }),
+    )
+    expect(stored).toMatchObject({ action: 'created', issue: 1 })
+    github.listDelayMs = 25
+    const [left, right] = await Promise.all([
+      publishDraft(
+        input(root, github, config, {
+          cap: 2,
+          runId: 'run-1',
+          occurrence: 'window-1',
+          title: 'First concurrent finding',
+          body: 'The first concurrent finding.',
+        }),
+      ),
+      publishDraft(
+        input(root, github, config, {
+          cap: 2,
+          runId: 'run-1',
+          occurrence: 'window-2',
+          title: 'Second concurrent finding',
+          body: 'The second concurrent finding.',
+        }),
+      ),
+    ])
+    expect([left.action, right.action].sort()).toEqual(['capped', 'created'])
+    expect(callsOf(github, 'issue', 'create')).toHaveLength(2)
+    expect(github.issues).toHaveLength(2)
+    const record = await readPublication(root, 'exploratory')
+    expect(record?.runs).toEqual({ 'run-1': 2 })
+    expect(Object.keys(record?.findings ?? {})).toHaveLength(2)
+  })
+
+  it('reconciles an unfinished create and counts it once', async () => {
+    const root = await tempRoot()
+    await writeIdentity(root, IDENTITY)
+    const github = new FakeGithub()
+    const config = parseBacklogConfig(
+      JSON.stringify({ jobs: [{ id: 'exploratory', cap: 1 }] }),
+      root,
+    )
+    const title = 'Slow checkout'
+    const fingerprint = fingerprintOf('exploratory', title)
+    const call = {
+      title,
+      body: 'The checkout takes 40 seconds on a warm cache.',
+      labels: ['priority:P2'],
+      occurrence: 'window-1',
+      runId: 'run-1',
+      cap: 1,
+    }
+    // The create lands, then its read-back fails: the record must keep a note.
+    github.failViews = 1
+    await expect(publishDraft(input(root, github, config, call))).rejects.toThrow(
+      /transient read failure/u,
+    )
+    expect(callsOf(github, 'issue', 'create')).toHaveLength(1)
+    expect((await readPublication(root, 'exploratory'))?.pending?.[fingerprint]).toMatchObject({
+      runId: 'run-1',
+      occurrence: 'window-1',
+    })
+    // The retry finds the issue, confirms it, and counts the create exactly once.
+    const retry = await publishDraft(input(root, github, config, call))
+    expect(retry).toMatchObject({ action: 'created', issue: 1 })
+    expect(callsOf(github, 'issue', 'comment')).toHaveLength(0)
+    expect(callsOf(github, 'issue', 'create')).toHaveLength(1)
+    const record = await readPublication(root, 'exploratory')
+    expect(record).toMatchObject({
+      runs: { 'run-1': 1 },
+      findings: { [fingerprint]: { issue: 1 } },
+    })
+    expect(record?.pending).toBeUndefined()
+    // The recovered run has used its only slot: a second finding is capped.
+    const next = await publishDraft(
+      input(root, github, config, {
+        ...call,
+        title: 'Second finding',
+        body: 'A second finding in the same run.',
+      }),
+    )
+    expect(next.action).toBe('capped')
+    expect(callsOf(github, 'issue', 'create')).toHaveLength(1)
+  })
+
+  it('treats a confirmed event replay as finished and never reopens', async () => {
+    const { root, github, config } = await setup()
+    const publish = (occurrence: string): ReturnType<typeof publishDraft> =>
+      publishDraft(
+        input(root, github, config, {
+          occurrence,
+          body: `The checkout is slow in ${occurrence}.`,
+        }),
+      )
+    expect(await publish('window-1')).toMatchObject({ action: 'created' })
+    expect(await publish('window-2')).toMatchObject({ action: 'commented' })
+    // The creation used to carry no event id, so this replay commented again.
+    expect(await publish('window-1')).toMatchObject({ action: 'unchanged' })
+    expect(await publish('window-3')).toMatchObject({ action: 'commented' })
+    const issue = github.issues[0]
+    if (issue === undefined) throw new Error('the first issue is missing')
+    issue.state = 'CLOSED'
+    const replay = await publish('window-2')
+    expect(replay).toMatchObject({ action: 'unchanged', issue: 1 })
+    expect(issue.state).toBe('CLOSED')
+    expect(callsOf(github, 'issue', 'reopen')).toHaveLength(0)
+    expect(callsOf(github, 'issue', 'comment')).toHaveLength(2)
+    expect(
+      (await readPublication(root, 'exploratory'))?.findings[
+        fingerprintOf('exploratory', 'Slow checkout')
+      ],
+    ).toMatchObject({ lastOccurrence: 'window-3' })
+  })
+
+  it('restores a required label on update without editing the body', async () => {
+    const { root, github, config } = await setup()
+    await publishDraft(input(root, github, config, { labels: ['priority:2'] }))
+    const issue = github.issues[0]
+    if (issue === undefined) throw new Error('the first issue is missing')
+    const body = issue.body
+    issue.labels = issue.labels.filter((label) => label !== 'priority:2')
+    issue.state = 'CLOSED'
+    const recurrence = await publishDraft(
+      input(root, github, config, { labels: ['priority:1'], occurrence: 'window-2' }),
+    )
+    expect(recurrence).toMatchObject({ action: 'reopened', issue: issue.number })
+    expect(issue.labels).toContain('exploratory testing')
+    expect(issue.labels).toContain('priority:1')
+    expect(issue.body).toBe(body)
+    const edits = callsOf(github, 'issue', 'edit')
+    expect(edits).toHaveLength(1)
+    expect(edits[0]).not.toContain('--body')
+    expect(callsOf(github, 'issue', 'comment')).toHaveLength(1)
+    expect(issue.comments).toHaveLength(1)
+  })
+
+  it('keys the cap by the Host session run, not by the occurrence', async () => {
+    const root = await tempRoot()
+    await writeIdentity(root, IDENTITY)
+    const github = new FakeGithub()
+    const config = parseBacklogConfig(
+      JSON.stringify({ jobs: [{ id: 'exploratory', cap: 1 }] }),
+      root,
+    )
+    const tool = publishTool(root, github, config)
+    const first = await tool.execute(
+      {
+        job: 'exploratory',
+        title: 'Area A finding',
+        body: 'The first area finding.',
+        occurrence: 'area-a',
+      },
+      sessionExec('session-1'),
+    )
+    const second = await tool.execute(
+      {
+        job: 'exploratory',
+        title: 'Area B finding',
+        body: 'The second area finding.',
+        occurrence: 'area-b',
+      },
+      sessionExec('session-1'),
+    )
+    expect(first).toMatchObject({ action: 'created' })
+    expect(second).toMatchObject({ action: 'capped' })
+    expect(callsOf(github, 'issue', 'create')).toHaveLength(1)
+    expect((await readPublication(root, 'exploratory'))?.runs).toEqual({ 'session-1': 1 })
+    // A new scheduled session is a new run and has its own cap.
+    const nextSession = await tool.execute(
+      {
+        job: 'exploratory',
+        title: 'Area C finding',
+        body: 'The third area finding.',
+        occurrence: 'area-c',
+      },
+      sessionExec('session-2'),
+    )
+    expect(nextSession).toMatchObject({ action: 'created' })
+    // The runtime agent carries its id on the session header too.
+    const headerSession = await tool.execute(
+      {
+        job: 'exploratory',
+        title: 'Area D finding',
+        body: 'The fourth area finding.',
+        occurrence: 'area-d',
+      },
+      {
+        signal: new AbortController().signal,
+        agent: { session: { header: { id: 'session-3' } } },
+      } as unknown as ToolRunContext,
+    )
+    expect(headerSession).toMatchObject({ action: 'created' })
+  })
+
+  it('requires a run identity before any GitHub call', async () => {
+    const { root, github, config } = await setup()
+    await expect(publishDraft(input(root, github, config, { runId: '' }))).rejects.toThrow(
+      /run id is required/u,
+    )
+    expect(github.calls).toHaveLength(0)
   })
 })

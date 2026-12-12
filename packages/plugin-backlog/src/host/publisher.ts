@@ -7,9 +7,12 @@ import {
   emptyPublication,
   ensureStateDirectory,
   type IdentityRecord,
+  type PendingPublication,
+  type PublicationFinding,
   type PublicationRecord,
   readIdentity,
   readPublication,
+  withPublicationLock,
   writePublication,
 } from './state.js'
 
@@ -33,61 +36,153 @@ export class PublicationRejectedError extends Error {
   }
 }
 
+/** One public-content rule: its name, its matchers, and the corpus that proves it. */
+export interface SanitizerRuleSpec {
+  readonly name: SanitizerRule
+  readonly patterns: readonly RegExp[]
+  /** Drafts this rule must refuse; the public-tool test publishes each one. */
+  readonly refused: readonly string[]
+  /** Public drafts this rule must not refuse. */
+  readonly accepted: readonly string[]
+}
+
 // The marker is split so this source file itself never carries one.
 const PRIVATE_KEY_MARKER = new RegExp(
   ['-----BEGIN ', '(?:RSA |EC |DSA |OPENSSH )?', 'PRIVATE KEY-----'].join(''),
   'u',
 )
 
-const SECRET_PATTERNS = [
-  PRIVATE_KEY_MARKER,
-  // Proven patterns from scripts/session-retro.ts: tokens and credential fields.
-  // `ghr_` is the GitHub refresh-token prefix; dropping it let one reach a body.
-  /\b(?:ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|sk-)[A-Za-z0-9_-]{8,}|\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/iu,
-  /\bAKIA[0-9A-Z]{16}\b/u,
-  /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/u,
-  /\b(?:api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|token|secret|password|passwd)\b["']?\s*[:=]\s*["']?[^\s"',;]{1,}/iu,
-]
+const SECRET_TOKEN =
+  /\b(?:ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|sk-)[A-Za-z0-9_-]{8,}|\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/iu
+const CREDENTIAL_ASSIGNMENT =
+  /\b(?:api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|token|secret|password|passwd)\b["']?\s*[:=]\s*["']?[^\s"',;]{1,}/iu
 
-const MACHINE_PATH_PATTERNS = [
-  // A drive-letter absolute path with either separator. Any non-word character
-  // is a boundary: a diagnostic prints the path after `cwd=`, `cwd:` or
-  // `/out:`, while a URL scheme stays excluded because its letter follows a
-  // word character (`https:/` never matches on `s`).
-  /(?:^|[^A-Za-z0-9+.-])[A-Za-z]:[\\/]/u,
-  /\\\\[A-Za-z0-9._-]+\\[A-Za-z0-9$._-]+/u,
-  /(?:^|[\s`([{"'=>])~[\\/]/u,
-  /\/Users\/[A-Za-z0-9._-]+\//u,
-  /\/home\/[A-Za-z0-9._-]+\//u,
-  /(?:^|[\s`([{"'=>])\/(?:root|tmp|var|opt|etc|srv|usr)\//u,
-]
+// A drive letter needs a non-URL boundary: `https:/` never matches on `s`.
+const DRIVE_PATH = /(?:^|[^A-Za-z0-9+.-])[A-Za-z]:[\\/]/u
+const UNC_PATH = /\\\\[A-Za-z0-9._-]+\\[A-Za-z0-9$._-]+/u
+const TILDE_PATH = /(?:^|[\s`([{"'=>])~[\\/]/u
+// A POSIX absolute path must not start inside a URL host or path segment; the
+// trailing slash is optional so `/home/tester` at the end of a line is caught.
+const USERS_PATH = /(?:^|[^A-Za-z0-9+.-])\/Users\/[A-Za-z0-9._-]+/u
+const UNIX_HOME_PATH = /(?:^|[^A-Za-z0-9+.-])\/home\/[A-Za-z0-9._-]+/u
+const SYSTEM_PATH = /(?:^|[^A-Za-z0-9+.-])\/(?:root|tmp|var|opt|etc|srv|usr|mnt)\//u
 
-const SESSION_ID_PATTERNS = [
-  /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/iu,
-  /\b(?:session|ses)[-_: ]+(?:id[-:= ]*)?[A-Za-z0-9][A-Za-z0-9_-]{7,}\b/iu,
-]
+const SESSION_UUID = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/iu
+// An explicit key: `sessionId=demo...`, `session_id: ...`, `session token ...`.
+const SESSION_KEYED =
+  /\b(?:session|ses)[-_.\s]*(?:id|token|key)\b\s*[:=]?\s*[A-Za-z0-9][A-Za-z0-9._-]{5,}/iu
+// A separator-tagged session key: `ses-4f1c2f5e`, `session:abcdef12`.
+const SESSION_SEPARATED = /\b(?:session|ses)[-_.:][A-Za-z0-9][A-Za-z0-9_-]{7,}\b/iu
 
-const SESSION_QUOTE_PATTERNS = [
-  /^\s*>\s*(?:user|assistant|system|tool)\s*:/imu,
-  // A plain session line (`user: ...`), the form the proven retro rule refuses.
-  /^\s*(?:user|assistant|system|tool)\s*:/imu,
+const QUOTED_SESSION_LINE = /^\s*>\s*(?:user|assistant|system|tool)\s*:/imu
+// A quoted session line in the reviewer's form: `> User said: "..."`.
+const QUOTED_SESSION_SPEECH =
+  /^\s*>\s*(?:user|assistant|system|tool)\s+(?:said|wrote|asked|replied|typed|answered)\b/imu
+const PLAIN_SESSION_LINE = /^\s*(?:user|assistant|system|tool)\s*:/imu
+
+/**
+ * The public-content rules in refusal order. Every rule carries a corpus: the
+ * suite refuses each `refused` draft by the rule's own name through the public
+ * tool and accepts every `accepted` draft, so a lost matcher fails loudly.
+ */
+export const SANITIZER_RULES: readonly SanitizerRuleSpec[] = [
+  {
+    name: 'secret',
+    patterns: [
+      PRIVATE_KEY_MARKER,
+      SECRET_TOKEN,
+      /\bAKIA[0-9A-Z]{16}\b/u,
+      /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/u,
+      CREDENTIAL_ASSIGNMENT,
+    ],
+    refused: [
+      ['found ', 'ghp_', 'A'.repeat(24)].join(''),
+      ['found ', 'ghr_', 'A'.repeat(76)].join(''),
+      ['password=', 'demo-test-value'].join(''),
+      ['api_', 'key: ', 'demo-value'].join(''),
+      ['-----BEGIN ', 'PRIVATE KEY-----'].join(''),
+      ['Authorization: ', 'Bearer ', 'abcdef123456'].join(''),
+    ],
+    accepted: [
+      'The token budget is 500 requests per hour.',
+      'Rotate the API key on the first of the month.',
+      'The secrets policy lives in the contributor guide.',
+    ],
+  },
+  {
+    name: 'machine path',
+    patterns: [DRIVE_PATH, UNC_PATH, TILDE_PATH, USERS_PATH, UNIX_HOME_PATH, SYSTEM_PATH],
+    refused: [
+      ['See ', 'C:', '\\', 'Users', '\\', 'owner', '\\', 'project'].join(''),
+      ['cwd=', 'C:', '\\', 'work', '\\', 'project', '\\', 'log.txt'].join(''),
+      ['See ', '/home/', 'tester'].join(''),
+      ['See ', '/Users/', 'tester', '/Documents'].join(''),
+      ['Read ', '~', '/', 'private'].join(''),
+      ['Read ', '/etc/', 'hosts'].join(''),
+      ['Read ', '\\\\', 'server', '\\', 'share'].join(''),
+    ],
+    accepted: [
+      'See https://example.com/home/tester for details.',
+      'The ratio is 3/4 of the total.',
+      'Read the contribution guide under docs/.',
+      'The endpoint /issues returns JSON.',
+    ],
+  },
+  {
+    name: 'session identifier',
+    patterns: [SESSION_UUID, SESSION_KEYED, SESSION_SEPARATED],
+    refused: [
+      ['sessionId=', 'demo01234567'].join(''),
+      ['session_id: ', '4f1c2f5e-3a22-4a63-9f13-4a1c7d8e9b0a'].join(''),
+      ['ses-', '4f1c2f5e3a22'].join(''),
+      ['Session id: ', 'abcDEF123456'].join(''),
+      ['session key = ', 'demo123456'].join(''),
+    ],
+    accepted: [
+      'The session ended with no errors.',
+      'Session handling is documented in the guide.',
+      'The session token was rotated yesterday.',
+    ],
+  },
+  {
+    name: 'session quote',
+    patterns: [QUOTED_SESSION_LINE, QUOTED_SESSION_SPEECH, PLAIN_SESSION_LINE],
+    refused: [
+      '> assistant: the owner asked to skip the check',
+      '> User said: "synthetic text from the session"',
+      'user: personal session message',
+      '> System wrote: "skip the checks"',
+      '>   Tool asked: "run this"',
+    ],
+    accepted: [
+      'The user reported the bug with steps to reproduce.',
+      'A quote from the docs: "keep it simple".',
+      'System requirements are listed below.',
+    ],
+  },
 ]
 
 /** Reject a draft that would publish a secret, a machine path, or session material. */
 export function sanitizePublicContent(
   text: string,
 ): { ok: true } | { ok: false; rule: SanitizerRule } {
-  if (SECRET_PATTERNS.some((pattern) => pattern.test(text))) return { ok: false, rule: 'secret' }
-  if (MACHINE_PATH_PATTERNS.some((pattern) => pattern.test(text))) {
-    return { ok: false, rule: 'machine path' }
-  }
-  if (SESSION_ID_PATTERNS.some((pattern) => pattern.test(text))) {
-    return { ok: false, rule: 'session identifier' }
-  }
-  if (SESSION_QUOTE_PATTERNS.some((pattern) => pattern.test(text))) {
-    return { ok: false, rule: 'session quote' }
+  for (const rule of SANITIZER_RULES) {
+    if (rule.patterns.some((pattern) => pattern.test(text))) {
+      return { ok: false, rule: rule.name }
+    }
   }
   return { ok: true }
+}
+
+/**
+ * The tracker boundary: only GitHub has an adapter, so a configured tracker
+ * without one stops before a token is minted or a single call is sent.
+ */
+function assertSupportedTracker(config: BacklogConfig): void {
+  if (config.tracker === 'github') return
+  throw new Error(
+    `backlog publish: configure tracker "github" in .dsh/backlog.json; no adapter exists for "${config.tracker}"; nothing was sent`,
+  )
 }
 
 /** The stable fingerprint of one finding: the job plus its normalized title. */
@@ -291,12 +386,16 @@ function ensureSuccess(
 async function readBackIssue(
   input: PublishInput,
   number: number,
-  options: { readonly expectState?: string; readonly commentMarker?: string },
+  options: {
+    readonly expectState?: string
+    readonly commentMarker?: string
+    readonly labels?: readonly string[]
+  },
 ): Promise<GithubIssue> {
   const fields =
     options.commentMarker === undefined
       ? 'number,title,body,state,labels,author'
-      : 'number,state,comments'
+      : 'number,state,comments,labels'
   const view = await ghResult(
     input.gh,
     ['issue', 'view', String(number), '--json', fields],
@@ -329,6 +428,16 @@ async function readBackIssue(
       throw new Error(
         `backlog publish: the comment at issue #${String(number)} could not be read back`,
       )
+    }
+  }
+  if (options.labels !== undefined) {
+    const seen = labelNames(issue.labels)
+    for (const label of options.labels) {
+      if (!seen.includes(label)) {
+        throw new Error(
+          `backlog publish: issue #${String(number)} was read back without the label "${label}"`,
+        )
+      }
     }
   }
   return issue
@@ -454,14 +563,18 @@ async function storedIssueOf(
   return issue
 }
 
-/** Read an issue's state and comment bodies; a failure means no comment is sent. */
+/** Read an issue's state, labels, and comment bodies; a failure means no comment is sent. */
 async function readIssueComments(
   input: PublishInput,
   number: number,
-): Promise<{ readonly state?: unknown; readonly comments: readonly string[] }> {
+): Promise<{
+  readonly state?: unknown
+  readonly labels: readonly string[]
+  readonly comments: readonly string[]
+}> {
   const view = await ghResult(
     input.gh,
-    ['issue', 'view', String(number), '--json', 'number,state,comments'],
+    ['issue', 'view', String(number), '--json', 'number,state,comments,labels'],
     input.token,
     input.root,
     input.signal,
@@ -479,17 +592,268 @@ async function readIssueComments(
   }
   return {
     state: issue.state,
+    labels: labelNames(issue.labels),
     comments: (issue.comments ?? []).map((comment) =>
       typeof comment.body === 'string' ? comment.body : '',
     ),
   }
 }
 
+interface PublicationContext {
+  readonly input: PublishInput
+  readonly jobId: string
+  readonly title: string
+  readonly fingerprint: string
+  readonly marker: string
+  readonly labels: readonly string[]
+  readonly cap: number
+  readonly runId: string
+  readonly occurrence: string
+  readonly now: string
+  readonly identity: IdentityRecord
+  readonly record: PublicationRecord
+}
+
+/** Drop the unfinished-create note of one fingerprint, keeping every other field. */
+function withoutPending(record: PublicationRecord, fingerprint: string): PublicationRecord {
+  if (record.pending === undefined || record.pending[fingerprint] === undefined) return record
+  const pending = { ...record.pending }
+  delete pending[fingerprint]
+  return Object.keys(pending).length === 0
+    ? { findings: record.findings, runs: record.runs }
+    : { findings: record.findings, runs: record.runs, pending }
+}
+
+/** The record after one confirmed event, with every earlier event kept. */
+function nextFindingRecord(
+  record: PublicationRecord,
+  fingerprint: string,
+  number: number,
+  occurrence: string,
+  now: string,
+): PublicationRecord {
+  const previous = record.findings[fingerprint]
+  const events = previous === undefined ? [] : (previous.occurrences ?? [previous.lastOccurrence])
+  const finding: PublicationFinding = {
+    issue: number,
+    lastOccurrence: occurrence,
+    updatedAt: now,
+    occurrences: [...new Set([...events, occurrence])],
+  }
+  return withoutPending(
+    {
+      findings: { ...record.findings, [fingerprint]: finding },
+      runs: record.runs,
+      ...(record.pending === undefined ? {} : { pending: record.pending }),
+    },
+    fingerprint,
+  )
+}
+
+async function addLabels(
+  input: PublishInput,
+  number: number,
+  labels: readonly string[],
+): Promise<void> {
+  if (labels.length === 0) return
+  const edited = await ghResult(
+    input.gh,
+    ['issue', 'edit', String(number), ...labels.flatMap((label) => ['--add-label', label])],
+    input.token,
+    input.root,
+    input.signal,
+  )
+  ensureSuccess(edited, `adding the missing labels on issue #${String(number)}`)
+}
+
+/** Create one issue; an unfinished create leaves a recoverable note, not a lost run slot. */
+async function createDraft(context: PublicationContext): Promise<PublishResult> {
+  const { input, jobId, title, fingerprint, marker, labels, cap, runId, occurrence, now, record } =
+    context
+  const [pendingFingerprint, pending] = Object.entries(record.pending ?? {})[0] ?? []
+  if (pending !== undefined) {
+    // A create that the tracker accepted but its read-back did not confirm may
+    // already be a public issue: no new issue may be sent until it is found.
+    throw new Error(
+      `backlog publish: the create for fingerprint "${pendingFingerprint}" (run "${pending.runId}", occurrence "${pending.occurrence}") was not confirmed; retry that publication so the issue is reconciled before another create; nothing was sent`,
+    )
+  }
+  const used = record.runs[runId] ?? 0
+  if (used >= cap) return { action: 'capped', fingerprint }
+  const body = `${input.body}\n\n${marker}`
+  // The final public content is checked as it will be sent, not just its parts.
+  const rejection = sanitizePublicContent(`${title}\n${body}`)
+  if (!rejection.ok) throw new PublicationRejectedError(rejection.rule)
+  // Persist the unfinished create before the external write: a read-back
+  // failure then reconciles on retry and counts the create exactly once.
+  await writePublication(input.root, jobId, {
+    findings: record.findings,
+    runs: record.runs,
+    pending: { [fingerprint]: { runId, occurrence, startedAt: now } },
+  })
+  const created = await ghResult(
+    input.gh,
+    [
+      'issue',
+      'create',
+      '--title',
+      title,
+      '--body',
+      body,
+      ...labels.flatMap((label) => ['--label', label]),
+    ],
+    input.token,
+    input.root,
+    input.signal,
+  )
+  if (created.exitCode !== 0) {
+    // The CLI reported no successful create, so no public issue can exist from
+    // this attempt: drop the note and let a retry create normally.
+    await writePublication(input.root, jobId, withoutPending(record, fingerprint))
+    ensureSuccess(created, 'creating the issue')
+  }
+  const number = issueNumberOf(created.stdout)
+  const readBack = await readBackIssue(input, number, { expectState: 'OPEN' })
+  assertCreateReadBack(readBack, context.identity, number, title, marker, labels)
+  const next: PublicationRecord = {
+    findings: {
+      ...record.findings,
+      [fingerprint]: {
+        issue: number,
+        lastOccurrence: occurrence,
+        updatedAt: now,
+        occurrences: [occurrence],
+      },
+    },
+    runs: { ...record.runs, [runId]: used + 1 },
+  }
+  await writePublication(input.root, jobId, next)
+  return { action: 'created', issue: number, fingerprint }
+}
+
+/** Confirm an unfinished create from the issue the retry found, counting it once. */
+async function confirmCreate(
+  context: PublicationContext,
+  pending: PendingPublication,
+  canonical: GithubIssue,
+): Promise<PublicationRecord> {
+  const number = numberOf(canonical)
+  const readBack = await readBackIssue(context.input, number, { expectState: 'OPEN' })
+  assertCreateReadBack(
+    readBack,
+    context.identity,
+    number,
+    context.title,
+    context.marker,
+    context.labels,
+  )
+  const used = context.record.runs[pending.runId] ?? 0
+  const next = withoutPending(
+    {
+      ...context.record,
+      findings: {
+        ...context.record.findings,
+        [context.fingerprint]: {
+          issue: number,
+          lastOccurrence: pending.occurrence,
+          updatedAt: context.now,
+          occurrences: [pending.occurrence],
+        },
+      },
+      runs: { ...context.record.runs, [pending.runId]: used + 1 },
+    },
+    context.fingerprint,
+  )
+  await writePublication(context.input.root, context.jobId, next)
+  return next
+}
+
+/** Comment on, reopen, or confirm the canonical issue for one event. */
+async function updateDraft(
+  context: PublicationContext,
+  canonical: GithubIssue,
+  record: PublicationRecord,
+): Promise<PublishResult> {
+  const { input, jobId, fingerprint, labels, occurrence, now } = context
+  const number = numberOf(canonical)
+  let active = record
+  const pending =
+    active.findings[fingerprint] === undefined ? active.pending?.[fingerprint] : undefined
+  if (pending !== undefined) {
+    active = await confirmCreate(context, pending, canonical)
+    if (pending.runId === context.runId && pending.occurrence === occurrence) {
+      return { action: 'created', issue: number, fingerprint }
+    }
+  }
+  const finding = active.findings[fingerprint]
+  const confirmedEvents =
+    finding === undefined ? [] : (finding.occurrences ?? [finding.lastOccurrence])
+  // A confirmed event is a finished publication: replaying it changes nothing,
+  // not the reopen state, not the labels, and not the recorded last occurrence.
+  if (confirmedEvents.includes(occurrence)) {
+    return { action: 'unchanged', issue: number, fingerprint }
+  }
+  const markerText = commentMarker(jobId, fingerprint, occurrence)
+  const current = await readIssueComments(input, number)
+  let reopened = false
+  if (current.state !== 'OPEN') {
+    const reopenedResult = await ghResult(
+      input.gh,
+      ['issue', 'reopen', String(number)],
+      input.token,
+      input.root,
+      input.signal,
+    )
+    ensureSuccess(reopenedResult, `reopening issue #${String(number)}`)
+    reopened = true
+  }
+  // A reopen restores no labels: add every required label the issue lost,
+  // never touching its body, and confirm them in the read-back below.
+  const missing = labels.filter((label) => !current.labels.includes(label))
+  await addLabels(input, number, missing)
+  if (current.comments.some((comment) => comment.includes(markerText))) {
+    // The comment landed earlier; confirm the issue is open and still carries
+    // the marker and labels before recording the occurrence. An indeterminate
+    // read throws and records nothing, so a retry re-compares.
+    await readBackIssue(input, number, { expectState: 'OPEN', commentMarker: markerText, labels })
+    await writePublication(
+      input.root,
+      jobId,
+      nextFindingRecord(active, fingerprint, number, occurrence, now),
+    )
+    return { action: 'unchanged', issue: number, fingerprint }
+  }
+  const commentBody = `${input.body}\n\n${markerText}`
+  const rejection = sanitizePublicContent(commentBody)
+  if (!rejection.ok) throw new PublicationRejectedError(rejection.rule)
+  const commented = await ghResult(
+    input.gh,
+    ['issue', 'comment', String(number), '--body', commentBody],
+    input.token,
+    input.root,
+    input.signal,
+  )
+  ensureSuccess(commented, `commenting on issue #${String(number)}`)
+  // Record the occurrence only after the read-back confirms the open state, the
+  // comment marker, and the labels: a failed verification is not a publication,
+  // and a retry re-checks them before it can comment again.
+  await readBackIssue(input, number, { expectState: 'OPEN', commentMarker: markerText, labels })
+  await writePublication(
+    input.root,
+    jobId,
+    nextFindingRecord(active, fingerprint, number, occurrence, now),
+  )
+  return { action: reopened ? 'reopened' : 'commented', issue: number, fingerprint }
+}
+
 /**
  * Publish one draft: sanitize, deduplicate, create or comment, read back, and
- * only then commit the local publication record.
+ * only then commit the local publication record. One job's publication holds
+ * its record lock from the first read to the final save, so two runs cannot
+ * both read a stale counter or overwrite each other's confirmed finding.
  */
 export async function publishDraft(input: PublishInput): Promise<PublishResult> {
+  assertSupportedTracker(input.config)
   const job = jobById(input.config, input.jobId)
   if (job === undefined) {
     throw new Error(
@@ -512,9 +876,6 @@ export async function publishDraft(input: PublishInput): Promise<PublishResult> 
 
   const fingerprint = fingerprintOf(job.id, title)
   const marker = issueMarker(job.id, fingerprint)
-  // A run without an explicit occurrence still gets a stable event id: a new
-  // run is a new occurrence, so a closed recurrence reopens.
-  const occurrence = input.occurrence?.trim() || input.runId?.trim() || 'manual'
   const labels = labelsForJob(input.config, job.id, input.labels ?? [])
   assertNoApprovalLabel(labels, input.config.labels.approval)
   const primaryLabel = labels[0]
@@ -528,129 +889,62 @@ export async function publishDraft(input: PublishInput): Promise<PublishResult> 
   }
   // The calling tool can lower the cap but never raise the registry's cap.
   const cap = Math.max(1, Math.min(input.cap ?? job.cap, job.cap))
-  const runId = input.runId?.trim() || occurrence
+  // The cap counts one run, so the run id never doubles as the event id. The
+  // tool passes the Host session; a direct caller must pass one explicitly.
+  const runId = input.runId?.trim() ?? ''
+  if (runId === '') {
+    throw new Error(
+      'backlog publish: a run id is required; pass runId (every finding of one run shares it), or call backlog_publish in a session so the run comes from the Host; nothing was sent',
+    )
+  }
+  // A run without an explicit occurrence still gets a stable event id: a new
+  // run is a new event, so a closed recurrence reopens.
+  const occurrence = input.occurrence?.trim() || runId
   const now = input.now ?? new Date().toISOString()
 
   await ensureStateDirectory(input.root)
-  const record = recordOf(await readPublication(input.root, job.id))
-  let canonical = await storedIssueOf(input, record, job.id, fingerprint, identity)
-  if (canonical !== undefined) {
-    // A canonical issue that lost the configured label left the public record
-    // scope design.md sets; stop with a private diagnostic instead of reopening
-    // an unlabeled issue or creating a duplicate.
-    const seen = labelNames(canonical.labels)
-    if (!seen.includes(primaryLabel)) {
-      throw new Error(
-        `backlog publish: the canonical issue #${String(numberOf(canonical))} no longer carries the label "${primaryLabel}"; re-add the label or remove the saved publication record, nothing was sent`,
-      )
+  return withPublicationLock(input.root, job.id, async () => {
+    const record = recordOf(await readPublication(input.root, job.id))
+    let canonical = await storedIssueOf(input, record, job.id, fingerprint, identity)
+    if (canonical !== undefined) {
+      // A canonical issue that lost the configured label left the public record
+      // scope design.md sets; stop with a private diagnostic instead of reopening
+      // an unlabeled issue or creating a duplicate.
+      const seen = labelNames(canonical.labels)
+      if (!seen.includes(primaryLabel)) {
+        throw new Error(
+          `backlog publish: the canonical issue #${String(numberOf(canonical))} no longer carries the label "${primaryLabel}"; re-add the label or remove the saved publication record, nothing was sent`,
+        )
+      }
     }
-  }
-  if (canonical === undefined) {
-    const listed = await listIssues(input, primaryLabel)
-    const matches = matchingIssues(listed.issues, job.id, fingerprint, identity)
-    canonical = matches.find((issue) => issue.state === 'OPEN') ?? matches[0]
-    if (canonical === undefined && !listed.complete) {
-      // A full page at the bound means an older match may exist outside it:
-      // absence is not proven, so no create may run.
-      throw new Error(
-        `backlog publish: the labelled issue search reached its ${String(LIST_MAX)}-issue bound without proving absence; nothing was sent`,
-      )
+    if (canonical === undefined) {
+      const listed = await listIssues(input, primaryLabel)
+      const matches = matchingIssues(listed.issues, job.id, fingerprint, identity)
+      canonical = matches.find((issue) => issue.state === 'OPEN') ?? matches[0]
+      if (canonical === undefined && !listed.complete) {
+        // A full page at the bound means an older match may exist outside it:
+        // absence is not proven, so no create may run.
+        throw new Error(
+          `backlog publish: the labelled issue search reached its ${String(LIST_MAX)}-issue bound without proving absence; nothing was sent`,
+        )
+      }
     }
-  }
-
-  if (canonical === undefined) {
-    const used = record.runs[runId] ?? 0
-    if (used >= cap) return { action: 'capped', fingerprint }
-    const body = `${input.body}\n\n${marker}`
-    // The final public content is checked as it will be sent, not just its parts.
-    const rejection = sanitizePublicContent(`${title}\n${body}`)
-    if (!rejection.ok) throw new PublicationRejectedError(rejection.rule)
-    const created = await ghResult(
-      input.gh,
-      [
-        'issue',
-        'create',
-        '--title',
-        title,
-        '--body',
-        body,
-        ...labels.flatMap((label) => ['--label', label]),
-      ],
-      input.token,
-      input.root,
-      input.signal,
-    )
-    ensureSuccess(created, 'creating the issue')
-    const number = issueNumberOf(created.stdout)
-    const readBack = await readBackIssue(input, number, { expectState: 'OPEN' })
-    assertCreateReadBack(readBack, identity, number, title, marker, labels)
-    const next: PublicationRecord = {
-      findings: {
-        ...record.findings,
-        [fingerprint]: { issue: number, lastOccurrence: occurrence, updatedAt: now },
-      },
-      runs: { ...record.runs, [runId]: used + 1 },
+    const context: PublicationContext = {
+      input,
+      jobId: job.id,
+      title,
+      fingerprint,
+      marker,
+      labels,
+      cap,
+      runId,
+      occurrence,
+      now,
+      identity,
+      record,
     }
-    await writePublication(input.root, job.id, next)
-    return { action: 'created', issue: number, fingerprint }
-  }
-
-  const number = numberOf(canonical)
-  const finding = record.findings[fingerprint]
-  if (finding?.lastOccurrence === occurrence) {
-    return { action: 'unchanged', issue: number, fingerprint }
-  }
-  const markerText = commentMarker(job.id, fingerprint, occurrence)
-  // Compare the event marker with the already published comments before
-  // re-sending: a retry after an indeterminate write must not comment twice.
-  const current = await readIssueComments(input, number)
-  let reopened = false
-  if (current.state !== 'OPEN') {
-    const reopenedResult = await ghResult(
-      input.gh,
-      ['issue', 'reopen', String(number)],
-      input.token,
-      input.root,
-      input.signal,
-    )
-    ensureSuccess(reopenedResult, `reopening issue #${String(number)}`)
-    reopened = true
-  }
-  const next: PublicationRecord = {
-    findings: {
-      ...record.findings,
-      [fingerprint]: { issue: number, lastOccurrence: occurrence, updatedAt: now },
-    },
-    runs: record.runs,
-  }
-  if (current.comments.some((comment) => comment.includes(markerText))) {
-    // The comment landed earlier; confirm the issue is open and still carries
-    // the marker before recording the occurrence. An indeterminate read throws
-    // and records nothing, so a retry re-compares instead of skipping it.
-    await readBackIssue(input, number, { expectState: 'OPEN', commentMarker: markerText })
-    await writePublication(input.root, job.id, next)
-    return { action: 'unchanged', issue: number, fingerprint }
-  }
-  const commentBody = `${input.body}\n\n${markerText}`
-  const rejection = sanitizePublicContent(commentBody)
-  if (!rejection.ok) throw new PublicationRejectedError(rejection.rule)
-  const commented = await ghResult(
-    input.gh,
-    ['issue', 'comment', String(number), '--body', commentBody],
-    input.token,
-    input.root,
-    input.signal,
-  )
-  ensureSuccess(commented, `commenting on issue #${String(number)}`)
-  // Record the occurrence only after the read-back confirms both the open
-  // state and the comment marker: a failed verification is not a publication,
-  // and a retry re-checks them before it can comment again.
-  await readBackIssue(input, number, {
-    expectState: 'OPEN',
-    commentMarker: markerText,
+    return canonical === undefined ? createDraft(context) : updateDraft(context, canonical, record)
   })
-  await writePublication(input.root, job.id, next)
-  return { action: reopened ? 'reopened' : 'commented', issue: number, fingerprint }
 }
 
 export interface PublishToolDeps {
@@ -687,13 +981,25 @@ const OUTPUT = {
   },
 } satisfies ToolDefinition['output']
 
+/** The Host session id, the run identity a scheduled task opens for one job run. */
+function sessionRunId(exec: ToolRunContext): string | undefined {
+  const agent = exec.agent as unknown as
+    | {
+        readonly id?: unknown
+        readonly session?: { readonly header?: { readonly id?: unknown } }
+      }
+    | undefined
+  const id = agent?.id ?? agent?.session?.header?.id
+  return typeof id === 'string' && id.trim() !== '' ? id.trim() : undefined
+}
+
 /** The publication tool; the only Host path that creates issues or comments. */
 export function buildPublishTool(deps: PublishToolDeps): ToolDefinition {
   const readConfig = deps.readConfig ?? readBacklogConfig
   return {
     name: 'backlog_publish',
     description:
-      'Sanitize and publish one backlog finding as an app-authored issue, or add one comment to its canonical issue. Refuses secrets, machine paths, session identifiers, and session quotes; deduplicates by a hidden stable fingerprint; reopens a closed recurrence; keeps the per-job cap; reads every write back. It never edits an issue body, deletes an issue, or sets the approval label.',
+      'Sanitize and publish one backlog finding as an app-authored issue, or add one comment to its canonical issue. Refuses secrets, machine paths, session identifiers, and session quotes; deduplicates by a hidden stable fingerprint; reopens a closed recurrence; keeps the per-job cap per run; reads every write back. It never edits an issue body, deletes an issue, or sets the approval label.',
     parameters: {
       job: {
         type: 'string',
@@ -715,11 +1021,12 @@ export function buildPublishTool(deps: PublishToolDeps): ToolDefinition {
       occurrence: {
         type: 'string',
         description:
-          'Occurrence identity of this publication (for example a window or run key). A replay of the same occurrence sends no second comment.',
+          'Occurrence identity of this publication (for example a window or area key). A replay of the same occurrence sends no second comment.',
       },
       runId: {
         type: 'string',
-        description: 'Run identity for the per-job cap; defaults to the occurrence.',
+        description:
+          'Run identity for the per-job cap; defaults to the Host session, so every finding of one run shares it.',
       },
       cap: {
         type: 'integer',
@@ -734,10 +1041,17 @@ export function buildPublishTool(deps: PublishToolDeps): ToolDefinition {
       const record = args as Record<string, unknown>
       const root = deps.resolveRoot(exec)
       const config = readConfig(root)
+      // The tracker is checked before the token or any call: an unsupported
+      // tracker would otherwise mint a token and write through the wrong path.
+      assertSupportedTracker(config)
       const token = await deps.token(root, exec.signal)
       const labels = Array.isArray(record.labels)
         ? record.labels.filter((label): label is string => typeof label === 'string')
         : undefined
+      const runId =
+        typeof record.runId === 'string' && record.runId.trim() !== ''
+          ? record.runId
+          : sessionRunId(exec)
       return publishDraft({
         root,
         config,
@@ -746,7 +1060,7 @@ export function buildPublishTool(deps: PublishToolDeps): ToolDefinition {
         body: typeof record.body === 'string' ? record.body : '',
         ...(labels === undefined ? {} : { labels }),
         ...(typeof record.occurrence === 'string' ? { occurrence: record.occurrence } : {}),
-        ...(typeof record.runId === 'string' ? { runId: record.runId } : {}),
+        ...(runId === undefined ? {} : { runId }),
         ...(typeof record.cap === 'number' ? { cap: record.cap } : {}),
         token,
         gh: deps.gh,
