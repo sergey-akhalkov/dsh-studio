@@ -372,7 +372,11 @@ describe('active change detail', () => {
       },
     ])
     expect(change.taskFiles).toEqual([
-      { path: 'openspec/changes/add-auth/tasks.md', body: '- [x] one\n- [ ] two\n' },
+      {
+        path: 'openspec/changes/add-auth/tasks.md',
+        body: '- [x] one\n- [ ] two\n',
+        modified: expect.any(String),
+      },
     ])
     expect(change.commit).toBeNull()
   })
@@ -1720,7 +1724,12 @@ function serveDetail(
       return { stdout: listOutput(cwd, options.rows) }
     }
     if (command[0] === 'list' && command[1] === '--json') {
-      return { stdout: listOutput(cwd, options.rows.filter((row) => row.archived !== true)) }
+      return {
+        stdout: listOutput(
+          cwd,
+          options.rows.filter((row) => row.archived !== true),
+        ),
+      }
     }
     if (command[0] === 'list' && command[1] === '--specs') {
       return { stdout: specsOutput(cwd, options.capabilities ?? []) }
@@ -2057,7 +2066,10 @@ describe('openspec read routes', () => {
 
     const lost = await harness.request(CHANGES_ROUTE, '?session=s2')
     expect(lost.status).toBe(400)
-    await expect(lost.json()).resolves.toEqual({ error: 'The session is not live in this host.' })
+    await expect(lost.json()).resolves.toEqual({
+      error: 'The session is not live in this host.',
+      code: 'session',
+    })
     expect(spawnedCommands()).toHaveLength(2)
 
     const missingRoot = workspace(false)
@@ -2189,7 +2201,7 @@ describe('openspec read routes', () => {
     await expect(detail.json()).resolves.toEqual({ error: OUTSIDE_ROOT_MESSAGE })
   })
 
-  it('never publishes a read from before a write and keeps the new version current', async () => {
+  it('never hands a pre-write read to a caller and keeps the new version current', async () => {
     const cwd = workspace()
     writeChange(cwd, 'add-auth', { proposal: '# Why\n\nActive.\n' })
     const reads = new WorkspaceReads()
@@ -2227,10 +2239,11 @@ describe('openspec read routes', () => {
     complete(children[0] as FakeChild, 0, listOutput(cwd, [...oldestRows.changes]))
 
     await expect(newest).resolves.toEqual({ version: 2, value: newestRows })
-    await expect(second).resolves.toEqual({ version: 1, value: secondRows })
-    await expect(joined).resolves.toEqual({ version: 1, value: secondRows })
-    // The obsolete completion reaches only its own caller and publishes nothing.
-    await expect(oldest).resolves.toEqual({ version: 0, value: oldestRows })
+    // Every completion from before the writes re-reads the current version
+    // instead of handing its obsolete value to a caller or the store.
+    await expect(second).resolves.toEqual({ version: 2, value: newestRows })
+    await expect(joined).resolves.toEqual({ version: 2, value: newestRows })
+    await expect(oldest).resolves.toEqual({ version: 2, value: newestRows })
     expect(spawnMock).toHaveBeenCalledTimes(3)
     expect(reads.retainedVersion(cwd, 'rows')).toBe(2)
     expect(reads.retained(cwd, 'rows')?.value).toEqual(newestRows)
@@ -2420,6 +2433,258 @@ describe('openspec read routes', () => {
     expect(rest.extra.taskFiles[0]?.path).toBe('openspec/changes/add-auth/tasks/plan.md')
     expect(rest.extra.taskFiles[0]?.body).toBe('- [ ] one\n')
     expect(rest.extra.commit).toBeNull()
+  })
+
+  it('paints the requested active artifact while an unreadable peer is deferred', async () => {
+    const cwd = workspace()
+    const directory = writeChange(cwd, 'add-auth', {
+      proposal: '# Why\n\nThe proposal.\n',
+      tasks: '- [ ] one\n',
+      specs: { alpha: '# Delta\n' },
+    })
+    // A peer that cannot be read as a file must not delay or fail the response.
+    mkdirSync(join(directory, 'design.md'))
+    const harness = routeHarness(new Map([['s1', cwd]]))
+    serveDetail(cwd, {
+      rows: [{ name: 'add-auth', completedTasks: 0, totalTasks: 1, status: 'in-progress' }],
+      deltas: [{ spec: 'alpha', operation: 'ADDED' }],
+      taskPaths: [join(directory, 'tasks.md')],
+    })
+    const fast = await harness.request(
+      CHANGE_DETAIL_ROUTE,
+      '?session=s1&name=add-auth&fast=1&artifact=proposal',
+    )
+    expect(fast.status).toBe(200)
+    const body = (await fast.json()) as {
+      change: {
+        artifacts: { proposal: string | null; design: string | null; tasks: string | null }
+        initial: string
+        taskFilePaths: string[]
+      }
+      pending: string[]
+      parts?: boolean
+    }
+    expect(body.change.artifacts).toEqual({
+      proposal: '# Why\n\nThe proposal.\n',
+      design: null,
+      tasks: null,
+    })
+    expect(body.change.initial).toBe('proposal')
+    expect(body.change.taskFilePaths).toEqual(['openspec/changes/add-auth/tasks.md'])
+    expect(body.parts).toBe(true)
+    expect(body.pending).toContain('bodies')
+    // The first paint ran the membership read only.
+    expect(spawnedCommands()).toEqual([['list', '--json']])
+    expect(execFileMock).not.toHaveBeenCalled()
+
+    // The deferred bodies read reports the unreadable peer with its path.
+    const bodies = await harness.request(
+      CHANGE_DETAIL_ROUTE,
+      '?session=s1&name=add-auth&part=bodies',
+    )
+    expect(bodies.status).toBe(500)
+    const failure = (await bodies.json()) as { error: string }
+    expect(failure.error).toContain(
+      `Could not read the OpenSpec artifact ${join(directory, 'design.md')}`,
+    )
+    expect(failure.error).toContain('EISDIR')
+  })
+
+  it('paints the requested archived artifact while an unreadable peer is deferred', async () => {
+    const cwd = workspace()
+    const directory = writeChange(
+      cwd,
+      '2026-10-27-old',
+      {
+        proposal: '# Why\n\nOld.\n',
+        specs: { alpha: '## ADDED Requirements\n\n### Requirement: Old\n\nOld text.\n' },
+        nestedTasks: { 'plan.md': '- [ ] one\n' },
+      },
+      true,
+    )
+    mkdirSync(join(directory, 'design.md'))
+    const harness = routeHarness(new Map([['s1', cwd]]))
+    serveDetail(cwd, {
+      rows: [
+        {
+          name: '2026-10-27-old',
+          completedTasks: 1,
+          totalTasks: 1,
+          status: 'complete',
+          archived: true,
+        },
+      ],
+    })
+    const fast = await harness.request(
+      CHANGE_DETAIL_ROUTE,
+      '?session=s1&name=2026-10-27-old&archived=1&fast=1&artifact=proposal',
+    )
+    expect(fast.status).toBe(200)
+    const body = (await fast.json()) as {
+      change: {
+        artifacts: { proposal: string | null; design: string | null }
+        deltas?: unknown
+        taskFilePaths: string[]
+      }
+    }
+    expect(body.change.artifacts.proposal).toBe('# Why\n\nOld.\n')
+    expect(body.change.artifacts.design).toBeNull()
+    // The Specs artifact was not selected, so its files were not read either.
+    expect(body.change).not.toHaveProperty('deltas')
+    expect(body.change.taskFilePaths).toEqual([
+      'openspec/changes/archive/2026-10-27-old/tasks/plan.md',
+    ])
+
+    const bodies = await harness.request(
+      CHANGE_DETAIL_ROUTE,
+      '?session=s1&name=2026-10-27-old&archived=1&part=bodies',
+    )
+    expect(bodies.status).toBe(500)
+    const failure = (await bodies.json()) as { error: string }
+    expect(failure.error).toContain(
+      `Could not read the OpenSpec artifact ${join(directory, 'design.md')}`,
+    )
+  })
+
+  it('loads structured deltas, task paths and commit only as named parts', async () => {
+    const cwd = workspace()
+    const directory = writeChange(cwd, 'add-auth', {
+      proposal: '# Why\n\nActive.\n',
+      tasks: '- [ ] one\n',
+      specs: { alpha: '# Delta\n' },
+    })
+    const harness = routeHarness(new Map([['s1', cwd]]))
+    serveDetail(cwd, {
+      rows: [{ name: 'add-auth', completedTasks: 0, totalTasks: 1, status: 'in-progress' }],
+      deltas: [
+        {
+          spec: 'alpha',
+          operation: 'ADDED',
+          requirements: [requirement({ name: 'A', text: 'The system SHALL work.' })],
+        },
+      ],
+      taskPaths: [join(directory, 'tasks.md')],
+    })
+    const fast = await harness.request(
+      CHANGE_DETAIL_ROUTE,
+      '?session=s1&name=add-auth&fast=1&artifact=proposal',
+    )
+    expect(fast.status).toBe(200)
+    expect(spawnedCommands()).toEqual([['list', '--json']])
+    expect(execFileMock).not.toHaveBeenCalled()
+
+    const deltas = await harness.request(
+      CHANGE_DETAIL_ROUTE,
+      '?session=s1&name=add-auth&part=deltas',
+    )
+    expect(deltas.status).toBe(200)
+    const deltasBody = (await deltas.json()) as { deltas: unknown[] }
+    expect(deltasBody.deltas).toEqual([
+      {
+        capability: 'alpha',
+        operation: 'ADDED',
+        requirements: [{ name: 'A', text: 'The system SHALL work.', scenarios: [] }],
+      },
+    ])
+    expect(spawnedCommands()).toEqual([
+      ['list', '--json'],
+      ['show', 'add-auth', '--json', '--type', 'change'],
+    ])
+
+    const tasks = await harness.request(CHANGE_DETAIL_ROUTE, '?session=s1&name=add-auth&part=tasks')
+    expect(tasks.status).toBe(200)
+    const tasksBody = (await tasks.json()) as {
+      taskFiles: Array<{ path: string; body: string; modified: string }>
+    }
+    expect(tasksBody.taskFiles).toEqual([
+      {
+        path: 'openspec/changes/add-auth/tasks.md',
+        body: '- [ ] one\n',
+        modified: expect.any(String),
+      },
+    ])
+    expect(spawnedCommands()).toContainEqual(['status', '--change', 'add-auth', '--json'])
+
+    const commit = await harness.request(
+      CHANGE_DETAIL_ROUTE,
+      '?session=s1&name=add-auth&part=commit',
+    )
+    expect(commit.status).toBe(200)
+    expect(execFileMock).toHaveBeenCalled()
+
+    // Each part is stored by its own input: a warm read runs no CLI at all.
+    const before = spawnMock.mock.calls.length
+    expect(
+      (await harness.request(CHANGE_DETAIL_ROUTE, '?session=s1&name=add-auth&part=deltas')).status,
+    ).toBe(200)
+    expect(spawnMock.mock.calls.length).toBe(before)
+  })
+
+  it('renders the selected Specs artifact from files without the structured read', async () => {
+    const cwd = workspace()
+    writeChange(cwd, 'add-auth', {
+      proposal: '# Why\n\nActive.\n',
+      specs: { alpha: '# Delta\n' },
+    })
+    const harness = routeHarness(new Map([['s1', cwd]]))
+    serveDetail(cwd, {
+      rows: [{ name: 'add-auth', completedTasks: 0, totalTasks: 0, status: 'no-tasks' }],
+    })
+    const fast = await harness.request(
+      CHANGE_DETAIL_ROUTE,
+      '?session=s1&name=add-auth&fast=1&artifact=specs',
+    )
+    expect(fast.status).toBe(200)
+    const body = (await fast.json()) as {
+      change: { specs: Array<{ capability: string; body: string }> }
+    }
+    expect(body.change.specs).toEqual([
+      { capability: 'alpha', body: '# Delta\n', modified: expect.any(String) },
+    ])
+    // No `show --type change` runs for the requested artifact body.
+    expect(spawnedCommands()).toEqual([['list', '--json']])
+  })
+
+  it('carries task file times and counts them in the shown modification fact', async () => {
+    const cwd = workspace()
+    const directory = writeChange(cwd, 'add-auth', {
+      proposal: '# Why\n\nActive.\n',
+      tasks: '- [ ] one\n',
+      nestedTasks: { 'late.md': '- [ ] late\n' },
+    })
+    setModified(join(directory, 'proposal.md'), AT_10)
+    setModified(join(directory, 'tasks.md'), AT_11)
+    setModified(join(directory, 'tasks', 'late.md'), AT_14)
+    const harness = routeHarness(new Map([['s1', cwd]]))
+    serveDetail(cwd, {
+      rows: [{ name: 'add-auth', completedTasks: 0, totalTasks: 2, status: 'in-progress' }],
+      taskPaths: [join(directory, 'tasks.md'), join(directory, 'tasks', 'late.md')],
+    })
+    const fast = await harness.request(
+      CHANGE_DETAIL_ROUTE,
+      '?session=s1&name=add-auth&fast=1&artifact=proposal',
+    )
+    expect(fast.status).toBe(200)
+    const body = (await fast.json()) as {
+      change: { modified: string; taskFilePaths: string[] }
+    }
+    expect(body.change.modified).toBe(AT_14)
+    expect(body.change.taskFilePaths).toEqual([
+      'openspec/changes/add-auth/tasks.md',
+      'openspec/changes/add-auth/tasks/late.md',
+    ])
+
+    const tasks = await harness.request(CHANGE_DETAIL_ROUTE, '?session=s1&name=add-auth&part=tasks')
+    expect(tasks.status).toBe(200)
+    const tasksBody = (await tasks.json()) as {
+      taskFiles: Array<{ path: string; modified: string }>
+    }
+    expect(
+      tasksBody.taskFiles.map((file) => ({ path: file.path, modified: file.modified })),
+    ).toEqual([
+      { path: 'openspec/changes/add-auth/tasks.md', modified: AT_11 },
+      { path: 'openspec/changes/add-auth/tasks/late.md', modified: AT_14 },
+    ])
   })
 
   it('returns an archived header with parsed deltas and loads its task files later', async () => {
@@ -2706,6 +2971,59 @@ describe('openspec read routes', () => {
     expect((await fresh).status).toBe(200)
   })
 
+  it('retries a failed purpose fallback and renews it after a spec edit', async () => {
+    const cwd = workspace()
+    const spec = writeSpec(cwd, 'alpha', '# Alpha\n\nNo purpose here.\n')
+    let showFails = true
+    const showCalls = (): number =>
+      spawnedCommands().filter((command) => command[0] === 'show' && command[4] === 'spec').length
+    autoCli((args) => {
+      const command = commandOf(args)
+      if (command[0] === 'list' && command[1] === '--specs') {
+        return { stdout: specsOutput(cwd, [{ id: 'alpha', requirementCount: 1 }]) }
+      }
+      if (command[0] === 'list') return { stdout: listOutput(cwd, []) }
+      if (command[0] === 'show') {
+        return showFails
+          ? { stdout: '', code: 1, stderr: 'the CLI is unavailable' }
+          : { stdout: specShowOutput(cwd, 'alpha', 'The CLI overview.', []) }
+      }
+      return undefined
+    })
+    const harness = routeHarness(new Map([['s1', cwd]]))
+    const purposeOf = async (request: Promise<Response>): Promise<string> => {
+      const response = await request
+      expect(response.status).toBe(200)
+      const body = (await response.json()) as {
+        capabilities: Array<{ purpose: string }>
+      }
+      return body.capabilities[0]?.purpose ?? 'missing'
+    }
+
+    // A failed fallback renders without a purpose but is not stored as success.
+    expect(await purposeOf(harness.request(SPECS_ROUTE, '?session=s1'))).toBe('')
+    expect(showCalls()).toBe(1)
+
+    // Retry after the cause is fixed runs the fallback again.
+    showFails = false
+    expect(await purposeOf(harness.request(SPECS_ROUTE, '?session=s1&fresh=1&version=0'))).toBe(
+      'The CLI overview.',
+    )
+    expect(showCalls()).toBe(2)
+
+    // The successful overview is reused while its own spec file is unchanged.
+    expect(await purposeOf(harness.request(SPECS_ROUTE, '?session=s1'))).toBe('The CLI overview.')
+    expect(showCalls()).toBe(2)
+
+    // Editing the spec renews that fallback even though nothing else changed.
+    writeFileSync(spec, '# Alpha\n\nStill no purpose, now edited.\n')
+    utimesSync(spec, new Date(AT_13), new Date(AT_13))
+    expect(await purposeOf(harness.request(SPECS_ROUTE, '?session=s1&fresh=1&version=1'))).toBe(
+      'The CLI overview.',
+    )
+    expect(showCalls()).toBe(3)
+  })
+
   it('serves the capability inventory with purpose and provenance', async () => {
     const cwd = workspace()
     writeSpec(cwd, 'alpha', '# Alpha\n\n## Purpose\n\nShows it.\n')
@@ -2753,11 +3071,15 @@ describe('openspec read routes', () => {
     for (const path of [CHANGES_ROUTE, CHANGE_DETAIL_ROUTE, SPECS_ROUTE]) {
       const missing = await harness.request(path, '')
       expect(missing.status).toBe(400)
-      await expect(missing.json()).resolves.toEqual({ error: 'A session id is required.' })
+      await expect(missing.json()).resolves.toEqual({
+        error: 'A session id is required.',
+        code: 'session',
+      })
       const unknown = await harness.request(path, '?session=missing')
       expect(unknown.status).toBe(400)
       await expect(unknown.json()).resolves.toEqual({
         error: 'The session is not live in this host.',
+        code: 'session',
       })
     }
     expect(spawnMock).not.toHaveBeenCalled()

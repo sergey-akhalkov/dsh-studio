@@ -41,11 +41,14 @@ import {
   type CapabilityExtraResponse,
   type CapabilityHeaderResponse,
   type CapabilitySummary,
+  type ChangeBodiesResponse,
   type ChangeDetail,
   type ChangeExtraResponse,
   type ChangeHeaderResponse,
   type ChangeListResponse,
+  type ChangeParts,
   type ChangeRow,
+  type CommitFact,
   type CountsResponse,
   canOpenOpenSpec,
   capabilityAddress,
@@ -55,6 +58,7 @@ import {
   changeListWatchAddresses,
   changeProgress,
   changeWatchPaths,
+  confirmedSnapshot,
   type Delta,
   type DeltaSpec,
   defaultSegmentStorage,
@@ -71,10 +75,10 @@ import {
   matchesQuery,
   mergeCapabilityDetail,
   mergeChangeDetail,
-  mergeCounts,
-  observedChange,
+  mergeChangeParts,
   OPENSPEC_ID,
   OPENSPEC_KIND,
+  observedChange,
   openSpecTarget,
   openSpecTitle,
   type Phase,
@@ -84,6 +88,7 @@ import {
   phaseOf,
   phaseTone,
   type ReadState,
+  type ReadView,
   type RepairAction,
   type Requirement,
   type ReviewLiveEntry,
@@ -101,13 +106,20 @@ import {
   requestCapabilities,
   requestCapabilityFast,
   requestCapabilityRest,
+  requestChangeBodies,
+  requestChangeCommit,
+  requestChangeDeltas,
   requestChangeFast,
   requestChangeList,
   requestChangeRest,
+  requestChangeTasks,
   requestLiveReviews,
-  requestTotals,
+  requestPreview,
+  requestTotalSegment,
   reviewUnits,
   type SegmentStorage,
+  SessionLostError,
+  StaleBindingError,
   settledReviews,
   sortArchived,
   sortChanges,
@@ -115,6 +127,9 @@ import {
   summaryText,
   type TaskFile,
   type TaskLine,
+  type TotalsSegment,
+  type WorkspaceCounts,
+  workspaceOf,
   writeSegment,
 } from './panel.ts'
 
@@ -202,7 +217,10 @@ export function apply(ctx: ClientContext): void {
       available: () => true,
       ui: {
         kind: 'popupSelect',
-        options: async (session) => optionsOf((await requestChangeList(session.sessionId)).changes),
+        // The picker offers unfinished work only, so it verifies the active
+        // family when it opens instead of trusting a stored list snapshot.
+        options: async (session) =>
+          optionsOf((await requestChangeList(session.sessionId, true)).changes),
         onSelect: async (option, session) => {
           const actx = sessions.scope(session.sessionId)
           if (actx === undefined) {
@@ -603,20 +621,35 @@ export function OpenSpecTab(props: TabBodyProps): ReactNode {
 /**
  * A panel read that keeps its latest request when refresh runs repeatedly.
  *
- * Nothing is painted from page memory before the Host confirms the current
- * connection's workspace: a mount starts on the loading line and the first
- * response supplies the rows (the Host may answer it from a warm snapshot). A
- * re-read leaves the last ready value on screen and flags `refreshing`; a
- * background failure keeps that content and reports its cause for Retry. A
- * stale reply cannot replace a newer one.
+ * After the current connection's binding is confirmed, the page-memory value
+ * for that session paints at once with a refreshing indicator; before that the
+ * view starts on the loading line and the first response supplies the rows (the
+ * Host may answer it from a warm snapshot). A re-read leaves the last ready
+ * value on screen and flags `refreshing`; a background failure keeps that
+ * content and reports its cause for Retry. A stale reply cannot replace a newer
+ * one, a reply for a binding the panel left paints nothing, and a lost session
+ * clears the shown content.
  */
-function useRead<T>(read: (fresh: boolean) => Promise<T>): ReadHandle<T> {
-  const [state, setState] = useState<ReadState<T>>(LOADING)
-  const [refreshing, setRefreshing] = useState(false)
+function useRead<T>(
+  read: (fresh: boolean) => Promise<T>,
+  seed?: { readonly sessionId: string; readonly view: ReadView },
+): ReadHandle<T> {
+  const seeded = seed === undefined ? undefined : confirmedSnapshot<T>(seed.sessionId, seed.view)
+  const [state, setState] = useState<ReadState<T>>(
+    seeded === undefined ? LOADING : { phase: 'ready', value: seeded },
+  )
+  const [refreshing, setRefreshing] = useState(seeded !== undefined)
   const [failure, setFailure] = useState<string | undefined>(undefined)
   const sequence = useRef(0)
-  const shown = useRef<T | undefined>(undefined)
+  const shown = useRef<T | undefined>(seeded)
   if (state.phase === 'ready') shown.current = state.value
+  const reset = (): void => {
+    sequence.current += 1
+    shown.current = undefined
+    setState(LOADING)
+    setFailure(undefined)
+    setRefreshing(false)
+  }
   const reload = (fresh = false): void => {
     const current = sequence.current + 1
     sequence.current = current
@@ -632,7 +665,15 @@ function useRead<T>(read: (fresh: boolean) => Promise<T>): ReadHandle<T> {
       },
       (error: unknown) => {
         if (sequence.current !== current) return
+        if (error instanceof StaleBindingError) return
         const message = error instanceof Error ? error.message : String(error)
+        if (error instanceof SessionLostError) {
+          shown.current = undefined
+          setState({ phase: 'error', message })
+          setFailure(undefined)
+          setRefreshing(false)
+          return
+        }
         if (shown.current === undefined) setState({ phase: 'error', message })
         else setFailure(message)
         setRefreshing(false)
@@ -645,7 +686,7 @@ function useRead<T>(read: (fresh: boolean) => Promise<T>): ReadHandle<T> {
     shown.current = next
     setState({ phase: 'ready', value: next })
   }
-  return { state, refreshing, failure, reload, apply }
+  return { state, refreshing, failure, reload, apply, reset }
 }
 
 /** One panel read's state, its background failure, and the way to run it again. */
@@ -655,6 +696,8 @@ interface ReadHandle<T> {
   readonly failure: string | undefined
   reload(fresh?: boolean): void
   apply(update: (value: T) => T): void
+  /** Drop the shown value and any pending reply; a root change or loss calls it. */
+  reset(): void
 }
 
 /**
@@ -677,6 +720,27 @@ function usePartialRead<T, F, X>(options: {
   const sequence = useRef(0)
   const shown = useRef<T | undefined>(undefined)
   if (state.phase === 'ready') shown.current = state.value
+  const fail = (error: unknown): void => {
+    if (error instanceof StaleBindingError) return
+    const message = error instanceof Error ? error.message : String(error)
+    if (error instanceof SessionLostError) {
+      shown.current = undefined
+      setState({ phase: 'error', message })
+      setFailure(undefined)
+      setRefreshing(false)
+      return
+    }
+    if (shown.current === undefined) setState({ phase: 'error', message })
+    else setFailure(message)
+    setRefreshing(false)
+  }
+  const reset = (): void => {
+    sequence.current += 1
+    shown.current = undefined
+    setState(LOADING)
+    setFailure(undefined)
+    setRefreshing(false)
+  }
   const reload = (fresh = false): void => {
     const current = sequence.current + 1
     sequence.current = current
@@ -704,17 +768,13 @@ function usePartialRead<T, F, X>(options: {
           },
           (error: unknown) => {
             if (sequence.current !== current) return
-            setFailure(error instanceof Error ? error.message : String(error))
-            setRefreshing(false)
+            fail(error)
           },
         )
       },
       (error: unknown) => {
         if (sequence.current !== current) return
-        const message = error instanceof Error ? error.message : String(error)
-        if (shown.current === undefined) setState({ phase: 'error', message })
-        else setFailure(message)
-        setRefreshing(false)
+        fail(error)
       },
     )
   }
@@ -724,7 +784,7 @@ function usePartialRead<T, F, X>(options: {
     shown.current = next
     setState({ phase: 'ready', value: next })
   }
-  return { state, refreshing, failure, reload, apply }
+  return { state, refreshing, failure, reload, apply, reset }
 }
 
 /**
@@ -983,6 +1043,207 @@ function useLiveReviews(
   return live
 }
 
+/** One named read a change detail performs after its first paint. */
+type ChangePart = 'bodies' | 'deltas' | 'tasks' | 'commit'
+
+interface ChangeReadOptions {
+  readonly fast: (fresh: boolean) => Promise<ChangeHeaderResponse>
+  /** The older single extra read, used when the Host does not serve parts. */
+  readonly rest: () => Promise<ChangeExtraResponse>
+  readonly bodies: () => Promise<ChangeBodiesResponse>
+  readonly deltas: () => Promise<readonly Delta[]>
+  readonly tasks: () => Promise<readonly TaskFile[]>
+  readonly commit: () => Promise<CommitFact | null>
+}
+
+/** The named reads the selected artifact needs; the commit fact always does. */
+function changePartsFor(
+  detail: ChangeDetail,
+  artifact: ArtifactKind | undefined,
+  archived: boolean,
+): readonly ChangePart[] {
+  const kind = artifact ?? detail.initial ?? initialArtifact(detail)
+  const parts: ChangePart[] = ['bodies', 'commit']
+  if (kind === 'specs' && !archived) parts.push('deltas')
+  if (kind === 'tasks') parts.push('tasks')
+  return parts
+}
+
+/**
+ * The change detail's first paint plus its named after-paint reads.
+ *
+ * The header and the requested artifact render as soon as the fast response
+ * settles. The other bodies, the structured deltas, the task files and the
+ * commit fact are then requested only when the selected artifact needs them and
+ * merged as each completes; a failed named read keeps the shown detail and
+ * reports its cause. A Host that does not advertise parts is read through the
+ * one older extra request instead.
+ */
+function useChangeRead(options: ChangeReadOptions): ReadHandle<ChangeDetail> & {
+  ensure(artifact?: ArtifactKind): void
+} {
+  const [state, setState] = useState<ReadState<ChangeDetail>>(LOADING)
+  const [refreshing, setRefreshing] = useState(false)
+  const [failure, setFailure] = useState<string | undefined>(undefined)
+  const sequence = useRef(0)
+  const shown = useRef<ChangeDetail | undefined>(undefined)
+  const base = useRef<ChangeDetail | undefined>(undefined)
+  const parts = useRef<ChangeParts>({})
+  const requested = useRef(new Set<ChangePart>())
+  const due = useRef(new Set<ChangePart>())
+  const failures = useRef(new Map<ChangePart, string>())
+  // Only a Host that advertised parts is asked for them; an older one uses rest.
+  const servesParts = useRef(false)
+  if (state.phase === 'ready') shown.current = state.value
+  const publish = (): void => {
+    if (base.current === undefined) return
+    const merged = mergeChangeParts(base.current, parts.current)
+    shown.current = merged
+    setState({ phase: 'ready', value: merged })
+  }
+  const fail = (error: unknown): void => {
+    if (error instanceof StaleBindingError) return
+    const message = error instanceof Error ? error.message : String(error)
+    if (error instanceof SessionLostError) {
+      shown.current = undefined
+      setState({ phase: 'error', message })
+      setFailure(undefined)
+      setRefreshing(false)
+      return
+    }
+    if (shown.current === undefined) setState({ phase: 'error', message })
+    else setFailure(message)
+    setRefreshing(false)
+  }
+  const settlePart = (part: ChangePart): void => {
+    if (!due.current.delete(part)) return
+    if (due.current.size === 0) setRefreshing(false)
+  }
+  const requestPart = (part: ChangePart): void => {
+    if (requested.current.has(part)) return
+    requested.current.add(part)
+    const current = sequence.current
+    const read: Promise<unknown> =
+      part === 'bodies'
+        ? options.bodies()
+        : part === 'deltas'
+          ? options.deltas()
+          : part === 'tasks'
+            ? options.tasks()
+            : options.commit()
+    void read.then(
+      (value) => {
+        if (sequence.current !== current) return
+        if (part === 'bodies')
+          parts.current = {
+            ...parts.current,
+            bodies: (value as ChangeBodiesResponse).bodies,
+          }
+        else if (part === 'deltas')
+          parts.current = { ...parts.current, deltas: value as readonly Delta[] }
+        else if (part === 'tasks')
+          parts.current = { ...parts.current, taskFiles: value as readonly TaskFile[] }
+        else parts.current = { ...parts.current, commit: value as CommitFact | null }
+        failures.current.delete(part)
+        setFailure(
+          failures.current.size === 0 ? undefined : [...failures.current.values()].join(' '),
+        )
+        publish()
+        settlePart(part)
+      },
+      (error: unknown) => {
+        if (sequence.current !== current) return
+        if (error instanceof StaleBindingError) return
+        if (error instanceof SessionLostError) {
+          fail(error)
+          return
+        }
+        const message = error instanceof Error ? error.message : String(error)
+        failures.current.set(part, message)
+        setFailure([...failures.current.values()].join(' '))
+        settlePart(part)
+      },
+    )
+  }
+  const ensure = (artifact?: ArtifactKind): void => {
+    if (base.current === undefined || !servesParts.current) return
+    for (const part of changePartsFor(base.current, artifact, base.current.archived === true)) {
+      requestPart(part)
+    }
+  }
+  const reload = (fresh = false): void => {
+    const current = sequence.current + 1
+    sequence.current = current
+    if (shown.current === undefined) setState(LOADING)
+    else setRefreshing(true)
+    options.fast(fresh).then((fast) => {
+      if (sequence.current !== current) return
+      base.current = fast.change
+      // Keep the previously merged parts visible while their replacement
+      // arrives; the pending list is rebuilt from the fresh header.
+      requested.current.clear()
+      failures.current.clear()
+      due.current.clear()
+      servesParts.current = fast.parts === true
+      setFailure(undefined)
+      publish()
+      if (fast.parts === true) {
+        setRefreshing(true)
+        for (const part of changePartsFor(fast.change, undefined, fast.change.archived === true)) {
+          due.current.add(part)
+        }
+        ensure()
+        if (due.current.size === 0) setRefreshing(false)
+        return
+      }
+      if (fast.pending.length === 0) {
+        setRefreshing(false)
+        return
+      }
+      setRefreshing(true)
+      void options.rest().then(
+        (rest) => {
+          if (sequence.current !== current) return
+          const merged = mergeChangeDetail(fast.change, rest.extra)
+          base.current = merged
+          shown.current = merged
+          setState({ phase: 'ready', value: merged })
+          setRefreshing(false)
+        },
+        (error: unknown) => {
+          if (sequence.current !== current) return
+          fail(error)
+        },
+      )
+    }, fail)
+  }
+  const reset = (): void => {
+    sequence.current += 1
+    shown.current = undefined
+    base.current = undefined
+    parts.current = {}
+    requested.current.clear()
+    due.current.clear()
+    failures.current.clear()
+    setState(LOADING)
+    setFailure(undefined)
+    setRefreshing(false)
+  }
+  return {
+    state,
+    refreshing,
+    failure,
+    reload,
+    reset,
+    apply(update) {
+      if (shown.current === undefined) return
+      const next = update(shown.current)
+      shown.current = next
+      setState({ phase: 'ready', value: next })
+    },
+    ensure,
+  }
+}
 /** Reference-stable Markdown chrome for the current locale. */
 function useMarkdownLabels(t: Translate): MarkdownLabels {
   return useMemo(
@@ -1100,33 +1361,138 @@ export function RootBody(props: RootBodyProps): ReactNode {
   const [specOrder, setSpecOrder] = useState<SpecOrder>('newest')
   const [specQuery, setSpecQuery] = useState('')
   const [archiveQuery, setArchiveQuery] = useState('')
-  const changes = useRead<ChangeListResponse>((fresh) => requestChangeList(sessionId, fresh))
-  const archive = useRead<ChangeListResponse>((fresh) => requestArchiveList(sessionId, fresh))
-  const capabilities = useRead<CapabilitySummary[]>((fresh) =>
-    requestCapabilities(sessionId, fresh),
+  const changes = useRead<ChangeListResponse>((fresh) => requestChangeList(sessionId, fresh), {
+    sessionId,
+    view: 'changes',
+  })
+  const archive = useRead<ChangeListResponse>((fresh) => requestArchiveList(sessionId, fresh), {
+    sessionId,
+    view: 'archive',
+  })
+  const capabilities = useRead<CapabilitySummary[]>(
+    (fresh) => requestCapabilities(sessionId, fresh),
+    {
+      sessionId,
+      view: 'specs',
+    },
   )
-  // Missing totals load after the active rows paint, without a segment switch.
-  const [totals, setTotals] = useState<CountsResponse | undefined>(undefined)
-  const totalsKey = useRef<string | undefined>(undefined)
+  // Missing totals load after the active rows paint, each family on its own: a
+  // completed count publishes at once, a failed one keeps its sibling and
+  // reports its cause for Retry.
+  const [totals, setTotals] = useState<{
+    workspace?: string
+    version?: number
+    counts: Partial<WorkspaceCounts>
+    failure?: { segment: TotalsSegment; message: string }
+  }>({ counts: {} })
+  const totalsRequests = useRef(new Set<string>())
   const list = changes.state.phase === 'ready' ? changes.state.value : undefined
   const pending = list?.pending ?? []
   const listKey =
     list === undefined ? undefined : `${list.workspace ?? ''}\u0000${String(list.version ?? '')}`
+  const listRef = useRef<ChangeListResponse | undefined>(undefined)
+  listRef.current = list
+  const mergeTotals = (response: CountsResponse): void => {
+    const current = listRef.current
+    if (current === undefined) return
+    if (response.workspace !== current.workspace || response.version !== current.version) return
+    setTotals((previous) => ({
+      workspace: current.workspace,
+      version: current.version,
+      counts: { ...previous.counts, ...response.counts },
+      ...(previous.failure === undefined ? {} : { failure: previous.failure }),
+    }))
+  }
   useEffect(() => {
-    if (list === undefined || pending.length === 0) return
-    if (totalsKey.current === listKey) return
-    totalsKey.current = listKey
-    requestTotals(sessionId).then(setTotals, () => {
-      totalsKey.current = undefined
-    })
+    if (list === undefined || listKey === undefined) return
+    // Forget the previous list version's request marks so a new version may ask
+    // its own totals while a stale segment reply is ignored by mergeTotals.
+    for (const key of [...totalsRequests.current]) {
+      if (!key.startsWith(`${listKey}\u0000`)) totalsRequests.current.delete(key)
+    }
+    for (const segment of pending) {
+      const requestKey = `${listKey}\u0000${segment}`
+      if (totalsRequests.current.has(requestKey)) continue
+      totalsRequests.current.add(requestKey)
+      requestTotalSegment(sessionId, segment).then(
+        (response) => mergeTotals(response),
+        (error: unknown) => {
+          setTotals((previous) => ({
+            ...previous,
+            failure: {
+              segment,
+              message: error instanceof Error ? error.message : String(error),
+            },
+          }))
+        },
+      )
+    }
+  })
+  // The empty Changes view loads its bounded archive preview after paint, on a
+  // read that never delays the active rows or either total.
+  const [preview, setPreview] = useState<{
+    key: string
+    cards: readonly ChangeRow[]
+  }>()
+  const [previewFailure, setPreviewFailure] = useState<string | undefined>(undefined)
+  const previewRequests = useRef(new Set<string>())
+  useEffect(() => {
+    if (list === undefined || listKey === undefined || list.changes.length > 0) return
+    if (preview?.key === listKey || previewRequests.current.has(listKey)) return
+    previewRequests.current.add(listKey)
+    requestPreview(sessionId).then(
+      (response) => {
+        const current = listRef.current
+        if (current === undefined) return
+        if (response.workspace !== current.workspace || response.version !== current.version) return
+        setPreview({ key: listKey, cards: response.archived })
+        setPreviewFailure(undefined)
+        setTotals((previous) => ({
+          workspace: current.workspace,
+          version: current.version,
+          counts: { ...previous.counts, ...response.counts },
+          ...(previous.failure === undefined ? {} : { failure: previous.failure }),
+        }))
+      },
+      (error: unknown) => setPreviewFailure(error instanceof Error ? error.message : String(error)),
+    )
   })
   const mergedList =
-    list !== undefined &&
-    totals !== undefined &&
-    totals.workspace === list.workspace &&
-    totals.version === list.version
-      ? mergeCounts(list, totals)
-      : list
+    list === undefined
+      ? undefined
+      : {
+          ...list,
+          archived:
+            preview !== undefined && preview.key === listKey ? preview.cards : list.archived,
+          counts: {
+            ...list.counts,
+            ...(totals.workspace === list.workspace && totals.version === list.version
+              ? totals.counts
+              : {}),
+          },
+          pending: (list.pending ?? []).filter((segment) =>
+            segment === 'archive'
+              ? totals.workspace !== list.workspace ||
+                totals.version !== list.version ||
+                totals.counts.archived === undefined
+              : totals.workspace !== list.workspace ||
+                totals.version !== list.version ||
+                totals.counts.capabilities === undefined,
+          ),
+        }
+  const backgroundFailure = totals.failure?.message ?? previewFailure
+  const retryBackground = (): void => {
+    if (totals.failure !== undefined) {
+      for (const key of [...totalsRequests.current]) {
+        if (key.endsWith(`\u0000${totals.failure.segment}`)) totalsRequests.current.delete(key)
+      }
+      setTotals((previous) => ({ ...previous, failure: undefined }))
+    }
+    if (previewFailure !== undefined) {
+      if (listKey !== undefined) previewRequests.current.delete(listKey)
+      setPreviewFailure(undefined)
+    }
+  }
   const mergedState: ReadState<ChangeListResponse> =
     changes.state.phase === 'ready'
       ? { phase: 'ready', value: mergedList ?? changes.state.value }
@@ -1218,6 +1584,46 @@ export function RootBody(props: RootBodyProps): ReactNode {
     if (next === 'specs' && !started.current.specs) loadSpecs()
     if (next === 'archive' && !started.current.archive) loadArchive()
   }
+  // Every painted segment belongs to the session's confirmed workspace. A root
+  // change drops the other segments and their pending replies; a lost session
+  // clears what is still shown and reports the refusal on its own.
+  const confirmedWorkspace = useRef<string | undefined>(undefined)
+  useEffect(() => {
+    const dropSegments = (): void => {
+      setTotals({ counts: {} })
+      setPreview(undefined)
+      setPreviewFailure(undefined)
+      totalsRequests.current.clear()
+      previewRequests.current.clear()
+      started.current = { specs: false, archive: false }
+      if (archive.state.phase !== 'error') archive.reset()
+      if (capabilities.state.phase !== 'error') capabilities.reset()
+    }
+    const bound = workspaceOf(sessionId)
+    if (bound === undefined) {
+      if (confirmedWorkspace.current === undefined) return
+      // A refused read deleted the binding: the Host no longer knows the session.
+      confirmedWorkspace.current = undefined
+      dropSegments()
+      if (changes.state.phase !== 'error') changes.reload(true)
+      return
+    }
+    const current = changes.state.phase === 'ready' ? changes.state.value.workspace : undefined
+    if (current === undefined) return
+    const previous = confirmedWorkspace.current
+    confirmedWorkspace.current = current
+    if (bound !== current) {
+      // Another view confirmed the new root first; the Changes rows are foreign.
+      dropSegments()
+      changes.reload(true)
+      return
+    }
+    if (previous === undefined || previous === current) return
+    dropSegments()
+    if (segment === 'archive') loadArchive()
+    else if (segment === 'specs') loadSpecs()
+    // The Changes read itself already holds the new binding's rows.
+  }, [changes.state, archive.state, capabilities.state, segment])
   // A successful archive invalidates every affected read for the workspace:
   // reload the active list, the archive cards and the Specs inventory together.
   const [archiveState, setArchiveState] = useState<{
@@ -1233,7 +1639,11 @@ export function RootBody(props: RootBodyProps): ReactNode {
         // Clear busy so the next card's action is not blocked; the fresh
         // re-reads move the row into Archive and refresh every total.
         setArchiveState({ busy: false })
-        totalsKey.current = undefined
+        setTotals({ counts: {} })
+        setPreview(undefined)
+        setPreviewFailure(undefined)
+        totalsRequests.current.clear()
+        previewRequests.current.clear()
         changes.reload(true)
         archive.reload(true)
         if (started.current.specs) capabilities.reload(true)
@@ -1283,6 +1693,8 @@ export function RootBody(props: RootBodyProps): ReactNode {
           archive: archive.failure,
           specs: capabilities.failure,
         }}
+        backgroundError={backgroundFailure}
+        onRetryBackground={retryBackground}
         specQuery={specQuery}
         archiveQuery={archiveQuery}
         t={t}
@@ -1327,16 +1739,22 @@ interface ChangeBodyProps extends DraftAndOpen {
 export function ChangeBody(props: ChangeBodyProps): ReactNode {
   const { tab, name, sessionId, t, draft } = props
   const archived = props.archived === true
-  const read = usePartialRead<ChangeDetail, ChangeHeaderResponse, ChangeExtraResponse>({
-    fast: (fresh) => requestChangeFast(sessionId, name, archived, fresh),
+  const read = useChangeRead({
+    fast: (fresh) =>
+      requestChangeFast(sessionId, name, archived, fresh, props.initialArtifact ?? 'auto'),
     rest: () => requestChangeRest(sessionId, name, archived),
-    initial: (fast) => fast.change,
-    merge: (fast, rest) => mergeChangeDetail(fast.change, rest.extra),
-    needsRest: (fast) => fast.pending.length > 0,
+    bodies: () => requestChangeBodies(sessionId, name, archived),
+    deltas: () => requestChangeDeltas(sessionId, name, archived),
+    tasks: () => requestChangeTasks(sessionId, name, archived),
+    commit: () => requestChangeCommit(sessionId, name, archived),
   })
   const [artifact, setArtifact] = useState<ArtifactKind | undefined>(props.initialArtifact)
   const [delta, setDelta] = useState<string | undefined>(undefined)
   const [requirementQuery, setRequirementQuery] = useState('')
+  // Each named read starts only when the selected artifact needs it.
+  useEffect(() => {
+    if (read.state.phase === 'ready') read.ensure(artifact)
+  }, [read.state, artifact])
   const [archiveState, setArchiveState] = useState<{ busy: boolean; reason?: string }>({
     busy: false,
   })
@@ -1402,7 +1820,7 @@ export function ChangeBody(props: ChangeBodyProps): ReactNode {
           <ChangeView
             change={change}
             refreshing={read.refreshing}
-            artifact={artifact ?? initialArtifact(change)}
+            artifact={artifact ?? change.initial ?? initialArtifact(change)}
             delta={delta ?? capabilityList(change)[0]}
             requirementQuery={requirementQuery}
             t={t}
@@ -1417,6 +1835,7 @@ export function ChangeBody(props: ChangeBodyProps): ReactNode {
             onOpenCapability={(id) => props.open(capabilityAddress(id))}
           />
         ),
+        read.failure,
       )}
     </>
   )
@@ -1479,6 +1898,7 @@ export function CapabilityBody(props: CapabilityBodyProps): ReactNode {
             onOpenArchived={(name) => open(archivedChangeAddress(name))}
           />
         ),
+        read.failure,
       )}
     </>
   )
@@ -1574,6 +1994,9 @@ export interface RootViewProps {
   readonly refreshing?: boolean
   /** Retained content with a failed background read; each view shows its cause. */
   readonly failures?: Readonly<Partial<Record<RootSegment, string | undefined>>>
+  /** A failed after-paint totals or archive-preview read; the rows stay. */
+  readonly backgroundError?: string
+  onRetryBackground?(): void
   readonly specQuery: string
   readonly archiveQuery: string
   readonly specOrder: SpecOrder
@@ -1612,6 +2035,9 @@ export function RootView(props: RootViewProps): ReactNode {
   const { t } = props
   const list = props.changes.phase === 'ready' ? props.changes.value : undefined
   const capabilityRows = props.capabilities.phase === 'ready' ? props.capabilities.value : undefined
+  // The Archive segment's own confirmed read owns its count once it has one; the
+  // first Changes response only fills it in while Archive has not been read.
+  const archiveRows = props.archive?.phase === 'ready' ? props.archive.value : undefined
   const pending = list?.pending ?? []
   const labels: Record<RootSegment, string> = {
     changes: t('segment.changes'),
@@ -1627,7 +2053,12 @@ export function RootView(props: RootViewProps): ReactNode {
         : pending.includes('specs')
           ? 'pending'
           : list?.counts.capabilities,
-    archive: pending.includes('archive') ? 'pending' : list?.counts.archived,
+    archive:
+      archiveRows !== undefined
+        ? archiveRows.counts.archived
+        : pending.includes('archive')
+          ? 'pending'
+          : list?.counts.archived,
   }
   const options: SegmentedControlOption<RootSegment>[] = ROOT_SEGMENTS.map((value) => {
     const total = totals[value]
@@ -1697,6 +2128,13 @@ export function RootView(props: RootViewProps): ReactNode {
         label={t('segment.label')}
         className="dsh-openspec-segments"
       />
+      {props.backgroundError === undefined
+        ? null
+        : errorState({
+            message: props.backgroundError,
+            t,
+            onRetry: props.onRetryBackground ?? props.onRetry,
+          })}
       <div className="dsh-openspec-scroll">{body}</div>
     </div>
   )
@@ -2602,6 +3040,12 @@ function artifactLabel(kind: ArtifactKind, change: ChangeDetail, t: Translate): 
   return `${t('artifact.specs')} (${String(capabilityList(change).length)})`
 }
 
+/** Whether the header's file facts state that this artifact exists. */
+function artifactKnown(change: ChangeDetail, kind: ArtifactKind): boolean {
+  if (kind === 'specs') return (change.presence?.specs ?? 0) > 0
+  return change.presence?.[kind] === true
+}
+
 /** The selected artifact: Markdown body, delta cards, or the task checklist. */
 function artifactBody(
   change: ChangeDetail,
@@ -2612,8 +3056,13 @@ function artifactBody(
   labels: MarkdownLabels,
   props: ChangeViewProps,
 ): ReactNode {
+  // A body the Host deferred renders its loading line, not "not written".
+  const deferred = (change.pending ?? []).length > 0
   if (artifact === 'specs') {
     if (capabilityList(change).length === 0) {
+      if (deferred && artifactKnown(change, 'specs')) {
+        return <p className="dsh-openspec-state">{t('state.loading')}</p>
+      }
       return <p className="dsh-openspec-state">{t('artifact.notWritten')}</p>
     }
     return DeltaView({
@@ -2638,7 +3087,12 @@ function artifactBody(
     })
   }
   const body = change.artifacts[artifact]
-  if (body === null) return <p className="dsh-openspec-state">{t('artifact.notWritten')}</p>
+  if (body === null) {
+    if (deferred && artifactKnown(change, artifact)) {
+      return <p className="dsh-openspec-state">{t('state.loading')}</p>
+    }
+    return <p className="dsh-openspec-state">{t('artifact.notWritten')}</p>
+  }
   return (
     <div className="dsh-openspec-body">
       <MarkdownText text={body} labels={labels} />

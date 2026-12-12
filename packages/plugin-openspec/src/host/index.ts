@@ -9,6 +9,8 @@ import type { PromptSection } from '@deepseek-ai/dsh-system-prompt'
 import {
   assertReportedCapability,
   type CapabilityReadOptions,
+  type ChangeArtifactKind,
+  capabilitySpecVersion,
   limitConcurrency,
   listWorkspaceCapabilityRows,
   readCapabilityOverview,
@@ -16,8 +18,12 @@ import {
   readWorkspaceCapabilityExtra,
   readWorkspaceCapabilityHeader,
   readWorkspaceChange,
+  readWorkspaceChangeBodies,
+  readWorkspaceChangeCommit,
+  readWorkspaceChangeDeltas,
   readWorkspaceChangeExtra,
   readWorkspaceChangeHeader,
+  readWorkspaceChangeTasks,
   UnreportedItemError,
 } from './change-detail.js'
 import {
@@ -293,6 +299,24 @@ export const SPECS_ROUTE = '/api/plugins/dsh-studio-openspec/specs'
  */
 export const ARCHIVE_ROUTE = '/api/plugins/dsh-studio-openspec/archive'
 
+/** The artifact kinds a change detail can carry before its other bodies arrive. */
+const CHANGE_ARTIFACTS: readonly ChangeArtifactKind[] = ['proposal', 'design', 'specs', 'tasks']
+
+/** Whether a request's artifact selector names one real artifact. */
+function isChangeArtifact(value: string): value is ChangeArtifactKind {
+  return (CHANGE_ARTIFACTS as readonly string[]).includes(value)
+}
+
+/** The named reads a change detail can perform after its first paint. */
+const CHANGE_PARTS = ['bodies', 'deltas', 'tasks', 'commit'] as const
+
+type ChangePart = (typeof CHANGE_PARTS)[number]
+
+/** Whether a request's part selector names one named read. */
+function isChangePart(value: string): value is ChangePart {
+  return (CHANGE_PARTS as readonly string[]).includes(value)
+}
+
 /** One exact Fetch route of the Host Connection service. */
 interface FetchRoute {
   readonly path: string
@@ -369,11 +393,18 @@ type ResolvedWorkspace =
  */
 function liveWorkspace(services: ChangeRouteServices, sessionId: string | null): ResolvedWorkspace {
   if (sessionId === null || sessionId === '') {
-    return { response: jsonResponse(400, { error: 'A session id is required.' }) }
+    return {
+      response: jsonResponse(400, { error: 'A session id is required.', code: 'session' }),
+    }
   }
   const agent = services.agents.get(sessionId)
   if (agent === undefined) {
-    return { response: jsonResponse(400, { error: 'The session is not live in this host.' }) }
+    return {
+      response: jsonResponse(400, {
+        error: 'The session is not live in this host.',
+        code: 'session',
+      }),
+    }
   }
   return { workspace: services.workingDirectory.get(agent.session), session: sessionId }
 }
@@ -594,13 +625,24 @@ function registerRoutes(ctx: Context): void {
   const reads = new WorkspaceReads()
   // One overview fallback at a time per capability; the bounded wrapper keeps an
   // inventory with many purpose-less specs from spawning one CLI per row at once.
+  // The successful overview is keyed to the spec file's own version, so an
+  // unrelated write neither renews it nor keeps a changed file's copy.
   const overviewLimit = limitConcurrency(4)
   const overviewOf = (workspace: string, id: string, fresh: boolean): Promise<string> =>
-    overviewLimit(() =>
-      reads
-        .read(workspace, `overview:${id}`, () => readCapabilityOverview(workspace, id), { fresh })
-        .then((read) => read.value),
-    )
+    Promise.resolve()
+      .then(() => capabilitySpecVersion(workspace, id))
+      .then((version) =>
+        overviewLimit(() =>
+          reads
+            .read(
+              workspace,
+              `overview:${id}:${version}`,
+              () => readCapabilityOverview(workspace, id),
+              { fresh },
+            )
+            .then((read) => read.value),
+        ),
+      )
   const routes: readonly FetchRoute[] = [
     {
       path: CHANGES_ROUTE,
@@ -656,11 +698,13 @@ function registerRoutes(ctx: Context): void {
         const mode =
           params.get('active') === '1'
             ? 'active'
-            : params.get('totals') === '1'
-              ? 'totals'
-              : params.get('archive') === '1'
-                ? 'archive'
-                : 'full'
+            : params.get('preview') === '1'
+              ? 'preview'
+              : params.get('totals') === '1'
+                ? 'totals'
+                : params.get('archive') === '1'
+                  ? 'archive'
+                  : 'full'
         try {
           if (mode === 'full') {
             const result = await routeRead(reads, workspace, request, 'changes', async (fresh) => {
@@ -679,13 +723,25 @@ function registerRoutes(ctx: Context): void {
               ...readResponse(workspace, result.version),
             })
           }
+          const totalsSegment = params.get('segment')
           const result = await routeRead(
             reads,
             workspace,
             request,
-            `changes:${mode}`,
+            mode === 'totals' ? `changes:totals:${totalsSegment ?? 'all'}` : `changes:${mode}`,
             async (fresh): Promise<WorkspaceChangeList | Record<string, unknown>> => {
               if (mode === 'totals') {
+                // Each family is counted by its own read, so one failing
+                // inventory leaves the other total usable.
+                const segment = totalsSegment
+                if (segment === 'archive') {
+                  const rows = await workspaceMembership(reads, workspace, fresh)
+                  return { counts: { archived: rows.value.archived.length }, pending: [] }
+                }
+                if (segment === 'specs') {
+                  const capabilities = await workspaceCapabilities(reads, workspace, fresh)
+                  return { counts: { capabilities: capabilities.value.length }, pending: [] }
+                }
                 const [rows, capabilities] = await Promise.all([
                   workspaceMembership(reads, workspace, fresh),
                   workspaceCapabilities(reads, workspace, fresh),
@@ -697,6 +753,28 @@ function registerRoutes(ctx: Context): void {
                     capabilities: capabilities.value.length,
                   },
                   pending: [],
+                }
+              }
+              if (mode === 'preview') {
+                // The empty Changes view previews the newest archived cards; its
+                // own read keeps them off the active paint and the counters.
+                const all = await workspaceMembership(reads, workspace, fresh)
+                const capabilitiesKnown = reads.retained<CapabilitySummary[]>(
+                  workspace,
+                  'capabilities',
+                )
+                return {
+                  changes: [],
+                  archived: await enrichArchivedChanges(workspace, all.value.archived, 3),
+                  counts: {
+                    active: 0,
+                    archived: all.value.archived.length,
+                    ...(capabilitiesKnown === undefined
+                      ? {}
+                      : { capabilities: capabilitiesKnown.value.length }),
+                  },
+                  pending: [],
+                  preview: true,
                 }
               }
               if (mode === 'archive') {
@@ -717,7 +795,8 @@ function registerRoutes(ctx: Context): void {
               }
               // Active paint: one active CLI list and active-row file facts. A
               // known total is used as is; an unknown one is reported as pending
-              // and loaded by the totals read after paint.
+              // and loaded by its own totals read after paint. The empty view's
+              // archive preview is another after-paint read, never a wait here.
               const active = await workspaceActiveRows(reads, workspace, fresh)
               const changes = await enrichActiveChanges(workspace, active.value)
               const archivedKnown = reads.retained<WorkspaceChangeRows>(workspace, 'rows')
@@ -725,22 +804,14 @@ function registerRoutes(ctx: Context): void {
                 workspace,
                 'capabilities',
               )
-              let archived: WorkspaceChangeList['archived'] = []
-              let archivedCount = archivedKnown?.value.archived.length
-              if (changes.length === 0) {
-                // The empty view previews the newest archived cards; their rows
-                // also supply the count without enriching the rest.
-                const all = await workspaceMembership(reads, workspace, fresh)
-                archivedCount = all.value.archived.length
-                archived = await enrichArchivedChanges(workspace, all.value.archived, 3)
-              }
+              const archivedCount = archivedKnown?.value.archived.length
               const pending: ('archive' | 'specs')[] = []
               if (archivedCount === undefined) pending.push('archive')
               if (capabilitiesKnown === undefined) pending.push('specs')
               return withReviewFacts(
                 {
                   changes,
-                  archived,
+                  archived: [],
                   counts: {
                     active: changes.length,
                     archived: archivedCount ?? 0,
@@ -777,13 +848,23 @@ function registerRoutes(ctx: Context): void {
         }
         const archived = params.get('archived') === '1'
         const family = archived ? 'archived' : 'active'
+        const requestedArtifact = params.get('artifact')
+        const artifact =
+          requestedArtifact === 'auto' || requestedArtifact === null
+            ? undefined
+            : isChangeArtifact(requestedArtifact)
+              ? requestedArtifact
+              : 'invalid'
+        if (artifact === 'invalid') {
+          return jsonResponse(400, { error: 'The requested artifact is not a known kind.' })
+        }
         try {
           if (params.get('fast') === '1') {
             const result = await routeRead(
               reads,
               workspace,
               request,
-              `change-header:${family}:${name}`,
+              `change-header:${family}:${name}:${requestedArtifact ?? 'legacy'}`,
               async (fresh) => {
                 const rows = archived
                   ? await workspaceMembership(reads, workspace, fresh)
@@ -791,8 +872,17 @@ function registerRoutes(ctx: Context): void {
                 return {
                   change: await readWorkspaceChangeHeader(workspace, name, archived, {
                     rows: rows.value,
+                    ...(requestedArtifact === null ? {} : { artifact: artifact ?? 'auto' }),
                   }),
-                  pending: archived ? ['tasks', 'commit'] : ['deltas', 'tasks', 'commit'],
+                  // An artifact request marks a Host that reads parts on demand:
+                  // the rest are deferred and advertised by name.
+                  pending:
+                    requestedArtifact === null
+                      ? archived
+                        ? ['tasks', 'commit']
+                        : ['deltas', 'tasks', 'commit']
+                      : ['bodies', 'deltas', 'tasks', 'commit'],
+                  ...(requestedArtifact === null ? {} : { parts: true }),
                 }
               },
             )
@@ -815,6 +905,46 @@ function registerRoutes(ctx: Context): void {
                   extra: await readWorkspaceChangeExtra(workspace, name, archived, {
                     rows: rows.value,
                   }),
+                }
+              },
+            )
+            return jsonResponse(200, {
+              ...result.value,
+              ...readResponse(workspace, result.version),
+            })
+          }
+          const part = params.get('part')
+          if (part !== null) {
+            if (!isChangePart(part)) {
+              return jsonResponse(400, { error: 'The requested part is not known.' })
+            }
+            const result = await routeRead(
+              reads,
+              workspace,
+              request,
+              `change-${part}:${family}:${name}`,
+              async (fresh) => {
+                const rows = archived
+                  ? await workspaceMembership(reads, workspace, fresh)
+                  : await workspaceActiveMembership(reads, workspace, fresh)
+                const options = { rows: rows.value }
+                switch (part) {
+                  case 'bodies':
+                    return {
+                      bodies: await readWorkspaceChangeBodies(workspace, name, archived, options),
+                    }
+                  case 'deltas':
+                    return {
+                      deltas: await readWorkspaceChangeDeltas(workspace, name, archived, options),
+                    }
+                  case 'tasks':
+                    return {
+                      taskFiles: await readWorkspaceChangeTasks(workspace, name, archived, options),
+                    }
+                  case 'commit':
+                    return {
+                      commit: await readWorkspaceChangeCommit(workspace, name, archived, options),
+                    }
                 }
               },
             )
@@ -889,9 +1019,7 @@ function registerRoutes(ctx: Context): void {
           }
           // The inventory alone validates the id, so an unreported capability
           // never starts membership, producer or history reads.
-          const inventoryAndRest = async (
-            fresh: boolean,
-          ): Promise<CapabilityReadOptions> => {
+          const inventoryAndRest = async (fresh: boolean): Promise<CapabilityReadOptions> => {
             const inventory = await workspaceCapabilities(reads, workspace, fresh).then(
               (read) => read.value,
             )
@@ -983,14 +1111,17 @@ function registerRoutes(ctx: Context): void {
         if ('response' in resolved) return resolved.response
         const workspace = canonicalWorkspace(resolved.workspace)
         // The archive decision needs the CLI's own membership and counts, not the
-        // card facts; a fresh read refuses a stale pre-archive view.
-        let listed: VersionedRead<WorkspaceChangeRows>
+        // card facts, and it must observe the CLI now: a read started before the
+        // click can still finish with the state the user saw, so joining it would
+        // archive on a stale completion. The decision therefore reads directly
+        // and never joins the shared reads.
+        let listed: WorkspaceChangeRows
         try {
-          listed = await workspaceMembership(reads, workspace, true)
+          listed = await readWorkspaceChangeRows(workspace)
         } catch (error) {
           return errorResponse(error, 'The change list could not be read.')
         }
-        const change = listed.value.changes.find((row) => row.name === name)
+        const change = listed.changes.find((row) => row.name === name)
         if (change === undefined) {
           return jsonResponse(409, {
             error: boundedReason(`The change "${name}" is not an active change in this workspace.`),
@@ -1016,7 +1147,7 @@ function registerRoutes(ctx: Context): void {
         // The archive family before the CLI call distinguishes the newly added
         // row from a pre-existing archive with the same base name.
         const archivedBefore: ReadonlySet<string> | undefined = new Set(
-          listed.value.archived.map((row) => row.name),
+          listed.archived.map((row) => row.name),
         )
         try {
           await archiveWorkspaceChange(workspace, name)

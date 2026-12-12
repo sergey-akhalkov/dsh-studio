@@ -469,19 +469,52 @@ describe('openspec archive route', () => {
     expect(execFileMock.mock.calls.length).toBeGreaterThan(gitCalls)
   })
 
-  it('does not publish a pre-archive read over the new archived state', async () => {
+  it('decides from a read started after the POST instead of joining a pending counter read', async () => {
     const cwd = workspace()
     const held = deferred<unknown>()
-    activeRowsMock.mockReturnValueOnce(held.promise).mockResolvedValue([])
+    // The counters request reads the archive family and stays open while the
+    // CLI result changes from 2/2 to 1/2 on disk.
     rowsMock
-      .mockResolvedValueOnce(rowsOf([{ name: 'add-auth', completedTasks: 2, totalTasks: 2 }]))
-      .mockResolvedValue(
-        rowsOf([], [{ name: '2026-11-11-add-auth', completedTasks: 2, totalTasks: 2 }]),
-      )
+      .mockReturnValueOnce(held.promise)
+      .mockResolvedValueOnce(rowsOf([{ name: 'add-auth', completedTasks: 1, totalTasks: 2 }]))
     archiveMock.mockResolvedValue(undefined)
     const target = harness(new Map([['s1', cwd]]))
 
-    const pending = getRoute(target, CHANGES_ROUTE, '?session=s1&active=1')
+    const pendingTotals = getRoute(target, CHANGES_ROUTE, '?session=s1&totals=1')
+    expect(rowsMock).toHaveBeenCalledTimes(1)
+
+    const response = await target.route.fetch(archiveRequest({ session: 's1', name: 'add-auth' }))
+    expect(response.status).toBe(409)
+    expect(String((await bodyOf(response)).error)).toMatch(/not complete \(1\/2/u)
+    expect(archiveMock).not.toHaveBeenCalled()
+    // The decision started its own membership-and-progress read.
+    expect(rowsMock).toHaveBeenCalledTimes(2)
+
+    held.resolve(rowsOf([{ name: 'add-auth', completedTasks: 2, totalTasks: 2 }]))
+    expect((await pendingTotals).status).toBe(200)
+  })
+
+  it('re-reads the current version instead of returning an archived row to a second session', async () => {
+    const cwd = workspace()
+    const held = deferred<unknown>()
+    const archivedRows = rowsOf(
+      [],
+      [{ name: '2026-11-11-add-auth', completedTasks: 2, totalTasks: 2 }],
+    )
+    activeRowsMock.mockReturnValueOnce(held.promise).mockResolvedValue([])
+    rowsMock
+      .mockResolvedValueOnce(rowsOf([{ name: 'add-auth', completedTasks: 2, totalTasks: 2 }]))
+      .mockResolvedValue(archivedRows)
+    archiveMock.mockResolvedValue(undefined)
+    const target = harness(
+      new Map([
+        ['s1', cwd],
+        ['s2', cwd],
+      ]),
+    )
+
+    // A second session's Changes view is already reading when the first archives.
+    const pending = getRoute(target, CHANGES_ROUTE, '?session=s2&active=1')
     const archived = await target.route.fetch(archiveRequest({ session: 's1', name: 'add-auth' }))
     expect(archived.status).toBe(200)
     held.resolve([
@@ -494,16 +527,25 @@ describe('openspec archive route', () => {
         archived: false,
       },
     ])
-    const stale = await pending
-    expect(stale.status).toBe(200)
-    // The obsolete response reached only its caller; it was not stored as current.
-    expect((await stale.json()) as { changes: Array<{ name: string }> }).toMatchObject({
-      changes: [{ name: 'add-auth' }],
-    })
-    const fresh = await getRoute(target, CHANGES_ROUTE, '?session=s1&active=1')
-    expect(fresh.status).toBe(200)
-    expect((await fresh.json()) as { changes: unknown[] }).toMatchObject({ changes: [] })
+    const current = await pending
+    expect(current.status).toBe(200)
+    const body = (await current.json()) as {
+      changes: unknown[]
+      archived: unknown[]
+      counts: { archived: number }
+      version: number
+    }
+    // The obsolete completion re-read the archive's version: no removed row.
+    expect(body.changes).toEqual([])
+    expect(body.counts.archived).toBe(1)
+    expect(body.version).toBe(1)
     expect(activeRowsMock).toHaveBeenCalledTimes(2)
+
+    // The second session's Archive view reads the moved row from the same version.
+    const archiveView = await getRoute(target, CHANGES_ROUTE, '?session=s2&archive=1')
+    expect(archiveView.status).toBe(200)
+    const archiveBody = (await archiveView.json()) as { archived: Array<{ name: string }> }
+    expect(archiveBody.archived.map((row) => row.name)).toEqual(['2026-11-11-add-auth'])
   })
 
   it('refuses a session that is not live in this host', async () => {

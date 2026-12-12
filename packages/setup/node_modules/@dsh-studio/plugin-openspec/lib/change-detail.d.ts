@@ -41,7 +41,11 @@ export interface Delta {
 export interface TaskFile {
     readonly path: string;
     readonly body: string;
+    /** The file's own ISO modification time; absent on an older host. */
+    readonly modified?: string;
 }
+/** The one artifact a detail response can carry before the rest arrive. */
+export type ChangeArtifactKind = 'proposal' | 'design' | 'specs' | 'tasks';
 /** Everything the change view renders for one CLI-reported change. */
 export interface WorkspaceChangeDetail {
     readonly name: string;
@@ -63,17 +67,35 @@ export interface WorkspaceChangeDetail {
     readonly specs: DeltaSpec[];
     readonly deltas: Delta[];
     readonly taskFiles: TaskFile[];
+    /** The artifact this response already carries; the rest are deferred. */
+    readonly initial?: ChangeArtifactKind;
+    /** Task files the local walk found; their bodies may still be deferred. */
+    readonly taskFilePaths?: readonly string[];
 }
 /** The header and file artifacts of one change, before its named CLI reads. */
 export type WorkspaceChangeHeader = Omit<WorkspaceChangeDetail, 'deltas' | 'taskFiles' | 'commit'> & {
     /** Archived deltas parse from the files the header already read. */
     readonly deltas?: Delta[];
+    readonly taskFiles?: TaskFile[];
 };
 /** The read an opened change still needs after its header and artifacts paint. */
 export interface WorkspaceChangeExtra {
     readonly commit: CommitFact | null;
     readonly deltas: Delta[];
     readonly taskFiles: TaskFile[];
+}
+/** The deferred artifact bodies of one change. */
+export interface WorkspaceChangeBodies {
+    readonly artifacts: {
+        readonly proposal: string | null;
+        readonly design: string | null;
+        readonly tasks: string | null;
+    };
+    readonly specs: DeltaSpec[];
+    /** Archived deltas parse from the bodies read here. */
+    readonly deltas?: Delta[];
+    readonly summary: string | null;
+    readonly taskFilePaths: string[];
 }
 /** One archived change that produced a capability, with its commit facts. */
 export interface CapabilityHistoryEntry {
@@ -143,19 +165,27 @@ export declare const REQUIREMENTS_MALFORMED_MESSAGE = "`openspec show --json` re
  */
 export declare function parseArchivedDeltas(capability: string, body: string): Delta[];
 /**
- * Read one change's header, artifact files and delta spec bodies.
- *
- * No `show`, `status` or Git read runs here, so the requested artifact renders
- * as soon as its file facts are ready. Archived deltas parse from the files this
- * read already holds; an active change's structured deltas come from the extra
- * read, because they need the CLI.
- * @param workspace - absolute session working directory.
- * @param name - a change name the CLI reports for the matching family.
- * @param archived - resolve the name against the archived list only.
- * @param options - the current CLI membership read to share with the list route.
- * @throws a readable error when the change is unreported, escapes the root, or an artifact is unreadable.
+ * Read one change's header and the requested artifact body.
+ * @param options.artifact - the artifact the open view starts on; absent reads
+ *   every body (an older client), and `auto` picks the first present artifact.
  */
-export declare function readWorkspaceChangeHeader(workspace: string, name: string, archived?: boolean, options?: WorkspaceReadOptions): Promise<WorkspaceChangeHeader>;
+export declare function readWorkspaceChangeHeader(workspace: string, name: string, archived?: boolean, options?: WorkspaceReadOptions & {
+    readonly artifact?: ChangeArtifactKind | 'auto';
+}): Promise<WorkspaceChangeHeader>;
+/**
+ * Read the artifact bodies the header deferred: the other artifacts, the delta
+ * spec files, the archived deltas parsed from them and the summary.
+ */
+export declare function readWorkspaceChangeBodies(workspace: string, name: string, archived?: boolean, options?: WorkspaceReadOptions): Promise<WorkspaceChangeBodies>;
+/**
+ * Read the structured deltas of one change: the CLI's `show` for an active
+ * change, or the archived delta files parsed locally.
+ */
+export declare function readWorkspaceChangeDeltas(workspace: string, name: string, archived?: boolean, options?: WorkspaceReadOptions): Promise<Delta[]>;
+/** Read the task files with their own modification times. */
+export declare function readWorkspaceChangeTasks(workspace: string, name: string, archived?: boolean, options?: WorkspaceReadOptions): Promise<TaskFile[]>;
+/** Read one change's commit fact; membership and containment are checked first. */
+export declare function readWorkspaceChangeCommit(workspace: string, name: string, archived?: boolean, options?: WorkspaceReadOptions): Promise<CommitFact | null>;
 /**
  * Read the parts an opened change still needs: structured deltas, task files
  * and the commit fact. Each is independent and starts together.
@@ -176,7 +206,14 @@ export declare function readWorkspaceChangeExtra(workspace: string, name: string
 export declare function readWorkspaceChange(workspace: string, name: string, archived?: boolean, options?: WorkspaceReadOptions): Promise<WorkspaceChangeDetail>;
 /** Run at most `max` reads at once; the rest wait their turn. */
 export declare function limitConcurrency(max: number): <T>(run: () => Promise<T>) => Promise<T>;
-/** The CLI's normalized overview for a capability, or '' when it cannot be read. */
+/** The accepted spec's own version stamp, for caching its CLI overview fallback. */
+export declare function capabilitySpecVersion(workspace: string, id: string): string;
+/**
+ * The CLI's normalized overview for a capability.
+ *
+ * A failed fallback throws so it is never retained as a successful empty body;
+ * the inventory row still renders, and the next verification retries the read.
+ */
 export declare function readCapabilityOverview(workspace: string, id: string): Promise<string>;
 /**
  * List the capability inventory with purpose, last modification and provenance.
