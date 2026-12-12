@@ -19,10 +19,10 @@
       `refs/heads/automation/claim/<change>`, the run id and lease recorded before the create, the actual 201
       response read back, and the ref deleted after the lease; verify a second Create Reference fails and a
       restart can read the claim record.
-- [ ] 1.7 Implement the bootstrap and sync that create one task per enabled job plus exactly one enabled
+- [x] 1.7 Implement the bootstrap and sync that create one task per enabled job plus exactly one enabled
       monitor task from the registry, and remove or disable a disabled job's task; verify a schedule stub
       records one create per enabled job, one monitor create, and a removal after the monitor is disabled.
-- [ ] 1.8 Provision and reuse the dedicated clean automation checkout; the first install from the main
+- [x] 1.8 Provision and reuse the dedicated clean automation checkout; the first install from the main
       checkout creates it and switches the creating session to it only for the task creation; verify the tasks
       capture it and the main checkout's working tree and index stay unchanged.
 - [ ] 1.9 Extend the checkout lock to the proposal, implementation, and monitor HEAD and index operations;
