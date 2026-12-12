@@ -1,6 +1,6 @@
 import { existsSync } from 'node:fs'
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
-import { provisionAutomationCheckout } from './checkout.js'
+import { provisionAutomationCheckout, validateAutomationCheckout } from './checkout.js'
 import { activeClaim, createClaim, releaseClaim } from './claim.js'
 import type { CommandRunner } from './command.js'
 import { type BacklogConfig, copyRegistryToCheckout } from './config.js'
@@ -18,6 +18,7 @@ import {
   checkoutLockFile,
   ensureStateDirectory,
   readClaimRecord,
+  readLease,
   releaseCheckoutLock,
   writeIdentity,
 } from './state.js'
@@ -147,16 +148,12 @@ export function buildAdminTool(seams: HostSeams): ToolDefinition {
         return { ok: true, action, checkout: provisioned.path, created: provisioned.created }
       }
 
-      const checkoutExists = existsSync(config.checkoutPath)
-      if (action === 'sync' && !checkoutExists) {
-        return failure(
-          action,
-          'Run `backlog_admin` with action "bootstrap" first; no automation checkout exists',
-        )
-      }
-      if (action === 'preflight' && !checkoutExists) {
+      // Preflight is read-only: it never creates the checkout, copies or
+      // deletes the registry, writes identity, or schedules a task.
+      if (action === 'preflight') {
+        const root = existsSync(config.checkoutPath) ? config.checkoutPath : mainRoot
         const preflight = await runPreflight({
-          root: mainRoot,
+          root,
           config,
           credentials: seams.credentials,
           api: seams.api,
@@ -177,6 +174,14 @@ export function buildAdminTool(seams: HostSeams): ToolDefinition {
           : failure(action, preflight.remedy)
       }
 
+      const checkoutExists = existsSync(config.checkoutPath)
+      if (action === 'sync' && !checkoutExists) {
+        return failure(
+          action,
+          'Run `backlog_admin` with action "bootstrap" first; no automation checkout exists',
+        )
+      }
+
       let checkout = config.checkoutPath
       if (!checkoutExists) {
         const provisioned = await provisionAutomationCheckout({
@@ -187,8 +192,14 @@ export function buildAdminTool(seams: HostSeams): ToolDefinition {
         })
         checkout = provisioned.path
       }
-      await ensureStateDirectory(checkout)
-      await copyRegistryToCheckout(mainRoot, checkout)
+      // Every bootstrap and sync validates the target before any state or
+      // schedule change: the main checkout is never a job workspace.
+      await validateAutomationCheckout({
+        mainRoot,
+        checkoutPath: checkout,
+        git: seams.git,
+        ...(exec.signal === undefined ? {} : { signal: exec.signal }),
+      })
       const preflight = await runPreflight({
         root: checkout,
         config,
@@ -201,6 +212,9 @@ export function buildAdminTool(seams: HostSeams): ToolDefinition {
         ...(exec.signal === undefined ? {} : { signal: exec.signal }),
       })
       if (!preflight.ok) return failure(action, preflight.remedy, { checkout })
+
+      await ensureStateDirectory(checkout)
+      await copyRegistryToCheckout(mainRoot, checkout)
 
       const schedule = seams.schedule()
       if (schedule === undefined) {
@@ -282,6 +296,33 @@ export function buildClaimTool(seams: HostSeams): ToolDefinition {
         const active = await activeClaim(root, change, seams.now())
         return { action, change, claim: claim ?? null, active: active !== undefined }
       }
+      const runId = typeof record.runId === 'string' ? record.runId.trim() : ''
+      const sha = typeof record.sha === 'string' ? record.sha : ''
+      if (action === 'create' && (sha === '' || runId === '')) {
+        throw new Error('backlog claim: create needs a full sha and a runId')
+      }
+      // A claim write is refused before any token or ref: the tracker must
+      // have an adapter, and a live implementation lease of another run owns
+      // the change until it finishes or expires.
+      if (config.tracker !== 'github') {
+        return {
+          ok: false,
+          action,
+          reason: 'tracker',
+          remedy: `Configure tracker "github" in .dsh/backlog.json; no adapter exists for "${config.tracker}"`,
+        }
+      }
+      if (runId !== '') {
+        const lease = await readLease(root, 'implementation', seams.now())
+        if (lease?.active === true && lease.lease.runId !== runId) {
+          return {
+            ok: false,
+            action,
+            reason: 'lease',
+            remedy: `The implementation lease is held by run "${lease.lease.runId}"; wait for it to finish or expire`,
+          }
+        }
+      }
       const token = await appToken(seams, root, exec.signal)
       const repository = await repositoryOf(seams, root, config, token, exec.signal)
       if (action === 'release') {
@@ -293,16 +334,11 @@ export function buildClaimTool(seams: HostSeams): ToolDefinition {
             change,
             token,
             api: seams.api,
-            ...(typeof record.runId === 'string' ? { runId: record.runId } : {}),
+            ...(runId === '' ? {} : { runId }),
             now: seams.now(),
             ...(exec.signal === undefined ? {} : { signal: exec.signal }),
           })),
         }
-      }
-      const sha = typeof record.sha === 'string' ? record.sha : ''
-      const runId = typeof record.runId === 'string' ? record.runId : ''
-      if (sha === '' || runId === '') {
-        throw new Error('backlog claim: create needs a full sha and a runId')
       }
       const minutes =
         typeof record.ttlMinutes === 'number' && record.ttlMinutes > 0 ? record.ttlMinutes : 60

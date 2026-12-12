@@ -1,6 +1,6 @@
 import { existsSync } from 'node:fs'
-import { mkdir } from 'node:fs/promises'
-import { dirname, resolve } from 'node:path'
+import { mkdir, stat } from 'node:fs/promises'
+import { dirname, join, resolve, sep } from 'node:path'
 import type { CommandRunner } from './command.js'
 
 /**
@@ -24,6 +24,89 @@ export interface ProvisionResult {
   readonly created: boolean
 }
 
+/** Compare two paths the way the platform does. */
+function samePath(left: string, right: string): boolean {
+  const a = resolve(left)
+  const b = resolve(right)
+  return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b
+}
+
+/** Whether `child` is `parent` or inside it. */
+function inside(parent: string, child: string): boolean {
+  const root = process.platform === 'win32' ? resolve(parent).toLowerCase() : resolve(parent)
+  const path = process.platform === 'win32' ? resolve(child).toLowerCase() : resolve(child)
+  return path === root || path.startsWith(root.endsWith(sep) ? root : `${root}${sep}`)
+}
+
+/** The main checkout is never the automation checkout, nor any directory around it. */
+function assertSeparate(mainRoot: string, checkoutPath: string): void {
+  if (samePath(mainRoot, checkoutPath)) {
+    throw new Error(
+      'backlog: the automation checkout must be a separate directory from the main checkout; set another "checkout" value in .dsh/backlog.json',
+    )
+  }
+  if (inside(mainRoot, checkoutPath)) {
+    throw new Error(
+      'backlog: the automation checkout must not be inside the main checkout; set another "checkout" value in .dsh/backlog.json',
+    )
+  }
+  if (inside(checkoutPath, mainRoot)) {
+    throw new Error(
+      'backlog: the automation checkout must not contain the main checkout; set another "checkout" value in .dsh/backlog.json',
+    )
+  }
+}
+
+/** A remote URL or local path compared without a trailing `.git` or separators. */
+function normalizeRemote(remote: string): string {
+  let value = remote.trim().replace(/[\\/]+$/u, '').replace(/\.git$/u, '')
+  if (/^[A-Za-z]:[\\/]/u.test(value) || value.startsWith('/') || value.startsWith('\\\\')) {
+    value = process.platform === 'win32' ? resolve(value).replaceAll('\\', '/').toLowerCase() : resolve(value)
+  }
+  return value.toLowerCase()
+}
+
+/** The GitHub repository remote the main checkout clones from. */
+async function remoteOf(
+  git: CommandRunner,
+  root: string,
+  signal?: AbortSignal,
+): Promise<string> {
+  const result = await git.run('git', ['remote', 'get-url', 'origin'], {
+    cwd: root,
+    ...(signal === undefined ? {} : { signal }),
+  })
+  const remote = result.stdout.trim()
+  if (result.exitCode !== 0 || remote === '') {
+    throw new Error(
+      'backlog: the main checkout has no "origin" remote; add the GitHub repository as origin before creating the automation checkout',
+    )
+  }
+  return remote
+}
+
+/** The dedicated checkout must carry the repository remote, not the main path. */
+async function assertOrigin(
+  input: ProvisionInput,
+  remote: string,
+): Promise<void> {
+  const result = await input.git.run('git', ['remote', 'get-url', 'origin'], {
+    cwd: input.checkoutPath,
+    ...(input.signal === undefined ? {} : { signal: input.signal }),
+  })
+  const actual = result.stdout.trim()
+  if (result.exitCode !== 0 || actual === '') {
+    throw new Error(
+      `backlog: the automation checkout "${input.checkoutPath}" has no "origin" remote; remove that directory and run "bootstrap" again`,
+    )
+  }
+  if (normalizeRemote(actual) !== normalizeRemote(remote)) {
+    throw new Error(
+      `backlog: the automation checkout origin "${actual}" is not the main repository remote "${remote}"; remove that directory and run "bootstrap" again`,
+    )
+  }
+}
+
 async function isGitCheckout(
   git: CommandRunner,
   path: string,
@@ -37,30 +120,26 @@ async function isGitCheckout(
 }
 
 /**
- * Reuse a Git checkout at the configured path, or clone the main checkout into
- * it. Only the clone reads the main checkout; its working tree and index are
- * never written.
+ * Reuse a Git checkout at the configured path, or clone the main checkout's
+ * repository remote into it. Only the remote is read; the main checkout's
+ * working tree and index are never written.
  */
 export async function provisionAutomationCheckout(input: ProvisionInput): Promise<ProvisionResult> {
-  // The main checkout is never the automation checkout: the jobs write HEAD,
-  // the index, and `.dsh` state there, and the owner's tree must stay untouched.
-  if (resolve(input.checkoutPath) === resolve(input.mainRoot)) {
-    throw new Error(
-      'backlog: the automation checkout must be a separate directory from the main checkout; set another "checkout" value in .dsh/backlog.json',
-    )
-  }
+  assertSeparate(input.mainRoot, input.checkoutPath)
   if (existsSync(input.checkoutPath)) {
-    if (await isGitCheckout(input.git, input.checkoutPath, input.signal)) {
-      return { path: input.checkoutPath, created: false }
+    if (!(await isGitCheckout(input.git, input.checkoutPath, input.signal))) {
+      throw new Error(
+        `backlog: the automation checkout path is occupied but is not a Git checkout; move that directory or set another "checkout" value in .dsh/backlog.json`,
+      )
     }
-    throw new Error(
-      `backlog: the automation checkout path is occupied but is not a Git checkout; move that directory or set another "checkout" value in .dsh/backlog.json`,
-    )
+    await assertOrigin(input, await remoteOf(input.git, input.mainRoot, input.signal))
+    return { path: input.checkoutPath, created: false }
   }
+  const remote = await remoteOf(input.git, input.mainRoot, input.signal)
   await mkdir(dirname(input.checkoutPath), { recursive: true })
   const clone = await input.git.run(
     'git',
-    ['clone', '--no-hardlinks', '--quiet', input.mainRoot, input.checkoutPath],
+    ['clone', '--no-hardlinks', '--quiet', remote, input.checkoutPath],
     { ...(input.signal === undefined ? {} : { signal: input.signal }) },
   )
   if (clone.exitCode !== 0) {
@@ -71,5 +150,45 @@ export async function provisionAutomationCheckout(input: ProvisionInput): Promis
   if (!(await isGitCheckout(input.git, input.checkoutPath, input.signal))) {
     throw new Error('backlog: the automation checkout was created but is not a Git checkout')
   }
+  await assertOrigin(input, remote)
   return { path: input.checkoutPath, created: true }
+}
+
+/**
+ * Validate the configured checkout before bootstrap or sync writes anything:
+ * it must be a plain clone root of the repository remote, never the main
+ * checkout, a directory inside it, a subdirectory of another checkout, or a
+ * linked worktree.
+ */
+export async function validateAutomationCheckout(input: ProvisionInput): Promise<string> {
+  assertSeparate(input.mainRoot, input.checkoutPath)
+  if (!existsSync(input.checkoutPath)) {
+    throw new Error(
+      `backlog: the automation checkout "${input.checkoutPath}" does not exist; run \`backlog_admin\` with action "bootstrap" first`,
+    )
+  }
+  let gitEntry
+  try {
+    gitEntry = await stat(join(input.checkoutPath, '.git'))
+  } catch {
+    throw new Error(
+      `backlog: the automation checkout "${input.checkoutPath}" is not the root of a dedicated clone; run \`backlog_admin\` with action "checkout"`,
+    )
+  }
+  if (!gitEntry.isDirectory()) {
+    throw new Error(
+      `backlog: the automation checkout "${input.checkoutPath}" is a linked worktree, not a dedicated clone; set another "checkout" value in .dsh/backlog.json`,
+    )
+  }
+  const top = await input.git.run('git', ['rev-parse', '--show-toplevel'], {
+    cwd: input.checkoutPath,
+    ...(input.signal === undefined ? {} : { signal: input.signal }),
+  })
+  if (top.exitCode !== 0 || !samePath(top.stdout.trim(), input.checkoutPath)) {
+    throw new Error(
+      `backlog: the automation checkout "${input.checkoutPath}" must be the root of its own clone, not a subdirectory of another checkout; set another "checkout" value in .dsh/backlog.json`,
+    )
+  }
+  await assertOrigin(input, await remoteOf(input.git, input.mainRoot, input.signal))
+  return input.checkoutPath
 }
