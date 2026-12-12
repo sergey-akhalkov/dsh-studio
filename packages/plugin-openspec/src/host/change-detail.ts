@@ -872,20 +872,29 @@ async function capabilityRows(
   return rows
 }
 
-/** The CLI's normalized overview for a capability, or '' when it cannot be read. */
+/** The accepted spec's own version stamp, for caching its CLI overview fallback. */
+export function capabilitySpecVersion(workspace: string, id: string): string {
+  const root = canonicalRoot(workspace)
+  const file = join(containedItem(specsRoot(workspace), id), 'spec.md')
+  const actual = containedArtifact(root, file, capabilityReadMessage)
+  if (actual === null) return 'missing'
+  return isoMtime(actual, file, capabilityReadMessage) ?? 'missing'
+}
+
+/**
+ * The CLI's normalized overview for a capability.
+ *
+ * A failed fallback throws so it is never retained as a successful empty body;
+ * the inventory row still renders, and the next verification retries the read.
+ */
 export async function readCapabilityOverview(workspace: string, id: string): Promise<string> {
-  try {
-    requireSafeCliName(id, 'capability')
-    const parsed = await runOpenSpecJson(
-      workspace,
-      ['show', id, '--json', '--type', 'spec'],
-      'show --type spec',
-    )
-    return typeof parsed.overview === 'string' ? parsed.overview.replace(/\s+/g, ' ').trim() : ''
-  } catch {
-    // The inventory row still renders without its one-line purpose.
-    return ''
-  }
+  requireSafeCliName(id, 'capability')
+  const parsed = await runOpenSpecJson(
+    workspace,
+    ['show', id, '--json', '--type', 'spec'],
+    'show --type spec',
+  )
+  return typeof parsed.overview === 'string' ? parsed.overview.replace(/\s+/g, ' ').trim() : ''
 }
 
 /**

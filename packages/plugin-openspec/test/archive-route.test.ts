@@ -494,19 +494,27 @@ describe('openspec archive route', () => {
     expect((await pendingTotals).status).toBe(200)
   })
 
-  it('does not publish a pre-archive read over the new archived state', async () => {
+  it('re-reads the current version instead of returning an archived row to a second session', async () => {
     const cwd = workspace()
     const held = deferred<unknown>()
+    const archivedRows = rowsOf(
+      [],
+      [{ name: '2026-11-11-add-auth', completedTasks: 2, totalTasks: 2 }],
+    )
     activeRowsMock.mockReturnValueOnce(held.promise).mockResolvedValue([])
     rowsMock
       .mockResolvedValueOnce(rowsOf([{ name: 'add-auth', completedTasks: 2, totalTasks: 2 }]))
-      .mockResolvedValue(
-        rowsOf([], [{ name: '2026-11-11-add-auth', completedTasks: 2, totalTasks: 2 }]),
-      )
+      .mockResolvedValue(archivedRows)
     archiveMock.mockResolvedValue(undefined)
-    const target = harness(new Map([['s1', cwd]]))
+    const target = harness(
+      new Map([
+        ['s1', cwd],
+        ['s2', cwd],
+      ]),
+    )
 
-    const pending = getRoute(target, CHANGES_ROUTE, '?session=s1&active=1')
+    // A second session's Changes view is already reading when the first archives.
+    const pending = getRoute(target, CHANGES_ROUTE, '?session=s2&active=1')
     const archived = await target.route.fetch(archiveRequest({ session: 's1', name: 'add-auth' }))
     expect(archived.status).toBe(200)
     held.resolve([
@@ -519,16 +527,25 @@ describe('openspec archive route', () => {
         archived: false,
       },
     ])
-    const stale = await pending
-    expect(stale.status).toBe(200)
-    // The obsolete response reached only its caller; it was not stored as current.
-    expect((await stale.json()) as { changes: Array<{ name: string }> }).toMatchObject({
-      changes: [{ name: 'add-auth' }],
-    })
-    const fresh = await getRoute(target, CHANGES_ROUTE, '?session=s1&active=1')
-    expect(fresh.status).toBe(200)
-    expect((await fresh.json()) as { changes: unknown[] }).toMatchObject({ changes: [] })
+    const current = await pending
+    expect(current.status).toBe(200)
+    const body = (await current.json()) as {
+      changes: unknown[]
+      archived: unknown[]
+      counts: { archived: number }
+      version: number
+    }
+    // The obsolete completion re-read the archive's version: no removed row.
+    expect(body.changes).toEqual([])
+    expect(body.counts.archived).toBe(1)
+    expect(body.version).toBe(1)
     expect(activeRowsMock).toHaveBeenCalledTimes(2)
+
+    // The second session's Archive view reads the moved row from the same version.
+    const archiveView = await getRoute(target, CHANGES_ROUTE, '?session=s2&archive=1')
+    expect(archiveView.status).toBe(200)
+    const archiveBody = (await archiveView.json()) as { archived: Array<{ name: string }> }
+    expect(archiveBody.archived.map((row) => row.name)).toEqual(['2026-11-11-add-auth'])
   })
 
   it('refuses a session that is not live in this host', async () => {

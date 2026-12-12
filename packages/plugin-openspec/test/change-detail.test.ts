@@ -1720,7 +1720,12 @@ function serveDetail(
       return { stdout: listOutput(cwd, options.rows) }
     }
     if (command[0] === 'list' && command[1] === '--json') {
-      return { stdout: listOutput(cwd, options.rows.filter((row) => row.archived !== true)) }
+      return {
+        stdout: listOutput(
+          cwd,
+          options.rows.filter((row) => row.archived !== true),
+        ),
+      }
     }
     if (command[0] === 'list' && command[1] === '--specs') {
       return { stdout: specsOutput(cwd, options.capabilities ?? []) }
@@ -2189,7 +2194,7 @@ describe('openspec read routes', () => {
     await expect(detail.json()).resolves.toEqual({ error: OUTSIDE_ROOT_MESSAGE })
   })
 
-  it('never publishes a read from before a write and keeps the new version current', async () => {
+  it('never hands a pre-write read to a caller and keeps the new version current', async () => {
     const cwd = workspace()
     writeChange(cwd, 'add-auth', { proposal: '# Why\n\nActive.\n' })
     const reads = new WorkspaceReads()
@@ -2227,10 +2232,11 @@ describe('openspec read routes', () => {
     complete(children[0] as FakeChild, 0, listOutput(cwd, [...oldestRows.changes]))
 
     await expect(newest).resolves.toEqual({ version: 2, value: newestRows })
-    await expect(second).resolves.toEqual({ version: 1, value: secondRows })
-    await expect(joined).resolves.toEqual({ version: 1, value: secondRows })
-    // The obsolete completion reaches only its own caller and publishes nothing.
-    await expect(oldest).resolves.toEqual({ version: 0, value: oldestRows })
+    // Every completion from before the writes re-reads the current version
+    // instead of handing its obsolete value to a caller or the store.
+    await expect(second).resolves.toEqual({ version: 2, value: newestRows })
+    await expect(joined).resolves.toEqual({ version: 2, value: newestRows })
+    await expect(oldest).resolves.toEqual({ version: 2, value: newestRows })
     expect(spawnMock).toHaveBeenCalledTimes(3)
     expect(reads.retainedVersion(cwd, 'rows')).toBe(2)
     expect(reads.retained(cwd, 'rows')?.value).toEqual(newestRows)
@@ -2704,6 +2710,59 @@ describe('openspec read routes', () => {
       complete(child as FakeChild, 0, specShowOutput(cwd, 'x', 'Overview.', []))
     }
     expect((await fresh).status).toBe(200)
+  })
+
+  it('retries a failed purpose fallback and renews it after a spec edit', async () => {
+    const cwd = workspace()
+    const spec = writeSpec(cwd, 'alpha', '# Alpha\n\nNo purpose here.\n')
+    let showFails = true
+    const showCalls = (): number =>
+      spawnedCommands().filter((command) => command[0] === 'show' && command[4] === 'spec').length
+    autoCli((args) => {
+      const command = commandOf(args)
+      if (command[0] === 'list' && command[1] === '--specs') {
+        return { stdout: specsOutput(cwd, [{ id: 'alpha', requirementCount: 1 }]) }
+      }
+      if (command[0] === 'list') return { stdout: listOutput(cwd, []) }
+      if (command[0] === 'show') {
+        return showFails
+          ? { code: 1, stderr: 'the CLI is unavailable' }
+          : { stdout: specShowOutput(cwd, 'alpha', 'The CLI overview.', []) }
+      }
+      return undefined
+    })
+    const harness = routeHarness(new Map([['s1', cwd]]))
+    const purposeOf = async (request: Promise<Response>): Promise<string> => {
+      const response = await request
+      expect(response.status).toBe(200)
+      const body = (await response.json()) as {
+        capabilities: Array<{ purpose: string }>
+      }
+      return body.capabilities[0]?.purpose ?? 'missing'
+    }
+
+    // A failed fallback renders without a purpose but is not stored as success.
+    expect(await purposeOf(harness.request(SPECS_ROUTE, '?session=s1'))).toBe('')
+    expect(showCalls()).toBe(1)
+
+    // Retry after the cause is fixed runs the fallback again.
+    showFails = false
+    expect(await purposeOf(harness.request(SPECS_ROUTE, '?session=s1&fresh=1&version=0'))).toBe(
+      'The CLI overview.',
+    )
+    expect(showCalls()).toBe(2)
+
+    // The successful overview is reused while its own spec file is unchanged.
+    expect(await purposeOf(harness.request(SPECS_ROUTE, '?session=s1'))).toBe('The CLI overview.')
+    expect(showCalls()).toBe(2)
+
+    // Editing the spec renews that fallback even though nothing else changed.
+    writeFileSync(spec, '# Alpha\n\nStill no purpose, now edited.\n')
+    utimesSync(spec, new Date(AT_13), new Date(AT_13))
+    expect(await purposeOf(harness.request(SPECS_ROUTE, '?session=s1&fresh=1&version=1'))).toBe(
+      'The CLI overview.',
+    )
+    expect(showCalls()).toBe(3)
   })
 
   it('serves the capability inventory with purpose and provenance', async () => {

@@ -9,6 +9,7 @@ import type { PromptSection } from '@deepseek-ai/dsh-system-prompt'
 import {
   assertReportedCapability,
   type CapabilityReadOptions,
+  capabilitySpecVersion,
   limitConcurrency,
   listWorkspaceCapabilityRows,
   readCapabilityOverview,
@@ -594,13 +595,24 @@ function registerRoutes(ctx: Context): void {
   const reads = new WorkspaceReads()
   // One overview fallback at a time per capability; the bounded wrapper keeps an
   // inventory with many purpose-less specs from spawning one CLI per row at once.
+  // The successful overview is keyed to the spec file's own version, so an
+  // unrelated write neither renews it nor keeps a changed file's copy.
   const overviewLimit = limitConcurrency(4)
   const overviewOf = (workspace: string, id: string, fresh: boolean): Promise<string> =>
-    overviewLimit(() =>
-      reads
-        .read(workspace, `overview:${id}`, () => readCapabilityOverview(workspace, id), { fresh })
-        .then((read) => read.value),
-    )
+    Promise.resolve()
+      .then(() => capabilitySpecVersion(workspace, id))
+      .then((version) =>
+        overviewLimit(() =>
+          reads
+            .read(
+              workspace,
+              `overview:${id}:${version}`,
+              () => readCapabilityOverview(workspace, id),
+              { fresh },
+            )
+            .then((read) => read.value),
+        ),
+      )
   const routes: readonly FetchRoute[] = [
     {
       path: CHANGES_ROUTE,
