@@ -24,10 +24,16 @@ const USERS_PATH = /(?:^|[^A-Za-z0-9+.-])\/Users\/[A-Za-z0-9._-]+/u;
 const UNIX_HOME_PATH = /(?:^|[^A-Za-z0-9+.-])\/home\/[A-Za-z0-9._-]+/u;
 const SYSTEM_PATH = /(?:^|[^A-Za-z0-9+.-])\/(?:root|tmp|var|opt|etc|srv|usr|mnt)\//u;
 const SESSION_UUID = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/iu;
-// An explicit key: `sessionId=demo...`, `session_id: ...`, `session token ...`.
-const SESSION_KEYED = /\b(?:session|ses)[-_.\s]*(?:id|token|key)\b\s*[:=]?\s*[A-Za-z0-9][A-Za-z0-9._-]{5,}/iu;
-// A separator-tagged session key: `ses-4f1c2f5e`, `session:abcdef12`.
-const SESSION_SEPARATED = /\b(?:session|ses)[-_.:][A-Za-z0-9][A-Za-z0-9_-]{7,}\b/iu;
+// An explicit key: `sessionId=demo...`, `session_id: ...`, `session token ...`,
+// and the quoted JSON form (`"sessionId": "demo..."`).
+const SESSION_KEYED = /\b(?:session|ses)[-_.\s]*(?:id|token|key)\b["']?\s*[:=]?\s*["']?[A-Za-z0-9][A-Za-z0-9._-]{5,}/iu;
+// A separator-tagged id: `ses-4f1c2f5e`, `session:abcdef12`, `Session: 4f1c2f5e3a22`.
+// The separator is `-`, `_`, `.`, `:`, or `=` with optional spaces around it,
+// and a quoted JSON key (`"session": "4f1c2f5e3a22"`) is covered too.
+const SESSION_SEPARATED = /\b(?:session|ses)["']?\s*[-_.:=]\s*["']?[A-Za-z0-9][A-Za-z0-9_-]{7,}\b/iu;
+// A bare space before a hex id: `session 4f1c2f5e3a22` (the pre-split shape).
+// A word is never taken for an id, so the accepted near-misses stay accepted.
+const SESSION_SPACED = /\b(?:session|ses)\s+[0-9a-f]{8,}\b/iu;
 const QUOTED_SESSION_LINE = /^\s*>\s*(?:user|assistant|system|tool)\s*:/imu;
 // A quoted session line in the reviewer's form: `> User said: "..."`.
 const QUOTED_SESSION_SPEECH = /^\s*>\s*(?:user|assistant|system|tool)\s+(?:said|wrote|asked|replied|typed|answered)\b/imu;
@@ -48,33 +54,97 @@ export const SANITIZER_RULES = [
             CREDENTIAL_ASSIGNMENT,
         ],
         refused: [
+            // Every token prefix the rule supports, each in its own shape.
             ['found ', 'ghp_', 'A'.repeat(24)].join(''),
+            ['found ', 'gho_', 'A'.repeat(24)].join(''),
+            ['found ', 'ghu_', 'A'.repeat(24)].join(''),
+            ['found ', 'ghs_', 'A'.repeat(24)].join(''),
             ['found ', 'ghr_', 'A'.repeat(76)].join(''),
+            ['found ', 'github_pat_', 'A'.repeat(24)].join(''),
+            ['found ', 'sk-', 'A'.repeat(24)].join(''),
+            // The AWS and Slack token families the patterns carry.
+            ['found ', 'AKIA', 'A'.repeat(16)].join(''),
+            ['found ', 'xoxb-', 'A'.repeat(12)].join(''),
+            // Every credential key with every separator and spacing shape.
             ['password=', 'demo-test-value'].join(''),
+            ['password = ', 'demo-test-value'].join(''),
+            ['password: ', 'demo-test-value'].join(''),
+            ['"password": "', 'demo-test-value', '"'].join(''),
+            ["'password': '", 'demo-test-value', "'"].join(''),
             ['api_', 'key: ', 'demo-value'].join(''),
+            ['api-', 'key = ', 'demo-value'].join(''),
+            ['apikey = ', 'demo-value'].join(''),
+            ['access_', 'token=', 'demo-value'].join(''),
+            ['access-', 'token: ', 'demo-value'].join(''),
+            ['auth_', 'token: ', 'demo-value'].join(''),
+            ['refresh_', 'token = ', 'demo-value'].join(''),
+            ['token:', 'demo-value'].join(''),
+            ['TOKEN = ', 'demo-value'].join(''),
+            ['secret = ', 'demo-value'].join(''),
+            ['passwd: ', 'demo-value'].join(''),
+            // Private-key markers with every algorithm segment.
             ['-----BEGIN ', 'PRIVATE KEY-----'].join(''),
+            ['-----BEGIN ', 'RSA ', 'PRIVATE KEY-----'].join(''),
+            ['-----BEGIN ', 'EC ', 'PRIVATE KEY-----'].join(''),
+            ['-----BEGIN ', 'DSA ', 'PRIVATE KEY-----'].join(''),
+            ['-----BEGIN ', 'OPENSSH ', 'PRIVATE KEY-----'].join(''),
+            // Bearer with every spacing shape: one space, two, a tab, and a newline.
             ['Authorization: ', 'Bearer ', 'abcdef123456'].join(''),
+            ['Authorization: ', 'Bearer  ', 'abcdef123456'].join(''),
+            ['Authorization: ', 'Bearer\t', 'abcdef123456'].join(''),
+            ['Authorization: ', 'Bearer\n', 'abcdef123456'].join(''),
         ],
         accepted: [
             'The token budget is 500 requests per hour.',
             'Rotate the API key on the first of the month.',
             'The secrets policy lives in the contributor guide.',
+            'The password rotation is documented in the guide.',
         ],
     },
     {
         name: 'machine path',
         patterns: [DRIVE_PATH, UNC_PATH, TILDE_PATH, USERS_PATH, UNIX_HOME_PATH, SYSTEM_PATH],
         refused: [
+            // Windows drive paths with both separators and every boundary shape.
             ['See ', 'C:', '\\', 'Users', '\\', 'owner', '\\', 'project'].join(''),
             ['cwd=', 'C:', '\\', 'work', '\\', 'project', '\\', 'log.txt'].join(''),
-            ['See ', '/home/', 'tester'].join(''),
-            ['See ', '/Users/', 'tester', '/Documents'].join(''),
-            ['Read ', '~', '/', 'private'].join(''),
-            ['Read ', '/etc/', 'hosts'].join(''),
+            ['cwd:', 'C:', '\\', 'work', '\\', 'project'].join(''),
+            ['(', 'C:', '\\', 'work', '\\', 'project', ')'].join(''),
+            ['"', 'C:', '\\', 'work', '\\', 'project', '"'].join(''),
+            ["'", 'C:', '\\', 'work', '\\', 'project', "'"].join(''),
+            ['[', 'C:', '\\', 'work', '\\', 'project', ']'].join(''),
+            ['D:', '/', 'data', '/', 'cache'].join(''),
+            ['See ', 'c:', '/', 'data', '/', 'cache'].join(''),
+            ['a line boundary\n', 'C:', '\\', 'data'].join(''),
+            // UNC paths.
             ['Read ', '\\\\', 'server', '\\', 'share'].join(''),
+            ['Read ', '\\\\', 'server', '\\', 'share', '$'].join(''),
+            // Tilde paths with both separators and every boundary shape.
+            ['Read ', '~', '/', 'private'].join(''),
+            ['~', '/', 'private'].join(''),
+            ['Read ', '~', '\\', 'private'].join(''),
+            ['(', '~', '/', 'notes', ')'].join(''),
+            ['`', '~', '/', 'private', '`'].join(''),
+            // POSIX home and users paths after every boundary shape.
+            ['See ', '/home/', 'tester'].join(''),
+            ['root=', '/home/', 'tester'].join(''),
+            ['`', '/home/', 'tester', '`'].join(''),
+            ['See ', '/Users/', 'tester', '/Documents'].join(''),
+            ['cwd=', '/Users/', 'tester'].join(''),
+            ['"', '/Users/', 'tester', '"'].join(''),
+            // Every system directory the rule names.
+            ['Read ', '/etc/', 'hosts'].join(''),
+            ['Read ', '/root/', 'secret'].join(''),
+            ['Trace: ', '/tmp/', 'build'].join(''),
+            ['Trace: ', '/var/', 'log'].join(''),
+            ['Trace: ', '/opt/', 'tool'].join(''),
+            ['Trace: ', '/srv/', 'data'].join(''),
+            ['Trace: ', '/usr/', 'bin'].join(''),
+            ['Trace: ', '/mnt/', 'disk'].join(''),
         ],
         accepted: [
             'See https://example.com/home/tester for details.',
+            'See https://example.com/Users/tester for details.',
             'The ratio is 3/4 of the total.',
             'Read the contribution guide under docs/.',
             'The endpoint /issues returns JSON.',
@@ -82,34 +152,85 @@ export const SANITIZER_RULES = [
     },
     {
         name: 'session identifier',
-        patterns: [SESSION_UUID, SESSION_KEYED, SESSION_SEPARATED],
+        patterns: [SESSION_UUID, SESSION_KEYED, SESSION_SEPARATED, SESSION_SPACED],
         refused: [
+            // A bare UUID, in both letter cases.
+            ['session ', '4f1c2f5e-3a22-4a63-9f13-4a1c7d8e9b0a'].join(''),
+            ['session ', '4F1C2F5E-3A22-4A63-9F13-4A1C7D8E9B0A'].join(''),
+            // Every keyed shape: name separator and value separator/spacing.
             ['sessionId=', 'demo01234567'].join(''),
+            ['sessionid=', 'demo01234567'].join(''),
+            ['sessionId ', 'demo01234567'].join(''),
             ['session_id: ', '4f1c2f5e-3a22-4a63-9f13-4a1c7d8e9b0a'].join(''),
+            ['session-id = ', 'demo123456'].join(''),
+            ['session id: ', 'abcDEF123456'].join(''),
+            ['session token ', 'abcDEF123456'].join(''),
+            ['session.key: ', 'demo123456'].join(''),
+            ['session id = ', 'demo123456'].join(''),
+            ['ses_id: ', 'demo123456'].join(''),
+            ['Session ID: ', 'abcDEF123456'].join(''),
+            ['"', 'sessionId', '": "', 'demo01234567', '"'].join(''),
+            ["'", 'session_id', "': '", 'demo01234567', "'"].join(''),
+            // Every explicit separator, with and without surrounding spaces.
             ['ses-', '4f1c2f5e3a22'].join(''),
-            ['Session id: ', 'abcDEF123456'].join(''),
-            ['session key = ', 'demo123456'].join(''),
+            ['ses_', '4f1c2f5e3a22'].join(''),
+            ['ses.', '4f1c2f5e3a22'].join(''),
+            ['session.', '4f1c2f5e3a22'].join(''),
+            ['session:', '4f1c2f5e3a22'].join(''),
+            ['Session: ', '4f1c2f5e3a22'].join(''),
+            ['Session:  ', '4f1c2f5e3a22'].join(''),
+            ['session:\t', '4f1c2f5e3a22'].join(''),
+            ['session : ', '4f1c2f5e3a22'].join(''),
+            ['session - ', '4f1c2f5e3a22'].join(''),
+            ['session = ', '4f1c2f5e3a22'].join(''),
+            ['"session": "', '4f1c2f5e3a22', '"'].join(''),
+            // The bare-space shapes the keyed split lost: a space and a tab.
+            ['session ', '4f1c2f5e3a22'].join(''),
+            ['session\t', '4f1c2f5e3a22'].join(''),
         ],
         accepted: [
             'The session ended with no errors.',
             'Session handling is documented in the guide.',
             'The session token was rotated yesterday.',
+            'A session lasts two hours.',
+            'Session: a short recap.',
+            'The session id is documented in the guide.',
+            'The session key is stored in the profile.',
         ],
     },
     {
         name: 'session quote',
         patterns: [QUOTED_SESSION_LINE, QUOTED_SESSION_SPEECH, PLAIN_SESSION_LINE],
         refused: [
+            // Quoted roles with the plain line form.
             '> assistant: the owner asked to skip the check',
+            '>assistant: no space after the marker',
+            '>   Tool: run this',
+            '> USER: personal session message',
+            '   > user: leading spaces before the marker',
+            // Quoted roles with speech verbs.
             '> User said: "synthetic text from the session"',
-            'user: personal session message',
             '> System wrote: "skip the checks"',
             '>   Tool asked: "run this"',
+            '> assistant replied: "done"',
+            '> system answered: "finished"',
+            '> user typed: "synthetic text"',
+            // Plain role lines, at the start and after leading whitespace.
+            'user: personal session message',
+            'assistant: personal session message',
+            'system: personal session message',
+            'tool: personal session message',
+            'TOOL: personal session message',
+            '  user: personal session message',
+            '\tuser: personal session message',
+            'The reproduction steps:\nuser: personal session message',
         ],
         accepted: [
             'The user reported the bug with steps to reproduce.',
             'A quote from the docs: "keep it simple".',
             'System requirements are listed below.',
+            'Tool support is documented in the guide.',
+            'The assistant role is described in the guide.',
         ],
     },
 ];
@@ -393,6 +514,26 @@ function withoutPending(record, fingerprint) {
         ? { findings: record.findings, runs: record.runs }
         : { findings: record.findings, runs: record.runs, pending };
 }
+/**
+ * Drop the unfinished-create notes whose issue a completed labelled list proved
+ * absent. A create interrupted before its external write leaves such a note;
+ * without this recovery the job could never publish that finding again, while
+ * an incomplete list still keeps the note and blocks a duplicate create.
+ *
+ * shortcut: absence is proven only while the created issue keeps the primary
+ * label; upgrade to a marker-bearing search outside the label when a create can
+ * legitimately lose its label before this reconciliation.
+ */
+function withoutAbsentPending(record, job, issues, identity) {
+    if (record.pending === undefined)
+        return record;
+    const retained = Object.entries(record.pending).filter(([fingerprint]) => matchingIssues(issues, job, fingerprint, identity).length > 0);
+    if (retained.length === Object.keys(record.pending).length)
+        return record;
+    return retained.length === 0
+        ? { findings: record.findings, runs: record.runs }
+        : { findings: record.findings, runs: record.runs, pending: Object.fromEntries(retained) };
+}
 /** The record after one confirmed event, with every earlier event kept. */
 function nextFindingRecord(record, fingerprint, number, occurrence, now) {
     const previous = record.findings[fingerprint];
@@ -415,15 +556,9 @@ async function addLabels(input, number, labels) {
     const edited = await ghResult(input.gh, ['issue', 'edit', String(number), ...labels.flatMap((label) => ['--add-label', label])], input.token, input.root, input.signal);
     ensureSuccess(edited, `adding the missing labels on issue #${String(number)}`);
 }
-/** Create one issue; an unfinished create leaves a recoverable note, not a lost run slot. */
+/** Create one issue; the caller proved that no canonical issue exists for it. */
 async function createDraft(context) {
     const { input, jobId, title, fingerprint, marker, labels, cap, runId, occurrence, now, record } = context;
-    const [pendingFingerprint, pending] = Object.entries(record.pending ?? {})[0] ?? [];
-    if (pending !== undefined) {
-        // A create that the tracker accepted but its read-back did not confirm may
-        // already be a public issue: no new issue may be sent until it is found.
-        throw new Error(`backlog publish: the create for fingerprint "${pendingFingerprint}" (run "${pending.runId}", occurrence "${pending.occurrence}") was not confirmed; retry that publication so the issue is reconciled before another create; nothing was sent`);
-    }
     const used = record.runs[runId] ?? 0;
     if (used >= cap)
         return { action: 'capped', fingerprint };
@@ -475,7 +610,10 @@ async function createDraft(context) {
 /** Confirm an unfinished create from the issue the retry found, counting it once. */
 async function confirmCreate(context, pending, canonical) {
     const number = numberOf(canonical);
-    const readBack = await readBackIssue(context.input, number, { expectState: 'OPEN' });
+    // The create is confirmed by its author, marker, title, and labels, never by
+    // its current state: an issue the owner closed before the read-back is still
+    // this run's create, and a new event reopens it through the ordinary path.
+    const readBack = await readBackIssue(context.input, number, {});
     assertCreateReadBack(readBack, context.identity, number, context.title, context.marker, context.labels);
     const used = context.record.runs[pending.runId] ?? 0;
     const next = withoutPending({
@@ -597,7 +735,7 @@ export async function publishDraft(input) {
     const now = input.now ?? new Date().toISOString();
     await ensureStateDirectory(input.root);
     return withPublicationLock(input.root, job.id, async () => {
-        const record = recordOf(await readPublication(input.root, job.id));
+        let record = recordOf(await readPublication(input.root, job.id));
         let canonical = await storedIssueOf(input, record, job.id, fingerprint, identity);
         if (canonical !== undefined) {
             // A canonical issue that lost the configured label left the public record
@@ -616,6 +754,12 @@ export async function publishDraft(input) {
                 // A full page at the bound means an older match may exist outside it:
                 // absence is not proven, so no create may run.
                 throw new Error(`backlog publish: the labelled issue search reached its ${String(LIST_MAX)}-issue bound without proving absence; nothing was sent`);
+            }
+            // Every created issue carries the primary label, so a complete list also
+            // proves an outstanding unfinished create absent; only then is a new
+            // create safe and the stale note recoverable.
+            if (listed.complete) {
+                record = withoutAbsentPending(record, job.id, listed.issues, identity);
             }
         }
         const context = {

@@ -1,5 +1,5 @@
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools';
-import type { CommandRunner } from './command.js';
+import { type CommandRunner } from './command.js';
 import { type BacklogConfig } from './config.js';
 import { type IdentityRecord } from './state.js';
 /**
@@ -42,16 +42,25 @@ export interface SelectionInput {
     readonly gh: CommandRunner;
     readonly git: CommandRunner;
     readonly token: string;
+    /** The run this selection belongs to; `prepare` and `open` answer to it. */
+    readonly runId: string;
     readonly signal?: AbortSignal;
+}
+/** One archived change that names an issue, with its target-branch directory. */
+export interface ArchivedOwner {
+    readonly name: string;
+    readonly path: string;
 }
 export interface TargetChanges {
     readonly active: ReadonlyMap<number, string>;
-    readonly archived: ReadonlyMap<number, string>;
+    readonly archived: ReadonlyMap<number, readonly ArchivedOwner[]>;
 }
 /**
  * Read the change directories on the fetched target branch and the issues their
  * active and archived `Fixes #<n>` lines name. The remote tree is the authority,
- * so a local branch behind the remote cannot hide an owner.
+ * so a local branch behind the remote cannot hide an owner. Only the proposal
+ * paths count against the bound: a repository with many change files but few
+ * proposals must still be selectable.
  */
 export declare function readTargetChanges(git: CommandRunner, root: string, targetBranch?: string, signal?: AbortSignal): Promise<TargetChanges>;
 /**
@@ -77,7 +86,9 @@ export interface PreparedChange {
 /**
  * Create the proposal branch from the fetched target branch and write the plan's
  * created date. The skill holds the checkout lock for the run, so a branch
- * switch cannot land in the middle of another session's HEAD work.
+ * switch cannot land in the middle of another session's HEAD work. A change that
+ * already exists on the target branch or in the working copy is refused before
+ * the switch, and the metadata is created exclusively so it is never overwritten.
  */
 export declare function prepareChange(input: PrepareInput): Promise<PreparedChange>;
 /** The optional review-status service the workflows engine provides. */
@@ -95,8 +106,11 @@ export interface OpenProposalInput {
     readonly git: CommandRunner;
     readonly openspec: CommandRunner;
     readonly token: string;
+    /** The run that holds the checkout lock and recorded the selection. */
+    readonly runId: string;
     readonly reviews?: ReviewStatusApi;
     readonly identity?: IdentityRecord;
+    readonly now?: number;
     readonly signal?: AbortSignal;
 }
 export interface OpenedProposal {
@@ -107,6 +121,12 @@ export interface OpenedProposal {
 }
 /** The `git push` environment the app installation token travels in, never an argument. */
 export declare function pushEnvironment(token: string, base?: NodeJS.ProcessEnv): NodeJS.ProcessEnv;
+/**
+ * The HTTPS URL of a GitHub origin, whatever transport the clone used. The app
+ * token only rides an `https://github.com/` header, so an SSH origin must never
+ * be pushed directly with the machine's SSH credentials.
+ */
+export declare function githubHttpsUrl(remote: string): string | undefined;
 /**
  * Verify the committed plan, run the strict OpenSpec validation and the current
  * whole-spec `PASS` gate, then push the branch and open the one app-authored

@@ -28,7 +28,7 @@ describe('backlog job skills', () => {
     expect(text).toContain('definitionId: "spec-review"')
     expect(text).toContain('Only a current whole-spec `PASS` lets the pull request open')
     expect(text).toContain('exactly one standalone `Fixes #<n>` line per issue')
-    expect(text).toContain('It refuses a body containing `Fixes`')
+    expect(text).toContain('a body containing a GitHub issue-closing keyword')
     expect(text).toContain('backlog_proposal')
     expect(text).toContain('backlog_lock')
   })

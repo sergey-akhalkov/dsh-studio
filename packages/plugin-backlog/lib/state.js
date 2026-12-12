@@ -439,6 +439,16 @@ export function readMonitorRecord(root, pullRequest) {
 export function writeMonitorRecord(root, pullRequest, record) {
     return writeJsonFile(recordFile(root, 'monitor', String(pullRequest)), record);
 }
+/** The one selection record; the checkout lock serializes proposal runs. */
+export function selectionFile(root) {
+    return join(stateDirectory(root), 'proposal-selection.json');
+}
+export function readSelection(root) {
+    return readJsonFile(selectionFile(root));
+}
+export async function writeSelection(root, record) {
+    await writeJsonFile(selectionFile(root), record);
+}
 /** Store the identities the approval filter and read-back compare. */
 export async function writeIdentity(root, record) {
     await writeJsonFile(join(stateDirectory(root), 'identity.json'), record);

@@ -1,8 +1,9 @@
-import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
+import { access, mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { commandInvocation } from './command.js';
 import { jobById, readBacklogConfig } from './config.js';
 import { appTokenEnv } from './github.js';
-import { readCheckoutLock, readIdentity } from './state.js';
+import { readCheckoutLock, readIdentity, readSelection, writeSelection, } from './state.js';
 /**
  * The proposal job: approved-only issue selection, change artifact creation on
  * a proposal branch, and the app-authored plan pull request. Every selection
@@ -18,11 +19,18 @@ export const TARGET_BRANCH = 'main';
 const ISSUE_LIMIT = 1000;
 /** Most open pull requests one selection may read. */
 const PR_LIMIT = 500;
-/** Most change files one target-branch read may walk. */
+/** Most change proposals one target-branch read may walk. */
 const CHANGE_FILE_LIMIT = 600;
+const ACTIVE_PROPOSAL = /^openspec\/changes\/([^/]+)\/proposal\.md$/u;
+const ARCHIVED_PROPOSAL = /^openspec\/changes\/archive\/([^/]+)\/proposal\.md$/u;
 const CHANGE_NAME = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/u;
 const FIXES_LINE = /^Fixes #(\d+)$/u;
 const REFS_OR_FIXES = /\b(?:Refs|Fixes)\s+#(\d+)\b/gu;
+/** A GitHub issue-closing keyword: the pull-request body must carry none of them. */
+const CLOSING_KEYWORD = /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\b/iu;
+/** The release closeout's comment marker and the archived change it names. */
+const CLOSEOUT_MARKER = /<!-- dsh-(?:studio|setup):closed-by=[^>]*-->/u;
+const CLOSEOUT_CHANGE = /`(openspec\/changes\/archive\/[^`]+)`/u;
 function messageOf(error) {
     return error instanceof Error ? error.message : String(error);
 }
@@ -143,7 +151,9 @@ function changeNameOf(directory) {
 /**
  * Read the change directories on the fetched target branch and the issues their
  * active and archived `Fixes #<n>` lines name. The remote tree is the authority,
- * so a local branch behind the remote cannot hide an owner.
+ * so a local branch behind the remote cannot hide an owner. Only the proposal
+ * paths count against the bound: a repository with many change files but few
+ * proposals must still be selectable.
  */
 export async function readTargetChanges(git, root, targetBranch = TARGET_BRANCH, signal) {
     const options = { cwd: root, ...(signal === undefined ? {} : { signal }) };
@@ -155,36 +165,63 @@ export async function readTargetChanges(git, root, targetBranch = TARGET_BRANCH,
     if (listed.exitCode !== 0) {
         fail(`the target branch change tree could not be listed: ${firstLine(listed.stderr)}`);
     }
-    const paths = listed.stdout
+    const proposals = listed.stdout
         .split('\n')
         .map((line) => line.trim())
-        .filter((line) => line !== '');
-    if (paths.length > CHANGE_FILE_LIMIT) {
-        fail(`the target branch names more than ${String(CHANGE_FILE_LIMIT)} change files; nothing was selected`);
+        .filter((line) => ACTIVE_PROPOSAL.test(line) || ARCHIVED_PROPOSAL.test(line));
+    if (proposals.length > CHANGE_FILE_LIMIT) {
+        fail(`the target branch names more than ${String(CHANGE_FILE_LIMIT)} change proposals; nothing was selected`);
     }
     const active = new Map();
     const archived = new Map();
-    for (const path of paths) {
-        const activeMatch = /^openspec\/changes\/([^/]+)\/proposal\.md$/u.exec(path);
-        const archivedMatch = /^openspec\/changes\/archive\/([^/]+)\/proposal\.md$/u.exec(path);
-        if (activeMatch === null && archivedMatch === null)
-            continue;
+    for (const path of proposals) {
+        const activeMatch = ACTIVE_PROPOSAL.exec(path);
+        const archivedMatch = ARCHIVED_PROPOSAL.exec(path);
+        const directory = activeMatch?.[1] ?? archivedMatch?.[1] ?? '';
         const shown = await git.run('git', ['show', `origin/${targetBranch}:${path}`], options);
         if (shown.exitCode !== 0) {
             fail(`a target-branch proposal could not be read: ${firstLine(shown.stderr)}`);
         }
-        const name = changeNameOf(activeMatch?.[1] ?? archivedMatch?.[1] ?? '');
+        const name = changeNameOf(directory);
         for (const issue of fixesOf(shown.stdout)) {
             if (activeMatch !== null) {
                 if (!active.has(issue))
                     active.set(issue, name);
+                continue;
             }
-            else if (!archived.has(issue)) {
-                archived.set(issue, name);
+            const owners = archived.get(issue) ?? [];
+            const ownerPath = `openspec/changes/archive/${directory}`;
+            if (!owners.some((owner) => owner.path === ownerPath)) {
+                owners.push({ name, path: ownerPath });
             }
+            archived.set(issue, owners);
         }
     }
     return { active, archived };
+}
+/**
+ * The archived change paths a release closeout already closed this issue for.
+ * The closeout comment names its archived change, so a reopened issue is only
+ * still owned by an archived change the closeout has not reached.
+ */
+async function closeoutReleased(input, issue) {
+    const released = new Set();
+    const viewed = await gh(input, ['issue', 'view', String(issue), '--json', 'state,comments']);
+    if (viewed.exitCode !== 0)
+        return released;
+    const parsed = parseJson(viewed.stdout, 'gh issue view');
+    if (!isRecord(parsed) || !Array.isArray(parsed.comments))
+        return released;
+    for (const comment of parsed.comments) {
+        if (!isRecord(comment) || typeof comment.body !== 'string')
+            continue;
+        if (!CLOSEOUT_MARKER.test(comment.body))
+            continue;
+        const change = CLOSEOUT_CHANGE.exec(comment.body)?.[1];
+        if (change !== undefined)
+            released.add(change);
+    }
+    return released;
 }
 /**
  * Select the approved issues one proposal run may propose. Every approved issue
@@ -194,6 +231,10 @@ export async function selectProposalCandidates(input) {
     const job = jobById(input.config, 'proposal');
     if (job === undefined)
         fail('the registry has no "proposal" job');
+    const runId = input.runId.trim();
+    if (runId === '') {
+        fail('a run id is required for select; pass the run that holds the checkout lock');
+    }
     const cap = Math.max(1, job.cap);
     const approval = input.config.labels.approval.trim().toLowerCase();
     const [issues, live, changes] = await Promise.all([
@@ -229,15 +270,22 @@ export async function selectProposalCandidates(input) {
             });
             continue;
         }
-        const archivedChange = changes.archived.get(issue.number);
-        if (archivedChange !== undefined) {
-            skipped.push({
-                issue: issue.number,
-                title: issue.title,
-                reason: 'archived unreleased',
-                detail: archivedChange,
-            });
-            continue;
+        const archivedOwners = changes.archived.get(issue.number);
+        if (archivedOwners !== undefined) {
+            // A release closeout posting its comment and closing the issue proves the
+            // archived change shipped; a reopened issue is then new work, not pending
+            // release. An owner without a closeout comment still blocks the issue.
+            const released = await closeoutReleased(input, issue.number);
+            const pending = archivedOwners.filter((owner) => !released.has(owner.path));
+            if (pending.length > 0) {
+                skipped.push({
+                    issue: issue.number,
+                    title: issue.title,
+                    reason: 'archived unreleased',
+                    detail: pending[0]?.name,
+                });
+                continue;
+            }
         }
         if (candidates.length >= cap) {
             skipped.push({ issue: issue.number, title: issue.title, reason: 'cap' });
@@ -245,6 +293,11 @@ export async function selectProposalCandidates(input) {
         }
         candidates.push({ issue: issue.number, title: issue.title });
     }
+    // The selected issue set is the only set this run may later pass to `open`.
+    await writeSelection(input.root, {
+        runId,
+        candidates: candidates.map((candidate) => candidate.issue),
+    });
     return { targetBranch: TARGET_BRANCH, candidates, skipped };
 }
 // ---------------------------------------------------------------------------
@@ -290,14 +343,25 @@ function createdDate(now) {
 /**
  * Create the proposal branch from the fetched target branch and write the plan's
  * created date. The skill holds the checkout lock for the run, so a branch
- * switch cannot land in the middle of another session's HEAD work.
+ * switch cannot land in the middle of another session's HEAD work. A change that
+ * already exists on the target branch or in the working copy is refused before
+ * the switch, and the metadata is created exclusively so it is never overwritten.
  */
 export async function prepareChange(input) {
     const name = assertChangeName(input.name);
     const now = input.now ?? Date.now();
     const lock = await readCheckoutLock(input.root);
-    if (lock === undefined || lock.runId !== input.runId || lock.expiresAt <= now) {
-        fail('acquire the checkout lock with backlog_lock for this run before creating a change; no live lock of this run was found');
+    if (lock === undefined ||
+        lock.runId !== input.runId ||
+        lock.job !== 'proposal' ||
+        lock.expiresAt <= now) {
+        fail('acquire the checkout lock with backlog_lock for this run before creating a change; no live proposal lock of this run was found');
+    }
+    const selection = await readSelection(input.root);
+    if (selection === undefined ||
+        selection.runId !== input.runId ||
+        selection.candidates.length === 0) {
+        fail(`run the select step for run "${input.runId}" before creating a change; a change may only resolve the issues that selection recorded`);
     }
     const branch = proposalBranch(name);
     const options = {
@@ -312,14 +376,34 @@ export async function prepareChange(input) {
     if (fetched.exitCode !== 0) {
         fail(`the target branch could not be fetched: ${firstLine(fetched.stderr)}`);
     }
+    const onTarget = await input.git.run('git', ['cat-file', '-e', `origin/${TARGET_BRANCH}:openspec/changes/${name}`], options);
+    if (onTarget.exitCode === 0) {
+        fail(`the change ${name} already exists on ${TARGET_BRANCH}; a proposal never reuses a change`);
+    }
+    const directory = join(input.root, 'openspec', 'changes', name);
+    const exists = await access(directory).then(() => true, (error) => {
+        if (error.code === 'ENOENT')
+            return false;
+        throw error;
+    });
+    if (exists) {
+        fail(`the change name ${name} already exists in this working copy; a proposal never reuses or overwrites an existing plan`);
+    }
     const switched = await input.git.run('git', ['switch', '-c', branch, `origin/${TARGET_BRANCH}`], options);
     if (switched.exitCode !== 0) {
         fail(`the proposal branch could not be created: ${firstLine(switched.stderr)}`);
     }
     const created = createdDate(now);
-    const directory = join(input.root, 'openspec', 'changes', name);
     await mkdir(directory, { recursive: true });
-    await writeFile(join(directory, '.openspec.yaml'), `schema: spec-driven\ncreated: ${created}\n`, 'utf8');
+    try {
+        await writeFile(join(directory, '.openspec.yaml'), `schema: spec-driven\ncreated: ${created}\n`, { encoding: 'utf8', flag: 'wx' });
+    }
+    catch (error) {
+        if (error.code === 'EEXIST') {
+            fail(`the change ${name} already has a .openspec.yaml; a proposal never overwrites metadata`);
+        }
+        throw error;
+    }
     return { change: name, branch, created };
 }
 function wholeSpecGate(summary, name) {
@@ -355,6 +439,66 @@ export function pushEnvironment(token, base = process.env) {
         GIT_CONFIG_VALUE_0: `AUTHORIZATION: basic ${authorization}`,
     };
 }
+const GITHUB_REMOTE = [
+    /^https?:\/\/github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)$/u,
+    /^(?:ssh:\/\/)?git@github\.com[/:]([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)$/u,
+    /^git:\/\/github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)$/u,
+];
+/**
+ * The HTTPS URL of a GitHub origin, whatever transport the clone used. The app
+ * token only rides an `https://github.com/` header, so an SSH origin must never
+ * be pushed directly with the machine's SSH credentials.
+ */
+export function githubHttpsUrl(remote) {
+    const url = remote
+        .trim()
+        .replace(/[\\/]+$/u, '')
+        .replace(/\.git$/u, '');
+    for (const pattern of GITHUB_REMOTE) {
+        const match = pattern.exec(url);
+        if (match?.[1] !== undefined && match[2] !== undefined) {
+            return `https://github.com/${match[1]}/${match[2]}.git`;
+        }
+    }
+    return undefined;
+}
+/** Stop unless this run still owns the live proposal checkout lock. */
+async function requireProposalLock(root, runId, now) {
+    const lock = await readCheckoutLock(root);
+    if (lock === undefined ||
+        lock.runId !== runId ||
+        lock.job !== 'proposal' ||
+        lock.expiresAt <= now) {
+        fail('hold the checkout lock with backlog_lock for this run before opening a proposal; no live proposal lock of this run was found');
+    }
+}
+/** Stop unless the issues are exactly the candidates the run's selection recorded. */
+async function requireSelection(root, runId, issues) {
+    const selection = await readSelection(root);
+    if (selection === undefined || selection.runId !== runId) {
+        fail(`run the select step for run "${runId}" before opening a pull request; no selection of this run was found`);
+    }
+    const selected = new Set(selection.candidates);
+    for (const issue of issues) {
+        if (!selected.has(issue)) {
+            fail(`issue #${String(issue)} was not selected by run "${runId}"; a proposal may only name the approved candidates that run selected`);
+        }
+    }
+}
+/** Whether one changed path is one of the change's plan artifacts. */
+function isPlanArtifact(name, path) {
+    const prefix = `openspec/changes/${name}/`;
+    if (!path.startsWith(prefix))
+        return false;
+    const relative = path.slice(prefix.length);
+    if (relative === '.openspec.yaml' ||
+        relative === 'proposal.md' ||
+        relative === 'design.md' ||
+        relative === 'tasks.md') {
+        return true;
+    }
+    return /^specs\/[a-z][a-z0-9]*(?:-[a-z0-9]+)*\/spec\.md$/u.test(relative);
+}
 function prNumber(url) {
     const match = /\/pull\/(\d+)\s*$/u.exec(url.trim());
     if (match?.[1] === undefined)
@@ -368,16 +512,25 @@ function prNumber(url) {
  */
 export async function openProposal(input) {
     const name = assertChangeName(input.name);
+    const runId = input.runId.trim();
+    if (runId === '')
+        fail('a run id is required for open; pass the run that holds the checkout lock');
     const issues = [...new Set(input.issues)];
     if (issues.length === 0 || issues.some((issue) => !Number.isSafeInteger(issue) || issue <= 0)) {
         fail('the proposal must name the positive issue numbers it resolves');
     }
+    const now = input.now ?? Date.now();
+    // The lock and the run's selection are checked before any HEAD or index work,
+    // so a run that lost the checkout lock, or never selected these issues, cannot
+    // validate, push, or publish anything.
+    await requireProposalLock(input.root, runId, now);
+    await requireSelection(input.root, runId, issues);
     const title = input.title.trim();
     if (title === '')
         fail('a pull-request title is required');
     const body = input.body?.trim() ?? '';
-    if (/\bFixes\b/iu.test(body)) {
-        fail('the pull-request body must not contain the "Fixes" keyword; it uses "Refs #<n>"');
+    if (CLOSING_KEYWORD.test(body)) {
+        fail('the pull-request body must not contain a GitHub issue-closing keyword (Fixes, Closes, Resolves); it uses "Refs #<n>"');
     }
     const branch = proposalBranch(name);
     const options = {
@@ -404,8 +557,12 @@ export async function openProposal(input) {
     }
     const fixes = fixesOf(proposal);
     const wanted = new Set(issues);
-    if (fixes.length !== wanted.size || fixes.some((issue) => !wanted.has(issue))) {
-        fail(`proposal.md must carry exactly one "Fixes #<n>" line per resolved issue (${issues.join(', ')})`);
+    // Two lines for one issue would hide a missing one: the set must be unique and
+    // exactly the claimed set.
+    if (new Set(fixes).size !== fixes.length ||
+        new Set(fixes).size !== wanted.size ||
+        fixes.some((issue) => !wanted.has(issue))) {
+        fail(`proposal.md must carry exactly one "Fixes #<n>" line per resolved issue (${issues.join(', ')}) and no duplicate issue`);
     }
     const status = await input.git.run('git', ['status', '--porcelain', '--', `openspec/changes/${name}`], options);
     if (status.exitCode !== 0) {
@@ -414,22 +571,24 @@ export async function openProposal(input) {
     if (status.stdout.trim() !== '') {
         fail('the proposal change has uncommitted files; commit the plan on the branch first');
     }
-    // The pull request is plan-only: every committed change on the branch stays
-    // inside this change directory, so no code, archive, or version change rides along.
+    // The pull request is plan-only: every committed change on the branch is one
+    // of this change's plan artifacts, so no code, archive, or version change rides along.
     const diff = await input.git.run('git', ['diff', '--name-only', `origin/${TARGET_BRANCH}...HEAD`], options);
     if (diff.exitCode !== 0) {
         fail(`the proposal branch diff could not be read: ${firstLine(diff.stderr)}`);
     }
-    const prefix = `openspec/changes/${name}/`;
     for (const path of diff.stdout
         .split('\n')
         .map((line) => line.trim())
         .filter((line) => line !== '')) {
-        if (!path.startsWith(prefix) || path.includes('/archive/')) {
-            fail(`the proposal branch changes ${path} outside ${prefix}; a proposal pull request carries only plan artifacts, no code, archive, or version change`);
+        if (!isPlanArtifact(name, path)) {
+            fail(`the proposal branch changes ${path}, which is not a plan artifact of openspec/changes/${name}; a proposal pull request carries only .openspec.yaml, proposal.md, design.md, tasks.md, and specs/<capability>/spec.md`);
         }
     }
-    const validated = await input.openspec.run('openspec', ['validate', name, '--strict'], options);
+    // `openspec` is a Windows `.cmd` shim, so the validator runs through the same
+    // platform invocation as the preflight; a direct spawn exits 1 with no stderr.
+    const validation = commandInvocation('openspec', ['validate', name, '--strict']);
+    const validated = await input.openspec.run(validation.command, validation.args, options);
     if (validated.exitCode !== 0) {
         fail(`openspec validate ${name} --strict failed: ${firstLine(validated.stdout || validated.stderr)}`);
     }
@@ -456,7 +615,18 @@ export async function openProposal(input) {
     if (Array.isArray(existingList) && existingList.length > 0) {
         fail(`a proposal pull request already exists for ${branch}; one pull request per change`);
     }
-    const pushed = await input.git.run('git', ['push', 'origin', `refs/heads/${branch}:refs/heads/${branch}`], { ...options, env: pushEnvironment(input.token) });
+    // The lock is verified again immediately before publishing: a lock this run
+    // lost while it validated must not push or open anything.
+    await requireProposalLock(input.root, runId, input.now ?? Date.now());
+    const remote = await input.git.run('git', ['remote', 'get-url', 'origin'], options);
+    if (remote.exitCode !== 0) {
+        fail(`the proposal checkout origin could not be read: ${firstLine(remote.stderr)}`);
+    }
+    const pushUrl = githubHttpsUrl(remote.stdout);
+    if (pushUrl === undefined) {
+        fail(`the origin remote "${remote.stdout.trim()}" is not a GitHub HTTPS or SSH URL; set an origin the app token can push, for example https://github.com/owner/repo.git; no pull request was opened`);
+    }
+    const pushed = await input.git.run('git', ['push', pushUrl, `refs/heads/${branch}:refs/heads/${branch}`], { ...options, env: pushEnvironment(input.token) });
     if (pushed.exitCode !== 0) {
         fail(`the proposal branch could not be pushed: ${firstLine(pushed.stderr)}`);
     }
@@ -512,8 +682,8 @@ export async function openProposal(input) {
         fail(`the created pull request read back without the "${input.config.labels.automation}" label`);
     }
     const readBody = typeof viewed.body === 'string' ? viewed.body : '';
-    if (/\bFixes\b/iu.test(readBody)) {
-        fail('the created pull request read back with a "Fixes" keyword');
+    if (CLOSING_KEYWORD.test(readBody)) {
+        fail('the created pull request read back with a GitHub issue-closing keyword');
     }
     for (const issue of issues) {
         if (!readBody.includes(`Refs #${String(issue)}`)) {
@@ -542,7 +712,7 @@ export function buildProposalTool(deps) {
     const readConfig = deps.readConfig ?? readBacklogConfig;
     return {
         name: 'backlog_proposal',
-        description: 'Run the proposal job steps. "select" reads open issues and reports the approved candidates plus every skipped issue with its exclusion; "prepare" creates the automation/change/<name> branch from the fetched target branch and writes the change created date under the run\'s checkout lock; "open" verifies the committed plan, runs `openspec validate <name> --strict` and the current whole-spec PASS gate, pushes the branch with the app token, and opens the one app-authored proposal pull request with the automation label and a Refs-only body. It never sets the approval label and never writes a Fixes line into the pull-request body.',
+        description: 'Run the proposal job steps. "select" reads open issues and reports the approved candidates plus every skipped issue with its exclusion, and records the selected issue set for this run; "prepare" creates the automation/change/<name> branch from the fetched target branch and writes the change created date under the run\'s checkout lock, refusing a name that already exists; "open" verifies the run\'s checkout lock and selection, the committed plan, runs `openspec validate <name> --strict` through the platform invocation and the current whole-spec PASS gate, pushes the branch over the GitHub HTTPS URL with the app token, and opens the one app-authored proposal pull request with the automation label and a Refs-only body. It never sets the approval label and never writes a Fixes, Closes, or Resolves line into the pull-request body.',
         parameters: {
             action: {
                 type: 'string',
@@ -560,16 +730,17 @@ export function buildProposalTool(deps) {
             },
             body: {
                 type: 'string',
-                description: 'Public plan summary for the pull-request body (open); the tool appends one Refs #<n> line per resolved issue and refuses a Fixes keyword.',
+                description: 'Public plan summary for the pull-request body (open); the tool appends one Refs #<n> line per resolved issue and refuses a GitHub issue-closing keyword.',
             },
             issues: {
                 type: 'array',
                 items: { type: 'number' },
-                description: 'The resolved issue numbers this change fixes (open).',
+                description: 'The resolved issue numbers this change fixes (open); each must be in the selection this run recorded.',
             },
             runId: {
                 type: 'string',
-                description: 'The run identity that holds the checkout lock (prepare).',
+                required: true,
+                description: 'The run identity that holds the checkout lock and owns the selection (select, prepare, and open).',
             },
         },
         output: OUTPUT,
@@ -583,6 +754,10 @@ export function buildProposalTool(deps) {
             const root = deps.resolveRoot(exec);
             const config = readConfig(root);
             const signal = exec.signal;
+            const runId = typeof args.runId === 'string' ? args.runId.trim() : '';
+            if (runId === '') {
+                throw new Error('backlog proposal: pass the runId of the run that holds the checkout lock; select, prepare, and open answer to it');
+            }
             if (action === 'select') {
                 const token = await deps.token(root, signal);
                 return selectProposalCandidates({
@@ -591,18 +766,14 @@ export function buildProposalTool(deps) {
                     gh: deps.gh,
                     git: deps.git,
                     token,
+                    runId,
                     ...(signal === undefined ? {} : { signal }),
                 });
             }
             if (action === 'prepare') {
-                const name = typeof args.name === 'string' ? args.name : '';
-                const runId = typeof args.runId === 'string' ? args.runId.trim() : '';
-                if (runId === '') {
-                    throw new Error('backlog proposal: prepare needs the runId that holds the checkout lock');
-                }
                 return prepareChange({
                     root,
-                    name,
+                    name: typeof args.name === 'string' ? args.name : '',
                     git: deps.git,
                     runId,
                     ...(deps.now === undefined ? {} : { now: deps.now() }),
@@ -622,7 +793,9 @@ export function buildProposalTool(deps) {
                 git: deps.git,
                 openspec: deps.openspec,
                 token,
+                runId,
                 ...(reviews === undefined ? {} : { reviews }),
+                ...(deps.now === undefined ? {} : { now: deps.now() }),
                 ...(signal === undefined ? {} : { signal }),
             });
         },

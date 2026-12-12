@@ -154,6 +154,19 @@ export interface IdentityRecord {
     readonly ownerLogin: string;
     readonly monitorLogin: string;
 }
+/**
+ * The approved issues one proposal run selected. `open` only accepts issue
+ * numbers this record names, so a selection that excluded an issue cannot be
+ * bypassed by passing that issue to `open`.
+ */
+export interface SelectionRecord {
+    readonly runId: string;
+    readonly candidates: readonly number[];
+}
+/** The one selection record; the checkout lock serializes proposal runs. */
+export declare function selectionFile(root: string): string;
+export declare function readSelection(root: string): Promise<SelectionRecord | undefined>;
+export declare function writeSelection(root: string, record: SelectionRecord): Promise<void>;
 /** Store the identities the approval filter and read-back compare. */
 export declare function writeIdentity(root: string, record: IdentityRecord): Promise<void>;
 export declare function readIdentity(root: string): Promise<IdentityRecord | undefined>;

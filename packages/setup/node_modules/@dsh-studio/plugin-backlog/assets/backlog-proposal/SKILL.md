@@ -22,16 +22,19 @@ Read `.dsh/backlog.json` through `backlog_config` first. The `proposal` job entr
 1. **Take the checkout lock.** `backlog_lock` with `action: "acquire"`, `job: "proposal"`,
    `runId: <this run>`, and `ttlSeconds` long enough for the run. Check the branch it reports back.
    Release it in a final step even when the run stops early. Never write HEAD or the index without it.
-2. **Select.** `backlog_proposal` with `action: "select"`. It returns `candidates` and `skipped`, and
-   the target branch. Only an open issue with the approval label can enter `candidates`; an issue named
-   by a live proposal pull request, by an active change's `Fixes #<n>` on the target branch, or by an
-   archived change whose release has not closed it is reported and skipped, and everything past the
+2. **Select.** `backlog_proposal` with `action: "select"` and `runId: <this run>`. It returns
+   `candidates` and `skipped`, and the target branch, and records the selected issue set for the run.
+   Only an open issue with the approval label can enter `candidates`; an issue named by a live
+   proposal pull request, by an active change's `Fixes #<n>` on the target branch, or by an archived
+   change whose release closeout has not closed it is reported and skipped, and everything past the
    per-run cap is reported too. Never draft an issue the owner has not approved, and never set the
    approval label yourself.
 3. **Create the plan branch.** For each change you propose (at most the cap):
    `backlog_proposal` with `action: "prepare"`, `name: <change-name>`, `runId: <this run>`. It creates
    `automation/change/<name>` from the fetched target branch and writes `.openspec.yaml` with the plan
-   `created` date. If the branch or name already exists the run refuses: never reuse or force a branch.
+   `created` date. It refuses unless this run's selection recorded a candidate, and if the branch or
+   the change name already exists (on the target branch or in the working copy) the run refuses:
+   never reuse a branch and never overwrite an existing plan's metadata.
 4. **Write the plan on that branch.** `openspec/changes/<name>/` gets `proposal.md`, `design.md`,
    delta specs under `specs/<capability>/spec.md`, and `tasks.md`. `proposal.md` carries exactly one
    standalone `Fixes #<n>` line per issue the change resolves — the tool verifies the set against the
@@ -43,12 +46,15 @@ Read `.dsh/backlog.json` through `backlog_config` first. The `proposal` job entr
    `action: "start"`, `definitionId: "spec-review"`, `change: <name>`. Never write a verdict yourself.
    A `FINDINGS` verdict is a review result: fix the plan and start a fresh round. Only a current
    whole-spec `PASS` lets the pull request open; a missing or stale record opens nothing.
-7. **Open the pull request.** `backlog_proposal` with `action: "open"`, the change name, the resolved
-   issue numbers, a title, and an optional plan summary. It re-runs `openspec validate <name>
-   --strict`, checks the current whole-spec `PASS`, pushes the branch with the app installation token,
-   and creates the app-authored pull request with the `automation` label and a body whose issue lines
-   are `Refs #<n>`. It refuses a body containing `Fixes`, a dirty change directory, a second pull
-   request for the same branch, or a non-app author.
+7. **Open the pull request.** `backlog_proposal` with `action: "open"`, the change name, `runId:
+   <this run>`, the resolved issue numbers, a title, and an optional plan summary. It verifies this
+   run's checkout lock and selection before touching HEAD, re-runs `openspec validate <name>
+   --strict`, checks the current whole-spec `PASS`, pushes the branch over the repository's GitHub
+   HTTPS URL with the app installation token, and creates the app-authored pull request with the
+   `automation` label and a body whose issue lines are `Refs #<n>`. It refuses an issue number the run
+   did not select, a body containing a GitHub issue-closing keyword (`Fixes`, `Closes`, `Resolves`), a
+   dirty change directory, a file outside the plan artifact set, a second pull request for the same
+   branch, or a non-app author.
 8. **Release the lock and report.** Report the candidates, the skipped issues with their reasons, the
    pull requests you opened, and the review outcome. The owner's next action is the GitHub review.
 
