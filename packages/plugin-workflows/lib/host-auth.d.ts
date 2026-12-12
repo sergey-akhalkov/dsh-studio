@@ -21,6 +21,12 @@ export declare class HostAuth {
     }): Promise<HostAuth>;
     /** Sign one domain-separated payload. */
     sign(domain: string, payload: unknown): string;
+    /**
+     * The key's own identity: equal exactly when two signers share the key, so a
+     * cached result can prove it belongs to the current signing authority without
+     * exposing the key itself.
+     */
+    authority(): string;
     /** Verify a signature; a missing, short, or forged value is simply false. */
     verify(domain: string, payload: unknown, signature: unknown): boolean;
 }

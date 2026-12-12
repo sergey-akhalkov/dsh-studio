@@ -11540,6 +11540,30 @@ window.__ModuleLoader__.load({
       "events.truncated": "payload truncated",
       "events.evaluations": "Trigger evaluations",
       "events.openRun": "Open run",
+      "phases.heading": "Step preparation",
+      "phases.intro": "Measured on the host clock from the existing session journal. A phase with no end mark is Not measured; a measured zero stays a measured zero.",
+      "phases.empty": "No measured step is recorded in this session yet.",
+      "phases.legacy": "This step carries no phase marks: the journal was written before phase timing, or the step was interrupted before it started.",
+      "phases.turn": "Turn",
+      "phases.step": "Step",
+      "phases.at": "Measured",
+      "phases.phase": "Phase",
+      "phases.duration": "Duration",
+      "phases.boundary": "Boundary",
+      "phases.notMeasured": "Not measured",
+      "phases.interrupted": "interrupted",
+      "phases.measured": "measured",
+      "phases.boundary.queue-wait": "the event was observed until its record started, spent behind earlier events of the same session",
+      "phases.boundary.history-seeding": "reading the authenticated run history to restore this session\u2019s trigger identities",
+      "phases.boundary.history-verification": "verifying the authenticated run history for a tool admission, before shared access",
+      "phases.boundary.shared-wait": "waiting for the workspace\u2019s shared admission access",
+      "phases.boundary.shared-hold": "holding shared admission access: other admissions wait for this interval",
+      "phases.boundary.intent": "classifying the step\u2019s intent and preparing its runs",
+      "phases.boundary.recorder": "work inside the recorder, from its entry to its return",
+      "phases.boundary.fingerprint": "the implementation fingerprint taken before the recorder, from entry to return",
+      "phases.boundary.before": "the listener\u2019s own work before it delegates with next()",
+      "phases.boundary.after": "the listener\u2019s own work after next() returned, until it exits",
+      "phases.boundary.unknown": "no documented boundary for this phase name",
       "overview.unknownKind": "unknown trigger",
       "overview.empty": "No workflow definition is installed in this workspace yet.",
       "overview.noWorkflows": "No workflow is bound to this trigger.",
@@ -13618,6 +13642,7 @@ window.__ModuleLoader__.load({
     var HEALTH_PATH = "/api/workflows/health";
     var EVIDENCE_PATH = "/api/workflows/evidence";
     var DEFINITIONS_PATH = "/api/workflows/definitions";
+    var PHASES_PATH = "/api/workflows/phases";
     function pageUrl(path, session, cursor, limit, extra) {
       const query = new URLSearchParams({ session });
       if (cursor !== void 0) query.set("cursor", cursor);
@@ -13658,6 +13683,9 @@ window.__ModuleLoader__.load({
     }
     function healthUrl(session) {
       return pageUrl(HEALTH_PATH, session);
+    }
+    function phasesUrl(session) {
+      return pageUrl(PHASES_PATH, session);
     }
     async function requestJson(url) {
       const response = await fetch(url, { headers: { accept: "application/json" } });
@@ -15884,6 +15912,64 @@ window.__ModuleLoader__.load({
       const run = selectedRunId === void 0 ? runs[0] : runs.find((entry) => entry.id === selectedRunId);
       return { graph, overlay: overlayFor(run, definition), ...run === void 0 ? {} : { run } };
     }
+    function phaseBoundary(phase, t) {
+      const known = t(`phases.boundary.${phase}`);
+      if (known !== `phases.boundary.${phase}`) return known;
+      const listener = /^listener:(.+):(before|after)$/u.exec(phase);
+      if (listener === null) return t("phases.boundary.unknown");
+      return `${t(`phases.boundary.${listener[2]}`)} (${listener[1]})`;
+    }
+    function phaseDuration(span) {
+      return span.end === void 0 ? void 0 : Math.max(0, span.end - span.start);
+    }
+    function durationMs(ms) {
+      return ms < 1e3 ? `${String(Math.round(ms))} ms` : `${(ms / 1e3).toFixed(2)} s`;
+    }
+    function StepPreparation(props) {
+      const { steps, t } = props;
+      return /* @__PURE__ */ (0, import_jsx_runtime15.jsxs)("section", { className: "dsh-wf-section", "data-section": "step-phases", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("h3", { className: "dsh-wf-heading", children: t("phases.heading") }),
+        /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("p", { className: "dsh-wf-muted", children: t("phases.intro") }),
+        steps.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("p", { className: "dsh-wf-muted", "data-state": "empty", children: t("phases.empty") }) : steps.map((step, index2) => /* @__PURE__ */ (0, import_jsx_runtime15.jsxs)(
+          "div",
+          {
+            className: "dsh-wf-group",
+            "data-step-phases": step.step === void 0 ? "" : String(step.step),
+            children: [
+              /* @__PURE__ */ (0, import_jsx_runtime15.jsxs)("div", { className: "dsh-wf-event-head", children: [
+                /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("span", { className: "dsh-wf-subject", children: `${t("phases.turn")} ${step.turn === void 0 ? "\u2014" : String(step.turn)} \xB7 ${t("phases.step")} ${step.step === void 0 ? "\u2014" : String(step.step)}` }),
+                /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("span", { className: "dsh-wf-time", children: formatTime(step.at, t) }),
+                /* @__PURE__ */ (0, import_jsx_runtime15.jsx)(import_dsh_client_ui_primitives13.Tag, { tone: step.interrupted ? "warning" : "quiet", children: step.interrupted ? t("phases.interrupted") : t("phases.measured") })
+              ] }),
+              step.phases.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("p", { className: "dsh-wf-muted", "data-state": "unmeasured", children: t("phases.legacy") }) : /* @__PURE__ */ (0, import_jsx_runtime15.jsxs)("table", { className: "dsh-wf-table", children: [
+                /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("thead", { children: /* @__PURE__ */ (0, import_jsx_runtime15.jsxs)("tr", { children: [
+                  /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("th", { children: t("phases.phase") }),
+                  /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("th", { children: t("phases.duration") }),
+                  /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("th", { children: t("phases.boundary") })
+                ] }) }),
+                /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("tbody", { children: step.phases.map((span, spanIndex) => {
+                  const duration = phaseDuration(span);
+                  return /* @__PURE__ */ (0, import_jsx_runtime15.jsxs)(
+                    "tr",
+                    {
+                      "data-phase": span.phase,
+                      "data-unmeasured": duration === void 0 ? "true" : "false",
+                      children: [
+                        /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("td", { children: span.phase }),
+                        /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("td", { children: duration === void 0 ? /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("span", { className: "dsh-wf-muted", children: t("phases.notMeasured") }) : /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("span", { className: "dsh-wf-time", children: durationMs(duration) }) }),
+                        /* @__PURE__ */ (0, import_jsx_runtime15.jsx)("td", { className: "dsh-wf-muted", children: phaseBoundary(span.phase, t) })
+                      ]
+                    },
+                    `${span.phase}:${String(spanIndex)}`
+                  );
+                }) })
+              ] })
+            ]
+          },
+          `${String(step.at)}:${String(index2)}`
+        ))
+      ] });
+    }
     function WorkflowPage(props) {
       const { definitionId, document: document2, t } = props;
       const [overlayRunId, setOverlayRunId] = (0, import_react10.useState)();
@@ -16310,6 +16396,14 @@ window.__ModuleLoader__.load({
       }
       return { definitions };
     }
+    async function readPhases(session) {
+      try {
+        const body = await requestJson(phasesUrl(session));
+        return Array.isArray(body.steps) ? body.steps : [];
+      } catch {
+        return [];
+      }
+    }
     async function readLatestRuns(session, definitionIds) {
       const failed2 = [];
       const entries = await Promise.all(
@@ -16430,19 +16524,22 @@ window.__ModuleLoader__.load({
           }
         );
       } else if (segment === "workflows") {
-        body = /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(
-          WorkflowOverview,
-          {
-            definitions: loaded.definitions,
-            triggers: loaded.triggers,
-            ...loaded.stats === void 0 ? {} : { stats: loaded.stats },
-            ...props.latestRuns === void 0 ? {} : { latestRuns: props.latestRuns },
-            runs: loaded.runs.items,
-            t,
-            ...props.now === void 0 ? {} : { now: props.now },
-            onOpen: props.onOpenWorkflow ?? empty2
-          }
-        );
+        body = /* @__PURE__ */ (0, import_jsx_runtime17.jsxs)(import_jsx_runtime17.Fragment, { children: [
+          /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(StepPreparation, { steps: loaded.phases ?? [], t }),
+          /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(
+            WorkflowOverview,
+            {
+              definitions: loaded.definitions,
+              triggers: loaded.triggers,
+              ...loaded.stats === void 0 ? {} : { stats: loaded.stats },
+              ...props.latestRuns === void 0 ? {} : { latestRuns: props.latestRuns },
+              runs: loaded.runs.items,
+              t,
+              ...props.now === void 0 ? {} : { now: props.now },
+              onOpen: props.onOpenWorkflow ?? empty2
+            }
+          )
+        ] });
       } else {
         body = /* @__PURE__ */ (0, import_jsx_runtime17.jsxs)(import_jsx_runtime17.Fragment, { children: [
           /* @__PURE__ */ (0, import_jsx_runtime17.jsx)(
@@ -16621,9 +16718,10 @@ window.__ModuleLoader__.load({
           readRuns(sessionId, runPages),
           readDefinitions(sessionId),
           readTriggers(sessionId),
-          readRunStats(sessionId)
+          readRunStats(sessionId),
+          readPhases(sessionId)
         ]).then(
-          async ([health, runs, definitions, triggers, stats]) => {
+          async ([health, runs, definitions, triggers, stats, phases]) => {
             if (isStaleGeneration(generation, loadId.current)) return;
             const latestResult = await readLatestRuns(
               sessionId,
@@ -16649,6 +16747,7 @@ window.__ModuleLoader__.load({
                 definitions,
                 triggers,
                 latestRuns,
+                phases,
                 ...stats === void 0 ? {} : { stats }
               },
               ...latestResult.failed.length === 0 ? {} : { refreshError: t("overview.latestUnavailable") }

@@ -124,11 +124,23 @@ export function capRecord(record, maxBytes = MAX_RECORD_BYTES) {
         if (fits(candidate))
             return { record: candidate, truncated: true };
     }
+    // Timing pairs are the smallest field; trim from the tail before the record
+    // falls back to its bare metadata, so a bounded trace never makes it throw.
+    while ((candidate.phases?.length ?? 0) > 0) {
+        const trimmed = (candidate.phases ?? []).slice(0, -1);
+        candidate =
+            trimmed.length === 0
+                ? (({ phases: _phases, ...rest }) => rest)(candidate)
+                : { ...candidate, phases: trimmed };
+        if (fits(candidate))
+            return { record: candidate, truncated: true };
+    }
     const minimal = {
         v: candidate.v,
         at: candidate.at,
         session: candidate.session,
         ...(candidate.turn === undefined ? {} : { turn: candidate.turn }),
+        ...(candidate.step === undefined ? {} : { step: candidate.step }),
         kind: candidate.kind,
         subject: '…',
         summary: '',
@@ -185,6 +197,7 @@ export class Journal {
             at: input.at,
             session: input.session,
             ...(input.turn === undefined ? {} : { turn: input.turn }),
+            ...(input.step === undefined ? {} : { step: input.step }),
             kind: input.kind,
             subject: input.subject,
             ...(input.callId === undefined ? {} : { callId: input.callId }),
@@ -195,6 +208,7 @@ export class Journal {
             // its text with one marker and the stored line is short.
             truncated: input.truncated || input.bytes > this.maxRecordBytes,
             ...(input.triggers === undefined ? {} : { triggers: input.triggers }),
+            ...(input.phases === undefined ? {} : { phases: input.phases }),
         };
         // Whole-record redaction also covers any structured field a later producer
         // adds; a secret-named key never reaches the file even inside JSON text.
