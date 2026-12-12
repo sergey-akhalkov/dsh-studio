@@ -1138,6 +1138,8 @@ describe('change list route', () => {
     expect(body.pending).toEqual(['archive', 'specs'])
     expect(spawnedCommands()).toEqual([['list', '--json']])
     expect(execFileMock).not.toHaveBeenCalled()
+    // The active paint never walks the archive directory.
+    expect(archiveAccess()).toEqual([])
   })
 
   it('loads the missing totals after paint without enriching the archive', async () => {
@@ -1204,6 +1206,8 @@ describe('change list route', () => {
       ['list', '--all', '--json'],
       ['list', '--specs', '--json'],
     ])
+    // Reading both totals counts rows only; no archive directory is walked.
+    expect(archiveAccess()).toEqual([])
 
     const archiveRead = spawnQueue()
     const archive = harness.route.fetch(
@@ -1371,6 +1375,8 @@ describe('change list route', () => {
     const archiveBody = await (await archivePending).json()
     expect(archiveBody.counts).toEqual({ archived: 1 })
     expect(spawnedCommands()).toEqual([['list', '--all', '--json']])
+    // The archive counter reads the CLI rows only; Archive has not opened.
+    expect(archiveAccess()).toEqual([])
 
     // The Specs family fails on its own; the archive count above is untouched.
     const specsChildren = spawnQueue()
@@ -1392,6 +1398,8 @@ describe('change list route', () => {
       ['list', '--all', '--json'],
       ['list', '--specs', '--json'],
     ])
+    // Both counter reads stay off the archive directory.
+    expect(archiveAccess()).toEqual([])
   })
 
   it('keeps the active read failures readable and the no-root refusal CLI-free', async () => {

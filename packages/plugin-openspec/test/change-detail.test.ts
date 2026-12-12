@@ -1233,6 +1233,9 @@ describe('openspec capability reads', () => {
           ]),
         }
       }
+      if (command[0] === 'show') {
+        return { stdout: specShowOutput(cwd, command[1] ?? '', 'The CLI overview.', []) }
+      }
       return undefined
     })
     const rows = await listWorkspaceCapabilityRows(cwd)
@@ -1251,7 +1254,7 @@ describe('openspec capability reads', () => {
       commit: { short: 'abc1234' },
     })
     const beta = rows.find((row) => row.id === 'beta')
-    expect(beta).toMatchObject({ purpose: '', lastChange: null })
+    expect(beta).toMatchObject({ purpose: 'The CLI overview.', lastChange: null })
   })
 
   it('reads a capability with structured requirements, its file purpose and newest-first history', async () => {
@@ -2363,6 +2366,135 @@ describe('openspec read routes', () => {
     ).toHaveLength(2)
   })
 
+  it('reuses a successful overview across an unrelated write and reruns only an edited spec', async () => {
+    const cwd = workspace()
+    const alphaFile = writeSpec(cwd, 'alpha', '# Alpha\n\nNo purpose here.\n')
+    const betaFile = writeSpec(cwd, 'beta', '# Beta\n\nNo purpose here either.\n')
+    setModified(alphaFile, AT_10)
+    setModified(betaFile, AT_11)
+    const harness = routeHarness(new Map([['s1', cwd]]))
+    serveDetail(cwd, {
+      rows: [],
+      capabilities: [
+        { id: 'alpha', requirementCount: 0 },
+        { id: 'beta', requirementCount: 0 },
+      ],
+      spec: { overview: 'The CLI overview.', requirements: [] },
+    })
+    const showIds = (): string[] =>
+      spawnedCommands()
+        .filter((command) => command[0] === 'show')
+        .map((command) => command[1] ?? '')
+
+    const first = await harness.request(SPECS_ROUTE, '?session=s1')
+    expect(first.status).toBe(200)
+    expect(showIds()).toEqual(['alpha', 'beta'])
+
+    // An unrelated active-row update advances the shared workspace version.
+    const written = await harness.request(CHANGES_ROUTE, '?session=s1&active=1&fresh=1')
+    expect(written.status).toBe(200)
+    const afterWrite = await harness.request(SPECS_ROUTE, '?session=s1&fresh=1')
+    expect(afterWrite.status).toBe(200)
+    // Both overviews stay cached by their own spec version.
+    expect(showIds()).toEqual(['alpha', 'beta'])
+
+    // Only the edited spec's overview is read again.
+    writeFileSync(alphaFile, '# Alpha\n\nEdited, still no purpose.\n')
+    setModified(alphaFile, AT_12)
+    const edited = await harness.request(SPECS_ROUTE, '?session=s1&fresh=1')
+    expect(edited.status).toBe(200)
+    expect(showIds()).toEqual(['alpha', 'beta', 'alpha'])
+  })
+
+  it('does not store an inventory whose overview fallback failed', async () => {
+    const cwd = workspace()
+    writeSpec(cwd, 'alpha', '# Alpha\n\nNo purpose here.\n')
+    const harness = routeHarness(new Map([['s1', cwd]]))
+    let failing = true
+    autoCli((args) => {
+      const command = commandOf(args)
+      if (command[0] === 'list' && command[1] === '--specs') {
+        return { stdout: specsOutput(cwd, [{ id: 'alpha', requirementCount: 0 }]) }
+      }
+      if (command[0] === 'list') return { stdout: listOutput(cwd, []) }
+      if (command[0] === 'show') {
+        return failing
+          ? { stdout: '', code: 1, stderr: 'the overview is unavailable' }
+          : { stdout: specShowOutput(cwd, 'alpha', 'The CLI overview.', []) }
+      }
+      return undefined
+    })
+
+    const failed = await harness.request(SPECS_ROUTE, '?session=s1')
+    expect(failed.status).toBe(500)
+    expect(((await failed.json()) as { error: string }).error).toContain(
+      'the overview is unavailable',
+    )
+
+    failing = false
+    const retried = await harness.request(SPECS_ROUTE, '?session=s1&fresh=1')
+    expect(retried.status).toBe(200)
+    const body = (await retried.json()) as { capabilities: Array<{ purpose: string }> }
+    expect(body.capabilities[0]?.purpose).toBe('The CLI overview.')
+    // One failed fallback and one retry; no success was stored from the failure.
+    expect(spawnedCommands().filter((command) => command[0] === 'show')).toHaveLength(2)
+  })
+
+  it('runs the CLI for the picker’s forced check after another session’s write', async () => {
+    const cwd = workspace()
+    writeChange(cwd, 'add-auth', { proposal: '# Why\n\nActive.\n', tasks: '- [ ] one\n' })
+    const harness = routeHarness(
+      new Map([
+        ['s1', cwd],
+        ['s2', cwd],
+      ]),
+    )
+    let completed = 0
+    autoCli((args) => {
+      const command = commandOf(args)
+      const row = {
+        name: 'add-auth',
+        completedTasks: completed,
+        totalTasks: 1,
+        status: completed === 1 ? ('complete' as const) : ('in-progress' as const),
+      }
+      if (command[0] === 'list' && command[1] === '--json') {
+        return { stdout: listOutput(cwd, [row]) }
+      }
+      if (command[0] === 'list' && command[1] === '--all') {
+        return { stdout: listOutput(cwd, [row]) }
+      }
+      if (command[0] === 'list' && command[1] === '--specs') {
+        return { stdout: specsOutput(cwd, []) }
+      }
+      return undefined
+    })
+
+    // Session one confirms version 0.
+    const first = await harness.request(CHANGES_ROUTE, '?session=s1&active=1')
+    expect(((await first.json()) as { version: number }).version).toBe(0)
+    // Another session's write-notification read lands at version 1 with 0/1.
+    const shared = await harness.request(CHANGES_ROUTE, '?session=s2&active=1&fresh=1&version=0')
+    expect(((await shared.json()) as { version: number }).version).toBe(1)
+    const runs = spawnedCommands().length
+
+    // The CLI moves on without another Host write.
+    completed = 1
+    // The panel's join shape reuses the post-write read.
+    const joined = await harness.request(CHANGES_ROUTE, '?session=s1&active=1&fresh=1&version=0')
+    expect(joined.status).toBe(200)
+    expect(spawnedCommands().length).toBe(runs)
+    const joinedBody = (await joined.json()) as { changes: Array<{ completedTasks: number }> }
+    expect(joinedBody.changes[0]?.completedTasks).toBe(0)
+
+    // The picker's forced shape verifies the source and sees the CLI's progress.
+    const forced = await harness.request(CHANGES_ROUTE, '?session=s1&active=1&fresh=1')
+    expect(forced.status).toBe(200)
+    expect(spawnedCommands().length).toBeGreaterThan(runs)
+    const forcedBody = (await forced.json()) as { changes: Array<{ completedTasks: number }> }
+    expect(forcedBody.changes[0]?.completedTasks).toBe(1)
+  })
+
   it('returns the change header and requested artifact before the named readers', async () => {
     const cwd = workspace()
     const directory = writeChange(cwd, 'add-auth', {
@@ -2898,7 +3030,7 @@ describe('openspec read routes', () => {
     expect(rest.status).toBe(200)
   })
 
-  it('bounds the purpose fallback and renews it after a spec edit', async () => {
+  it('bounds the purpose fallback, reuses it across a write and renews an edited spec', async () => {
     const cwd = workspace()
     const ids = ['a', 'b', 'c', 'd', 'e', 'f']
     for (const id of ids) writeSpec(cwd, id, `# ${id}\n`)
@@ -2941,7 +3073,8 @@ describe('openspec read routes', () => {
     expect(warm.status).toBe(200)
     expect(spawnMock.mock.calls.length).toBe(counts)
 
-    // A write invalidates the version: one fresh inventory reruns the fallbacks.
+    // A write invalidates the inventory version, not an unchanged spec's
+    // overview: the fresh inventory runs the two CLI lists and no fallback.
     const freshChildren = spawnQueue()
     const fresh = harness.request(SPECS_ROUTE, '?session=s1&fresh=1&version=0')
     await vi.waitFor(() => {
@@ -2956,19 +3089,34 @@ describe('openspec read routes', () => {
       ),
     )
     complete(freshChildren[1] as FakeChild, 0, listOutput(cwd, []))
-    await vi.waitFor(() => {
-      expect(freshChildren).toHaveLength(6)
-    })
-    for (const child of freshChildren.slice(2, 6)) {
-      complete(child as FakeChild, 0, specShowOutput(cwd, 'x', 'Overview.', []))
-    }
-    await vi.waitFor(() => {
-      expect(freshChildren).toHaveLength(8)
-    })
-    for (const child of freshChildren.slice(6)) {
-      complete(child as FakeChild, 0, specShowOutput(cwd, 'x', 'Overview.', []))
-    }
     expect((await fresh).status).toBe(200)
+    expect(freshChildren).toHaveLength(2)
+    expect(spawnedCommands().filter((command) => command[0] === 'show')).toHaveLength(6)
+
+    // Editing one spec renews only that overview.
+    setModified(join(cwd, 'openspec', 'specs', 'c', 'spec.md'), AT_13)
+    const editChildren = spawnQueue()
+    const edited = harness.request(SPECS_ROUTE, '?session=s1&fresh=1&version=1')
+    await vi.waitFor(() => {
+      expect(editChildren).toHaveLength(2)
+    })
+    complete(
+      editChildren[0] as FakeChild,
+      0,
+      specsOutput(
+        cwd,
+        ids.map((id) => ({ id, requirementCount: 1 })),
+      ),
+    )
+    complete(editChildren[1] as FakeChild, 0, listOutput(cwd, []))
+    await vi.waitFor(() => {
+      expect(editChildren).toHaveLength(3)
+    })
+    complete(editChildren[2] as FakeChild, 0, specShowOutput(cwd, 'c', 'Overview.', []))
+    expect((await edited).status).toBe(200)
+    const showCommands = spawnedCommands().filter((command) => command[0] === 'show')
+    expect(showCommands).toHaveLength(7)
+    expect(showCommands.at(-1)?.[1]).toBe('c')
   })
 
   it('retries a failed purpose fallback and renews it after a spec edit', async () => {
@@ -3000,8 +3148,10 @@ describe('openspec read routes', () => {
       return body.capabilities[0]?.purpose ?? 'missing'
     }
 
-    // A failed fallback renders without a purpose but is not stored as success.
-    expect(await purposeOf(harness.request(SPECS_ROUTE, '?session=s1'))).toBe('')
+    // A failed fallback is a failed read: an empty purpose is never stored.
+    const failed = await harness.request(SPECS_ROUTE, '?session=s1')
+    expect(failed.status).toBe(500)
+    expect(((await failed.json()) as { error: string }).error).toContain('the CLI is unavailable')
     expect(showCalls()).toBe(1)
 
     // Retry after the cause is fixed runs the fallback again.

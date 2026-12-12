@@ -255,7 +255,11 @@ describe('openspec archive route', () => {
     const target = harness(new Map([['s1', cwd]]), gate)
     const response = await target.route.fetch(archiveRequest({ session: 's1', name: 'add-auth' }))
     expect(response.status).toBe(200)
-    expect(await bodyOf(response)).toEqual({ ok: true, name: '2026-11-11-add-auth' })
+    expect(await bodyOf(response)).toEqual({
+      ok: true,
+      name: '2026-11-11-add-auth',
+      version: 1,
+    })
     expect(target.gateCalls).toEqual([{ workspace: canonicalWorkspace(cwd), change: 'add-auth' }])
     expect(archiveMock).toHaveBeenCalledWith(canonicalWorkspace(cwd), 'add-auth')
     expect(rowsMock).toHaveBeenCalledTimes(2)
@@ -275,7 +279,11 @@ describe('openspec archive route', () => {
     const target = harness(new Map([['s1', cwd]]))
     const response = await target.route.fetch(archiveRequest({ session: 's1', name: 'add-auth' }))
     expect(response.status).toBe(200)
-    expect(await bodyOf(response)).toEqual({ ok: true, name: '2026-11-11-add-auth' })
+    expect(await bodyOf(response)).toEqual({
+      ok: true,
+      name: '2026-11-11-add-auth',
+      version: 1,
+    })
   })
 
   it('invalidates the workspace reads after a completed archive', async () => {
@@ -305,7 +313,11 @@ describe('openspec archive route', () => {
 
     const archived = await target.route.fetch(archiveRequest({ session: 's1', name: 'add-auth' }))
     expect(archived.status).toBe(200)
-    expect(await bodyOf(archived)).toEqual({ ok: true, name: '2026-11-11-add-auth' })
+    expect(await bodyOf(archived)).toEqual({
+      ok: true,
+      name: '2026-11-11-add-auth',
+      version: 1,
+    })
 
     // The completed archive advanced the workspace version, so this read is fresh.
     const after = await getRoute(target, CHANGES_ROUTE, '?session=s1')
@@ -332,7 +344,7 @@ describe('openspec archive route', () => {
     const target = harness(new Map([['s1', cwd]]))
     const response = await target.route.fetch(archiveRequest({ session: 's1', name: 'add-auth' }))
     expect(response.status).toBe(200)
-    expect(await bodyOf(response)).toEqual({ ok: true })
+    expect(await bodyOf(response)).toEqual({ ok: true, version: 1 })
     // The success still invalidated the workspace reads.
     const after = await getRoute(target, CHANGES_ROUTE, '?session=s1&active=1')
     expect(after.status).toBe(200)
@@ -375,7 +387,11 @@ describe('openspec archive route', () => {
     const target = harness(new Map([['s1', cwd]]))
     const response = await target.route.fetch(archiveRequest({ session: 's1', name: 'add-auth' }))
     expect(response.status).toBe(200)
-    expect(await bodyOf(response)).toEqual({ ok: true, name: '2026-11-11-add-auth' })
+    expect(await bodyOf(response)).toEqual({
+      ok: true,
+      name: '2026-11-11-add-auth',
+      version: 1,
+    })
     expect(archiveMock).toHaveBeenCalledTimes(1)
   })
 
@@ -449,7 +465,11 @@ describe('openspec archive route', () => {
 
     const archived = await target.route.fetch(archiveRequest({ session: 's1', name: 'add-auth' }))
     expect(archived.status).toBe(200)
-    expect(await bodyOf(archived)).toEqual({ ok: true, name: '2026-11-11-add-auth' })
+    expect(await bodyOf(archived)).toEqual({
+      ok: true,
+      name: '2026-11-11-add-auth',
+      version: 1,
+    })
 
     // Changes re-reads the active family; the empty preview reuses the archived rows.
     const changes = await getRoute(target, CHANGES_ROUTE, '?session=s1&active=1')
