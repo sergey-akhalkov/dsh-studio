@@ -1,6 +1,6 @@
 import { generateKeyPairSync } from 'node:crypto'
 import { existsSync } from 'node:fs'
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
@@ -9,7 +9,7 @@ import type { CommandResult, CommandRunner } from '../src/host/command.ts'
 import { parseBacklogConfig, readBacklogConfig } from '../src/host/config.ts'
 import type { CredentialReader, GithubApi } from '../src/host/github.ts'
 import type { ScheduleApi } from '../src/host/schedule.ts'
-import { acquireLease } from '../src/host/state.ts'
+import { acquireLease, readTaskBinding } from '../src/host/state.ts'
 import { buildAdminTool, buildClaimTool, buildLockTool, type HostSeams } from '../src/host/tools.ts'
 
 const cleanups: Array<() => Promise<void>> = []
@@ -244,9 +244,67 @@ function adminApi(requests: RecordedRequest[]): GithubApi {
 
 interface AdminHarness {
   readonly seams: HostSeams
-  readonly schedule: { creates: number; edits: number }
+  readonly schedule: {
+    creates: number
+    edits: number
+    tasks: Array<{ id: string; title: string; prompt?: string; rrule?: string }>
+    targets: Map<string, string>
+  }
   readonly apiRequests: RecordedRequest[]
   readonly credentialReads: string[]
+}
+
+function statefulSchedule(): AdminHarness['schedule'] & { api: ScheduleApi } {
+  const state = {
+    creates: 0,
+    edits: 0,
+    tasks: [] as Array<{ id: string; title: string; prompt?: string; rrule?: string }>,
+    targets: new Map<string, string>(),
+    next: 1,
+  }
+  const api: ScheduleApi = {
+    create: (request) => {
+      state.creates += 1
+      const task = {
+        id: `task-${String(state.next)}`,
+        title: request.title,
+        prompt: request.prompt,
+        rrule: request.timing.rrule,
+      }
+      state.next += 1
+      state.tasks.push(task)
+      state.targets.set(task.id, request.target.create.cwd)
+      return Promise.resolve(task)
+    },
+    list: (request) => {
+      const offset = request.offset ?? 0
+      const limit = request.limit ?? 100
+      return Promise.resolve({
+        items: state.tasks.slice(offset, offset + limit),
+        total: state.tasks.length,
+      })
+    },
+    edit: (request) => {
+      state.edits += 1
+      if (request.action === 'delete') {
+        const index = state.tasks.findIndex((task) => task.id === request.id)
+        if (index >= 0) state.tasks.splice(index, 1)
+        state.targets.delete(request.id)
+        return Promise.resolve(undefined)
+      }
+      const task = state.tasks.find((entry) => entry.id === request.id)
+      if (task !== undefined) {
+        if (request.patch.title !== undefined) task.title = request.patch.title
+        if (request.patch.prompt !== undefined) task.prompt = request.patch.prompt
+        if (request.patch.timing !== undefined) task.rrule = request.patch.timing.rrule
+        if (request.patch.target !== undefined) {
+          state.targets.set(task.id, request.patch.target.create.cwd)
+        }
+      }
+      return Promise.resolve(task)
+    },
+  }
+  return { ...state, api }
 }
 
 function adminHarness(
@@ -256,18 +314,7 @@ function adminHarness(
 ): AdminHarness {
   const apiRequests: RecordedRequest[] = []
   const credentialReads: string[] = []
-  const schedule = { creates: 0, edits: 0 }
-  const scheduleApi: ScheduleApi = {
-    create: () => {
-      schedule.creates += 1
-      return Promise.resolve({ id: `task-${String(schedule.creates)}`, title: 'task' })
-    },
-    list: () => Promise.resolve({ items: [] }),
-    edit: () => {
-      schedule.edits += 1
-      return Promise.resolve(undefined)
-    },
-  }
+  const schedule = statefulSchedule()
   const credentials: CredentialReader = {
     readRecord(key: string) {
       credentialReads.push(key)
@@ -294,7 +341,7 @@ function adminHarness(
       git,
       api: adminApi(apiRequests),
       credentials,
-      schedule: () => scheduleApi,
+      schedule: () => schedule.api,
       tools: undefined,
       readConfig: readBacklogConfig,
       now: () => 1_000,
@@ -418,6 +465,97 @@ describe('backlog admin', () => {
     )
     expect(existsSync(join(checkout, '.dsh', 'backlog', 'identity.json'))).toBe(false)
     expect(harness.schedule.creates).toBe(0)
+  })
+
+  it('moves the tasks without losing the monitor and never writes the main checkout', async () => {
+    const root = await tempRoot()
+    const checkoutA = `${root}-first`
+    const checkoutB = `${root}-second`
+    for (const path of [checkoutA, checkoutB]) {
+      cleanups.push(async () => {
+        await rm(path, { recursive: true, force: true })
+      })
+    }
+    await mkdir(join(root, '.dsh'), { recursive: true })
+    await mkdir(join(checkoutA, '.git'), { recursive: true })
+    const registry = (checkout: string, jobs?: unknown[]) =>
+      JSON.stringify({
+        checkout,
+        app: { appId: '12345', installationId: '67890' },
+        ...(jobs === undefined ? {} : { jobs }),
+      })
+    await writeFile(join(root, '.dsh', 'backlog.json'), registry(checkoutA), 'utf8')
+    const git: CommandRunner = {
+      run(_command, args, options) {
+        const key = args.join(' ')
+        if (key === 'remote get-url origin') {
+          return Promise.resolve({
+            exitCode: 0,
+            stdout: 'https://github.com/owner/name.git\n',
+            stderr: '',
+          })
+        }
+        if (key === 'rev-parse --git-dir') {
+          return Promise.resolve({ exitCode: 0, stdout: '.git\n', stderr: '' })
+        }
+        if (key === 'rev-parse --show-toplevel') {
+          return Promise.resolve({
+            exitCode: 0,
+            stdout: `${options?.cwd ?? ''}\n`,
+            stderr: '',
+          })
+        }
+        return Promise.resolve({ exitCode: 1, stdout: '', stderr: `unexpected git ${key}` })
+      },
+    }
+    const harness = adminHarness(root, checkoutA, { git })
+    const tool = buildAdminTool(harness.seams)
+    const first = (await tool.execute({ action: 'bootstrap' }, exec)) as Record<string, unknown>
+    expect(first).toMatchObject({ ok: true, checkout: checkoutA })
+    expect(harness.schedule.tasks).toHaveLength(5)
+    expect(harness.schedule.tasks.filter((task) => task.title === 'Backlog: monitor')).toHaveLength(
+      1,
+    )
+    for (const task of harness.schedule.tasks) {
+      expect(harness.schedule.targets.get(task.id)).toBe(checkoutA)
+    }
+    // The main checkout gained no file: the binding belongs to the checkout.
+    expect((await readdir(join(root, '.dsh'))).sort()).toEqual(['backlog.json'])
+    expect(existsSync(join(root, '.dsh', 'backlog'))).toBe(false)
+
+    // The registry moves to a missing checkout and disables the monitor.
+    await writeFile(
+      join(root, '.dsh', 'backlog.json'),
+      registry(checkoutB, [{ id: 'monitor', enabled: false }]),
+      'utf8',
+    )
+    const missing = (await tool.execute({ action: 'sync' }, exec)) as Record<string, unknown>
+    expect(missing.ok).toBe(false)
+    expect(String(missing.remedy)).toMatch(/bootstrap/u)
+
+    await mkdir(join(checkoutB, '.git'), { recursive: true })
+    const moved = (await tool.execute({ action: 'bootstrap' }, exec)) as Record<string, unknown>
+    expect(moved).toMatchObject({ ok: true, checkout: checkoutB })
+    expect(moved.created).toEqual([])
+    expect(moved.updated).toEqual(['proposal', 'exploratory', 'refactoring', 'implementation'])
+    expect(moved.removed).toEqual(['monitor'])
+    expect(harness.schedule.tasks).toHaveLength(4)
+    expect(harness.schedule.tasks.some((task) => task.title === 'Backlog: monitor')).toBe(false)
+    for (const task of harness.schedule.tasks) {
+      expect(harness.schedule.targets.get(task.id)).toBe(checkoutB)
+    }
+    const sync = (await tool.execute({ action: 'sync' }, exec)) as Record<string, unknown>
+    expect(sync.removed).toEqual([])
+
+    // Re-enabling the monitor creates exactly one task in the new checkout.
+    await writeFile(join(root, '.dsh', 'backlog.json'), registry(checkoutB), 'utf8')
+    const enabled = (await tool.execute({ action: 'sync' }, exec)) as Record<string, unknown>
+    expect(enabled.created).toEqual(['monitor'])
+    const monitors = harness.schedule.tasks.filter((task) => task.title === 'Backlog: monitor')
+    expect(monitors).toHaveLength(1)
+    expect(harness.schedule.targets.get(monitors[0]?.id ?? '')).toBe(checkoutB)
+    expect((await readTaskBinding(checkoutB))?.jobs.monitor).toBe(monitors[0]?.id)
+    expect((await readdir(join(root, '.dsh'))).sort()).toEqual(['backlog.json'])
   })
 })
 

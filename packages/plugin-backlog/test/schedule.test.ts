@@ -8,6 +8,7 @@ import {
   backlogTaskMarker,
   backlogTaskTitle,
   jobPrompt,
+  registryIdOf,
   type ScheduleApi,
   type ScheduleTask,
 } from '../src/host/schedule.ts'
@@ -28,6 +29,13 @@ async function tempState(): Promise<string> {
     await rm(root, { recursive: true, force: true })
   })
   return root
+}
+
+/** A real filesystem location for the automation checkout, cleaned with its parent. */
+let checkoutCount = 0
+async function tempCheckout(): Promise<string> {
+  checkoutCount += 1
+  return join(await tempState(), `automation-${String(checkoutCount)}`)
 }
 
 interface RecordedCreate {
@@ -134,8 +142,7 @@ class FakeSchedule implements ScheduleApi {
 }
 
 const ROOT = 'work/checkout'
-const CHECKOUT = 'work/checkout-automation'
-const OTHER_CHECKOUT = 'work/other-automation'
+const REGISTRY = registryIdOf(ROOT)
 
 function configWith(jobs: unknown[], text = '{}') {
   const parsed = JSON.parse(text) as Record<string, unknown>
@@ -145,14 +152,13 @@ function configWith(jobs: unknown[], text = '{}') {
 describe('bootstrap and sync', () => {
   it('creates one task per enabled job and exactly one monitor task', async () => {
     const schedule = new FakeSchedule()
-    const state = await tempState()
+    const checkout = await tempCheckout()
     const config = parseBacklogConfig(undefined, ROOT)
     const plan = await applyBacklogTasks({
       config,
-      checkoutPath: CHECKOUT,
-      stateRoot: state,
+      checkoutPath: checkout,
+      registryRoot: ROOT,
       schedule,
-      remove: false,
     })
     const enabled = config.jobs.filter((job) => job.enabled)
     expect(plan.created).toEqual(enabled.map((job) => job.id))
@@ -160,15 +166,15 @@ describe('bootstrap and sync', () => {
     expect(
       schedule.creates.filter((create) => create.title === backlogTaskTitle('monitor')),
     ).toHaveLength(1)
-    expect(schedule.creates.every((create) => create.cwd === CHECKOUT)).toBe(true)
-    // Every managed task carries its job and checkout marker, and the ids are
-    // persisted so a later sync never identifies a task by title alone.
+    expect(schedule.creates.every((create) => create.cwd === checkout)).toBe(true)
+    // Every managed task carries its registry, job, and checkout marker, and
+    // the ids are persisted so a later sync never identifies a task by title.
     for (const create of schedule.creates) {
       const job = enabled.find((entry) => backlogTaskTitle(entry.id) === create.title)
-      expect(create.prompt).toContain(backlogTaskMarker(job?.id ?? '', CHECKOUT))
+      expect(create.prompt).toContain(backlogTaskMarker(job?.id ?? '', checkout, REGISTRY))
     }
-    const binding = await readTaskBinding(state)
-    expect(binding?.checkout).toBe(CHECKOUT)
+    const binding = await readTaskBinding(checkout)
+    expect(binding?.checkout).toBe(checkout)
     expect(Object.keys(binding?.jobs ?? {})).toEqual(enabled.map((job) => job.id))
     expect(schedule.tasks.every((task) => task.title.startsWith('Backlog: '))).toBe(true)
     const monitor = schedule.creates.find((create) => create.title === backlogTaskTitle('monitor'))
@@ -176,55 +182,58 @@ describe('bootstrap and sync', () => {
     expect(monitor?.prompt).toContain('backlog-monitor')
   })
 
-  it('removes the monitor task when the monitor is disabled', async () => {
+  it('removes the monitor task on a re-bootstrap, then leaves it removed on sync', async () => {
     const schedule = new FakeSchedule()
-    const state = await tempState()
+    const checkout = await tempCheckout()
     const before = parseBacklogConfig(undefined, ROOT)
     await applyBacklogTasks({
       config: before,
-      checkoutPath: CHECKOUT,
-      stateRoot: state,
+      checkoutPath: checkout,
+      registryRoot: ROOT,
       schedule,
-      remove: false,
     })
     const createsBefore = schedule.creates.length
     const after = parseBacklogConfig(
       JSON.stringify({ jobs: [{ id: 'monitor', enabled: false }] }),
       ROOT,
     )
-    const plan = await applyBacklogTasks({
+    const reBootstrap = await applyBacklogTasks({
       config: after,
-      checkoutPath: CHECKOUT,
-      stateRoot: state,
+      checkoutPath: checkout,
+      registryRoot: ROOT,
       schedule,
-      remove: true,
     })
-    expect(plan.created).toEqual([])
-    expect(plan.removed).toEqual(['monitor'])
+    expect(reBootstrap.created).toEqual([])
+    expect(reBootstrap.removed).toEqual(['monitor'])
     expect(schedule.creates).toHaveLength(createsBefore)
-    expect(schedule.edits).toEqual([{ id: 'task-5', action: 'delete' }])
     expect(schedule.tasks.some((task) => task.title === backlogTaskTitle('monitor'))).toBe(false)
+    const sync = await applyBacklogTasks({
+      config: after,
+      checkoutPath: checkout,
+      registryRoot: ROOT,
+      schedule,
+    })
+    expect(sync.removed).toEqual([])
+    expect((await readTaskBinding(checkout))?.jobs.monitor).toBeUndefined()
   })
 
   it('updates a changed cadence in place and creates no second task', async () => {
     const schedule = new FakeSchedule()
-    const state = await tempState()
+    const checkout = await tempCheckout()
     const rrule = 'DTSTART:20270101T120000Z\nRRULE:FREQ=WEEKLY'
     const before = parseBacklogConfig(undefined, ROOT)
     await applyBacklogTasks({
       config: before,
-      checkoutPath: CHECKOUT,
-      stateRoot: state,
+      checkoutPath: checkout,
+      registryRoot: ROOT,
       schedule,
-      remove: false,
     })
     const after = parseBacklogConfig(JSON.stringify({ jobs: [{ id: 'proposal', rrule }] }), ROOT)
     const plan = await applyBacklogTasks({
       config: after,
-      checkoutPath: CHECKOUT,
-      stateRoot: state,
+      checkoutPath: checkout,
+      registryRoot: ROOT,
       schedule,
-      remove: true,
     })
     expect(plan.created).toEqual([])
     expect(plan.updated).toEqual(['proposal'])
@@ -237,9 +246,9 @@ describe('bootstrap and sync', () => {
         action: 'update',
         patch: {
           title: backlogTaskTitle('proposal'),
-          prompt: jobPrompt(proposal, CHECKOUT),
+          prompt: jobPrompt(proposal, checkout, REGISTRY),
           timing: { kind: 'rrule', rrule },
-          target: { kind: 'new', create: { cwd: CHECKOUT } },
+          target: { kind: 'new', create: { cwd: checkout } },
         },
       },
     ])
@@ -250,14 +259,13 @@ describe('bootstrap and sync', () => {
 
   it('creates only the new job and leaves the existing tasks unchanged', async () => {
     const schedule = new FakeSchedule()
-    const state = await tempState()
+    const checkout = await tempCheckout()
     const before = parseBacklogConfig(undefined, ROOT)
     await applyBacklogTasks({
       config: before,
-      checkoutPath: CHECKOUT,
-      stateRoot: state,
+      checkoutPath: checkout,
+      registryRoot: ROOT,
       schedule,
-      remove: false,
     })
     const after = configWith([
       {
@@ -270,10 +278,9 @@ describe('bootstrap and sync', () => {
     ])
     const plan = await applyBacklogTasks({
       config: after,
-      checkoutPath: CHECKOUT,
-      stateRoot: state,
+      checkoutPath: checkout,
+      registryRoot: ROOT,
       schedule,
-      remove: true,
     })
     expect(plan.created).toEqual(['docs'])
     expect(plan.updated).toEqual([])
@@ -282,32 +289,30 @@ describe('bootstrap and sync', () => {
 
   it('keeps two projects with one task title apart', async () => {
     const schedule = new FakeSchedule()
-    const stateA = await tempState()
-    const stateB = await tempState()
+    const checkoutA = await tempCheckout()
+    const checkoutB = await tempCheckout()
     const configA = parseBacklogConfig(undefined, 'work/a')
     const configB = parseBacklogConfig(undefined, 'work/b')
     await applyBacklogTasks({
       config: configA,
-      checkoutPath: CHECKOUT,
-      stateRoot: stateA,
+      checkoutPath: checkoutA,
+      registryRoot: 'work/a',
       schedule,
-      remove: false,
     })
     const tasksAfterA = schedule.tasks.length
     await applyBacklogTasks({
       config: configB,
-      checkoutPath: OTHER_CHECKOUT,
-      stateRoot: stateB,
+      checkoutPath: checkoutB,
+      registryRoot: 'work/b',
       schedule,
-      remove: false,
     })
     // Project B creates its own monitor and never adopts or deletes A's task.
     expect(schedule.tasks).toHaveLength(
       tasksAfterA + configB.jobs.filter((job) => job.enabled).length,
     )
     expect(schedule.edits).toEqual([])
-    const monitorA = (await readTaskBinding(stateA))?.jobs.monitor
-    const monitorB = (await readTaskBinding(stateB))?.jobs.monitor
+    const monitorA = (await readTaskBinding(checkoutA))?.jobs.monitor
+    const monitorB = (await readTaskBinding(checkoutB))?.jobs.monitor
     expect(monitorA).toBeDefined()
     expect(monitorB).toBeDefined()
     expect(monitorA).not.toBe(monitorB)
@@ -318,10 +323,9 @@ describe('bootstrap and sync', () => {
     )
     const plan = await applyBacklogTasks({
       config: disabled,
-      checkoutPath: CHECKOUT,
-      stateRoot: stateA,
+      checkoutPath: checkoutA,
+      registryRoot: 'work/a',
       schedule,
-      remove: true,
     })
     // A's sync deletes only A's task; B's same-titled task survives.
     expect(plan.removed).toEqual(['monitor'])
@@ -331,38 +335,88 @@ describe('bootstrap and sync', () => {
 
   it('moves every task to a changed checkout path', async () => {
     const schedule = new FakeSchedule()
-    const state = await tempState()
+    const checkoutA = await tempCheckout()
+    const checkoutB = await tempCheckout()
     const config = parseBacklogConfig(undefined, ROOT)
     await applyBacklogTasks({
       config,
-      checkoutPath: CHECKOUT,
-      stateRoot: state,
+      checkoutPath: checkoutA,
+      registryRoot: ROOT,
       schedule,
-      remove: false,
     })
-    const before = (await readTaskBinding(state))?.jobs ?? {}
+    const before = (await readTaskBinding(checkoutA))?.jobs ?? {}
     const plan = await applyBacklogTasks({
       config,
-      checkoutPath: OTHER_CHECKOUT,
-      stateRoot: state,
+      checkoutPath: checkoutB,
+      registryRoot: ROOT,
       schedule,
-      remove: true,
     })
     expect(plan.created).toEqual([])
     expect(plan.removed).toEqual([])
     expect(plan.updated).toEqual(config.jobs.filter((job) => job.enabled).map((job) => job.id))
     for (const [jobId, taskId] of Object.entries(before)) {
-      expect(schedule.targets.get(taskId)).toBe(OTHER_CHECKOUT)
+      expect(schedule.targets.get(taskId)).toBe(checkoutB)
       expect(schedule.tasks.find((task) => task.id === taskId)?.prompt).toContain(
-        backlogTaskMarker(jobId, OTHER_CHECKOUT),
+        backlogTaskMarker(jobId, checkoutB, REGISTRY),
       )
     }
-    expect((await readTaskBinding(state))?.checkout).toBe(OTHER_CHECKOUT)
+    expect((await readTaskBinding(checkoutB))?.checkout).toBe(checkoutB)
+  })
+
+  it('keeps the moved tasks and removes the disabled monitor across a checkout move', async () => {
+    const schedule = new FakeSchedule()
+    const checkoutA = await tempCheckout()
+    const checkoutB = await tempCheckout()
+    const all = parseBacklogConfig(undefined, ROOT)
+    await applyBacklogTasks({
+      config: all,
+      checkoutPath: checkoutA,
+      registryRoot: ROOT,
+      schedule,
+    })
+    const monitorTask = (await readTaskBinding(checkoutA))?.jobs.monitor
+    const monitorDisabled = parseBacklogConfig(
+      JSON.stringify({ jobs: [{ id: 'monitor', enabled: false }] }),
+      ROOT,
+    )
+    const moved = await applyBacklogTasks({
+      config: monitorDisabled,
+      checkoutPath: checkoutB,
+      registryRoot: ROOT,
+      schedule,
+    })
+    expect(moved.created).toEqual([])
+    expect(moved.updated).toEqual(
+      all.jobs.filter((job) => job.enabled && job.id !== 'monitor').map((job) => job.id),
+    )
+    expect(moved.removed).toEqual(['monitor'])
+    expect(schedule.tasks.some((task) => task.id === monitorTask)).toBe(false)
+    // A sync on the same registry and checkout has nothing left to remove.
+    const sync = await applyBacklogTasks({
+      config: monitorDisabled,
+      checkoutPath: checkoutB,
+      registryRoot: ROOT,
+      schedule,
+    })
+    expect(sync.removed).toEqual([])
+    // Enabling the monitor again creates exactly one task, in the new checkout.
+    const monitorEnabled = parseBacklogConfig(undefined, ROOT)
+    const reEnabled = await applyBacklogTasks({
+      config: monitorEnabled,
+      checkoutPath: checkoutB,
+      registryRoot: ROOT,
+      schedule,
+    })
+    expect(reEnabled.created).toEqual(['monitor'])
+    const monitors = schedule.tasks.filter((task) => task.title === backlogTaskTitle('monitor'))
+    expect(monitors).toHaveLength(1)
+    expect(schedule.targets.get(monitors[0]?.id ?? '')).toBe(checkoutB)
+    expect((await readTaskBinding(checkoutB))?.jobs.monitor).toBe(monitors[0]?.id)
   })
 
   it('deletes the task of a job removed from the registry', async () => {
     const schedule = new FakeSchedule()
-    const state = await tempState()
+    const checkout = await tempCheckout()
     const withDocs = configWith([
       {
         id: 'docs',
@@ -374,22 +428,20 @@ describe('bootstrap and sync', () => {
     ])
     await applyBacklogTasks({
       config: withDocs,
-      checkoutPath: CHECKOUT,
-      stateRoot: state,
+      checkoutPath: checkout,
+      registryRoot: ROOT,
       schedule,
-      remove: false,
     })
-    const docsTask = (await readTaskBinding(state))?.jobs.docs
+    const docsTask = (await readTaskBinding(checkout))?.jobs.docs
     expect(docsTask).toBeDefined()
     const plan = await applyBacklogTasks({
       config: parseBacklogConfig(undefined, ROOT),
-      checkoutPath: CHECKOUT,
-      stateRoot: state,
+      checkoutPath: checkout,
+      registryRoot: ROOT,
       schedule,
-      remove: true,
     })
     expect(plan.removed).toEqual(['docs'])
     expect(schedule.tasks.some((task) => task.id === docsTask)).toBe(false)
-    expect((await readTaskBinding(state))?.jobs.docs).toBeUndefined()
+    expect((await readTaskBinding(checkout))?.jobs.docs).toBeUndefined()
   })
 })
