@@ -33,6 +33,8 @@ request with the ignored-review lines. Then run each planned action once.
 - A review before the presentation and a review of an older head authorize nothing. A new head needs a
   new presentation, a new review, and a new approval.
 - A review is processed once. The monitor record holds the processed review ids.
+- Before `approve`, hold the checkout lock with `backlog_lock` and check out the presented head branch
+  so the Host reads the current whole-spec `PASS` and strict validation from the approved plan.
 
 ## Proposal path
 
