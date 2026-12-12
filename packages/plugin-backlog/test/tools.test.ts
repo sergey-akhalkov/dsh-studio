@@ -139,6 +139,36 @@ describe('backlog lock tool', () => {
       /runId is required/u,
     )
   })
+
+  it('keeps a lock acquired through the tool live past its ttl', async () => {
+    const root = await tempRoot()
+    const tool = buildLockTool({ ...seams(root, 'automation/change/A', () => Date.now()) })
+    const acquired = (await tool.execute(
+      { action: 'acquire', job: 'proposal', runId: 'run-1', ttlSeconds: 1, waitSeconds: 0 },
+      exec,
+    )) as Record<string, unknown>
+    expect(acquired).toMatchObject({ acquired: true })
+    await new Promise((resolve) => setTimeout(resolve, 1_150))
+    // The protected operation outlives the ttl, so the Host heartbeat renews
+    // the lock on the tool's own path instead of letting it expire.
+    const contender = (await tool.execute(
+      { action: 'acquire', job: 'implementation', runId: 'run-2', ttlSeconds: 1, waitSeconds: 0 },
+      exec,
+    )) as Record<string, unknown>
+    expect(contender).toMatchObject({ acquired: false, reason: 'busy', holder: { runId: 'run-1' } })
+    expect(
+      (await tool.execute({ action: 'release', job: 'proposal', runId: 'run-1' }, exec)) as Record<
+        string,
+        unknown
+      >,
+    ).toMatchObject({ released: true })
+    const after = (await tool.execute(
+      { action: 'acquire', job: 'implementation', runId: 'run-2', ttlSeconds: 1, waitSeconds: 0 },
+      exec,
+    )) as Record<string, unknown>
+    expect(after).toMatchObject({ acquired: true })
+    await tool.execute({ action: 'release', job: 'implementation', runId: 'run-2' }, exec)
+  })
 })
 
 const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 })

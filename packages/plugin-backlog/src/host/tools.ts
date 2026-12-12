@@ -17,6 +17,7 @@ import {
   acquireCheckoutLock,
   checkoutLockFile,
   ensureStateDirectory,
+  holdCheckoutLock,
   readClaimRecord,
   readLease,
   releaseCheckoutLock,
@@ -364,6 +365,13 @@ export function buildClaimTool(seams: HostSeams): ToolDefinition {
 
 /** The one checkout lock for the proposal, implementation, and monitor. */
 export function buildLockTool(seams: HostSeams): ToolDefinition {
+  /**
+   * The Host process keeps renewing a lock acquired through the tool while the
+   * session's protected operation runs between tool calls; release stops it.
+   * The timer is unref'd, so a dead Host still lets the lease expire.
+   */
+  const held = new Map<string, () => void>()
+  const keyOf = (root: string, runId: string): string => `${root}\u0000${runId}`
   return {
     name: 'backlog_lock',
     description:
@@ -407,6 +415,9 @@ export function buildLockTool(seams: HostSeams): ToolDefinition {
       if (runId === '') throw new Error('backlog lock: a runId is required')
       const root = seams.resolveRoot(exec)
       if (action === 'release') {
+        const key = keyOf(root, runId)
+        held.get(key)?.()
+        held.delete(key)
         const released = await releaseCheckoutLock(root, runId)
         return { action, released, lock: checkoutLockFile(root) }
       }
@@ -414,12 +425,13 @@ export function buildLockTool(seams: HostSeams): ToolDefinition {
         typeof record.ttlSeconds === 'number' && record.ttlSeconds > 0 ? record.ttlSeconds : 600
       const waitSeconds =
         typeof record.waitSeconds === 'number' && record.waitSeconds >= 0 ? record.waitSeconds : 60
+      const ttlMs = ttlSeconds * 1000
       const result = await acquireCheckoutLock({
         root,
         job,
         runId,
         git: seams.git,
-        ttlMs: ttlSeconds * 1000,
+        ttlMs,
         waitMs: waitSeconds * 1000,
         ...(typeof record.expectedBranch === 'string'
           ? { expectedBranch: record.expectedBranch }
@@ -427,6 +439,13 @@ export function buildLockTool(seams: HostSeams): ToolDefinition {
         now: seams.now,
         ...(exec.signal === undefined ? {} : { signal: exec.signal }),
       })
+      if (result.acquired) {
+        // Extend the lock on the tool's own path, where the protected operation
+        // outlives this call; withCheckoutLock's heartbeat covers the other path.
+        const key = keyOf(root, runId)
+        held.get(key)?.()
+        held.set(key, holdCheckoutLock(root, runId, ttlMs, seams.now))
+      }
       return { action, ...result }
     },
   }
