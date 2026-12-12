@@ -120,9 +120,6 @@ window.__ModuleLoader__.load({
           if (!isRootSession(observation)) continue;
           root.add(observation.id);
         }
-        if (facts.visibleSessionId !== void 0 && viewing(facts, facts.visibleSessionId)) {
-          this.markViewed(facts.visibleSessionId);
-        }
         for (const observation of observations) {
           const id = observation.id;
           if (!root.has(id)) {
@@ -131,6 +128,9 @@ window.__ModuleLoader__.load({
           }
           this.observeRun(id, observation.running, now);
           this.observeWaiting(id, observation.pendingInteraction, facts, now, events);
+        }
+        if (facts.visibleSessionId !== void 0 && viewing(facts, facts.visibleSessionId)) {
+          this.markViewed(facts.visibleSessionId);
         }
         for (const id of [...this.runs.keys(), ...this.waiting.keys(), ...this.finishedTrace]) {
           if (!present.has(id)) this.dropSession(id, events);
@@ -179,9 +179,7 @@ window.__ModuleLoader__.load({
           this.burst = void 0;
           const ids = [];
           const longs = /* @__PURE__ */ new Map();
-          for (const id of burst.order) {
-            const member = burst.members.get(id);
-            if (member === void 0) continue;
+          for (const [id, member] of burst.members) {
             if (viewing(facts, id)) {
               this.markViewed(id);
               continue;
@@ -257,21 +255,14 @@ window.__ModuleLoader__.load({
         });
       }
       enqueueBurst(id, long, readyAt, now) {
+        const ready = readyAt + BURST_WINDOW_MS;
         if (this.burst === void 0) {
-          this.burst = {
-            due: Math.max(now, readyAt + BURST_WINDOW_MS),
-            members: /* @__PURE__ */ new Map(),
-            order: []
-          };
-        } else if (readyAt + BURST_WINDOW_MS < this.burst.due) {
-          this.burst = {
-            due: Math.max(now, readyAt + BURST_WINDOW_MS),
-            members: this.burst.members,
-            order: this.burst.order
-          };
+          this.burst = { due: Math.max(now, ready), members: /* @__PURE__ */ new Map() };
+        } else if (ready < this.burst.due) {
+          this.burst = { due: Math.max(now, ready), members: this.burst.members };
         }
-        if (!this.burst.members.has(id)) this.burst.order.push(id);
-        this.burst.members.set(id, { long });
+        const previous = this.burst.members.get(id);
+        this.burst.members.set(id, { long: long || previous?.long === true });
       }
       takeSound(eligible, now) {
         if (!eligible) return false;
@@ -730,10 +721,14 @@ window.__ModuleLoader__.load({
         }
       };
       const open = (sessionId) => {
-        engine.markViewed(sessionId);
-        try {
-          service(ctx, "uiWorkspace")?.openSession?.(sessionId);
-        } catch {
+        const workspace = service(ctx, "uiWorkspace");
+        const openSession = workspace?.openSession;
+        if (openSession !== void 0) {
+          try {
+            openSession.call(workspace, sessionId);
+            engine.markViewed(sessionId);
+          } catch {
+          }
         }
         try {
           win?.focus?.();
@@ -810,11 +805,11 @@ window.__ModuleLoader__.load({
         if (stopped) return;
         const observations = rows();
         if (observations === void 0) return;
+        permission.refresh();
         const facts = factsOf();
         for (const event of engine.observe(observations, facts)) deliver(event, facts);
         for (const event of engine.flush(facts)) deliver(event, facts);
         title.update(engine.trace().count);
-        permission.refresh();
         schedule();
       };
       const start = () => {
