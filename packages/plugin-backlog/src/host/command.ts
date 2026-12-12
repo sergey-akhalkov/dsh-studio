@@ -29,6 +29,33 @@ export interface CommandRunner {
 const MAX_OUTPUT_BYTES = 8 * 1024 * 1024
 const TIMEOUT_MS = 120_000
 
+/**
+ * Quote one argument for a Windows `cmd.exe /c` line. cmd re-parses the line,
+ * so a name containing `&`, `|`, `<`, `>` or `^` would otherwise run as a
+ * separate command; double quotes make every metacharacter literal.
+ */
+function windowsArgument(value: string): string {
+  return `"${value.replaceAll('"', '""')}"`
+}
+
+/**
+ * Resolve one external CLI for `execFile`. A Windows CLI installed as a
+ * `.cmd`/`.ps1` shim (`openspec`) cannot be spawned directly, so it runs
+ * through `cmd.exe /c`; elsewhere the command is spawned as-is.
+ */
+export function commandInvocation(
+  command: string,
+  args: readonly string[],
+  platform: NodeJS.Platform = process.platform,
+  comspec: string | undefined = process.env.ComSpec,
+): { readonly command: string; readonly args: string[] } {
+  if (platform !== 'win32') return { command, args: [...args] }
+  return {
+    command: comspec ?? 'cmd.exe',
+    args: ['/d', '/s', '/c', `${command} ${args.map(windowsArgument).join(' ')}`],
+  }
+}
+
 /** The real runner: no shell, bounded time and output, errors reported as exit codes. */
 export const defaultCommandRunner: CommandRunner = {
   run(command, args, options = {}) {

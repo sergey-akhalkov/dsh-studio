@@ -4,7 +4,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import type { CommandResult, CommandRunner } from '../src/host/command.ts'
+import { commandInvocation, type CommandResult, type CommandRunner } from '../src/host/command.ts'
 import { parseBacklogConfig } from '../src/host/config.ts'
 import type { CredentialReader, GithubApi } from '../src/host/github.ts'
 import { runPreflight } from '../src/host/preflight.ts'
@@ -60,7 +60,7 @@ function fakeRunner(responses: Record<string, Partial<CommandResult>>): {
 
 const GH_COMMANDS = {
   'gh auth status': { stdout: 'Logged in\n' },
-  'gh api user --json login': { stdout: '{"login":"owner"}\n' },
+  'gh api user': { stdout: '{"login":"owner","id":1,"type":"User"}\n' },
   'gh repo view --json nameWithOwner': { stdout: '{"nameWithOwner":"owner/name"}\n' },
   'openspec list --json': { stdout: '{"root":{"path":"openspec"}}\n' },
   'gh label list --limit 100 --json name': {
@@ -73,7 +73,24 @@ const GH_COMMANDS = {
   },
 }
 
-function fakeApi(options: { repository?: string | null; refuseToken?: boolean } = {}) {
+/** The preflight calls `openspec` through the platform invocation, not a raw name. */
+function openspecKey(): string {
+  const invocation = commandInvocation('openspec', ['list', '--json'])
+  return `${invocation.command} ${invocation.args.join(' ')}`
+}
+
+function openspecRunner(stdout: string): { runner: CommandRunner; calls: RecordedCommand[] } {
+  return fakeRunner({ [openspecKey()]: { stdout } })
+}
+
+function fakeApi(
+  options: {
+    repository?: string | null
+    refuseToken?: boolean
+    repositoryPage?: number
+    throwInstallation?: boolean
+  } = {},
+) {
   const requests: Array<{ method: string; path: string; token: string }> = []
   const api: GithubApi = {
     request<T>(request: {
@@ -95,7 +112,25 @@ function fakeApi(options: { repository?: string | null; refuseToken?: boolean } 
       if (request.path === '/app') {
         return Promise.resolve({ status: 200, data: { slug: 'dsh-agent' } as T })
       }
-      if (request.path === '/installation/repositories') {
+      if (request.path.startsWith('/installation/repositories')) {
+        if (options.throwInstallation === true) {
+          return Promise.reject(new TypeError('fetch failed'))
+        }
+        const page = Number(/(?:\?|&)page=(\d+)/u.exec(request.path)?.[1] ?? '1')
+        const target = options.repositoryPage ?? 1
+        if (page < target) {
+          return Promise.resolve({
+            status: 200,
+            data: {
+              repositories: Array.from({ length: 100 }, (_, index) => ({
+                full_name: `other/repository-${String(index)}`,
+              })),
+            } as T,
+          })
+        }
+        if (page > target) {
+          return Promise.resolve({ status: 200, data: { repositories: [] } as T })
+        }
         const repository = options.repository === undefined ? 'owner/name' : options.repository
         return Promise.resolve({
           status: 200,
@@ -119,9 +154,7 @@ function credentials(record?: {
 
 function input(overrides: Record<string, unknown> = {}) {
   const { runner: gh, calls } = fakeRunner(GH_COMMANDS)
-  const { runner: openspec } = fakeRunner({
-    'openspec list --json': { stdout: '{"root":{"path":"openspec"}}\n' },
-  })
+  const { runner: openspec } = openspecRunner('{"root":{"path":"openspec"}}\n')
   const { api } = fakeApi()
   return {
     value: {
@@ -156,7 +189,7 @@ describe('backlog preflight', () => {
     const names = calls.map((call) => `${call.command} ${call.args.join(' ')}`)
     expect(names).toEqual([
       'gh auth status',
-      'gh api user --json login',
+      'gh api user',
       'gh repo view --json nameWithOwner',
       'gh label list --limit 100 --json name',
     ])
@@ -165,7 +198,7 @@ describe('backlog preflight', () => {
     expect(requests.map((request) => `${request.method} ${request.path}`)).toEqual([
       'POST /app/installations/67890/access_tokens',
       'GET /app',
-      'GET /installation/repositories',
+      'GET /installation/repositories?per_page=100&page=1',
     ])
     expect(requests[0]?.token).not.toBe(APP_TOKEN)
     expect(requests[2]?.token).toBe(APP_TOKEN)
@@ -232,14 +265,54 @@ describe('backlog preflight', () => {
   it('stops on a missing OpenSpec root', async () => {
     const { value } = input()
     const { runner: gh } = fakeRunner(GH_COMMANDS)
-    const { runner: openspec } = fakeRunner({
-      'openspec list --json': { stdout: '{"root":null}\n' },
-    })
+    const { runner: openspec } = openspecRunner('{"root":null}\n')
     const { api } = fakeApi()
     const result = await runPreflight({ ...value, gh, api, openspec })
     expect(result.ok).toBe(false)
     if (result.ok) return
     expect(result.remedy).toMatch(/openspec init/u)
+  })
+
+  it('reads the login from the supported gh api user response', async () => {
+    const { value, calls } = input()
+    const { api } = fakeApi()
+    const result = await runPreflight({ ...value, api })
+    expect(result).toMatchObject({ ok: true, ownerLogin: 'owner' })
+    const ownerCall = calls.find((call) => call.args[0] === 'api')
+    expect(ownerCall?.args).toEqual(['api', 'user'])
+    expect(ownerCall?.args).not.toContain('--json')
+  })
+
+  it('pages the installation list to find the repository', async () => {
+    const { value } = input()
+    const { api, requests } = fakeApi({ repositoryPage: 2 })
+    const result = await runPreflight({ ...value, api })
+    expect(result).toMatchObject({ ok: true, repository: 'owner/name' })
+    expect(requests.map((request) => request.path)).toContain(
+      '/installation/repositories?per_page=100&page=2',
+    )
+  })
+
+  it('converts a rejected installation request into one remedy line', async () => {
+    const { value } = input()
+    const { api } = fakeApi({ throwInstallation: true })
+    const result = await runPreflight({ ...value, api })
+    expect(result.ok).toBe(false)
+    if (result.ok) return
+    expect(result.remedy).toMatch(/Check the GitHub App installation on owner\/name/u)
+    expect(result.remedy).toMatch(/fetch failed/u)
+    expect(result.remedy.split('\n')).toHaveLength(1)
+  })
+
+  it('runs openspec through cmd.exe on Windows', () => {
+    expect(commandInvocation('openspec', ['list', '--json'], 'win32', 'C:\\cmd.exe')).toEqual({
+      command: 'C:\\cmd.exe',
+      args: ['/d', '/s', '/c', 'openspec "list" "--json"'],
+    })
+    expect(commandInvocation('openspec', ['list', '--json'], 'linux')).toEqual({
+      command: 'openspec',
+      args: ['list', '--json'],
+    })
   })
 
   it('stops when an enabled retro job lacks the session-retro row', async () => {

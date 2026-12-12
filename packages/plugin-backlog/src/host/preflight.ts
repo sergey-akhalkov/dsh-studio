@@ -1,4 +1,5 @@
 import type { CommandRunner } from './command.js'
+import { commandInvocation } from './command.js'
 import type { BacklogConfig } from './config.js'
 import {
   appLoginOf,
@@ -74,7 +75,8 @@ export async function runPreflight(input: PreflightInput): Promise<PreflightResu
       `Run \`gh auth login\` as the repository owner; \`gh auth status\` failed: ${firstLine(auth.stderr)}`,
     )
   }
-  const owner = await input.gh.run('gh', ['api', 'user', '--json', 'login'], { signal })
+  // `gh api` has no `--json` flag; the REST response already names the login.
+  const owner = await input.gh.run('gh', ['api', 'user'], { signal })
   const ownerLogin = jsonOf<{ login?: unknown }>(owner.stdout)?.login
   if (owner.exitCode !== 0 || typeof ownerLogin !== 'string' || ownerLogin.trim() === '') {
     return failure('Run `gh auth login` as the repository owner; the owner login could not be read')
@@ -140,26 +142,48 @@ export async function runPreflight(input: PreflightInput): Promise<PreflightResu
     repository = name
   }
 
-  const installations = await input.api.request<{
-    repositories?: ReadonlyArray<{ full_name?: unknown }>
-  }>({
-    method: 'GET',
-    path: '/installation/repositories',
-    token,
-    ...(signal === undefined ? {} : { signal }),
-  })
-  const installed =
-    installations.status === 200 &&
-    (installations.data.repositories ?? []).some(
-      (entry) => String(entry.full_name).toLowerCase() === repository.toLowerCase(),
+  // The installation list is paginated (100 per page) and its failure is a
+  // preflight failure like any other, never a thrown `fetch failed`.
+  let installed = false
+  try {
+    for (let page = 1; ; page += 1) {
+      const installations = await input.api.request<{
+        repositories?: ReadonlyArray<{ full_name?: unknown }>
+      }>({
+        method: 'GET',
+        path: `/installation/repositories?per_page=100&page=${String(page)}`,
+        token,
+        ...(signal === undefined ? {} : { signal }),
+      })
+      if (installations.status !== 200) {
+        return failure(
+          `Check the GitHub App installation on ${repository}; listing its repositories was refused (HTTP ${String(installations.status)})`,
+        )
+      }
+      const repositories = installations.data.repositories ?? []
+      if (
+        repositories.some(
+          (entry) => String(entry.full_name).toLowerCase() === repository.toLowerCase(),
+        )
+      ) {
+        installed = true
+        break
+      }
+      if (repositories.length < 100) break
+    }
+  } catch (error) {
+    return failure(
+      `Check the GitHub App installation on ${repository}; the installation repository list could not be read: ${firstLine(messageOf(error))}`,
     )
+  }
   if (!installed) {
     return failure(
       `Install the GitHub App on ${repository} with contents, issues, and pull-request write access, then retry`,
     )
   }
 
-  const openspec = await input.openspec.run('openspec', ['list', '--json'], {
+  const invocation = commandInvocation('openspec', ['list', '--json'])
+  const openspec = await input.openspec.run(invocation.command, invocation.args, {
     cwd: input.root,
     signal,
   })
