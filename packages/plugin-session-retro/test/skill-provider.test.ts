@@ -139,7 +139,7 @@ const ADAPTER_NOTE = [
   '',
   '---',
   '',
-  'DeepSeek Harness adapter: this skill ships inside @dsh-studio/plugin-session-retro as first-party guidance for this Harness; it is not pinned upstream text. It runs `gh`, the `openspec` CLI, and `scripts/session-retro.ts` from the verified checkout.',
+  'DeepSeek Harness adapter: this skill ships inside @dsh-studio/plugin-session-retro as first-party guidance for this Harness; it is not pinned upstream text. It runs `gh`, the `openspec` CLI, and the bundled `session_retro_publish` publisher tool; no repository-local script is required.',
 ].join('\n')
 
 const cleanups: Array<() => Promise<void>> = []
@@ -233,26 +233,46 @@ describe('session-retro plugin', () => {
     expect(definition).toBeUndefined()
   })
 
-  it('registers one evidence tool with the documented schema', async () => {
+  it('registers both published tools with the documented schemas', async () => {
     const plugin = await loadPlugin()
     const { ctx, tools } = createContext()
     plugin.apply(ctx)
 
-    expect(tools).toHaveLength(1)
-    const tool = tools[0]
-    expect(tool?.name).toBe('session_retro_evidence')
-    expect(tool?.parameters).toMatchObject({
+    expect(tools.map((tool) => tool.name)).toEqual([
+      'session_retro_evidence',
+      'session_retro_publish',
+    ])
+    const evidence = tools[0]
+    expect(evidence?.name).toBe('session_retro_evidence')
+    expect(evidence?.parameters).toMatchObject({
       type: 'object',
       additionalProperties: false,
     })
-    expect(Object.keys(tool?.parameters.properties ?? {}).sort()).toEqual([
+    expect(Object.keys(evidence?.parameters.properties ?? {}).sort()).toEqual([
       'processed',
+      'root',
       'since',
       'until',
     ])
-    expect(tool?.parameters.required).toBeUndefined()
-    expect(tool?.description).toContain('Never returns a transcript')
-    expect(String(tool?.description)).toContain('session coverage')
+    expect(evidence?.parameters.required).toBeUndefined()
+    expect(evidence?.description).toContain('Never returns a transcript')
+    expect(String(evidence?.description)).toContain('session coverage')
+
+    const publisher = tools[1]
+    expect(publisher?.name).toBe('session_retro_publish')
+    expect(publisher?.parameters).toMatchObject({
+      type: 'object',
+      required: ['action'],
+      additionalProperties: false,
+    })
+    expect(Object.keys(publisher?.parameters.properties ?? {}).sort()).toEqual([
+      'action',
+      'plan',
+      'root',
+    ])
+    expect(publisher?.description).toContain('bundled session-retrospective publisher')
+    // The row ships the publisher with the skill: no repository script is named.
+    expect(publisher?.description).not.toContain('scripts/session-retro.ts')
   })
 
   it('reads no evidence, spawns no gh, and uses no network during registration', async () => {

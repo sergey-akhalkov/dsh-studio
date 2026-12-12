@@ -144,21 +144,37 @@ function windowsArgument(value: string): string {
   return `"${value.replaceAll('"', '""')}"`
 }
 
+function spawnIn(cwd: string | undefined, command: string, args: readonly string[]): CommandResult {
+  const windowsShim = process.platform === 'win32' && command === 'openspec'
+  const result = windowsShim
+    ? spawnSync(
+        process.env.ComSpec ?? 'cmd.exe',
+        ['/d', '/s', '/c', ['openspec', ...args.map(windowsArgument)].join(' ')],
+        {
+          encoding: 'utf8',
+          windowsHide: true,
+          windowsVerbatimArguments: true,
+          ...(cwd === undefined ? {} : { cwd }),
+        },
+      )
+    : spawnSync(command, [...args], {
+        encoding: 'utf8',
+        windowsHide: true,
+        ...(cwd === undefined ? {} : { cwd }),
+      })
+  return { status: result.status, stdout: result.stdout ?? '', stderr: result.stderr ?? '' }
+}
+
 /**
  * The process launcher. On Windows an npm-installed `openspec` is a `cmd.exe`
  * shim that cannot be spawned directly, so the CLI is resolved through the
  * command processor the same way `packages/plugin-openspec` does.
  */
-const spawn: Command = (command, args) => {
-  const result =
-    process.platform === 'win32' && command === 'openspec'
-      ? spawnSync(
-          process.env.ComSpec ?? 'cmd.exe',
-          ['/d', '/s', '/c', ['openspec', ...args.map(windowsArgument)].join(' ')],
-          { encoding: 'utf8', windowsHide: true, windowsVerbatimArguments: true },
-        )
-      : spawnSync(command, [...args], { encoding: 'utf8', windowsHide: true })
-  return { status: result.status, stdout: result.stdout ?? '', stderr: result.stderr ?? '' }
+const spawn: Command = (command, args) => spawnIn(undefined, command, args)
+
+/** The same launcher bound to one checkout, for a Host tool that may run elsewhere. */
+export function processCommand(cwd: string): Command {
+  return (command, args) => spawnIn(cwd, command, args)
 }
 
 /** One failure with the exit code the CLI reports. */
@@ -990,9 +1006,7 @@ export function sanitizePublic(content: string, options: SanitizeOptions): Sanit
     issues.add(`machine path (${kind.trim()})`)
   }
   for (const problem of scanSecretProblems(SANITIZER_FILE, content)) {
-    const kind = problem.includes('private key')
-      ? 'private key material'
-      : 'credential file name'
+    const kind = problem.includes('private key') ? 'private key material' : 'credential file name'
     issues.add(`credential (${kind})`)
   }
   if (UUID.test(content) || /\bsession[_-]?id\s*[:=]\s*\S/iu.test(content)) {
@@ -1503,8 +1517,16 @@ function createIssue(command: Command, state: PublishState, candidate: PlanCandi
   }
   const body = withMarkers(candidate.body, candidate.key, state.window.id)
   requirePublicationSections(candidate.body)
-  requirePublicContent(candidate.title, { tracked: state.tracked, repository: state.repository }, 'the candidate title')
-  requirePublicContent(body, { tracked: state.tracked, repository: state.repository }, 'the candidate body')
+  requirePublicContent(
+    candidate.title,
+    { tracked: state.tracked, repository: state.repository },
+    'the candidate title',
+  )
+  requirePublicContent(
+    body,
+    { tracked: state.tracked, repository: state.repository },
+    'the candidate body',
+  )
   const result = call(command, 'gh', [
     'issue',
     'create',
@@ -1556,8 +1578,16 @@ function reconcileCreated(
   if (candidate.title !== undefined && candidate.body !== undefined) {
     const expected = withMarkers(candidate.body, candidate.key, state.window.id)
     requirePublicationSections(candidate.body)
-    requirePublicContent(candidate.title, { tracked: state.tracked, repository: state.repository }, 'the candidate title')
-    requirePublicContent(expected, { tracked: state.tracked, repository: state.repository }, 'the candidate body')
+    requirePublicContent(
+      candidate.title,
+      { tracked: state.tracked, repository: state.repository },
+      'the candidate title',
+    )
+    requirePublicContent(
+      expected,
+      { tracked: state.tracked, repository: state.repository },
+      'the candidate body',
+    )
     if (normalizedContent(issue.title) !== normalizedContent(candidate.title)) {
       throw new RetroError(
         `reconciliation failed: issue #${String(issue.number)} does not carry the approved title from the interrupted create`,
@@ -1587,7 +1617,11 @@ function recurOnIssue(
   }
   const prefix = ownedBy === undefined ? '' : `tracked in ${ownedBy.name}\n\n`
   const body = withMarkers(`${prefix}${candidate.comment}`, candidate.key, state.window.id)
-  requirePublicContent(body, { tracked: state.tracked, repository: state.repository }, 'the candidate comment')
+  requirePublicContent(
+    body,
+    { tracked: state.tracked, repository: state.repository },
+    'the candidate comment',
+  )
 
   const windows = issueWindows(issue)
   windows.add(state.window.id)
@@ -1636,7 +1670,11 @@ function applyQuietWindows(command: Command, state: PublishState): void {
 export function publishPlan(options: PublishOptions): PublishResult {
   const lock = acquireLock(options.root, options.now)
   try {
-    const { window, progress, repository } = prepareWindow(options.command, options.root, options.now)
+    const { window, progress, repository } = prepareWindow(
+      options.command,
+      options.root,
+      options.now,
+    )
     let plan: Plan
     try {
       plan = parsePlan(readFileSync(options.planFile, 'utf8'))
