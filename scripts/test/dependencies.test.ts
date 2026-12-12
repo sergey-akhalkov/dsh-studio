@@ -30,7 +30,7 @@ import { rootDir } from '../lib/workspace.ts'
 
 const PIN = 'a'.repeat(40)
 const FORK = '0.2.1-rc.3'
-const CODEX = '0.170.0'
+const CODEX = '0.177.3'
 
 function row(overrides: Partial<InventoryRow> & Pick<InventoryRow, 'id' | 'shape'>): InventoryRow {
   return {
@@ -594,7 +594,7 @@ describe('dependency inventory agreement', { timeout: 180_000 }, () => {
 `,
     }
     expect(problems(files).join('\n')).toContain(
-      'row "codex-fork" claims bundled @openai/codex 0.170.0 but NOTICE has no such declaration',
+      'row "codex-fork" claims bundled @openai/codex 0.177.3 but NOTICE has no such declaration',
     )
   })
 

@@ -201,7 +201,7 @@ function discoverCodexPath(codexPath, env, platform = process.platform, bundled 
 	};
 }
 /**
-* Extract the CLI version from `codex --version` (`codex-cli 0.170.0`).
+* Extract the CLI version from `codex --version` (`codex-cli 0.177.3`).
 * @param output - combined command output.
 * @returns the semantic version token, or undefined when none is present.
 */
@@ -564,7 +564,7 @@ function renderCodexSubagentStatus(report) {
 //#region lib/types/wire.js
 /**
 * Minimal Codex app-server protocol adapter, retained from upstream (written
-* against 0.153.4 and verified against the installed 0.170.0). The shared
+* against 0.153.4 and verified against the installed 0.177.3). The shared
 * JSON-RPC transport owns framing and request correlation; this module owns
 * only the product methods, current thread/turn association, unattended
 * approval responses, and terminal-answer selection.
@@ -1527,9 +1527,12 @@ const LLM_PROVIDER_NAME = "codex-cli";
 /** Documented sentinel selecting the user's Codex configuration default model. */
 const CODEX_DEFAULT_MODEL = "codex-default";
 /**
- * Reasoning efforts accepted by the bundled Codex 0.170.0 model catalog. Codex
+ * Reasoning efforts accepted by the bundled Codex 0.177.3 model catalog. Codex
  * validates the subset for the concrete model; the adapter advertises the exact
- * route set so DSH rejects any other effort before a process starts.
+ * route set so DSH rejects any other effort before a process starts. `ultra` is
+ * Codex's auto-delegation mode, not a fixed effort: for the pinned model it
+ * resolves to `xhigh`, and the API-level effort list for that model is
+ * `low`/`medium`/`high`/`xhigh`/`max`.
  */
 const CODEX_REASONING_EFFORTS = Object.freeze([
 	{

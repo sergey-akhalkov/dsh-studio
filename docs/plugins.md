@@ -1275,7 +1275,7 @@ an unknown model, hits a limit or timeout, or returns no usable answer, the lead
 itself, states the fallback, and may analyze and propose a design preserving the stated requirements
 and facts. Reviews stay on `workflows`: a retryable reviewer failure hands the round to the configured
 fallback, while a terminal ERROR such as invalid output is reported and stays unapproved. The rule
-names no model: the setup owner defaults pin `dsh-studio-codex-subagent` to `gpt-6.2-astra` at
+names no model: the setup owner defaults pin `dsh-studio-codex-subagent` to `gpt-6.3-astra` at
 `xhigh`, the same model and effort as the `dsh-studio-workflows` reviewer (fallback `flash`), and a
 profile patch overrides either row. `alwaysOn: false` drops only this section and keeps the six
 skills. The registered text measures 1,594 bytes (398 estimated tokens), checked by the package

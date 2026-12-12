@@ -233,7 +233,7 @@ describe('stable-first latest', () => {
       fork: {
         upstream: '@deepseek-ai/dsh-subagent-codex',
         notice: 'packages/plugin-codex-subagent/NOTICE',
-        bundled: [{ package: '@openai/codex', version: '0.170.0' }],
+        bundled: [{ package: '@openai/codex', version: '0.177.3' }],
       },
     })
     const { outcome } = await check([fork], {
@@ -523,7 +523,7 @@ describe('fork rows', () => {
     fork: {
       upstream: '@deepseek-ai/dsh-subagent-codex',
       notice: 'packages/plugin-codex-subagent/NOTICE',
-      bundled: [{ package: '@openai/codex', version: '0.170.0' }],
+      bundled: [{ package: '@openai/codex', version: '0.177.3' }],
     },
   })
   const npmUrl = 'https://registry.npmjs.org/@deepseek-ai%2Fdsh-subagent-codex'

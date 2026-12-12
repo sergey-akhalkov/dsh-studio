@@ -850,14 +850,14 @@ their own retained file, so every saved lockfile can reinstall from the archive 
 
 ### Requirement: Change-delegation Codex route default
 
-The setup owner defaults SHALL set the `dsh-studio-codex-subagent` row's model to `gpt-6.2-astra`
+The setup owner defaults SHALL set the `dsh-studio-codex-subagent` row's model to `gpt-6.3-astra`
 and its reasoning effort to `xhigh`, so a fresh install delegates change authoring to the model the
 shipped reviewers use. The profile patch SHALL continue to take precedence over the setup layer.
 
 #### Scenario: Fresh install
 
 - **WHEN** the setup is installed into a profile whose own patch is empty
-- **THEN** the composed `dsh-studio-codex-subagent` row carries model `gpt-6.2-astra` and
+- **THEN** the composed `dsh-studio-codex-subagent` row carries model `gpt-6.3-astra` and
   reasoning effort `xhigh`
 
 #### Scenario: Profile override

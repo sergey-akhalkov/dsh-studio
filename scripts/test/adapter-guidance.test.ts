@@ -122,7 +122,7 @@ describe('setup change-delegation defaults', () => {
 
   it('pins the Codex route and mounts the rule on the OpenSpec row', () => {
     const codex = defaults.find((entry) => entry.id === 'dsh-studio-codex-subagent')
-    expect(codex?.config).toMatchObject({ model: 'gpt-6.2-astra', reasoningEffort: 'xhigh' })
+    expect(codex?.config).toMatchObject({ model: 'gpt-6.3-astra', reasoningEffort: 'xhigh' })
     const observability = defaults.find((entry) => entry.id === 'dsh-studio-observability')
     const rows = observability?.config?.rows as
       | Array<{ id: string; mounted?: Record<string, string> }>

@@ -1,7 +1,7 @@
 # @dsh-studio/plugin-codex-subagent
 
 A DeepSeek Harness Host bundle that adds **one Codex path**: a bundled, pinned Codex CLI
-(`@openai/codex` `0.170.0`) behind the hidden internal `codex-cli` LLM route. Workflow reviews
+(`@openai/codex` `0.177.3`) behind the hidden internal `codex-cli` LLM route. Workflow reviews
 and ad-hoc work both run a native local DSH child on that route; the bundle registers no
 subagent provider. It is an MIT-attributed fork of the official
 `@deepseek-ai/dsh-subagent-codex` 0.2.1-rc.3 provider; the differences are bundled/installed
@@ -74,7 +74,9 @@ The hidden route maps the child request's `{ model, reasoningEffort }` onto Code
 
 A request without values keeps the user's Codex `config.toml` route. The adapter
 advertises `low`, `medium`, `high`, `xhigh`, `max`, and `ultra`; an out-of-set
-effort fails route resolution before Codex runs. Invalid model/effort strings are
+effort fails route resolution before Codex runs. `ultra` is Codex's
+auto-delegation mode, not a fixed API effort: it resolves to `xhigh` for the
+pinned model. Invalid model/effort strings are
 passed through and surfaced as a normal non-completed run diagnostic, which the
 rules engine records as an ERROR; an invalid model id fails the visible child's
 turn.
@@ -154,7 +156,7 @@ Example with explicit defaults:
 ```yaml
 - id: dsh-studio-codex-subagent
   config:
-    model: gpt-6.2-astra
+    model: gpt-6.3-astra
     reasoningEffort: xhigh
 ```
 
@@ -185,7 +187,7 @@ tool transcript.
 ## App-server compatibility
 
 The retained adapter was written against Codex app-server 0.153.4 and was
-verified against the bundled `@openai/codex` 0.170.0, including a completed
+verified against the bundled `@openai/codex` 0.177.3, including a completed
 authenticated turn on the owner's `~/.codex` login: `initialize`/`initialized`,
 `thread/start` with a persistent thread, sandbox, approval policy, target model
 and effort, `turn/start` with text input, the `agentMessage` `final_answer`
@@ -206,7 +208,7 @@ tests plus the live acceptance.
 - Upstream provider: `@deepseek-ai/dsh-subagent-codex` version `0.2.1-rc.3`, MIT,
   Copyright (c) 2026 DeepSeek, from the DeepSeek Harness repository
   (`packages/subagent/subagent-codex`).
-- Bundled CLI: `@openai/codex` `0.170.0`, Apache-2.0, Copyright OpenAI, installed
+- Bundled CLI: `@openai/codex` `0.177.3`, Apache-2.0, Copyright OpenAI, installed
   from npm with its platform optional dependency. No binary is committed.
 - `LICENSE` is the upstream MIT text; `NOTICE` records the fork, the bundled
   dependency, and every local change.

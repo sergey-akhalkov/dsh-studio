@@ -1,6 +1,6 @@
 {
   "name": "@dsh-studio/plugin-codex-subagent",
-  "version": "6.0.0",
+  "version": "6.0.1",
   "description": "MIT-attributed fork of the Codex subagent provider that runs a pinned bundled Codex CLI (codexPath override, then bundled @openai/codex, then PATH), with the internal codex-cli LLM adapter, a read-only visible codex_subagent child, and a codex_subagent_status tool",
   "license": "MIT",
   "icon": "./icon.svg",
@@ -49,7 +49,7 @@
     "@deepseek-ai/dsh-brand": "0.2.2-rc.2",
     "@deepseek-ai/dsh-sdk-protocol": "0.2.2-rc.2",
     "@deepseek-ai/schemastery": "~3.18.5",
-    "@openai/codex": "0.170.0"
+    "@openai/codex": "0.177.3"
   },
   "devDependencies": {
     "@deepseek-ai/cordis": "4.1.0",

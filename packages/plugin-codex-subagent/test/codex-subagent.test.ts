@@ -305,7 +305,7 @@ interface FakeAppServerOptions {
   resumeError?: string
   /** Set false to simulate an app-server that reports no token usage. */
   usage?: boolean
-  /** Override the canonical 0.170.0 token counts. */
+  /** Override the canonical 0.177.3 token counts. */
   usageCounts?: FakeUsageCounts
   /** Per-response usage deltas; each sends one `thread/tokenUsage/updated`. */
   usageDeltas?: readonly FakeUsageCounts[]
@@ -351,7 +351,7 @@ function createAppServer(mode: AppServerMode, options: FakeAppServerOptions = {}
     resolveDone({ exitCode: null, signal: 'SIGTERM' })
   }
   const usage = options.usageCounts ?? {
-    // Canonical 0.170.0 counts: 5152 prompt includes 3072 cached reads.
+    // Canonical 0.177.3 counts: 5152 prompt includes 3072 cached reads.
     totalTokens: 5168,
     inputTokens: 5152,
     cachedInputTokens: 3072,
@@ -680,7 +680,7 @@ function createSpawn(options: {
       }
       const custom = options.versionFor?.(spec.argv)
       return versionHandle(
-        custom?.text ?? options.versionText ?? 'codex-cli 0.170.0\n',
+        custom?.text ?? options.versionText ?? 'codex-cli 0.177.3\n',
         custom?.exitCode ?? options.versionExit ?? 0,
         custom?.stderr ?? options.versionStderr ?? '',
       )
@@ -716,7 +716,7 @@ function createAdapterSpawn(
         .filter((key) => key.startsWith(SHIM_ARG_ENV_PREFIX))
         .map((key) => spec.env[key])
       if (spec.argv.includes('--version') || shimArgs.includes('--version')) {
-        return versionHandle('codex-cli 0.170.0\n')
+        return versionHandle('codex-cli 0.177.3\n')
       }
       const index = appServers.length
       const mode = modes[index]
@@ -887,14 +887,14 @@ describe('Codex discovery', () => {
       env: { PATH: '' },
       cwd: directory,
       spawn: spawn.spawn,
-      bundled: { path: bundledExecutable, version: '0.170.0' },
+      bundled: { path: bundledExecutable, version: '0.177.3' },
     })
 
     expect(resolved).toMatchObject({
       path: executable,
-      version: '0.170.0',
+      version: '0.177.3',
       source: 'config',
-      bundledVersion: '0.170.0',
+      bundledVersion: '0.177.3',
     })
     expect(spawn.argv[0]?.at(-1)).toBe('--version')
   })
@@ -927,14 +927,14 @@ describe('Codex discovery', () => {
       env: { PATH: pathDirectory },
       cwd: directory,
       spawn: spawn.spawn,
-      bundled: { path: bundledExecutable, version: '0.170.0' },
+      bundled: { path: bundledExecutable, version: '0.177.3' },
     })
 
     expect(resolved).toMatchObject({
       path: bundledExecutable,
-      version: '0.170.0',
+      version: '0.177.3',
       source: 'bundled',
-      bundledVersion: '0.170.0',
+      bundledVersion: '0.177.3',
     })
     expect(spawn.argv[0]).toContain(bundledExecutable)
   })
@@ -952,7 +952,7 @@ describe('Codex discovery', () => {
     })
 
     expect(resolved.source).toBe('PATH')
-    expect(resolved.version).toBe('0.170.0')
+    expect(resolved.version).toBe('0.177.3')
     if (process.platform === 'win32') {
       const wrapper = spawn.specs[0]?.env[SHIM_WRAPPER_ENV]?.replace(/^"|"$/gu, '')
       if (wrapper !== undefined) expect(existsSync(wrapper)).toBe(false)
@@ -1047,7 +1047,7 @@ describe('Codex discovery', () => {
       versionFor: (argv) =>
         argv.includes(configured)
           ? { exitCode: 1, stderr: 'configured shim exploded' }
-          : { text: 'codex-cli 0.170.0\n' },
+          : { text: 'codex-cli 0.177.3\n' },
     })
 
     const failure = await plugin
@@ -1084,7 +1084,7 @@ describe('Codex discovery', () => {
       versionFor: (argv) =>
         argv.includes(bundled)
           ? { exitCode: 1, stderr: 'bundled binary failed' }
-          : { text: 'codex-cli 0.170.0\n' },
+          : { text: 'codex-cli 0.177.3\n' },
     })
 
     const failure = await plugin
@@ -1092,7 +1092,7 @@ describe('Codex discovery', () => {
         env: { PATH: pathDirectory },
         cwd: directory,
         spawn: spawn.spawn,
-        bundled: { path: bundled, version: '0.170.0' },
+        bundled: { path: bundled, version: '0.177.3' },
       })
       .then(
         () => undefined,
@@ -1110,7 +1110,7 @@ describe('Codex discovery', () => {
   it('resolves the installed bundled @openai/codex platform binary', async () => {
     const plugin = await loadPlugin()
     const info = plugin.bundledCodexInfo()
-    expect(info.version).toBe('0.170.0')
+    expect(info.version).toBe('0.177.3')
     expect(info.path).toBeDefined()
     if (info.path !== undefined) expect(statSync(info.path).isFile()).toBe(true)
   })
@@ -2104,8 +2104,8 @@ describe('codex-cli LLM adapter stream', () => {
     })
   })
 
-  it('pins the 0.170.0 usage notification shape the adapter projects', () => {
-    // Field names and types from the bundled codex 0.170.0 app-server schema.
+  it('pins the 0.177.3 usage notification shape the adapter projects', () => {
+    // Field names and types from the bundled codex 0.177.3 app-server schema.
     const canonical = {
       totalTokens: 5168,
       inputTokens: 5152,
@@ -3054,7 +3054,7 @@ describe('codex_subagent_status', () => {
   it('reports a config-sourced CLI, bundled version, and login command', async () => {
     const directory = temporaryDirectory()
     const executable = writeExecutable(directory, 'codex.exe')
-    const spawn = createSpawn({ versionText: 'codex-cli 0.170.0\n' })
+    const spawn = createSpawn({ versionText: 'codex-cli 0.177.3\n' })
     const tool = await statusTool(spawn.spawn, { codexPath: executable })
 
     const report = (await tool.execute(
@@ -3064,9 +3064,9 @@ describe('codex_subagent_status', () => {
     expect(report).toMatchObject({
       found: true,
       path: executable,
-      version: '0.170.0',
+      version: '0.177.3',
       source: 'config',
-      bundledVersion: '0.170.0',
+      bundledVersion: '0.177.3',
       codexHome: '~/.codex',
     })
     expect(report.loginCommand).toContain('login')
@@ -3091,9 +3091,9 @@ describe('codex_subagent_status', () => {
     expect(report).toMatchObject({
       found: true,
       path: info.path,
-      version: '0.170.0',
+      version: '0.177.3',
       source: 'bundled',
-      bundledVersion: '0.170.0',
+      bundledVersion: '0.177.3',
     })
   })
 
@@ -3300,7 +3300,7 @@ describe('package provenance and bundled Codex', () => {
       unknown
     >
     const dependencies = manifest.dependencies as Record<string, string>
-    expect(dependencies['@openai/codex']).toBe('0.170.0')
+    expect(dependencies['@openai/codex']).toBe('0.177.3')
     expect(
       (manifest.peerDependencies as Record<string, string>)['@deepseek-ai/dsh-subagent-codex'],
     ).toBeUndefined()

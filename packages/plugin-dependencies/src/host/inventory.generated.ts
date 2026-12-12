@@ -415,7 +415,7 @@ export const INVENTORY: Inventory = {
       "usedBy": "Codex subagent",
       "group": "bundled",
       "shape": "release",
-      "pinned": "0.170.0",
+      "pinned": "0.177.3",
       "source": {
         "kind": "npm",
         "package": "@openai/codex"
@@ -467,7 +467,7 @@ export const INVENTORY: Inventory = {
         "bundled": [
           {
             "package": "@openai/codex",
-            "version": "0.170.0"
+            "version": "0.177.3"
           }
         ]
       }

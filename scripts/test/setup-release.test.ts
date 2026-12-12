@@ -46,7 +46,7 @@ describe('setup release composition', () => {
       codex: {
         provider: 'spawn',
         agentOptions: { provider: 'codex-cli' },
-        model: 'gpt-6.2-astra',
+        model: 'gpt-6.3-astra',
         reasoningEffort: 'xhigh',
         fallback: 'flash',
       },

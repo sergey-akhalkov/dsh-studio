@@ -188,7 +188,7 @@
     maxTasks: 256
 - id: dsh-studio-codex-subagent
   config:
-    model: gpt-6.2-astra
+    model: gpt-6.3-astra
     reasoningEffort: xhigh
 - id: dsh-studio-mcp-lazy
   config:
@@ -385,7 +385,7 @@
         provider: spawn
         agentOptions:
           provider: codex-cli
-        model: gpt-6.2-astra
+        model: gpt-6.3-astra
         reasoningEffort: xhigh
         fallback: flash
       flash:

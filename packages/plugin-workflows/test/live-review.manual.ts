@@ -257,7 +257,7 @@ describe('live review role child through the built bundles (manual)', () => {
     >
     expect(reviewers.codex?.provider).toBe('spawn')
     expect(reviewers.codex?.agentOptions?.provider).toBe('codex-cli')
-    expect(reviewers.codex?.model).toBe('gpt-6.2-astra')
+    expect(reviewers.codex?.model).toBe('gpt-6.3-astra')
     expect(reviewers.codex?.reasoningEffort).toBe('xhigh')
     expect(reviewers.codex?.fallback).toBe('flash')
 
@@ -645,7 +645,7 @@ describe('live review role child through the built bundles (manual)', () => {
       const firstRecord = (await records())[0] as ReviewRecordFile
       expect(firstRecord.verdict, JSON.stringify(firstRecord)).toBe('PASS')
       expect(firstRecord.target?.provider).toBe('spawn')
-      expect(firstRecord.target?.model).toBe('gpt-6.2-astra')
+      expect(firstRecord.target?.model).toBe('gpt-6.3-astra')
       expect(firstRecord.target?.reasoningEffort).toBe('xhigh')
       await waitFor(async () => (await approvalFiles()).length === 1, 60_000)
       const firstApproval = (await approvalRecords())[0] as ReviewRecordFile
@@ -658,7 +658,7 @@ describe('live review role child through the built bundles (manual)', () => {
       const firstChild = children[0] as ChildRecord
       expect(starts[0]?.provider).toBe('spawn')
       expect(starts[0]?.route).toBe('codex-cli')
-      expect(starts[0]?.model).toBe('gpt-6.2-astra')
+      expect(starts[0]?.model).toBe('gpt-6.3-astra')
       expect(starts[0]?.effort).toBe('xhigh')
       expect(starts[0]?.delivery).toBe('parent')
       expect(starts[0]?.label).toBe('delegation:task-review')

@@ -105,8 +105,8 @@ function rowConfig(row: string): Record<string, unknown> {
 /** The Codex route model shared by change delegation and the shipped reviewer. */
 export function assertCodexRouteDefaults(row: string, label: string): void {
   const config = rowConfig(row)
-  if (config.model !== 'gpt-6.2-astra') {
-    throw new Error(`${label}: config.model must be gpt-6.2-astra`)
+  if (config.model !== 'gpt-6.3-astra') {
+    throw new Error(`${label}: config.model must be gpt-6.3-astra`)
   }
   if (config.reasoningEffort !== 'xhigh') {
     throw new Error(`${label}: config.reasoningEffort must be xhigh`)
@@ -422,7 +422,7 @@ function main(): number {
           'codex:',
           'provider: spawn',
           'provider: codex-cli',
-          'model: gpt-6.2-astra',
+          'model: gpt-6.3-astra',
           'reasoningEffort: xhigh',
         ]) {
           if (!row.includes(expected)) throw new Error(`workflows row lacks "${expected}"`)

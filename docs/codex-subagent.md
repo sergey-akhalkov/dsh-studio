@@ -2,7 +2,7 @@
 
 `@dsh-studio/plugin-codex-subagent` gives the setup **one Codex path**: a native local DSH child on
 the package's internal `codex-cli` model route, backed by a **pinned bundled Codex CLI** — the npm
-dependency `@openai/codex` `0.170.0` and its platform binary. The repository commits no binary; the
+dependency `@openai/codex` `0.177.3` and its platform binary. The repository commits no binary; the
 profile's package install fetches it. `codexPath` and `PATH` remain overrides. The package is an
 MIT-attributed fork of the official `@deepseek-ai/dsh-subagent-codex` provider with its app-server
 protocol adapter, subprocess lifecycle, and cancellation code retained. It registers **no external
@@ -52,7 +52,7 @@ reviewers:
   codex:
     provider: spawn
     agentOptions: { provider: codex-cli }
-    model: gpt-6.2-astra
+    model: gpt-6.3-astra
     reasoningEffort: xhigh
     fallback: flash
 ```
@@ -62,6 +62,15 @@ settlement notice the parent sees is the verdict text the engine parses. The rev
 reviewer's model and effort into the child's route and the adapter maps them to the Codex
 `thread/start`. The `flash` fallback is a separate reviewer id (also `spawn`), so a fallback PASS
 names its own reviewer identity.
+
+### Model and reasoning effort
+
+The shipped routes run `gpt-6.3-astra` at `xhigh`, the documented setting for code review. The
+model accepts `low`, `medium`, `high`, `xhigh`, and `max`; `max` is worth setting only when an
+evaluation shows it beats `xhigh` on the same tasks. Codex's `ultra` effort is its auto-delegation
+mode, not a fixed API effort, and resolves to `xhigh` for this model. The route passes only the
+model and the effort, so persistent reasoning (a Responses-API beta with a 24h deadline and a
+`clock` tool), Pro mode, and Ultrafast are not available through it.
 
 The review panel and the Subagents list are two views of one unit: the panel is the engine's
 due/live/verdict state, and the child row is the execution surface — it opens the transcript, shows
@@ -237,7 +246,7 @@ Example:
 ```yaml
 - id: dsh-studio-codex-subagent
   config:
-    model: gpt-6.2-astra
+    model: gpt-6.3-astra
     reasoningEffort: xhigh
 ```
 
@@ -249,7 +258,7 @@ tool; a profile patch replaces the whole `config` object.
 ## App-server compatibility
 
 The retained adapter was written against Codex app-server 0.153.4 and was
-verified against the bundled `@openai/codex` 0.170.0, including a completed
+verified against the bundled `@openai/codex` 0.177.3, including a completed
 authenticated turn on the owner's `~/.codex` login:
 
 - `initialize`/`initialized` and `thread/start` (ephemeral thread, approval
@@ -301,7 +310,7 @@ Every visible child start runs one app-server and one Codex turn on its persiste
 follow-up is another Codex request. A shipped review unit's first round starts its reviewer child and
 runs one turn, and each later round continues that child and thread, so context carries but the round
 still costs a Codex request. Reviews are slow by nature, and per-task reviews multiply the runs. The
-shipped workflow reviewer selects `gpt-6.2-astra` at `xhigh`, so every default Codex review pays the
+shipped workflow reviewer selects `gpt-6.3-astra` at `xhigh`, so every default Codex review pays the
 strong-model rate; override `codex` for routine reviews. The workflows `note` action runs no model
 and is the cheap way to close a turn while a task is still in progress.
 
@@ -312,7 +321,7 @@ code (Copyright (c) 2026 DeepSeek). The complete MIT text is the package
 `LICENSE`; `NOTICE` records the upstream version, the local changes (the
 `codex-cli` adapter, the visible thread store, the native visible child, and the
 removal of the external provider instances), and the bundled `@openai/codex`
-0.170.0 dependency (Apache-2.0, Copyright OpenAI). The package
+0.177.3 dependency (Apache-2.0, Copyright OpenAI). The package
 [README](../packages/plugin-codex-subagent/README.md) records the rebase
 procedure and re-applies the removal.
 

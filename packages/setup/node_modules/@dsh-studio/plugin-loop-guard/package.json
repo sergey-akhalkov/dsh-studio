@@ -1,6 +1,6 @@
 {
   "name": "@dsh-studio/plugin-loop-guard",
-  "version": "6.0.0",
+  "version": "6.0.1",
   "description": "Loop guard: cuts repeated streamed reasoning, steers a recovery notice, and bounds escalation with an automatic turn reset",
   "license": "MIT",
   "icon": "./icon.svg",

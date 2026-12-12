@@ -171,7 +171,7 @@ function createContext(cwd: string = repoRoot) {
 function adapterRequest(prompt: string, signal: AbortSignal) {
   return {
     provider: 'codex-cli',
-    model: 'gpt-6.2-astra',
+    model: 'gpt-6.3-astra',
     reasoningEffort: 'xhigh',
     sessionId: 'manual-child',
     messages: [
@@ -216,9 +216,9 @@ describe('live codex-cli route acceptance (manual)', () => {
     })
     console.log('STATUS', JSON.stringify(report, null, 2))
     expect(report.found).toBe(true)
-    expect(report.version).toBe('0.170.0')
+    expect(report.version).toBe('0.177.3')
     expect(report.source).toBe('bundled')
-    expect(report.bundledVersion).toBe('0.170.0')
+    expect(report.bundledVersion).toBe('0.177.3')
     expect(report.loginCommand).toContain('login')
 
     const workspace = mkdtempSync(join(tmpdir(), 'codex-live-turn-'))
@@ -229,7 +229,7 @@ describe('live codex-cli route acceptance (manual)', () => {
       const chunks = await collectChunks(
         turnAdapter.stream(
           adapterRequest(
-            'Reply with exactly the token PROVIDER-0.170.0 and nothing else.',
+            'Reply with exactly the token PROVIDER-0.177.3 and nothing else.',
             new AbortController().signal,
           ),
         ),
@@ -244,7 +244,7 @@ describe('live codex-cli route acceptance (manual)', () => {
       }[]
       expect(reasoning.length).toBeGreaterThan(0)
       expect(text).toHaveLength(1)
-      expect(text[0]?.text).toContain('PROVIDER-0.170.0')
+      expect(text[0]?.text).toContain('PROVIDER-0.177.3')
     } finally {
       rmSync(workspace, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
     }

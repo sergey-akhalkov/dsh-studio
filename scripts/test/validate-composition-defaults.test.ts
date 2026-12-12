@@ -53,7 +53,7 @@ describe('setup Codex route defaults', () => {
   })
 
   it('rejects another model or reasoning effort as the shipped default', () => {
-    const wrongModel = codexRow.replace('model: gpt-6.2-astra', 'model: gpt-6.2-alt')
+    const wrongModel = codexRow.replace('model: gpt-6.3-astra', 'model: gpt-6.2-alt')
     expect(wrongModel).not.toBe(codexRow)
     expect(() => assertCodexRouteDefaults(wrongModel, 'defaults.yml')).toThrow(/model/u)
     const wrongEffort = codexRow.replace('reasoningEffort: xhigh', 'reasoningEffort: high')
