@@ -6496,6 +6496,42 @@ describe('OpenSpec live observation', () => {
 })
 
 describe('OpenSpec panel capability body', () => {
+  it('keeps the capability body through a failed background read and recovers on Retry', async () => {
+    let failing = false
+    const fetchMock = vi.fn(async () =>
+      failing
+        ? response({ error: 'the capability read failed' }, false)
+        : response({ capability: CAPABILITY }),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+    const tab = fakeTab(capabilityAddress('auth'))
+    const body = mount(
+      CapabilityBody as never,
+      { tab: tab.tab, id: 'auth', sessionId: 's1', t, open: () => {} } as never,
+    )
+    body.render()
+    await settle()
+    body.render()
+    expect(nodes(body.tree).some((node) => node.type === CapabilityView)).toBe(true)
+
+    failing = true
+    tab.commands[0]?.refresh?.()
+    await settle()
+    body.render()
+    // The accepted body stays; the failed verification states its cause.
+    expect(nodes(body.tree).some((node) => node.type === CapabilityView)).toBe(true)
+    expect(textOf(body.tree)).toContain('the capability read failed')
+    expect(buttonByText(body.tree, 'Retry')).toBeDefined()
+
+    failing = false
+    click(buttonByText(body.tree, 'Retry') as Found)
+    await settle()
+    body.render()
+    expect(textOf(body.tree)).not.toContain('the capability read failed')
+    expect(nodes(body.tree).some((node) => node.type === CapabilityView)).toBe(true)
+    body.destroy()
+  })
+
   it('reads the capability and renders it', async () => {
     vi.stubGlobal(
       'fetch',
