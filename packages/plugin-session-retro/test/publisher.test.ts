@@ -2267,4 +2267,96 @@ describe('session_retro_publish tool', () => {
       /needs the complete "plan" JSON/u,
     )
   })
+
+  it('resumes a completed window from the saved cutoff and a pending retry from its window', async () => {
+    const root = await tempRepo()
+    const completed = firstWindow()
+    const cutoff = new Date(NOW - 9 * DAY).toISOString()
+    saveProgress(progressFile(root), {
+      version: 1,
+      lastCutoff: cutoff,
+      processed: { session: 4 },
+      quiet: {},
+      recentWindows: [
+        {
+          id: completed.id,
+          from: completed.from,
+          to: completed.to,
+          fullyObserved: true,
+          at: cutoff,
+        },
+      ],
+    })
+    const fake = new FakeGitHub()
+    const tool = buildPublishTool({
+      resolveRoot: () => root,
+      command: fake.command,
+      now: () => NOW,
+    })
+    const resumed = (await tool.execute({ action: 'preflight' }, {} as never)) as {
+      window: { from: string | null; to: string }
+      pending: boolean
+    }
+    expect(resumed.pending).toBe(false)
+    expect(resumed.window.from).toBe(cutoff)
+    expect(resumed.window.to).toBe(new Date(NOW - DAY).toISOString())
+
+    // A pending retry keeps the frozen window instead of moving the cutoff.
+    const pendingWindow = firstWindow()
+    saveProgress(progressFile(root), {
+      version: 1,
+      lastCutoff: cutoff,
+      pending: pendingWindow,
+      processed: { session: 4 },
+      quiet: {},
+      recentWindows: [],
+    })
+    const retried = (await tool.execute({ action: 'preflight' }, {} as never)) as {
+      window: { from: string | null; to: string }
+      pending: boolean
+    }
+    expect(retried.pending).toBe(true)
+    expect(retried.window).toEqual(pendingWindow)
+    // One publisher state only: the main checkout's progress file.
+    const directory = join(root, '.dsh', 'session-retro')
+    expect(readdirSync(directory).filter((name) => name.endsWith('.json'))).toEqual([
+      'progress.json',
+    ])
+  })
+
+  it('reads the owner sessions through the main checkout root', async () => {
+    const main = await tempRepo()
+    const automation = await mkdtemp(join(tmpdir(), 'session-retro-automation-'))
+    cleanups.push(async () => {
+      await rm(automation, { recursive: true, force: true })
+    })
+    const start = NOW - 3 * DAY
+    const query = completedSessionsQuery(main, [
+      {
+        id: 'owner-session',
+        events: [
+          ownerText('The owner asked for the review gate.', start),
+          turnEndEvent(start + HOUR),
+        ],
+      },
+    ])
+    const tool = buildEvidenceTool(() => query)
+    const exec = { agent: { session: { header: { cwd: automation } } } } as never
+    const window = firstWindow()
+    const result = (await tool.execute({ until: window.to, root: main }, exec)) as {
+      digest: string
+      processed: string
+    }
+    const digest = JSON.parse(result.digest) as {
+      sessions: { examined: number }
+      ownerFeedback: Array<{ text: string }>
+    }
+    expect(digest.sessions.examined).toBe(1)
+    expect(digest.ownerFeedback.map((entry) => entry.text)).toContain(
+      'The owner asked for the review gate.',
+    )
+    // The positions and progress stay in the owner checkout, not the job's.
+    expect(existsSync(join(main, '.dsh', 'session-retro'))).toBe(true)
+    expect(existsSync(join(automation, '.dsh', 'session-retro'))).toBe(false)
+  })
 })

@@ -182,6 +182,24 @@ describe('bootstrap and sync', () => {
     expect(monitor?.prompt).toContain('backlog-monitor')
   })
 
+  it('names the main checkout only on the retro job prompt', async () => {
+    const schedule = new FakeSchedule()
+    const checkout = await tempCheckout()
+    const config = parseBacklogConfig(
+      JSON.stringify({ jobs: [{ id: 'retro', enabled: true }] }),
+      ROOT,
+    )
+    await applyBacklogTasks({ config, checkoutPath: checkout, registryRoot: ROOT, schedule })
+    const retro = schedule.creates.find((create) => create.title === backlogTaskTitle('retro'))
+    expect(retro?.prompt).toContain(`Evidence root and publisher progress: ${ROOT}.`)
+    expect(retro?.prompt).toContain('session_retro_publish')
+    for (const create of schedule.creates) {
+      if (create.title !== backlogTaskTitle('retro')) {
+        expect(create.prompt).not.toContain('Evidence root and publisher progress')
+      }
+    }
+  })
+
   it('removes the monitor task on a re-bootstrap, then leaves it removed on sync', async () => {
     const schedule = new FakeSchedule()
     const checkout = await tempCheckout()

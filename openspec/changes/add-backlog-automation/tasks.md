@@ -45,17 +45,17 @@
 
 ## 3. Proposal job and change pull request — `packages/plugin-backlog/src/host/proposal.ts`, `assets/backlog/`
 
-- [ ] 3.1 Implement approved-label selection with the live-proposal exclusion, the active-change `Fixes #<n>`
+- [x] 3.1 Implement approved-label selection with the live-proposal exclusion, the active-change `Fixes #<n>`
       exclusion, the archived-unreleased exclusion, and the per-run cap; verify fixture tests skip an
       unapproved issue, a live proposal, an active change, an archived unreleased change, and an issue beyond
       the cap.
-- [ ] 3.2 Implement change artifact creation on `automation/change/<name>` in the automation checkout, with
+- [x] 3.2 Implement change artifact creation on `automation/change/<name>` in the automation checkout, with
       one `Fixes #<n>` line per issue, `.openspec.yaml` with its created date, `openspec validate <name>
       --strict`, and the whole-spec review `PASS` gate; verify a failing review opens no pull request.
-- [ ] 3.3 Open the app-authored proposal pull request with the `automation` label, the `Refs #<n>` body, and
+- [x] 3.3 Open the app-authored proposal pull request with the `automation` label, the `Refs #<n>` body, and
       the plan-only content; verify the argument shape against a stubbed `gh` and that no `Fixes` keyword
       reaches the body.
-- [ ] 3.4 Write the proposal skill and the registry entry; verify the skill names the approved-only selection,
+- [x] 3.4 Write the proposal skill and the registry entry; verify the skill names the approved-only selection,
       the one-PR-per-change rule, and that the owner approves with a standard GitHub review.
 
 ## 4. Approval receipt and monitor — `packages/plugin-workflows/src/host/`, `packages/plugin-backlog/src/host/monitor.ts`
@@ -88,29 +88,29 @@
 
 ## 5. Retrospective publisher and migration — `packages/plugin-session-retro/`, `scripts/session-retro.ts`, `packages/plugin-backlog/assets/`
 
-- [ ] 5.1 Move the checked publisher into `packages/plugin-session-retro` (a Host tool or bundled script),
+- [x] 5.1 Move the checked publisher into `packages/plugin-session-retro` (a Host tool or bundled script),
       invoke it from the bundle, remove the dependency on the repository-local `scripts/session-retro.ts`, and
       verify a fresh checkout runs the preflight without a copied script.
-- [ ] 5.2 Implement the retro job with the main-checkout evidence root and the main checkout's
+- [x] 5.2 Implement the retro job with the main-checkout evidence root and the main checkout's
       `.dsh/session-retro` publisher progress; verify a completed owner session is in the digest and the saved
       cutoff, positions, and pending window survive.
-- [ ] 5.3 Implement the migration: the old weekly task is disabled, a completed window and a pending retry
+- [x] 5.3 Implement the migration: the old weekly task is disabled, a completed window and a pending retry
       both resume without reopening the history; verify both cases and no second publisher state.
 - [ ] 5.4 Update `docs/plugins.md` for the configured cadence, the bundled publisher, the progress location,
       and the activation row; verify `pnpm exec biome check` on the edited page.
 
 ## 6. Exploratory discovery — `packages/plugin-backlog/src/host/exploratory.ts`, `assets/backlog/`
 
-- [ ] 6.1 Implement the read-only exploratory run (bounded focus, evidence, P0-P3 severity, timebox) and
+- [x] 6.1 Implement the read-only exploratory run (bounded focus, evidence, P0-P3 severity, timebox) and
       verify it writes no working-tree file and no change.
-- [ ] 6.2 File the findings through the publisher with `exploratory testing` and `priority:` labels; verify a
+- [x] 6.2 File the findings through the publisher with `exploratory testing` and `priority:` labels; verify a
       fixture run creates one issue per finding within the cap and none beyond it.
 
 ## 7. Refactoring discovery — `packages/plugin-backlog/src/host/refactoring.ts`, `assets/backlog/`
 
-- [ ] 7.1 Implement the read-only audit (ranked register, evidence, risk, proposed class) and verify it makes
+- [x] 7.1 Implement the read-only audit (ranked register, evidence, risk, proposed class) and verify it makes
       no production edit and opens no change.
-- [ ] 7.2 File the ranked candidates through the publisher with the `refactoring` label; verify the fixture
+- [x] 7.2 File the ranked candidates through the publisher with the `refactoring` label; verify the fixture
       run creates the capped issues and reports the rest privately.
 
 ## 8. Implementation job — `packages/plugin-backlog/src/host/implementation.ts`, `assets/backlog/`

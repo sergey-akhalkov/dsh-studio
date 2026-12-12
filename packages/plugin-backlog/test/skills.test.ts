@@ -1,0 +1,81 @@
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { describe, expect, it } from 'vitest'
+
+const packageDir = fileURLToPath(new URL('..', import.meta.url))
+
+function skill(name: string): string {
+  return readFileSync(join(packageDir, 'assets', name, 'SKILL.md'), 'utf8')
+}
+
+/** Prose is wrapped for readability; phrases are matched with whitespace collapsed. */
+function prose(text: string): string {
+  return text.split(/\s+/u).filter(Boolean).join(' ')
+}
+
+describe('backlog job skills', () => {
+  it('proposal: approved-only selection, one plan PR per change, owner review approval', () => {
+    const text = prose(skill('backlog-proposal'))
+    expect(text).toContain('approved for work')
+    expect(text).toContain('Only an open issue with the approval label can enter `candidates`')
+    expect(text).toContain('never set the approval label')
+    expect(text).toContain(
+      'turns one of them into a plan-only OpenSpec change on an app-authored pull request',
+    )
+    expect(text).toContain('One pull request per change.')
+    expect(text).toContain('The owner approves with a standard GitHub APPROVED review')
+    expect(text).toContain('definitionId: "spec-review"')
+    expect(text).toContain('Only a current whole-spec `PASS` lets the pull request open')
+    expect(text).toContain('exactly one standalone `Fixes #<n>` line per issue')
+    expect(text).toContain('It refuses a body containing `Fixes`')
+    expect(text).toContain('backlog_proposal')
+    expect(text).toContain('backlog_lock')
+  })
+
+  it('exploratory: read-only, bounded, P0-P3, timebox, evidence, publisher labels and cap', () => {
+    const text = prose(skill('backlog-exploratory'))
+    expect(text).toContain('read-only')
+    expect(text).toContain('never edits the working tree')
+    expect(text).toContain('never creates an OpenSpec change')
+    expect(text).toContain('Pick one focus.')
+    expect(text).toContain('Timebox.')
+    expect(text).toContain('**P0**')
+    expect(text).toContain('**P3**')
+    expect(text).toContain('Reproduce before filing.')
+    expect(text).toContain('backlog_publish(job: "exploratory"')
+    expect(text).toContain('labels: ["priority:<n>"]')
+    expect(text).toContain('keeps the per-job cap')
+    expect(text).toContain('remaining findings in the private run report')
+    expect(text).toContain("Never add the owner's approval label.")
+  })
+
+  it('refactoring: read-only ranked register with evidence, risk, class, and the publisher', () => {
+    const text = prose(skill('backlog-refactoring'))
+    expect(text).toContain('read-only')
+    expect(text).toContain('never edits a production file')
+    expect(text).toContain('never creates an OpenSpec change')
+    expect(text).toContain('Rank by evidence and return.')
+    expect(text).toContain('the evidence')
+    expect(text).toContain('the risk')
+    expect(text).toContain('proposed class')
+    expect(text).toContain('backlog_publish(job: "refactoring"')
+    expect(text).toContain('keeps the per-job cap')
+    expect(text).toContain('Findings beyond the cap go only into the private run report.')
+    expect(text).toContain("Never add the owner's approval label")
+  })
+
+  it('retro: main-checkout root, preserved progress, bundled publisher, migration', () => {
+    const text = prose(skill('backlog-retro'))
+    expect(text).toContain('the owner main checkout')
+    expect(text).toContain('Pass the evidence root the task prompt names as `root`')
+    expect(text).toContain('session_retro_publish(action: "preflight", root: <main checkout>)')
+    expect(text).toContain('session_retro_evidence(root: <main checkout>')
+    expect(text).toContain('The backlog state stays in the automation checkout')
+    expect(text).toContain('do not create a second publisher state')
+    expect(text).toContain('a completed window resumes at the saved cutoff')
+    expect(text).toContain('a pending retry reuses the pending window')
+    expect(text).toContain('Never call `gh issue create`')
+    expect(text).toContain('creates no OpenSpec change')
+  })
+})

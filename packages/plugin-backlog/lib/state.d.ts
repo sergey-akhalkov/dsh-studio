@@ -49,6 +49,8 @@ export interface LockRecord {
 }
 /** The one checkout lock file. */
 export declare function checkoutLockFile(root: string): string;
+/** The current checkout lock record, when one exists; a corrupt record reads as absent. */
+export declare function readCheckoutLock(root: string): Promise<LockRecord | undefined>;
 export interface LockRequest {
     readonly root: string;
     readonly job: string;

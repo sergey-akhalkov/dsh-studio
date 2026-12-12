@@ -119,7 +119,7 @@ describe('backlog plugin', () => {
     expect(plugin.inject).toEqual(['credentials', 'skills', 'tools'])
   })
 
-  it('registers the six Host tools without spawning or using the network', async () => {
+  it('registers the seven Host tools without spawning or using the network', async () => {
     const plugin = await loadPlugin()
     const { ctx, tools } = createContext()
     plugin.apply(ctx)
@@ -129,6 +129,7 @@ describe('backlog plugin', () => {
       'backlog_claim',
       'backlog_config',
       'backlog_lock',
+      'backlog_proposal',
       'backlog_publish',
     ])
     for (const tool of tools) {
@@ -150,7 +151,9 @@ describe('backlog plugin', () => {
     expect(providers).toHaveLength(1)
     const provider = providers[0]
     expect(provider?.name).toBe('dsh-studio-backlog')
-    const candidate = (await provider?.list())?.[0]
+    const candidates = (await provider?.list()) ?? []
+    expect(candidates).toHaveLength(5)
+    const candidate = candidates[0]
     expect(candidate).toMatchObject({
       name: 'backlog',
       provider: 'dsh-studio-backlog',
@@ -159,6 +162,30 @@ describe('backlog plugin', () => {
       resourceBase: { kind: 'directory' },
     })
     expect(candidate?.resourceBase?.path.replaceAll('\\', '/')).toMatch(/assets\/backlog$/)
+  })
+
+  it('ships each job skill with its own asset directory and frontmatter text', async () => {
+    const plugin = await loadPlugin()
+    const { ctx, providers } = createContext()
+    plugin.apply(ctx)
+    const candidates = (await providers[0]?.list()) ?? []
+    expect(candidates.map((entry) => entry.name)).toEqual([
+      'backlog',
+      'backlog-proposal',
+      'backlog-exploratory',
+      'backlog-refactoring',
+      'backlog-retro',
+    ])
+    for (const candidate of candidates) {
+      const asset = readFileSync(join(packageDir, 'assets', candidate.name, 'SKILL.md'), 'utf8')
+      expect(collapse(candidate.description)).toBe(collapse(frontmatterDescription(asset)))
+      expect(candidate.resourceBase?.path.replaceAll('\\', '/')).toMatch(
+        new RegExp(`assets/${candidate.name}$`, 'u'),
+      )
+      expect(String(candidate.locator).replaceAll('\\', '/')).toMatch(
+        new RegExp(`assets/${candidate.name}/SKILL\\.md$`, 'u'),
+      )
+    }
   })
 
   it('keeps the catalog description identical to the asset frontmatter', async () => {

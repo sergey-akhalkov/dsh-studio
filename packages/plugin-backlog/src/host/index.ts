@@ -13,6 +13,7 @@ import {
   mintInstallationToken,
   readPrivateKey,
 } from './github.js'
+import { buildProposalTool, type ReviewStatusApi } from './proposal.js'
 import { buildPublishTool } from './publisher.js'
 import type { ScheduleApi } from './schedule.js'
 import {
@@ -35,9 +36,6 @@ export const name = '@dsh-studio/plugin-backlog'
 /** Services the registrations depend on. */
 export const inject = ['credentials', 'skills', 'tools']
 
-/** Skill name advertised in the catalog and loaded on demand. */
-const SKILL_NAME = 'backlog'
-
 /** Skill provider name unique inside the global skill layer. */
 const PROVIDER_NAME = 'dsh-studio-backlog'
 
@@ -47,12 +45,48 @@ const PROVIDER_NAME = 'dsh-studio-backlog'
  */
 const BUNDLED_SKILL_RANK = 600
 
-/** Catalog text; a test keeps it identical to the asset's frontmatter. */
-const SKILL_DESCRIPTION =
-  'Backlog automation: run the configured nightly jobs through one machine-local registry and the GitHub App identity. Use for the backlog bootstrap, sync, preflight, dedicated checkout, claims, checkout lock, owner board, and issue publication; the jobs themselves are separate skills.'
+/** One shipped skill: its asset directory and the catalog text of its frontmatter. */
+interface SkillAsset {
+  readonly name: string
+  readonly description: string
+  readonly directory: string
+}
 
-const assetsDirectory = fileURLToPath(new URL('../assets/backlog', import.meta.url))
-const skillFile = join(assetsDirectory, 'SKILL.md')
+/** Catalog text; a test keeps each one identical to its asset's frontmatter. */
+const SKILLS: readonly SkillAsset[] = [
+  {
+    name: 'backlog',
+    directory: 'backlog',
+    description:
+      'Backlog automation: run the configured nightly jobs through one machine-local registry and the GitHub App identity. Use for the backlog bootstrap, sync, preflight, dedicated checkout, claims, checkout lock, owner board, and issue publication; the jobs themselves are separate skills.',
+  },
+  {
+    name: 'backlog-proposal',
+    directory: 'backlog-proposal',
+    description:
+      'Backlog proposal job: turn owner-approved issues into one plan-only OpenSpec change pull request per change. Use for the approved-only selection, the proposal branch and plan date, the strict validation and whole-spec PASS gate, and the app-authored Refs-only pull request the owner approves with a standard GitHub review.',
+  },
+  {
+    name: 'backlog-exploratory',
+    directory: 'backlog-exploratory',
+    description:
+      'Backlog exploratory discovery job: run one bounded, read-only exploration and file at most the configured number of app-authored bug issues with the exploratory testing and priority labels. Use for the read-only focus, the P0-P3 severity, the evidence, the timebox, and the publication through backlog_publish; it writes no code and opens no change.',
+  },
+  {
+    name: 'backlog-refactoring',
+    directory: 'backlog-refactoring',
+    description:
+      'Backlog refactoring discovery job: run one bounded, read-only audit, rank candidate paths with evidence, risk, and the proposed class, and file at most the configured number of app-authored refactoring issues. Use for the read-only register and its publication through backlog_publish; it makes no production edit and opens no change.',
+  },
+  {
+    name: 'backlog-retro',
+    directory: 'backlog-retro',
+    description:
+      'Backlog retrospective job: run the existing session-retro method on the configured cadence from the owner main checkout. Use for the main-checkout evidence root, the preserved .dsh/session-retro publisher progress, the bundled session_retro_publish tool, and the migration from the old weekly task; it creates no change.',
+  },
+]
+
+const skillsRoot = fileURLToPath(new URL('../assets', import.meta.url))
 
 const invocation = { modelInvocable: true, userInvocable: true }
 
@@ -66,27 +100,35 @@ function skillAdapterNote(): string {
   ].join('\n')
 }
 
-/** Build the provider that lists one candidate and reads its body on demand. */
+/** Build the provider that lists every shipped skill and reads each body on demand. */
 function createSkillProvider(note: string): SkillProvider {
-  const candidate: SkillCandidate = {
-    name: SKILL_NAME,
-    description: SKILL_DESCRIPTION,
-    invocation,
-    provider: PROVIDER_NAME,
-    source: 'bundled',
-    resourceBase: { kind: 'directory', path: assetsDirectory.replaceAll('\\', '/') },
-    rank: BUNDLED_SKILL_RANK,
-    locator: skillFile,
-  }
+  const candidates = SKILLS.map((skill): SkillCandidate => {
+    const directory = join(skillsRoot, skill.directory)
+    return {
+      name: skill.name,
+      description: skill.description,
+      invocation,
+      provider: PROVIDER_NAME,
+      source: 'bundled',
+      resourceBase: { kind: 'directory', path: directory.replaceAll('\\', '/') },
+      rank: BUNDLED_SKILL_RANK,
+      locator: join(directory, 'SKILL.md'),
+    }
+  })
   return {
     name: PROVIDER_NAME,
-    list: () => Promise.resolve([candidate]),
+    list: () => Promise.resolve(candidates),
     async get(loaded, options) {
-      if (loaded.name !== SKILL_NAME) return undefined
-      const body = await readFile(skillFile, { encoding: 'utf8', signal: options.signal })
+      const index = candidates.findIndex((candidate) => candidate.name === loaded.name)
+      const candidate = candidates[index]
+      const skill = SKILLS[index]
+      if (candidate === undefined || skill === undefined || typeof candidate.locator !== 'string') {
+        return undefined
+      }
+      const body = await readFile(candidate.locator, { encoding: 'utf8', signal: options.signal })
       return {
-        name: SKILL_NAME,
-        description: SKILL_DESCRIPTION,
+        name: skill.name,
+        description: skill.description,
         invocation,
         provider: PROVIDER_NAME,
         source: 'bundled',
@@ -150,6 +192,21 @@ export function apply(ctx: Context): void {
       readConfig,
     }),
     buildPublishTool({ resolveRoot: workspaceOf, gh: defaultCommandRunner, token }),
+    buildProposalTool({
+      resolveRoot: workspaceOf,
+      gh: defaultCommandRunner,
+      git: defaultCommandRunner,
+      openspec: defaultCommandRunner,
+      token,
+      reviews: () => {
+        try {
+          return ctx.get('workflowsReviewStatus') as ReviewStatusApi | undefined
+        } catch {
+          return undefined
+        }
+      },
+      readConfig,
+    }),
   ]
   for (const tool of tools) ctx.tools.register(tool)
 }
