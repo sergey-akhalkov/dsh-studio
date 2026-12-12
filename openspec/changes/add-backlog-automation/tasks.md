@@ -36,11 +36,11 @@
 
 ## 2. Issue publisher — `packages/plugin-backlog/src/host/publisher.ts`
 
-- [ ] 2.1 Implement create/update with the configured labels, the hidden marker, and the stable fingerprint,
+- [x] 2.1 Implement create/update with the configured labels, the hidden marker, and the stable fingerprint,
       authored by the app; verify a `gh` stub records one create for a new finding and one comment for a repeat.
-- [ ] 2.2 Implement the closed-recurrence reopen, the per-job cap, and the read-back; verify the stub sees a
+- [x] 2.2 Implement the closed-recurrence reopen, the per-job cap, and the read-back; verify the stub sees a
       reopened issue, no duplicate create, and no second comment on a replay.
-- [ ] 2.3 Implement the public-content sanitizer (secrets, machine paths, session quotes and identifiers) and
+- [x] 2.3 Implement the public-content sanitizer (secrets, machine paths, session quotes and identifiers) and
       verify a rejected draft sends no create or comment and names the failed rule privately.
 
 ## 3. Proposal job and change pull request — `packages/plugin-backlog/src/host/proposal.ts`, `assets/backlog/`
