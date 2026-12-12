@@ -175,6 +175,43 @@ describe('backlog lock tool', () => {
     expect(after).toMatchObject({ acquired: true })
     await tool.execute({ action: 'release', job: 'implementation', runId: 'run-2' }, exec)
   })
+
+  it('releases a cancelled acquisition and lets the next job recover the lock', async () => {
+    const root = await tempRoot()
+    const branch = 'automation/change/A'
+    const controller = new AbortController()
+    const tool = buildLockTool({
+      ...seams(root, branch),
+      git: {
+        run: () => {
+          // The signal is cancelled after the lock was written and before the
+          // tool returns its acquire result.
+          controller.abort()
+          return Promise.resolve({ exitCode: 0, stdout: `${branch}\n`, stderr: '' })
+        },
+      },
+    })
+    await expect(
+      tool.execute(
+        {
+          action: 'acquire',
+          job: 'proposal',
+          runId: 'run-cancelled',
+          ttlSeconds: 1,
+          waitSeconds: 0,
+        },
+        { signal: controller.signal } as unknown as ToolRunContext,
+      ),
+    ).rejects.toThrow()
+    // No heartbeat renews the abandoned lock: the next job recovers it.
+    await new Promise((resolve) => setTimeout(resolve, 1_150))
+    const monitor = (await tool.execute(
+      { action: 'acquire', job: 'monitor', runId: 'run-monitor', ttlSeconds: 1, waitSeconds: 0 },
+      exec,
+    )) as Record<string, unknown>
+    expect(monitor).toMatchObject({ acquired: true, branch })
+    await tool.execute({ action: 'release', job: 'monitor', runId: 'run-monitor' }, exec)
+  })
 })
 
 const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 })
@@ -572,15 +609,25 @@ describe('backlog claim tool', () => {
     body?: unknown
   }
 
+  interface ClaimWriterOptions {
+    /** Force a Create Reference status, or a lost response that throws. */
+    readonly createFailure?: (ref: string) => number | 'throw' | undefined
+    /** Force a Delete Reference status; a failing one leaves the ref in place. */
+    readonly deleteFailure?: (ref: string) => number | undefined
+  }
+
   /** A claim-capable harness: a mintable token, a fake ref store, and a clock. */
-  function claimWriter(root: string): {
+  function claimWriter(
+    root: string,
+    options: ClaimWriterOptions = {},
+  ): {
     seams: HostSeams
     calls: ClaimCall[]
     clock: { now: number }
   } {
     const calls: ClaimCall[] = []
     const clock = { now: 1_000 }
-    let refSha: string | undefined
+    const refs = new Map<string, string>()
     const api: GithubApi = {
       request<T>(request: {
         readonly method: 'GET' | 'POST' | 'PATCH' | 'DELETE'
@@ -610,31 +657,32 @@ describe('backlog claim tool', () => {
         }
         if (request.method === 'POST' && request.path === '/repos/owner/name/git/refs') {
           const body = request.body as { ref?: unknown; sha?: unknown } | undefined
-          if (refSha !== undefined || typeof body?.sha !== 'string') {
+          const ref = typeof body?.ref === 'string' ? body.ref : ''
+          const sha = typeof body?.sha === 'string' ? body.sha : ''
+          if (ref === '' || sha === '') {
             return Promise.resolve({ status: 422, data: {} as T })
           }
-          refSha = body.sha
-          return Promise.resolve({
-            status: 201,
-            data: { ref: body.ref, object: { sha: body.sha } } as T,
-          })
+          const failure = options.createFailure?.(ref)
+          if (failure === 'throw') return Promise.reject(new Error('connection reset by peer'))
+          if (failure !== undefined) return Promise.resolve({ status: failure, data: {} as T })
+          if (refs.has(ref)) return Promise.resolve({ status: 422, data: {} as T })
+          refs.set(ref, sha)
+          return Promise.resolve({ status: 201, data: { ref, object: { sha } } as T })
         }
         if (request.method === 'GET' && request.path.startsWith('/repos/owner/name/git/ref/')) {
+          const ref = request.path.replace('/repos/owner/name/git/ref/', 'refs/')
+          const sha = refs.get(ref)
           return Promise.resolve(
-            refSha === undefined
+            sha === undefined
               ? { status: 404, data: {} as T }
-              : {
-                  status: 200,
-                  data: {
-                    ref: request.path.replace('/repos/owner/name/git/ref/', 'refs/'),
-                    object: { sha: refSha },
-                  } as T,
-                },
+              : { status: 200, data: { ref, object: { sha } } as T },
           )
         }
         if (request.method === 'DELETE') {
-          const existed = refSha !== undefined
-          refSha = undefined
+          const ref = request.path.replace('/repos/owner/name/git/', '')
+          const failure = options.deleteFailure?.(ref)
+          if (failure !== undefined) return Promise.resolve({ status: failure, data: {} as T })
+          const existed = refs.delete(ref)
           return Promise.resolve({ status: existed ? 204 : 404, data: {} as T })
         }
         return Promise.resolve({ status: 500, data: {} as T })
@@ -827,5 +875,162 @@ describe('backlog claim tool', () => {
     expect(result).toMatchObject({ action: 'release', released: false, reason: 'not-owner' })
     expect(harness.calls.filter((call) => call.method === 'DELETE')).toHaveLength(0)
     expect(await readClaimRecord(root, 'one')).toMatchObject({ runId: 'run-b' })
+  })
+
+  it('keeps the run lease until its last claim is released', async () => {
+    const root = await tempRoot()
+    await config(root, {
+      repository: 'owner/name',
+      app: { appId: '12345', installationId: '67890' },
+    })
+    const harness = claimWriter(root)
+    const tool = buildClaimTool(harness.seams)
+    const create = (change: string, sha: string) =>
+      tool.execute({ action: 'create', change, sha, runId: 'run-a' }, exec)
+    expect(await create('alpha', 'a'.repeat(40))).toMatchObject({ created: true })
+    expect(await create('gamma', 'c'.repeat(40))).toMatchObject({ created: true })
+    expect(
+      (await tool.execute({ action: 'release', change: 'alpha', runId: 'run-a' }, exec)) as Record<
+        string,
+        unknown
+      >,
+    ).toMatchObject({ released: true })
+    // Gamma is still active for run-a, so its lease must survive the release.
+    expect(await readLease(root, 'implementation', harness.clock.now)).toMatchObject({
+      active: true,
+      lease: { runId: 'run-a' },
+    })
+    const beta = (await tool.execute(
+      { action: 'create', change: 'beta', sha: 'b'.repeat(40), runId: 'run-b' },
+      exec,
+    )) as Record<string, unknown>
+    expect(beta).toMatchObject({ ok: false, reason: 'lease' })
+    expect(String(beta.remedy)).toMatch(/run "run-a"/u)
+    expect(
+      (await tool.execute({ action: 'release', change: 'gamma', runId: 'run-a' }, exec)) as Record<
+        string,
+        unknown
+      >,
+    ).toMatchObject({ released: true })
+    expect(await readLease(root, 'implementation', harness.clock.now)).toBeUndefined()
+  })
+
+  it('keeps the lease when the release DELETE fails and the claim stays active', async () => {
+    const root = await tempRoot()
+    await config(root, {
+      repository: 'owner/name',
+      app: { appId: '12345', installationId: '67890' },
+    })
+    const failure: { delete?: number } = { delete: 503 }
+    const harness = claimWriter(root, { deleteFailure: () => failure.delete })
+    const tool = buildClaimTool(harness.seams)
+    expect(
+      await tool.execute(
+        { action: 'create', change: 'alpha', sha: 'a'.repeat(40), runId: 'run-a' },
+        exec,
+      ),
+    ).toMatchObject({ created: true })
+    await expect(
+      tool.execute({ action: 'release', change: 'alpha', runId: 'run-a' }, exec),
+    ).rejects.toThrow(/could not be deleted \(HTTP 503\)/u)
+    expect(await readLease(root, 'implementation', harness.clock.now)).toMatchObject({
+      active: true,
+      lease: { runId: 'run-a' },
+    })
+    expect(await readClaimRecord(root, 'alpha')).toMatchObject({ runId: 'run-a' })
+    // The retry can still release the claim and ends the lease with it.
+    failure.delete = undefined
+    expect(
+      (await tool.execute({ action: 'release', change: 'alpha', runId: 'run-a' }, exec)) as Record<
+        string,
+        unknown
+      >,
+    ).toMatchObject({ released: true })
+    expect(await readClaimRecord(root, 'alpha')).toBeUndefined()
+    expect(await readLease(root, 'implementation', harness.clock.now)).toBeUndefined()
+  })
+
+  it('releases the lease when the first create is refused and leaves no claim', async () => {
+    const root = await tempRoot()
+    await config(root, {
+      repository: 'owner/name',
+      app: { appId: '12345', installationId: '67890' },
+    })
+    const failure: { create?: number } = { create: 422 }
+    const harness = claimWriter(root, { createFailure: () => failure.create })
+    const tool = buildClaimTool(harness.seams)
+    const refused = (await tool.execute(
+      { action: 'create', change: 'alpha', sha: 'a'.repeat(40), runId: 'run-a' },
+      exec,
+    )) as Record<string, unknown>
+    expect(refused).toMatchObject({ created: false, reason: 'ref-exists', status: 422 })
+    expect(await readClaimRecord(root, 'alpha')).toBeUndefined()
+    expect(await readLease(root, 'implementation', harness.clock.now)).toBeUndefined()
+    // The next run is not refused for another change by a phantom lease.
+    failure.create = undefined
+    expect(
+      await tool.execute(
+        { action: 'create', change: 'beta', sha: 'b'.repeat(40), runId: 'run-b' },
+        exec,
+      ),
+    ).toMatchObject({ created: true })
+  })
+
+  it('releases the lease when the app secret is missing before the create', async () => {
+    const root = await tempRoot()
+    await config(root, {
+      repository: 'owner/name',
+      app: { appId: '12345', installationId: '67890' },
+    })
+    const harness = claimHarness(root)
+    const tool = buildClaimTool(harness.seams)
+    await expect(
+      tool.execute(
+        { action: 'create', change: 'alpha', sha: 'a'.repeat(40), runId: 'run-a' },
+        exec,
+      ),
+    ).rejects.toThrow(/private key secret "dsh-studio-backlog\/github-app" is missing/u)
+    expect(await readClaimRecord(root, 'alpha')).toBeUndefined()
+    expect(await readLease(root, 'implementation', 1_000)).toBeUndefined()
+  })
+
+  it('keeps the lease when a create response is lost and its record stays unresolved', async () => {
+    const root = await tempRoot()
+    await config(root, {
+      repository: 'owner/name',
+      app: { appId: '12345', installationId: '67890' },
+    })
+    const failure: { create?: 'throw' } = { create: 'throw' }
+    const harness = claimWriter(root, {
+      createFailure: () => (failure.create === undefined ? undefined : 'throw'),
+    })
+    const tool = buildClaimTool(harness.seams)
+    await expect(
+      tool.execute(
+        { action: 'create', change: 'gamma', sha: 'c'.repeat(40), runId: 'run-a' },
+        exec,
+      ),
+    ).rejects.toThrow(/connection reset/u)
+    expect(await readClaimRecord(root, 'gamma')).toMatchObject({ runId: 'run-a' })
+    expect((await readClaimRecord(root, 'gamma'))?.refSha).toBeUndefined()
+    expect(await readLease(root, 'implementation', harness.clock.now)).toMatchObject({
+      active: true,
+      lease: { runId: 'run-a' },
+    })
+    // The retried create resolves the same ref and keeps the record and lease.
+    failure.create = undefined
+    expect(
+      await tool.execute(
+        { action: 'create', change: 'gamma', sha: 'c'.repeat(40), runId: 'run-a' },
+        exec,
+      ),
+    ).toMatchObject({ created: true, claim: { runId: 'run-a' } })
+    expect(
+      (await tool.execute({ action: 'release', change: 'gamma', runId: 'run-a' }, exec)) as Record<
+        string,
+        unknown
+      >,
+    ).toMatchObject({ released: true })
+    expect(await readLease(root, 'implementation', harness.clock.now)).toBeUndefined()
   })
 })

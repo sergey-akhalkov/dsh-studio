@@ -58,5 +58,10 @@ export declare function releaseClaim(input: ClaimReleaseInput): Promise<{
     readonly released: boolean;
     readonly reason?: 'absent' | 'not-owner';
 }>;
+/**
+ * Whether the run still owns an active or unresolved claim in this checkout.
+ * The implementation lease ends with its last claim, not with any single write.
+ */
+export declare function holdsOpenClaim(root: string, runId: string, now?: number): Promise<boolean>;
 /** The live, created claim of one change, if any. */
 export declare function activeClaim(root: string, change: string, now?: number): Promise<ClaimRecord | undefined>;

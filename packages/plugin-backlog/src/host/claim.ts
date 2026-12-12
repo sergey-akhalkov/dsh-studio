@@ -1,5 +1,11 @@
 import type { GithubApi } from './github.js'
-import { type ClaimRecord, clearClaimRecord, readClaimRecord, writeClaimRecord } from './state.js'
+import {
+  type ClaimRecord,
+  clearClaimRecord,
+  listClaimRecords,
+  readClaimRecord,
+  writeClaimRecord,
+} from './state.js'
 
 /**
  * The cross-run implementation claim. The full ref
@@ -263,6 +269,21 @@ export async function releaseClaim(
   }
   await clearClaimRecord(input.root, input.change)
   return { released: true }
+}
+
+/**
+ * Whether the run still owns an active or unresolved claim in this checkout.
+ * The implementation lease ends with its last claim, not with any single write.
+ */
+export async function holdsOpenClaim(
+  root: string,
+  runId: string,
+  now: number = Date.now(),
+): Promise<boolean> {
+  const records = await listClaimRecords(root)
+  return records.some(
+    (record) => record.runId === runId && (record.refSha === undefined || record.expiresAt > now),
+  )
 }
 
 /** The live, created claim of one change, if any. */

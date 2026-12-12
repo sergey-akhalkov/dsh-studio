@@ -1,4 +1,4 @@
-import { clearClaimRecord, readClaimRecord, writeClaimRecord } from './state.js';
+import { clearClaimRecord, listClaimRecords, readClaimRecord, writeClaimRecord, } from './state.js';
 /**
  * The cross-run implementation claim. The full ref
  * `refs/heads/automation/claim/<change>` is created through the GitHub Create
@@ -194,6 +194,14 @@ export async function releaseClaim(input) {
     }
     await clearClaimRecord(input.root, input.change);
     return { released: true };
+}
+/**
+ * Whether the run still owns an active or unresolved claim in this checkout.
+ * The implementation lease ends with its last claim, not with any single write.
+ */
+export async function holdsOpenClaim(root, runId, now = Date.now()) {
+    const records = await listClaimRecords(root);
+    return records.some((record) => record.runId === runId && (record.refSha === undefined || record.expiresAt > now));
 }
 /** The live, created claim of one change, if any. */
 export async function activeClaim(root, change, now = Date.now()) {
