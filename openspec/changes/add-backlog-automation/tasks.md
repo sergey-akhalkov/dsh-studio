@@ -60,30 +60,30 @@
 
 ## 4. Approval receipt and monitor — `packages/plugin-workflows/src/host/`, `packages/plugin-backlog/src/host/monitor.ts`
 
-- [ ] 4.1 Implement the Host automation receipt action: require the owner's APPROVED review whose commit id
+- [x] 4.1 Implement the Host automation receipt action: require the owner's APPROVED review whose commit id
       equals the presented head, the plan digest computed from that approved commit tree, `openspec validate
       <name> --strict`, a current whole-spec `PASS`, and green checks, then sign the receipt for that digest
       (no prior receipt is required); verify the app's own and foreign reviews write nothing and the local-PASS
       case with a different approved tree signs nothing.
-- [ ] 4.2 Add the read-only receipt verification to `plugin-workflows`: check the signature, workspace, change
+- [x] 4.2 Add the read-only receipt verification to `plugin-workflows`: check the signature, workspace, change
       name, and digest without writing; verify a bad signature with a matching digest authorizes nothing and
       writes nothing.
-- [ ] 4.3 Implement the archive-gate digest comparison in `plugin-workflows`: a receipt whose signed digest
+- [x] 4.3 Implement the archive-gate digest comparison in `plugin-workflows`: a receipt whose signed digest
       differs from the current `PASS` digest is refused; verify the pair A/A allows the archive and A/B refuses
       it with the same task and integration evidence.
-- [ ] 4.4 Implement the monitor's proposal path (the owner's review, the receipt, the merge) and
+- [x] 4.4 Implement the monitor's proposal path (the owner's review, the receipt, the merge) and
       implementation path (the owner's H1 review as the archive permission, the integration review, the archive
       through the standard shell command, the H2 archive-commit approval, the check wait, the merge, the
       unarchive on a late remark); verify the archive commit waits for its own approval and an unknown branch
       prefix merges nothing.
-- [ ] 4.5 Implement the re-presentation path for an active change whose receipt is stale: present plan B's
+- [x] 4.5 Implement the re-presentation path for an active change whose receipt is stale: present plan B's
       implementation head, take the owner's APPROVED review, sign the B receipt, and resume the archive; verify
       the transition from the A/B refusal through the B approval to the archive.
-- [ ] 4.6 Implement the review filter (the app's own and foreign reviews, the changes-requested review as a
+- [x] 4.6 Implement the review filter (the app's own and foreign reviews, the changes-requested review as a
       remark, an approval before the presentation), the remark update under the checkout lock, the conflict
       resolution by a base merge with a normal push, and one escalation per stall or repeated failure; verify
       every ignored case and the conflict path.
-- [ ] 4.7 Verify the archive gate refusal path: with a green integration `PASS` but an open required step, the
+- [x] 4.7 Verify the archive gate refusal path: with a green integration `PASS` but an open required step, the
       branch and change directory stay unchanged and the run reports the refusal.
 
 ## 5. Retrospective publisher and migration — `packages/plugin-session-retro/`, `scripts/session-retro.ts`, `packages/plugin-backlog/assets/`
@@ -115,29 +115,29 @@
 
 ## 8. Implementation job — `packages/plugin-backlog/src/host/implementation.ts`, `assets/backlog/`
 
-- [ ] 8.1 Implement eligible-change selection from the fetched remote target branch SHA and its exact tree, with
+- [x] 8.1 Implement eligible-change selection from the fetched remote target branch SHA and its exact tree, with
       the approved digest on it, the receipt verified through the Host's read-only check, the unchecked-task
       rule, `openspec validate <name> --strict`, the open-implementation-PR exclusion, the live-claim
       exclusion, and the claim expiry; verify fixture tests skip a mismatched receipt, an unmerged proposal, an
       open implementation PR, a local branch behind the remote, and a claimed change.
-- [ ] 8.2 Implement the batch composition (change and lane caps, shared-package and shared-capability
+- [x] 8.2 Implement the batch composition (change and lane caps, shared-package and shared-capability
       exclusion, the oldest `.openspec.yaml` created date wins a capped slot) and verify two overlapping
       candidates land in different batches and the older plan wins one free slot.
-- [ ] 8.3 Implement lane dispatch (one tagged worker and one worktree per lane), the explicit `workflows
+- [x] 8.3 Implement lane dispatch (one tagged worker and one worktree per lane), the explicit `workflows
       start` per due unit, and the wait for `PASS`; verify a fake reviewer test starts one run per unit and
       stops on a `FINDINGS` record.
-- [ ] 8.4 Open one app-authored implementation pull request per change on `automation/impl/<name>` with the
+- [x] 8.4 Open one app-authored implementation pull request per change on `automation/impl/<name>` with the
       code, refreshed generated files, checked tasks, review records, the `Refs #<n>` body, no archive, and no
       version change; verify the argument shape against a stubbed `gh`.
-- [ ] 8.5 Implement the owner's H1 approval as the archive permission, the integration review, the archive-time
+- [x] 8.5 Implement the owner's H1 approval as the archive permission, the integration review, the archive-time
       digest check, the standard shell `openspec archive` path, the H2 archive-commit approval, the check wait,
       the merge, and the unarchive on a late remark; verify a re-planned branch is not archived, the archive
       commit waits for its own approval, a red check refuses the merge, and a late remark restores the change.
-- [ ] 8.6 Implement the release pull request only when a new implementation merge exists after the last
+- [x] 8.6 Implement the release pull request only when a new implementation merge exists after the last
       release and no release PR is open, authored by the app and owner-merged, with patch for
       fixes/documentation, minor for a new capability, and a major stop; verify a repeated quiet interval opens
       nothing, an open patch PR becomes minor when a capability merges, and a major change waits for the owner.
-- [ ] 8.7 Write the implementation skill and the registry entry; verify the skill names the batch, lane,
+- [x] 8.7 Write the implementation skill and the registry entry; verify the skill names the batch, lane,
       owner-review, archive, release, and unarchive boundaries and the monitor ownership.
 
 ## 9. Documentation, setup, and worktree reuse — `docs/`, `packages/setup/`
