@@ -1,0 +1,21 @@
+/**
+ * The bounded command seam for `git`, `gh`, and `openspec`. Arguments are
+ * fixed and no shell is used, so a request-derived value can never become shell
+ * syntax. Tests replace this seam instead of spawning.
+ */
+/** One completed command. A spawn failure is a non-zero exit, never a throw. */
+export interface CommandResult {
+    readonly exitCode: number;
+    readonly stdout: string;
+    readonly stderr: string;
+}
+/** Run one program with fixed arguments and no shell. */
+export interface CommandRunner {
+    run(command: string, args: readonly string[], options?: {
+        readonly cwd?: string;
+        readonly env?: NodeJS.ProcessEnv;
+        readonly signal?: AbortSignal;
+    }): Promise<CommandResult>;
+}
+/** The real runner: no shell, bounded time and output, errors reported as exit codes. */
+export declare const defaultCommandRunner: CommandRunner;

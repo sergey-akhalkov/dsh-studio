@@ -1,0 +1,5 @@
+# Generated from cordis.fragment.yml by scripts/generate.ts; do not edit.
+# Bundle layer for @dsh-studio/plugin-backlog.
+- insert:
+    - id: dsh-studio-backlog
+      name: "@dsh-studio/plugin-backlog"

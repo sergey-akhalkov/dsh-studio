@@ -1,0 +1,60 @@
+import type { GithubApi } from './github.js';
+import { type ClaimRecord } from './state.js';
+/**
+ * The cross-run implementation claim. The full ref
+ * `refs/heads/automation/claim/<change>` is created through the GitHub Create
+ * Reference API, which fails when the ref exists, so two runs cannot both own
+ * one change. The lease is recorded before the create; a crashed lease expires
+ * and the next run deletes the stale ref.
+ */
+/** The full ref prefix one change claim uses. */
+export declare const CLAIM_REF_PREFIX = "refs/heads/automation/claim/";
+/** The full claim ref of one change. */
+export declare function claimRef(change: string): string;
+export interface ClaimCreateInput {
+    readonly root: string;
+    readonly repository: string;
+    readonly change: string;
+    readonly sha: string;
+    readonly runId: string;
+    readonly ttlMs: number;
+    readonly token: string;
+    readonly api: GithubApi;
+    readonly now?: number;
+    readonly signal?: AbortSignal;
+}
+export type ClaimCreateResult = {
+    readonly created: true;
+    readonly claim: ClaimRecord;
+} | {
+    readonly created: false;
+    readonly reason: 'claimed';
+    readonly claim: ClaimRecord;
+} | {
+    readonly created: false;
+    readonly reason: 'ref-exists';
+    readonly status: number;
+};
+/**
+ * Create or take over a change claim. A live claim is refused untouched; an
+ * expired claim releases its stale ref first, then records the new run and
+ * lease before the Create Reference call.
+ */
+export declare function createClaim(input: ClaimCreateInput): Promise<ClaimCreateResult>;
+export interface ClaimReleaseInput {
+    readonly root: string;
+    readonly repository: string;
+    readonly change: string;
+    readonly token: string;
+    readonly api: GithubApi;
+    readonly runId?: string;
+    readonly now?: number;
+    readonly signal?: AbortSignal;
+}
+/** Release a claim by deleting its ref; a live claim is released only by its owner run. */
+export declare function releaseClaim(input: ClaimReleaseInput): Promise<{
+    readonly released: boolean;
+    readonly reason?: 'absent' | 'not-owner';
+}>;
+/** The live, created claim of one change, if any. */
+export declare function activeClaim(root: string, change: string, now?: number): Promise<ClaimRecord | undefined>;

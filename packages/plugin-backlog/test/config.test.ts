@@ -1,0 +1,157 @@
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+import {
+  copyRegistryToCheckout,
+  DEFAULT_JOBS,
+  DEFAULT_LABELS,
+  DEFAULT_SECRET_KEY,
+  parseBacklogConfig,
+  readBacklogConfig,
+} from '../src/host/config.ts'
+
+const cleanups: Array<() => Promise<void>> = []
+
+afterEach(async () => {
+  while (cleanups.length > 0) {
+    const cleanup = cleanups.pop()
+    if (cleanup !== undefined) await cleanup()
+  }
+})
+
+async function tempRoot(prefix: string): Promise<string> {
+  const root = await mkdtemp(join(tmpdir(), prefix))
+  cleanups.push(async () => {
+    await rm(root, { recursive: true, force: true })
+  })
+  return root
+}
+
+const ROOT = join('work', 'checkout')
+
+function config(text: string | undefined) {
+  return parseBacklogConfig(text, ROOT)
+}
+
+describe('backlog registry', () => {
+  it('resolves the proposed defaults when no file exists', () => {
+    const resolved = config(undefined)
+    expect(resolved.tracker).toBe('github')
+    expect(resolved.labels).toEqual(DEFAULT_LABELS)
+    expect(resolved.app).toEqual({
+      appId: '',
+      installationId: '',
+      privateKeySecret: DEFAULT_SECRET_KEY,
+    })
+    expect(resolved.checkoutPath).toBe(join('work', 'checkout-automation'))
+    expect(resolved.jobs.map((job) => job.id)).toEqual(DEFAULT_JOBS.map((job) => job.id))
+    expect(new Set(resolved.jobs.map((job) => job.kind))).toEqual(
+      new Set(['proposal', 'discovery', 'implementation', 'monitor']),
+    )
+    expect(resolved.jobs.filter((job) => job.kind === 'monitor')).toHaveLength(1)
+  })
+
+  it('lets a file entry override default fields and appends a new job', () => {
+    const resolved = config(
+      JSON.stringify({
+        labels: { approval: 'ready' },
+        jobs: [
+          { id: 'proposal', cap: 2, rrule: 'DTSTART:20270101T120000Z\nRRULE:FREQ=WEEKLY' },
+          {
+            id: 'docs',
+            kind: 'discovery',
+            skill: 'backlog-docs',
+            rrule: 'DTSTART:20270101T130000Z\nRRULE:FREQ=DAILY',
+            cap: 1,
+          },
+        ],
+      }),
+    )
+    const proposal = resolved.jobs.find((job) => job.id === 'proposal')
+    expect(proposal).toMatchObject({
+      kind: 'proposal',
+      enabled: true,
+      skill: 'backlog-proposal',
+      cap: 2,
+      rrule: 'DTSTART:20270101T120000Z\nRRULE:FREQ=WEEKLY',
+    })
+    expect(resolved.jobs.find((job) => job.id === 'monitor')?.enabled).toBe(true)
+    expect(resolved.jobs.find((job) => job.id === 'docs')).toMatchObject({
+      kind: 'discovery',
+      enabled: true,
+      cap: 1,
+    })
+    expect(resolved.labels.approval).toBe('ready')
+    expect(resolved.labels.exploratory).toBe(DEFAULT_LABELS.exploratory)
+  })
+
+  it('refuses an unknown kind with the key and the accepted kinds', () => {
+    expect(() => config(JSON.stringify({ jobs: [{ id: 'proposal', kind: 'cron' }] }))).toThrow(
+      /jobs\[0\]\.kind.*cron.*proposal, discovery, implementation, monitor/u,
+    )
+  })
+
+  it('accepts a disabled monitor and keeps exactly one monitor entry', () => {
+    const resolved = config(JSON.stringify({ jobs: [{ id: 'monitor', enabled: false }] }))
+    const monitors = resolved.jobs.filter((job) => job.kind === 'monitor')
+    expect(monitors).toHaveLength(1)
+    expect(monitors[0]?.enabled).toBe(false)
+  })
+
+  it('refuses an invalid value and names the merged key', () => {
+    expect(() => config(JSON.stringify({ jobs: [{ id: 'proposal', cap: 0 }] }))).toThrow(
+      /jobs\.proposal\.cap/u,
+    )
+    expect(() => config(JSON.stringify({ jobs: [{ id: 'proposal', enabled: 'yes' }] }))).toThrow(
+      /jobs\[0\]\.enabled/u,
+    )
+    expect(() => config(JSON.stringify({ jobs: [{ id: 'extra', skill: 'x', cap: 1 }] }))).toThrow(
+      /jobs\.extra\.kind/u,
+    )
+  })
+
+  it('refuses an unknown key instead of ignoring it', () => {
+    expect(() => config(JSON.stringify({ jobz: [] }))).toThrow(/unknown key "jobz"/u)
+    expect(() => config(JSON.stringify({ jobs: [{ id: 'proposal', cadence: 'daily' }] }))).toThrow(
+      /unknown key "jobs\[0\]\.cadence"/u,
+    )
+  })
+
+  it('refuses an invalid rrule and a second monitor', () => {
+    expect(() =>
+      config(JSON.stringify({ jobs: [{ id: 'proposal', rrule: 'FREQ=DAILY' }] })),
+    ).toThrow(/jobs\[0\]\.rrule/u)
+    expect(() =>
+      config(
+        JSON.stringify({
+          jobs: [
+            {
+              id: 'second-monitor',
+              kind: 'monitor',
+              skill: 'backlog-monitor',
+              rrule: 'DTSTART:20270101T000000Z\nRRULE:FREQ=HOURLY',
+              cap: 1,
+            },
+          ],
+        }),
+      ),
+    ).toThrow(/exactly one entry of kind "monitor"/u)
+  })
+
+  it('copies the machine-local registry into the automation checkout and drops a stale copy', async () => {
+    const main = await tempRoot('backlog-main-')
+    const checkout = await tempRoot('backlog-checkout-')
+    await mkdir(join(main, '.dsh'), { recursive: true })
+    await writeFile(
+      join(main, '.dsh', 'backlog.json'),
+      JSON.stringify({ labels: { approval: 'ready' } }),
+      'utf8',
+    )
+    expect(await copyRegistryToCheckout(main, checkout)).toBe(true)
+    expect(readBacklogConfig(checkout).labels.approval).toBe('ready')
+    await rm(join(main, '.dsh', 'backlog.json'))
+    expect(await copyRegistryToCheckout(main, checkout)).toBe(false)
+    expect(readBacklogConfig(checkout).labels.approval).toBe(DEFAULT_LABELS.approval)
+  })
+})

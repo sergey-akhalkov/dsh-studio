@@ -245,6 +245,12 @@
 # values.
 - id: dsh-studio-telegram
   disabled: true
+# Backlog automation is opt-in and owns scheduled writes: the row mounts
+# disabled so no skill, tool, or task exists until the owner installs the
+# GitHub App, writes the machine-local `.dsh/backlog.json`, and runs the
+# bootstrap. The setup creates no schedule.
+- id: dsh-studio-backlog
+  disabled: true
 # Session retrospective is opt-in: the row mounts disabled, so neither the
 # `session-retro` skill nor its evidence tool is listed until the owner enables
 # the row. Enabling it starts no scan, timer, or GitHub call; the first

@@ -1,0 +1,198 @@
+import { createSign } from 'node:crypto'
+
+/**
+ * The GitHub App boundary. Every automation read and write goes through an
+ * installation token minted for the current call; the private key is read from
+ * a profile secret and never stored in the checkout or a run report.
+ */
+
+/** The subset of the REST API this plugin calls. */
+export interface GithubApi {
+  request<T = unknown>(request: {
+    readonly method: 'GET' | 'POST' | 'PATCH' | 'DELETE'
+    readonly path: string
+    readonly token: string
+    readonly body?: unknown
+    readonly signal?: AbortSignal
+  }): Promise<{ readonly status: number; readonly data: T }>
+}
+
+/** One durable credential record as far as the private-key read needs. */
+export interface CredentialRecord {
+  readonly kind: 'api-key' | 'grant'
+  readonly key?: string
+  readonly payload?: unknown
+}
+
+/** The credentials service seam; tests replace it with a record map. */
+export interface CredentialReader {
+  readRecord(key: string): Promise<CredentialRecord | undefined>
+}
+
+/** One installation token and its expiry; mint per operation, never persist. */
+export interface InstallationToken {
+  readonly token: string
+  readonly expiresAt: string
+}
+
+const API_BASE = 'https://api.github.com'
+
+function base64url(value: string | Buffer): string {
+  return Buffer.from(value).toString('base64url')
+}
+
+/** The app JWT: ten minutes minus one minute of clock skew, RS256. */
+export function appJwt(appId: string, privateKey: string, now: number = Date.now()): string {
+  if (appId.trim() === '') throw new Error('backlog: the GitHub App id is not configured')
+  const seconds = Math.floor(now / 1000)
+  const header = base64url(JSON.stringify({ alg: 'RS256', typ: 'JWT' }))
+  const payload = base64url(JSON.stringify({ iat: seconds - 60, exp: seconds + 540, iss: appId }))
+  const signer = createSign('RSA-SHA256')
+  signer.update(`${header}.${payload}`)
+  signer.end()
+  return `${header}.${payload}.${base64url(signer.sign(privateKey))}`
+}
+
+/** The private key carried by a record: a grant payload or an api-key value. */
+export function privateKeyOf(record: CredentialRecord | undefined, secretKey: string): string {
+  if (record === undefined) {
+    throw new Error(
+      `backlog: the GitHub App private key secret "${secretKey}" is missing; store the app private key in that profile secret`,
+    )
+  }
+  if (record.kind === 'grant') {
+    const payload = record.payload
+    if (
+      typeof payload === 'object' &&
+      payload !== null &&
+      typeof (payload as { privateKey?: unknown }).privateKey === 'string' &&
+      (payload as { privateKey: string }).privateKey.includes('PRIVATE KEY')
+    ) {
+      return (payload as { privateKey: string }).privateKey
+    }
+    throw new Error(
+      `backlog: the profile secret "${secretKey}" must be a grant record with a "privateKey" PEM payload`,
+    )
+  }
+  if (typeof record.key === 'string' && record.key.includes('PRIVATE KEY')) return record.key
+  throw new Error(
+    `backlog: the profile secret "${secretKey}" does not carry a GitHub App private key`,
+  )
+}
+
+/** Read and validate the private key from the profile secret at call time. */
+export async function readPrivateKey(
+  credentials: CredentialReader,
+  secretKey: string,
+): Promise<string> {
+  return privateKeyOf(await credentials.readRecord(secretKey), secretKey)
+}
+
+/** The HTTP API over `fetch`; a structured response is data, a network failure throws. */
+export function fetchGithubApi(baseUrl: string = API_BASE): GithubApi {
+  return {
+    async request<T>(request: {
+      readonly method: 'GET' | 'POST' | 'PATCH' | 'DELETE'
+      readonly path: string
+      readonly token: string
+      readonly body?: unknown
+      readonly signal?: AbortSignal
+    }): Promise<{ readonly status: number; readonly data: T }> {
+      const response = await fetch(`${baseUrl}${request.path}`, {
+        method: request.method,
+        headers: {
+          accept: 'application/vnd.github+json',
+          authorization: `Bearer ${request.token}`,
+          'x-github-api-version': '2022-11-28',
+          ...(request.body === undefined ? {} : { 'content-type': 'application/json' }),
+        },
+        ...(request.body === undefined ? {} : { body: JSON.stringify(request.body) }),
+        ...(request.signal === undefined ? {} : { signal: request.signal }),
+      })
+      const text = await response.text()
+      let data: unknown = {}
+      if (text.trim() !== '') {
+        try {
+          data = JSON.parse(text)
+        } catch {
+          data = { message: text.slice(0, 500) }
+        }
+      }
+      return { status: response.status, data: data as T }
+    },
+  }
+}
+
+/** Mint one installation token; the token is returned and never logged. */
+export async function mintInstallationToken(input: {
+  readonly appId: string
+  readonly installationId: string
+  readonly privateKey: string
+  readonly api: GithubApi
+  readonly now?: number
+  readonly signal?: AbortSignal
+}): Promise<InstallationToken> {
+  if (input.installationId.trim() === '') {
+    throw new Error('backlog: the GitHub App installation id is not configured')
+  }
+  const jwt = appJwt(input.appId, input.privateKey, input.now ?? Date.now())
+  const response = await input.api.request<{
+    token?: unknown
+    expires_at?: unknown
+  }>({
+    method: 'POST',
+    path: `/app/installations/${encodeURIComponent(input.installationId)}/access_tokens`,
+    token: jwt,
+    ...(input.signal === undefined ? {} : { signal: input.signal }),
+  })
+  if (
+    (response.status !== 201 && response.status !== 200) ||
+    typeof response.data.token !== 'string'
+  ) {
+    throw new Error(
+      `backlog: the GitHub App installation token was refused (HTTP ${String(response.status)}); install the app on the repository and check the app id and installation id`,
+    )
+  }
+  return {
+    token: response.data.token,
+    expiresAt:
+      typeof response.data.expires_at === 'string'
+        ? response.data.expires_at
+        : new Date().toISOString(),
+  }
+}
+
+/** The app bot login (`<slug>[bot]`) from the authenticated app record. */
+export async function appLoginOf(input: {
+  readonly appId: string
+  readonly privateKey: string
+  readonly api: GithubApi
+  readonly now?: number
+  readonly signal?: AbortSignal
+}): Promise<string> {
+  const jwt = appJwt(input.appId, input.privateKey, input.now ?? Date.now())
+  const response = await input.api.request<{ slug?: unknown }>({
+    method: 'GET',
+    path: '/app',
+    token: jwt,
+    ...(input.signal === undefined ? {} : { signal: input.signal }),
+  })
+  if (response.status !== 200 || typeof response.data.slug !== 'string') {
+    throw new Error(
+      `backlog: the GitHub App identity was refused (HTTP ${String(response.status)}); check the app id and private key secret`,
+    )
+  }
+  return `${response.data.slug}[bot]`
+}
+
+/**
+ * `gh` environment for an app-authored write. Both token variables are set so
+ * `gh` cannot fall back to the owner's stored login; the token is never passed
+ * as an argument.
+ */
+export function appTokenEnv(
+  token: string,
+  base: NodeJS.ProcessEnv = process.env,
+): NodeJS.ProcessEnv {
+  return { ...base, GH_TOKEN: token, GITHUB_TOKEN: token }
+}

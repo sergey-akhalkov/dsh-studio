@@ -16,6 +16,7 @@
   "dependencies": {
     "@dsh-studio/plugin-admin-indicator": "6.1.0",
     "@dsh-studio/plugin-answer-page": "6.1.0",
+    "@dsh-studio/plugin-backlog": "6.1.0",
     "@dsh-studio/plugin-codex-subagent": "6.1.0",
     "@dsh-studio/plugin-coordinator": "6.1.0",
     "@dsh-studio/plugin-dependencies": "6.1.0",
@@ -55,6 +56,7 @@
   "bundleDependencies": [
     "@dsh-studio/plugin-admin-indicator",
     "@dsh-studio/plugin-answer-page",
+    "@dsh-studio/plugin-backlog",
     "@dsh-studio/plugin-codex-subagent",
     "@dsh-studio/plugin-coordinator",
     "@dsh-studio/plugin-dependencies",

@@ -1,0 +1,179 @@
+import type { CommandRunner } from './command.js';
+/**
+ * The run state under the automation checkout's git-ignored `.dsh/backlog/`:
+ * one lease per job, the checkout lock, presentations, approvals, identities,
+ * claims, publications, and run reports. Every write is atomic; a lease or lock
+ * that expired is recovered, while persisted records are never silently reset.
+ */
+/** State directory of one checkout. */
+export declare function stateDirectory(root: string): string;
+/** Create the state directory and a self-ignoring `.dsh` marker; returns its path. */
+export declare function ensureStateDirectory(root: string): Promise<string>;
+/** Write one state file atomically (temp file + rename). */
+export declare function writeJsonFile(file: string, value: unknown): Promise<void>;
+export interface LeaseRecord {
+    readonly job: string;
+    readonly runId: string;
+    readonly checkout: string;
+    readonly acquiredAt: number;
+    readonly expiresAt: number;
+}
+export interface LeaseState {
+    readonly active: boolean;
+    readonly lease: LeaseRecord;
+}
+/** The lease path of one job. */
+export declare function leaseFile(root: string, job: string): string;
+/** Acquire or refresh one job lease; a live lease of another run is refused. */
+export declare function acquireLease(input: {
+    readonly root: string;
+    readonly job: string;
+    readonly runId: string;
+    readonly ttlMs: number;
+    readonly now?: number;
+}): Promise<{
+    readonly acquired: boolean;
+    readonly lease: LeaseRecord;
+}>;
+/** Release one job lease when this run owns it. */
+export declare function releaseLease(root: string, job: string, runId: string): Promise<boolean>;
+/** Read a job lease and whether it is still live. */
+export declare function readLease(root: string, job: string, now?: number): Promise<LeaseState | undefined>;
+export interface LockRecord {
+    readonly job: string;
+    readonly runId: string;
+    readonly checkout: string;
+    readonly acquiredAt: number;
+    readonly expiresAt: number;
+    readonly pid: number;
+}
+/** The one checkout lock file. */
+export declare function checkoutLockFile(root: string): string;
+export interface LockRequest {
+    readonly root: string;
+    readonly job: string;
+    readonly runId: string;
+    readonly git: CommandRunner;
+    readonly ttlMs: number;
+    readonly waitMs: number;
+    readonly pollMs?: number;
+    readonly expectedBranch?: string;
+    readonly now?: () => number;
+    readonly sleep?: (ms: number) => Promise<void>;
+    readonly signal?: AbortSignal;
+}
+export type LockResult = {
+    readonly acquired: true;
+    readonly branch: string;
+    readonly lock: LockRecord;
+} | {
+    readonly acquired: false;
+    readonly reason: 'busy';
+    readonly holder?: LockRecord;
+} | {
+    readonly acquired: false;
+    readonly reason: 'branch';
+    readonly expected: string;
+    readonly branch: string;
+};
+/**
+ * Acquire the one checkout lock, then read the branch it protects. A waiting
+ * caller polls until its window ends; a branch mismatch releases the lock
+ * instead of letting a job write on the wrong branch. The lock is advisory: it
+ * covers HEAD and index work, and lane worktrees never take it.
+ */
+export declare function acquireCheckoutLock(request: LockRequest): Promise<LockResult>;
+/** Release the checkout lock when this run owns it. */
+export declare function releaseCheckoutLock(root: string, runId: string): Promise<boolean>;
+/** Run one HEAD/index action while holding the checkout lock and always release it. */
+export declare function withCheckoutLock<T>(request: LockRequest, action: (branch: string, lock: LockRecord) => Promise<T>): Promise<{
+    readonly acquired: true;
+    readonly value: T;
+} | {
+    readonly acquired: false;
+    readonly reason: 'busy';
+    readonly holder?: LockRecord;
+} | {
+    readonly acquired: false;
+    readonly reason: 'branch';
+    readonly expected: string;
+    readonly branch: string;
+}>;
+export interface PresentationRecord {
+    readonly headSha: string;
+    readonly presentedAt: string;
+    readonly commentId?: number;
+}
+/** Store the head a monitor presented to the owner. */
+export declare function writePresentation(root: string, pullRequest: number, record: PresentationRecord): Promise<void>;
+export declare function readPresentation(root: string, pullRequest: number): Promise<PresentationRecord | undefined>;
+export interface ApprovalRecord {
+    readonly reviewId: number;
+    readonly commitSha: string;
+    readonly approvedAt: string;
+}
+/** Store the owner's accepted review for one pull request. */
+export declare function writeApproval(root: string, pullRequest: number, record: ApprovalRecord): Promise<void>;
+export declare function readApproval(root: string, pullRequest: number): Promise<ApprovalRecord | undefined>;
+export interface IdentityRecord {
+    readonly appLogin: string;
+    readonly ownerLogin: string;
+    readonly monitorLogin: string;
+}
+/** Store the identities the approval filter and read-back compare. */
+export declare function writeIdentity(root: string, record: IdentityRecord): Promise<void>;
+export declare function readIdentity(root: string): Promise<IdentityRecord | undefined>;
+export interface BatchRecord {
+    readonly id: string;
+    readonly runId: string;
+    readonly changes: readonly string[];
+    readonly lanes: readonly string[];
+    readonly startedAt: string;
+    readonly updatedAt: string;
+}
+/** Store one batch journal entry. */
+export declare function writeBatch(root: string, record: BatchRecord): Promise<void>;
+export declare function readBatch(root: string, id: string): Promise<BatchRecord | undefined>;
+export interface ClaimRecord {
+    readonly change: string;
+    readonly ref: string;
+    readonly sha: string;
+    readonly runId: string;
+    readonly acquiredAt: number;
+    readonly expiresAt: number;
+    /** Set after the GitHub Create Reference response was read back. */
+    readonly refSha?: string;
+}
+/** Record a claim before its Create Reference call. */
+export declare function writeClaimRecord(root: string, record: ClaimRecord): Promise<void>;
+export declare function readClaimRecord(root: string, change: string): Promise<ClaimRecord | undefined>;
+/** Every persisted claim record, for the read-only owner board. */
+export declare function listClaimRecords(root: string): Promise<ClaimRecord[]>;
+/** Remove a released claim record. */
+export declare function clearClaimRecord(root: string, change: string): Promise<void>;
+export interface PublicationFinding {
+    readonly issue: number;
+    readonly lastOccurrence: string;
+    readonly updatedAt: string;
+}
+/** What one job has already published, keyed by the stable finding fingerprint. */
+export interface PublicationRecord {
+    readonly findings: Record<string, PublicationFinding>;
+    readonly runs: Record<string, number>;
+}
+export declare function readPublication(root: string, job: string): Promise<PublicationRecord | undefined>;
+/** Update one job's publication record atomically. */
+export declare function writePublication(root: string, job: string, record: PublicationRecord): Promise<void>;
+export declare function emptyPublication(): PublicationRecord;
+export interface RunReport {
+    readonly runId: string;
+    readonly job: string;
+    readonly startedAt: string;
+    readonly finishedAt?: string;
+    readonly outcome?: string;
+    readonly summary?: string;
+    readonly overflow?: readonly string[];
+}
+/** Store one job run report. */
+export declare function writeRunReport(root: string, report: RunReport): Promise<void>;
+export declare function readRunReport(root: string, runId: string): Promise<RunReport | undefined>;

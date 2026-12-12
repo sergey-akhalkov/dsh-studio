@@ -2,45 +2,45 @@
 
 ## 1. Package, registry, GitHub App, and host foundation — `packages/plugin-backlog/`, `packages/setup/`
 
-- [ ] 1.1 Scaffold `packages/plugin-backlog` (manifest, Host entry, patch fragment, tsconfig reference, README
+- [x] 1.1 Scaffold `packages/plugin-backlog` (manifest, Host entry, patch fragment, tsconfig reference, README
       row) and verify `pnpm gen` regenerates the fragment and `pnpm build` emits `lib/`.
-- [ ] 1.2 Implement the `.dsh/backlog.json` registry reader with the four job kinds, the proposed defaults, the
+- [x] 1.2 Implement the `.dsh/backlog.json` registry reader with the four job kinds, the proposed defaults, the
       label map, the monitor entry, the app settings, and validation that names a bad key; verify tests cover
       defaults, precedence, an unknown kind, a disabled monitor, and an invalid value.
-- [ ] 1.3 Add the bundle dependency, the `disabled: true` row, and the skill registration to `packages/setup`,
+- [x] 1.3 Add the bundle dependency, the `disabled: true` row, and the skill registration to `packages/setup`,
       then verify `pnpm gen`, `pnpm gen:check`, and `pnpm validate:repo` pass.
-- [ ] 1.4 Implement the GitHub App token helper (app id, installation id, private key from a profile secret,
+- [x] 1.4 Implement the GitHub App token helper (app id, installation id, private key from a profile secret,
       per-run installation token) and make every automation write use the app's token; verify no private key
       or token is tracked and a review by the app cannot count as the owner's approval.
-- [ ] 1.5 Implement the git-ignored `.dsh/backlog/` state (lease, batch journal, presentation comment and
+- [x] 1.5 Implement the git-ignored `.dsh/backlog/` state (lease, batch journal, presentation comment and
       head, the owner's approval review id and commit, the app's and monitor's identities, fingerprint, run
       report) and the checkout lock; verify tests cover claim, expiry, recovery, and a waiting branch switch.
-- [ ] 1.6 Implement the change claim through the GitHub Create Reference API with the full ref
+- [x] 1.6 Implement the change claim through the GitHub Create Reference API with the full ref
       `refs/heads/automation/claim/<change>`, the run id and lease recorded before the create, the actual 201
       response read back, and the ref deleted after the lease; verify a second Create Reference fails and a
       restart can read the claim record.
-- [ ] 1.7 Implement the bootstrap and sync that create one task per enabled job plus exactly one enabled
+- [x] 1.7 Implement the bootstrap and sync that create one task per enabled job plus exactly one enabled
       monitor task from the registry, and remove or disable a disabled job's task; verify a schedule stub
       records one create per enabled job, one monitor create, and a removal after the monitor is disabled.
-- [ ] 1.8 Provision and reuse the dedicated clean automation checkout; the first install from the main
+- [x] 1.8 Provision and reuse the dedicated clean automation checkout; the first install from the main
       checkout creates it and switches the creating session to it only for the task creation; verify the tasks
       capture it and the main checkout's working tree and index stay unchanged.
-- [ ] 1.9 Extend the checkout lock to the proposal, implementation, and monitor HEAD and index operations;
+- [x] 1.9 Extend the checkout lock to the proposal, implementation, and monitor HEAD and index operations;
       verify the implementation waits while the proposal holds the lock and the branch and index survive.
-- [ ] 1.10 Implement the missing-prerequisite preflight (`gh auth status`, the GitHub App installation and
+- [x] 1.10 Implement the missing-prerequisite preflight (`gh auth status`, the GitHub App installation and
       token, OpenSpec root, labels, the retro row for an enabled retro job) and verify it stops with one remedy
       line and writes nothing.
-- [ ] 1.11 Implement the read-only owner board that lists for each change the proposal pull request, the
+- [x] 1.11 Implement the read-only owner board that lists for each change the proposal pull request, the
       implementation pull request, the current state, and the next owner action; verify one change shows both
       pull requests and the board reads without an agent session.
 
 ## 2. Issue publisher — `packages/plugin-backlog/src/host/publisher.ts`
 
-- [ ] 2.1 Implement create/update with the configured labels, the hidden marker, and the stable fingerprint,
+- [x] 2.1 Implement create/update with the configured labels, the hidden marker, and the stable fingerprint,
       authored by the app; verify a `gh` stub records one create for a new finding and one comment for a repeat.
-- [ ] 2.2 Implement the closed-recurrence reopen, the per-job cap, and the read-back; verify the stub sees a
+- [x] 2.2 Implement the closed-recurrence reopen, the per-job cap, and the read-back; verify the stub sees a
       reopened issue, no duplicate create, and no second comment on a replay.
-- [ ] 2.3 Implement the public-content sanitizer (secrets, machine paths, session quotes and identifiers) and
+- [x] 2.3 Implement the public-content sanitizer (secrets, machine paths, session quotes and identifiers) and
       verify a rejected draft sends no create or comment and names the failed rule privately.
 
 ## 3. Proposal job and change pull request — `packages/plugin-backlog/src/host/proposal.ts`, `assets/backlog/`

@@ -1,0 +1,330 @@
+import { readFileSync } from 'node:fs';
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
+/**
+ * The machine-local backlog registry. `.dsh/backlog.json` is never tracked, so
+ * this module owns the one place a job list, cadence, app identity, and label
+ * map come from, and fails loudly on a bad key before any task or write.
+ */
+/** Repository-relative path of the registry document. */
+export const CONFIG_RELATIVE_PATH = join('.dsh', 'backlog.json');
+/** The four job kinds; a monitor is one registry entry of its own kind. */
+export const JOB_KINDS = ['proposal', 'discovery', 'implementation', 'monitor'];
+/** Default labels; a file may override any of them. */
+export const DEFAULT_LABELS = {
+    approval: 'approved for work',
+    automation: 'automation',
+    exploratory: 'exploratory testing',
+    refactoring: 'refactoring',
+    priorityPrefix: 'priority:',
+};
+/** Default profile secret that carries the GitHub App private key PEM. */
+export const DEFAULT_SECRET_KEY = 'dsh-studio-backlog/github-app';
+/** Suffix of the default automation checkout, a sibling of the main checkout. */
+export const DEFAULT_CHECKOUT_SUFFIX = '-automation';
+/**
+ * Proposed defaults, one entry per job. A job entry in `.dsh/backlog.json`
+ * overrides matching fields by id; a new id is appended. Disable a default job
+ * with `"enabled": false`.
+ */
+export const DEFAULT_JOBS = [
+    {
+        id: 'proposal',
+        kind: 'proposal',
+        skill: 'backlog-proposal',
+        enabled: true,
+        rrule: 'DTSTART:20260101T033000Z\nRRULE:FREQ=DAILY',
+        cap: 1,
+    },
+    {
+        id: 'exploratory',
+        kind: 'discovery',
+        skill: 'backlog-exploratory',
+        enabled: true,
+        rrule: 'DTSTART:20260101T020000Z\nRRULE:FREQ=DAILY',
+        cap: 3,
+    },
+    {
+        id: 'refactoring',
+        kind: 'discovery',
+        skill: 'backlog-refactoring',
+        enabled: true,
+        rrule: 'DTSTART:20260101T023000Z\nRRULE:FREQ=DAILY',
+        cap: 3,
+    },
+    {
+        id: 'retro',
+        kind: 'discovery',
+        skill: 'backlog-retro',
+        enabled: false,
+        rrule: 'DTSTART:20260101T010000Z\nRRULE:FREQ=DAILY',
+        cap: 3,
+    },
+    {
+        id: 'implementation',
+        kind: 'implementation',
+        skill: 'backlog-implementation',
+        enabled: true,
+        rrule: 'DTSTART:20260101T050000Z\nRRULE:FREQ=DAILY',
+        cap: 2,
+    },
+    {
+        id: 'monitor',
+        kind: 'monitor',
+        skill: 'backlog-monitor',
+        enabled: true,
+        rrule: 'DTSTART:20260101T000000Z\nRRULE:FREQ=MINUTELY;INTERVAL=30',
+        cap: 1,
+    },
+];
+const JOB_ID = /^[a-z][a-z0-9-]{0,63}$/u;
+const RRULE_START = /^DTSTART(?:;TZID=[A-Za-z0-9_+/-]+)?:\d{8}T\d{6}Z?$/u;
+const RRULE_RULE = /^RRULE:FREQ=(?:MINUTELY|HOURLY|DAILY|WEEKLY|MONTHLY|YEARLY)(?:;[A-Z][A-Z0-9_]*=[^;\s]+)*$/u;
+const SECRET_KEY = /^[^/\s]+\/[^/\s]+$/u;
+const TOP_KEYS = new Set(['tracker', 'repository', 'checkout', 'app', 'labels', 'jobs']);
+const APP_KEYS = new Set(['appId', 'installationId', 'privateKeySecret']);
+const LABEL_KEYS = new Set([
+    'approval',
+    'automation',
+    'exploratory',
+    'refactoring',
+    'priorityPrefix',
+]);
+const JOB_KEYS = new Set(['id', 'kind', 'skill', 'enabled', 'rrule', 'cap']);
+function isRecord(value) {
+    return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+function fail(message) {
+    throw new Error(`backlog registry: ${message}`);
+}
+function requireRecord(value, key) {
+    if (!isRecord(value))
+        fail(`"${key}" must be an object`);
+    return value;
+}
+function rejectUnknownKeys(record, allowed, key) {
+    for (const name of Object.keys(record)) {
+        if (!allowed.has(name))
+            fail(`unknown key "${key === '' ? name : `${key}.${name}`}"`);
+    }
+}
+function nonEmptyString(value, key) {
+    if (typeof value !== 'string' || value.trim() === '')
+        fail(`"${key}" must be a non-empty string`);
+    return value.trim();
+}
+/** Accept a numeric id as well as its decimal string form. */
+function idString(value, key) {
+    if (typeof value === 'number' && Number.isSafeInteger(value) && value > 0)
+        return String(value);
+    return nonEmptyString(value, key);
+}
+/** Resolve the automation checkout: absolute as given, or relative to the main checkout. */
+export function resolveCheckoutPath(root, configured) {
+    const value = configured?.trim() ?? '';
+    if (value === '')
+        return join(dirname(root), `${basename(root)}${DEFAULT_CHECKOUT_SUFFIX}`);
+    return isAbsolute(value) ? value : resolve(root, value);
+}
+/** Validate one registry rrule: one DTSTART line and one RRULE line from the supported subset. */
+function validateRrule(value, key) {
+    if (typeof value !== 'string')
+        fail(`"${key}" must be a string`);
+    const lines = value.split('\n');
+    if (lines.length !== 2 || lines[0] === undefined || lines[1] === undefined) {
+        fail(`"${key}" must contain one DTSTART line and one RRULE line`);
+    }
+    if (!RRULE_START.test(lines[0]))
+        fail(`"${key}" has an invalid DTSTART line`);
+    if (!RRULE_RULE.test(lines[1]))
+        fail(`"${key}" has an invalid RRULE line`);
+    return value;
+}
+/** Validate and normalize one merged job entry, naming the exact key on failure. */
+function validateJob(job) {
+    const key = `jobs.${job.id}`;
+    if (!JOB_ID.test(job.id))
+        fail(`"jobs.${job.id}.id" must match ${JOB_ID.source}`);
+    if (!JOB_KINDS.includes(job.kind)) {
+        fail(`"${key}.kind" is "${job.kind}"; accepted kinds: ${JOB_KINDS.join(', ')}`);
+    }
+    if (typeof job.enabled !== 'boolean')
+        fail(`"${key}.enabled" must be a boolean`);
+    if (job.kind !== 'monitor' && job.skill.trim() === '') {
+        fail(`"${key}.skill" must be a non-empty string`);
+    }
+    if (typeof job.cap !== 'number' ||
+        !Number.isSafeInteger(job.cap) ||
+        job.cap < 1 ||
+        job.cap > 100) {
+        fail(`"${key}.cap" must be an integer between 1 and 100`);
+    }
+    return {
+        id: job.id,
+        kind: job.kind,
+        skill: job.skill.trim(),
+        enabled: job.enabled,
+        rrule: validateRrule(job.rrule, `${key}.rrule`),
+        cap: job.cap,
+    };
+}
+/** Parse the registry; `undefined` means no file, so the proposed defaults apply. */
+export function parseBacklogConfig(text, root) {
+    let raw = {};
+    if (text !== undefined && text.trim() !== '') {
+        let parsed;
+        try {
+            parsed = JSON.parse(text);
+        }
+        catch (error) {
+            fail(`${CONFIG_RELATIVE_PATH} is not valid JSON (${error instanceof Error ? error.message : String(error)})`);
+        }
+        raw = requireRecord(parsed, CONFIG_RELATIVE_PATH);
+    }
+    rejectUnknownKeys(raw, TOP_KEYS, '');
+    const tracker = raw.tracker === undefined ? 'github' : nonEmptyString(raw.tracker, 'tracker');
+    const repository = raw.repository === undefined ? undefined : nonEmptyString(raw.repository, 'repository');
+    if (repository !== undefined && /\s/u.test(repository)) {
+        fail('"repository" must be a single "owner/name" value');
+    }
+    const checkout = raw.checkout === undefined ? undefined : nonEmptyString(raw.checkout, 'checkout');
+    const rawLabels = raw.labels === undefined ? {} : requireRecord(raw.labels, 'labels');
+    rejectUnknownKeys(rawLabels, LABEL_KEYS, 'labels');
+    const labelValue = (name) => {
+        const value = rawLabels[name];
+        return value === undefined ? DEFAULT_LABELS[name] : nonEmptyString(value, `labels.${name}`);
+    };
+    const labels = {
+        approval: labelValue('approval'),
+        automation: labelValue('automation'),
+        exploratory: labelValue('exploratory'),
+        refactoring: labelValue('refactoring'),
+        priorityPrefix: labelValue('priorityPrefix'),
+    };
+    const rawApp = raw.app === undefined ? {} : requireRecord(raw.app, 'app');
+    rejectUnknownKeys(rawApp, APP_KEYS, 'app');
+    const secret = rawApp.privateKeySecret;
+    if (secret !== undefined && !SECRET_KEY.test(nonEmptyString(secret, 'app.privateKeySecret'))) {
+        fail('"app.privateKeySecret" must be a "<scope>/<id>" credentials record key');
+    }
+    const app = {
+        appId: rawApp.appId === undefined ? '' : idString(rawApp.appId, 'app.appId'),
+        installationId: rawApp.installationId === undefined
+            ? ''
+            : idString(rawApp.installationId, 'app.installationId'),
+        privateKeySecret: secret === undefined ? DEFAULT_SECRET_KEY : nonEmptyString(secret, 'app.privateKeySecret'),
+    };
+    const overrides = new Map();
+    if (raw.jobs !== undefined) {
+        if (!Array.isArray(raw.jobs))
+            fail('"jobs" must be an array');
+        raw.jobs.forEach((entry, index) => {
+            const key = `jobs[${index}]`;
+            const record = requireRecord(entry, key);
+            rejectUnknownKeys(record, JOB_KEYS, key);
+            if (typeof record.id !== 'string' || !JOB_ID.test(record.id)) {
+                fail(`"${key}.id" must match ${JOB_ID.source}`);
+            }
+            if (overrides.has(record.id))
+                fail(`"${key}.id" "${record.id}" is declared twice`);
+            const partial = {};
+            if (record.kind !== undefined) {
+                if (!JOB_KINDS.includes(record.kind)) {
+                    fail(`"${key}.kind" is "${String(record.kind)}"; accepted kinds: ${JOB_KINDS.join(', ')}`);
+                }
+                partial.kind = record.kind;
+            }
+            if (record.skill !== undefined)
+                partial.skill = nonEmptyString(record.skill, `${key}.skill`);
+            if (record.enabled !== undefined) {
+                if (typeof record.enabled !== 'boolean')
+                    fail(`"${key}.enabled" must be a boolean`);
+                partial.enabled = record.enabled;
+            }
+            if (record.rrule !== undefined)
+                partial.rrule = validateRrule(record.rrule, `${key}.rrule`);
+            if (record.cap !== undefined)
+                partial.cap = record.cap;
+            overrides.set(record.id, partial);
+        });
+    }
+    const jobs = [];
+    for (const base of DEFAULT_JOBS) {
+        const override = overrides.get(base.id);
+        overrides.delete(base.id);
+        jobs.push(validateJob({ ...base, ...override }));
+    }
+    for (const [id, override] of overrides) {
+        if (override.kind === undefined)
+            fail(`"jobs.${id}.kind" is required for a new job`);
+        jobs.push(validateJob({
+            id,
+            kind: override.kind,
+            skill: '',
+            enabled: true,
+            rrule: '',
+            cap: 1,
+            ...override,
+        }));
+    }
+    if (jobs.filter((job) => job.kind === 'monitor').length !== 1) {
+        fail('"jobs" must contain exactly one entry of kind "monitor"');
+    }
+    return {
+        tracker,
+        ...(repository === undefined ? {} : { repository }),
+        checkoutPath: resolveCheckoutPath(root, checkout),
+        app,
+        labels,
+        jobs,
+    };
+}
+/** Read the registry from `<root>/.dsh/backlog.json`; an absent file means defaults. */
+export function readBacklogConfig(root) {
+    let text;
+    try {
+        text = readFileSync(join(root, CONFIG_RELATIVE_PATH), 'utf8');
+    }
+    catch {
+        text = undefined;
+    }
+    return parseBacklogConfig(text, root);
+}
+/**
+ * Copy the machine-local registry into the automation checkout, whose `.dsh/`
+ * is not tracked and so is not cloned. The copy is private runtime data; the
+ * main checkout stays the place the owner edits. Returns whether a copy exists.
+ */
+export async function copyRegistryToCheckout(mainRoot, checkout) {
+    if (resolve(mainRoot) === resolve(checkout)) {
+        try {
+            return (readFileSync(join(mainRoot, CONFIG_RELATIVE_PATH), { encoding: 'utf8' }).trim().length > 0);
+        }
+        catch {
+            return false;
+        }
+    }
+    const target = join(checkout, CONFIG_RELATIVE_PATH);
+    let text;
+    try {
+        text = await readFile(join(mainRoot, CONFIG_RELATIVE_PATH), 'utf8');
+    }
+    catch (error) {
+        if (error.code !== 'ENOENT')
+            throw error;
+        // Removing a stale copy keeps a registry deletion effective in the checkout.
+        await rm(target, { force: true });
+        return false;
+    }
+    await mkdir(dirname(target), { recursive: true });
+    await writeFile(target, text, 'utf8');
+    return true;
+}
+/** The one job with this id, or undefined. */
+export function jobById(config, id) {
+    return config.jobs.find((job) => job.id === id);
+}
+/** Every enabled job, in registry order. */
+export function enabledJobs(config) {
+    return config.jobs.filter((job) => job.enabled);
+}

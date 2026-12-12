@@ -1,0 +1,498 @@
+import { randomUUID } from 'node:crypto'
+import type { FileHandle } from 'node:fs/promises'
+import { mkdir, open, readdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
+import type { CommandRunner } from './command.js'
+
+/**
+ * The run state under the automation checkout's git-ignored `.dsh/backlog/`:
+ * one lease per job, the checkout lock, presentations, approvals, identities,
+ * claims, publications, and run reports. Every write is atomic; a lease or lock
+ * that expired is recovered, while persisted records are never silently reset.
+ */
+
+/** State directory of one checkout. */
+export function stateDirectory(root: string): string {
+  return join(root, '.dsh', 'backlog')
+}
+
+function recordFile(root: string, kind: string, id: string): string {
+  return join(stateDirectory(root), kind, `${id}.json`)
+}
+
+/** Create the state directory and a self-ignoring `.dsh` marker; returns its path. */
+export async function ensureStateDirectory(root: string): Promise<string> {
+  const directory = stateDirectory(root)
+  await mkdir(directory, { recursive: true })
+  // shortcut: an existing `.dsh/.gitignore` is left as-is; a repository that
+  // tracks files under `.dsh/` must ignore the backlog copy itself.
+  try {
+    await writeFile(join(root, '.dsh', '.gitignore'), '*\n', { flag: 'wx' })
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
+  }
+  return directory
+}
+
+async function readJsonFile<T>(file: string): Promise<T | undefined> {
+  let text: string
+  try {
+    text = await readFile(file, 'utf8')
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined
+    throw error
+  }
+  try {
+    return JSON.parse(text) as T
+  } catch {
+    throw new Error(`backlog: the state file "${file}" is not valid JSON; inspect or remove it`)
+  }
+}
+
+/** Write one state file atomically (temp file + rename). */
+export async function writeJsonFile(file: string, value: unknown): Promise<void> {
+  await mkdir(dirname(file), { recursive: true })
+  const temporary = `${file}.${process.pid}.${randomUUID()}.tmp`
+  await writeFile(temporary, `${JSON.stringify(value, null, 2)}\n`, 'utf8')
+  await rename(temporary, file)
+}
+
+/** Create one JSON file only when it does not exist; false when it already exists. */
+async function createJsonFile(file: string, value: unknown): Promise<boolean> {
+  await mkdir(dirname(file), { recursive: true })
+  let handle: FileHandle
+  try {
+    handle = await open(file, 'wx')
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'EEXIST') return false
+    throw error
+  }
+  try {
+    await handle.writeFile(`${JSON.stringify(value, null, 2)}\n`, 'utf8')
+  } finally {
+    await handle.close()
+  }
+  return true
+}
+
+/** Read an ephemeral lease/lock record; a corrupt one is treated as absent (recoverable). */
+async function readEphemeral<T>(file: string): Promise<T | undefined> {
+  try {
+    return await readJsonFile<T>(file)
+  } catch {
+    return undefined
+  }
+}
+
+export interface LeaseRecord {
+  readonly job: string
+  readonly runId: string
+  readonly checkout: string
+  readonly acquiredAt: number
+  readonly expiresAt: number
+}
+
+export interface LeaseState {
+  readonly active: boolean
+  readonly lease: LeaseRecord
+}
+
+/** The lease path of one job. */
+export function leaseFile(root: string, job: string): string {
+  return recordFile(root, 'leases', job)
+}
+
+/** Acquire or refresh one job lease; a live lease of another run is refused. */
+export async function acquireLease(input: {
+  readonly root: string
+  readonly job: string
+  readonly runId: string
+  readonly ttlMs: number
+  readonly now?: number
+}): Promise<{ readonly acquired: boolean; readonly lease: LeaseRecord }> {
+  const now = input.now ?? Date.now()
+  const file = leaseFile(input.root, input.job)
+  const lease: LeaseRecord = {
+    job: input.job,
+    runId: input.runId,
+    checkout: input.root,
+    acquiredAt: now,
+    expiresAt: now + input.ttlMs,
+  }
+  // The first writer wins; an existing lease is refreshed only when it is ours
+  // or expired, so two simultaneous starts cannot both take one job.
+  if (await createJsonFile(file, lease)) return { acquired: true, lease }
+  const existing = await readEphemeral<LeaseRecord>(file)
+  if (existing !== undefined && existing.runId !== input.runId && existing.expiresAt > now) {
+    return { acquired: false, lease: existing }
+  }
+  await writeJsonFile(file, lease)
+  return { acquired: true, lease }
+}
+
+/** Release one job lease when this run owns it. */
+export async function releaseLease(root: string, job: string, runId: string): Promise<boolean> {
+  const file = leaseFile(root, job)
+  const lease = await readEphemeral<LeaseRecord>(file)
+  if (lease === undefined || lease.runId !== runId) return false
+  await unlink(file)
+  return true
+}
+
+/** Read a job lease and whether it is still live. */
+export async function readLease(
+  root: string,
+  job: string,
+  now: number = Date.now(),
+): Promise<LeaseState | undefined> {
+  const lease = await readEphemeral<LeaseRecord>(leaseFile(root, job))
+  if (lease === undefined) return undefined
+  return { active: lease.expiresAt > now, lease }
+}
+
+export interface LockRecord {
+  readonly job: string
+  readonly runId: string
+  readonly checkout: string
+  readonly acquiredAt: number
+  readonly expiresAt: number
+  readonly pid: number
+}
+
+/** The one checkout lock file. */
+export function checkoutLockFile(root: string): string {
+  return join(stateDirectory(root), 'checkout.lock')
+}
+
+export interface LockRequest {
+  readonly root: string
+  readonly job: string
+  readonly runId: string
+  readonly git: CommandRunner
+  readonly ttlMs: number
+  readonly waitMs: number
+  readonly pollMs?: number
+  readonly expectedBranch?: string
+  readonly now?: () => number
+  readonly sleep?: (ms: number) => Promise<void>
+  readonly signal?: AbortSignal
+}
+
+export type LockResult =
+  | { readonly acquired: true; readonly branch: string; readonly lock: LockRecord }
+  | {
+      readonly acquired: false
+      readonly reason: 'busy'
+      readonly holder?: LockRecord
+    }
+  | {
+      readonly acquired: false
+      readonly reason: 'branch'
+      readonly expected: string
+      readonly branch: string
+    }
+
+const defaultSleep = (ms: number): Promise<void> =>
+  new Promise((resolve) => {
+    setTimeout(resolve, ms)
+  })
+
+async function branchOf(request: LockRequest): Promise<string> {
+  const result = await request.git.run('git', ['rev-parse', '--abbrev-ref', 'HEAD'], {
+    cwd: request.root,
+    ...(request.signal === undefined ? {} : { signal: request.signal }),
+  })
+  if (result.exitCode !== 0) {
+    throw new Error(
+      `backlog: cannot read the automation checkout branch (exit ${String(result.exitCode)}): ${result.stderr.trim().slice(0, 300)}`,
+    )
+  }
+  return result.stdout.trim()
+}
+
+async function tryAcquireLock(
+  request: LockRequest,
+  now: number,
+): Promise<{ readonly created: boolean; readonly holder?: LockRecord }> {
+  const file = checkoutLockFile(request.root)
+  let existing: LockRecord | undefined
+  try {
+    existing = await readJsonFile<LockRecord>(file)
+  } catch {
+    // An unreadable lock is ephemeral state; dropping it is the only recovery.
+    await unlink(file).catch(() => undefined)
+    existing = undefined
+  }
+  if (existing !== undefined && existing.expiresAt <= now) {
+    // An expired holder is gone by contract; removing its lock is the recovery.
+    await unlink(file).catch(() => undefined)
+  } else if (existing !== undefined) {
+    return { created: false, holder: existing }
+  }
+  const lock: LockRecord = {
+    job: request.job,
+    runId: request.runId,
+    checkout: request.root,
+    acquiredAt: now,
+    expiresAt: now + request.ttlMs,
+    pid: process.pid,
+  }
+  const created = await createJsonFile(file, lock)
+  if (!created) {
+    const holder = await readEphemeral<LockRecord>(file)
+    return { created: false, ...(holder === undefined ? {} : { holder }) }
+  }
+  return { created: true }
+}
+
+/**
+ * Acquire the one checkout lock, then read the branch it protects. A waiting
+ * caller polls until its window ends; a branch mismatch releases the lock
+ * instead of letting a job write on the wrong branch. The lock is advisory: it
+ * covers HEAD and index work, and lane worktrees never take it.
+ */
+export async function acquireCheckoutLock(request: LockRequest): Promise<LockResult> {
+  const now = request.now ?? Date.now
+  const sleep = request.sleep ?? defaultSleep
+  const pollMs = request.pollMs ?? 500
+  const deadline = now() + request.waitMs
+  for (;;) {
+    request.signal?.throwIfAborted()
+    const attempt = await tryAcquireLock(request, now())
+    if (attempt.created) {
+      const branch = await branchOf(request).catch(async (error: unknown) => {
+        await releaseCheckoutLock(request.root, request.runId)
+        throw error
+      })
+      if (request.expectedBranch !== undefined && branch !== request.expectedBranch) {
+        await releaseCheckoutLock(request.root, request.runId)
+        return { acquired: false, reason: 'branch', expected: request.expectedBranch, branch }
+      }
+      const lock = await readEphemeral<LockRecord>(checkoutLockFile(request.root))
+      if (lock === undefined)
+        throw new Error('backlog: the checkout lock disappeared after acquisition')
+      return { acquired: true, branch, lock }
+    }
+    const remaining = deadline - now()
+    if (remaining <= 0) {
+      return {
+        acquired: false,
+        reason: 'busy',
+        ...(attempt.holder === undefined ? {} : { holder: attempt.holder }),
+      }
+    }
+    await sleep(Math.min(pollMs, remaining))
+  }
+}
+
+/** Release the checkout lock when this run owns it. */
+export async function releaseCheckoutLock(root: string, runId: string): Promise<boolean> {
+  const file = checkoutLockFile(root)
+  const lock = await readEphemeral<LockRecord>(file)
+  if (lock === undefined || lock.runId !== runId) return false
+  await unlink(file)
+  return true
+}
+
+/** Run one HEAD/index action while holding the checkout lock and always release it. */
+export async function withCheckoutLock<T>(
+  request: LockRequest,
+  action: (branch: string, lock: LockRecord) => Promise<T>,
+): Promise<
+  | { readonly acquired: true; readonly value: T }
+  | { readonly acquired: false; readonly reason: 'busy'; readonly holder?: LockRecord }
+  | {
+      readonly acquired: false
+      readonly reason: 'branch'
+      readonly expected: string
+      readonly branch: string
+    }
+> {
+  const result = await acquireCheckoutLock(request)
+  if (!result.acquired) {
+    return result.reason === 'branch'
+      ? { acquired: false, reason: 'branch', expected: result.expected, branch: result.branch }
+      : {
+          acquired: false,
+          reason: 'busy',
+          ...(result.holder === undefined ? {} : { holder: result.holder }),
+        }
+  }
+  try {
+    return { acquired: true, value: await action(result.branch, result.lock) }
+  } finally {
+    await releaseCheckoutLock(request.root, request.runId)
+  }
+}
+
+export interface PresentationRecord {
+  readonly headSha: string
+  readonly presentedAt: string
+  readonly commentId?: number
+}
+
+/** Store the head a monitor presented to the owner. */
+export async function writePresentation(
+  root: string,
+  pullRequest: number,
+  record: PresentationRecord,
+): Promise<void> {
+  await writeJsonFile(recordFile(root, 'presentations', String(pullRequest)), record)
+}
+
+export function readPresentation(
+  root: string,
+  pullRequest: number,
+): Promise<PresentationRecord | undefined> {
+  return readJsonFile<PresentationRecord>(recordFile(root, 'presentations', String(pullRequest)))
+}
+
+export interface ApprovalRecord {
+  readonly reviewId: number
+  readonly commitSha: string
+  readonly approvedAt: string
+}
+
+/** Store the owner's accepted review for one pull request. */
+export async function writeApproval(
+  root: string,
+  pullRequest: number,
+  record: ApprovalRecord,
+): Promise<void> {
+  await writeJsonFile(recordFile(root, 'approvals', String(pullRequest)), record)
+}
+
+export function readApproval(
+  root: string,
+  pullRequest: number,
+): Promise<ApprovalRecord | undefined> {
+  return readJsonFile<ApprovalRecord>(recordFile(root, 'approvals', String(pullRequest)))
+}
+
+export interface IdentityRecord {
+  readonly appLogin: string
+  readonly ownerLogin: string
+  readonly monitorLogin: string
+}
+
+/** Store the identities the approval filter and read-back compare. */
+export async function writeIdentity(root: string, record: IdentityRecord): Promise<void> {
+  await writeJsonFile(join(stateDirectory(root), 'identity.json'), record)
+}
+
+export function readIdentity(root: string): Promise<IdentityRecord | undefined> {
+  return readJsonFile<IdentityRecord>(join(stateDirectory(root), 'identity.json'))
+}
+
+export interface BatchRecord {
+  readonly id: string
+  readonly runId: string
+  readonly changes: readonly string[]
+  readonly lanes: readonly string[]
+  readonly startedAt: string
+  readonly updatedAt: string
+}
+
+/** Store one batch journal entry. */
+export async function writeBatch(root: string, record: BatchRecord): Promise<void> {
+  await writeJsonFile(recordFile(root, 'batches', record.id), record)
+}
+
+export function readBatch(root: string, id: string): Promise<BatchRecord | undefined> {
+  return readJsonFile<BatchRecord>(recordFile(root, 'batches', id))
+}
+
+export interface ClaimRecord {
+  readonly change: string
+  readonly ref: string
+  readonly sha: string
+  readonly runId: string
+  readonly acquiredAt: number
+  readonly expiresAt: number
+  /** Set after the GitHub Create Reference response was read back. */
+  readonly refSha?: string
+}
+
+/** Record a claim before its Create Reference call. */
+export async function writeClaimRecord(root: string, record: ClaimRecord): Promise<void> {
+  await writeJsonFile(recordFile(root, 'claims', record.change), record)
+}
+
+export function readClaimRecord(root: string, change: string): Promise<ClaimRecord | undefined> {
+  return readJsonFile<ClaimRecord>(recordFile(root, 'claims', change))
+}
+
+/** Every persisted claim record, for the read-only owner board. */
+export async function listClaimRecords(root: string): Promise<ClaimRecord[]> {
+  let names: string[]
+  try {
+    names = await readdir(join(stateDirectory(root), 'claims'))
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []
+    throw error
+  }
+  const records: ClaimRecord[] = []
+  for (const name of names) {
+    if (!name.endsWith('.json')) continue
+    const record = await readJsonFile<ClaimRecord>(join(stateDirectory(root), 'claims', name))
+    if (record !== undefined) records.push(record)
+  }
+  return records
+}
+
+/** Remove a released claim record. */
+export async function clearClaimRecord(root: string, change: string): Promise<void> {
+  await unlink(recordFile(root, 'claims', change)).catch((error: unknown) => {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+  })
+}
+
+export interface PublicationFinding {
+  readonly issue: number
+  readonly lastOccurrence: string
+  readonly updatedAt: string
+}
+
+/** What one job has already published, keyed by the stable finding fingerprint. */
+export interface PublicationRecord {
+  readonly findings: Record<string, PublicationFinding>
+  readonly runs: Record<string, number>
+}
+
+const EMPTY_PUBLICATION: PublicationRecord = { findings: {}, runs: {} }
+
+export function readPublication(root: string, job: string): Promise<PublicationRecord | undefined> {
+  return readJsonFile<PublicationRecord>(recordFile(root, 'publications', job))
+}
+
+/** Update one job's publication record atomically. */
+export async function writePublication(
+  root: string,
+  job: string,
+  record: PublicationRecord,
+): Promise<void> {
+  await writeJsonFile(recordFile(root, 'publications', job), record)
+}
+
+export function emptyPublication(): PublicationRecord {
+  return { findings: { ...EMPTY_PUBLICATION.findings }, runs: { ...EMPTY_PUBLICATION.runs } }
+}
+
+export interface RunReport {
+  readonly runId: string
+  readonly job: string
+  readonly startedAt: string
+  readonly finishedAt?: string
+  readonly outcome?: string
+  readonly summary?: string
+  readonly overflow?: readonly string[]
+}
+
+/** Store one job run report. */
+export async function writeRunReport(root: string, report: RunReport): Promise<void> {
+  await writeJsonFile(recordFile(root, 'runs', report.runId), report)
+}
+
+export function readRunReport(root: string, runId: string): Promise<RunReport | undefined> {
+  return readJsonFile<RunReport>(recordFile(root, 'runs', runId))
+}
