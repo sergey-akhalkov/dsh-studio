@@ -19,16 +19,18 @@ import {
   listWorkspaceCapabilities,
   NO_LOCAL_ROOT_MESSAGE,
   OUTSIDE_ROOT_MESSAGE,
+  readWorkspaceChangeRows,
 } from '../src/host/change-list.ts'
 import {
   ARCHIVE_ROUTE,
   CHANGE_DETAIL_ROUTE,
   CHANGES_ROUTE,
+  canonicalWorkspace,
   registerChangeRoute,
-  SNAPSHOT_MAX_ENTRIES,
-  SNAPSHOT_TTL_MS,
   SPECS_ROUTE,
+  workspaceIdentity,
 } from '../src/host/index.ts'
+import { WORKSPACE_READ_ENTRIES_MAX, WorkspaceReads } from '../src/host/workspace-reads.ts'
 
 const { spawnMock, execFileMock } = vi.hoisted(() => ({
   spawnMock: vi.fn(),
@@ -1717,6 +1719,9 @@ function serveDetail(
     if (command[0] === 'list' && command[1] === '--all') {
       return { stdout: listOutput(cwd, options.rows) }
     }
+    if (command[0] === 'list' && command[1] === '--json') {
+      return { stdout: listOutput(cwd, options.rows.filter((row) => row.archived !== true)) }
+    }
     if (command[0] === 'list' && command[1] === '--specs') {
       return { stdout: specsOutput(cwd, options.capabilities ?? []) }
     }
@@ -1931,7 +1936,7 @@ describe('openspec read routes', () => {
     expect(await archivedWarm.json()).toEqual(archivedBody)
   })
 
-  it('answers a warm read from the snapshot and a forced fresh read from the readers', async () => {
+  it('answers a warm read from the shared workspace and a forced fresh read from the readers', async () => {
     const cwd = workspace()
     writeChange(cwd, 'add-auth', { proposal: '# Why\n\nActive.\n' })
     const harness = routeHarness(new Map([['s1', cwd]]))
@@ -1940,7 +1945,13 @@ describe('openspec read routes', () => {
     })
     const first = await harness.request(CHANGES_ROUTE, '?session=s1')
     expect(first.status).toBe(200)
-    const firstBody = await first.json()
+    const firstBody = (await first.json()) as {
+      workspace: string
+      version: number
+      changes: unknown[]
+    }
+    expect(firstBody.workspace).toBe(workspaceIdentity(canonicalWorkspace(cwd)))
+    expect(firstBody.version).toBe(0)
     expect(spawnedCommands()).toEqual([
       ['list', '--all', '--json'],
       ['list', '--specs', '--json'],
@@ -1958,12 +1969,72 @@ describe('openspec read routes', () => {
     expect(spawnedCommands()).toHaveLength(4)
   })
 
-  it('never serves one session the snapshot of another in the same workspace', async () => {
+  it('shares one successful workspace read between two sessions of the same workspace', async () => {
     const cwd = workspace()
+    writeChange(cwd, 'add-auth', { proposal: '# Why\n\nActive.\n' })
     const harness = routeHarness(
       new Map([
         ['s1', cwd],
         ['s2', cwd],
+      ]),
+    )
+    serveDetail(cwd, {
+      rows: [{ name: 'add-auth', completedTasks: 0, totalTasks: 1, status: 'in-progress' }],
+    })
+
+    const first = await harness.request(CHANGES_ROUTE, '?session=s1')
+    expect(first.status).toBe(200)
+    const firstBody = await first.json()
+    expect(spawnedCommands()).toHaveLength(2)
+
+    const shared = await harness.request(CHANGES_ROUTE, '?session=s2')
+    expect(shared.status).toBe(200)
+    expect(await shared.json()).toEqual(firstBody)
+    // The second session joins the same workspace version instead of rerunning the CLI.
+    expect(spawnedCommands()).toHaveLength(2)
+  })
+
+  it('does not share reads between different workspaces', async () => {
+    const first = workspace()
+    const second = workspace()
+    const harness = routeHarness(
+      new Map([
+        ['s1', first],
+        ['s2', second],
+      ]),
+    )
+    const one = spawnQueue()
+    const firstPending = harness.request(CHANGES_ROUTE, '?session=s1')
+    expect(one).toHaveLength(2)
+    expect(one[0]).toBeDefined()
+    expect(one[1]).toBeDefined()
+    complete(one[0] as FakeChild, 0, listOutput(first, []))
+    complete(one[1] as FakeChild, 0, specsOutput(first, []))
+    expect((await firstPending).status).toBe(200)
+
+    const two = spawnQueue()
+    const secondPending = harness.request(CHANGES_ROUTE, '?session=s2')
+    expect(two).toHaveLength(2)
+    complete(two[0] as FakeChild, 0, listOutput(second, []))
+    complete(two[1] as FakeChild, 0, specsOutput(second, []))
+    expect((await secondPending).status).toBe(200)
+    expect(spawnMock.mock.calls.map((call) => call[2])).toMatchObject([
+      { cwd: canonicalWorkspace(first) },
+      { cwd: canonicalWorkspace(first) },
+      { cwd: canonicalWorkspace(second) },
+      { cwd: canonicalWorkspace(second) },
+    ])
+  })
+
+  it('treats aliases of one directory as the same confirmed workspace', async () => {
+    const cwd = workspace()
+    writeChange(cwd, 'add-auth', { proposal: '# Why\n\nActive.\n' })
+    const alias = join(temporaryDirectory('openspec-alias-'), 'ws')
+    directoryLink(cwd, alias)
+    const harness = routeHarness(
+      new Map([
+        ['s1', cwd],
+        ['s2', alias],
       ]),
     )
     serveDetail(cwd, { rows: [] })
@@ -1971,19 +2042,198 @@ describe('openspec read routes', () => {
     const first = await harness.request(CHANGES_ROUTE, '?session=s1')
     expect(first.status).toBe(200)
     await first.json()
+    const aliasRead = await harness.request(CHANGES_ROUTE, '?session=s2')
+    expect(aliasRead.status).toBe(200)
+    // The junction-resolved workspace is one identity, so no second CLI run.
+    expect(spawnedCommands()).toHaveLength(2)
+  })
+
+  it('never answers a lost session or an unconfirmed root from shared data', async () => {
+    const cwd = workspace()
+    const harness = routeHarness(new Map([['s1', cwd]]))
+    serveDetail(cwd, { rows: [] })
+    expect((await harness.request(CHANGES_ROUTE, '?session=s1')).status).toBe(200)
     expect(spawnedCommands()).toHaveLength(2)
 
-    const warm = await harness.request(CHANGES_ROUTE, '?session=s1')
+    const lost = await harness.request(CHANGES_ROUTE, '?session=s2')
+    expect(lost.status).toBe(400)
+    await expect(lost.json()).resolves.toEqual({ error: 'The session is not live in this host.' })
+    expect(spawnedCommands()).toHaveLength(2)
+
+    const missingRoot = workspace(false)
+    const rootless = routeHarness(new Map([['s1', missingRoot]]))
+    const refused = await rootless.request(CHANGES_ROUTE, '?session=s1')
+    expect(refused.status).toBe(500)
+    await expect(refused.json()).resolves.toEqual({ error: NO_LOCAL_ROOT_MESSAGE })
+    expect(spawnedCommands()).toHaveLength(2)
+  })
+
+  it('reuses one CLI membership read when a detail opens on the warm list', async () => {
+    const cwd = workspace()
+    const directory = writeChange(cwd, 'add-auth', {
+      proposal: '# Why\n\nActive.\n',
+      tasks: '- [ ] one\n',
+      specs: { alpha: '# Delta\n' },
+    })
+    const harness = routeHarness(new Map([['s1', cwd]]))
+    serveDetail(cwd, {
+      rows: [{ name: 'add-auth', completedTasks: 0, totalTasks: 1, status: 'in-progress' }],
+      deltas: [{ spec: 'alpha', operation: 'ADDED' }],
+      taskPaths: [join(directory, 'tasks.md')],
+    })
+
+    expect((await harness.request(CHANGES_ROUTE, '?session=s1&active=1')).status).toBe(200)
+    expect(spawnedCommands()).toEqual([['list', '--json']])
+
+    const detail = await harness.request(CHANGE_DETAIL_ROUTE, '?session=s1&name=add-auth')
+    expect(detail.status).toBe(200)
+    expect((await detail.json()) as { change: { archived: boolean } }).toMatchObject({
+      change: { archived: false },
+    })
+    // The detail shares the list's membership read; only its own named reads run.
+    expect(
+      spawnedCommands().filter((command) => command[0] === 'list' && command[1] === '--json'),
+    ).toHaveLength(1)
+    expect(spawnedCommands()).toEqual([
+      ['list', '--json'],
+      ['status', '--change', 'add-auth', '--json'],
+      ['show', 'add-auth', '--json', '--type', 'change'],
+    ])
+
+    // A warm detail is served from the shared read without another CLI call.
+    const warm = await harness.request(CHANGE_DETAIL_ROUTE, '?session=s1&name=add-auth')
     expect(warm.status).toBe(200)
-    await warm.json()
-    // The first session's second read is served from its own snapshot.
-    expect(spawnedCommands()).toHaveLength(2)
+    expect(spawnedCommands()).toHaveLength(3)
+  })
 
-    const other = await harness.request(CHANGES_ROUTE, '?session=s2')
-    expect(other.status).toBe(200)
-    await other.json()
-    // The second session has no snapshot yet, so it reads instead of reusing s1's body.
-    expect(spawnedCommands()).toHaveLength(4)
+  it('coalesces simultaneous list and detail readers into one membership read', async () => {
+    const cwd = workspace()
+    const directory = writeChange(cwd, 'add-auth', {
+      proposal: '# Why\n\nActive.\n',
+      tasks: '- [ ] one\n',
+    })
+    const harness = routeHarness(new Map([['s1', cwd]]))
+    const children = spawnQueue()
+    const listPending = harness.request(CHANGES_ROUTE, '?session=s1&active=1')
+    const detailPending = harness.request(CHANGE_DETAIL_ROUTE, '?session=s1&name=add-auth')
+    // One active membership read is shared; the detail's named reads wait for it.
+    expect(children).toHaveLength(1)
+    complete(
+      children[0] as FakeChild,
+      0,
+      listOutput(cwd, [
+        { name: 'add-auth', completedTasks: 0, totalTasks: 1, status: 'in-progress' },
+      ]),
+    )
+    await vi.waitFor(() => {
+      expect(children).toHaveLength(3)
+    })
+    // The detail's own named reads start after the shared membership settles.
+    complete(
+      children[1] as FakeChild,
+      0,
+      statusOutput(cwd, 'add-auth', [join(directory, 'tasks.md')]),
+    )
+    complete(children[2] as FakeChild, 0, changeShowOutput(cwd, []))
+
+    const [listResponse, detailResponse] = await Promise.all([listPending, detailPending])
+    expect(listResponse.status).toBe(200)
+    expect(detailResponse.status).toBe(200)
+    expect(
+      spawnedCommands().filter((command) => command[0] === 'list' && command[1] === '--json'),
+    ).toHaveLength(1)
+  })
+
+  it('refuses a detail whose shared membership expired with the write it missed', async () => {
+    const cwd = workspace()
+    writeChange(cwd, 'add-auth', { proposal: '# Why\n\nActive.\n' })
+    const harness = routeHarness(new Map([['s1', cwd]]))
+    const rows: CliRow[] = [
+      { name: 'add-auth', completedTasks: 0, totalTasks: 1, status: 'in-progress' },
+    ]
+    autoCli((args) => {
+      const command = commandOf(args)
+      if (command[0] === 'list' && command[1] === '--json') {
+        return { stdout: listOutput(cwd, rows) }
+      }
+      if (command[0] === 'list' && command[1] === '--specs') {
+        return { stdout: specsOutput(cwd, []) }
+      }
+      return { stdout: '', code: 1, stderr: 'unexpected call' }
+    })
+
+    const first = await harness.request(CHANGES_ROUTE, '?session=s1&active=1')
+    const firstBody = (await first.json()) as { version: number }
+    rows.length = 0
+    const detail = await harness.request(
+      CHANGE_DETAIL_ROUTE,
+      `?session=s1&name=add-auth&fresh=1&version=${String(firstBody.version)}`,
+    )
+    expect(detail.status).toBe(400)
+    await expect(detail.json()).resolves.toEqual({ error: unreportedChangeMessage('add-auth') })
+    expect(spawnedCommands().filter((command) => command[1] === '--json')).toHaveLength(2)
+  })
+
+  it('refuses a detail directory that links outside the OpenSpec root', async () => {
+    const cwd = workspace()
+    const outside = temporaryDirectory('openspec-outside-')
+    writeFileSync(join(outside, 'proposal.md'), '# Outside\n')
+    mkdirSync(join(cwd, 'openspec', 'changes'), { recursive: true })
+    directoryLink(outside, join(cwd, 'openspec', 'changes', 'add-auth'))
+    const harness = routeHarness(new Map([['s1', cwd]]))
+    serveDetail(cwd, {
+      rows: [{ name: 'add-auth', completedTasks: 0, totalTasks: 1, status: 'in-progress' }],
+    })
+    const detail = await harness.request(CHANGE_DETAIL_ROUTE, '?session=s1&name=add-auth')
+    expect(detail.status).toBe(500)
+    await expect(detail.json()).resolves.toEqual({ error: OUTSIDE_ROOT_MESSAGE })
+  })
+
+  it('never publishes a read from before a write and keeps the new version current', async () => {
+    const cwd = workspace()
+    writeChange(cwd, 'add-auth', { proposal: '# Why\n\nActive.\n' })
+    const reads = new WorkspaceReads()
+    const children = spawnQueue()
+    const rowsOf = (name: string, completedTasks: number) => ({
+      changes: [
+        {
+          name,
+          completedTasks,
+          totalTasks: 1,
+          status: 'in-progress' as const,
+          modified: '2026-11-05T00:00:00.000Z',
+          archived: false,
+        },
+      ],
+      archived: [],
+    })
+
+    // The oldest read starts before the first write and stays open.
+    const oldest = reads.read(cwd, 'rows', () => readWorkspaceChangeRows(cwd))
+    expect(reads.versionOf(cwd)).toBe(0)
+    expect(reads.invalidate(cwd)).toBe(1)
+    const second = reads.read(cwd, 'rows', () => readWorkspaceChangeRows(cwd))
+    // Two sessions join the same current-version read instead of starting a third.
+    const joined = reads.read(cwd, 'rows', () => readWorkspaceChangeRows(cwd))
+    expect(reads.invalidate(cwd)).toBe(2)
+    const newest = reads.read(cwd, 'rows', () => readWorkspaceChangeRows(cwd))
+    expect(children).toHaveLength(3)
+
+    const newestRows = rowsOf('newest', 1)
+    const secondRows = rowsOf('second', 0)
+    const oldestRows = rowsOf('oldest', 0)
+    complete(children[2] as FakeChild, 0, listOutput(cwd, [...newestRows.changes]))
+    complete(children[1] as FakeChild, 0, listOutput(cwd, [...secondRows.changes]))
+    complete(children[0] as FakeChild, 0, listOutput(cwd, [...oldestRows.changes]))
+
+    await expect(newest).resolves.toEqual({ version: 2, value: newestRows })
+    await expect(second).resolves.toEqual({ version: 1, value: secondRows })
+    await expect(joined).resolves.toEqual({ version: 1, value: secondRows })
+    // The obsolete completion reaches only its own caller and publishes nothing.
+    await expect(oldest).resolves.toEqual({ version: 0, value: oldestRows })
+    expect(spawnMock).toHaveBeenCalledTimes(3)
+    expect(reads.retainedVersion(cwd, 'rows')).toBe(2)
+    expect(reads.retained(cwd, 'rows')?.value).toEqual(newestRows)
   })
 
   it('does not store a failed read', async () => {
@@ -2009,7 +2259,7 @@ describe('openspec read routes', () => {
     expect(spawnMock).toHaveBeenCalledTimes(4)
   })
 
-  it('expires a stored read after the snapshot window', async () => {
+  it('retains a current read past the old snapshot window until a write or a forced read', async () => {
     vi.useFakeTimers()
     try {
       const cwd = workspace()
@@ -2020,10 +2270,16 @@ describe('openspec read routes', () => {
       await first.json()
       expect(spawnMock).toHaveBeenCalledTimes(2)
 
-      vi.advanceTimersByTime(SNAPSHOT_TTL_MS)
-      const expired = await harness.request(CHANGES_ROUTE, '?session=s1')
-      expect(expired.status).toBe(200)
-      await expired.json()
+      vi.advanceTimersByTime(60_000)
+      const retained = await harness.request(CHANGES_ROUTE, '?session=s1')
+      expect(retained.status).toBe(200)
+      await retained.json()
+      // The version is still current, so time alone does not rerun a reader.
+      expect(spawnMock).toHaveBeenCalledTimes(2)
+
+      const forced = await harness.request(CHANGES_ROUTE, '?session=s1&fresh=1')
+      expect(forced.status).toBe(200)
+      await forced.json()
       expect(spawnMock).toHaveBeenCalledTimes(4)
     } finally {
       vi.useRealTimers()
@@ -2056,10 +2312,10 @@ describe('openspec read routes', () => {
     expect(await firstResponse.json()).toEqual(await secondResponse.json())
   })
 
-  it('evicts the oldest stored read past the per-workspace entry limit', async () => {
+  it('evicts the oldest retained read past the per-workspace entry limit', async () => {
     const cwd = workspace()
     const ids = Array.from(
-      { length: SNAPSHOT_MAX_ENTRIES + 1 },
+      { length: WORKSPACE_READ_ENTRIES_MAX + 1 },
       (_, index) => `cap-${String(index)}`,
     )
     for (const id of ids) writeSpec(cwd, id, `# ${id}\n`)
@@ -2084,7 +2340,370 @@ describe('openspec read routes', () => {
     const oldest = await harness.request(SPECS_ROUTE, `?session=s1&id=${ids[0] ?? ''}`)
     expect(oldest.status).toBe(200)
     await oldest.json()
+    // The evicted capability is read again; its cached inventory and membership
+    // may still be current, so only the capability's own named read must rerun.
+    expect(spawnMock.mock.calls.length).toBeGreaterThan(reads)
+    expect(
+      spawnedCommands().filter(
+        (command) => command[0] === 'show' && command[1] === ids[0] && command[4] === 'spec',
+      ),
+    ).toHaveLength(2)
+  })
+
+  it('returns the change header and requested artifact before the named readers', async () => {
+    const cwd = workspace()
+    const directory = writeChange(cwd, 'add-auth', {
+      proposal: '# Why\n\nActive.\n',
+      nestedTasks: { 'plan.md': '- [ ] one\n' },
+      specs: { alpha: '# Delta\n' },
+    })
+    const harness = routeHarness(new Map([['s1', cwd]]))
+    serveDetail(cwd, {
+      rows: [{ name: 'add-auth', completedTasks: 0, totalTasks: 1, status: 'in-progress' }],
+      deltas: [{ spec: 'alpha', operation: 'ADDED' }],
+      taskPaths: [join(directory, 'tasks', 'plan.md')],
+    })
+    const children = spawnQueue()
+    const fastPending = harness.request(CHANGE_DETAIL_ROUTE, '?session=s1&name=add-auth&fast=1')
+    expect(children).toHaveLength(1)
+    complete(
+      children[0] as FakeChild,
+      0,
+      listOutput(cwd, [
+        { name: 'add-auth', completedTasks: 0, totalTasks: 1, status: 'in-progress' },
+      ]),
+    )
+    const fastResponse = await fastPending
+    expect(fastResponse.status).toBe(200)
+    const fast = (await fastResponse.json()) as {
+      change: {
+        artifacts: { proposal: string | null; tasks: string | null }
+        specs: Array<{ capability: string; body: string }>
+        deltas?: unknown
+        taskFiles?: unknown
+        version?: number
+      }
+      pending: string[]
+    }
+    expect(fast.change.artifacts.proposal).toBe('# Why\n\nActive.\n')
+    expect(fast.change.artifacts.tasks).toBeNull()
+    expect(fast.change.specs).toEqual([
+      { capability: 'alpha', body: '# Delta\n', modified: expect.any(String) },
+    ])
+    expect(fast.change).not.toHaveProperty('deltas')
+    expect(fast.pending).toEqual(['deltas', 'tasks', 'commit'])
+    // No show, status or Git read runs before the artifact is ready.
+    expect(children).toHaveLength(1)
+    expect(execFileMock).not.toHaveBeenCalled()
+
+    const restPending = harness.request(CHANGE_DETAIL_ROUTE, '?session=s1&name=add-auth&rest=1')
+    await vi.waitFor(() => {
+      expect(children).toHaveLength(3)
+    })
+    complete(
+      children[1] as FakeChild,
+      0,
+      statusOutput(cwd, 'add-auth', [join(directory, 'tasks', 'plan.md')]),
+    )
+    complete(children[2] as FakeChild, 0, changeShowOutput(cwd, []))
+    const restResponse = await restPending
+    expect(restResponse.status).toBe(200)
+    const rest = (await restResponse.json()) as {
+      extra: {
+        deltas: unknown[]
+        taskFiles: Array<{ path: string; body: string }>
+        commit: unknown
+      }
+    }
+    expect(rest.extra.deltas).toEqual([])
+    expect(rest.extra.taskFiles).toHaveLength(1)
+    expect(rest.extra.taskFiles[0]?.path).toBe('openspec/changes/add-auth/tasks/plan.md')
+    expect(rest.extra.taskFiles[0]?.body).toBe('- [ ] one\n')
+    expect(rest.extra.commit).toBeNull()
+  })
+
+  it('returns an archived header with parsed deltas and loads its task files later', async () => {
+    const cwd = workspace()
+    writeChange(
+      cwd,
+      '2026-10-27-old',
+      {
+        proposal: '# Why\n\nOld.\n',
+        specs: { alpha: '## ADDED Requirements\n\n### Requirement: Old\n\nOld text.\n' },
+        nestedTasks: { 'plan.md': '- [x] one\n' },
+      },
+      true,
+    )
+    const harness = routeHarness(new Map([['s1', cwd]]))
+    serveDetail(cwd, {
+      rows: [
+        {
+          name: '2026-10-27-old',
+          completedTasks: 1,
+          totalTasks: 1,
+          status: 'complete',
+          archived: true,
+        },
+      ],
+    })
+    const fastResponse = await harness.request(
+      CHANGE_DETAIL_ROUTE,
+      '?session=s1&name=2026-10-27-old&archived=1&fast=1',
+    )
+    expect(fastResponse.status).toBe(200)
+    const fast = (await fastResponse.json()) as {
+      change: { archived: boolean; deltas: unknown[] }
+      pending: string[]
+    }
+    expect(fast.change.archived).toBe(true)
+    expect(fast.change.deltas).toEqual([
+      {
+        capability: 'alpha',
+        operation: 'ADDED',
+        requirements: [{ name: 'Old', text: 'Old text.', scenarios: [] }],
+      },
+    ])
+    expect(fast.pending).toEqual(['tasks', 'commit'])
+
+    const restResponse = await harness.request(
+      CHANGE_DETAIL_ROUTE,
+      '?session=s1&name=2026-10-27-old&archived=1&rest=1',
+    )
+    expect(restResponse.status).toBe(200)
+    const rest = (await restResponse.json()) as {
+      extra: { taskFiles: Array<{ path: string }> }
+    }
+    expect(rest.extra.taskFiles.map((file) => file.path)).toEqual([
+      'openspec/changes/archive/2026-10-27-old/tasks/plan.md',
+    ])
+  })
+
+  it('reuses the named change readers until its version changes', async () => {
+    const cwd = workspace()
+    const directory = writeChange(cwd, 'add-auth', {
+      proposal: '# Why\n\nActive.\n',
+      tasks: '- [ ] one\n',
+    })
+    const harness = routeHarness(new Map([['s1', cwd]]))
+    serveDetail(cwd, {
+      rows: [{ name: 'add-auth', completedTasks: 0, totalTasks: 1, status: 'in-progress' }],
+      taskPaths: [join(directory, 'tasks.md')],
+    })
+    const fast = await harness.request(CHANGE_DETAIL_ROUTE, '?session=s1&name=add-auth&fast=1')
+    const fastBody = (await fast.json()) as { version: number }
+    const firstRest = await harness.request(CHANGE_DETAIL_ROUTE, '?session=s1&name=add-auth&rest=1')
+    expect(firstRest.status).toBe(200)
+    const reads = spawnMock.mock.calls.length
+
+    const warmRest = await harness.request(CHANGE_DETAIL_ROUTE, '?session=s1&name=add-auth&rest=1')
+    expect(warmRest.status).toBe(200)
+    expect(spawnMock.mock.calls.length).toBe(reads)
+
+    const renewed = await harness.request(
+      CHANGE_DETAIL_ROUTE,
+      `?session=s1&name=add-auth&rest=1&fresh=1&version=${String(fastBody.version)}`,
+    )
+    expect(renewed.status).toBe(200)
     expect(spawnMock.mock.calls.length).toBe(reads + 3)
+  })
+
+  it('reuses one capability inventory for the inventory, count and named validation', async () => {
+    const cwd = workspace()
+    writeSpec(cwd, 'alpha', '# Alpha\n\n## Purpose\n\nShows it.\n')
+    writeSpec(cwd, 'beta', '# Beta\n\n## Purpose\n\nAlso shows it.\n')
+    const harness = routeHarness(new Map([['s1', cwd]]))
+    const children = spawnQueue()
+    const inventoryPending = harness.request(SPECS_ROUTE, '?session=s1')
+    expect(children).toHaveLength(2)
+    complete(
+      children[0] as FakeChild,
+      0,
+      specsOutput(cwd, [
+        { id: 'alpha', requirementCount: 1 },
+        { id: 'beta', requirementCount: 2 },
+      ]),
+    )
+    complete(children[1] as FakeChild, 0, listOutput(cwd, []))
+    const inventory = await inventoryPending
+    expect(inventory.status).toBe(200)
+    const inventoryBody = (await inventory.json()) as { capabilities: Array<{ id: string }> }
+    expect(inventoryBody.capabilities.map((row) => row.id)).toEqual(['alpha', 'beta'])
+
+    // The named capability reuses that inventory: no list call runs again.
+    const fastChildren = spawnQueue()
+    const fast = await harness.request(SPECS_ROUTE, '?session=s1&id=alpha&fast=1')
+    expect(fast.status).toBe(200)
+    expect(fastChildren).toHaveLength(0)
+    const fastBody = (await fast.json()) as {
+      capability: { id: string; body: string; purpose: string }
+      pending: string[]
+    }
+    expect(fastBody.capability).toMatchObject({
+      id: 'alpha',
+      body: '# Alpha\n\n## Purpose\n\nShows it.\n',
+      purpose: 'Shows it.',
+    })
+    expect(fastBody.pending).toEqual(['purpose', 'requirements', 'history', 'commit'])
+
+    const restChildren = spawnQueue()
+    const restPending = harness.request(SPECS_ROUTE, '?session=s1&id=alpha&rest=1')
+    await vi.waitFor(() => {
+      expect(restChildren).toHaveLength(1)
+    })
+    complete(
+      restChildren[0] as FakeChild,
+      0,
+      specShowOutput(cwd, 'alpha', 'Shows it.', [
+        requirement({ name: 'A', text: 'The system SHALL work.' }),
+      ]),
+    )
+    const restBody = (await (await restPending).json()) as {
+      extra: { requirements: unknown[]; history: unknown[] }
+    }
+    expect(restBody.extra.requirements).toEqual([
+      { name: 'A', text: 'The system SHALL work.', scenarios: [] },
+    ])
+    expect(restBody.extra.history).toEqual([])
+  })
+
+  it('renders the capability body while its history read is pending', async () => {
+    const cwd = workspace()
+    writeSpec(cwd, 'alpha', '# Alpha\n\n## Purpose\n\nShows it.\n')
+    const harness = routeHarness(new Map([['s1', cwd]]))
+    serveDetail(cwd, {
+      rows: [],
+      capabilities: [{ id: 'alpha', requirementCount: 1 }],
+    })
+    // Warm the inventory first, then hold every later Git callback.
+    const inventory = await harness.request(SPECS_ROUTE, '?session=s1')
+    expect(inventory.status).toBe(200)
+    await inventory.json()
+
+    const held: Array<() => void> = []
+    let gitCalls = 0
+    execFileMock.mockImplementation(
+      (
+        _file: string,
+        _args: string[],
+        _options: unknown,
+        callback: (error: Error | null, stdout?: string) => void,
+      ) => {
+        const call = gitCalls
+        gitCalls += 1
+        held.push(() =>
+          call === 0
+            ? callback(
+                null,
+                '\0abc1234\t2026-11-01T10:00:00+03:00\tcommit\nopenspec/specs/alpha/spec.md\n',
+              )
+            : callback(new Error('no remote')),
+        )
+      },
+    )
+    const restChildren = spawnQueue()
+    const restPending = harness.request(SPECS_ROUTE, '?session=s1&id=alpha&rest=1')
+    await vi.waitFor(() => {
+      expect(restChildren).toHaveLength(1)
+    })
+    complete(
+      restChildren[0] as FakeChild,
+      0,
+      specShowOutput(cwd, 'alpha', '', [
+        requirement({ name: 'A', text: 'The system SHALL work.' }),
+      ]),
+    )
+    await vi.waitFor(() => {
+      expect(held.length).toBeGreaterThanOrEqual(1)
+    })
+
+    // The accepted body and requirement count are already available.
+    const fast = await harness.request(SPECS_ROUTE, '?session=s1&id=alpha&fast=1')
+    expect(fast.status).toBe(200)
+    const fastBody = (await fast.json()) as { capability: { body: string } }
+    expect(fastBody.capability.body).toContain('# Alpha')
+
+    // Release the log read, then the origin-remote read it starts next.
+    for (let index = 0; index < 2; index += 1) {
+      await vi.waitFor(() => {
+        expect(held.length).toBeGreaterThan(0)
+      })
+      held.shift()?.()
+    }
+    const rest = await restPending
+    expect(rest.status).toBe(200)
+  })
+
+  it('bounds the purpose fallback and renews it after a spec edit', async () => {
+    const cwd = workspace()
+    const ids = ['a', 'b', 'c', 'd', 'e', 'f']
+    for (const id of ids) writeSpec(cwd, id, `# ${id}\n`)
+    const harness = routeHarness(new Map([['s1', cwd]]))
+    const children = spawnQueue()
+    const pending = harness.request(SPECS_ROUTE, '?session=s1')
+    expect(children).toHaveLength(2)
+    complete(
+      children[0] as FakeChild,
+      0,
+      specsOutput(
+        cwd,
+        ids.map((id) => ({ id, requirementCount: 1 })),
+      ),
+    )
+    complete(children[1] as FakeChild, 0, listOutput(cwd, []))
+    await vi.waitFor(() => {
+      expect(children).toHaveLength(6)
+    })
+    // At most four `show --type spec` fallbacks run at once.
+    expect(children).toHaveLength(6)
+    const shows = children.slice(2)
+    for (const child of shows.slice(0, 4)) {
+      complete(child as FakeChild, 0, specShowOutput(cwd, 'x', 'Overview.', []))
+    }
+    await vi.waitFor(() => {
+      expect(children).toHaveLength(8)
+    })
+    for (const child of children.slice(6)) {
+      complete(child as FakeChild, 0, specShowOutput(cwd, 'x', 'Overview.', []))
+    }
+    const response = await pending
+    expect(response.status).toBe(200)
+    const body = (await response.json()) as { capabilities: Array<{ purpose: string }> }
+    expect(body.capabilities.map((row) => row.purpose)).toEqual(ids.map(() => 'Overview.'))
+    const counts = spawnMock.mock.calls.length
+
+    // A warm inventory reuses every successful fallback without a CLI run.
+    const warm = await harness.request(SPECS_ROUTE, '?session=s1')
+    expect(warm.status).toBe(200)
+    expect(spawnMock.mock.calls.length).toBe(counts)
+
+    // A write invalidates the version: one fresh inventory reruns the fallbacks.
+    const freshChildren = spawnQueue()
+    const fresh = harness.request(SPECS_ROUTE, '?session=s1&fresh=1&version=0')
+    await vi.waitFor(() => {
+      expect(freshChildren).toHaveLength(2)
+    })
+    complete(
+      freshChildren[0] as FakeChild,
+      0,
+      specsOutput(
+        cwd,
+        ids.map((id) => ({ id, requirementCount: 1 })),
+      ),
+    )
+    complete(freshChildren[1] as FakeChild, 0, listOutput(cwd, []))
+    await vi.waitFor(() => {
+      expect(freshChildren).toHaveLength(6)
+    })
+    for (const child of freshChildren.slice(2, 6)) {
+      complete(child as FakeChild, 0, specShowOutput(cwd, 'x', 'Overview.', []))
+    }
+    await vi.waitFor(() => {
+      expect(freshChildren).toHaveLength(8)
+    })
+    for (const child of freshChildren.slice(6)) {
+      complete(child as FakeChild, 0, specShowOutput(cwd, 'x', 'Overview.', []))
+    }
+    expect((await fresh).status).toBe(200)
   })
 
   it('serves the capability inventory with purpose and provenance', async () => {
@@ -2163,8 +2782,8 @@ describe('openspec read routes', () => {
     const change = await harness.request(CHANGE_DETAIL_ROUTE, '?session=s1&name=add-auth')
     expect(change.status).toBe(400)
     await expect(change.json()).resolves.toEqual({ error: unreportedChangeMessage('add-auth') })
-    // Only the family list ran; no named show or status call reached the CLI.
-    expect(spawnedCommands()).toEqual([['list', '--all', '--json']])
+    // Only the active family list ran; no named show or status call reached the CLI.
+    expect(spawnedCommands()).toEqual([['list', '--json']])
 
     const capability = await harness.request(SPECS_ROUTE, '?session=s1&id=missing')
     expect(capability.status).toBe(400)
@@ -2172,7 +2791,7 @@ describe('openspec read routes', () => {
       error: unreportedCapabilityMessage('missing'),
     })
     expect(spawnedCommands()).toEqual([
-      ['list', '--all', '--json'],
+      ['list', '--json'],
       ['list', '--specs', '--json'],
     ])
   })
@@ -2182,7 +2801,7 @@ describe('openspec read routes', () => {
     const harness = routeHarness(new Map([['s1', cwd]]))
     autoCli((args) => {
       const command = commandOf(args)
-      if (command[0] === 'list' && command[1] === '--all') {
+      if (command[0] === 'list' && command[1] === '--json') {
         return { stdout: '', code: 1, stderr: 'not a valid workspace' }
       }
       return { stdout: '', code: 1, stderr: 'inventory unavailable' }
@@ -2190,7 +2809,7 @@ describe('openspec read routes', () => {
     const change = await harness.request(CHANGE_DETAIL_ROUTE, '?session=s1&name=add-auth')
     expect(change.status).toBe(500)
     await expect(change.json()).resolves.toEqual({
-      error: '`openspec list --all` failed: not a valid workspace',
+      error: '`openspec list` failed: not a valid workspace',
     })
 
     const inventory = await harness.request(SPECS_ROUTE, '?session=s1')

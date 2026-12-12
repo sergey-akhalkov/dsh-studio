@@ -1,10 +1,12 @@
-import { readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { readFileSync, realpathSync, statSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { listWorkspaceCapabilityRows, readWorkspaceCapability, readWorkspaceChange, UnreportedItemError, } from './change-detail.js';
-import { archiveWorkspaceChange, listWorkspaceChanges, } from './change-list.js';
+import { assertReportedCapability, limitConcurrency, listWorkspaceCapabilityRows, readCapabilityOverview, readWorkspaceCapability, readWorkspaceCapabilityExtra, readWorkspaceCapabilityHeader, readWorkspaceChange, readWorkspaceChangeExtra, readWorkspaceChangeHeader, UnreportedItemError, } from './change-detail.js';
+import { archiveWorkspaceChange, enrichActiveChanges, enrichArchivedChanges, listWorkspaceCapabilities, listWorkspaceChanges, NO_LOCAL_ROOT_MESSAGE, readActiveWorkspaceRows, readWorkspaceChangeRows, scanArchiveProducers, } from './change-list.js';
 import { registerWorkflowsContribution } from './workflows.js';
+import { WorkspaceReads } from './workspace-reads.js';
 /**
  * OpenSpec plugin: registers the six generated core skills from a pinned
  * upstream release as on-demand catalog entries in the profile's global skill
@@ -307,78 +309,88 @@ async function withReviewFacts(list, workspace, status) {
 function boundedReason(text) {
     return text.length > 500 ? `${text.slice(0, 499)}…` : text;
 }
-/**
- * How long a stored route response answers a repeated read before the readers
- * run again. Every read triggered by a file change, a refresh, or a retry
- * passes `fresh=1`, so the window only covers a panel reopen or a segment
- * return.
- */
-export const SNAPSHOT_TTL_MS = 5_000;
-/** Most stored responses kept per workspace; the oldest read is dropped first. */
-export const SNAPSHOT_MAX_ENTRIES = 32;
-/** The request identity the route already uses: session, view, item, family. */
-function snapshotKey(session, view, item, archived) {
-    return `${session}\u0000${view}\u0000${item}\u0000${archived ? 'archived' : 'active'}`;
-}
-/** Drop every entry past the window and every workspace store left empty. */
-function pruneSnapshots(stores, now) {
-    for (const [workspace, store] of stores) {
-        for (const [key, entry] of store.entries) {
-            if (now - entry.at >= SNAPSHOT_TTL_MS)
-                store.entries.delete(key);
-        }
-        if (store.entries.size === 0 && store.reads.size === 0)
-            stores.delete(workspace);
+/** Canonical path of one confirmed workspace; aliases of one directory share reads. */
+export function canonicalWorkspace(workspace) {
+    try {
+        return realpathSync.native(workspace);
+    }
+    catch {
+        return resolve(workspace);
     }
 }
 /**
- * Serve one repeated read from the workspace snapshot, or run and store it.
- *
- * A stored value inside the window wins unless the request passes `fresh=1`;
- * a concurrent request joins the in-flight read for the same key. Only a
- * successful read is stored, and a newer read always replaces an older one
- * that started before it.
+ * An opaque, stable identity of one confirmed workspace. The client keys its
+ * page memory by it, so two sessions of the same directory can share a paint
+ * without either supplying a path.
  */
-async function snapshotRead(stores, workspace, key, fresh, read) {
-    pruneSnapshots(stores, Date.now());
-    let store = stores.get(workspace);
-    if (store === undefined) {
-        store = { entries: new Map(), reads: new Map() };
-        stores.set(workspace, store);
+export function workspaceIdentity(workspace) {
+    return createHash('sha256').update(workspace).digest('hex').slice(0, 16);
+}
+/**
+ * Resolve the live session's workspace, canonicalize it, and confirm its own
+ * local `openspec/` root before any shared read can answer. A session that is
+ * not live, and a workspace whose root is missing, never reach shared data.
+ */
+function readWorkspaceOf(services, request) {
+    const resolved = sessionWorkspace(services, request);
+    if ('response' in resolved)
+        return resolved;
+    const workspace = canonicalWorkspace(resolved.workspace);
+    try {
+        if (statSync(join(workspace, 'openspec')).isDirectory())
+            return { workspace };
     }
-    if (!fresh) {
-        const stored = store.entries.get(key);
-        if (stored !== undefined)
-            return stored.value;
-        const running = store.reads.get(key);
-        if (running !== undefined)
-            return running;
+    catch {
+        // The root is missing or unreadable; the shared stores must not answer.
     }
-    const run = read().then((value) => {
-        // A newer read for this key owns the entry; an older one never publishes.
-        if (store.reads.get(key) !== run)
-            return value;
-        store.reads.delete(key);
-        store.entries.delete(key);
-        store.entries.set(key, { at: Date.now(), value });
-        while (store.entries.size > SNAPSHOT_MAX_ENTRIES) {
-            const oldest = store.entries.keys().next().value;
-            if (oldest === undefined)
-                break;
-            store.entries.delete(oldest);
-        }
-        return value;
-    }, (error) => {
-        if (store.reads.get(key) === run)
-            store.reads.delete(key);
-        throw error;
+    return { response: jsonResponse(500, { error: NO_LOCAL_ROOT_MESSAGE }) };
+}
+/** The current-version CLI membership rows of one workspace, shared by list and detail. */
+function workspaceMembership(reads, workspace, fresh = false) {
+    return reads.read(workspace, 'rows', () => readWorkspaceChangeRows(workspace), { fresh });
+}
+/** The active-only membership in the shape a change detail validates against. */
+function workspaceActiveMembership(reads, workspace, fresh = false) {
+    return workspaceActiveRows(reads, workspace, fresh).then((read) => ({
+        version: read.version,
+        value: { changes: read.value, archived: [] },
+    }));
+}
+/** The current-version capability inventory, shared by the list and the Specs view. */
+function workspaceCapabilities(reads, workspace, fresh = false) {
+    return reads.read(workspace, 'capabilities', () => listWorkspaceCapabilities(workspace), {
+        fresh,
     });
-    store.reads.set(key, run);
-    return run;
 }
-/** A completed archive drops every stored response of that workspace. */
-function clearWorkspaceSnapshots(stores, workspace) {
-    stores.delete(workspace);
+/** The current-version active-only CLI rows of one workspace. */
+function workspaceActiveRows(reads, workspace, fresh = false) {
+    return reads.read(workspace, 'activeRows', () => readActiveWorkspaceRows(workspace), { fresh });
+}
+/** The archive producer index, deferred until a Specs or history read needs it. */
+function workspaceProducers(reads, workspace, fresh = false) {
+    return reads.read(workspace, 'producers', () => Promise.resolve().then(() => scanArchiveProducers(workspace)), { fresh });
+}
+/**
+ * One shared route read. The request's `fresh=1` forces verification even when
+ * a current value is retained, and a request that displays the workspace's
+ * current version and observed a write advances that version first, so no
+ * in-flight read from before the write can publish. A request whose displayed
+ * version is older than the current one already has a post-write read in hand:
+ * it joins that version instead of starting another CLI run.
+ */
+function routeRead(reads, workspace, request, name, run) {
+    const params = new URL(request.url).searchParams;
+    const fresh = params.get('fresh') === '1';
+    const observed = params.get('version');
+    const current = reads.versionOf(workspace);
+    const reconcile = fresh && (observed === null || observed === String(current));
+    if (reconcile && observed !== null)
+        reads.invalidate(workspace);
+    return reads.read(workspace, name, () => run(reconcile), { fresh: reconcile });
+}
+/** The additive response fields every read route carries. */
+function readResponse(workspace, version) {
+    return { workspace: workspaceIdentity(workspace), version };
 }
 /**
  * Register the workspace-scoped OpenSpec routes on the Host's fetch registry:
@@ -397,20 +409,144 @@ function registerRoutes(ctx) {
     const services = changeRouteServices(ctx);
     if (services === undefined)
         return;
-    const snapshots = new Map();
+    const reads = new WorkspaceReads();
+    // One overview fallback at a time per capability; the bounded wrapper keeps an
+    // inventory with many purpose-less specs from spawning one CLI per row at once.
+    const overviewLimit = limitConcurrency(4);
+    const overviewOf = (workspace, id, fresh) => overviewLimit(() => reads
+        .read(workspace, `overview:${id}`, () => readCapabilityOverview(workspace, id), { fresh })
+        .then((read) => read.value));
     const routes = [
         {
             path: CHANGES_ROUTE,
             methods: ['GET'],
             requestBody: 'buffered',
             async fetch(request) {
-                const resolved = sessionWorkspace(services, request);
+                const resolved = readWorkspaceOf(services, request);
                 if ('response' in resolved)
                     return resolved.response;
-                const fresh = new URL(request.url).searchParams.get('fresh') === '1';
+                const workspace = resolved.workspace;
+                const params = new URL(request.url).searchParams;
+                const rowName = params.get('row');
+                if (rowName !== null) {
+                    // One affected row after a save: the CLI-confirmed name gates the
+                    // read and only that row's files are enriched.
+                    try {
+                        const result = await routeRead(reads, workspace, request, `row:${rowName}`, async (fresh) => {
+                            const rows = await workspaceActiveRows(reads, workspace, fresh);
+                            const row = rows.value.find((entry) => entry.name === rowName);
+                            if (row === undefined)
+                                return { row: null, removed: true };
+                            const [enriched] = await enrichActiveChanges(workspace, [row]);
+                            const listed = await withReviewFacts({
+                                changes: enriched === undefined ? [] : [enriched],
+                                archived: [],
+                                counts: {
+                                    active: rows.value.length,
+                                    archived: 0,
+                                    capabilities: 0,
+                                },
+                            }, workspace, reviewStatusOf(ctx));
+                            return {
+                                row: listed.changes[0] ?? null,
+                                ...(listed.reviewAvailable === true ? { reviewAvailable: true } : {}),
+                            };
+                        });
+                        return jsonResponse(200, {
+                            ...result.value,
+                            ...readResponse(workspace, result.version),
+                        });
+                    }
+                    catch (error) {
+                        return errorResponse(error, 'The change row could not be read.');
+                    }
+                }
+                const mode = params.get('active') === '1'
+                    ? 'active'
+                    : params.get('totals') === '1'
+                        ? 'totals'
+                        : params.get('archive') === '1'
+                            ? 'archive'
+                            : 'full';
                 try {
-                    const list = await snapshotRead(snapshots, resolved.workspace, snapshotKey(resolved.session, 'changes', '', false), fresh, async () => withReviewFacts(await listWorkspaceChanges(resolved.workspace), resolved.workspace, reviewStatusOf(ctx)));
-                    return jsonResponse(200, list);
+                    if (mode === 'full') {
+                        const result = await routeRead(reads, workspace, request, 'changes', async (fresh) => {
+                            const rows = workspaceMembership(reads, workspace, fresh).then((read) => read.value);
+                            const capabilities = workspaceCapabilities(reads, workspace, fresh).then((read) => read.value);
+                            return withReviewFacts(await listWorkspaceChanges(workspace, { rows, capabilities }), workspace, reviewStatusOf(ctx));
+                        });
+                        return jsonResponse(200, {
+                            ...result.value,
+                            ...readResponse(workspace, result.version),
+                        });
+                    }
+                    const result = await routeRead(reads, workspace, request, `changes:${mode}`, async (fresh) => {
+                        if (mode === 'totals') {
+                            const [rows, capabilities] = await Promise.all([
+                                workspaceMembership(reads, workspace, fresh),
+                                workspaceCapabilities(reads, workspace, fresh),
+                            ]);
+                            return {
+                                counts: {
+                                    active: rows.value.changes.length,
+                                    archived: rows.value.archived.length,
+                                    capabilities: capabilities.value.length,
+                                },
+                                pending: [],
+                            };
+                        }
+                        if (mode === 'archive') {
+                            const [rows, capabilities] = await Promise.all([
+                                workspaceMembership(reads, workspace, fresh),
+                                workspaceCapabilities(reads, workspace, fresh),
+                            ]);
+                            return {
+                                changes: [],
+                                archived: await enrichArchivedChanges(workspace, rows.value.archived),
+                                counts: {
+                                    active: rows.value.changes.length,
+                                    archived: rows.value.archived.length,
+                                    capabilities: capabilities.value.length,
+                                },
+                                pending: [],
+                            };
+                        }
+                        // Active paint: one active CLI list and active-row file facts. A
+                        // known total is used as is; an unknown one is reported as pending
+                        // and loaded by the totals read after paint.
+                        const active = await workspaceActiveRows(reads, workspace, fresh);
+                        const changes = await enrichActiveChanges(workspace, active.value);
+                        const archivedKnown = reads.retained(workspace, 'rows');
+                        const capabilitiesKnown = reads.retained(workspace, 'capabilities');
+                        let archived = [];
+                        let archivedCount = archivedKnown?.value.archived.length;
+                        if (changes.length === 0) {
+                            // The empty view previews the newest archived cards; their rows
+                            // also supply the count without enriching the rest.
+                            const all = await workspaceMembership(reads, workspace, fresh);
+                            archivedCount = all.value.archived.length;
+                            archived = await enrichArchivedChanges(workspace, all.value.archived, 3);
+                        }
+                        const pending = [];
+                        if (archivedCount === undefined)
+                            pending.push('archive');
+                        if (capabilitiesKnown === undefined)
+                            pending.push('specs');
+                        return withReviewFacts({
+                            changes,
+                            archived,
+                            counts: {
+                                active: changes.length,
+                                archived: archivedCount ?? 0,
+                                capabilities: capabilitiesKnown?.value.length ?? 0,
+                            },
+                            pending,
+                        }, workspace, reviewStatusOf(ctx));
+                    });
+                    return jsonResponse(200, {
+                        ...result.value,
+                        ...readResponse(workspace, result.version),
+                    });
                 }
                 catch (error) {
                     return errorResponse(error, 'The change list could not be read.');
@@ -422,18 +558,63 @@ function registerRoutes(ctx) {
             methods: ['GET'],
             requestBody: 'buffered',
             async fetch(request) {
-                const resolved = sessionWorkspace(services, request);
+                const resolved = readWorkspaceOf(services, request);
                 if ('response' in resolved)
                     return resolved.response;
+                const workspace = resolved.workspace;
                 const params = new URL(request.url).searchParams;
                 const name = params.get('name');
                 if (name === null || name === '') {
                     return jsonResponse(400, { error: 'A change name is required.' });
                 }
                 const archived = params.get('archived') === '1';
+                const family = archived ? 'archived' : 'active';
                 try {
-                    const body = await snapshotRead(snapshots, resolved.workspace, snapshotKey(resolved.session, 'change', name, archived), params.get('fresh') === '1', async () => ({ change: await readWorkspaceChange(resolved.workspace, name, archived) }));
-                    return jsonResponse(200, body);
+                    if (params.get('fast') === '1') {
+                        const result = await routeRead(reads, workspace, request, `change-header:${family}:${name}`, async (fresh) => {
+                            const rows = archived
+                                ? await workspaceMembership(reads, workspace, fresh)
+                                : await workspaceActiveMembership(reads, workspace, fresh);
+                            return {
+                                change: await readWorkspaceChangeHeader(workspace, name, archived, {
+                                    rows: rows.value,
+                                }),
+                                pending: archived ? ['tasks', 'commit'] : ['deltas', 'tasks', 'commit'],
+                            };
+                        });
+                        return jsonResponse(200, {
+                            ...result.value,
+                            ...readResponse(workspace, result.version),
+                        });
+                    }
+                    if (params.get('rest') === '1') {
+                        const result = await routeRead(reads, workspace, request, `change-extra:${family}:${name}`, async (fresh) => {
+                            const rows = archived
+                                ? await workspaceMembership(reads, workspace, fresh)
+                                : await workspaceActiveMembership(reads, workspace, fresh);
+                            return {
+                                extra: await readWorkspaceChangeExtra(workspace, name, archived, {
+                                    rows: rows.value,
+                                }),
+                            };
+                        });
+                        return jsonResponse(200, {
+                            ...result.value,
+                            ...readResponse(workspace, result.version),
+                        });
+                    }
+                    const result = await routeRead(reads, workspace, request, `change:${family}:${name}`, async (fresh) => {
+                        const rows = archived
+                            ? await workspaceMembership(reads, workspace, fresh)
+                            : await workspaceActiveMembership(reads, workspace, fresh);
+                        return {
+                            change: await readWorkspaceChange(workspace, name, archived, { rows: rows.value }),
+                        };
+                    });
+                    return jsonResponse(200, {
+                        ...result.value,
+                        ...readResponse(workspace, result.version),
+                    });
                 }
                 catch (error) {
                     return readErrorResponse(error, 'The change could not be read.');
@@ -445,19 +626,76 @@ function registerRoutes(ctx) {
             methods: ['GET'],
             requestBody: 'buffered',
             async fetch(request) {
-                const resolved = sessionWorkspace(services, request);
+                const resolved = readWorkspaceOf(services, request);
                 if ('response' in resolved)
                     return resolved.response;
+                const workspace = resolved.workspace;
                 const params = new URL(request.url).searchParams;
                 const id = params.get('id');
                 if (id === '') {
                     return jsonResponse(400, { error: 'A capability id is required.' });
                 }
                 try {
-                    const body = await snapshotRead(snapshots, resolved.workspace, snapshotKey(resolved.session, id === null ? 'capabilities' : 'capability', id ?? '', false), params.get('fresh') === '1', async () => id === null
-                        ? { capabilities: await listWorkspaceCapabilityRows(resolved.workspace) }
-                        : { capability: await readWorkspaceCapability(resolved.workspace, id) });
-                    return jsonResponse(200, body);
+                    if (id === null) {
+                        const result = await routeRead(reads, workspace, request, 'specs', async (fresh) => {
+                            const [capabilities, rows, producers] = await Promise.all([
+                                workspaceCapabilities(reads, workspace, fresh).then((read) => read.value),
+                                workspaceMembership(reads, workspace, fresh).then((read) => read.value),
+                                workspaceProducers(reads, workspace, fresh).then((read) => read.value),
+                            ]);
+                            return {
+                                capabilities: await listWorkspaceCapabilityRows(workspace, {
+                                    inventory: capabilities,
+                                    rows,
+                                    producers,
+                                    overview: (capabilityId) => overviewOf(workspace, capabilityId, fresh),
+                                }),
+                            };
+                        });
+                        return jsonResponse(200, {
+                            ...result.value,
+                            ...readResponse(workspace, result.version),
+                        });
+                    }
+                    // The inventory alone validates the id, so an unreported capability
+                    // never starts membership, producer or history reads.
+                    const inventoryAndRest = async (fresh) => {
+                        const inventory = await workspaceCapabilities(reads, workspace, fresh).then((read) => read.value);
+                        assertReportedCapability(inventory, id);
+                        const [rows, producers] = await Promise.all([
+                            workspaceMembership(reads, workspace, fresh).then((read) => read.value),
+                            workspaceProducers(reads, workspace, fresh).then((read) => read.value),
+                        ]);
+                        return { inventory, rows, producers };
+                    };
+                    if (params.get('fast') === '1') {
+                        const result = await routeRead(reads, workspace, request, `spec-header:${id}`, async (fresh) => ({
+                            capability: await readWorkspaceCapabilityHeader(workspace, id, {
+                                inventory: await workspaceCapabilities(reads, workspace, fresh).then((read) => read.value),
+                            }),
+                            pending: ['purpose', 'requirements', 'history', 'commit'],
+                        }));
+                        return jsonResponse(200, {
+                            ...result.value,
+                            ...readResponse(workspace, result.version),
+                        });
+                    }
+                    if (params.get('rest') === '1') {
+                        const result = await routeRead(reads, workspace, request, `spec-extra:${id}`, async (fresh) => ({
+                            extra: await readWorkspaceCapabilityExtra(workspace, id, await inventoryAndRest(fresh)),
+                        }));
+                        return jsonResponse(200, {
+                            ...result.value,
+                            ...readResponse(workspace, result.version),
+                        });
+                    }
+                    const result = await routeRead(reads, workspace, request, `spec:${id}`, async (fresh) => ({
+                        capability: await readWorkspaceCapability(workspace, id, await inventoryAndRest(fresh)),
+                    }));
+                    return jsonResponse(200, {
+                        ...result.value,
+                        ...readResponse(workspace, result.version),
+                    });
                 }
                 catch (error) {
                     return readErrorResponse(error, 'The capability could not be read.');
@@ -484,14 +722,17 @@ function registerRoutes(ctx) {
                 const resolved = liveWorkspace(services, sessionId);
                 if ('response' in resolved)
                     return resolved.response;
+                const workspace = canonicalWorkspace(resolved.workspace);
+                // The archive decision needs the CLI's own membership and counts, not the
+                // card facts; a fresh read refuses a stale pre-archive view.
                 let listed;
                 try {
-                    listed = await listWorkspaceChanges(resolved.workspace);
+                    listed = await workspaceMembership(reads, workspace, true);
                 }
                 catch (error) {
                     return errorResponse(error, 'The change list could not be read.');
                 }
-                const change = listed.changes.find((row) => row.name === name);
+                const change = listed.value.changes.find((row) => row.name === name);
                 if (change === undefined) {
                     return jsonResponse(409, {
                         error: boundedReason(`The change "${name}" is not an active change in this workspace.`),
@@ -506,7 +747,7 @@ function registerRoutes(ctx) {
                 if (gate !== undefined) {
                     let decision;
                     try {
-                        decision = await gate.authorizeAndCheck(resolved.workspace, name);
+                        decision = await gate.authorizeAndCheck(workspace, name);
                     }
                     catch (error) {
                         return errorResponse(error, 'The archive gate could not be evaluated.');
@@ -516,37 +757,31 @@ function registerRoutes(ctx) {
                 }
                 // The archive family before the CLI call distinguishes the newly added
                 // row from a pre-existing archive with the same base name.
-                let archivedBefore;
+                const archivedBefore = new Set(listed.value.archived.map((row) => row.name));
                 try {
-                    archivedBefore = new Set((await listWorkspaceChanges(resolved.workspace)).archived.map((row) => row.name));
-                }
-                catch {
-                    archivedBefore = undefined;
-                }
-                try {
-                    await archiveWorkspaceChange(resolved.workspace, name);
+                    await archiveWorkspaceChange(workspace, name);
                 }
                 catch (error) {
                     return jsonResponse(409, {
                         error: boundedReason(error instanceof Error ? error.message : String(error)),
                     });
                 }
-                // The change must never show in both segments: the next read is fresh.
-                clearWorkspaceSnapshots(snapshots, resolved.workspace);
+                // Every session of this workspace must see the row leave Changes and
+                // enter Archive: the write advances the shared version and drops the
+                // data read before it.
+                reads.invalidate(workspace);
                 // The CLI renames the directory `<date>-<name>`; report the newly added
                 // row so the client can open the real archived tab. A failed confirmation
                 // read, or no identifiable new row, succeeds without an address: a
                 // fabricated name is not a valid archived address.
                 let archivedName;
-                if (archivedBefore !== undefined) {
-                    try {
-                        archivedName = (await listWorkspaceChanges(resolved.workspace)).archived
-                            .filter((row) => !archivedBefore?.has(row.name))
-                            .find((row) => row.name.replace(/^\d{4}-\d{2}-\d{2}-/u, '') === name)?.name;
-                    }
-                    catch {
-                        archivedName = undefined;
-                    }
+                try {
+                    archivedName = (await workspaceMembership(reads, workspace, true)).value.archived
+                        .filter((row) => !archivedBefore.has(row.name))
+                        .find((row) => row.name.replace(/^\d{4}-\d{2}-\d{2}-/u, '') === name)?.name;
+                }
+                catch {
+                    archivedName = undefined;
                 }
                 return jsonResponse(200, archivedName === undefined ? { ok: true } : { ok: true, name: archivedName });
             },

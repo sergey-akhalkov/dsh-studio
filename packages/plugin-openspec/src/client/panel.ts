@@ -169,13 +169,30 @@ export interface WorkspaceCounts {
   readonly capabilities: number
 }
 
+/** A segment total the fast Changes response has not read yet. */
+export type TotalsSegment = 'archive' | 'specs'
+
 /** The additive change-list response; older hosts return only `changes`. */
 export interface ChangeListResponse {
   readonly changes: readonly ChangeRow[]
   readonly archived: readonly ChangeRow[]
   readonly counts: WorkspaceCounts
+  /** Segments whose total is not known yet; absent means every total is known. */
+  readonly pending?: readonly TotalsSegment[]
+  /** The Host-issued identity of the confirmed workspace. */
+  readonly workspace?: string
+  /** The workspace data version this response describes. */
+  readonly version?: number
   /** The workflows engine is present; its live route may be polled. */
   readonly reviewAvailable?: boolean
+}
+
+/** The totals read: the counts after the missing segment loads. */
+export interface CountsResponse {
+  readonly counts: WorkspaceCounts
+  readonly pending: readonly TotalsSegment[]
+  readonly workspace?: string
+  readonly version?: number
 }
 
 /** One delta spec body as the legacy change route returns it. */
@@ -245,6 +262,39 @@ export interface ChangeDetail {
   readonly commit?: CommitFact | null
   readonly deltas?: readonly Delta[]
   readonly taskFiles?: readonly TaskFile[]
+  /** Reads the fast part still waits for; absent means the view is complete. */
+  readonly pending?: readonly string[]
+  readonly workspace?: string
+  readonly version?: number
+}
+
+/** The fast change response: the header and artifacts, with the rest pending. */
+export interface ChangeHeaderResponse {
+  readonly change: ChangeDetail
+  readonly pending: readonly string[]
+  readonly workspace?: string
+  readonly version?: number
+}
+
+/** The parts of a change the Host reads after its header has painted. */
+export interface ChangeExtra {
+  readonly deltas: readonly Delta[]
+  readonly taskFiles: readonly TaskFile[]
+  readonly commit: CommitFact | null
+}
+
+/** The extra change response. */
+export interface ChangeExtraResponse {
+  readonly extra: ChangeExtra
+  readonly workspace?: string
+  readonly version?: number
+}
+
+/** One affected active row after a save; `row: null` means it left the family. */
+export interface ActiveRowResponse {
+  readonly row: ChangeRow | null
+  readonly workspace?: string
+  readonly version?: number
 }
 
 /** One row of the capability inventory. */
@@ -267,6 +317,33 @@ export interface CapabilityDetail {
   readonly requirements?: readonly Requirement[]
   readonly history?: readonly HistoryEntry[]
   readonly commit?: CommitFact | null
+  /** Reads the fast part still waits for; absent means the view is complete. */
+  readonly pending?: readonly string[]
+  readonly workspace?: string
+  readonly version?: number
+}
+
+/** The fast capability response: the accepted body, with requirements and history pending. */
+export interface CapabilityHeaderResponse {
+  readonly capability: CapabilityDetail
+  readonly pending: readonly string[]
+  readonly workspace?: string
+  readonly version?: number
+}
+
+/** The parts of a capability the Host reads after its body has painted. */
+export interface CapabilityExtra {
+  readonly purpose: string
+  readonly requirements: readonly Requirement[]
+  readonly history: readonly HistoryEntry[]
+  readonly commit: CommitFact | null
+}
+
+/** The extra capability response. */
+export interface CapabilityExtraResponse {
+  readonly extra: CapabilityExtra
+  readonly workspace?: string
+  readonly version?: number
 }
 
 /** Where one address points; exactly four shapes exist. */
@@ -390,6 +467,27 @@ export function fileAddress(sessionId: string, path: string): string {
   return `dsh-resource://file/session/${sessionId}/${path}`
 }
 
+/**
+ * What one observed file address affects: the active change whose path it is, or
+ * the workspace's active membership when it is the changes directory itself.
+ * Archived paths and every other address are not observed.
+ */
+export function observedChange(
+  sessionId: string,
+  address: string,
+): { readonly name: string } | { readonly membership: true } | undefined {
+  const prefix = `dsh-resource://file/session/${sessionId}/`
+  if (!address.startsWith(prefix)) return undefined
+  const path = address.slice(prefix.length)
+  if (path === 'openspec/changes' || path === 'openspec/changes/') return { membership: true }
+  if (!path.startsWith('openspec/changes/')) return undefined
+  const rest = path.slice('openspec/changes/'.length)
+  if (rest === '' || rest.startsWith('archive/') || rest === 'archive') return undefined
+  const name = rest.split('/')[0]
+  if (name === undefined || name === '') return undefined
+  return { name }
+}
+
 /** The three fixed artifacts every change view observes. */
 export type ChangeArtifactFile = 'proposal' | 'design' | 'tasks'
 
@@ -427,6 +525,23 @@ export function changeListWatchAddresses(sessionId: string, rows: readonly Chang
         fileAddress(sessionId, path),
       ),
     )
+}
+
+/**
+ * The directory entries the Changes segment observes: the active membership
+ * root (new, renamed and archived changes) and each row's delta directory
+ * (nested delta creation and deletion). Archived rows and the archive tree are
+ * never observed.
+ */
+export function changeListDirectoryAddresses(
+  sessionId: string,
+  rows: readonly ChangeRow[],
+): string[] {
+  const paths = ['openspec/changes']
+  for (const row of rows) {
+    if (row.archived !== true) paths.push(`openspec/changes/${row.name}/specs`)
+  }
+  return paths.map((path) => fileAddress(sessionId, path))
 }
 
 /** Derived status of one row; an explicit host `phase` wins. */
@@ -1094,16 +1209,44 @@ function decodeCounts(
   }
 }
 
+/** Segments the Host reports as still missing a total. */
+function decodePending(value: unknown): TotalsSegment[] {
+  if (!Array.isArray(value)) return []
+  return value.filter((entry): entry is TotalsSegment => entry === 'archive' || entry === 'specs')
+}
+
 function decodeChangeList(body: Record<string, unknown>): ChangeListResponse | undefined {
   const changes = decodeChangeRows(body.changes)
   if (changes === undefined) return undefined
   const archived = body.archived === undefined ? [] : decodeChangeRows(body.archived)
   if (archived === undefined) return undefined
+  const workspace = typeof body.workspace === 'string' ? body.workspace : undefined
+  const version = integer(body.version)
   return {
     changes,
     archived,
     counts: decodeCounts(body.counts, changes, archived),
+    pending: decodePending(body.pending),
+    ...(workspace === undefined ? {} : { workspace }),
+    ...(version === undefined ? {} : { version }),
     ...(body.reviewAvailable === true ? { reviewAvailable: true } : {}),
+  }
+}
+
+/** Decode the totals response a fast Changes paint requested afterwards. */
+export function decodeCountsResponse(body: Record<string, unknown>): CountsResponse | undefined {
+  if (!isRecord(body.counts)) return undefined
+  const active = integer(body.counts.active)
+  const archived = integer(body.counts.archived)
+  const capabilities = integer(body.counts.capabilities)
+  if (active === undefined || archived === undefined || capabilities === undefined) return undefined
+  const workspace = typeof body.workspace === 'string' ? body.workspace : undefined
+  const version = integer(body.version)
+  return {
+    counts: { active, archived, capabilities },
+    pending: decodePending(body.pending),
+    ...(workspace === undefined ? {} : { workspace }),
+    ...(version === undefined ? {} : { version }),
   }
 }
 
@@ -1311,47 +1454,151 @@ function decodeCapabilityDetail(value: unknown): CapabilityDetail | undefined {
   }
 }
 
+/** Decode the extra change read; malformed parts are not understood. */
+export function decodeChangeExtra(body: Record<string, unknown>): ChangeExtra | undefined {
+  if (!isRecord(body.extra)) return undefined
+  const extra = body.extra
+  const deltas = decodeDeltas(extra.deltas)
+  const taskFiles = decodeTaskFiles(extra.taskFiles)
+  if (deltas === undefined || taskFiles === undefined) return undefined
+  return { deltas, taskFiles, commit: decodeCommit(extra.commit) }
+}
+
+/** Decode the extra capability read; malformed parts are not understood. */
+export function decodeCapabilityExtra(body: Record<string, unknown>): CapabilityExtra | undefined {
+  if (!isRecord(body.extra)) return undefined
+  const extra = body.extra
+  const requirements = decodeRequirements(extra.requirements)
+  const history = decodeHistory(extra.history)
+  if (requirements === undefined || history === undefined) return undefined
+  return {
+    purpose: typeof extra.purpose === 'string' ? extra.purpose : '',
+    requirements,
+    history,
+    commit: decodeCommit(extra.commit),
+  }
+}
+
+/** Merge the change's header paint with the readers that arrived after it. */
+export function mergeChangeDetail(detail: ChangeDetail, extra: ChangeExtra): ChangeDetail {
+  return {
+    ...detail,
+    deltas: extra.deltas,
+    taskFiles: extra.taskFiles,
+    commit: extra.commit,
+    pending: [],
+  }
+}
+
+/** Merge the capability's accepted body with its requirements and history. */
+export function mergeCapabilityDetail(
+  detail: CapabilityDetail,
+  extra: CapabilityExtra,
+): CapabilityDetail {
+  return {
+    ...detail,
+    purpose: extra.purpose === '' ? detail.purpose : extra.purpose,
+    requirements: extra.requirements,
+    history: extra.history,
+    commit: extra.commit,
+    pending: [],
+  }
+}
+
+/** Apply the totals read without touching the painted rows. */
+export function mergeCounts(list: ChangeListResponse, totals: CountsResponse): ChangeListResponse {
+  return { ...list, counts: totals.counts, pending: totals.pending }
+}
+
 /** The view kinds a stored read is kept per. */
-export type ReadView = 'changes' | 'specs' | 'change' | 'capability'
+export type ReadView = 'changes' | 'archive' | 'specs' | 'change' | 'capability'
 
 /**
- * The last successful value this page load read, keyed by request identity. It
- * paints a reopening panel before its new read lands; every open, refresh, and
- * observed change still runs that read.
+ * The last successful value this page load read, keyed by the Host-issued
+ * workspace identity. A value never crosses a workspace or a connection
+ * binding: only a response that confirmed the identity records one.
  */
 const lastReads = new Map<string, unknown>()
 
-/** One request identity without the freshness parameter: session, view, item, family. */
-function readKey(sessionId: string, view: ReadView, item: string, archived: boolean): string {
-  return `${sessionId}\u0000${view}\u0000${item}\u0000${archived ? 'archived' : 'active'}`
+/** The Host-issued workspace identity last confirmed for one session. */
+const sessionBindings = new Map<string, { readonly workspace: string; readonly version?: number }>()
+
+/**
+ * The last live version this page observed per resource address, so a resumed
+ * view can tell whether the provider proves continuity from its previous read.
+ */
+const observedVersions = new Map<string, string>()
+
+/**
+ * Record one live resource version. `first` means nothing was remembered, so
+ * continuity from the previous read is unproven; `changed` means the resource
+ * moved while the view was not observing it.
+ */
+export function rememberObservedVersion(
+  address: string,
+  version: string,
+): 'first' | 'continued' | 'changed' {
+  const remembered = observedVersions.get(address)
+  observedVersions.set(address, version)
+  if (remembered === undefined) return 'first'
+  return remembered === version ? 'continued' : 'changed'
 }
 
-/** The last successful value for a view in this page load, if any. */
-export function lastReadFor<T>(
-  sessionId: string,
+/** One page-memory key: workspace, view, item and family. */
+function readKey(workspace: string, view: ReadView, item: string, archived: boolean): string {
+  return `${workspace}\u0000${view}\u0000${item}\u0000${archived ? 'archived' : 'active'}`
+}
+
+/** The workspace identity the Host last confirmed for this session, if any. */
+export function workspaceOf(sessionId: string): string | undefined {
+  return sessionBindings.get(sessionId)?.workspace
+}
+
+/** The data version the Host last confirmed for this session, if any. */
+export function versionOf(sessionId: string): number | undefined {
+  return sessionBindings.get(sessionId)?.version
+}
+
+/** The last successful value for a confirmed workspace and view, if any. */
+export function lastReadForWorkspace<T>(
+  workspace: string,
   view: ReadView,
   item = '',
   archived = false,
 ): T | undefined {
-  return lastReads.get(readKey(sessionId, view, item, archived)) as T | undefined
+  return lastReads.get(readKey(workspace, view, item, archived)) as T | undefined
 }
 
-/** Forget every painted value; one page load shares one seed map. */
+/** Forget every painted value and binding; one page load shares one seed map. */
 export function clearReads(): void {
   lastReads.clear()
+  sessionBindings.clear()
+  observedVersions.clear()
+}
+
+/** The query fragment a forced read sends so the Host can reconcile a write. */
+function freshness(sessionId: string, fresh: boolean): string {
+  if (!fresh) return ''
+  const version = versionOf(sessionId)
+  return version === undefined ? '&fresh=1' : `&fresh=1&version=${String(version)}`
 }
 
 /**
  * One panel read. The Host returns `{ error }` for every failure, exactly like
  * the picker's change-list route, so the message reaches the panel unchanged.
- * A successful value is remembered under its identity for the next paint.
+ * A response that carries the Host-issued workspace identity records it and the
+ * value under that identity; a path or session id never establishes either.
  */
 async function request<T>(
-  key: string,
+  sessionId: string,
+  view: ReadView,
+  item: string,
+  archived: boolean,
   path: string,
   failure: string,
   notUnderstood: string,
   decode: (body: Record<string, unknown>) => T | undefined,
+  store = true,
 ): Promise<T> {
   const response = await fetch(path, {
     headers: { accept: 'application/json' },
@@ -1366,20 +1613,62 @@ async function request<T>(
   const body: unknown = await response.json()
   const value = isRecord(body) ? decode(body) : undefined
   if (value === undefined) throw new Error(notUnderstood)
-  lastReads.set(key, value)
+  if (isRecord(body)) {
+    const workspace = typeof body.workspace === 'string' ? body.workspace : undefined
+    const version = integer(body.version)
+    if (workspace !== undefined) {
+      sessionBindings.set(sessionId, { workspace, ...(version === undefined ? {} : { version }) })
+      if (store) lastReads.set(readKey(workspace, view, item, archived), value)
+    }
+  }
   return value
 }
 
-/** Read the workspace's active changes, archived changes, and header totals. */
+/** Read the workspace's active changes; the archive and Specs totals may be pending. */
 export async function requestChangeList(
   sessionId: string,
   fresh = false,
 ): Promise<ChangeListResponse> {
   return request(
-    readKey(sessionId, 'changes', '', false),
-    `${CHANGES_PATH}?session=${encodeURIComponent(sessionId)}${fresh ? '&fresh=1' : ''}`,
+    sessionId,
+    'changes',
+    '',
+    false,
+    `${CHANGES_PATH}?session=${encodeURIComponent(sessionId)}&active=1${freshness(sessionId, fresh)}`,
     'The OpenSpec change list request failed',
     'The OpenSpec change list response was not understood.',
+    decodeChangeList,
+  )
+}
+
+/** Read the segment totals the fast Changes paint reported as pending. */
+export async function requestTotals(sessionId: string, fresh = false): Promise<CountsResponse> {
+  return request(
+    sessionId,
+    'changes',
+    '',
+    false,
+    `${CHANGES_PATH}?session=${encodeURIComponent(sessionId)}&totals=1${freshness(sessionId, fresh)}`,
+    'The OpenSpec totals request failed',
+    'The OpenSpec totals response was not understood.',
+    decodeCountsResponse,
+    false,
+  )
+}
+
+/** Read the archived change cards when the Archive segment opens. */
+export async function requestArchiveList(
+  sessionId: string,
+  fresh = false,
+): Promise<ChangeListResponse> {
+  return request(
+    sessionId,
+    'archive',
+    '',
+    false,
+    `${CHANGES_PATH}?session=${encodeURIComponent(sessionId)}&archive=1${freshness(sessionId, fresh)}`,
+    'The OpenSpec archive request failed',
+    'The OpenSpec archive response was not understood.',
     decodeChangeList,
   )
 }
@@ -1395,13 +1684,114 @@ export async function requestChange(
   fresh = false,
 ): Promise<ChangeDetail> {
   return request(
-    readKey(sessionId, 'change', name, archived),
+    sessionId,
+    'change',
+    name,
+    archived,
     `${CHANGE_PATH}?session=${encodeURIComponent(sessionId)}&name=${encodeURIComponent(name)}${
       archived ? '&archived=1' : ''
-    }${fresh ? '&fresh=1' : ''}`,
+    }${freshness(sessionId, fresh)}`,
     'The OpenSpec change request failed',
     'The OpenSpec change response was not understood.',
     (body) => decodeChangeDetail(body.change),
+  )
+}
+
+/** Read a change's header and requested artifact before its named readers. */
+export async function requestChangeFast(
+  sessionId: string,
+  name: string,
+  archived = false,
+  fresh = false,
+): Promise<ChangeHeaderResponse> {
+  return request(
+    sessionId,
+    'change',
+    name,
+    archived,
+    `${CHANGE_PATH}?session=${encodeURIComponent(sessionId)}&name=${encodeURIComponent(name)}${
+      archived ? '&archived=1' : ''
+    }&fast=1${freshness(sessionId, fresh)}`,
+    'The OpenSpec change request failed',
+    'The OpenSpec change response was not understood.',
+    (body) => {
+      const change = decodeChangeDetail(body.change)
+      if (change === undefined) return undefined
+      const pending = decodePendingReads(body.pending)
+      const workspace = typeof body.workspace === 'string' ? body.workspace : undefined
+      const version = integer(body.version)
+      return {
+        change: pending.length === 0 ? change : { ...change, pending },
+        pending,
+        ...(workspace === undefined ? {} : { workspace }),
+        ...(version === undefined ? {} : { version }),
+      }
+    },
+    false,
+  )
+}
+
+/** Read the delta, task-file and commit parts of an opened change. */
+export async function requestChangeRest(
+  sessionId: string,
+  name: string,
+  archived = false,
+): Promise<ChangeExtraResponse> {
+  return request(
+    sessionId,
+    'change',
+    name,
+    archived,
+    `${CHANGE_PATH}?session=${encodeURIComponent(sessionId)}&name=${encodeURIComponent(name)}${
+      archived ? '&archived=1' : ''
+    }&rest=1`,
+    'The OpenSpec change request failed',
+    'The OpenSpec change response was not understood.',
+    (body) => {
+      const extra = decodeChangeExtra(body)
+      if (extra === undefined) return undefined
+      const workspace = typeof body.workspace === 'string' ? body.workspace : undefined
+      const version = integer(body.version)
+      return {
+        extra,
+        ...(workspace === undefined ? {} : { workspace }),
+        ...(version === undefined ? {} : { version }),
+      }
+    },
+    false,
+  )
+}
+
+/** Decode one affected active row; a missing row is a membership change. */
+export function decodeActiveRow(body: Record<string, unknown>): ActiveRowResponse | undefined {
+  const raw = body.row
+  const row = raw === null || raw === undefined ? null : decodeChangeRow(raw)
+  if (raw !== null && raw !== undefined && row === undefined) return undefined
+  const workspace = typeof body.workspace === 'string' ? body.workspace : undefined
+  const version = integer(body.version)
+  return {
+    row: row ?? null,
+    ...(workspace === undefined ? {} : { workspace }),
+    ...(version === undefined ? {} : { version }),
+  }
+}
+
+/** Read the one active row a saved file affects. */
+export async function requestActiveRow(
+  sessionId: string,
+  name: string,
+  fresh = false,
+): Promise<ActiveRowResponse> {
+  return request(
+    sessionId,
+    'changes',
+    name,
+    false,
+    `${CHANGES_PATH}?session=${encodeURIComponent(sessionId)}&row=${encodeURIComponent(name)}${freshness(sessionId, fresh)}`,
+    'The OpenSpec change row request failed',
+    'The OpenSpec change row response was not understood.',
+    decodeActiveRow,
+    false,
   )
 }
 
@@ -1411,8 +1801,11 @@ export async function requestCapabilities(
   fresh = false,
 ): Promise<CapabilitySummary[]> {
   return request(
-    readKey(sessionId, 'specs', '', false),
-    `${SPECS_PATH}?session=${encodeURIComponent(sessionId)}${fresh ? '&fresh=1' : ''}`,
+    sessionId,
+    'specs',
+    '',
+    false,
+    `${SPECS_PATH}?session=${encodeURIComponent(sessionId)}${freshness(sessionId, fresh)}`,
     'The OpenSpec capability list request failed',
     'The OpenSpec capability list response was not understood.',
     (body) => decodeCapabilityRows(body.capabilities),
@@ -1426,14 +1819,80 @@ export async function requestCapability(
   fresh = false,
 ): Promise<CapabilityDetail> {
   return request(
-    readKey(sessionId, 'capability', id, false),
-    `${SPECS_PATH}?session=${encodeURIComponent(sessionId)}&id=${encodeURIComponent(id)}${
-      fresh ? '&fresh=1' : ''
-    }`,
+    sessionId,
+    'capability',
+    id,
+    false,
+    `${SPECS_PATH}?session=${encodeURIComponent(sessionId)}&id=${encodeURIComponent(id)}${freshness(sessionId, fresh)}`,
     'The OpenSpec capability request failed',
     'The OpenSpec capability response was not understood.',
     (body) => decodeCapabilityDetail(body.capability),
   )
+}
+
+/** Read a capability's accepted body before its requirements and history. */
+export async function requestCapabilityFast(
+  sessionId: string,
+  id: string,
+  fresh = false,
+): Promise<CapabilityHeaderResponse> {
+  return request(
+    sessionId,
+    'capability',
+    id,
+    false,
+    `${SPECS_PATH}?session=${encodeURIComponent(sessionId)}&id=${encodeURIComponent(id)}&fast=1${freshness(sessionId, fresh)}`,
+    'The OpenSpec capability request failed',
+    'The OpenSpec capability response was not understood.',
+    (body) => {
+      const capability = decodeCapabilityDetail(body.capability)
+      if (capability === undefined) return undefined
+      const pending = decodePendingReads(body.pending)
+      const workspace = typeof body.workspace === 'string' ? body.workspace : undefined
+      const version = integer(body.version)
+      return {
+        capability: pending.length === 0 ? capability : { ...capability, pending },
+        pending,
+        ...(workspace === undefined ? {} : { workspace }),
+        ...(version === undefined ? {} : { version }),
+      }
+    },
+    false,
+  )
+}
+
+/** Read the requirements, history and provenance of an opened capability. */
+export async function requestCapabilityRest(
+  sessionId: string,
+  id: string,
+): Promise<CapabilityExtraResponse> {
+  return request(
+    sessionId,
+    'capability',
+    id,
+    false,
+    `${SPECS_PATH}?session=${encodeURIComponent(sessionId)}&id=${encodeURIComponent(id)}&rest=1`,
+    'The OpenSpec capability request failed',
+    'The OpenSpec capability response was not understood.',
+    (body) => {
+      const extra = decodeCapabilityExtra(body)
+      if (extra === undefined) return undefined
+      const workspace = typeof body.workspace === 'string' ? body.workspace : undefined
+      const version = integer(body.version)
+      return {
+        extra,
+        ...(workspace === undefined ? {} : { workspace }),
+        ...(version === undefined ? {} : { version }),
+      }
+    },
+    false,
+  )
+}
+
+/** Read names a fast response still waits for; never a path or URL. */
+export function decodePendingReads(value: unknown): string[] {
+  if (!Array.isArray(value)) return []
+  return value.filter((entry): entry is string => typeof entry === 'string')
 }
 
 /**

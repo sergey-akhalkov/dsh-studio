@@ -132,6 +132,7 @@ import {
   canOpenOpenSpec,
   capabilityAddress,
   changeAddress,
+  changeListDirectoryAddresses,
   changeListWatchAddresses,
   changeProgress,
   clearReads,
@@ -1129,7 +1130,7 @@ describe('OpenSpec panel data layer', () => {
     expect(decoded.counts).toEqual({ active: 1, archived: 0, capabilities: 0 })
     expect(decoded.changes[0]?.deltaCapabilities).toBeUndefined()
     expect(fetchMock).toHaveBeenCalledWith(
-      `${CHANGES_PATH}?session=s1`,
+      `${CHANGES_PATH}?session=s1&active=1`,
       expect.objectContaining({ credentials: 'same-origin' }),
     )
   })
@@ -2562,6 +2563,8 @@ describe('OpenSpec root view', () => {
     expect(opened).toEqual([changeAddress('add-auth')])
     ;(segmented(view()).props.onChange as (value: string) => void)('archive')
     body.render()
+    await settle()
+    body.render()
     click(cardButtons(view())[0])
     expect(opened).toEqual([changeAddress('add-auth'), archivedChangeAddress(ARCHIVED_ROW.name)])
     expect(openSpecTarget(opened[1] as string)).toEqual({
@@ -2738,42 +2741,340 @@ describe('OpenSpec panel snapshot paint', () => {
     }
   }
 
-  it('paints the last successful read before the new read lands and replaces it after', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(async () => response({ change: FULL })),
-    )
-    await requestChange('s1', 'add-auth')
-    const pending = deferred<Response>()
+  it('paints only after the Host response and replaces it after a refresh', async () => {
+    const first = deferred<Response>()
+    const second = deferred<Response>()
     let calls = 0
     const fetchMock = vi.fn((_url: string) => {
       calls += 1
-      return calls === 1 ? pending.promise : Promise.resolve(response({ change: LATER }))
+      return calls === 1 ? first.promise : second.promise
     })
     vi.stubGlobal('fetch', fetchMock)
     const tab = fakeTab(changeAddress('add-auth'))
     const body = mount(ChangeBody as never, changeProps({ tab: tab.tab }) as never)
     body.render()
 
-    // The seed paints the previous rows with the refreshing flag while the read runs.
-    const painted = viewProps(body.tree, ChangeView)
-    expect(painted.refreshing).toBe(true)
-    expect((painted.change as ChangeDetail).completedTasks).toBe(4)
+    // Nothing is painted from page memory before the Host confirms the view.
+    expect(textOf(body.tree)).toContain('Loading…')
+    expect(nodes(body.tree).some((node) => node.type === ChangeView)).toBe(false)
     expect(fetchMock).toHaveBeenCalledTimes(1)
 
-    pending.resolve(response({ change: COMPLETE }))
+    first.resolve(response({ change: FULL }))
+    await settle()
+    body.render()
+    const painted = viewProps(body.tree, ChangeView)
+    expect(painted.refreshing).toBe(false)
+    expect((painted.change as ChangeDetail).completedTasks).toBe(4)
+
+    // The native refresh checks the source again and replaces the shown row.
+    tab.commands[0]?.refresh?.()
+    expect(String(fetchMock.mock.calls.at(-1)?.[0])).toContain('fresh=1')
+    second.resolve(response({ change: COMPLETE }))
     await settle()
     body.render()
     const replaced = viewProps(body.tree, ChangeView)
     expect(replaced.refreshing).toBe(false)
     expect((replaced.change as ChangeDetail).completedTasks).toBe(12)
+    body.destroy()
+  })
 
-    // The native refresh bypasses the Host snapshot and replaces the shown row.
-    tab.commands[0]?.refresh?.()
-    expect(String(fetchMock.mock.calls.at(-1)?.[0])).toContain('fresh=1')
+  it('never paints a foreign workspace and repaints after page memory is reset', async () => {
+    const s1Row = row('add-auth', 'in-progress', 4, 12, EMPTY_PRESENCE, { summary: 'Active.' })
+    const s2Row = row('other-change', 'in-progress', 2, 3, EMPTY_PRESENCE, { summary: 'Other.' })
+    const listBody = (changes: ChangeRow[], workspace: string): unknown => ({
+      changes,
+      archived: [],
+      counts: { active: 1, archived: 0, capabilities: 0 },
+      workspace,
+      version: 0,
+    })
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) =>
+        String(url).includes('session=s2')
+          ? response(listBody([s2Row], 'w2'))
+          : response(listBody([s1Row], 'w1')),
+      ),
+    )
+    const rootText = (body: Mounted<never>): string =>
+      textOf(RootView(viewProps(body.tree, RootView) as never))
+    const first = mount(RootBody as never, rootBodyProps() as never)
+    first.render()
+    await settle()
+    first.render()
+    expect(rootText(first)).toContain('add-auth')
+
+    // A page-memory reset leaves nothing to paint; the warm Host response supplies rows.
+    clearReads()
+    const second = mount(RootBody as never, rootBodyProps({ sessionId: 's2' }) as never)
+    second.render()
+    expect(rootText(second)).toContain('Loading…')
+    expect(rootText(second)).not.toContain('add-auth')
+    await settle()
+    second.render()
+    expect(rootText(second)).toContain('other-change')
+    expect(rootText(second)).not.toContain('add-auth')
+    first.destroy()
+    second.destroy()
+  })
+
+  it('replaces the painted rows when the session root changes during a pending read', async () => {
+    const first = deferred<Response>()
+    const second = deferred<Response>()
+    let calls = 0
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(() => {
+        calls += 1
+        return calls === 1 ? first.promise : second.promise
+      }),
+    )
+    const tab = fakeTab(ROOT_ADDRESS)
+    const body = mount(RootBody as never, rootBodyProps({ tab: tab.tab }) as never)
+    const rootText = (): string => textOf(RootView(viewProps(body.tree, RootView) as never))
+    body.render()
+    first.resolve(
+      response({
+        changes: [row('add-auth', 'in-progress', 1, 2, EMPTY_PRESENCE, { summary: 'Old root.' })],
+        archived: [],
+        counts: { active: 1, archived: 0, capabilities: 0 },
+        workspace: 'w1',
+        version: 0,
+      }),
+    )
     await settle()
     body.render()
-    expect((viewProps(body.tree, ChangeView).change as ChangeDetail).completedTasks).toBe(5)
+    expect(rootText()).toContain('add-auth')
+
+    // Root switch: the confirmation arrives while the read is pending.
+    tab.commands[0]?.refresh?.()
+    second.resolve(
+      response({
+        changes: [row('moved-root', 'in-progress', 1, 2, EMPTY_PRESENCE, { summary: 'New root.' })],
+        archived: [],
+        counts: { active: 1, archived: 0, capabilities: 0 },
+        workspace: 'w2',
+        version: 0,
+      }),
+    )
+    await settle()
+    body.render()
+    expect(rootText()).toContain('moved-root')
+    expect(rootText()).not.toContain('add-auth')
+    body.destroy()
+  })
+
+  it('clears the body as soon as the session loses access', () => {
+    const state = { openState: 'open' as 'open' | 'loading' }
+    const mounted = mount(
+      OpenSpecTab as never,
+      {
+        useTabInfo: () => ({ tab: fakeTab(ROOT_ADDRESS).tab }),
+        sessionId: 's1',
+        t,
+        handoff: { draft: () => {}, open: () => {} },
+        useSession: (select: (snapshot: { openState: string }) => unknown) => select(state),
+      } as never,
+    )
+    mounted.render()
+    expect(nodes(mounted.tree).some((node) => node.type === RootBody)).toBe(true)
+    state.openState = 'loading'
+    mounted.render()
+    expect(nodes(mounted.tree).some((node) => node.type === RootBody)).toBe(false)
+    expect(textOf(mounted.tree)).toContain('Loading…')
+    mounted.destroy()
+  })
+
+  it('shows a pending total as … and fills it without leaving Changes', async () => {
+    const activeRow = row('add-auth', 'in-progress', 1, 2)
+    const fetchMock = vi.fn(async (url: string) => {
+      if (String(url).includes('totals=1')) {
+        return response({
+          counts: { active: 1, archived: 5, capabilities: 3 },
+          pending: [],
+          workspace: 'w',
+          version: 0,
+        })
+      }
+      return response({
+        changes: [activeRow],
+        archived: [],
+        counts: { active: 1, archived: 0, capabilities: 0 },
+        pending: ['archive', 'specs'],
+        workspace: 'w',
+        version: 0,
+      })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const body = mount(RootBody as never, rootBodyProps() as never)
+    body.render()
+    await settle()
+    body.render()
+    const labels = (): unknown[] =>
+      (
+        segmented(RootView(viewProps(body.tree, RootView) as never)).props.options as Array<{
+          label: string
+        }>
+      ).map((option) => option.label)
+    expect(labels()).toEqual(['Changes 1', 'Specs …', 'Archive …'])
+    await settle()
+    body.render()
+    expect(labels()).toEqual(['Changes 1', 'Specs 3', 'Archive 5'])
+    expect(viewProps(body.tree, RootView).segment).toBe('changes')
+    body.destroy()
+  })
+
+  it('renders a confirmed empty family as 0 rather than …', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) =>
+        String(url).includes('totals=1')
+          ? response({
+              counts: { active: 0, archived: 0, capabilities: 0 },
+              pending: [],
+              workspace: 'w',
+              version: 0,
+            })
+          : response({
+              changes: [],
+              archived: [],
+              counts: { active: 0, archived: 0, capabilities: 0 },
+              pending: ['archive', 'specs'],
+              workspace: 'w',
+              version: 0,
+            }),
+      ),
+    )
+    const body = mount(RootBody as never, rootBodyProps() as never)
+    body.render()
+    await settle()
+    body.render()
+    await settle()
+    body.render()
+    const labels = (
+      segmented(RootView(viewProps(body.tree, RootView) as never)).props.options as Array<{
+        label: string
+      }>
+    ).map((option) => option.label)
+    expect(labels).toEqual(['Changes 0', 'Specs 0', 'Archive 0'])
+    body.destroy()
+  })
+
+  it('previews the newest archived changes in the empty Changes view', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) =>
+        String(url).includes('totals=1')
+          ? response({
+              counts: { active: 0, archived: 2, capabilities: 0 },
+              pending: [],
+              workspace: 'w',
+              version: 0,
+            })
+          : response({
+              changes: [],
+              archived: [ARCHIVED_ROW, OLDER_ARCHIVED_ROW],
+              counts: { active: 0, archived: 2, capabilities: 0 },
+              pending: ['specs'],
+              workspace: 'w',
+              version: 0,
+            }),
+      ),
+    )
+    const body = mount(RootBody as never, rootBodyProps() as never)
+    body.render()
+    await settle()
+    body.render()
+    const text = textOf(RootView(viewProps(body.tree, RootView) as never))
+    expect(text).toContain('Recently archived')
+    expect(text).toContain(ARCHIVED_ROW.name)
+    expect(text).toContain(OLDER_ARCHIVED_ROW.name)
+    expect(viewProps(body.tree, RootView).segment).toBe('changes')
+    body.destroy()
+  })
+
+  it('keeps the rows, filter and file time through a background failure, then Retry recovers', async () => {
+    const failures = { active: false }
+    const fetchMock = vi.fn(async (url: string) => {
+      if (String(url).includes('/specs')) {
+        if (failures.active) return response({ error: 'the inventory read failed' }, false)
+        return response({ capabilities: CAPABILITY_ROWS, workspace: 'w', version: 0 })
+      }
+      return response({
+        changes: [],
+        archived: [],
+        counts: { active: 0, archived: 0, capabilities: 2 },
+        workspace: 'w',
+        version: 0,
+      })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const tab = fakeTab(ROOT_ADDRESS)
+    const body = mount(
+      RootBody as never,
+      rootBodyProps({ tab: tab.tab, initialSegment: 'specs' }) as never,
+    )
+    body.render()
+    await settle()
+    body.render()
+    const rootView = (): ReturnType<typeof RootView> =>
+      RootView(viewProps(body.tree, RootView) as never)
+    ;(viewProps(body.tree, RootView).onSpecQuery as (value: string) => void)('admin')
+    body.render()
+    expect(textOf(rootView())).toContain('admin-indicator')
+    expect(textOf(rootView())).toContain('2026-10-27')
+
+    failures.active = true
+    tab.commands[0]?.refresh?.()
+    await settle()
+    body.render()
+    // The rows, the filter and the file time stay; the cause and Retry appear.
+    expect(textOf(rootView())).toContain('admin-indicator')
+    expect(textOf(rootView())).toContain('2026-10-27')
+    expect(textOf(rootView())).toContain('the inventory read failed')
+    expect(buttonByText(rootView(), 'Retry')).toBeDefined()
+    const filter = typed(rootView(), 'Input')[0]
+    expect(filter?.props.value).toBe('admin')
+
+    failures.active = false
+    click(buttonByText(rootView(), 'Retry') as Found)
+    await settle()
+    body.render()
+    expect(textOf(rootView())).not.toContain('the inventory read failed')
+    expect(textOf(rootView())).toContain('admin-indicator')
+    body.destroy()
+  })
+
+  it('cannot move the shown modification time with an older reply', async () => {
+    const older = deferred<Response>()
+    const newer = deferred<Response>()
+    let calls = 0
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(() => {
+        calls += 1
+        if (calls === 1) return Promise.resolve(response({ change: FULL }))
+        return calls === 2 ? older.promise : newer.promise
+      }),
+    )
+    const tab = fakeTab(changeAddress('add-auth'))
+    const body = mount(ChangeBody as never, changeProps({ tab: tab.tab }) as never)
+    body.render()
+    await settle()
+    body.render()
+    expect(viewProps(body.tree, ChangeView).change).toMatchObject({ modified: FULL.modified })
+
+    tab.commands[0]?.refresh?.()
+    tab.commands[0]?.refresh?.()
+    newer.resolve(response({ change: LATER }))
+    await settle()
+    body.render()
+    expect((viewProps(body.tree, ChangeView).change as ChangeDetail).modified).toBe(LATER.modified)
+
+    older.resolve(response({ change: FULL }))
+    await settle()
+    body.render()
+    expect((viewProps(body.tree, ChangeView).change as ChangeDetail).modified).toBe(LATER.modified)
     body.destroy()
   })
 
@@ -2816,16 +3117,33 @@ describe('OpenSpec panel snapshot paint', () => {
     body.destroy()
   })
 
-  it('sends fresh=1 for the first reconcile and a later file change', async () => {
+  it('sends the displayed version with the first reconcile and refreshes the affected row after a change', async () => {
     vi.useFakeTimers()
     try {
       const activeRow = row('add-auth', 'in-progress', 1, 2, EMPTY_PRESENCE, {
         deltaCapabilities: ['auth'],
       })
-      const fetchMock = vi.fn(async (_url: string) => response(listOf([activeRow])))
+      let version = 0
+      const fetchMock = vi.fn(async (url: string) => {
+        const target = String(url)
+        if (target.includes('row=')) {
+          return response({ row: activeRow, workspace: 'w', version })
+        }
+        if (target.includes('fresh=1')) version += 1
+        return response({
+          changes: [activeRow],
+          archived: [],
+          counts: { active: 1, archived: 0, capabilities: 0 },
+          workspace: 'w',
+          version,
+        })
+      })
       vi.stubGlobal('fetch', fetchMock)
+      const urlsOf = (match: (url: string) => boolean): string[] =>
+        fetchMock.mock.calls.map(([url]) => String(url)).filter(match)
       const listUrls = (): string[] =>
-        fetchMock.mock.calls.map(([url]) => String(url)).filter((url) => url.includes(CHANGES_PATH))
+        urlsOf((url) => url.includes(CHANGES_PATH) && !url.includes('row='))
+      const rowUrls = (): string[] => urlsOf((url) => url.includes('row='))
       const body = mount(RootBody as never, rootBodyProps() as never)
       body.render()
       await settle()
@@ -2863,9 +3181,9 @@ describe('OpenSpec panel snapshot paint', () => {
       await settle()
       body.render()
       expect(listUrls()).toHaveLength(2)
-      expect(listUrls()[1]).toContain('fresh=1')
+      expect(listUrls()[1]).toContain('fresh=1&version=0')
 
-      // One later version bump schedules one fresh read.
+      // One later version bump refreshes the affected row with the shown version.
       const tasksAddress = fileAddress('s1', 'openspec/changes/add-auth/tasks.md')
       versions[tasksAddress] = 'v2'
       const current = nodes(body.tree).find((node) => node.type === ChangeListObservation)
@@ -2875,8 +3193,11 @@ describe('OpenSpec panel snapshot paint', () => {
       vi.advanceTimersByTime(300)
       await settle()
       body.render()
-      expect(listUrls()).toHaveLength(3)
-      expect(listUrls()[2]).toContain('fresh=1')
+      expect(rowUrls()).toHaveLength(1)
+      expect(rowUrls()[0]).toContain('row=add-auth')
+      expect(rowUrls()[0]).toContain('fresh=1&version=1')
+      // The unnamed list was not re-read.
+      expect(listUrls()).toHaveLength(2)
       for (const watch of watches.values()) watch.destroy()
       mounted.destroy()
       body.destroy()
@@ -2885,7 +3206,7 @@ describe('OpenSpec panel snapshot paint', () => {
     }
   })
 
-  it('sends fresh=1 for the review-settled re-read', async () => {
+  it('sends the shown version with the review-settled row re-read', async () => {
     vi.useFakeTimers()
     try {
       const liveEntry = {
@@ -2900,19 +3221,27 @@ describe('OpenSpec panel snapshot paint', () => {
       }
       const activeRow = row('add-auth', 'in-progress', 1, 2, EMPTY_PRESENCE)
       let live: unknown[] = [liveEntry]
-      const fetchMock = vi.fn(async (url: string) =>
-        String(url).includes('reviews/live')
-          ? response({ live })
-          : response({
-              changes: [activeRow],
-              archived: [],
-              counts: { active: 1, archived: 0, capabilities: 0 },
-              reviewAvailable: true,
-            }),
-      )
+      const fetchMock = vi.fn(async (url: string) => {
+        const target = String(url)
+        if (target.includes('reviews/live')) return response({ live })
+        if (target.includes('row=add-auth')) {
+          return response({ row: activeRow, workspace: 'w', version: 0 })
+        }
+        return response({
+          changes: [activeRow],
+          archived: [],
+          counts: { active: 1, archived: 0, capabilities: 0 },
+          reviewAvailable: true,
+          workspace: 'w',
+          version: 0,
+        })
+      })
       vi.stubGlobal('fetch', fetchMock)
+      const urlsOf = (match: (url: string) => boolean): string[] =>
+        fetchMock.mock.calls.map(([url]) => String(url)).filter(match)
       const listUrls = (): string[] =>
-        fetchMock.mock.calls.map(([url]) => String(url)).filter((url) => url.includes(CHANGES_PATH))
+        urlsOf((url) => url.includes(CHANGES_PATH) && !url.includes('row='))
+      const rowUrls = (): string[] => urlsOf((url) => url.includes('row='))
       const body = mount(RootBody as never, rootBodyProps() as never)
       body.render()
       await settle()
@@ -2924,12 +3253,14 @@ describe('OpenSpec panel snapshot paint', () => {
       live = []
       vi.advanceTimersByTime(4000)
       await settle()
-      expect(listUrls()).toHaveLength(1)
+      expect(rowUrls()).toHaveLength(0)
       vi.advanceTimersByTime(300)
       await settle()
       body.render()
-      expect(listUrls()).toHaveLength(2)
-      expect(listUrls()[1]).toContain('fresh=1')
+      // The settled verdict refreshes its row once, with the displayed version.
+      expect(rowUrls()).toHaveLength(1)
+      expect(rowUrls()[0]).toContain('fresh=1&version=0')
+      expect(listUrls()).toHaveLength(1)
       body.destroy()
     } finally {
       vi.useRealTimers()
@@ -3311,7 +3642,7 @@ describe('OpenSpec tab bodies', () => {
     await settle()
     body.render()
     expect(fetchMock).toHaveBeenCalledWith(
-      `${CHANGE_PATH}?session=s1&name=${ARCHIVED.name}&archived=1`,
+      `${CHANGE_PATH}?session=s1&name=${ARCHIVED.name}&archived=1&fast=1`,
       expect.objectContaining({ credentials: 'same-origin' }),
     )
     expect(nodes(body.tree).filter((node) => node.type === FileWatch)).toHaveLength(0)
@@ -3934,8 +4265,14 @@ describe('OpenSpec live observation', () => {
     const mounted = mount(ChangeListObservation as never, observationOf(body.tree).props as never)
     mounted.render()
     const addresses = watchesOf(mounted.tree).map((watch) => watch.props.address)
-    expect(addresses).toEqual(changeListWatchAddresses('s1', [activeRow]))
-    expect(addresses).toHaveLength(5)
+    const expected = [
+      ...changeListWatchAddresses('s1', [activeRow]),
+      ...changeListDirectoryAddresses('s1', [activeRow]),
+    ]
+    expect(addresses).toEqual(expected)
+    expect(addresses).toHaveLength(7)
+    expect(addresses).toContain(fileAddress('s1', 'openspec/changes'))
+    expect(addresses).toContain(fileAddress('s1', 'openspec/changes/add-auth/specs'))
     expect(addresses).not.toContain(
       fileAddress('s1', 'openspec/changes/mixed-archived/proposal.md'),
     )
@@ -3998,7 +4335,10 @@ describe('OpenSpec live observation', () => {
       addresses.push(element.props.address as string)
       watch.destroy()
     }
-    expect(addresses).toEqual(changeListWatchAddresses('s1', [activeRow]))
+    expect(addresses).toEqual([
+      ...changeListWatchAddresses('s1', [activeRow]),
+      ...changeListDirectoryAddresses('s1', [activeRow]),
+    ])
     expect(resource.mock.calls.map(([address]) => address)).toEqual(addresses)
     mounted.destroy()
     body.destroy()
@@ -4032,7 +4372,7 @@ describe('OpenSpec live observation', () => {
       // The list is re-reading; the observation and its shown rows stay mounted.
       body.render()
       expect(observationOf(body.tree).props.rows).toEqual([activeRow])
-      expect(watchesOf(mounted.tree)).toHaveLength(4)
+      expect(watchesOf(mounted.tree)).toHaveLength(6)
       await settle()
       body.render()
       expect(fetchMock).toHaveBeenCalledTimes(2)
@@ -4050,24 +4390,34 @@ describe('OpenSpec live observation', () => {
     }
   })
 
-  it('re-reads the change list once per observed file change and never polls it', async () => {
+  it('refreshes only the affected row per observed file change and never polls it', async () => {
     vi.useFakeTimers()
     try {
       const interval = vi.spyOn(globalThis, 'setInterval')
       const activeRow = row('add-auth', 'in-progress', 1, 2, EMPTY_PRESENCE, {
         deltaCapabilities: ['auth'],
       })
-      const fetchMock = vi.fn(async (url: string) =>
-        String(url).includes('reviews/live')
-          ? response({ error: 'not found' }, false, 404)
-          : response({
-              changes: [activeRow],
-              archived: [],
-              counts: { active: 1, archived: 0, capabilities: 0 },
-            }),
-      )
+      const fetchMock = vi.fn(async (url: string) => {
+        const target = String(url)
+        if (target.includes('reviews/live')) return response({ error: 'not found' }, false, 404)
+        if (target.includes('row=add-auth')) {
+          return response({ row: activeRow, workspace: 'w', version: 0 })
+        }
+        return response({
+          changes: [activeRow],
+          archived: [],
+          counts: { active: 1, archived: 0, capabilities: 0 },
+          workspace: 'w',
+          version: 0,
+        })
+      })
       const listCalls = (): number =>
-        fetchMock.mock.calls.filter(([url]) => !String(url).includes('reviews/live')).length
+        fetchMock.mock.calls.filter(
+          ([url]) =>
+            !String(url).includes('reviews/live') && !String(url).includes('row='),
+        ).length
+      const rowCalls = (): number =>
+        fetchMock.mock.calls.filter(([url]) => String(url).includes('row=add-auth')).length
       vi.stubGlobal('fetch', fetchMock)
       const body = mount(RootBody as never, rootBodyProps() as never)
       body.render()
@@ -4096,41 +4446,44 @@ describe('OpenSpec live observation', () => {
       syncWatches(mounted.tree, watches, useResource)
       expect(vi.getTimerCount()).toBe(0)
       expect(listCalls()).toBe(2)
-      // One version bump on tasks.md schedules exactly one re-read after 300 ms.
+      // One version bump on tasks.md schedules exactly one row refresh after 300 ms.
       files = { [tasksAddress]: { status: 'live', value: { version: 'v2' } } }
       syncWatches(mounted.tree, watches, useResource)
       expect(vi.getTimerCount()).toBe(1)
       vi.advanceTimersByTime(299)
       await settle()
       body.render()
-      expect(listCalls()).toBe(2)
+      expect(rowCalls()).toBe(0)
       vi.advanceTimersByTime(1)
       await settle()
       body.render()
-      expect(listCalls()).toBe(3)
+      expect(rowCalls()).toBe(1)
+      // The unnamed list was not re-read: only the affected row was enriched.
+      expect(listCalls()).toBe(2)
       expect(vi.getTimerCount()).toBe(0)
-      // An observed absence and a later appearance each schedule one re-read.
+      // An observed absence and a later appearance each schedule one row refresh.
       files = { [tasksAddress]: { status: 'failed' } }
       syncWatches(mounted.tree, watches, useResource)
       expect(vi.getTimerCount()).toBe(1)
       vi.advanceTimersByTime(300)
       await settle()
       body.render()
-      expect(listCalls()).toBe(4)
+      expect(rowCalls()).toBe(2)
       files = { [tasksAddress]: { status: 'live', value: { version: 'v3' } } }
       syncWatches(mounted.tree, watches, useResource)
       expect(vi.getTimerCount()).toBe(1)
       vi.advanceTimersByTime(300)
       await settle()
       body.render()
-      expect(listCalls()).toBe(5)
+      expect(rowCalls()).toBe(3)
+      expect(listCalls()).toBe(2)
       expect(vi.getTimerCount()).toBe(0)
       // The change list has no polling timer of its own; an idle segment issues
       // no change-list request even after the liveness interval would have fired.
       expect(interval).not.toHaveBeenCalled()
       vi.advanceTimersByTime(1500)
       await settle()
-      expect(listCalls()).toBe(5)
+      expect(listCalls()).toBe(2)
       expect(vi.getTimerCount()).toBe(0)
       mounted.destroy()
       body.destroy()
@@ -4138,6 +4491,231 @@ describe('OpenSpec live observation', () => {
       vi.useRealTimers()
     }
   })
+
+  it('refreshes the affected row once for a burst and keeps the newest write', async () => {
+    vi.useFakeTimers()
+    try {
+      const activeRow = row('add-auth', 'in-progress', 1, 2, EMPTY_PRESENCE, {
+        deltaCapabilities: ['auth'],
+      })
+      const newer = { ...activeRow, completedTasks: 2, totalTasks: 3, summary: 'Newer write' }
+      const older = { ...activeRow, completedTasks: 1, totalTasks: 3, summary: 'Older write' }
+      const pendingRows: Array<{ resolve: (row: unknown) => void }> = []
+      const fetchMock = vi.fn((url: string) => {
+        const target = String(url)
+        if (target.includes('row=')) {
+          return new Promise<Response>((resolve) => {
+            pendingRows.push({ resolve: (row) => resolve(response({ row, workspace: 'w', version: 0 })) })
+          })
+        }
+        return Promise.resolve(
+          response({
+            changes: [activeRow],
+            archived: [],
+            counts: { active: 1, archived: 0, capabilities: 0 },
+            workspace: 'w',
+            version: 0,
+          }),
+        )
+      })
+      vi.stubGlobal('fetch', fetchMock)
+      const listCalls = (): number =>
+        fetchMock.mock.calls.filter(([url]) => !String(url).includes('row=')).length
+      const body = mount(RootBody as never, rootBodyProps() as never)
+      body.render()
+      await settle()
+      body.render()
+      const mounted = mount(ChangeListObservation as never, observationOf(body.tree).props as never)
+      mounted.render()
+      const versions: Record<string, string> = {}
+      const useResource = (address: string): ResourceFacts => ({
+        status: 'live',
+        value: { version: versions[address] ?? 'v1' },
+      })
+      const watches = new Map<string, WatchMount>()
+      syncWatches(mounted.tree, watches, useResource)
+      vi.advanceTimersByTime(300)
+      await settle()
+      body.render()
+      expect(listCalls()).toBe(2)
+
+      // A burst of two observed saves schedules exactly one row refresh.
+      versions[fileAddress('s1', 'openspec/changes/add-auth/proposal.md')] = 'v2'
+      versions[fileAddress('s1', 'openspec/changes/add-auth/tasks.md')] = 'v2'
+      syncWatches(mounted.tree, watches, useResource)
+      expect(vi.getTimerCount()).toBe(1)
+      vi.advanceTimersByTime(300)
+      await settle()
+      expect(pendingRows).toHaveLength(1)
+
+      // A second write while the first row read is pending asks again.
+      versions[fileAddress('s1', 'openspec/changes/add-auth/tasks.md')] = 'v3'
+      syncWatches(mounted.tree, watches, useResource)
+      vi.advanceTimersByTime(300)
+      await settle()
+      expect(pendingRows).toHaveLength(2)
+      // The newer reply lands first; the older, obsolete reply must change nothing.
+      pendingRows[1]?.resolve(newer)
+      await settle()
+      body.render()
+      expect(textOf(RootView(viewProps(body.tree, RootView) as never))).toContain('Newer write')
+      expect(textOf(RootView(viewProps(body.tree, RootView) as never))).toContain('2/3')
+      pendingRows[0]?.resolve(older)
+      await settle()
+      body.render()
+      expect(textOf(RootView(viewProps(body.tree, RootView) as never))).toContain('Newer write')
+      expect(textOf(RootView(viewProps(body.tree, RootView) as never))).not.toContain('Older write')
+      // No archive, Specs or unnamed-list read ran for the writes.
+      expect(listCalls()).toBe(2)
+      destroyWatches(watches)
+      mounted.destroy()
+      body.destroy()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('discovers a new change for both sessions and keeps observation per view', async () => {
+    vi.useFakeTimers()
+    try {
+      const activeRow = row('add-auth', 'in-progress', 1, 2, EMPTY_PRESENCE, {
+        deltaCapabilities: ['auth'],
+      })
+      const createdRow = row('new-change', 'no-tasks', 0, 0, EMPTY_PRESENCE, {
+        deltaCapabilities: ['new-cap'],
+      })
+      let family: ChangeRow[] = [activeRow]
+      const fetchMock = vi.fn(async (url: string) => {
+        const target = String(url)
+        if (target.includes('row=')) return response({ row: null, workspace: 'w', version: 1 })
+        return response({
+          changes: family,
+          archived: [],
+          counts: { active: family.length, archived: 0, capabilities: 0 },
+          workspace: 'w',
+          version: family.length,
+        })
+      })
+      vi.stubGlobal('fetch', fetchMock)
+      const mountSession = (sessionId: string): Mounted<never> => {
+        const body = mount(RootBody as never, rootBodyProps({ sessionId }) as never)
+        body.render()
+        return body
+      }
+      const one = mountSession('s1')
+      const two = mountSession('s2')
+      await settle()
+      one.render()
+      two.render()
+      const observations = [one, two].map((body) =>
+        mount(ChangeListObservation as never, observationOf(body.tree).props as never),
+      )
+      const versions: Record<string, string> = {}
+      const useResource = (address: string): ResourceFacts => {
+        if (address === 'dsh-resource://file/session/s1/openspec/changes') {
+          return { status: 'live', value: { version: versions.s1 ?? 'v1' } }
+        }
+        if (address === 'dsh-resource://file/session/s2/openspec/changes') {
+          return { status: 'live', value: { version: versions.s2 ?? 'v1' } }
+        }
+        return { status: 'live', value: { version: 'v1' } }
+      }
+      const watchMaps = observations.map(() => new Map<string, WatchMount>())
+      for (const [index, observation] of observations.entries()) {
+        observation.render()
+        syncWatches(observation.tree, watchMaps[index] as Map<string, WatchMount>, useResource)
+      }
+      vi.advanceTimersByTime(300)
+      await settle()
+      one.render()
+      two.render()
+      const rootText = (body: Mounted<never>): string =>
+        textOf(RootView(viewProps(body.tree, RootView) as never))
+      expect(rootText(one)).not.toContain('new-change')
+      // A directory membership event for both sessions starts their reconciliation.
+      family = [activeRow, createdRow]
+      versions.s1 = 'v2'
+      versions.s2 = 'v2'
+      for (const [index, observation] of observations.entries()) {
+        observation.render()
+        syncWatches(observation.tree, watchMaps[index] as Map<string, WatchMount>, useResource)
+      }
+      vi.advanceTimersByTime(300)
+      await settle()
+      one.render()
+      two.render()
+      // The new name comes from the CLI membership read, never from the directory entry.
+      expect(rootText(one)).toContain('new-change')
+      expect(rootText(two)).toContain('new-change')
+      // The new change installs its own file and delta-directory subscriptions.
+      const updated = mount(
+        ChangeListObservation as never,
+        observationOf(one.tree).props as never,
+      )
+      updated.render()
+      const addresses = updated.tree === null ? [] : watchesOf(updated.tree).map((w) => w.props.address)
+      expect(addresses).toContain(
+        fileAddress('s1', 'openspec/changes/new-change/specs'),
+      )
+      // Leaving one view disposes only its own observation.
+      observations[0]?.destroy()
+      watchMaps[0]?.clear()
+      versions.s2 = 'v3'
+      observations[1]?.render()
+      syncWatches(observations[1]?.tree, watchMaps[1] as Map<string, WatchMount>, useResource)
+      expect(vi.getTimerCount()).toBeGreaterThan(0)
+      vi.advanceTimersByTime(300)
+      await settle()
+      expect(vi.getTimerCount()).toBe(0)
+      updated.destroy()
+      observations[1]?.destroy()
+      one.destroy()
+      two.destroy()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('falls back to native refresh when directory delivery is unavailable', async () => {
+    vi.useFakeTimers()
+    try {
+      const activeRow = row('add-auth', 'in-progress', 1, 2, EMPTY_PRESENCE)
+      const createdRow = row('new-change', 'no-tasks')
+      let family: ChangeRow[] = [activeRow]
+      const fetchMock = vi.fn(async () =>
+        response({
+          changes: family,
+          archived: [],
+          counts: { active: family.length, archived: 0, capabilities: 0 },
+          workspace: 'w',
+          version: 1,
+        }),
+      )
+      vi.stubGlobal('fetch', fetchMock)
+      const tab = fakeTab(ROOT_ADDRESS)
+      const body = mount(RootBody as never, rootBodyProps({ tab: tab.tab }) as never)
+      body.render()
+      await settle()
+      body.render()
+      const mounted = mount(ChangeListObservation as never, observationOf(body.tree).props as never)
+      mounted.render()
+      const watches = new Map<string, WatchMount>()
+      syncWatches(mounted.tree, watches, (): ResourceFacts => ({ status: 'none' }))
+      expect(vi.getTimerCount()).toBe(0)
+      family = [activeRow, createdRow]
+      // No directory event arrives; the native Refresh still checks the source.
+      tab.commands[0]?.refresh?.()
+      await settle()
+      body.render()
+      expect(textOf(RootView(viewProps(body.tree, RootView) as never))).toContain('new-change')
+      destroyWatches(watches)
+      mounted.destroy()
+      body.destroy()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
 
   it('polls live reviews independently of summaries and refreshes per settled review', async () => {
     vi.useFakeTimers()
@@ -4181,20 +4759,31 @@ describe('OpenSpec live observation', () => {
       }
       let live: unknown[] = [specLive, tasksLive, constructorLive]
       let verdict: unknown
-      const fetchMock = vi.fn(async (url: string) =>
-        String(url).includes('reviews/live')
-          ? response({ live })
-          : response({
-              changes: [
-                verdict === undefined ? activeRow : { ...activeRow, review: verdict as unknown },
-              ],
-              archived: [],
-              counts: { active: 1, archived: 0, capabilities: 0 },
-              reviewAvailable: true,
-            }),
-      )
+      const settledRow = (): unknown =>
+        verdict === undefined ? activeRow : { ...activeRow, review: verdict as unknown }
+      const fetchMock = vi.fn(async (url: string) => {
+        const target = String(url)
+        if (target.includes('reviews/live')) return response({ live })
+        if (target.includes('row=add-auth')) {
+          return response({ row: settledRow(), workspace: 'w', version: 0 })
+        }
+        if (target.includes('row=')) return response({ row: null, workspace: 'w', version: 0 })
+        return response({
+          changes: [verdict === undefined ? activeRow : { ...activeRow, review: verdict as unknown }],
+          archived: [],
+          counts: { active: 1, archived: 0, capabilities: 0 },
+          reviewAvailable: true,
+          workspace: 'w',
+          version: 0,
+        })
+      })
       const listCalls = (): number =>
-        fetchMock.mock.calls.filter(([url]) => !String(url).includes('reviews/live')).length
+        fetchMock.mock.calls.filter(
+          ([url]) =>
+            !String(url).includes('reviews/live') && !String(url).includes('row='),
+        ).length
+      const rowCalls = (): number =>
+        fetchMock.mock.calls.filter(([url]) => String(url).includes('row=')).length
       vi.stubGlobal('fetch', fetchMock)
       const body = mount(RootBody as never, rootBodyProps() as never)
       body.render()
@@ -4237,10 +4826,13 @@ describe('OpenSpec live observation', () => {
         constructor: [constructorLive],
       })
       expect(listCalls()).toBe(1)
+      expect(rowCalls()).toBe(0)
       vi.advanceTimersByTime(300)
       await settle()
       body.render()
-      expect(listCalls()).toBe(2)
+      // The settled verdict refreshes only the affected row, once.
+      expect(rowCalls()).toBe(1)
+      expect(listCalls()).toBe(1)
       // The re-read row carries the settled verdict for the card line.
       const changes = rootView().props.changes as {
         phase: string
@@ -4256,7 +4848,8 @@ describe('OpenSpec live observation', () => {
       vi.advanceTimersByTime(300)
       await settle()
       body.render()
-      expect(listCalls()).toBe(3)
+      expect(rowCalls()).toBe(3)
+      expect(listCalls()).toBe(1)
       body.destroy()
     } finally {
       vi.useRealTimers()
@@ -4419,6 +5012,13 @@ describe('OpenSpec live observation', () => {
         const target = String(url)
         if (target.includes('reviews/live')) return response({ live })
         if (target.includes(SPECS_PATH)) return response({ capabilities: [] })
+        if (target.includes('row=add-auth')) {
+          return response({
+            row: verdict === undefined ? activeRow : { ...activeRow, review: verdict as unknown },
+            workspace: 'w',
+            version: 0,
+          })
+        }
         return response({
           changes: [
             verdict === undefined ? activeRow : { ...activeRow, review: verdict as unknown },
@@ -4426,10 +5026,16 @@ describe('OpenSpec live observation', () => {
           archived: [],
           counts: { active: 1, archived: 0, capabilities: 0 },
           reviewAvailable: true,
+          workspace: 'w',
+          version: 0,
         })
       })
       const listCalls = (): number =>
-        fetchMock.mock.calls.filter(([url]) => String(url).includes(CHANGES_PATH)).length
+        fetchMock.mock.calls.filter(
+          ([url]) => String(url).includes(CHANGES_PATH) && !String(url).includes('row='),
+        ).length
+      const rowCalls = (): number =>
+        fetchMock.mock.calls.filter(([url]) => String(url).includes('row=')).length
       vi.stubGlobal('fetch', fetchMock)
       const tab = fakeTab(ROOT_ADDRESS)
       const body = mount(RootBody as never, rootBodyProps({ tab: tab.tab }) as never)
@@ -4466,19 +5072,22 @@ describe('OpenSpec live observation', () => {
       await settle()
       body.render()
       // The first resumed poll compares against the runs observed before the
-      // pause: exactly one debounced change-list re-read, no visible refresh.
+      // pause: exactly one debounced row refresh, no full list read.
       expect(rootViewOf(body).props.live).toEqual({})
       expect(listCalls()).toBe(1)
+      expect(rowCalls()).toBe(0)
       vi.advanceTimersByTime(300)
       await settle()
       body.render()
-      expect(listCalls()).toBe(2)
+      expect(rowCalls()).toBe(1)
+      expect(listCalls()).toBe(1)
       expect(textOf(RootView(rootViewOf(body).props as never))).toContain('AI spec review passed')
       // Later polls see no further disappearance and re-read nothing.
       vi.advanceTimersByTime(4000)
       await settle()
       body.render()
-      expect(listCalls()).toBe(2)
+      expect(listCalls()).toBe(1)
+      expect(rowCalls()).toBe(1)
       body.destroy()
     } finally {
       vi.useRealTimers()
@@ -4524,18 +5133,29 @@ describe('OpenSpec live observation', () => {
       expect(vi.getTimerCount()).toBe(0)
       vi.advanceTimersByTime(300)
       await settle()
-      expect(fetchMock).toHaveBeenCalledTimes(1)
-      // Returning reconciles once even though the address set did not change.
+      // Opening Archive loaded its cards; the list itself was not re-read.
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+      // Returning with matching remembered versions proves continuity: no check.
       leave('changes')
       const again = mount(ChangeListObservation as never, observationOf(body.tree).props as never)
       again.render()
       const returned = new Map<string, WatchMount>()
       syncWatches(again.tree, returned, liveV1)
+      expect(vi.getTimerCount()).toBe(0)
+      await settle()
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+      // A membership directory that moved while the view was away rechecks once.
+      const changesDirectory = fileAddress('s1', 'openspec/changes')
+      const bumped = (address: string): ResourceFacts =>
+        address === changesDirectory
+          ? { status: 'live', value: { version: 'v2' } }
+          : liveV1()
+      syncWatches(again.tree, returned, bumped)
       expect(vi.getTimerCount()).toBe(1)
       vi.advanceTimersByTime(300)
       await settle()
       body.render()
-      expect(fetchMock).toHaveBeenCalledTimes(2)
+      expect(fetchMock).toHaveBeenCalledTimes(3)
       expect(vi.getTimerCount()).toBe(0)
       again.destroy()
       body.destroy()
@@ -4578,7 +5198,10 @@ describe('OpenSpec live observation', () => {
       mounted.render()
       const watches = new Map<string, WatchMount>()
       syncWatches(mounted.tree, watches, useResource, mounted)
-      const expected = changeListWatchAddresses('s1', [activeRow])
+      const expected = [
+        ...changeListWatchAddresses('s1', [activeRow]),
+        ...changeListDirectoryAddresses('s1', [activeRow]),
+      ]
       expect([...subscribed].sort()).toEqual([...expected].sort())
       expect(vi.getTimerCount()).toBe(1)
       const captured = watchesOf(mounted.tree).map((element) => element.props)
@@ -4617,7 +5240,7 @@ describe('OpenSpec live observation', () => {
     )
     watch.render()
     expect(settled).toHaveBeenCalledTimes(1)
-    expect(settled).toHaveBeenCalledWith(address, true)
+    expect(settled).toHaveBeenCalledWith(address, true, false)
     expect(changed).not.toHaveBeenCalled()
     watch.render()
     expect(settled).toHaveBeenCalledTimes(1)
@@ -4644,7 +5267,7 @@ describe('OpenSpec live observation', () => {
       { address, useResource: () => file, settle: settled, change: changed } as never,
     )
     watch.render()
-    expect(settled).toHaveBeenCalledWith(address, false)
+    expect(settled).toHaveBeenCalledWith(address, false, false)
     expect(changed).not.toHaveBeenCalled()
     file = { status: 'live', value: { version: 'v1' } }
     watch.render()
@@ -4711,26 +5334,21 @@ describe('OpenSpec live observation', () => {
       body.render()
       expect(fetchMock).toHaveBeenCalledTimes(1)
       const addresses = watchesOf(body.tree).map((node) => node.props.address as string)
-      expect(addresses).toHaveLength(3)
+      expect(addresses).toHaveLength(4)
       const watches = new Map<string, WatchMount>()
 
-      mountWatch(watchElement(body.tree, addresses[0] as string), watches, liveV1)
-      expect(vi.getTimerCount()).toBe(0)
-      vi.advanceTimersByTime(300)
-      await settle()
-      body.render()
-      expect(fetchMock).toHaveBeenCalledTimes(1)
-      expect(vi.getTimerCount()).toBe(0)
+      // Every address but the last settles without a check: the batch is open.
+      for (const address of addresses.slice(0, -1)) {
+        mountWatch(watchElement(body.tree, address), watches, liveV1)
+        expect(vi.getTimerCount()).toBe(0)
+        vi.advanceTimersByTime(300)
+        await settle()
+        body.render()
+        expect(fetchMock).toHaveBeenCalledTimes(1)
+        expect(vi.getTimerCount()).toBe(0)
+      }
 
-      mountWatch(watchElement(body.tree, addresses[1] as string), watches, liveV1)
-      expect(vi.getTimerCount()).toBe(0)
-      vi.advanceTimersByTime(300)
-      await settle()
-      body.render()
-      expect(fetchMock).toHaveBeenCalledTimes(1)
-      expect(vi.getTimerCount()).toBe(0)
-
-      mountWatch(watchElement(body.tree, addresses[2] as string), watches, liveV1)
+      mountWatch(watchElement(body.tree, addresses.at(-1) as string), watches, liveV1)
       expect(vi.getTimerCount()).toBe(1)
       vi.advanceTimersByTime(300)
       await settle()
@@ -5068,6 +5686,7 @@ describe('OpenSpec live observation', () => {
         'openspec/changes/add-auth/tasks.md',
         'openspec/changes/add-auth/specs/auth/spec.md',
         'openspec/changes/add-auth/specs/billing/spec.md',
+        'openspec/changes/add-auth/specs',
       ].map((path) => fileAddress('s1', path))
       const watches = new Map<string, WatchMount>()
       syncWatches(body.tree, watches, useResource, body)

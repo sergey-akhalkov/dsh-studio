@@ -38,14 +38,20 @@ import {
   applyDraft,
   archivedChangeAddress,
   type CapabilityDetail,
+  type CapabilityExtraResponse,
+  type CapabilityHeaderResponse,
   type CapabilitySummary,
   type ChangeDetail,
+  type ChangeExtraResponse,
+  type ChangeHeaderResponse,
   type ChangeListResponse,
   type ChangeRow,
+  type CountsResponse,
   canOpenOpenSpec,
   capabilityAddress,
   capabilitySpecPath,
   changeAddress,
+  changeListDirectoryAddresses,
   changeListWatchAddresses,
   changeProgress,
   changeWatchPaths,
@@ -62,8 +68,11 @@ import {
   isComplete,
   isoDate,
   LOADING,
-  lastReadFor,
   matchesQuery,
+  mergeCapabilityDetail,
+  mergeChangeDetail,
+  mergeCounts,
+  observedChange,
   OPENSPEC_ID,
   OPENSPEC_KIND,
   openSpecTarget,
@@ -84,13 +93,19 @@ import {
   type RootSegment,
   readSegment,
   relativeLabel,
+  rememberObservedVersion,
   repairDraft,
+  requestActiveRow,
   requestArchive,
+  requestArchiveList,
   requestCapabilities,
-  requestCapability,
-  requestChange,
+  requestCapabilityFast,
+  requestCapabilityRest,
+  requestChangeFast,
   requestChangeList,
+  requestChangeRest,
   requestLiveReviews,
+  requestTotals,
   reviewUnits,
   type SegmentStorage,
   settledReviews,
@@ -588,49 +603,128 @@ export function OpenSpecTab(props: TabBodyProps): ReactNode {
 /**
  * A panel read that keeps its latest request when refresh runs repeatedly.
  *
- * A seeded read paints the value this page load last read for the same view and
- * starts with `refreshing` set while its own read runs. A re-read leaves the
- * last ready value on screen and flags `refreshing` too, so a file-watch or tab
- * refresh updates the shown content instead of replacing it with the loading
- * line; only a read with nothing to show renders that line. A `fresh` reload
- * asks the Host to bypass its snapshot.
+ * Nothing is painted from page memory before the Host confirms the current
+ * connection's workspace: a mount starts on the loading line and the first
+ * response supplies the rows (the Host may answer it from a warm snapshot). A
+ * re-read leaves the last ready value on screen and flags `refreshing`; a
+ * background failure keeps that content and reports its cause for Retry. A
+ * stale reply cannot replace a newer one.
  */
-function useRead<T>(
-  read: (fresh: boolean) => Promise<T>,
-  seed?: T,
-): {
-  state: ReadState<T>
-  refreshing: boolean
-  reload: (fresh?: boolean) => void
-} {
-  const [state, setState] = useState<ReadState<T>>(
-    seed === undefined ? LOADING : { phase: 'ready', value: seed },
-  )
-  const [refreshing, setRefreshing] = useState(seed !== undefined)
+function useRead<T>(read: (fresh: boolean) => Promise<T>): ReadHandle<T> {
+  const [state, setState] = useState<ReadState<T>>(LOADING)
+  const [refreshing, setRefreshing] = useState(false)
+  const [failure, setFailure] = useState<string | undefined>(undefined)
   const sequence = useRef(0)
+  const shown = useRef<T | undefined>(undefined)
+  if (state.phase === 'ready') shown.current = state.value
   const reload = (fresh = false): void => {
     const current = sequence.current + 1
     sequence.current = current
-    // Nothing shown yet (or a failure to retry): show the loading line again.
-    if (state.phase === 'ready') setRefreshing(true)
-    else setState(LOADING)
+    if (shown.current === undefined) setState(LOADING)
+    else setRefreshing(true)
     read(fresh).then(
       (value) => {
         if (sequence.current !== current) return
+        shown.current = value
         setState({ phase: 'ready', value })
+        setFailure(undefined)
         setRefreshing(false)
       },
       (error: unknown) => {
         if (sequence.current !== current) return
-        setState({
-          phase: 'error',
-          message: error instanceof Error ? error.message : String(error),
-        })
+        const message = error instanceof Error ? error.message : String(error)
+        if (shown.current === undefined) setState({ phase: 'error', message })
+        else setFailure(message)
         setRefreshing(false)
       },
     )
   }
-  return { state, refreshing, reload }
+  const apply = (update: (value: T) => T): void => {
+    if (shown.current === undefined) return
+    const next = update(shown.current)
+    shown.current = next
+    setState({ phase: 'ready', value: next })
+  }
+  return { state, refreshing, failure, reload, apply }
+}
+
+/** One panel read's state, its background failure, and the way to run it again. */
+interface ReadHandle<T> {
+  readonly state: ReadState<T>
+  readonly refreshing: boolean
+  readonly failure: string | undefined
+  reload(fresh?: boolean): void
+  apply(update: (value: T) => T): void
+}
+
+/**
+ * A two-phase read: the fast response paints the header and requested content,
+ * then the extra response fills the dependent parts. A stale reply from either
+ * phase cannot replace a newer paint, and a failure after the first paint keeps
+ * the shown content and reports its cause.
+ */
+function usePartialRead<T, F, X>(options: {
+  readonly fast: (fresh: boolean) => Promise<F>
+  readonly rest: () => Promise<X>
+  readonly initial: (fast: F) => T
+  readonly merge: (fast: F, rest: X) => T
+  /** Whether the fast response still waits for the extra read; an older Host needs none. */
+  readonly needsRest?: (fast: F) => boolean
+}): ReadHandle<T> {
+  const [state, setState] = useState<ReadState<T>>(LOADING)
+  const [refreshing, setRefreshing] = useState(false)
+  const [failure, setFailure] = useState<string | undefined>(undefined)
+  const sequence = useRef(0)
+  const shown = useRef<T | undefined>(undefined)
+  if (state.phase === 'ready') shown.current = state.value
+  const reload = (fresh = false): void => {
+    const current = sequence.current + 1
+    sequence.current = current
+    if (shown.current === undefined) setState(LOADING)
+    else setRefreshing(true)
+    options.fast(fresh).then(
+      (fast) => {
+        if (sequence.current !== current) return
+        const painted = options.initial(fast)
+        shown.current = painted
+        setState({ phase: 'ready', value: painted })
+        setFailure(undefined)
+        if (options.needsRest !== undefined && !options.needsRest(fast)) {
+          setRefreshing(false)
+          return
+        }
+        setRefreshing(true)
+        void options.rest().then(
+          (rest) => {
+            if (sequence.current !== current) return
+            const merged = options.merge(fast, rest)
+            shown.current = merged
+            setState({ phase: 'ready', value: merged })
+            setRefreshing(false)
+          },
+          (error: unknown) => {
+            if (sequence.current !== current) return
+            setFailure(error instanceof Error ? error.message : String(error))
+            setRefreshing(false)
+          },
+        )
+      },
+      (error: unknown) => {
+        if (sequence.current !== current) return
+        const message = error instanceof Error ? error.message : String(error)
+        if (shown.current === undefined) setState({ phase: 'error', message })
+        else setFailure(message)
+        setRefreshing(false)
+      },
+    )
+  }
+  const apply = (update: (value: T) => T): void => {
+    if (shown.current === undefined) return
+    const next = update(shown.current)
+    shown.current = next
+    setState({ phase: 'ready', value: next })
+  }
+  return { state, refreshing, failure, reload, apply }
 }
 
 /**
@@ -658,16 +752,17 @@ interface WatchState {
 }
 
 /**
- * One hidden, no-output observation of a workspace file.
+ * One hidden, no-output observation of a workspace file or directory entry.
  *
  * Its first non-loading report settles the view's observation batch and states
- * whether the file is observable; later version changes, appearances after a
- * failure/absence, and live -> failed/absent transitions report a change.
+ * whether the target is observable and whether the provider proved continuity
+ * from the last version this page saw. Later version changes, appearances after
+ * a failure/absence, and live -> failed/absent transitions report a change.
  */
 export function FileWatch(props: {
   readonly address: string
   readonly useResource: UseResource
-  settle(address: string, observable: boolean): void
+  settle(address: string, observable: boolean, continuous: boolean): void
   change(): void
 }): null {
   const file = props.useResource(props.address)
@@ -683,9 +778,17 @@ export function FileWatch(props: {
     if (status === 'loading') return
     if (!current.settled) {
       current.settled = true
-      settled.current(props.address, status === 'live')
       current.baseline = version
       current.live = status === 'live'
+      if (status !== 'live' || version === undefined) {
+        settled.current(props.address, status === 'live', false)
+        return
+      }
+      const continuity = rememberObservedVersion(props.address, version)
+      settled.current(props.address, true, continuity === 'continued')
+      // A resumed view whose remembered version already moved sees the same
+      // signal a live bump would produce: one changed report after settling.
+      if (continuity === 'changed') changed.current()
       return
     }
     if (status === 'live') {
@@ -695,6 +798,7 @@ export function FileWatch(props: {
         current.live = true
       } else if (version !== current.baseline) {
         current.baseline = version
+        if (version !== undefined) rememberObservedVersion(props.address, version)
         changed.current()
       }
       return
@@ -710,21 +814,22 @@ export function FileWatch(props: {
 /** Coordinates the first observation of every subscription a view renders. */
 interface ObservationBatch {
   add(addresses: readonly string[]): void
-  settle(address: string, observable: boolean): void
+  settle(address: string, observable: boolean, continuous: boolean): void
   clear(): void
 }
 
 /**
  * The view owns one batch at a time. Every address it renders joins the open
- * batch; only when all joined addresses have reported once and at least one
- * was observable is one reconciliation read scheduled. A newly discovered
- * address opens a new batch, so even staggered first reports cannot schedule
- * one read per file.
+ * batch; only when all joined addresses have reported once and the provider
+ * could not prove continuity is one post-subscription check scheduled. A newly
+ * discovered address opens a new batch, so even staggered first reports cannot
+ * schedule one read per file.
  */
 function createObservationBatch(reconcile: () => void): ObservationBatch {
   const known = new Set<string>()
   const pending = new Set<string>()
   let observable = false
+  let unproven = false
   let closed = true
   return {
     add(addresses) {
@@ -737,12 +842,16 @@ function createObservationBatch(reconcile: () => void): ObservationBatch {
       }
       if (added) closed = false
     },
-    settle(address, live) {
+    settle(address, live, continuous) {
       if (closed || !pending.delete(address)) return
       if (live) observable = true
+      if (!continuous) unproven = true
       if (pending.size > 0) return
-      const fire = observable
+      // One check when subscriptions became ready without proven continuity;
+      // later changes report through the debounced reload, not this batch.
+      const fire = observable && unproven
       observable = false
+      unproven = false
       closed = true
       if (fire) reconcile()
     },
@@ -750,6 +859,7 @@ function createObservationBatch(reconcile: () => void): ObservationBatch {
       known.clear()
       pending.clear()
       observable = false
+      unproven = false
       closed = true
     },
   }
@@ -758,7 +868,7 @@ function createObservationBatch(reconcile: () => void): ObservationBatch {
 /** View-level observation bookkeeping; all of it disposed with the body. */
 function useObservation(reconcile: () => void): {
   add(addresses: readonly string[]): void
-  settle(address: string, observable: boolean): void
+  settle(address: string, observable: boolean, continuous: boolean): void
   change(): void
 } {
   const batch = useRef<ObservationBatch | undefined>(undefined)
@@ -775,8 +885,8 @@ function useObservation(reconcile: () => void): {
     add(addresses) {
       if (!disposed.current) batch.current?.add(addresses)
     },
-    settle(address, observable) {
-      if (!disposed.current) batch.current?.settle(address, observable)
+    settle(address, observable, continuous) {
+      if (!disposed.current) batch.current?.settle(address, observable, continuous)
     },
     change() {
       if (!disposed.current) reconcile()
@@ -819,7 +929,7 @@ const LIVE_REVIEW_POLL_MS = 4000
 function useLiveReviews(
   sessionId: string,
   active: boolean,
-  onSettled: () => void,
+  onSettled: (entries: readonly ReviewLiveEntry[]) => void,
 ): Readonly<Record<string, readonly ReviewLiveEntry[]>> {
   const [live, setLive] = useState<Readonly<Record<string, readonly ReviewLiveEntry[]>>>({})
   const settled = useRef(onSettled)
@@ -857,7 +967,7 @@ function useLiveReviews(
         const previous = observed.current.sessionId === sessionId ? observed.current.entries : []
         const done = settledReviews(previous, entries)
         observed.current = { sessionId, entries }
-        if (done.length > 0) settled.current()
+        if (done.length > 0) settled.current(done)
       } catch {
         // A failed read keeps the last state; the next tick retries.
       } finally {
@@ -899,33 +1009,89 @@ interface RootBodyProps extends DraftAndOpen {
 }
 
 /**
- * One hidden watch per file of the Changes segment's active rows.
- *
- * It is a component of its own so leaving Changes or unmounting the body
- * disposes the batch and cancels a pending debounce.
+ * One hidden watch per file and observed directory of the Changes segment's
+ * active rows. A file or delta-directory event refreshes only its own row; a
+ * membership event (a change added, renamed or moved out) reconciles the list
+ * through the CLI. Archived rows and the archive tree are never observed.
  */
 export function ChangeListObservation(props: {
   readonly sessionId: string
   readonly rows: readonly ChangeRow[]
   readonly useResource: UseResource
-  reload(): void
+  /** One affected active row after its files changed. */
+  refreshRow(name: string): void
+  /** Reconcile active CLI membership after a directory membership event. */
+  reconcile(): void
 }): ReactNode {
-  const notify = useLiveReload(props.reload)
-  const observation = useObservation(notify)
-  const addresses = changeListWatchAddresses(props.sessionId, props.rows)
+  const batch = useRef({ names: new Set<string>(), membership: false })
+  const latest = useRef(props)
+  latest.current = props
+  const disposed = useRef(false)
+  useEffect(
+    () => () => {
+      disposed.current = true
+    },
+    [],
+  )
+  const notify = useLiveReload(() => {
+    const pending = batch.current
+    batch.current = { names: new Set(), membership: false }
+    if (pending.membership) {
+      latest.current.reconcile()
+      return
+    }
+    for (const name of pending.names) latest.current.refreshRow(name)
+  })
+  const observation = useObservation(() => {
+    // Subscriptions became ready without proven continuity: reconcile membership.
+    batch.current.membership = true
+    notify()
+  })
+  const fileAddresses = changeListWatchAddresses(props.sessionId, props.rows)
+  const directoryAddresses = changeListDirectoryAddresses(props.sessionId, props.rows)
+  const addresses = [...fileAddresses, ...directoryAddresses]
   observation.add(addresses)
+  const changed = (address: string): void => {
+    if (disposed.current) return
+    const target = observedChange(props.sessionId, address)
+    if (target === undefined) return
+    if ('membership' in target) batch.current.membership = true
+    else batch.current.names.add(target.name)
+    notify()
+  }
   return addresses.map((address) => (
     <FileWatch
       key={address}
       address={address}
       useResource={props.useResource}
       settle={observation.settle}
-      change={observation.change}
+      change={() => changed(address)}
     />
   ))
 }
 
-/** Root container: one change-list read for totals and the archive, lazy Specs. */
+/** One hidden watch per directory whose entries a visible segment reads. */
+export function DirectoryObservation(props: {
+  readonly sessionId: string
+  readonly path: string
+  readonly useResource: UseResource
+  reload(): void
+}): ReactNode {
+  const notify = useLiveReload(props.reload)
+  const observation = useObservation(notify)
+  const address = fileAddress(props.sessionId, props.path)
+  observation.add([address])
+  return (
+    <FileWatch
+      address={address}
+      useResource={props.useResource}
+      settle={observation.settle}
+      change={observation.change}
+    />
+  )
+}
+
+/** Root container: the fast Changes read, its deferred totals, and lazy segments. */
 export function RootBody(props: RootBodyProps): ReactNode {
   const { tab, initialSegment, sessionId, t, draft, open } = props
   const storage = props.storage ?? defaultSegmentStorage()
@@ -934,20 +1100,77 @@ export function RootBody(props: RootBodyProps): ReactNode {
   const [specOrder, setSpecOrder] = useState<SpecOrder>('newest')
   const [specQuery, setSpecQuery] = useState('')
   const [archiveQuery, setArchiveQuery] = useState('')
-  const changes = useRead<ChangeListResponse>(
-    (fresh) => requestChangeList(sessionId, fresh),
-    lastReadFor<ChangeListResponse>(sessionId, 'changes'),
+  const changes = useRead<ChangeListResponse>((fresh) => requestChangeList(sessionId, fresh))
+  const archive = useRead<ChangeListResponse>((fresh) => requestArchiveList(sessionId, fresh))
+  const capabilities = useRead<CapabilitySummary[]>((fresh) =>
+    requestCapabilities(sessionId, fresh),
   )
-  const capabilities = useRead<CapabilitySummary[]>(
-    (fresh) => requestCapabilities(sessionId, fresh),
-    lastReadFor<CapabilitySummary[]>(sessionId, 'specs'),
-  )
+  // Missing totals load after the active rows paint, without a segment switch.
+  const [totals, setTotals] = useState<CountsResponse | undefined>(undefined)
+  const totalsKey = useRef<string | undefined>(undefined)
+  const list = changes.state.phase === 'ready' ? changes.state.value : undefined
+  const pending = list?.pending ?? []
+  const listKey =
+    list === undefined ? undefined : `${list.workspace ?? ''}\u0000${String(list.version ?? '')}`
+  useEffect(() => {
+    if (list === undefined || pending.length === 0) return
+    if (totalsKey.current === listKey) return
+    totalsKey.current = listKey
+    requestTotals(sessionId).then(setTotals, () => {
+      totalsKey.current = undefined
+    })
+  })
+  const mergedList =
+    list !== undefined &&
+    totals !== undefined &&
+    totals.workspace === list.workspace &&
+    totals.version === list.version
+      ? mergeCounts(list, totals)
+      : list
+  const mergedState: ReadState<ChangeListResponse> =
+    changes.state.phase === 'ready'
+      ? { phase: 'ready', value: mergedList ?? changes.state.value }
+      : changes.state
+  // One affected row re-read after a save: the Host confirms the name from CLI
+  // membership, enriches only that row, and shares the progress read with an
+  // open detail. A failed read falls back to the full list read.
+  const rowSequences = useRef(new Map<string, number>())
+  const refreshRow = (name: string): void => {
+    const current = (rowSequences.current.get(name) ?? 0) + 1
+    rowSequences.current.set(name, current)
+    requestActiveRow(sessionId, name, true).then(
+      (response) => {
+        // A newer write's read owns this row; an obsolete reply changes nothing.
+        if (rowSequences.current.get(name) !== current) return
+        changes.apply((value) => {
+          const row = response.row
+          const next =
+            row === null || row === undefined
+              ? value.changes.filter((entry) => entry.name !== name)
+              : value.changes.map((entry) => (entry.name === name ? row : entry))
+          return { ...value, changes: next, counts: { ...value.counts, active: next.length } }
+        })
+      },
+      () => {
+        if (rowSequences.current.get(name) === current) changes.reload(true)
+      },
+    )
+  }
   // The live reviews ride a separate route so the CLI-backed list is never
-  // polled; a settled verdict triggers one debounced list re-read below. The
+  // polled; a settled verdict refreshes once, scoped to the affected rows. The
   // host's `reviewAvailable` flag enables the poll independently of the static
   // summaries (a failed summary still leaves the live route usable); an older
   // host is recognized by any active row carrying the review field.
-  const settleReload = useLiveReload(() => changes.reload(true))
+  const settledNames = useRef(new Set<string>())
+  const settleReload = useLiveReload(() => {
+    const names = [...settledNames.current]
+    settledNames.current.clear()
+    for (const name of names) refreshRow(name)
+  })
+  const onSettled = (entries: readonly ReviewLiveEntry[]): void => {
+    for (const entry of entries) settledNames.current.add(entry.change)
+    settleReload()
+  }
   const enginePresent =
     changes.state.phase === 'ready' &&
     (changes.state.value.reviewAvailable === true ||
@@ -955,7 +1178,7 @@ export function RootBody(props: RootBodyProps): ReactNode {
   const live = useLiveReviews(
     sessionId,
     segment === 'changes' && tab.visible && enginePresent,
-    settleReload,
+    onSettled,
   )
   // A fresh list without the engine flag means the live route is gone too: a
   // retained entry must not render a spinner on the stale card.
@@ -965,46 +1188,55 @@ export function RootBody(props: RootBodyProps): ReactNode {
   const knownRows = useRef<readonly ChangeRow[]>([])
   if (changes.state.phase === 'ready') knownRows.current = changes.state.value.changes
   const useResource = props.useResource ?? noResource
-  const started = useRef({ specs: false })
+  const started = useRef({ specs: false, archive: false })
   const loadSpecs = (fresh = false): void => {
     started.current.specs = true
     capabilities.reload(fresh)
+  }
+  const loadArchive = (fresh = false): void => {
+    started.current.archive = true
+    archive.reload(fresh)
   }
   useEffect(() => {
     // Remember the resolved segment too, so an explicit Specs address survives
     // the round trip through a capability tab.
     writeSegment(storage, sessionId, start)
     changes.reload()
-    // A remembered Specs segment must load its rows on mount, not only after a click.
+    // A remembered segment must load its rows on mount, not only after a click.
     if (start === 'specs') loadSpecs()
+    if (start === 'archive') loadArchive()
     // The initial segment is fixed for the tab's lifetime.
   }, [])
   useTabRefresh(tab, () => {
     if (segment === 'specs') capabilities.reload(true)
+    else if (segment === 'archive') archive.reload(true)
     else changes.reload(true)
   })
   const choose = (next: RootSegment): void => {
     setSegment(next)
     writeSegment(storage, sessionId, next)
     if (next === 'specs' && !started.current.specs) loadSpecs()
+    if (next === 'archive' && !started.current.archive) loadArchive()
   }
-  // A successful archive re-reads the list so the row leaves Changes and the
-  // change arrives in Archive; the archived tab opens only when the Host names
-  // the new row.
+  // A successful archive invalidates every affected read for the workspace:
+  // reload the active list, the archive cards and the Specs inventory together.
   const [archiveState, setArchiveState] = useState<{
     name?: string
     busy: boolean
     reason?: string
   }>({ busy: false })
-  const archive = (name: string): void => {
+  const archiveChangeAction = (name: string): void => {
     if (archiveState.busy) return
     setArchiveState({ name, busy: true })
     archiveChange(sessionId, name, open).then(
       () => {
         // Clear busy so the next card's action is not blocked; the fresh
-        // re-read moves the row into Archive.
+        // re-reads move the row into Archive and refresh every total.
         setArchiveState({ busy: false })
+        totalsKey.current = undefined
         changes.reload(true)
+        archive.reload(true)
+        if (started.current.specs) capabilities.reload(true)
       },
       (error: unknown) =>
         setArchiveState({
@@ -1021,15 +1253,36 @@ export function RootBody(props: RootBodyProps): ReactNode {
           sessionId={sessionId}
           rows={knownRows.current}
           useResource={useResource}
-          reload={() => changes.reload(true)}
+          refreshRow={refreshRow}
+          reconcile={() => changes.reload(true)}
+        />
+      ) : null}
+      {segment === 'specs' ? (
+        <DirectoryObservation
+          sessionId={sessionId}
+          path="openspec/specs"
+          useResource={useResource}
+          reload={() => capabilities.reload(true)}
         />
       ) : null}
       <RootView
         segment={segment}
-        changes={changes.state}
+        changes={mergedState}
+        archive={archive.state}
         capabilities={capabilities.state}
         live={liveReviews}
-        refreshing={segment === 'specs' ? capabilities.refreshing : changes.refreshing}
+        refreshing={
+          segment === 'specs'
+            ? capabilities.refreshing
+            : segment === 'archive'
+              ? archive.refreshing
+              : changes.refreshing
+        }
+        failures={{
+          changes: changes.failure,
+          archive: archive.failure,
+          specs: capabilities.failure,
+        }}
         specQuery={specQuery}
         archiveQuery={archiveQuery}
         t={t}
@@ -1040,6 +1293,7 @@ export function RootBody(props: RootBodyProps): ReactNode {
         onSpecOrder={setSpecOrder}
         onRetry={() => {
           if (segment === 'specs') loadSpecs(true)
+          else if (segment === 'archive') archive.reload(true)
           else changes.reload(true)
         }}
         onOpenChange={(name, archived) =>
@@ -1054,7 +1308,7 @@ export function RootBody(props: RootBodyProps): ReactNode {
         onSeeArchive={() => choose('archive')}
         onApply={(name) => draft(applyDraft(name))}
         onRepair={(name, action, findings) => draft(repairDraft(action, name, findings))}
-        onArchiveChange={archive}
+        onArchiveChange={archiveChangeAction}
         archiveState={archiveState}
       />
     </>
@@ -1073,10 +1327,13 @@ interface ChangeBodyProps extends DraftAndOpen {
 export function ChangeBody(props: ChangeBodyProps): ReactNode {
   const { tab, name, sessionId, t, draft } = props
   const archived = props.archived === true
-  const read = useRead<ChangeDetail>(
-    (fresh) => requestChange(sessionId, name, archived, fresh),
-    lastReadFor<ChangeDetail>(sessionId, 'change', name, archived),
-  )
+  const read = usePartialRead<ChangeDetail, ChangeHeaderResponse, ChangeExtraResponse>({
+    fast: (fresh) => requestChangeFast(sessionId, name, archived, fresh),
+    rest: () => requestChangeRest(sessionId, name, archived),
+    initial: (fast) => fast.change,
+    merge: (fast, rest) => mergeChangeDetail(fast.change, rest.extra),
+    needsRest: (fast) => fast.pending.length > 0,
+  })
   const [artifact, setArtifact] = useState<ArtifactKind | undefined>(props.initialArtifact)
   const [delta, setDelta] = useState<string | undefined>(undefined)
   const [requirementQuery, setRequirementQuery] = useState('')
@@ -1114,9 +1371,16 @@ export function ChangeBody(props: ChangeBodyProps): ReactNode {
     for (const entry of read.state.value.deltas ?? []) knownDeltas.current.add(entry.capability)
   }
   // Archived views are immutable by convention: no file observation (D12).
+  // The delta directory is observed too, so a nested delta added or removed
+  // while the view is open is discovered and the detail read again.
   const addresses = archived
     ? []
-    : changeWatchPaths(name, [...knownDeltas.current]).map((path) => fileAddress(sessionId, path))
+    : [
+        ...changeWatchPaths(name, [...knownDeltas.current]).map((path) =>
+          fileAddress(sessionId, path),
+        ),
+        fileAddress(sessionId, `openspec/changes/${name}/specs`),
+      ]
   observation.add(addresses)
   const useResource = props.useResource ?? noResource
   return (
@@ -1170,10 +1434,13 @@ interface CapabilityBodyProps {
 /** Capability container: one read of the accepted spec and its history. */
 export function CapabilityBody(props: CapabilityBodyProps): ReactNode {
   const { tab, id, sessionId, t, open } = props
-  const read = useRead<CapabilityDetail>(
-    (fresh) => requestCapability(sessionId, id, fresh),
-    lastReadFor<CapabilityDetail>(sessionId, 'capability', id),
-  )
+  const read = usePartialRead<CapabilityDetail, CapabilityHeaderResponse, CapabilityExtraResponse>({
+    fast: (fresh) => requestCapabilityFast(sessionId, id, fresh),
+    rest: () => requestCapabilityRest(sessionId, id),
+    initial: (fast) => fast.capability,
+    merge: (fast, rest) => mergeCapabilityDetail(fast.capability, rest.extra),
+    needsRest: (fast) => fast.pending.length > 0,
+  })
   const [section, setSection] = useState<'requirements' | 'history'>('requirements')
   const [requirementQuery, setRequirementQuery] = useState('')
   useEffect(() => {
@@ -1223,6 +1490,7 @@ function readContent<T>(
   t: Translate,
   retry: () => void,
   ready: (value: T) => ReactNode,
+  failure?: string,
 ): ReactNode {
   if (state.phase === 'loading') {
     return (
@@ -1240,7 +1508,14 @@ function readContent<T>(
       </div>
     )
   }
-  return ready(state.value)
+  // A background failure keeps the last successful content and states its cause
+  // beside it, so rows, filters, scroll and file times survive the retry.
+  return (
+    <>
+      {failure === undefined ? null : errorState({ message: failure, t, onRetry: retry })}
+      {ready(state.value)}
+    </>
+  )
 }
 
 /** One quiet shimmer line: the designed loading state. */
@@ -1290,11 +1565,15 @@ function errorState(props: {
 export interface RootViewProps {
   readonly segment: RootSegment
   readonly changes: ReadState<ChangeListResponse>
+  /** Archived cards load when the Archive segment opens. */
+  readonly archive?: ReadState<ChangeListResponse>
   readonly capabilities: ReadState<CapabilitySummary[]>
   /** The engine's live reviews, keyed by change; merged into each card's line. */
   readonly live?: Readonly<Record<string, readonly ReviewLiveEntry[]>>
   /** A background re-read is in flight; the shown rows stay on screen. */
   readonly refreshing?: boolean
+  /** Retained content with a failed background read; each view shows its cause. */
+  readonly failures?: Readonly<Partial<Record<RootSegment, string | undefined>>>
   readonly specQuery: string
   readonly archiveQuery: string
   readonly specOrder: SpecOrder
@@ -1333,32 +1612,65 @@ export function RootView(props: RootViewProps): ReactNode {
   const { t } = props
   const list = props.changes.phase === 'ready' ? props.changes.value : undefined
   const capabilityRows = props.capabilities.phase === 'ready' ? props.capabilities.value : undefined
-  const capabilityTotal = capabilityRows?.length ?? list?.counts.capabilities
+  const pending = list?.pending ?? []
   const labels: Record<RootSegment, string> = {
     changes: t('segment.changes'),
     specs: t('segment.specs'),
     archive: t('segment.archive'),
   }
-  const totals: Record<RootSegment, number | undefined> = {
-    changes: list?.counts.active,
-    specs: capabilityTotal,
-    archive: list?.counts.archived,
+  // A total the fast read has not loaded shows `…`; a confirmed zero shows `0`.
+  const totals: Record<RootSegment, number | 'pending' | undefined> = {
+    changes: list === undefined ? undefined : list.counts.active,
+    specs:
+      capabilityRows !== undefined
+        ? capabilityRows.length
+        : pending.includes('specs')
+          ? 'pending'
+          : list?.counts.capabilities,
+    archive: pending.includes('archive') ? 'pending' : list?.counts.archived,
   }
-  const options: SegmentedControlOption<RootSegment>[] = ROOT_SEGMENTS.map((value) => ({
-    value,
-    label:
-      totals[value] === undefined ? labels[value] : `${labels[value]} ${String(totals[value])}`,
-  }))
+  const options: SegmentedControlOption<RootSegment>[] = ROOT_SEGMENTS.map((value) => {
+    const total = totals[value]
+    return {
+      value,
+      label:
+        total === undefined || total === 'pending'
+          ? total === 'pending'
+            ? `${labels[value]} …`
+            : labels[value]
+          : `${labels[value]} ${String(total)}`,
+    }
+  })
   let body: ReactNode
   if (props.segment === 'changes') {
-    body = readContent(props.changes, t, props.onRetry, (response) => changesBody(response, props))
+    body = readContent(
+      props.changes,
+      t,
+      props.onRetry,
+      (response) => changesBody(response, props),
+      props.failures?.changes,
+    )
   } else if (props.segment === 'specs') {
-    body = readContent(props.capabilities, t, props.onRetry, (rows) => specsBody(rows, props, list))
+    body = readContent(
+      props.capabilities,
+      t,
+      props.onRetry,
+      (rows) => specsBody(rows, props, list),
+      props.failures?.specs,
+    )
   } else {
-    body = readContent(props.changes, t, props.onRetry, (response) =>
-      archiveBody(response.archived, props),
+    // An older Host carried the archived cards in the change-list response.
+    const state = props.archive ?? props.changes
+    body = readContent(
+      state,
+      t,
+      props.onRetry,
+      (response) => archiveBody(response.archived, props),
+      props.failures?.archive,
     )
   }
+  // Keep the archive cards from a previous successful read when the header is
+  // painted from a warm Host response.
   return (
     <div className="dsh-openspec-panel">
       <header className="dsh-openspec-root-header">
