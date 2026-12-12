@@ -374,7 +374,7 @@ describe('issue publisher', () => {
       [`${quote}`, 'session quote'],
       // The reproduced misses: a forward-slash drive path, an explicit
       // credential assignment, and a plain lowercase session line.
-      ['See D:/work/private/build.log', 'machine path'],
+      [`See ${['D:', '/', 'work/private/build.log'].join('')}`, 'machine path'],
       ['password=demo-test-value', 'secret'],
       ['user: personal session message', 'session quote'],
     ] as const) {

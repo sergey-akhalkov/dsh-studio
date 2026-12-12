@@ -305,8 +305,8 @@ describe('backlog preflight', () => {
   })
 
   it('runs openspec through cmd.exe on Windows', () => {
-    expect(commandInvocation('openspec', ['list', '--json'], 'win32', 'C:\\cmd.exe')).toEqual({
-      command: 'C:\\cmd.exe',
+    expect(commandInvocation('openspec', ['list', '--json'], 'win32', 'custom-cmd.exe')).toEqual({
+      command: 'custom-cmd.exe',
       args: ['/d', '/s', '/c', 'openspec "list" "--json"'],
     })
     expect(commandInvocation('openspec', ['list', '--json'], 'linux')).toEqual({

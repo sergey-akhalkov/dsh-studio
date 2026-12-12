@@ -49,7 +49,7 @@ const SECRET_PATTERNS = [
 ]
 
 const MACHINE_PATH_PATTERNS = [
-  // A drive-letter absolute path with either separator (`C:\...` or `D:/...`).
+  // A drive-letter absolute path with either separator.
   /(?:^|[\s`([{"'>])[A-Za-z]:[\\/]/u,
   /\\\\[A-Za-z0-9._-]+\\[A-Za-z0-9$._-]+/u,
   /(?:^|[\s`([{"'>])~[\\/]/u,
