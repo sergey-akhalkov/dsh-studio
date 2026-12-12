@@ -567,26 +567,27 @@ Every observed restart cancels the pending signal and the next stop gets a new f
 continued inside the window stays quiet; a goal resumed only after the 60 s `goal-continuity` watchdog
 can signal again, which bounds the finished guarantee. A pending approval, question, or plan review
 signals immediately, keyed by the session and the interaction key; replacing one interaction with
-another keeps one actionable notice, and answering it in another tab or client closes the notice and
-its title contribution without a new signal. Only catalog roots signal: a session with a parent or a
+another keeps one actionable notification, and answering it in another tab or client closes the
+notification and its title contribution without a new signal. Only catalog roots signal: a session with a parent or a
 subagent origin is ignored, while a seeded fork carries no lineage and is therefore treated as a
 root.
 
-**Four channels with one job each.** An in-app notice in the frame-wide overlay, a synthesized
-two-tone sound, a system notification, and an `(n)` page-title counter. A focused client that shows
-the affected session's conversation stays silent. A focused client showing another session or another
-panel (Settings, for example) uses the in-app notice and the sound, never the system notification. An
-unfocused or hidden window (`document.visibilityState === 'hidden'` counts as hidden) uses exactly
-one system notification and no in-app notice; when the browser permission is unset or denied, the
-system switch is off, or the interface is missing, the in-app notice takes that path instead. One
-path per signal, never both. The sound plays only when enabled, unlocked, and either the system
-channel did not deliver or the turn ran longer than 15 s (a turn already running when the page loaded
-counts as long). With no visible notice and no sound delivery the title trace alone carries the
-signal. Waiting notices are sticky and survive viewing until the interaction is answered or gone;
-finished notices expire, while the title trace remains until the session is viewed. Escape dismisses
-a finished notice and is ignored on a waiting one. A waiting notification requests persistence where
-the platform supports it; dismissing it clears neither the pending state nor the title trace, and
-answering the interaction closes its tagged notification.
+**Three channels with one job each.** A system notification, a synthesized two-tone sound, and an
+`(n)` page-title counter; the plugin renders no in-app card. A session counts as viewed only while
+the document is visible and focused, the main panel shows a conversation, and that conversation is
+the affected session — a new question, approval, plan review, or finished turn there delivers nothing
+at all. Anywhere else — another chat, another panel such as Settings, an unfocused window, or a
+hidden document (`document.visibilityState === 'hidden'` counts as hidden even when the platform
+still reports focus) — posts one system notification; on Windows Desktop a question in chat A while B
+or Settings is focused shows one native toast for A and leaves B selected. When the browser
+permission is unset or denied, the system switch is off, the interface is missing, or the post fails,
+only that attempt is dropped: the title trace, and the sound when it is enabled, unlocked, and within
+its rate limit, carry the signal. A short finished turn plays no sound when its toast was posted; a
+failed post sounds, and a turn longer than 15 s sounds even when posted (a turn already running when
+the page loaded counts as long). Waiting notifications are sticky and survive viewing until the
+interaction is answered or gone; dismissing one clears neither the pending state nor the title trace,
+and answering the interaction closes its tagged notification. A finished notification may expire
+while its title trace remains. With no toast and no sound left, the title alone carries the signal.
 
 **Session title and fixed event body.** The system notification uses the session title as its title
 — the same title the window already shows — and one fixed event line as its body: approval, question,
@@ -602,7 +603,7 @@ shows when it returns.
 
 **Coalescing and rechecks.** Finished signals inside 5 s coalesce into one summary; waiting signals
 never coalesce. One sound plays per 5 s rate-limit window when at least one member qualifies, and a
-mixed burst shows one finished summary plus separate waiting notices. A session observed as viewed is
+mixed burst shows one finished summary plus separate waiting notifications. A session observed as viewed is
 removed from a queued burst immediately, and before any coalesced burst is emitted the master switch
 and the visible conversation are rechecked, sessions now viewed are dropped, the count is recomputed,
 and an empty batch delivers nothing.
@@ -610,7 +611,7 @@ and an empty batch delivers nothing.
 **Preferences.** Settings → General gets one row with the master, sound, and system switches, plus
 one control that requests the browser permission while it is unset and the denied reason when it is
 blocked. Turning the system switch off leaves a signal that fires while the window is away to the
-in-app notice. All three default on and persist in the page under `dsh-setup-notifications`; a malformed
+sound and the title trace. All three default on and persist in the page under `dsh-setup-notifications`; a malformed
 value resets, and a blocked or missing page store falls back to the three in-memory defaults so
 delivery and changes keep working for the current page. The sound stays silent until the first click
 or key press unlocks the audio context.
