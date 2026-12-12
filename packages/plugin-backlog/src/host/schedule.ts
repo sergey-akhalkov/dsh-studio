@@ -85,7 +85,9 @@ export function backlogTaskMarker(jobId: string, checkoutPath: string): string {
   return `[dsh-studio:backlog-task job=${jobId} checkout=${encodeURIComponent(checkoutPath)}]`
 }
 
-function markerOf(task: ScheduleTask): { readonly job: string; readonly checkout: string } | undefined {
+function markerOf(
+  task: ScheduleTask,
+): { readonly job: string; readonly checkout: string } | undefined {
   const match = typeof task.prompt === 'string' ? TASK_MARKER.exec(task.prompt) : null
   if (match === null || match[1] === undefined || match[2] === undefined) return undefined
   try {

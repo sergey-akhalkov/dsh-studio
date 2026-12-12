@@ -1,4 +1,4 @@
-import { existsSync } from 'node:fs'
+import { existsSync, type Stats } from 'node:fs'
 import { mkdir, stat } from 'node:fs/promises'
 import { dirname, join, resolve, sep } from 'node:path'
 import type { CommandRunner } from './command.js'
@@ -59,19 +59,21 @@ function assertSeparate(mainRoot: string, checkoutPath: string): void {
 
 /** A remote URL or local path compared without a trailing `.git` or separators. */
 function normalizeRemote(remote: string): string {
-  let value = remote.trim().replace(/[\\/]+$/u, '').replace(/\.git$/u, '')
+  let value = remote
+    .trim()
+    .replace(/[\\/]+$/u, '')
+    .replace(/\.git$/u, '')
   if (/^[A-Za-z]:[\\/]/u.test(value) || value.startsWith('/') || value.startsWith('\\\\')) {
-    value = process.platform === 'win32' ? resolve(value).replaceAll('\\', '/').toLowerCase() : resolve(value)
+    value =
+      process.platform === 'win32'
+        ? resolve(value).replaceAll('\\', '/').toLowerCase()
+        : resolve(value)
   }
   return value.toLowerCase()
 }
 
 /** The GitHub repository remote the main checkout clones from. */
-async function remoteOf(
-  git: CommandRunner,
-  root: string,
-  signal?: AbortSignal,
-): Promise<string> {
+async function remoteOf(git: CommandRunner, root: string, signal?: AbortSignal): Promise<string> {
   const result = await git.run('git', ['remote', 'get-url', 'origin'], {
     cwd: root,
     ...(signal === undefined ? {} : { signal }),
@@ -86,10 +88,7 @@ async function remoteOf(
 }
 
 /** The dedicated checkout must carry the repository remote, not the main path. */
-async function assertOrigin(
-  input: ProvisionInput,
-  remote: string,
-): Promise<void> {
+async function assertOrigin(input: ProvisionInput, remote: string): Promise<void> {
   const result = await input.git.run('git', ['remote', 'get-url', 'origin'], {
     cwd: input.checkoutPath,
     ...(input.signal === undefined ? {} : { signal: input.signal }),
@@ -167,7 +166,7 @@ export async function validateAutomationCheckout(input: ProvisionInput): Promise
       `backlog: the automation checkout "${input.checkoutPath}" does not exist; run \`backlog_admin\` with action "bootstrap" first`,
     )
   }
-  let gitEntry
+  let gitEntry: Stats
   try {
     gitEntry = await stat(join(input.checkoutPath, '.git'))
   } catch {

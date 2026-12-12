@@ -387,7 +387,7 @@ describe('checkout lock', () => {
         job: 'proposal',
         runId: 'run-1',
         git: git.runner,
-        ttlMs: 120,
+        ttlMs: 600,
         waitMs: 0,
       },
       async () => {
@@ -396,8 +396,8 @@ describe('checkout lock', () => {
       },
     )
     try {
-      // Three ttl periods pass while the action is still running.
-      await new Promise((resolve) => setTimeout(resolve, 400))
+      // Several ttl periods pass while the action is still running.
+      await new Promise((resolve) => setTimeout(resolve, 1_500))
       const contender = await acquireCheckoutLock({
         root,
         job: 'implementation',

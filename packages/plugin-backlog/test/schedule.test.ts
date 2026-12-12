@@ -302,7 +302,9 @@ describe('bootstrap and sync', () => {
       remove: false,
     })
     // Project B creates its own monitor and never adopts or deletes A's task.
-    expect(schedule.tasks).toHaveLength(tasksAfterA + configB.jobs.filter((job) => job.enabled).length)
+    expect(schedule.tasks).toHaveLength(
+      tasksAfterA + configB.jobs.filter((job) => job.enabled).length,
+    )
     expect(schedule.edits).toEqual([])
     const monitorA = (await readTaskBinding(stateA))?.jobs.monitor
     const monitorB = (await readTaskBinding(stateB))?.jobs.monitor

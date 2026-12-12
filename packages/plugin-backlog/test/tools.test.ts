@@ -10,12 +10,7 @@ import { parseBacklogConfig, readBacklogConfig } from '../src/host/config.ts'
 import type { CredentialReader, GithubApi } from '../src/host/github.ts'
 import type { ScheduleApi } from '../src/host/schedule.ts'
 import { acquireLease } from '../src/host/state.ts'
-import {
-  buildAdminTool,
-  buildClaimTool,
-  buildLockTool,
-  type HostSeams,
-} from '../src/host/tools.ts'
+import { buildAdminTool, buildClaimTool, buildLockTool, type HostSeams } from '../src/host/tools.ts'
 
 const cleanups: Array<() => Promise<void>> = []
 
@@ -292,11 +287,9 @@ describe('backlog admin', () => {
     const checkout = await storedCheckout(root)
     const stored = JSON.stringify({ jobs: [{ id: 'monitor', enabled: false }] })
     await writeFile(join(checkout, '.dsh', 'backlog.json'), stored, 'utf8')
-    const harness = adminHarness(
-      root,
-      checkout,
-      { gh: fakeCommands({ 'gh auth status': { exitCode: 1, stderr: 'not logged in' } }) },
-    )
+    const harness = adminHarness(root, checkout, {
+      gh: fakeCommands({ 'gh auth status': { exitCode: 1, stderr: 'not logged in' } }),
+    })
     const tool = buildAdminTool(harness.seams)
     const result = (await tool.execute({ action: 'preflight' }, exec)) as Record<string, unknown>
     expect(result.ok).toBe(false)
@@ -383,16 +376,12 @@ describe('backlog admin', () => {
       JSON.stringify({ checkout, app: { appId: '12345', installationId: '67890' } }),
       'utf8',
     )
-    const harness = adminHarness(
-      main,
-      checkout,
-      {
-        git: fakeCommands({
-          'git remote get-url origin': { stdout: 'https://github.com/owner/name.git\n' },
-          'git rev-parse --show-toplevel': { stdout: `${main}\n` },
-        }),
-      },
-    )
+    const harness = adminHarness(main, checkout, {
+      git: fakeCommands({
+        'git remote get-url origin': { stdout: 'https://github.com/owner/name.git\n' },
+        'git rev-parse --show-toplevel': { stdout: `${main}\n` },
+      }),
+    })
     const tool = buildAdminTool(harness.seams)
     await expect(tool.execute({ action: 'bootstrap' }, exec)).rejects.toThrow(
       /root of its own clone/u,

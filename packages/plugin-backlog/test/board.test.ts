@@ -126,7 +126,9 @@ describe('owner board', () => {
     )
     expect(rows[0]).toMatchObject({ change: 'one', proposal: '#11 merged' })
     expect(rows[0]?.state).toContain('implementation claimed')
-    expect(rows[0]?.nextAction).toMatch(/Wait for the implementation pull request for change "one"/u)
+    expect(rows[0]?.nextAction).toMatch(
+      /Wait for the implementation pull request for change "one"/u,
+    )
   })
 
   it('reads the board without an agent session and never writes', async () => {
