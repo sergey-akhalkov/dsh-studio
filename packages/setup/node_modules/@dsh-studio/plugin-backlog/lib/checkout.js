@@ -2,7 +2,7 @@ import { existsSync } from 'node:fs';
 import { mkdir, stat } from 'node:fs/promises';
 import { dirname, join, resolve, sep } from 'node:path';
 /** Compare two paths the way the platform does. */
-function samePath(left, right) {
+export function samePath(left, right) {
     const a = resolve(left);
     const b = resolve(right);
     return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b;

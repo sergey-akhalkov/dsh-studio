@@ -17,6 +17,8 @@ export interface ProvisionResult {
     readonly path: string;
     readonly created: boolean;
 }
+/** Compare two paths the way the platform does. */
+export declare function samePath(left: string, right: string): boolean;
 /**
  * Reuse a Git checkout at the configured path, or clone the main checkout's
  * repository remote into it. Only the remote is read; the main checkout's

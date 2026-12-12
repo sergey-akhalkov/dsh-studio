@@ -5,7 +5,8 @@ import { join } from 'node:path'
 import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { afterEach, describe, expect, it } from 'vitest'
 import { type CommandResult, type CommandRunner, commandInvocation } from '../src/host/command.ts'
-import { parseBacklogConfig } from '../src/host/config.ts'
+import { type BacklogConfig, parseBacklogConfig } from '../src/host/config.ts'
+import type { GithubApi } from '../src/host/github.ts'
 import {
   buildProposalTool,
   githubHttpsUrl,
@@ -17,11 +18,15 @@ import {
   selectProposalCandidates,
 } from '../src/host/proposal.ts'
 import {
-  acquireCheckoutLock,
+  checkoutLockFile,
+  readProposalRun,
   readSelection,
   writeIdentity,
+  writeJsonFile,
   writeSelection,
+  writeTaskBinding,
 } from '../src/host/state.ts'
+import { buildLockTool, type HostSeams } from '../src/host/tools.ts'
 
 const NOW = Date.parse('2026-12-12T12:00:00.000Z')
 const cleanups: Array<() => Promise<void>> = []
@@ -33,12 +38,55 @@ afterEach(async () => {
   }
 })
 
-async function tempRoot(): Promise<string> {
+/** A working directory with no backlog state, like the owner's main checkout. */
+async function bareRoot(): Promise<string> {
   const directory = await mkdtemp(join(tmpdir(), 'backlog-proposal-'))
   cleanups.push(async () => {
     await rm(directory, { recursive: true, force: true })
   })
   return directory
+}
+
+/** A working directory as bootstrap leaves the dedicated automation checkout. */
+async function tempRoot(): Promise<string> {
+  const directory = await bareRoot()
+  await writeTaskBinding(directory, { checkout: directory, jobs: {} })
+  return directory
+}
+
+/** A live proposal lock record, written the way the lock tool leaves it. */
+async function holdLock(root: string, runId = 'run-1', now = NOW): Promise<void> {
+  await writeJsonFile(checkoutLockFile(root), {
+    job: 'proposal',
+    runId,
+    checkout: root,
+    acquiredAt: now,
+    expiresAt: now + 60_000,
+    pid: 1,
+  })
+}
+
+/** The issue view a still-approved open issue returns. */
+function approvedView(): CommandResult {
+  return ok(JSON.stringify({ state: 'OPEN', labels: [{ name: 'approved for work' }] }))
+}
+
+/** A release timeline: the closeout comment, its close, and a later reopen. */
+function releaseTimeline(
+  comment: string,
+  options: { readonly closed?: boolean; readonly reopened?: boolean } = {},
+): CommandResult {
+  const events: unknown[] = [
+    { event: 'commented', body: comment, created_at: '2026-09-01T10:00:00Z' },
+  ]
+  if (options.closed !== false) {
+    events.push({ event: 'closed', created_at: '2026-09-01T10:01:00Z' })
+  }
+  if (options.reopened !== false) {
+    events.push({ event: 'reopened', created_at: '2026-10-01T10:00:00Z' })
+  }
+  // `gh api --paginate --slurp` prints one array per page.
+  return ok(JSON.stringify([events]))
 }
 
 function ok(stdout = ''): CommandResult {
@@ -111,7 +159,10 @@ const exec = { signal: new AbortController().signal } as unknown as ToolRunConte
 function proposalTool(
   root: string,
   stub: Stub,
-  options: { readonly reviews?: ReviewStatusApi | undefined } = {},
+  options: {
+    readonly reviews?: ReviewStatusApi | undefined
+    readonly config?: BacklogConfig
+  } = {},
 ): ReturnType<typeof buildProposalTool> {
   return buildProposalTool({
     resolveRoot: () => root,
@@ -120,16 +171,41 @@ function proposalTool(
     openspec: stub,
     token: () => Promise.resolve('installation-token'),
     reviews: () => options.reviews,
-    readConfig: () => configAt(root),
+    readConfig: () => options.config ?? configAt(root),
     now: () => NOW,
   })
+}
+
+/** The public lock tool over the same checkout, so a run takes its lock as shipped. */
+function lockTool(
+  root: string,
+  stub: Stub,
+  now: () => number = () => NOW,
+): ReturnType<typeof buildLockTool> {
+  const api: GithubApi = {
+    request<T>() {
+      return Promise.resolve({ status: 500, data: {} as T })
+    },
+  }
+  return buildLockTool({
+    resolveRoot: () => root,
+    gh: stub,
+    git: stub,
+    openspec: stub,
+    api,
+    credentials: { readRecord: () => Promise.resolve(undefined) },
+    schedule: () => undefined,
+    tools: undefined,
+    readConfig: () => configAt(root),
+    now,
+  } satisfies HostSeams)
 }
 
 function issue(number: number, title: string, labels: string[]): unknown {
   return { number, title, labels: labels.map((name) => ({ name })), author: { login: 'owner' } }
 }
 
-function selectionRunner(): Stub {
+function selectionRunner(options: { readonly onShow?: () => void } = {}): Stub {
   const paths = [
     'openspec/changes/active-one/proposal.md',
     'openspec/changes/archive/2026-01-01-archived-one/proposal.md',
@@ -155,12 +231,15 @@ function selectionRunner(): Stub {
         ]),
       )
     }
+    if (command === 'git' && args[0] === 'rev-parse') return ok('main\n')
     if (command === 'git' && args[0] === 'fetch') return ok()
     if (command === 'git' && args[0] === 'ls-tree') return ok(paths.join('\n'))
     if (command === 'git' && args[0] === 'show') {
+      options.onShow?.()
       const ref = args[1] ?? ''
       return ok(ref.endsWith('/active-one/proposal.md') ? 'Fixes #4\n' : 'Fixes #5\n')
     }
+    if (command === 'gh' && args[0] === 'issue' && args[1] === 'view') return approvedView()
     return failed(`unsupported ${command} ${args.join(' ')}`)
   })
 }
@@ -168,6 +247,7 @@ function selectionRunner(): Stub {
 describe('proposal selection', () => {
   it('selects approved issues and reports every exclusion with its reason', async () => {
     const directory = await tempRoot()
+    await holdLock(directory)
     const selection = await selectProposalCandidates({
       root: directory,
       config: configAt(directory),
@@ -175,6 +255,7 @@ describe('proposal selection', () => {
       git: selectionRunner(),
       token: 'token',
       runId: 'run-1',
+      now: () => NOW,
     })
     expect(selection.targetBranch).toBe('main')
     expect(selection.candidates.map((candidate) => candidate.issue)).toEqual([1])
@@ -199,10 +280,12 @@ describe('proposal selection', () => {
 
   it('caps candidates at the registry cap and reads the target from the remote', async () => {
     const directory = await tempRoot()
+    await holdLock(directory)
     const stub = new Stub((command, args) => {
-      if (command === 'gh' && args[0] === 'issue') {
+      if (command === 'gh' && args[0] === 'issue' && args[1] === 'list') {
         return ok(JSON.stringify([issue(8, 'Second profile', ['approved for work'])]))
       }
+      if (command === 'gh' && args[0] === 'issue' && args[1] === 'view') return approvedView()
       if (command === 'gh' && args[0] === 'pr') return ok('[]')
       if (command === 'git' && args[0] === 'fetch') return ok()
       if (command === 'git' && args[0] === 'ls-tree') return ok('')
@@ -219,6 +302,7 @@ describe('proposal selection', () => {
       git: stub,
       token: 'token',
       runId: 'run-1',
+      now: () => NOW,
     })
     expect(selection.candidates.map((candidate) => candidate.issue)).toEqual([8])
     expect(stub.find('git', 'fetch')?.args).toEqual(['fetch', '--quiet', 'origin', 'main'])
@@ -227,11 +311,13 @@ describe('proposal selection', () => {
 
   it('bounds only the proposal paths, not every file in the change tree', async () => {
     const directory = await tempRoot()
+    await holdLock(directory)
     const tree = (paths: readonly string[]): Stub =>
       new Stub((command, args) => {
         if (command === 'gh' && args[0] === 'issue' && args[1] === 'list') {
           return ok(JSON.stringify([issue(1, 'Fix one', ['approved for work'])]))
         }
+        if (command === 'gh' && args[0] === 'issue' && args[1] === 'view') return approvedView()
         if (command === 'gh' && args[0] === 'pr') return ok('[]')
         if (command === 'git' && args[0] === 'fetch') return ok()
         if (command === 'git' && args[0] === 'ls-tree') return ok(paths.join('\n'))
@@ -266,6 +352,7 @@ describe('proposal selection', () => {
 
   it('selects a reopened issue whose archived change was already released', async () => {
     const directory = await tempRoot()
+    await holdLock(directory)
     const archived = 'openspec/changes/archive/2026-09-01-old'
     const closeout = [
       'Shipped in v6.1.0.',
@@ -281,15 +368,14 @@ describe('proposal selection', () => {
       if (command === 'gh' && args[0] === 'issue' && args[1] === 'list') {
         return ok(JSON.stringify([issue(1, 'Reopened', ['approved for work'])]))
       }
+      if (command === 'gh' && args[0] === 'issue' && args[1] === 'view') return approvedView()
       if (command === 'gh' && args[0] === 'pr') return ok('[]')
+      if (command === 'gh' && args[0] === 'api') return releaseTimeline(closeout)
       if (command === 'git' && args[0] === 'fetch') return ok()
       if (command === 'git' && args[0] === 'ls-tree') {
         return ok(`${archived}/proposal.md`)
       }
       if (command === 'git' && args[0] === 'show') return ok('Fixes #1\n')
-      if (command === 'gh' && args[0] === 'issue' && args[1] === 'view') {
-        return ok(JSON.stringify({ number: 1, state: 'OPEN', comments: [{ body: closeout }] }))
-      }
       return failed()
     })
     const selection = (await proposalTool(directory, stub).execute(
@@ -299,12 +385,55 @@ describe('proposal selection', () => {
     expect(selection.candidates.map((candidate) => candidate.issue)).toEqual([1])
     expect(selection.skipped).toEqual([])
   })
+
+  it('does not treat a release comment as proof that the issue was closed', async () => {
+    const directory = await tempRoot()
+    await holdLock(directory)
+    const archived = 'openspec/changes/archive/2026-09-01-old'
+    const closeout = [
+      'Shipped in v6.1.0.',
+      `- Change: \`${archived}\``,
+      '<!-- dsh-studio:closed-by=v6.1.0 -->',
+    ].join('\n')
+    const stub = new Stub((command, args) => {
+      if (command === 'gh' && args[0] === 'issue' && args[1] === 'list') {
+        return ok(JSON.stringify([issue(1, 'Close failed', ['approved for work'])]))
+      }
+      // The former check read this comment alone; it must no longer count.
+      if (command === 'gh' && args[0] === 'issue' && args[1] === 'view') {
+        return args.includes('state,comments')
+          ? ok(JSON.stringify({ state: 'OPEN', comments: [{ body: closeout }] }))
+          : approvedView()
+      }
+      if (command === 'gh' && args[0] === 'pr') return ok('[]')
+      // The comment was published but the follow-up `gh issue close` failed, so
+      // the issue stayed open and no close event follows the comment.
+      if (command === 'gh' && args[0] === 'api') {
+        return releaseTimeline(closeout, { closed: false, reopened: false })
+      }
+      if (command === 'git' && args[0] === 'fetch') return ok()
+      if (command === 'git' && args[0] === 'ls-tree') {
+        return ok(`${archived}/proposal.md`)
+      }
+      if (command === 'git' && args[0] === 'show') return ok('Fixes #1\n')
+      return failed()
+    })
+    const selection = (await proposalTool(directory, stub).execute(
+      { action: 'select', runId: 'run-1' },
+      exec,
+    )) as { candidates: unknown[]; skipped: unknown[] }
+    expect(selection.candidates).toEqual([])
+    expect(selection.skipped).toEqual([
+      { issue: 1, title: 'Close failed', reason: 'archived unreleased', detail: 'old' },
+    ])
+  })
 })
 
 describe('proposal change creation', () => {
   it('creates the proposal branch and the plan created date under the checkout lock', async () => {
     const directory = await tempRoot()
     const stub = new Stub((command, args) => {
+      if (command === 'gh' && args[0] === 'issue' && args[1] === 'view') return approvedView()
       if (command === 'git' && args[0] === 'rev-parse' && args[1] === '--abbrev-ref') {
         return ok('main\n')
       }
@@ -313,15 +442,7 @@ describe('proposal change creation', () => {
       if (command === 'git' && args[0] === 'switch') return ok()
       return failed(`unsupported ${command} ${args.join(' ')}`)
     })
-    await acquireCheckoutLock({
-      root: directory,
-      job: 'proposal',
-      runId: 'run-1',
-      git: stub,
-      ttlMs: 60_000,
-      waitMs: 0,
-      now: () => NOW,
-    })
+    await holdLock(directory)
     await writeSelection(directory, {
       runId: 'run-1',
       candidates: [7],
@@ -330,8 +451,11 @@ describe('proposal change creation', () => {
       root: directory,
       name: 'add-thing',
       git: stub,
+      gh: stub,
+      token: 'installation-token',
+      approval: 'approved for work',
       runId: 'run-1',
-      now: NOW,
+      now: () => NOW,
     })
     expect(prepared).toEqual({
       change: 'add-thing',
@@ -352,6 +476,7 @@ describe('proposal change creation', () => {
   it('refuses without the run checkout lock and refuses a reused branch', async () => {
     const directory = await tempRoot()
     const stub = new Stub((command, args) => {
+      if (command === 'gh' && args[0] === 'issue' && args[1] === 'view') return approvedView()
       if (command === 'git' && args[0] === 'rev-parse' && args[1] === '--abbrev-ref') {
         return ok('main\n')
       }
@@ -360,18 +485,18 @@ describe('proposal change creation', () => {
       if (command === 'git' && args[0] === 'switch') return ok()
       return failed()
     })
-    await expect(
-      prepareChange({ root: directory, name: 'add-thing', git: stub, runId: 'run-1', now: NOW }),
-    ).rejects.toThrow(/acquire the checkout lock/u)
-    await acquireCheckoutLock({
+    const attempt = {
       root: directory,
-      job: 'proposal',
-      runId: 'run-1',
+      name: 'add-thing',
       git: stub,
-      ttlMs: 60_000,
-      waitMs: 0,
+      gh: stub,
+      token: 'installation-token',
+      approval: 'approved for work',
+      runId: 'run-1',
       now: () => NOW,
-    })
+    }
+    await expect(prepareChange(attempt)).rejects.toThrow(/acquire the checkout lock/u)
+    await holdLock(directory)
     await writeSelection(directory, {
       runId: 'run-1',
       candidates: [7],
@@ -383,9 +508,9 @@ describe('proposal change creation', () => {
       if (command === 'git' && args[0] === 'rev-parse') return ok('deadbeef\n')
       return failed()
     })
-    await expect(
-      prepareChange({ root: directory, name: 'add-thing', git: reuse, runId: 'run-1', now: NOW }),
-    ).rejects.toThrow(/never reused/u)
+    await expect(prepareChange({ ...attempt, git: reuse, gh: reuse })).rejects.toThrow(
+      /never reused/u,
+    )
   })
 
   it('refuses to prepare a change outside a recorded selection', async () => {
@@ -396,15 +521,7 @@ describe('proposal change creation', () => {
       }
       return failed()
     })
-    await acquireCheckoutLock({
-      root: directory,
-      job: 'proposal',
-      runId: 'run-1',
-      git: stub,
-      ttlMs: 60_000,
-      waitMs: 0,
-      now: () => NOW,
-    })
+    await holdLock(directory)
     const tool = proposalTool(directory, stub)
     await expect(
       tool.execute({ action: 'prepare', name: 'add-thing', runId: 'run-1' }, exec),
@@ -432,15 +549,7 @@ describe('proposal change creation', () => {
       if (command === 'git' && args[0] === 'cat-file') return ok()
       return failed()
     })
-    await acquireCheckoutLock({
-      root: directory,
-      job: 'proposal',
-      runId: 'run-1',
-      git: stub,
-      ttlMs: 60_000,
-      waitMs: 0,
-      now: () => NOW,
-    })
+    await holdLock(directory)
     await writeSelection(directory, {
       runId: 'run-1',
       candidates: [7],
@@ -469,15 +578,7 @@ describe('proposal change creation', () => {
       if (command === 'git' && args[0] === 'cat-file') return failed()
       return failed()
     })
-    await acquireCheckoutLock({
-      root: directory,
-      job: 'proposal',
-      runId: 'run-1',
-      git: stub,
-      ttlMs: 60_000,
-      waitMs: 0,
-      now: () => NOW,
-    })
+    await holdLock(directory)
     await writeSelection(directory, {
       runId: 'run-1',
       candidates: [7],
@@ -530,17 +631,20 @@ function openRunner(overrides: {
   readonly openPullRequests?: unknown
   readonly status?: string
   readonly branchPaths?: string
+  readonly diff?: (args: readonly string[]) => string
   readonly postedBody?: string
   readonly author?: string
   readonly remote?: string
   readonly issues?: unknown
   readonly changeTree?: string
+  readonly approval?: () => boolean
 }): Stub {
   const validation = commandInvocation('openspec', ['validate', 'add-thing', '--strict'])
   return new Stub((command, args) => {
     if (command === 'git' && args[0] === 'rev-parse') return ok('automation/change/add-thing\n')
     if (command === 'git' && args[0] === 'status') return ok(overrides.status ?? '')
     if (command === 'git' && args[0] === 'diff') {
+      if (overrides.diff !== undefined) return ok(overrides.diff(args))
       return ok(
         overrides.branchPaths ??
           [
@@ -562,6 +666,11 @@ function openRunner(overrides: {
     }
     if (command === 'gh' && args[0] === 'issue' && args[1] === 'list') {
       return ok(JSON.stringify(overrides.issues ?? []))
+    }
+    if (command === 'gh' && args[0] === 'issue' && args[1] === 'view') {
+      return overrides.approval?.() === false
+        ? ok(JSON.stringify({ state: 'OPEN', labels: [] }))
+        : approvedView()
     }
     if (command === 'gh' && args[0] === 'pr' && args[1] === 'list') {
       return ok(JSON.stringify(overrides.openPullRequests ?? []))
@@ -588,7 +697,6 @@ function openRunner(overrides: {
 
 /** A plan fixture whose checkout lock and selection belong to one run. */
 async function lockedPlan(
-  stub: Stub,
   options: {
     readonly runId?: string
     readonly candidates?: readonly number[]
@@ -604,15 +712,7 @@ async function lockedPlan(
     )
   }
   const runId = options.runId ?? 'run-1'
-  await acquireCheckoutLock({
-    root: directory,
-    job: 'proposal',
-    runId,
-    git: stub,
-    ttlMs: 60_000,
-    waitMs: 0,
-    now: () => NOW,
-  })
+  await holdLock(directory, runId)
   await writeSelection(directory, {
     runId,
     candidates: options.candidates ?? [7],
@@ -631,7 +731,7 @@ async function openFixture(
     readonly runId?: string
   } = {},
 ): Promise<unknown> {
-  const directory = await lockedPlan(stub, {
+  const directory = await lockedPlan({
     ...(options.runId === undefined ? {} : { runId: options.runId }),
     ...(options.candidates === undefined ? {} : { candidates: options.candidates }),
     ...(options.proposal === undefined ? {} : { proposal: options.proposal }),
@@ -649,7 +749,7 @@ async function openFixture(
     openspec: stub,
     token: 'installation-token',
     runId: options.runId ?? 'run-1',
-    now: NOW,
+    now: () => NOW,
     ...(options.reviews === undefined ? {} : { reviews: options.reviews }),
   })
 }
@@ -798,15 +898,7 @@ describe('proposal pull request', () => {
       issues: [issue(7, 'Excluded by approval', []), issue(8, 'Selected', ['approved for work'])],
     })
     const directory = await planFixture()
-    await acquireCheckoutLock({
-      root: directory,
-      job: 'proposal',
-      runId: 'run-1',
-      git: stub,
-      ttlMs: 60_000,
-      waitMs: 0,
-      now: () => NOW,
-    })
+    await holdLock(directory)
     const tool = proposalTool(directory, stub, { reviews: passReviews() })
     // The reviewer's sequence: select excludes the unapproved #7 and reports it.
     const selection = (await tool.execute({ action: 'select', runId: 'run-1' }, exec)) as {
@@ -844,15 +936,7 @@ describe('proposal pull request', () => {
       runId: 'run-1',
       candidates: [7],
     })
-    await acquireCheckoutLock({
-      root: heldRoot,
-      job: 'proposal',
-      runId: 'other-run',
-      git: held,
-      ttlMs: 60_000,
-      waitMs: 0,
-      now: () => NOW,
-    })
+    await holdLock(heldRoot, 'other-run')
     const before = held.calls.length
     await expect(
       proposalTool(heldRoot, held, { reviews: passReviews() }).execute(
@@ -875,15 +959,7 @@ describe('proposal pull request', () => {
       runId: 'run-1',
       candidates: [7],
     })
-    await acquireCheckoutLock({
-      root: expiredRoot,
-      job: 'proposal',
-      runId: 'run-1',
-      git: expired,
-      ttlMs: 60_000,
-      waitMs: 0,
-      now: () => NOW - 120_000,
-    })
+    await holdLock(expiredRoot, 'run-1', NOW - 120_000)
     const expiredBefore = expired.calls.length
     await expect(
       proposalTool(expiredRoot, expired, { reviews: passReviews() }).execute(
@@ -906,7 +982,6 @@ describe('proposal pull request', () => {
       runId: 'run-1',
       candidates: [7],
     })
-    const stub = openRunner({})
     // While the plan validates, another run takes the lock: the second check
     // must stop the push and the pull request.
     const replacement = {
@@ -930,6 +1005,7 @@ describe('proposal pull request', () => {
         )
         return ok()
       }
+      if (command === 'gh' && args[0] === 'issue' && args[1] === 'view') return approvedView()
       if (command === 'git' && args[0] === 'rev-parse') return ok('automation/change/add-thing\n')
       if (command === 'git' && args[0] === 'status') return ok('')
       if (command === 'git' && args[0] === 'diff') {
@@ -938,15 +1014,7 @@ describe('proposal pull request', () => {
       if (command === 'gh' && args[0] === 'pr' && args[1] === 'list') return ok('[]')
       return failed(`unsupported ${command} ${args.join(' ')}`)
     })
-    await acquireCheckoutLock({
-      root: directory,
-      job: 'proposal',
-      runId: 'run-1',
-      git: stub,
-      ttlMs: 60_000,
-      waitMs: 0,
-      now: () => NOW,
-    })
+    await holdLock(directory)
     await expect(
       proposalTool(directory, swapping, { reviews: passReviews() }).execute(
         {
@@ -998,5 +1066,389 @@ describe('proposal pull request', () => {
     expect(environment.GIT_CONFIG_KEY_0).toBe('http.https://github.com/.extraheader')
     expect(environment.GIT_CONFIG_VALUE_0).not.toContain('secret-token-value')
     expect(environment.GIT_CONFIG_VALUE_0?.startsWith('AUTHORIZATION: basic ')).toBe(true)
+  })
+})
+
+/** A whole-spec PASS for whichever change the review status asks about. */
+function passEveryReview(): ReviewStatusApi {
+  return {
+    summaries: (_workspace, changes) =>
+      Promise.resolve(
+        Object.fromEntries(
+          changes.map((change) => [
+            change,
+            { spec: { verdict: 'PASS', current: true, findings: 0 } },
+          ]),
+        ),
+      ),
+  }
+}
+
+/** Write one committed plan under the working root. */
+async function writePlan(directory: string, name: string, body: string): Promise<void> {
+  const change = join(directory, 'openspec', 'changes', name)
+  await mkdir(join(change, 'specs', 'backlog-automation'), { recursive: true })
+  await writeFile(join(change, 'proposal.md'), body, 'utf8')
+  await writeFile(join(change, 'design.md'), '# Design\n', 'utf8')
+  await writeFile(join(change, 'tasks.md'), '## 1. Work\n', 'utf8')
+  await writeFile(
+    join(change, '.openspec.yaml'),
+    'schema: spec-driven\ncreated: 2026-12-12\n',
+    'utf8',
+  )
+  await writeFile(
+    join(change, 'specs', 'backlog-automation', 'spec.md'),
+    '## Requirements\n',
+    'utf8',
+  )
+}
+
+interface CapState {
+  branch: string
+  readonly created: Array<{ readonly number: number; readonly head: string; readonly body: string }>
+}
+
+/** A checkout and tracker stub that remembers the branches and pull requests of one run. */
+function capRunner(state: CapState): Stub {
+  return new Stub((command, args) => {
+    if (command === 'gh' && args[0] === 'issue' && args[1] === 'list') {
+      return ok(
+        JSON.stringify([
+          issue(7, 'Seven', ['approved for work']),
+          issue(8, 'Eight', ['approved for work']),
+        ]),
+      )
+    }
+    if (command === 'gh' && args[0] === 'issue' && args[1] === 'view') return approvedView()
+    if (command === 'gh' && args[0] === 'pr' && args[1] === 'list') {
+      return ok(
+        JSON.stringify(
+          state.created.map((made) => ({
+            number: made.number,
+            headRefName: made.head,
+            body: made.body,
+          })),
+        ),
+      )
+    }
+    if (command === 'gh' && args[0] === 'pr' && args[1] === 'create') {
+      const head = args[args.indexOf('--head') + 1] ?? ''
+      const body = args[args.indexOf('--body') + 1] ?? ''
+      const number = 20 + state.created.length
+      state.created.push({ number, head, body })
+      return ok(`https://github.com/owner/repo/pull/${String(number)}\n`)
+    }
+    if (command === 'gh' && args[0] === 'pr' && args[1] === 'view') {
+      const number = Number(args[2])
+      const made = state.created.find((entry) => entry.number === number)
+      return ok(
+        JSON.stringify({
+          number,
+          headRefName: made?.head,
+          baseRefName: 'main',
+          body: made?.body,
+          labels: [{ name: 'automation' }],
+          author: { login: 'app/dsh-agent' },
+          state: 'OPEN',
+        }),
+      )
+    }
+    if (command.toLowerCase().endsWith('cmd.exe')) return ok()
+    if (command === 'git' && args[0] === 'rev-parse' && args[1] === '--abbrev-ref') {
+      return ok(`${state.branch}\n`)
+    }
+    if (command === 'git' && args[0] === 'rev-parse') return failed()
+    if (command === 'git' && args[0] === 'fetch') return ok()
+    if (command === 'git' && args[0] === 'ls-tree') return ok('')
+    if (command === 'git' && args[0] === 'cat-file') return failed()
+    if (command === 'git' && args[0] === 'switch') {
+      state.branch = args[2] ?? ''
+      return ok()
+    }
+    if (command === 'git' && args[0] === 'status') return ok('')
+    if (command === 'git' && args[0] === 'diff') {
+      const name = state.branch.replace(/^automation\/change\//u, '')
+      return ok(
+        [
+          `openspec/changes/${name}/.openspec.yaml`,
+          `openspec/changes/${name}/proposal.md`,
+          `openspec/changes/${name}/design.md`,
+          `openspec/changes/${name}/tasks.md`,
+          `openspec/changes/${name}/specs/backlog-automation/spec.md`,
+          '',
+        ].join('\n'),
+      )
+    }
+    if (command === 'git' && args[0] === 'push') return ok()
+    if (command === 'git' && args[0] === 'remote' && args[1] === 'get-url') {
+      return ok('git@github.com:owner/name.git\n')
+    }
+    return failed(`unsupported ${command} ${args.join(' ')}`)
+  })
+}
+
+describe('proposal run authority', () => {
+  it('refuses select without the live proposal lock and keeps the owner record', async () => {
+    const directory = await tempRoot()
+    const stub = selectionRunner()
+    const locks = lockTool(directory, stub)
+    const acquired = (await locks.execute(
+      { action: 'acquire', job: 'proposal', runId: 'run-1', waitSeconds: 0 },
+      exec,
+    )) as Record<string, unknown>
+    expect(acquired).toMatchObject({ acquired: true })
+    const tool = proposalTool(directory, stub)
+    const selection = (await tool.execute({ action: 'select', runId: 'run-1' }, exec)) as {
+      candidates: Array<{ issue: number }>
+    }
+    expect(selection.candidates.map((candidate) => candidate.issue)).toEqual([1])
+    // A second run is refused the lock, and its select writes no selection.
+    const second = (await locks.execute(
+      { action: 'acquire', job: 'proposal', runId: 'run-2', waitSeconds: 0 },
+      exec,
+    )) as Record<string, unknown>
+    expect(second).toMatchObject({ acquired: false, reason: 'busy', holder: { runId: 'run-1' } })
+    const before = stub.calls.length
+    await expect(tool.execute({ action: 'select', runId: 'run-2' }, exec)).rejects.toThrow(
+      /no live proposal lock of this run/u,
+    )
+    expect(stub.calls).toHaveLength(before)
+    expect(await readSelection(directory)).toEqual({ runId: 'run-1', candidates: [1] })
+    await locks.execute({ action: 'release', job: 'proposal', runId: 'run-1' }, exec)
+  })
+
+  it('saves no selection when the lock is replaced while select reads', async () => {
+    const directory = await tempRoot()
+    await holdLock(directory)
+    const foreign = {
+      job: 'proposal',
+      runId: 'run-2',
+      checkout: directory,
+      acquiredAt: NOW,
+      expiresAt: NOW + 60_000,
+      pid: 2,
+    }
+    const stub = selectionRunner({
+      onShow: () => {
+        writeFileSync(checkoutLockFile(directory), `${JSON.stringify(foreign)}\n`, 'utf8')
+      },
+    })
+    await expect(
+      proposalTool(directory, stub).execute({ action: 'select', runId: 'run-1' }, exec),
+    ).rejects.toThrow(/no live proposal lock of this run/u)
+    expect(await readSelection(directory)).toBeUndefined()
+  })
+
+  it('refuses prepare when the selected issue lost its approval after select', async () => {
+    const directory = await tempRoot()
+    let revoked = false
+    const stub = new Stub((command, args) => {
+      if (command === 'gh' && args[0] === 'issue' && args[1] === 'list') {
+        return ok(JSON.stringify([issue(7, 'Seven', ['approved for work'])]))
+      }
+      if (command === 'gh' && args[0] === 'issue' && args[1] === 'view') {
+        return revoked ? ok(JSON.stringify({ state: 'OPEN', labels: [] })) : approvedView()
+      }
+      if (command === 'gh' && args[0] === 'pr' && args[1] === 'list') return ok('[]')
+      if (command === 'git' && args[0] === 'fetch') return ok()
+      if (command === 'git' && args[0] === 'ls-tree') return ok('')
+      if (command === 'git' && args[0] === 'rev-parse' && args[1] === '--abbrev-ref') {
+        return ok('main\n')
+      }
+      if (command === 'git' && args[0] === 'rev-parse') return failed()
+      return failed(`unsupported ${command} ${args.join(' ')}`)
+    })
+    const locks = lockTool(directory, stub)
+    await locks.execute(
+      { action: 'acquire', job: 'proposal', runId: 'run-1', waitSeconds: 0 },
+      exec,
+    )
+    const tool = proposalTool(directory, stub)
+    const selection = (await tool.execute({ action: 'select', runId: 'run-1' }, exec)) as {
+      candidates: Array<{ issue: number }>
+    }
+    expect(selection.candidates.map((candidate) => candidate.issue)).toEqual([7])
+    revoked = true
+    await expect(
+      tool.execute({ action: 'prepare', name: 'add-thing', runId: 'run-1' }, exec),
+    ).rejects.toThrow(/no longer carries the "approved for work" approval label/u)
+    expect(stub.calls.some((call) => call.args[0] === 'switch')).toBe(false)
+    await locks.execute({ action: 'release', job: 'proposal', runId: 'run-1' }, exec)
+  })
+
+  it('refuses open when the approval was revoked after the plan was written', async () => {
+    const directory = await planFixture()
+    await holdLock(directory)
+    await writeSelection(directory, { runId: 'run-1', candidates: [7] })
+    const stub = openRunner({ approval: () => false })
+    await expect(
+      proposalTool(directory, stub, { reviews: passReviews() }).execute(
+        {
+          action: 'open',
+          name: 'add-thing',
+          runId: 'run-1',
+          title: 'Proposal: add thing',
+          issues: [7],
+        },
+        exec,
+      ),
+    ).rejects.toThrow(/no longer carries the "approved for work" approval label/u)
+    expect(stub.findPush()).toBeUndefined()
+    expect(stub.findCreate()).toBeUndefined()
+  })
+
+  it('refuses a plan-only branch whose diff hides an archive deletion in a rename', async () => {
+    const stub = openRunner({
+      diff: (args) =>
+        args.includes('--no-renames')
+          ? [
+              'openspec/changes/archive/2026-09-01-old/proposal.md',
+              'openspec/changes/add-thing/proposal.md',
+              '',
+            ].join('\n')
+          : 'openspec/changes/add-thing/proposal.md\n',
+    })
+    await expect(openFixture(stub, { reviews: passReviews() })).rejects.toThrow(
+      /not a plan artifact/u,
+    )
+    expect(stub.find('git', 'diff')?.args).toContain('--no-renames')
+    expect(stub.findPush()).toBeUndefined()
+    expect(stub.findCreate()).toBeUndefined()
+  })
+
+  it('holds the registry cap and the used issues per run', async () => {
+    const directory = await tempRoot()
+    await writeIdentity(directory, {
+      appLogin: 'dsh-agent[bot]',
+      ownerLogin: 'owner',
+      monitorLogin: 'dsh-agent[bot]',
+    })
+    const state: CapState = { branch: 'main', created: [] }
+    const stub = capRunner(state)
+    const config = parseBacklogConfig(
+      JSON.stringify({ jobs: [{ id: 'proposal', cap: 1 }] }),
+      directory,
+    )
+    const locks = lockTool(directory, stub)
+    await locks.execute(
+      { action: 'acquire', job: 'proposal', runId: 'run-1', waitSeconds: 0 },
+      exec,
+    )
+    const tool = proposalTool(directory, stub, { config, reviews: passEveryReview() })
+    const selection = (await tool.execute({ action: 'select', runId: 'run-1' }, exec)) as {
+      candidates: Array<{ issue: number }>
+      skipped: unknown[]
+    }
+    expect(selection.candidates.map((candidate) => candidate.issue)).toEqual([7])
+    expect(selection.skipped).toContainEqual({ issue: 8, title: 'Eight', reason: 'cap' })
+
+    await tool.execute({ action: 'prepare', name: 'add-a', runId: 'run-1' }, exec)
+    await writePlan(directory, 'add-a', 'Fixes #7\n')
+    await tool.execute(
+      { action: 'open', name: 'add-a', runId: 'run-1', title: 'A', issues: [7] },
+      exec,
+    )
+    expect(state.created).toHaveLength(1)
+    expect(await readProposalRun(directory, 'run-1')).toEqual({
+      runId: 'run-1',
+      used: [7],
+      published: 1,
+    })
+
+    // The same run may not open a second pull request for the same issue on
+    // another branch.
+    await tool.execute({ action: 'prepare', name: 'add-b', runId: 'run-1' }, exec)
+    await writePlan(directory, 'add-b', 'Fixes #7\n')
+    await expect(
+      tool.execute(
+        { action: 'open', name: 'add-b', runId: 'run-1', title: 'B', issues: [7] },
+        exec,
+      ),
+    ).rejects.toThrow(/already opened a proposal pull request for issue #7/u)
+    expect(state.created).toHaveLength(1)
+
+    // A repeated select counts the published proposal and offers no third issue.
+    const again = (await tool.execute({ action: 'select', runId: 'run-1' }, exec)) as {
+      candidates: unknown[]
+      skipped: unknown[]
+    }
+    expect(again.candidates).toEqual([])
+    expect(again.skipped).toContainEqual({
+      issue: 7,
+      title: 'Seven',
+      reason: 'live proposal',
+      detail: '#20',
+    })
+    expect(again.skipped).toContainEqual({ issue: 8, title: 'Eight', reason: 'cap' })
+    await expect(
+      tool.execute(
+        { action: 'open', name: 'add-b', runId: 'run-1', title: 'B', issues: [8] },
+        exec,
+      ),
+    ).rejects.toThrow(/issue #8 was not selected by run "run-1"/u)
+    await locks.execute({ action: 'release', job: 'proposal', runId: 'run-1' }, exec)
+  })
+
+  it('refuses a proposal run from the main checkout', async () => {
+    const main = await bareRoot()
+    await mkdir(join(main, '.dsh'), { recursive: true })
+    await writeFile(
+      join(main, '.dsh', 'backlog.json'),
+      JSON.stringify({ checkout: '../sample-automation' }),
+      'utf8',
+    )
+    await writeSelection(main, { runId: 'run-1', candidates: [7] })
+    // The reviewer's start: the lock acquisition itself succeeds in the main
+    // checkout, so the selection gate must keep the branch work out of it.
+    const stub = new Stub((command, args) => {
+      if (command === 'git' && args[0] === 'rev-parse' && args[1] === '--abbrev-ref') {
+        return ok('main\n')
+      }
+      return failed(`unsupported ${command} ${args.join(' ')}`)
+    })
+    const locks = lockTool(main, stub)
+    const acquired = (await locks.execute(
+      { action: 'acquire', job: 'proposal', runId: 'run-1', waitSeconds: 0 },
+      exec,
+    )) as Record<string, unknown>
+    expect(acquired).toMatchObject({ acquired: true })
+    const tool = proposalTool(main, stub)
+    await expect(tool.execute({ action: 'select', runId: 'run-1' }, exec)).rejects.toThrow(
+      /automation checkout/u,
+    )
+    await expect(
+      tool.execute({ action: 'prepare', name: 'add-thing', runId: 'run-1' }, exec),
+    ).rejects.toThrow(/automation checkout/u)
+    await expect(
+      tool.execute(
+        {
+          action: 'open',
+          name: 'add-thing',
+          runId: 'run-1',
+          title: 'Proposal: add thing',
+          issues: [7],
+        },
+        exec,
+      ),
+    ).rejects.toThrow(/automation checkout/u)
+    expect(stub.calls.some((call) => call.args[0] === 'switch')).toBe(false)
+    expect(stub.calls.some((call) => call.args[0] === 'push')).toBe(false)
+    await locks.execute({ action: 'release', job: 'proposal', runId: 'run-1' }, exec)
+  })
+
+  it('refuses extra body text that ties an unselected issue to the pull request', async () => {
+    const refused = openRunner({})
+    await expect(
+      openFixture(refused, { reviews: passReviews(), body: 'Related work: Refs #8' }),
+    ).rejects.toThrow(/references issue #8/u)
+    expect(refused.findPush()).toBeUndefined()
+    expect(refused.findCreate()).toBeUndefined()
+    // A Refs to an issue the change resolves stays allowed.
+    const allowed = openRunner({})
+    const opened = (await openFixture(allowed, {
+      reviews: passReviews(),
+      body: 'Related work: Refs #7',
+    })) as { number: number }
+    expect(opened.number).toBe(12)
   })
 })

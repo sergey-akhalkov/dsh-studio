@@ -167,6 +167,22 @@ export interface SelectionRecord {
 export declare function selectionFile(root: string): string;
 export declare function readSelection(root: string): Promise<SelectionRecord | undefined>;
 export declare function writeSelection(root: string, record: SelectionRecord): Promise<void>;
+/** What one proposal run has already published; the registry cap is per run. */
+export interface ProposalRunRecord {
+    readonly runId: string;
+    /** Every issue a proposal pull request of this run already named. */
+    readonly used: readonly number[];
+    /** Proposal pull requests this run already opened. */
+    readonly published: number;
+}
+/**
+ * The cap record of one run. A later run's selection and the one selection
+ * file never erase it, so a repeated select or open still answers to what this
+ * run already published.
+ */
+export declare function proposalRunFile(root: string, runId: string): string;
+export declare function readProposalRun(root: string, runId: string): Promise<ProposalRunRecord | undefined>;
+export declare function writeProposalRun(root: string, record: ProposalRunRecord): Promise<void>;
 /** Store the identities the approval filter and read-back compare. */
 export declare function writeIdentity(root: string, record: IdentityRecord): Promise<void>;
 export declare function readIdentity(root: string): Promise<IdentityRecord | undefined>;

@@ -1,9 +1,10 @@
 import { access, mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { samePath } from './checkout.js';
 import { commandInvocation } from './command.js';
 import { jobById, readBacklogConfig } from './config.js';
 import { appTokenEnv } from './github.js';
-import { readCheckoutLock, readIdentity, readSelection, writeSelection, } from './state.js';
+import { readCheckoutLock, readIdentity, readProposalRun, readSelection, readTaskBinding, writeProposalRun, writeSelection, } from './state.js';
 /**
  * The proposal job: approved-only issue selection, change artifact creation on
  * a proposal branch, and the app-authored plan pull request. Every selection
@@ -25,7 +26,7 @@ const ACTIVE_PROPOSAL = /^openspec\/changes\/([^/]+)\/proposal\.md$/u;
 const ARCHIVED_PROPOSAL = /^openspec\/changes\/archive\/([^/]+)\/proposal\.md$/u;
 const CHANGE_NAME = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/u;
 const FIXES_LINE = /^Fixes #(\d+)$/u;
-const REFS_OR_FIXES = /\b(?:Refs|Fixes)\s+#(\d+)\b/gu;
+const REFS_OR_FIXES = /\b(?:Refs|Fixes)\s+#(\d+)\b/giu;
 /** A GitHub issue-closing keyword: the pull-request body must carry none of them. */
 const CLOSING_KEYWORD = /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\b/iu;
 /** The release closeout's comment marker and the archived change it names. */
@@ -199,27 +200,71 @@ export async function readTargetChanges(git, root, targetBranch = TARGET_BRANCH,
     }
     return { active, archived };
 }
+/** Flatten the page arrays `gh api --paginate --slurp` prints into one event list. */
+function timelineEvents(parsed) {
+    if (!Array.isArray(parsed))
+        return [];
+    const events = [];
+    for (const entry of parsed) {
+        if (Array.isArray(entry))
+            events.push(...entry);
+        else
+            events.push(entry);
+    }
+    return events;
+}
+/** The earliest timestamp after `after`, or undefined when none follows. */
+function firstAfter(times, after) {
+    return times.filter((time) => time > after).sort()[0];
+}
 /**
  * The archived change paths a release closeout already closed this issue for.
- * The closeout comment names its archived change, so a reopened issue is only
- * still owned by an archived change the closeout has not reached.
+ * A closeout comment alone is no proof: the publisher comments and then closes,
+ * so a failed close leaves the issue open with the comment. Released therefore
+ * needs a close after the comment and a reopen after that close, which is what
+ * an open issue the release actually shipped and the owner reopened shows.
  */
 async function closeoutReleased(input, issue) {
     const released = new Set();
-    const viewed = await gh(input, ['issue', 'view', String(issue), '--json', 'state,comments']);
-    if (viewed.exitCode !== 0)
+    // shortcut: the timeline is read with gh's page slurp; a release issue with
+    // more history than that bound is reported as unreleased (the safe side).
+    const listed = await gh(input, [
+        'api',
+        '--paginate',
+        '--slurp',
+        `repos/{owner}/{repo}/issues/${String(issue)}/timeline`,
+    ]);
+    if (listed.exitCode !== 0)
         return released;
-    const parsed = parseJson(viewed.stdout, 'gh issue view');
-    if (!isRecord(parsed) || !Array.isArray(parsed.comments))
-        return released;
-    for (const comment of parsed.comments) {
-        if (!isRecord(comment) || typeof comment.body !== 'string')
+    const events = timelineEvents(parseJson(listed.stdout, 'gh api timeline'));
+    const comments = [];
+    const closes = [];
+    const reopens = [];
+    for (const event of events) {
+        if (!isRecord(event))
             continue;
-        if (!CLOSEOUT_MARKER.test(comment.body))
+        const at = typeof event.created_at === 'string' ? event.created_at : '';
+        if (event.event === 'closed' && at !== '') {
+            closes.push(at);
             continue;
-        const change = CLOSEOUT_CHANGE.exec(comment.body)?.[1];
+        }
+        if (event.event === 'reopened' && at !== '') {
+            reopens.push(at);
+            continue;
+        }
+        if (event.event !== 'commented' || typeof event.body !== 'string')
+            continue;
+        if (!CLOSEOUT_MARKER.test(event.body))
+            continue;
+        const change = CLOSEOUT_CHANGE.exec(event.body)?.[1];
         if (change !== undefined)
-            released.add(change);
+            comments.push({ path: change, at });
+    }
+    for (const comment of comments) {
+        const closedAt = firstAfter(closes, comment.at);
+        if (closedAt === undefined || firstAfter(reopens, closedAt) === undefined)
+            continue;
+        released.add(comment.path);
     }
     return released;
 }
@@ -237,11 +282,26 @@ export async function selectProposalCandidates(input) {
     }
     const cap = Math.max(1, job.cap);
     const approval = input.config.labels.approval.trim().toLowerCase();
+    const run = {
+        root: input.root,
+        runId,
+        approval,
+        now: input.now ?? Date.now,
+        gh: input.gh,
+        token: input.token,
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+    };
+    // The lock is verified before any read and again right before the write: a
+    // run that never took it, or lost it while reading, saves no selection.
+    await requireRunAuthority(run);
     const [issues, live, changes] = await Promise.all([
         readOpenIssues(input),
         readLiveProposals(input),
         readTargetChanges(input.git, input.root, TARGET_BRANCH, input.signal),
     ]);
+    const usage = await readProposalRun(input.root, runId);
+    const used = new Set(usage?.used ?? []);
+    const remaining = Math.max(0, cap - (usage?.published ?? 0));
     const candidates = [];
     const skipped = [];
     for (const issue of issues) {
@@ -272,9 +332,9 @@ export async function selectProposalCandidates(input) {
         }
         const archivedOwners = changes.archived.get(issue.number);
         if (archivedOwners !== undefined) {
-            // A release closeout posting its comment and closing the issue proves the
-            // archived change shipped; a reopened issue is then new work, not pending
-            // release. An owner without a closeout comment still blocks the issue.
+            // A closeout comment alone proves nothing: the close may have failed. The
+            // issue counts as shipped only when the close after the comment and a
+            // later reopen are recorded; an owner still pending blocks the issue.
             const released = await closeoutReleased(input, issue.number);
             const pending = archivedOwners.filter((owner) => !released.has(owner.path));
             if (pending.length > 0) {
@@ -287,13 +347,24 @@ export async function selectProposalCandidates(input) {
                 continue;
             }
         }
-        if (candidates.length >= cap) {
+        if (used.has(issue.number)) {
+            skipped.push({
+                issue: issue.number,
+                title: issue.title,
+                reason: 'cap',
+                detail: `run "${runId}" already proposed it`,
+            });
+            continue;
+        }
+        if (candidates.length >= remaining) {
             skipped.push({ issue: issue.number, title: issue.title, reason: 'cap' });
             continue;
         }
         candidates.push({ issue: issue.number, title: issue.title });
     }
-    // The selected issue set is the only set this run may later pass to `open`.
+    // The selected issue set is the only set this run may later pass to `open`,
+    // and every selected issue must still carry the approval label to be saved.
+    await requireRunAuthority(run, candidates.map((candidate) => candidate.issue));
     await writeSelection(input.root, {
         runId,
         candidates: candidates.map((candidate) => candidate.issue),
@@ -342,21 +413,26 @@ function createdDate(now) {
 }
 /**
  * Create the proposal branch from the fetched target branch and write the plan's
- * created date. The skill holds the checkout lock for the run, so a branch
- * switch cannot land in the middle of another session's HEAD work. A change that
- * already exists on the target branch or in the working copy is refused before
- * the switch, and the metadata is created exclusively so it is never overwritten.
+ * created date. The run gate holds the checkout lock and the current approval
+ * label for the whole step, so a branch switch cannot land in the middle of
+ * another session's HEAD work and a revoked issue creates no branch. A change
+ * that already exists on the target branch or in the working copy is refused
+ * before the switch, and the metadata is created exclusively so it is never
+ * overwritten.
  */
 export async function prepareChange(input) {
     const name = assertChangeName(input.name);
-    const now = input.now ?? Date.now();
-    const lock = await readCheckoutLock(input.root);
-    if (lock === undefined ||
-        lock.runId !== input.runId ||
-        lock.job !== 'proposal' ||
-        lock.expiresAt <= now) {
-        fail('acquire the checkout lock with backlog_lock for this run before creating a change; no live proposal lock of this run was found');
-    }
+    const now = input.now ?? Date.now;
+    const run = {
+        root: input.root,
+        runId: input.runId,
+        approval: input.approval,
+        now,
+        gh: input.gh,
+        token: input.token,
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+    };
+    await requireRunAuthority(run);
     const selection = await readSelection(input.root);
     if (selection === undefined ||
         selection.runId !== input.runId ||
@@ -389,11 +465,14 @@ export async function prepareChange(input) {
     if (exists) {
         fail(`the change name ${name} already exists in this working copy; a proposal never reuses or overwrites an existing plan`);
     }
+    // The gate runs again immediately before the branch switch: the selection
+    // this run could write while approved may have been revoked by now.
+    await requireRunAuthority(run, selection.candidates);
     const switched = await input.git.run('git', ['switch', '-c', branch, `origin/${TARGET_BRANCH}`], options);
     if (switched.exitCode !== 0) {
         fail(`the proposal branch could not be created: ${firstLine(switched.stderr)}`);
     }
-    const created = createdDate(now);
+    const created = createdDate(now());
     await mkdir(directory, { recursive: true });
     try {
         await writeFile(join(directory, '.openspec.yaml'), `schema: spec-driven\ncreated: ${created}\n`, { encoding: 'utf8', flag: 'wx' });
@@ -462,6 +541,13 @@ export function githubHttpsUrl(remote) {
     }
     return undefined;
 }
+/** Stop unless the working root is the automation checkout bootstrap recorded. */
+async function requireAutomationCheckout(root) {
+    const binding = await readTaskBinding(root);
+    if (binding === undefined || !samePath(binding.checkout, root)) {
+        fail('run the proposal job in the automation checkout recorded by "backlog_admin" with action "bootstrap"; this working root is not that checkout');
+    }
+}
 /** Stop unless this run still owns the live proposal checkout lock. */
 async function requireProposalLock(root, runId, now) {
     const lock = await readCheckoutLock(root);
@@ -469,8 +555,37 @@ async function requireProposalLock(root, runId, now) {
         lock.runId !== runId ||
         lock.job !== 'proposal' ||
         lock.expiresAt <= now) {
-        fail('hold the checkout lock with backlog_lock for this run before opening a proposal; no live proposal lock of this run was found');
+        fail(`acquire the checkout lock with backlog_lock for run "${runId}" before this step; no live proposal lock of this run was found`);
     }
+}
+/** Stop unless every issue is open and still carries the approval label. */
+async function requireCurrentApproval(input, issues) {
+    const approval = input.approval.trim().toLowerCase();
+    for (const issue of new Set(issues)) {
+        const viewed = await gh(input, ['issue', 'view', String(issue), '--json', 'state,labels']);
+        if (viewed.exitCode !== 0) {
+            fail(`the current approval state of issue #${String(issue)} could not be read: ${firstLine(viewed.stderr)}`);
+        }
+        const parsed = parseJson(viewed.stdout, 'gh issue view');
+        if (!isRecord(parsed))
+            fail('gh issue view returned an unreadable issue');
+        const approved = labelsOf(parsed.labels).some((label) => label.trim().toLowerCase() === approval);
+        if (parsed.state !== 'OPEN' || !approved) {
+            fail(`issue #${String(issue)} no longer carries the "${input.approval.trim()}" approval label on an open issue; a proposal may only resolve currently approved issues`);
+        }
+    }
+}
+/**
+ * The one authority gate for the whole proposal run: the recorded automation
+ * checkout, the live proposal lock, and the current approval label of every
+ * issue about to be named. Each step calls it immediately before its write, so
+ * the lock or the approval this run lost while it read cannot drift into a
+ * selection, a branch, a push, or a pull request.
+ */
+async function requireRunAuthority(run, issues = []) {
+    await requireAutomationCheckout(run.root);
+    await requireProposalLock(run.root, run.runId, run.now());
+    await requireCurrentApproval(run, issues);
 }
 /** Stop unless the issues are exactly the candidates the run's selection recorded. */
 async function requireSelection(root, runId, issues) {
@@ -519,18 +634,54 @@ export async function openProposal(input) {
     if (issues.length === 0 || issues.some((issue) => !Number.isSafeInteger(issue) || issue <= 0)) {
         fail('the proposal must name the positive issue numbers it resolves');
     }
-    const now = input.now ?? Date.now();
-    // The lock and the run's selection are checked before any HEAD or index work,
-    // so a run that lost the checkout lock, or never selected these issues, cannot
-    // validate, push, or publish anything.
-    await requireProposalLock(input.root, runId, now);
+    const wanted = new Set(issues);
+    const approval = input.config.labels.approval.trim().toLowerCase();
+    const run = {
+        root: input.root,
+        runId,
+        approval,
+        now: input.now ?? Date.now,
+        gh: input.gh,
+        token: input.token,
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+    };
+    // The gate and the run's selection are checked before any HEAD or index work,
+    // so a run outside the recorded checkout, one that lost the lock, or one that
+    // never selected these issues cannot validate, push, or publish anything.
+    await requireRunAuthority(run);
     await requireSelection(input.root, runId, issues);
+    // The cap and the used issues are per run: a second proposal of the same run
+    // may neither reuse an issue nor exceed the registry cap, whichever branch it
+    // would open from.
+    const job = jobById(input.config, 'proposal');
+    if (job === undefined)
+        fail('the registry has no "proposal" job');
+    const usage = await readProposalRun(input.root, runId);
+    if (usage !== undefined) {
+        const reused = issues.filter((issue) => usage.used.includes(issue));
+        if (reused.length > 0) {
+            fail(`run "${runId}" already opened a proposal pull request for issue #${String(reused[0])}; one run proposes an issue once`);
+        }
+        const cap = Math.max(1, job.cap);
+        if (usage.published >= cap) {
+            fail(`run "${runId}" already opened ${String(usage.published)} proposal pull requests; the rest of its cap of ${String(cap)} is spent, so this run opens no second proposal`);
+        }
+    }
     const title = input.title.trim();
     if (title === '')
         fail('a pull-request title is required');
     const body = input.body?.trim() ?? '';
     if (CLOSING_KEYWORD.test(body)) {
         fail('the pull-request body must not contain a GitHub issue-closing keyword (Fixes, Closes, Resolves); it uses "Refs #<n>"');
+    }
+    // The tool emits the Refs lines itself. Extra user text may not tie an issue
+    // this change does not resolve to the pull request, because a live proposal
+    // is read back from every Refs in its body.
+    for (const match of body.matchAll(REFS_OR_FIXES)) {
+        const referenced = Number(match[1]);
+        if (!wanted.has(referenced)) {
+            fail(`the pull-request body references issue #${String(referenced)}, which this change does not resolve; the tool emits one "Refs #<n>" line per resolved issue`);
+        }
     }
     const branch = proposalBranch(name);
     const options = {
@@ -556,7 +707,6 @@ export async function openProposal(input) {
         fail('the change carries no delta spec under specs/');
     }
     const fixes = fixesOf(proposal);
-    const wanted = new Set(issues);
     // Two lines for one issue would hide a missing one: the set must be unique and
     // exactly the claimed set.
     if (new Set(fixes).size !== fixes.length ||
@@ -572,8 +722,10 @@ export async function openProposal(input) {
         fail('the proposal change has uncommitted files; commit the plan on the branch first');
     }
     // The pull request is plan-only: every committed change on the branch is one
-    // of this change's plan artifacts, so no code, archive, or version change rides along.
-    const diff = await input.git.run('git', ['diff', '--name-only', `origin/${TARGET_BRANCH}...HEAD`], options);
+    // of this change's plan artifacts, so no code, archive, or version change rides
+    // along. `--no-renames` is required because a bare name-only diff prints only
+    // the destination of a rename, which would hide an archive deletion.
+    const diff = await input.git.run('git', ['diff', '--name-only', '--no-renames', `origin/${TARGET_BRANCH}...HEAD`], options);
     if (diff.exitCode !== 0) {
         fail(`the proposal branch diff could not be read: ${firstLine(diff.stderr)}`);
     }
@@ -615,9 +767,9 @@ export async function openProposal(input) {
     if (Array.isArray(existingList) && existingList.length > 0) {
         fail(`a proposal pull request already exists for ${branch}; one pull request per change`);
     }
-    // The lock is verified again immediately before publishing: a lock this run
-    // lost while it validated must not push or open anything.
-    await requireProposalLock(input.root, runId, input.now ?? Date.now());
+    // The whole gate runs again immediately before publishing: a lock or an
+    // approval this run lost while it validated must not push or open anything.
+    await requireRunAuthority(run, issues);
     const remote = await input.git.run('git', ['remote', 'get-url', 'origin'], options);
     if (remote.exitCode !== 0) {
         fail(`the proposal checkout origin could not be read: ${firstLine(remote.stderr)}`);
@@ -694,6 +846,13 @@ export async function openProposal(input) {
     if (typeof author !== 'string' || !isAppLogin(author, identity.appLogin)) {
         fail(`the created pull request was not authored by the app ${identity.appLogin}; close it and check the app token`);
     }
+    // The run's cap record is written only after the app authored the pull
+    // request: a failed create or read-back spends nothing and blocks nothing.
+    await writeProposalRun(input.root, {
+        runId,
+        used: [...new Set([...(usage?.used ?? []), ...issues])],
+        published: (usage?.published ?? 0) + 1,
+    });
     return { number, url: created.stdout.trim(), branch, head: branch };
 }
 const OUTPUT = {
@@ -712,7 +871,7 @@ export function buildProposalTool(deps) {
     const readConfig = deps.readConfig ?? readBacklogConfig;
     return {
         name: 'backlog_proposal',
-        description: 'Run the proposal job steps. "select" reads open issues and reports the approved candidates plus every skipped issue with its exclusion, and records the selected issue set for this run; "prepare" creates the automation/change/<name> branch from the fetched target branch and writes the change created date under the run\'s checkout lock, refusing a name that already exists; "open" verifies the run\'s checkout lock and selection, the committed plan, runs `openspec validate <name> --strict` through the platform invocation and the current whole-spec PASS gate, pushes the branch over the GitHub HTTPS URL with the app token, and opens the one app-authored proposal pull request with the automation label and a Refs-only body. It never sets the approval label and never writes a Fixes, Closes, or Resolves line into the pull-request body.',
+        description: 'Run the proposal job steps in the automation checkout that `backlog_admin` bootstrap recorded, under one run gate: the live proposal checkout lock and, before every write, the current approval label of the issues. "select" reads open issues and reports the approved candidates plus every skipped issue with its exclusion, and records the selected issue set for this run; "prepare" creates the automation/change/<name> branch from the fetched target branch and writes the change created date, refusing a name that already exists; "open" verifies the run\'s gate and selection, the committed plan, runs `openspec validate <name> --strict` through the platform invocation and the current whole-spec PASS gate, pushes the branch over the GitHub HTTPS URL with the app token, and opens the one app-authored proposal pull request with the automation label and a Refs-only body. It holds the per-run cap and used issues, never sets the approval label, and never writes a Fixes, Closes, or Resolves line into the pull-request body.',
         parameters: {
             action: {
                 type: 'string',
@@ -730,7 +889,7 @@ export function buildProposalTool(deps) {
             },
             body: {
                 type: 'string',
-                description: 'Public plan summary for the pull-request body (open); the tool appends one Refs #<n> line per resolved issue and refuses a GitHub issue-closing keyword.',
+                description: 'Public plan summary for the pull-request body (open); the tool appends one Refs #<n> line per resolved issue, refuses a GitHub issue-closing keyword, and refuses a Refs to an issue this change does not resolve.',
             },
             issues: {
                 type: 'array',
@@ -767,16 +926,21 @@ export function buildProposalTool(deps) {
                     git: deps.git,
                     token,
                     runId,
+                    ...(deps.now === undefined ? {} : { now: deps.now }),
                     ...(signal === undefined ? {} : { signal }),
                 });
             }
             if (action === 'prepare') {
+                const token = await deps.token(root, signal);
                 return prepareChange({
                     root,
                     name: typeof args.name === 'string' ? args.name : '',
                     git: deps.git,
+                    gh: deps.gh,
+                    token,
+                    approval: config.labels.approval,
                     runId,
-                    ...(deps.now === undefined ? {} : { now: deps.now() }),
+                    ...(deps.now === undefined ? {} : { now: deps.now }),
                     ...(signal === undefined ? {} : { signal }),
                 });
             }
@@ -795,7 +959,7 @@ export function buildProposalTool(deps) {
                 token,
                 runId,
                 ...(reviews === undefined ? {} : { reviews }),
-                ...(deps.now === undefined ? {} : { now: deps.now() }),
+                ...(deps.now === undefined ? {} : { now: deps.now }),
                 ...(signal === undefined ? {} : { signal }),
             });
         },
