@@ -1,6 +1,6 @@
 import { generateKeyPairSync } from 'node:crypto'
 import { existsSync } from 'node:fs'
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
@@ -9,7 +9,13 @@ import type { CommandResult, CommandRunner } from '../src/host/command.ts'
 import { parseBacklogConfig, readBacklogConfig } from '../src/host/config.ts'
 import type { CredentialReader, GithubApi } from '../src/host/github.ts'
 import type { ScheduleApi } from '../src/host/schedule.ts'
-import { acquireLease } from '../src/host/state.ts'
+import {
+  acquireLease,
+  readClaimRecord,
+  readLease,
+  readTaskBinding,
+  writeClaimRecord,
+} from '../src/host/state.ts'
 import { buildAdminTool, buildClaimTool, buildLockTool, type HostSeams } from '../src/host/tools.ts'
 
 const cleanups: Array<() => Promise<void>> = []
@@ -139,6 +145,36 @@ describe('backlog lock tool', () => {
       /runId is required/u,
     )
   })
+
+  it('keeps a lock acquired through the tool live past its ttl', async () => {
+    const root = await tempRoot()
+    const tool = buildLockTool({ ...seams(root, 'automation/change/A', () => Date.now()) })
+    const acquired = (await tool.execute(
+      { action: 'acquire', job: 'proposal', runId: 'run-1', ttlSeconds: 1, waitSeconds: 0 },
+      exec,
+    )) as Record<string, unknown>
+    expect(acquired).toMatchObject({ acquired: true })
+    await new Promise((resolve) => setTimeout(resolve, 1_150))
+    // The protected operation outlives the ttl, so the Host heartbeat renews
+    // the lock on the tool's own path instead of letting it expire.
+    const contender = (await tool.execute(
+      { action: 'acquire', job: 'implementation', runId: 'run-2', ttlSeconds: 1, waitSeconds: 0 },
+      exec,
+    )) as Record<string, unknown>
+    expect(contender).toMatchObject({ acquired: false, reason: 'busy', holder: { runId: 'run-1' } })
+    expect(
+      (await tool.execute({ action: 'release', job: 'proposal', runId: 'run-1' }, exec)) as Record<
+        string,
+        unknown
+      >,
+    ).toMatchObject({ released: true })
+    const after = (await tool.execute(
+      { action: 'acquire', job: 'implementation', runId: 'run-2', ttlSeconds: 1, waitSeconds: 0 },
+      exec,
+    )) as Record<string, unknown>
+    expect(after).toMatchObject({ acquired: true })
+    await tool.execute({ action: 'release', job: 'implementation', runId: 'run-2' }, exec)
+  })
 })
 
 const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 })
@@ -214,9 +250,67 @@ function adminApi(requests: RecordedRequest[]): GithubApi {
 
 interface AdminHarness {
   readonly seams: HostSeams
-  readonly schedule: { creates: number; edits: number }
+  readonly schedule: {
+    creates: number
+    edits: number
+    tasks: Array<{ id: string; title: string; prompt?: string; rrule?: string }>
+    targets: Map<string, string>
+  }
   readonly apiRequests: RecordedRequest[]
   readonly credentialReads: string[]
+}
+
+function statefulSchedule(): AdminHarness['schedule'] & { api: ScheduleApi } {
+  const state = {
+    creates: 0,
+    edits: 0,
+    tasks: [] as Array<{ id: string; title: string; prompt?: string; rrule?: string }>,
+    targets: new Map<string, string>(),
+    next: 1,
+  }
+  const api: ScheduleApi = {
+    create: (request) => {
+      state.creates += 1
+      const task = {
+        id: `task-${String(state.next)}`,
+        title: request.title,
+        prompt: request.prompt,
+        rrule: request.timing.rrule,
+      }
+      state.next += 1
+      state.tasks.push(task)
+      state.targets.set(task.id, request.target.create.cwd)
+      return Promise.resolve(task)
+    },
+    list: (request) => {
+      const offset = request.offset ?? 0
+      const limit = request.limit ?? 100
+      return Promise.resolve({
+        items: state.tasks.slice(offset, offset + limit),
+        total: state.tasks.length,
+      })
+    },
+    edit: (request) => {
+      state.edits += 1
+      if (request.action === 'delete') {
+        const index = state.tasks.findIndex((task) => task.id === request.id)
+        if (index >= 0) state.tasks.splice(index, 1)
+        state.targets.delete(request.id)
+        return Promise.resolve(undefined)
+      }
+      const task = state.tasks.find((entry) => entry.id === request.id)
+      if (task !== undefined) {
+        if (request.patch.title !== undefined) task.title = request.patch.title
+        if (request.patch.prompt !== undefined) task.prompt = request.patch.prompt
+        if (request.patch.timing !== undefined) task.rrule = request.patch.timing.rrule
+        if (request.patch.target !== undefined) {
+          state.targets.set(task.id, request.patch.target.create.cwd)
+        }
+      }
+      return Promise.resolve(task)
+    },
+  }
+  return { ...state, api }
 }
 
 function adminHarness(
@@ -226,18 +320,7 @@ function adminHarness(
 ): AdminHarness {
   const apiRequests: RecordedRequest[] = []
   const credentialReads: string[] = []
-  const schedule = { creates: 0, edits: 0 }
-  const scheduleApi: ScheduleApi = {
-    create: () => {
-      schedule.creates += 1
-      return Promise.resolve({ id: `task-${String(schedule.creates)}`, title: 'task' })
-    },
-    list: () => Promise.resolve({ items: [] }),
-    edit: () => {
-      schedule.edits += 1
-      return Promise.resolve(undefined)
-    },
-  }
+  const schedule = statefulSchedule()
   const credentials: CredentialReader = {
     readRecord(key: string) {
       credentialReads.push(key)
@@ -264,7 +347,7 @@ function adminHarness(
       git,
       api: adminApi(apiRequests),
       credentials,
-      schedule: () => scheduleApi,
+      schedule: () => schedule.api,
       tools: undefined,
       readConfig: readBacklogConfig,
       now: () => 1_000,
@@ -389,9 +472,198 @@ describe('backlog admin', () => {
     expect(existsSync(join(checkout, '.dsh', 'backlog', 'identity.json'))).toBe(false)
     expect(harness.schedule.creates).toBe(0)
   })
+
+  it('moves the tasks without losing the monitor and never writes the main checkout', async () => {
+    const root = await tempRoot()
+    const checkoutA = `${root}-first`
+    const checkoutB = `${root}-second`
+    for (const path of [checkoutA, checkoutB]) {
+      cleanups.push(async () => {
+        await rm(path, { recursive: true, force: true })
+      })
+    }
+    await mkdir(join(root, '.dsh'), { recursive: true })
+    await mkdir(join(checkoutA, '.git'), { recursive: true })
+    const registry = (checkout: string, jobs?: unknown[]) =>
+      JSON.stringify({
+        checkout,
+        app: { appId: '12345', installationId: '67890' },
+        ...(jobs === undefined ? {} : { jobs }),
+      })
+    await writeFile(join(root, '.dsh', 'backlog.json'), registry(checkoutA), 'utf8')
+    const git: CommandRunner = {
+      run(_command, args, options) {
+        const key = args.join(' ')
+        if (key === 'remote get-url origin') {
+          return Promise.resolve({
+            exitCode: 0,
+            stdout: 'https://github.com/owner/name.git\n',
+            stderr: '',
+          })
+        }
+        if (key === 'rev-parse --git-dir') {
+          return Promise.resolve({ exitCode: 0, stdout: '.git\n', stderr: '' })
+        }
+        if (key === 'rev-parse --show-toplevel') {
+          return Promise.resolve({
+            exitCode: 0,
+            stdout: `${options?.cwd ?? ''}\n`,
+            stderr: '',
+          })
+        }
+        return Promise.resolve({ exitCode: 1, stdout: '', stderr: `unexpected git ${key}` })
+      },
+    }
+    const harness = adminHarness(root, checkoutA, { git })
+    const tool = buildAdminTool(harness.seams)
+    const first = (await tool.execute({ action: 'bootstrap' }, exec)) as Record<string, unknown>
+    expect(first).toMatchObject({ ok: true, checkout: checkoutA })
+    expect(harness.schedule.tasks).toHaveLength(5)
+    expect(harness.schedule.tasks.filter((task) => task.title === 'Backlog: monitor')).toHaveLength(
+      1,
+    )
+    for (const task of harness.schedule.tasks) {
+      expect(harness.schedule.targets.get(task.id)).toBe(checkoutA)
+    }
+    // The main checkout gained no file: the binding belongs to the checkout.
+    expect((await readdir(join(root, '.dsh'))).sort()).toEqual(['backlog.json'])
+    expect(existsSync(join(root, '.dsh', 'backlog'))).toBe(false)
+
+    // The registry moves to a missing checkout and disables the monitor.
+    await writeFile(
+      join(root, '.dsh', 'backlog.json'),
+      registry(checkoutB, [{ id: 'monitor', enabled: false }]),
+      'utf8',
+    )
+    const missing = (await tool.execute({ action: 'sync' }, exec)) as Record<string, unknown>
+    expect(missing.ok).toBe(false)
+    expect(String(missing.remedy)).toMatch(/bootstrap/u)
+
+    await mkdir(join(checkoutB, '.git'), { recursive: true })
+    const moved = (await tool.execute({ action: 'bootstrap' }, exec)) as Record<string, unknown>
+    expect(moved).toMatchObject({ ok: true, checkout: checkoutB })
+    expect(moved.created).toEqual([])
+    expect(moved.updated).toEqual(['proposal', 'exploratory', 'refactoring', 'implementation'])
+    expect(moved.removed).toEqual(['monitor'])
+    expect(harness.schedule.tasks).toHaveLength(4)
+    expect(harness.schedule.tasks.some((task) => task.title === 'Backlog: monitor')).toBe(false)
+    for (const task of harness.schedule.tasks) {
+      expect(harness.schedule.targets.get(task.id)).toBe(checkoutB)
+    }
+    const sync = (await tool.execute({ action: 'sync' }, exec)) as Record<string, unknown>
+    expect(sync.removed).toEqual([])
+
+    // Re-enabling the monitor creates exactly one task in the new checkout.
+    await writeFile(join(root, '.dsh', 'backlog.json'), registry(checkoutB), 'utf8')
+    const enabled = (await tool.execute({ action: 'sync' }, exec)) as Record<string, unknown>
+    expect(enabled.created).toEqual(['monitor'])
+    const monitors = harness.schedule.tasks.filter((task) => task.title === 'Backlog: monitor')
+    expect(monitors).toHaveLength(1)
+    expect(harness.schedule.targets.get(monitors[0]?.id ?? '')).toBe(checkoutB)
+    expect((await readTaskBinding(checkoutB))?.jobs.monitor).toBe(monitors[0]?.id)
+    expect((await readdir(join(root, '.dsh'))).sort()).toEqual(['backlog.json'])
+  })
 })
 
 describe('backlog claim tool', () => {
+  interface ClaimCall {
+    method: string
+    path: string
+    body?: unknown
+  }
+
+  /** A claim-capable harness: a mintable token, a fake ref store, and a clock. */
+  function claimWriter(root: string): {
+    seams: HostSeams
+    calls: ClaimCall[]
+    clock: { now: number }
+  } {
+    const calls: ClaimCall[] = []
+    const clock = { now: 1_000 }
+    let refSha: string | undefined
+    const api: GithubApi = {
+      request<T>(request: {
+        readonly method: 'GET' | 'POST' | 'PATCH' | 'DELETE'
+        readonly path: string
+        readonly token: string
+        readonly body?: unknown
+      }): Promise<{ readonly status: number; readonly data: T }> {
+        calls.push({
+          method: request.method,
+          path: request.path,
+          ...(request.body === undefined ? {} : { body: request.body }),
+        })
+        if (request.path.endsWith('/access_tokens')) {
+          return Promise.resolve({
+            status: 201,
+            data: { token: 'ghs_app', expires_at: '2026-12-13T00:00:00Z' } as T,
+          })
+        }
+        if (request.path === '/app') {
+          return Promise.resolve({ status: 200, data: { slug: 'dsh-agent' } as T })
+        }
+        if (request.path.startsWith('/installation/repositories')) {
+          return Promise.resolve({
+            status: 200,
+            data: { repositories: [{ full_name: 'owner/name' }] } as T,
+          })
+        }
+        if (request.method === 'POST' && request.path === '/repos/owner/name/git/refs') {
+          const body = request.body as { ref?: unknown; sha?: unknown } | undefined
+          if (refSha !== undefined || typeof body?.sha !== 'string') {
+            return Promise.resolve({ status: 422, data: {} as T })
+          }
+          refSha = body.sha
+          return Promise.resolve({
+            status: 201,
+            data: { ref: body.ref, object: { sha: body.sha } } as T,
+          })
+        }
+        if (request.method === 'GET' && request.path.startsWith('/repos/owner/name/git/ref/')) {
+          return Promise.resolve(
+            refSha === undefined
+              ? { status: 404, data: {} as T }
+              : {
+                  status: 200,
+                  data: {
+                    ref: request.path.replace('/repos/owner/name/git/ref/', 'refs/'),
+                    object: { sha: refSha },
+                  } as T,
+                },
+          )
+        }
+        if (request.method === 'DELETE') {
+          const existed = refSha !== undefined
+          refSha = undefined
+          return Promise.resolve({ status: existed ? 204 : 404, data: {} as T })
+        }
+        return Promise.resolve({ status: 500, data: {} as T })
+      },
+    }
+    const unused: CommandRunner = {
+      run: () => Promise.resolve({ exitCode: 1, stdout: '', stderr: 'unused' }),
+    }
+    return {
+      calls,
+      clock,
+      seams: {
+        resolveRoot: () => root,
+        gh: unused,
+        openspec: unused,
+        git: unused,
+        api,
+        credentials: {
+          readRecord: () =>
+            Promise.resolve({ kind: 'grant', payload: { privateKey: ADMIN_PRIVATE_PEM } }),
+        },
+        schedule: () => undefined,
+        tools: undefined,
+        readConfig: readBacklogConfig,
+        now: () => clock.now,
+      },
+    }
+  }
+
   function claimHarness(root: string): {
     seams: HostSeams
     requests: RecordedRequest[]
@@ -447,7 +719,10 @@ describe('backlog claim tool', () => {
 
   it('refuses a claim from a run that does not hold the implementation lease', async () => {
     const root = await tempRoot()
-    await config(root, { repository: 'owner/name' })
+    await config(root, {
+      repository: 'owner/name',
+      app: { appId: '12345', installationId: '67890' },
+    })
     await acquireLease({ root, job: 'implementation', runId: 'run-b', ttlMs: 60_000, now: 1_000 })
     const harness = claimHarness(root)
     const tool = buildClaimTool(harness.seams)
@@ -459,5 +734,98 @@ describe('backlog claim tool', () => {
     expect(String(result.remedy)).toMatch(/run "run-b"/u)
     expect(harness.requests).toHaveLength(0)
     expect(harness.credentialReads).toHaveLength(0)
+  })
+
+  it('acquires the lease on create and refuses a second run its own claim', async () => {
+    const root = await tempRoot()
+    await config(root, {
+      repository: 'owner/name',
+      app: { appId: '12345', installationId: '67890' },
+    })
+    const harness = claimWriter(root)
+    const tool = buildClaimTool(harness.seams)
+    const first = (await tool.execute(
+      { action: 'create', change: 'one', sha: 'a'.repeat(40), runId: 'run-b' },
+      exec,
+    )) as Record<string, unknown>
+    expect(first).toMatchObject({ action: 'create', created: true })
+    // The run owns the implementation lease for the rest of the run.
+    expect(await readLease(root, 'implementation', harness.clock.now)).toMatchObject({
+      active: true,
+      lease: { runId: 'run-b' },
+    })
+    const second = (await tool.execute(
+      { action: 'create', change: 'two', sha: 'b'.repeat(40), runId: 'run-c' },
+      exec,
+    )) as Record<string, unknown>
+    expect(second).toMatchObject({ ok: false, reason: 'lease' })
+    expect(String(second.remedy)).toMatch(/run "run-b"/u)
+    const posts = harness.calls.filter(
+      (call) => call.method === 'POST' && call.path === '/repos/owner/name/git/refs',
+    )
+    expect(posts).toHaveLength(1)
+    expect(await readClaimRecord(root, 'two')).toBeUndefined()
+  })
+
+  it('requires a run id for release and cleans up an expired claim after the lease', async () => {
+    const root = await tempRoot()
+    await config(root, {
+      repository: 'owner/name',
+      app: { appId: '12345', installationId: '67890' },
+    })
+    const harness = claimWriter(root)
+    const tool = buildClaimTool(harness.seams)
+    await expect(tool.execute({ action: 'release', change: 'one' }, exec)).rejects.toThrow(
+      /need a runId/u,
+    )
+    const created = (await tool.execute(
+      { action: 'create', change: 'one', sha: 'a'.repeat(40), runId: 'run-b', ttlMinutes: 1 },
+      exec,
+    )) as Record<string, unknown>
+    expect(created).toMatchObject({ created: true })
+    // A live lease still owns the change, so another run deletes nothing.
+    const refused = (await tool.execute(
+      { action: 'release', change: 'one', runId: 'run-c' },
+      exec,
+    )) as Record<string, unknown>
+    expect(refused).toMatchObject({ ok: false, reason: 'lease' })
+    expect(harness.calls.filter((call) => call.method === 'DELETE')).toHaveLength(0)
+    // After the lease and the claim expire, a later run may run the cleanup.
+    harness.clock.now += 61_000
+    const cleaned = (await tool.execute(
+      { action: 'release', change: 'one', runId: 'run-c' },
+      exec,
+    )) as Record<string, unknown>
+    expect(cleaned).toMatchObject({ action: 'release', released: true })
+    expect(harness.calls.filter((call) => call.method === 'DELETE')).toHaveLength(1)
+    expect(await readClaimRecord(root, 'one')).toBeUndefined()
+    // The cleanup run released its own lease with the claim.
+    expect(await readLease(root, 'implementation', harness.clock.now)).toBeUndefined()
+  })
+
+  it('never releases a live claim record that another run owns', async () => {
+    const root = await tempRoot()
+    await config(root, {
+      repository: 'owner/name',
+      app: { appId: '12345', installationId: '67890' },
+    })
+    await writeClaimRecord(root, {
+      change: 'one',
+      ref: 'refs/heads/automation/claim/one',
+      sha: 'a'.repeat(40),
+      runId: 'run-b',
+      acquiredAt: 1_000,
+      expiresAt: 9_000,
+      refSha: 'a'.repeat(40),
+    })
+    const harness = claimWriter(root)
+    const tool = buildClaimTool(harness.seams)
+    const result = (await tool.execute(
+      { action: 'release', change: 'one', runId: 'run-c' },
+      exec,
+    )) as Record<string, unknown>
+    expect(result).toMatchObject({ action: 'release', released: false, reason: 'not-owner' })
+    expect(harness.calls.filter((call) => call.method === 'DELETE')).toHaveLength(0)
+    expect(await readClaimRecord(root, 'one')).toMatchObject({ runId: 'run-b' })
   })
 })

@@ -205,6 +205,113 @@ describe('implementation claim', () => {
     expect(await activeClaim(root, 'one', 2_500)).toMatchObject({ runId: 'run-1', refSha: SHA })
   })
 
+  it('keeps the record when the first create completes during the retry POST', async () => {
+    const root = await tempRoot()
+    let posts = 0
+    let reads = 0
+    const { api, requests } = fakeApi((request) => {
+      if (request.method === 'POST') {
+        posts += 1
+        if (posts === 1) throw new Error('request timed out')
+        // The delayed first create made the ref between the retry read and
+        // this create, so GitHub answers with a conflict.
+        return { status: 422, data: { message: 'Reference already exists' } }
+      }
+      if (request.method === 'GET') {
+        reads += 1
+        return reads === 1
+          ? { status: 404, data: {} }
+          : { status: 200, data: { ref: claimRef('one'), object: { sha: SHA } } }
+      }
+      return { status: 500, data: {} }
+    })
+    const create = (now: number) =>
+      createClaim({
+        root,
+        repository: REPOSITORY,
+        change: 'one',
+        sha: SHA,
+        runId: 'run-1',
+        ttlMs: 60_000,
+        token: 'app-token',
+        api,
+        now,
+      })
+    await expect(create(1_000)).rejects.toThrow(/request timed out/u)
+    const retried = await create(2_000)
+    expect(retried).toMatchObject({ created: true, claim: { runId: 'run-1', refSha: SHA } })
+    expect(requests.filter((request) => request.method === 'POST')).toHaveLength(2)
+    expect(requests.filter((request) => request.method === 'GET')).toHaveLength(2)
+    expect(await readClaimRecord(root, 'one')).toMatchObject({ runId: 'run-1', refSha: SHA })
+  })
+
+  it('keeps the pending record until the conflicting retry can be resolved', async () => {
+    const root = await tempRoot()
+    let posts = 0
+    let refPresent = true
+    const { api } = fakeApi((request) => {
+      if (request.method === 'POST') {
+        posts += 1
+        if (posts === 1) throw new Error('request timed out')
+        if (posts === 2) return { status: 409, data: { message: 'Reference already exists' } }
+        refPresent = true
+        return { status: 201, data: { ref: claimRef('one'), object: { sha: SHA } } }
+      }
+      if (request.method === 'GET') {
+        // The ref is still invisible to the read after the late create.
+        return { status: 404, data: {} }
+      }
+      if (request.method === 'DELETE') {
+        refPresent = false
+        return { status: 204, data: {} }
+      }
+      return { status: 500, data: {} }
+    })
+    const create = (now: number) =>
+      createClaim({
+        root,
+        repository: REPOSITORY,
+        change: 'one',
+        sha: SHA,
+        runId: 'run-1',
+        ttlMs: 600,
+        token: 'app-token',
+        api,
+        now,
+      })
+    await expect(create(1_000)).rejects.toThrow(/request timed out/u)
+    const retried = await create(1_500)
+    expect(retried).toMatchObject({ created: false, reason: 'ref-exists', status: 409 })
+    // The unknown outcome is kept: after the lease, release deletes the ref the
+    // lost create owns instead of reporting the claim absent.
+    expect(await readClaimRecord(root, 'one')).toMatchObject({ runId: 'run-1' })
+    expect(
+      await releaseClaim({
+        root,
+        repository: REPOSITORY,
+        change: 'one',
+        token: 'app-token',
+        api,
+        runId: 'run-1',
+        now: 2_000,
+      }),
+    ).toEqual({ released: true })
+    expect(refPresent).toBe(false)
+    expect(await readClaimRecord(root, 'one')).toBeUndefined()
+    const next = await createClaim({
+      root,
+      repository: REPOSITORY,
+      change: 'one',
+      sha: SHA,
+      runId: 'run-2',
+      ttlMs: 60_000,
+      token: 'app-token',
+      api,
+      now: 3_000,
+    })
+    expect(next).toMatchObject({ created: true, claim: { runId: 'run-2' } })
+  })
+
   it('releases a lost-response ref after the lease and lets the next run create', async () => {
     const root = await tempRoot()
     let refSha: string | undefined

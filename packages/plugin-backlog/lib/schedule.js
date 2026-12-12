@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+import { resolve } from 'node:path';
 import { readTaskBinding, writeTaskBinding } from './state.js';
 /** Stable prefix that identifies a backlog task by its job id. */
 export const TASK_TITLE_PREFIX = 'Backlog: ';
@@ -5,31 +7,46 @@ export const TASK_TITLE_PREFIX = 'Backlog: ';
 export function backlogTaskTitle(jobId) {
     return `${TASK_TITLE_PREFIX}${jobId}`;
 }
-const TASK_MARKER = /\[dsh-studio:backlog-task job=([a-z][a-z0-9-]*) checkout=([^\]\s]+)\]/u;
-/** The private prompt marker that binds a task to this job and checkout. */
-export function backlogTaskMarker(jobId, checkoutPath) {
-    return `[dsh-studio:backlog-task job=${jobId} checkout=${encodeURIComponent(checkoutPath)}]`;
+const TASK_MARKER = /\[dsh-studio:backlog-task registry=([0-9a-f]{16}) job=([a-z][a-z0-9-]*) checkout=([^\]\s]+)\]/u;
+/**
+ * A stable id for the main checkout whose registry owns the tasks. The
+ * automation checkout path may change; the main checkout does not.
+ */
+export function registryIdOf(root) {
+    const normalized = resolve(root).replaceAll('\\', '/');
+    return createHash('sha256')
+        .update(process.platform === 'win32' ? normalized.toLowerCase() : normalized)
+        .digest('hex')
+        .slice(0, 16);
+}
+/** The private prompt marker that binds a task to its registry, job, and checkout. */
+export function backlogTaskMarker(jobId, checkoutPath, registry) {
+    return `[dsh-studio:backlog-task registry=${registry} job=${jobId} checkout=${encodeURIComponent(checkoutPath)}]`;
 }
 function markerOf(task) {
     const match = typeof task.prompt === 'string' ? TASK_MARKER.exec(task.prompt) : null;
-    if (match === null || match[1] === undefined || match[2] === undefined)
+    if (match === null ||
+        match[1] === undefined ||
+        match[2] === undefined ||
+        match[3] === undefined) {
         return undefined;
+    }
     try {
-        return { job: match[1], checkout: decodeURIComponent(match[2]) };
+        return { registry: match[1], job: match[2], checkout: decodeURIComponent(match[3]) };
     }
     catch {
         return undefined;
     }
 }
 /** The job prompt: the skill, its registry entry, its owner marker, and the shared boundaries. */
-export function jobPrompt(job, checkoutPath) {
+export function jobPrompt(job, checkoutPath, registry) {
     const kindNote = job.kind === 'monitor'
         ? 'Process every open automation pull request through the monitor protocol.'
         : `Run its discovery or implementation protocol for kind "${job.kind}" and stop at the owner gate.`;
     return [
         `Run the "${job.skill}" skill in this checkout for the backlog job "${job.id}".`,
         kindNote,
-        `Task marker: ${backlogTaskMarker(job.id, checkoutPath)}.`,
+        `Task marker: ${backlogTaskMarker(job.id, checkoutPath, registry)}.`,
         'Read the registry from .dsh/backlog.json, mint the app token for each write, acquire the checkout lock through backlog_lock before any HEAD or index work, and never write to another checkout.',
     ].join(' ');
 }
@@ -51,23 +68,27 @@ async function listAll(schedule, signal) {
     return tasks;
 }
 /**
- * Apply the registry to the schedule. `remove` deletes the tasks of a disabled
- * job and of a job the owner removed from the registry (sync); bootstrap leaves
- * those alone so a first run never deletes state it did not create.
+ * Apply the registry to the schedule. A task of a job that is disabled or was
+ * removed from the registry is deleted on bootstrap and sync alike: the
+ * registry marker proves it is ours even after a checkout move, so a disabled
+ * or removed job can never leave a task running in the previous checkout.
  */
 export async function applyBacklogTasks(input) {
     const existing = await listAll(input.schedule, input.signal);
-    const binding = await readTaskBinding(input.stateRoot);
-    const previousCheckout = binding?.checkout;
-    const managedCheckouts = new Set([input.checkoutPath]);
-    if (previousCheckout !== undefined)
-        managedCheckouts.add(previousCheckout);
-    const jobIds = new Set(input.config.jobs.map((job) => job.id));
+    const binding = await readTaskBinding(input.checkoutPath);
+    const registry = registryIdOf(input.registryRoot);
+    const enabledJobs = new Map(input.config.jobs.filter((job) => job.enabled).map((job) => [job.id, job]));
     const owns = (task, jobId) => {
         if (binding?.jobs[jobId] === task.id)
             return true;
         const marker = markerOf(task);
-        return marker !== undefined && marker.job === jobId && managedCheckouts.has(marker.checkout);
+        return marker !== undefined && marker.registry === registry && marker.job === jobId;
+    };
+    const ownerOf = (task) => {
+        const marker = markerOf(task);
+        if (marker !== undefined && marker.registry === registry)
+            return marker.job;
+        return Object.entries(binding?.jobs ?? {}).find(([, id]) => id === task.id)?.[0];
     };
     const created = [];
     const updated = [];
@@ -79,13 +100,12 @@ export async function applyBacklogTasks(input) {
             return;
         deleted.add(task.id);
         await input.schedule.edit({ id: task.id, action: 'delete' }, input.actorSessionId, input.signal);
-        removed.push(jobId);
+        if (!removed.includes(jobId))
+            removed.push(jobId);
     };
-    for (const job of input.config.jobs) {
-        if (!job.enabled)
-            continue;
+    for (const job of enabledJobs.values()) {
         const title = backlogTaskTitle(job.id);
-        const prompt = jobPrompt(job, input.checkoutPath);
+        const prompt = jobPrompt(job, input.checkoutPath, registry);
         const owned = existing.filter((task) => owns(task, job.id));
         const task = owned.find((entry) => entry.id === binding?.jobs[job.id]) ?? owned[0];
         let taskId;
@@ -124,29 +144,18 @@ export async function applyBacklogTasks(input) {
         }
         next[job.id] = taskId;
     }
-    if (input.remove) {
-        for (const job of input.config.jobs) {
-            if (job.enabled)
-                continue;
-            for (const task of existing) {
-                if (!deleted.has(task.id) && owns(task, job.id))
-                    await deleteTask(task, job.id);
-            }
-        }
-        // A job the owner deleted from the registry leaves no task behind.
-        for (const task of existing) {
-            if (deleted.has(task.id))
-                continue;
-            const marker = markerOf(task);
-            const jobId = marker !== undefined && managedCheckouts.has(marker.checkout) ? marker.job : undefined;
-            const bound = Object.entries(binding?.jobs ?? {}).find(([, id]) => id === task.id)?.[0];
-            const owner = jobId ?? bound;
-            if (owner === undefined || jobIds.has(owner))
-                continue;
-            await deleteTask(task, owner);
-        }
+    // A job the owner disabled or removed from the registry leaves no task
+    // behind. The binding is written only after every move and removal
+    // succeeded, so a failed run keeps the previous ids recoverable.
+    for (const task of existing) {
+        if (deleted.has(task.id))
+            continue;
+        const owner = ownerOf(task);
+        if (owner === undefined || enabledJobs.has(owner))
+            continue;
+        await deleteTask(task, owner);
     }
-    await writeTaskBinding(input.stateRoot, { checkout: input.checkoutPath, jobs: next });
+    await writeTaskBinding(input.checkoutPath, { checkout: input.checkoutPath, jobs: next });
     const tasks = await listAll(input.schedule, input.signal);
     return { created, updated, removed, tasks };
 }

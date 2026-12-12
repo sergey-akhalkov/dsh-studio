@@ -87,6 +87,12 @@ export declare function acquireCheckoutLock(request: LockRequest): Promise<LockR
 export declare function renewCheckoutLock(root: string, runId: string, ttlMs: number, now?: number): Promise<boolean>;
 /** Release the checkout lock when this run owns it. */
 export declare function releaseCheckoutLock(root: string, runId: string): Promise<boolean>;
+/**
+ * Renew a held checkout lock until the protected operation ends. A run that
+ * lost the lock stops renewing; the timer never keeps the process alive, so a
+ * crashed owner still leaves an expiring lock.
+ */
+export declare function holdCheckoutLock(root: string, runId: string, ttlMs: number, now?: () => number): () => void;
 /** Run one HEAD/index action while holding the checkout lock and always release it. */
 export declare function withCheckoutLock<T>(request: LockRequest, action: (branch: string, lock: LockRecord) => Promise<T>): Promise<{
     readonly acquired: true;

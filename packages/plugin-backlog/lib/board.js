@@ -94,6 +94,12 @@ export function buildBoard(pullRequests, records = {}, now = Date.now()) {
                 nextAction = `Approve proposal pull request #${String(proposal.number)} with the standard GitHub review`;
             }
         }
+        else if (implementation?.state === 'MERGED') {
+            // A completed implementation is final even while a claim record has not
+            // expired yet; the owner never waits for an already-merged pull request.
+            stateParts.push('implementation merged; change complete');
+            nextAction = 'None';
+        }
         else if (implementation?.state === 'CLOSED' && (implementation.mergedAt ?? null) === null) {
             stateParts.push('implementation closed without a merge');
             nextAction = 'Wait for the implementation job to retry';
@@ -102,7 +108,7 @@ export function buildBoard(pullRequests, records = {}, now = Date.now()) {
             stateParts.push('proposal closed without a merge');
             nextAction = 'Re-propose the change';
         }
-        else if (group.claimed && proposal?.state === 'MERGED') {
+        else if (group.claimed && proposal?.state === 'MERGED' && implementation === undefined) {
             // The plan merged and a run holds the change; nothing waits on the owner.
             stateParts.push('implementation claimed');
             nextAction = `Wait for the implementation pull request for change "${change}"`;

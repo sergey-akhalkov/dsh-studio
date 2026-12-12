@@ -15,11 +15,13 @@ import { runPreflight } from './preflight.js'
 import { applyBacklogTasks, type ScheduleApi } from './schedule.js'
 import {
   acquireCheckoutLock,
+  acquireLease,
   checkoutLockFile,
   ensureStateDirectory,
+  holdCheckoutLock,
   readClaimRecord,
-  readLease,
   releaseCheckoutLock,
+  releaseLease,
   writeIdentity,
 } from './state.js'
 
@@ -236,11 +238,10 @@ export function buildAdminTool(seams: HostSeams): ToolDefinition {
       const plan = await applyBacklogTasks({
         config,
         checkoutPath: checkout,
-        stateRoot: mainRoot,
+        registryRoot: mainRoot,
         schedule,
         ...(typeof actorSessionId === 'string' ? { actorSessionId } : {}),
         ...(exec.signal === undefined ? {} : { signal: exec.signal }),
-        remove: action === 'sync',
       })
       return {
         ok: true,
@@ -299,12 +300,17 @@ export function buildClaimTool(seams: HostSeams): ToolDefinition {
       }
       const runId = typeof record.runId === 'string' ? record.runId.trim() : ''
       const sha = typeof record.sha === 'string' ? record.sha : ''
-      if (action === 'create' && (sha === '' || runId === '')) {
+      if (runId === '') {
+        throw new Error(
+          'backlog claim: create and release need a runId; a claim write belongs to the implementation run that holds the lease',
+        )
+      }
+      if (action === 'create' && sha === '') {
         throw new Error('backlog claim: create needs a full sha and a runId')
       }
       // A claim write is refused before any token or ref: the tracker must
-      // have an adapter, and a live implementation lease of another run owns
-      // the change until it finishes or expires.
+      // have an adapter, and the writing run must own the implementation lease,
+      // which serializes every claim write of this checkout.
       if (config.tracker !== 'github') {
         return {
           ok: false,
@@ -313,50 +319,63 @@ export function buildClaimTool(seams: HostSeams): ToolDefinition {
           remedy: `Configure tracker "github" in .dsh/backlog.json; no adapter exists for "${config.tracker}"`,
         }
       }
-      if (runId !== '') {
-        const lease = await readLease(root, 'implementation', seams.now())
-        if (lease?.active === true && lease.lease.runId !== runId) {
-          return {
-            ok: false,
-            action,
-            reason: 'lease',
-            remedy: `The implementation lease is held by run "${lease.lease.runId}"; wait for it to finish or expire`,
-          }
+      const minutes =
+        typeof record.ttlMinutes === 'number' && record.ttlMinutes > 0 ? record.ttlMinutes : 60
+      const lease = await acquireLease({
+        root,
+        job: 'implementation',
+        runId,
+        ttlMs: minutes * 60_000,
+        now: seams.now(),
+      })
+      if (!lease.acquired) {
+        return {
+          ok: false,
+          action,
+          reason: 'lease',
+          remedy: `The implementation lease is held by run "${lease.lease.runId}"; wait for it to finish or expire`,
         }
       }
-      const token = await appToken(seams, root, exec.signal)
-      const repository = await repositoryOf(seams, root, config, token, exec.signal)
-      if (action === 'release') {
+      try {
+        const token = await appToken(seams, root, exec.signal)
+        const repository = await repositoryOf(seams, root, config, token, exec.signal)
+        if (action === 'release') {
+          // The release call is also the cleanup path for a claim whose run is
+          // gone: once the stale lease expired, this run acquires it and deletes
+          // the ref the crashed run left behind.
+          return {
+            action,
+            ...(await releaseClaim({
+              root,
+              repository,
+              change,
+              token,
+              api: seams.api,
+              runId,
+              now: seams.now(),
+              ...(exec.signal === undefined ? {} : { signal: exec.signal }),
+            })),
+          }
+        }
         return {
           action,
-          ...(await releaseClaim({
+          ...(await createClaim({
             root,
             repository,
             change,
+            sha,
+            runId,
+            ttlMs: minutes * 60_000,
             token,
             api: seams.api,
-            ...(runId === '' ? {} : { runId }),
             now: seams.now(),
             ...(exec.signal === undefined ? {} : { signal: exec.signal }),
           })),
         }
-      }
-      const minutes =
-        typeof record.ttlMinutes === 'number' && record.ttlMinutes > 0 ? record.ttlMinutes : 60
-      return {
-        action,
-        ...(await createClaim({
-          root,
-          repository,
-          change,
-          sha,
-          runId,
-          ttlMs: minutes * 60_000,
-          token,
-          api: seams.api,
-          now: seams.now(),
-          ...(exec.signal === undefined ? {} : { signal: exec.signal }),
-        })),
+      } finally {
+        // A create keeps the lease for the rest of the run (its claim and lease
+        // expire together); a release ends the run's claim and its lease.
+        if (action === 'release') await releaseLease(root, 'implementation', runId)
       }
     },
   }
@@ -364,6 +383,13 @@ export function buildClaimTool(seams: HostSeams): ToolDefinition {
 
 /** The one checkout lock for the proposal, implementation, and monitor. */
 export function buildLockTool(seams: HostSeams): ToolDefinition {
+  /**
+   * The Host process keeps renewing a lock acquired through the tool while the
+   * session's protected operation runs between tool calls; release stops it.
+   * The timer is unref'd, so a dead Host still lets the lease expire.
+   */
+  const held = new Map<string, () => void>()
+  const keyOf = (root: string, runId: string): string => `${root}\u0000${runId}`
   return {
     name: 'backlog_lock',
     description:
@@ -407,6 +433,9 @@ export function buildLockTool(seams: HostSeams): ToolDefinition {
       if (runId === '') throw new Error('backlog lock: a runId is required')
       const root = seams.resolveRoot(exec)
       if (action === 'release') {
+        const key = keyOf(root, runId)
+        held.get(key)?.()
+        held.delete(key)
         const released = await releaseCheckoutLock(root, runId)
         return { action, released, lock: checkoutLockFile(root) }
       }
@@ -414,12 +443,13 @@ export function buildLockTool(seams: HostSeams): ToolDefinition {
         typeof record.ttlSeconds === 'number' && record.ttlSeconds > 0 ? record.ttlSeconds : 600
       const waitSeconds =
         typeof record.waitSeconds === 'number' && record.waitSeconds >= 0 ? record.waitSeconds : 60
+      const ttlMs = ttlSeconds * 1000
       const result = await acquireCheckoutLock({
         root,
         job,
         runId,
         git: seams.git,
-        ttlMs: ttlSeconds * 1000,
+        ttlMs,
         waitMs: waitSeconds * 1000,
         ...(typeof record.expectedBranch === 'string'
           ? { expectedBranch: record.expectedBranch }
@@ -427,6 +457,13 @@ export function buildLockTool(seams: HostSeams): ToolDefinition {
         now: seams.now,
         ...(exec.signal === undefined ? {} : { signal: exec.signal }),
       })
+      if (result.acquired) {
+        // Extend the lock on the tool's own path, where the protected operation
+        // outlives this call; withCheckoutLock's heartbeat covers the other path.
+        const key = keyOf(root, runId)
+        held.get(key)?.()
+        held.set(key, holdCheckoutLock(root, runId, ttlMs, seams.now))
+      }
       return { action, ...result }
     },
   }

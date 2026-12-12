@@ -1,10 +1,15 @@
 import { generateKeyPairSync } from 'node:crypto'
 import { existsSync } from 'node:fs'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { type CommandResult, type CommandRunner, commandInvocation } from '../src/host/command.ts'
+import {
+  type CommandResult,
+  type CommandRunner,
+  commandInvocation,
+  defaultCommandRunner,
+} from '../src/host/command.ts'
 import { parseBacklogConfig } from '../src/host/config.ts'
 import type { CredentialReader, GithubApi } from '../src/host/github.ts'
 import { runPreflight } from '../src/host/preflight.ts'
@@ -314,6 +319,36 @@ describe('backlog preflight', () => {
       args: ['list', '--json'],
     })
   })
+
+  it.skipIf(process.platform !== 'win32')(
+    'passes the real command-line arguments to a Windows CLI shim',
+    async () => {
+      const root = await mkdtemp(join(tmpdir(), 'backlog-shim-'))
+      cleanups.push(async () => {
+        await rm(root, { recursive: true, force: true })
+      })
+      // The wrapper records the arguments it really received: a shim that saw
+      // `"list"` with its quotes is exactly what `unknown command '"list"'` means.
+      await writeFile(
+        join(root, 'record.mjs'),
+        "import { writeFileSync } from 'node:fs'\nwriteFileSync(process.env.PROBE_OUT ?? '', JSON.stringify(process.argv.slice(2)))\n",
+        'utf8',
+      )
+      await writeFile(
+        join(root, 'backlog-probe.cmd'),
+        '@echo off\nnode "%~dp0record.mjs" %*\n',
+        'utf8',
+      )
+      const out = join(root, 'args.json')
+      const invocation = commandInvocation('backlog-probe', ['list', '--json'], 'win32')
+      const result = await defaultCommandRunner.run(invocation.command, invocation.args, {
+        cwd: root,
+        env: { ...process.env, PATH: `${root};${process.env.PATH ?? ''}`, PROBE_OUT: out },
+      })
+      expect(result.exitCode, result.stderr).toBe(0)
+      expect(JSON.parse(await readFile(out, 'utf8'))).toEqual(['list', '--json'])
+    },
+  )
 
   it('stops when an enabled retro job lacks the session-retro row', async () => {
     const { value } = input()

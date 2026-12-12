@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -11,6 +11,7 @@ import {
   clearClaimRecord,
   emptyPublication,
   ensureStateDirectory,
+  leaseFile,
   readApproval,
   readBatch,
   readClaimRecord,
@@ -59,6 +60,13 @@ function fakeGit(branch = 'automation/change/A') {
     },
   }
   return { calls, runner }
+}
+
+/** Install a guard left by a dead process, old enough to be recovered. */
+async function staleGuard(path: string): Promise<void> {
+  await writeFile(path, 'dead-owner', 'utf8')
+  const old = new Date(Date.now() - 6_000)
+  await utimes(path, old, old)
 }
 
 describe('backlog state', () => {
@@ -196,6 +204,25 @@ describe('backlog state', () => {
     const winner = first.acquired ? 'run-1' : 'run-2'
     // The winner's record is the surviving one; recovery never overwrites it.
     expect((await readLease(root, 'proposal', 1_000))?.lease.runId).toBe(winner)
+  })
+
+  it('recovers an expired lease under a stale guard for exactly one run', async () => {
+    const root = await tempRoot()
+    await acquireLease({ root, job: 'proposal', runId: 'run-0', ttlMs: 600, now: 0 })
+    // A dead process left its guard behind; both contenders see the same stale
+    // instance and must not delete the guard the other one installs.
+    await staleGuard(`${leaseFile(root, 'proposal')}.guard`)
+    const [first, second] = await Promise.all([
+      acquireLease({ root, job: 'proposal', runId: 'run-1', ttlMs: 60_000, now: 1_000 }),
+      acquireLease({ root, job: 'proposal', runId: 'run-2', ttlMs: 60_000, now: 1_000 }),
+    ])
+    expect([first.acquired, second.acquired].filter(Boolean)).toHaveLength(1)
+    const winner = first.acquired ? 'run-1' : 'run-2'
+    const stored = await readLease(root, 'proposal', 1_000)
+    expect(stored?.lease.runId).toBe(winner)
+    // The loser's release is false: only the recorded owner can release.
+    expect(await releaseLease(root, 'proposal', winner === 'run-1' ? 'run-2' : 'run-1')).toBe(false)
+    expect(await releaseLease(root, 'proposal', winner)).toBe(true)
   })
 })
 
@@ -372,6 +399,41 @@ describe('checkout lock', () => {
     expect(await readFile(checkoutLockFile(root), 'utf8')).toContain(`"runId": "${owners[0]}"`)
     expect(await releaseCheckoutLock(root, 'run-0')).toBe(false)
     expect(await releaseCheckoutLock(root, owners[0] as string)).toBe(true)
+  })
+
+  it('recovers a stale lock and guard for exactly one owner', async () => {
+    const root = await tempRoot()
+    const file = checkoutLockFile(root)
+    await writeJsonFile(file, {
+      job: 'proposal',
+      runId: 'run-0',
+      checkout: root,
+      acquiredAt: 0,
+      expiresAt: 600,
+      pid: 1,
+    })
+    await staleGuard(`${file}.guard`)
+    const git = fakeGit()
+    const attempts = await Promise.all(
+      ['run-1', 'run-2', 'run-3'].map((runId) =>
+        acquireCheckoutLock({
+          root,
+          job: 'monitor',
+          runId,
+          git: git.runner,
+          ttlMs: 60_000,
+          waitMs: 0,
+          now: () => 1_000,
+        }),
+      ),
+    )
+    const owners = attempts.flatMap((attempt) => (attempt.acquired ? [attempt.lock.runId] : []))
+    expect(owners).toHaveLength(1)
+    const winner = owners[0] ?? ''
+    // The record on disk is the winner's, not a later recovery overwrite.
+    expect(await readFile(file, 'utf8')).toContain(`"runId": "${winner}"`)
+    expect(await releaseCheckoutLock(root, 'run-0')).toBe(false)
+    expect(await releaseCheckoutLock(root, winner)).toBe(true)
   })
 
   it('extends a running action past the ttl and releases it after the action', async () => {

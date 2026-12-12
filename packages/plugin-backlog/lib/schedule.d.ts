@@ -7,9 +7,10 @@ import type { BacklogConfig, JobConfig } from './config.js';
  * in production; tests replace it.
  *
  * Ownership is never decided by the task title alone: every managed task
- * carries a private marker with its job id and checkout, and the ids owned by
- * one main checkout are persisted with it. A user's task, or another project's
- * task, that happens to share a title is therefore never updated or deleted.
+ * carries a private marker with its registry id, job id, and checkout. The
+ * registry id names the main checkout that owns the tasks, so a move to
+ * another automation checkout still recognizes them, while a task of another
+ * project that happens to share a title is never updated or deleted.
  */
 /** One scheduled task as this plugin reads it. */
 export interface ScheduleTask {
@@ -65,15 +66,21 @@ export interface ScheduleApi {
 export declare const TASK_TITLE_PREFIX = "Backlog: ";
 /** The task title of one job. */
 export declare function backlogTaskTitle(jobId: string): string;
-/** The private prompt marker that binds a task to this job and checkout. */
-export declare function backlogTaskMarker(jobId: string, checkoutPath: string): string;
+/**
+ * A stable id for the main checkout whose registry owns the tasks. The
+ * automation checkout path may change; the main checkout does not.
+ */
+export declare function registryIdOf(root: string): string;
+/** The private prompt marker that binds a task to its registry, job, and checkout. */
+export declare function backlogTaskMarker(jobId: string, checkoutPath: string, registry: string): string;
 /** The job prompt: the skill, its registry entry, its owner marker, and the shared boundaries. */
-export declare function jobPrompt(job: JobConfig, checkoutPath: string): string;
+export declare function jobPrompt(job: JobConfig, checkoutPath: string, registry: string): string;
 export interface TaskPlanInput {
     readonly config: BacklogConfig;
+    /** The automation checkout the tasks deliver into; its state holds the binding. */
     readonly checkoutPath: string;
-    /** The main checkout that owns the binding; it survives a checkout change. */
-    readonly stateRoot: string;
+    /** The main checkout that owns the registry; it is read, never written. */
+    readonly registryRoot: string;
     readonly schedule: ScheduleApi;
     readonly actorSessionId?: string;
     readonly signal?: AbortSignal;
@@ -85,10 +92,9 @@ export interface TaskPlan {
     readonly tasks: readonly ScheduleTask[];
 }
 /**
- * Apply the registry to the schedule. `remove` deletes the tasks of a disabled
- * job and of a job the owner removed from the registry (sync); bootstrap leaves
- * those alone so a first run never deletes state it did not create.
+ * Apply the registry to the schedule. A task of a job that is disabled or was
+ * removed from the registry is deleted on bootstrap and sync alike: the
+ * registry marker proves it is ours even after a checkout move, so a disabled
+ * or removed job can never leave a task running in the previous checkout.
  */
-export declare function applyBacklogTasks(input: TaskPlanInput & {
-    readonly remove: boolean;
-}): Promise<TaskPlan>;
+export declare function applyBacklogTasks(input: TaskPlanInput): Promise<TaskPlan>;

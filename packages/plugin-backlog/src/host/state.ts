@@ -88,6 +88,8 @@ async function readEphemeral<T>(file: string): Promise<T | undefined> {
 const STATE_LOCK_TIMEOUT_MS = 10_000
 /** A guard left by a dead process is dropped after this long. */
 const STATE_LOCK_STALE_MS = 5_000
+/** A recovery guard left by a dead process is dropped after this longer bound. */
+const RECOVERY_STALE_MS = 30_000
 
 function sleepFor(ms: number): Promise<void> {
   return new Promise((resolve) => {
@@ -95,48 +97,119 @@ function sleepFor(ms: number): Promise<void> {
   })
 }
 
+interface GuardInstance {
+  readonly token: string
+  readonly ageMs: number
+}
+
+/** The token and age of one guard file, or undefined when it is gone. */
+async function readGuard(guard: string): Promise<GuardInstance | undefined> {
+  let token: string
+  try {
+    token = (await readFile(guard, 'utf8')).trim()
+  } catch {
+    return undefined
+  }
+  let mtimeMs: number
+  try {
+    mtimeMs = (await stat(guard)).mtimeMs
+  } catch {
+    return undefined
+  }
+  return { token, ageMs: Date.now() - mtimeMs }
+}
+
+/** Create one guard with an owner token; false when another run already owns it. */
+async function createGuard(guard: string, token: string): Promise<boolean> {
+  await mkdir(dirname(guard), { recursive: true })
+  let handle: FileHandle
+  try {
+    handle = await open(guard, 'wx')
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'EEXIST') return false
+    throw error
+  }
+  try {
+    await handle.writeFile(token, 'utf8')
+  } finally {
+    await handle.close()
+  }
+  return true
+}
+
+/** Remove a guard only while it still carries the token the caller created. */
+async function removeOwnGuard(guard: string, token: string): Promise<void> {
+  const current = await readGuard(guard)
+  if (current === undefined || current.token !== token) return
+  await unlink(guard).catch((error: unknown) => {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+  })
+}
+
+/**
+ * Delete one stale guard instance. The caller holds the recovery guard, so no
+ * other recovery deletes it at the same time, and a guard that another run
+ * installed between the observation and this call is left untouched.
+ */
+async function removeStaleGuard(
+  guard: string,
+  observed: GuardInstance,
+  staleMs: number = STATE_LOCK_STALE_MS,
+): Promise<void> {
+  const current = await readGuard(guard)
+  if (current === undefined) return
+  if (current.token !== observed.token) return
+  if (current.ageMs <= staleMs) return
+  await unlink(guard).catch((error: unknown) => {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+  })
+}
+
 /**
  * Run one read-check-write state operation exclusively. The guard file is
  * created with `wx`, so two runs can never both recover the same lease or
- * checkout lock, and a recovery re-checks the owner it is about to replace.
+ * checkout lock. Recovering a stale guard is itself exclusive through a
+ * recovery guard, and it re-checks the exact instance it removes; the release
+ * removes only the guard instance this operation created.
  */
 async function withStateLock<T>(file: string, action: () => Promise<T>): Promise<T> {
   const guard = `${file}.guard`
+  const recovery = `${guard}.recovery`
+  const token = `${process.pid}-${randomUUID()}`
   await mkdir(dirname(guard), { recursive: true })
   const deadline = Date.now() + STATE_LOCK_TIMEOUT_MS
   for (;;) {
-    let handle: FileHandle
-    try {
-      handle = await open(guard, 'wx')
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
-      let stale = false
-      try {
-        const info = await stat(guard)
-        stale = Date.now() - info.mtimeMs > STATE_LOCK_STALE_MS
-      } catch {
-        // The guard disappeared between the open and the stat: retry at once.
-        continue
-      }
-      if (stale) {
-        await unlink(guard).catch(() => undefined)
-        continue
-      }
-      if (Date.now() >= deadline) {
-        throw new Error(
-          `backlog: the state operation on "${file}" stayed busy; remove "${guard}" if no run is active`,
-        )
-      }
-      await sleepFor(5)
+    if (await createGuard(guard, token)) break
+    const observed = await readGuard(guard)
+    if (observed === undefined) {
+      // The guard disappeared between the open and the read: retry at once.
       continue
     }
-    await handle.close()
-    break
+    if (observed.ageMs > STATE_LOCK_STALE_MS) {
+      if (await createGuard(recovery, token)) {
+        try {
+          await removeStaleGuard(guard, observed)
+        } finally {
+          await removeOwnGuard(recovery, token)
+        }
+        continue
+      }
+      // shortcut: a recovery guard is held across two file operations only;
+      // a dead one is dropped after a much longer bound with an instance check.
+      const recoverer = await readGuard(recovery)
+      if (recoverer !== undefined) await removeStaleGuard(recovery, recoverer, RECOVERY_STALE_MS)
+    }
+    if (Date.now() >= deadline) {
+      throw new Error(
+        `backlog: the state operation on "${file}" stayed busy; remove "${guard}" if no run is active`,
+      )
+    }
+    await sleepFor(5)
   }
   try {
     return await action()
   } finally {
-    await unlink(guard).catch(() => undefined)
+    await removeOwnGuard(guard, token)
   }
 }
 
@@ -372,6 +445,31 @@ export async function releaseCheckoutLock(root: string, runId: string): Promise<
   })
 }
 
+/**
+ * Renew a held checkout lock until the protected operation ends. A run that
+ * lost the lock stops renewing; the timer never keeps the process alive, so a
+ * crashed owner still leaves an expiring lock.
+ */
+export function holdCheckoutLock(
+  root: string,
+  runId: string,
+  ttlMs: number,
+  now: () => number = Date.now,
+): () => void {
+  const heartbeat = setInterval(
+    () => {
+      void renewCheckoutLock(root, runId, ttlMs, now())
+        .then((owned) => {
+          if (!owned) clearInterval(heartbeat)
+        })
+        .catch(() => undefined)
+    },
+    Math.max(25, Math.floor(ttlMs / 3)),
+  )
+  heartbeat.unref()
+  return () => clearInterval(heartbeat)
+}
+
 /** Run one HEAD/index action while holding the checkout lock and always release it. */
 export async function withCheckoutLock<T>(
   request: LockRequest,
@@ -399,19 +497,11 @@ export async function withCheckoutLock<T>(
   // Extend the lease for the whole action: a running owner keeps the lock past
   // its ttl, while a crashed owner's lease still expires and is recovered.
   const now = request.now ?? Date.now
-  const heartbeat = setInterval(
-    () => {
-      void renewCheckoutLock(request.root, request.runId, request.ttlMs, now()).catch(
-        () => undefined,
-      )
-    },
-    Math.max(25, Math.floor(request.ttlMs / 3)),
-  )
-  heartbeat.unref?.()
+  const stopHeartbeat = holdCheckoutLock(request.root, request.runId, request.ttlMs, now)
   try {
     return { acquired: true, value: await action(result.branch, result.lock) }
   } finally {
-    clearInterval(heartbeat)
+    stopHeartbeat()
     await releaseCheckoutLock(request.root, request.runId)
   }
 }

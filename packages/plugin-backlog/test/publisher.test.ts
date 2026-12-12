@@ -68,7 +68,10 @@ class FakeGithub {
   calls: RecordedCall[] = []
   /** Fail the issue view that follows the next comment, like a transient read error. */
   failAfterComment = false
-  private failViews = 0
+  /** Fail the next `issue view` calls, like a transient read error. */
+  failViews = 0
+  /** Report a successful reopen without changing the issue state. */
+  ignoreReopen = false
   private next = 1
   readonly runner: CommandRunner = {
     run: (command, args, options) => {
@@ -171,7 +174,7 @@ class FakeGithub {
     if (area === 'issue' && action === 'reopen') {
       const issue = this.issues.find((entry) => entry.number === Number(args[2]))
       if (issue === undefined) return { exitCode: 1, stdout: '', stderr: 'not found' }
-      issue.state = 'OPEN'
+      if (!this.ignoreReopen) issue.state = 'OPEN'
       return { exitCode: 0, stdout: '', stderr: '' }
     }
     if (area === 'issue' && action === 'view') {
@@ -377,6 +380,9 @@ describe('issue publisher', () => {
       [`See ${['D:', '/', 'work/private/build.log'].join('')}`, 'machine path'],
       ['password=demo-test-value', 'secret'],
       ['user: personal session message', 'session quote'],
+      // The regressions: the refresh-token prefix and the `=` path boundary.
+      [`found ${['ghr_', 'A'.repeat(76)].join('')}`, 'secret'],
+      [['cwd=', 'C:', '\\', 'work', '\\', 'project', '\\', 'log.txt'].join(''), 'machine path'],
     ] as const) {
       await expect(publishDraft(input(root, github, config, { body }))).rejects.toMatchObject({
         name: 'PublicationRejectedError',
@@ -419,6 +425,32 @@ describe('issue publisher', () => {
   it('refuses a comma-joined label and never sends the approval label', async () => {
     const { root, github, config } = await setup()
     const tool = publishTool(root, github, config)
+    // gh parses --label as CSV: a quote would be stripped and the approval
+    // installed after parsing, so the raw argument is refused before any call.
+    await expect(
+      tool.execute(
+        {
+          job: 'exploratory',
+          title: 'Slow checkout',
+          body: 'A finding.',
+          labels: ['"approved for work"'],
+        },
+        exec,
+      ),
+    ).rejects.toThrow(/comma or quote/u)
+    // The fallback configured for a job with no default label carries the same
+    // ambiguity: `automation,approved for work` would install both labels.
+    const fallbackComma = parseBacklogConfig(
+      JSON.stringify({ labels: { automation: 'automation,approved for work' } }),
+      root,
+    )
+    await expect(
+      publishTool(root, github, fallbackComma).execute(
+        { job: 'retro', title: 'Weekly retrospective', body: 'A finding.' },
+        exec,
+      ),
+    ).rejects.toThrow(/comma or quote/u)
+    expect(callsOf(github, 'issue', 'create')).toHaveLength(0)
     await expect(
       tool.execute(
         {
@@ -429,7 +461,7 @@ describe('issue publisher', () => {
         },
         exec,
       ),
-    ).rejects.toThrow(/contains a comma.*gh would split it/u)
+    ).rejects.toThrow(/comma or quote/u)
     expect(callsOf(github, 'issue', 'create')).toHaveLength(0)
     const result = await tool.execute(
       {
@@ -656,5 +688,128 @@ describe('issue publisher', () => {
     expect(result).toMatchObject({ action: 'reopened', issue: app.number })
     expect(copied.comments).toHaveLength(0)
     expect(app.comments).toHaveLength(1)
+  })
+
+  it('refuses to publish without the recorded app identity', async () => {
+    const root = await tempRoot()
+    const github = new FakeGithub()
+    const config = parseBacklogConfig(undefined, root)
+    await expect(
+      publishDraft(input(root, github, config, { identity: undefined })),
+    ).rejects.toThrow(/identity is not recorded.*bootstrap/u)
+    expect(github.calls).toHaveLength(0)
+  })
+
+  it('stops on an unreadable recorded issue instead of creating a duplicate', async () => {
+    const { root, github, config } = await setup()
+    const title = 'Slow checkout'
+    const fingerprint = fingerprintOf('exploratory', title)
+    const stored = github.seed({
+      title,
+      body: `The original finding.\n\n${issueMarker('exploratory', fingerprint)}`,
+      state: 'CLOSED',
+    })
+    await writePublication(root, 'exploratory', {
+      findings: {
+        [fingerprint]: { issue: stored.number, lastOccurrence: 'window-0', updatedAt: 'now' },
+      },
+      runs: {},
+    })
+    for (let index = 0; index < 200; index += 1) {
+      github.seed({ title: `newer issue ${String(index)}`, body: 'unrelated' })
+    }
+    github.failViews = 1
+    await expect(
+      publishDraft(input(root, github, config, { occurrence: 'window-1' })),
+    ).rejects.toThrow(/recorded canonical issue #1 could not be read/u)
+    expect(callsOf(github, 'issue', 'create')).toHaveLength(0)
+    expect(callsOf(github, 'issue', 'comment')).toHaveLength(0)
+    expect(callsOf(github, 'issue', 'list')).toHaveLength(0)
+  })
+
+  it('stops when the labelled search cannot prove absence at its bound', async () => {
+    const { root, github, config } = await setup()
+    for (let index = 0; index < 1000; index += 1) {
+      github.seed({ title: `issue ${String(index)}`, body: 'unrelated' })
+    }
+    await expect(publishDraft(input(root, github, config))).rejects.toThrow(/1000-issue bound/u)
+    expect(callsOf(github, 'issue', 'create')).toHaveLength(0)
+  })
+
+  it('still finds a marker inside the full page at the search bound', async () => {
+    const { root, github, config } = await setup()
+    const title = 'Slow checkout'
+    const fingerprint = fingerprintOf('exploratory', title)
+    for (let index = 0; index < 999; index += 1) {
+      github.seed({ title: `issue ${String(index)}`, body: 'unrelated' })
+    }
+    const target = github.seed({
+      title,
+      body: `The original finding.\n\n${issueMarker('exploratory', fingerprint)}`,
+      state: 'CLOSED',
+    })
+    const result = await publishDraft(input(root, github, config, { occurrence: 'window-1' }))
+    expect(result).toMatchObject({ action: 'reopened', issue: target.number })
+    expect(callsOf(github, 'issue', 'create')).toHaveLength(0)
+  })
+
+  it('does not record a publication whose read-back still finds the issue closed', async () => {
+    const { root, github, config } = await setup()
+    const title = 'Slow checkout'
+    const fingerprint = fingerprintOf('exploratory', title)
+    await publishDraft(input(root, github, config))
+    const issue = github.issues[0]
+    if (issue === undefined) throw new Error('the first issue is missing')
+    issue.state = 'CLOSED'
+    github.ignoreReopen = true
+    const second = { occurrence: 'window-2', body: 'The checkout is still slow.' }
+    await expect(publishDraft(input(root, github, config, second))).rejects.toThrow(
+      /read back in state "CLOSED"/u,
+    )
+    // The reopen was reported as successful, but the verification failed: the
+    // occurrence is not recorded, and the comment it sent stays a single one.
+    expect(
+      (await readPublication(root, 'exploratory'))?.findings[fingerprint]?.lastOccurrence,
+    ).toBe('window-1')
+    expect(issue.comments).toHaveLength(1)
+    // A retry compares the marker and the state instead of skipping the run.
+    await expect(publishDraft(input(root, github, config, second))).rejects.toThrow(
+      /read back in state "CLOSED"/u,
+    )
+    expect(issue.comments).toHaveLength(1)
+    // Once the issue is really reopened, the retry records without a new comment.
+    github.ignoreReopen = false
+    expect(await publishDraft(input(root, github, config, second))).toMatchObject({
+      action: 'unchanged',
+      issue: issue.number,
+    })
+    expect(issue.comments).toHaveLength(1)
+    expect(
+      (await readPublication(root, 'exploratory'))?.findings[fingerprint]?.lastOccurrence,
+    ).toBe('window-2')
+  })
+
+  it('stops when the recorded issue lost the scope label instead of leaving it unlabeled', async () => {
+    const { root, github, config } = await setup()
+    const title = 'Slow checkout'
+    const fingerprint = fingerprintOf('exploratory', title)
+    const stored = github.seed({
+      title,
+      body: `The original finding.\n\n${issueMarker('exploratory', fingerprint)}`,
+      state: 'CLOSED',
+      labels: [],
+    })
+    await writePublication(root, 'exploratory', {
+      findings: {
+        [fingerprint]: { issue: stored.number, lastOccurrence: 'window-0', updatedAt: 'now' },
+      },
+      runs: {},
+    })
+    await expect(
+      publishDraft(input(root, github, config, { occurrence: 'window-1' })),
+    ).rejects.toThrow(/no longer carries the label "exploratory testing"/u)
+    expect(callsOf(github, 'issue', 'reopen')).toHaveLength(0)
+    expect(callsOf(github, 'issue', 'comment')).toHaveLength(0)
+    expect(callsOf(github, 'issue', 'create')).toHaveLength(0)
   })
 })

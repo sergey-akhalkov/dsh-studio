@@ -140,6 +140,50 @@ describe('owner board', () => {
     )
   })
 
+  it('does not wait for a merged implementation under a live claim', () => {
+    const now = 10_000
+    const rows = buildBoard(
+      [
+        {
+          number: 15,
+          headRefName: 'automation/change/one',
+          state: 'MERGED',
+          mergedAt: '2026-12-12T10:00:00Z',
+          headRefOid: 'head-1',
+        },
+        {
+          number: 21,
+          headRefName: 'automation/impl/one',
+          state: 'MERGED',
+          mergedAt: '2026-12-12T11:00:00Z',
+          headRefOid: 'head-2',
+        },
+      ],
+      {
+        claims: [
+          {
+            change: 'one',
+            ref: 'refs/heads/automation/claim/one',
+            sha: 'a'.repeat(40),
+            runId: 'run-5',
+            acquiredAt: 1,
+            expiresAt: now + 60_000,
+          },
+        ],
+      },
+      now,
+    )
+    expect(rows[0]).toMatchObject({
+      change: 'one',
+      proposal: '#15 merged',
+      implementation: '#21 merged',
+    })
+    // The completed implementation wins over the claim wait branch.
+    expect(rows[0]?.state).toContain('implementation merged')
+    expect(rows[0]?.state).not.toContain('implementation claimed')
+    expect(rows[0]?.nextAction).toBe('None')
+  })
+
   it('reads the board without an agent session and never writes', async () => {
     const main = await tempRoot()
     const checkout = `${main}-automation`
