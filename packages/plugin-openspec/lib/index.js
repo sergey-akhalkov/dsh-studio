@@ -837,6 +837,11 @@ function registerRoutes(ctx) {
                 }
                 const sessionId = isRecord(body) && typeof body.session === 'string' ? body.session : '';
                 const name = isRecord(body) && typeof body.name === 'string' ? body.name.trim() : '';
+                // The card's own workspace identity, when the client sends one. It is
+                // compared before the membership read, the gate and the CLI, so a card
+                // painted for a root the session has since left cannot archive a
+                // same-named change in the new one.
+                const claimed = isRecord(body) && typeof body.workspace === 'string' ? body.workspace : undefined;
                 if (sessionId === '' || name === '') {
                     return jsonResponse(400, { error: 'A session id and a change name are required.' });
                 }
@@ -844,6 +849,12 @@ function registerRoutes(ctx) {
                 if ('response' in resolved)
                     return resolved.response;
                 const workspace = canonicalWorkspace(resolved.workspace);
+                if (claimed !== undefined && claimed !== workspaceIdentity(workspace)) {
+                    return jsonResponse(409, {
+                        error: boundedReason('The change belongs to a workspace this session has left; the list was refreshed.'),
+                        code: 'workspace',
+                    });
+                }
                 // The archive decision needs the CLI's own membership and counts, not the
                 // card facts, and it must observe the CLI now: a read started before the
                 // click can still finish with the state the user saw, so joining it would

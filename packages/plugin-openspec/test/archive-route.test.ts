@@ -35,6 +35,7 @@ import {
   canonicalWorkspace,
   registerChangeRoute,
   SPECS_ROUTE,
+  workspaceIdentity,
 } from '../src/host/index.ts'
 
 interface FetchRoute {
@@ -253,7 +254,13 @@ describe('openspec archive route', () => {
     archiveMock.mockResolvedValue(undefined)
     const gate: Gate = { authorizeAndCheck: async () => ({ ok: true }) }
     const target = harness(new Map([['s1', cwd]]), gate)
-    const response = await target.route.fetch(archiveRequest({ session: 's1', name: 'add-auth' }))
+    const response = await target.route.fetch(
+      archiveRequest({
+        session: 's1',
+        name: 'add-auth',
+        workspace: workspaceIdentity(canonicalWorkspace(cwd)),
+      }),
+    )
     expect(response.status).toBe(200)
     expect(await bodyOf(response)).toEqual({
       ok: true,
@@ -566,6 +573,30 @@ describe('openspec archive route', () => {
     expect(archiveView.status).toBe(200)
     const archiveBody = (await archiveView.json()) as { archived: Array<{ name: string }> }
     expect(archiveBody.archived.map((row) => row.name)).toEqual(['2026-11-11-add-auth'])
+  })
+
+  it('refuses a click on a card from another workspace before the gate or the CLI', async () => {
+    const cardWorkspace = workspace()
+    const currentWorkspace = workspace()
+    const workspaces = new Map([['s1', cardWorkspace]])
+    const gate: Gate = { authorizeAndCheck: async () => ({ ok: true }) }
+    const target = harness(workspaces, gate)
+    // The card was painted from the first root; the session's root moved since.
+    workspaces.set('s1', currentWorkspace)
+    const response = await target.route.fetch(
+      archiveRequest({
+        session: 's1',
+        name: 'add-auth',
+        workspace: workspaceIdentity(canonicalWorkspace(cardWorkspace)),
+      }),
+    )
+    expect(response.status).toBe(409)
+    const body = await bodyOf(response)
+    expect(body.code).toBe('workspace')
+    expect(String(body.error)).toMatch(/workspace this session has left/u)
+    expect(target.gateCalls).toEqual([])
+    expect(rowsMock).not.toHaveBeenCalled()
+    expect(archiveMock).not.toHaveBeenCalled()
   })
 
   it('refuses a session that is not live in this host', async () => {

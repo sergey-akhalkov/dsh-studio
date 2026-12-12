@@ -379,18 +379,28 @@ async function readTaskFiles(
   directory: string,
   name: string,
   archived: boolean,
+  cliTasks: boolean,
 ): Promise<TaskFile[]> {
   let paths: string[]
+  let statusFailure: unknown
   if (archived) {
     paths = localTaskPaths(root, directory)
   } else {
     try {
       paths = await activeTaskPaths(workspace, name)
-    } catch {
+    } catch (error) {
       // The status read is an optimization for custom schemas; the default and
       // nested artifacts under the change directory still answer without it.
+      statusFailure = error
       paths = localTaskPaths(root, directory)
     }
+  }
+  // The CLI counts tasks for this change, but status could not name their file
+  // and the local walk found none: an empty list would be a fabricated "no
+  // tasks" that later reads reuse. Return the failure instead; only successes
+  // reach the shared reads, so the next read asks the CLI again.
+  if (statusFailure !== undefined && cliTasks && paths.length === 0) {
+    throw statusFailure instanceof Error ? statusFailure : new Error(String(statusFailure))
   }
   const files: TaskFile[] = []
   for (const path of paths) {
@@ -941,8 +951,8 @@ export async function readWorkspaceChangeTasks(
   archived = false,
   options: WorkspaceReadOptions = {},
 ): Promise<TaskFile[]> {
-  const { root, directory } = await changeLocation(workspace, name, archived, options)
-  return readTaskFiles(workspace, root, directory, name, archived)
+  const { root, directory, row } = await changeLocation(workspace, name, archived, options)
+  return readTaskFiles(workspace, root, directory, name, archived, row.totalTasks > 0)
 }
 
 /** Read one change's commit fact; membership and containment are checked first. */

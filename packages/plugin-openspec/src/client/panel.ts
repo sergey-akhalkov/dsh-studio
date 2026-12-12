@@ -320,6 +320,16 @@ export interface ChangeExtraResponse {
   readonly version?: number
 }
 
+/**
+ * One named change part and the binding its own response confirmed. A part
+ * read for another workspace or an older version never merges into the header.
+ */
+export interface PartRead<T> {
+  readonly value: T
+  readonly workspace?: string
+  readonly version?: number
+}
+
 /** One affected active row after a save; `row: null` means it left the family. */
 export interface ActiveRowResponse {
   readonly row: ChangeRow | null
@@ -1694,10 +1704,18 @@ export class StaleBindingError extends Error {}
 /** The Host no longer knows the session; the view must clear its content. */
 export class SessionLostError extends Error {}
 
-/** One central report of a session's binding being confirmed or lost. */
+/** One central report of a session's binding being confirmed, rebound or lost. */
 export type BindingNotice =
   | { readonly kind: 'confirmed'; readonly sessionId: string }
+  | { readonly kind: 'rebound'; readonly sessionId: string }
   | { readonly kind: 'lost'; readonly sessionId: string; readonly message: string }
+  /** A write this page saw: views of its workspace (or of one session) are stale. */
+  | {
+      readonly kind: 'invalidated'
+      readonly sessionId: string
+      readonly workspace?: string
+      readonly version?: number
+    }
 
 const bindingListeners = new Set<(notice: BindingNotice) => void>()
 
@@ -1741,6 +1759,11 @@ export function holdSessionBinding(sessionId: string): () => void {
     // must not re-establish the binding for the next one.
     bindingGenerations.set(sessionId, bindingGeneration(sessionId) + 1)
   }
+}
+
+/** Whether a mounted panel view currently holds this session open. */
+function sessionHeld(sessionId: string): boolean {
+  return (sessionHolds.get(sessionId) ?? 0) > 0
 }
 
 /**
@@ -1851,9 +1874,20 @@ export function clearReads(): void {
   sessionHolds.clear()
 }
 
-/** The query fragment a forced read sends so the Host can reconcile a write. */
-function freshness(sessionId: string, fresh: boolean): string {
-  if (!fresh) return ''
+/**
+ * How a read treats the Host's shared snapshot. `false` joins a current
+ * snapshot; `true` joins the read already running after an observed write;
+ * `'verify'` forces the source even when the displayed version is stale, so a
+ * user Retry never joins a snapshot from before the cause was fixed.
+ */
+export type ReadFreshness = boolean | 'verify'
+
+/** The query fragment a read sends so the Host can reconcile or verify. */
+function freshness(sessionId: string, fresh: ReadFreshness): string {
+  if (fresh === false) return ''
+  // A forced check carries no remembered version: sending an older one would
+  // let the Host join a post-write read instead of checking the source.
+  if (fresh === 'verify') return '&fresh=1'
   const version = versionOf(sessionId)
   return version === undefined ? '&fresh=1' : `&fresh=1&version=${String(version)}`
 }
@@ -1868,6 +1902,56 @@ function loseBinding(sessionId: string, message: string): void {
   bindingGenerations.set(sessionId, bindingGeneration(sessionId) + 1)
   sessionBindings.delete(sessionId)
   notifyBinding({ kind: 'lost', sessionId, message })
+}
+
+/**
+ * Apply one Host response's binding. Only a mounted panel view holds the paint
+ * permission, so a picker check that ran while the panel was closed can never
+ * leave a workspace behind for the next opening to paint. A response that
+ * confirms a different workspace rebinds the whole page at once: every mounted
+ * view clears the previous binding before anything new is painted.
+ */
+function applyBinding(
+  sessionId: string,
+  generation: number,
+  workspace: string,
+  version: number | undefined,
+  held: boolean,
+): void {
+  // The picker's check is a read, not this connection's paint permission.
+  if (!held || !sessionHeld(sessionId)) return
+  const current = workspaceOf(sessionId)
+  if (bindingGeneration(sessionId) !== generation) {
+    // Another response rebound this session while this request ran. A
+    // completion for the confirmed workspace may still paint; anything else
+    // belongs to the root the panel already left.
+    if (workspace !== current) {
+      throw new StaleBindingError(
+        'The OpenSpec response belongs to a workspace this panel already left.',
+      )
+    }
+    return
+  }
+  const binding = { workspace, ...(version === undefined ? {} : { version }) }
+  if (current !== undefined && current !== workspace) {
+    bindingGenerations.set(sessionId, generation + 1)
+    sessionBindings.set(sessionId, binding)
+    notifyBinding({ kind: 'rebound', sessionId })
+    return
+  }
+  sessionBindings.set(sessionId, binding)
+  notifyBinding({ kind: 'confirmed', sessionId })
+}
+
+/**
+ * The session's current root no longer matches the binding this panel painted
+ * (the Host refused a write for another workspace): drop the permission and
+ * every mounted view before the next read confirms the real root.
+ */
+export function rebindSession(sessionId: string): void {
+  bindingGenerations.set(sessionId, bindingGeneration(sessionId) + 1)
+  sessionBindings.delete(sessionId)
+  notifyBinding({ kind: 'rebound', sessionId })
 }
 
 /**
@@ -1891,6 +1975,9 @@ async function request<T>(
   stale?: { readonly version: number; readonly count: number },
 ): Promise<T> {
   const generation = bindingGeneration(sessionId)
+  // Only a connection that holds this session may grant paint permission; a
+  // picker or other check that starts while the panel is closed may not.
+  const heldAtStart = sessionHeld(sessionId)
   const response = await fetch(path, {
     headers: { accept: 'application/json' },
     credentials: 'same-origin',
@@ -1914,26 +2001,7 @@ async function request<T>(
   const workspace = typeof body.workspace === 'string' ? body.workspace : undefined
   const version = integer(body.version)
   if (workspace === undefined) return value
-  const currentBinding = workspaceOf(sessionId)
-  if (bindingGeneration(sessionId) !== generation) {
-    // Another response rebound this session while this request ran.
-    if (workspace !== currentBinding) {
-      throw new StaleBindingError(
-        'The OpenSpec response belongs to a workspace this panel already left.',
-      )
-    }
-  } else {
-    if (currentBinding !== undefined && currentBinding !== workspace) {
-      // The session's root changed: everything painted for the old workspace is
-      // foreign now, and reads still in flight for it must discard.
-      bindingGenerations.set(sessionId, generation + 1)
-    }
-    sessionBindings.set(sessionId, {
-      workspace,
-      ...(version === undefined ? {} : { version }),
-    })
-    notifyBinding({ kind: 'confirmed', sessionId })
-  }
+  applyBinding(sessionId, generation, workspace, version, heldAtStart)
   const knownVersion = workspaceVersions.get(workspace)
   if (version !== undefined && knownVersion !== undefined && version < knownVersion) {
     // A write this page saw already superseded this completion. One re-read can
@@ -1959,7 +2027,7 @@ async function request<T>(
 /** Read the workspace's active changes; the archive and Specs totals may be pending. */
 export async function requestChangeList(
   sessionId: string,
-  fresh = false,
+  fresh: ReadFreshness = false,
 ): Promise<ChangeListResponse> {
   return request(
     sessionId,
@@ -1995,7 +2063,7 @@ export async function requestPickerChangeList(sessionId: string): Promise<Change
 export async function requestTotalSegment(
   sessionId: string,
   segment: TotalsSegment,
-  fresh = false,
+  fresh: ReadFreshness = false,
 ): Promise<CountsResponse> {
   return request(
     sessionId,
@@ -2013,7 +2081,7 @@ export async function requestTotalSegment(
 /** Read the bounded archive preview the empty Changes view shows after paint. */
 export async function requestPreview(
   sessionId: string,
-  fresh = false,
+  fresh: ReadFreshness = false,
 ): Promise<ChangeListResponse> {
   return request(
     sessionId,
@@ -2031,7 +2099,7 @@ export async function requestPreview(
 /** Read the archived change cards when the Archive segment opens. */
 export async function requestArchiveList(
   sessionId: string,
-  fresh = false,
+  fresh: ReadFreshness = false,
 ): Promise<ChangeListResponse> {
   return request(
     sessionId,
@@ -2053,7 +2121,7 @@ export async function requestChange(
   sessionId: string,
   name: string,
   archived = false,
-  fresh = false,
+  fresh: ReadFreshness = false,
 ): Promise<ChangeDetail> {
   return request(
     sessionId,
@@ -2074,7 +2142,7 @@ export async function requestChangeFast(
   sessionId: string,
   name: string,
   archived = false,
-  fresh = false,
+  fresh: ReadFreshness = false,
   artifact?: ArtifactKind | 'auto',
 ): Promise<ChangeHeaderResponse> {
   return request(
@@ -2159,7 +2227,7 @@ export async function requestChangeBodies(
   sessionId: string,
   name: string,
   archived = false,
-): Promise<ChangeBodiesResponse> {
+): Promise<PartRead<ChangeBodies>> {
   return request(
     sessionId,
     'change',
@@ -2174,7 +2242,7 @@ export async function requestChangeBodies(
       const workspace = typeof body.workspace === 'string' ? body.workspace : undefined
       const version = integer(body.version)
       return {
-        bodies,
+        value: bodies,
         ...(workspace === undefined ? {} : { workspace }),
         ...(version === undefined ? {} : { version }),
       }
@@ -2188,7 +2256,7 @@ export async function requestChangeDeltas(
   sessionId: string,
   name: string,
   archived = false,
-): Promise<readonly Delta[]> {
+): Promise<PartRead<readonly Delta[]>> {
   return request(
     sessionId,
     'change',
@@ -2197,7 +2265,17 @@ export async function requestChangeDeltas(
     changePartPath(sessionId, name, archived, 'deltas'),
     'The OpenSpec change deltas request failed',
     'The OpenSpec change deltas response was not understood.',
-    (body) => decodeDeltas(body.deltas),
+    (body) => {
+      const deltas = decodeDeltas(body.deltas)
+      if (deltas === undefined) return undefined
+      const workspace = typeof body.workspace === 'string' ? body.workspace : undefined
+      const version = integer(body.version)
+      return {
+        value: deltas,
+        ...(workspace === undefined ? {} : { workspace }),
+        ...(version === undefined ? {} : { version }),
+      }
+    },
     false,
   )
 }
@@ -2207,7 +2285,7 @@ export async function requestChangeTasks(
   sessionId: string,
   name: string,
   archived = false,
-): Promise<readonly TaskFile[]> {
+): Promise<PartRead<readonly TaskFile[]>> {
   return request(
     sessionId,
     'change',
@@ -2216,7 +2294,17 @@ export async function requestChangeTasks(
     changePartPath(sessionId, name, archived, 'tasks'),
     'The OpenSpec change task files request failed',
     'The OpenSpec change task files response was not understood.',
-    (body) => decodeTaskFiles(body.taskFiles),
+    (body) => {
+      const taskFiles = decodeTaskFiles(body.taskFiles)
+      if (taskFiles === undefined) return undefined
+      const workspace = typeof body.workspace === 'string' ? body.workspace : undefined
+      const version = integer(body.version)
+      return {
+        value: taskFiles,
+        ...(workspace === undefined ? {} : { workspace }),
+        ...(version === undefined ? {} : { version }),
+      }
+    },
     false,
   )
 }
@@ -2226,7 +2314,7 @@ export async function requestChangeCommit(
   sessionId: string,
   name: string,
   archived = false,
-): Promise<CommitFact | null> {
+): Promise<PartRead<CommitFact | null>> {
   return request(
     sessionId,
     'change',
@@ -2235,7 +2323,17 @@ export async function requestChangeCommit(
     changePartPath(sessionId, name, archived, 'commit'),
     'The OpenSpec change commit request failed',
     'The OpenSpec change commit response was not understood.',
-    (body) => (body.commit === undefined ? null : decodeCommit(body.commit)),
+    (body) => {
+      const commit = body.commit === undefined ? null : decodeCommit(body.commit)
+      if (commit === undefined) return undefined
+      const workspace = typeof body.workspace === 'string' ? body.workspace : undefined
+      const version = integer(body.version)
+      return {
+        value: commit,
+        ...(workspace === undefined ? {} : { workspace }),
+        ...(version === undefined ? {} : { version }),
+      }
+    },
     false,
   )
 }
@@ -2258,7 +2356,7 @@ export function decodeActiveRow(body: Record<string, unknown>): ActiveRowRespons
 export async function requestActiveRow(
   sessionId: string,
   name: string,
-  fresh = false,
+  fresh: ReadFreshness = false,
 ): Promise<ActiveRowResponse> {
   return request(
     sessionId,
@@ -2276,7 +2374,7 @@ export async function requestActiveRow(
 /** Read the workspace's capability inventory and the binding it confirmed. */
 export async function requestCapabilities(
   sessionId: string,
-  fresh = false,
+  fresh: ReadFreshness = false,
 ): Promise<CapabilityInventory> {
   return request(
     sessionId,
@@ -2304,7 +2402,7 @@ export async function requestCapabilities(
 export async function requestCapability(
   sessionId: string,
   id: string,
-  fresh = false,
+  fresh: ReadFreshness = false,
 ): Promise<CapabilityDetail> {
   return request(
     sessionId,
@@ -2322,7 +2420,7 @@ export async function requestCapability(
 export async function requestCapabilityFast(
   sessionId: string,
   id: string,
-  fresh = false,
+  fresh: ReadFreshness = false,
 ): Promise<CapabilityHeaderResponse> {
   return request(
     sessionId,
@@ -2414,34 +2512,61 @@ export async function requestLiveReviews(
 
 /**
  * Archive one completed change. The preceding click is the user's
- * authorization; the Host verifies it and runs the CLI. Returns the archived
- * name the CLI reports when the Host could identify the new row, and the real
- * workspace version the write produced so this page neither invents one nor
- * overwrites the pre-archive rows.
+ * authorization; the Host verifies it and runs the CLI. The body also names the
+ * workspace whose card the click came from, so a click on a card painted from a
+ * root the session has since left is refused instead of archiving a same-named
+ * change elsewhere. Returns the archived name the CLI reports when the Host
+ * could identify the new row, and the real workspace version the write produced
+ * so this page neither invents one nor overwrites the pre-archive rows.
  */
 export async function requestArchive(
   sessionId: string,
   name: string,
+  workspace?: string,
 ): Promise<{ readonly name?: string; readonly version?: number }> {
   const response = await fetch(ARCHIVE_PATH, {
     method: 'POST',
     headers: { accept: 'application/json', 'content-type': 'application/json' },
     credentials: 'same-origin',
-    body: JSON.stringify({ session: sessionId, name }),
+    body: JSON.stringify({
+      session: sessionId,
+      name,
+      ...(workspace === undefined ? {} : { workspace }),
+    }),
   })
   const body: unknown = await response.json().catch(() => undefined)
   if (!response.ok) {
-    const error = isRecord(body) && typeof body.error === 'string' ? body.error : undefined
-    throw new Error(error ?? `The OpenSpec archive request failed (${String(response.status)}).`)
+    const record = isRecord(body) ? body : undefined
+    const error =
+      record !== undefined && typeof record.error === 'string' ? record.error : undefined
+    const message = error ?? `The OpenSpec archive request failed (${String(response.status)}).`
+    if (response.status === 400 && isSessionLoss(message, record)) {
+      loseBinding(sessionId, message)
+      throw new SessionLostError(message)
+    }
+    if (record?.code === 'workspace') {
+      // The card belongs to a root the session already left: this page painted
+      // a stale binding, and every view of it must clear before the next read.
+      rebindSession(sessionId)
+      throw new StaleBindingError(message)
+    }
+    throw new Error(message)
   }
   if (!isRecord(body) || body.ok !== true) {
     throw new Error('The OpenSpec archive response was not understood.')
   }
   const version = integer(body.version)
   // The write advanced the workspace version for every session: this page's
-  // snapshots of that workspace must not paint the pre-archive rows again.
-  const workspace = workspaceOf(sessionId)
-  if (workspace !== undefined) invalidateWorkspaceReads(workspace, version)
+  // snapshots of that workspace must not paint the pre-archive rows again, and
+  // every mounted view of that workspace must re-read its own data.
+  const affected = workspace ?? workspaceOf(sessionId)
+  if (affected !== undefined) invalidateWorkspaceReads(affected, version)
+  notifyBinding({
+    kind: 'invalidated',
+    sessionId,
+    ...(affected === undefined ? {} : { workspace: affected }),
+    ...(version === undefined ? {} : { version }),
+  })
   if (body.name === undefined) return version === undefined ? {} : { version }
   if (typeof body.name !== 'string' || body.name === '') {
     throw new Error('The OpenSpec archive response was not understood.')

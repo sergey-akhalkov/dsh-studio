@@ -2495,6 +2495,130 @@ describe('openspec read routes', () => {
     expect(forcedBody.changes[0]?.completedTasks).toBe(1)
   })
 
+  it('verifies the source for a Retry shape after a stale version hid an error', async () => {
+    const cwd = workspace()
+    writeChange(cwd, 'add-auth', { proposal: '# Why\n\nActive.\n', tasks: '- [ ] one\n' })
+    const harness = routeHarness(
+      new Map([
+        ['s1', cwd],
+        ['s2', cwd],
+      ]),
+    )
+    let completed = 0
+    autoCli((args) => {
+      const command = commandOf(args)
+      const row = {
+        name: 'add-auth',
+        completedTasks: completed,
+        totalTasks: 1,
+        status: completed === 1 ? ('complete' as const) : ('in-progress' as const),
+      }
+      if (command[0] === 'list' && command[1] === '--json') {
+        return { stdout: listOutput(cwd, [row]) }
+      }
+      if (command[0] === 'list' && command[1] === '--all') {
+        return { stdout: listOutput(cwd, [row]) }
+      }
+      if (command[0] === 'list' && command[1] === '--specs') {
+        return { stdout: specsOutput(cwd, []) }
+      }
+      return undefined
+    })
+
+    // Session one's error state displayed version 0.
+    const first = await harness.request(CHANGES_ROUTE, '?session=s1&active=1')
+    expect(((await first.json()) as { version: number }).version).toBe(0)
+    // Another session's post-write read landed at version 1 with 0/1.
+    const shared = await harness.request(CHANGES_ROUTE, '?session=s2&active=1&fresh=1&version=0')
+    expect(((await shared.json()) as { version: number }).version).toBe(1)
+    // The CLI moves on without another Host write.
+    completed = 1
+    const runs = spawnedCommands().length
+
+    // The Retry's forced shape carries no remembered version; the old join
+    // shape (`fresh=1&version=0`) would answer the retained 0/1 with no CLI run.
+    const retried = await harness.request(CHANGES_ROUTE, '?session=s1&active=1&fresh=1')
+    expect(retried.status).toBe(200)
+    expect(spawnedCommands().length).toBeGreaterThan(runs)
+    const retriedBody = (await retried.json()) as { changes: Array<{ completedTasks: number }> }
+    expect(retriedBody.changes[0]?.completedTasks).toBe(1)
+  })
+
+  it('keeps the local fallback for a standard task file when status fails', async () => {
+    const cwd = workspace()
+    writeChange(cwd, 'add-auth', { proposal: '# Why\n', tasks: '- [ ] one\n' })
+    const harness = routeHarness(new Map([['s1', cwd]]))
+    autoCli((args) => {
+      const command = commandOf(args)
+      if (command[0] === 'list') {
+        return {
+          stdout: listOutput(cwd, [
+            { name: 'add-auth', completedTasks: 0, totalTasks: 1, status: 'in-progress' },
+          ]),
+        }
+      }
+      if (command[0] === 'status') return { code: 1, stderr: 'status failed' }
+      return undefined
+    })
+    const response = await harness.request(
+      CHANGE_DETAIL_ROUTE,
+      '?session=s1&name=add-auth&part=tasks',
+    )
+    expect(response.status).toBe(200)
+    const body = (await response.json()) as { taskFiles: Array<{ path: string }> }
+    expect(body.taskFiles.map((file) => file.path)).toEqual(['openspec/changes/add-auth/tasks.md'])
+  })
+
+  it('returns a failed status read instead of caching an empty task list', async () => {
+    const cwd = workspace()
+    const directory = writeChange(cwd, 'add-auth', { proposal: '# Why\n' })
+    // The CLI counts one task, but its file has a schema-defined name the local
+    // walk cannot see: a failed status read must not become a cached "no tasks".
+    writeFileSync(join(directory, 'plan.md'), '- [ ] one\n')
+    let statusFails = true
+    const harness = routeHarness(new Map([['s1', cwd]]))
+    autoCli((args) => {
+      const command = commandOf(args)
+      if (command[0] === 'list') {
+        return {
+          stdout: listOutput(cwd, [
+            { name: 'add-auth', completedTasks: 0, totalTasks: 1, status: 'in-progress' },
+          ]),
+        }
+      }
+      if (command[0] === 'status') {
+        return statusFails
+          ? { code: 1, stderr: 'status failed' }
+          : { stdout: statusOutput(cwd, 'add-auth', [join(directory, 'plan.md')]) }
+      }
+      return undefined
+    })
+    const statusCalls = (): number =>
+      spawnedCommands().filter((command) => command[0] === 'status').length
+
+    const failed = await harness.request(
+      CHANGE_DETAIL_ROUTE,
+      '?session=s1&name=add-auth&part=tasks',
+    )
+    expect(failed.status).toBe(500)
+    const failure = (await failed.json()) as { error: string }
+    expect(failure.error).toContain('openspec status --change')
+    expect(failure.error).toContain('status failed')
+    expect(statusCalls()).toBe(1)
+
+    // A later read asks the CLI again instead of reusing an empty success.
+    statusFails = false
+    const retried = await harness.request(
+      CHANGE_DETAIL_ROUTE,
+      '?session=s1&name=add-auth&part=tasks',
+    )
+    expect(retried.status).toBe(200)
+    const body = (await retried.json()) as { taskFiles: Array<{ path: string; body: string }> }
+    expect(body.taskFiles.map((file) => file.path)).toEqual(['openspec/changes/add-auth/plan.md'])
+    expect(body.taskFiles[0]?.body).toBe('- [ ] one\n')
+    expect(statusCalls()).toBe(2)
+  })
+
   it('returns the change header and requested artifact before the named readers', async () => {
     const cwd = workspace()
     const directory = writeChange(cwd, 'add-auth', {
