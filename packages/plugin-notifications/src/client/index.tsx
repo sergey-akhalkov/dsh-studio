@@ -10,12 +10,14 @@ import { createRuntime } from './runtime.ts'
 import { NotificationsSettingsRow } from './settings.tsx'
 
 /**
- * Client services the bundle needs; a host without them stays inert. The three
- * sources are required so the runtime never captures them as absent: without
- * them the viewed conversation cannot be identified and a focused owner would
- * be notified about the chat already on screen.
+ * Client services the bundle needs; a host without them stays inert. `sessions`
+ * and `layout` are required because together they decide whether the owner is
+ * already looking at the affected conversation. `uiSession` stays optional: it
+ * carries the live status, while the `sessions.list` catalog is the documented
+ * fallback for a finished turn, so requiring it would silence a host that
+ * reports completions through the catalog alone.
  */
-export const inject = ['slots', 'locale', 'sessions', 'uiSession', 'layout']
+export const inject = ['slots', 'locale', 'sessions', 'layout']
 
 /** The registration id of the settings row; it matches the generated row id. */
 export const REGISTRATION_ID = 'dsh-studio-notifications'

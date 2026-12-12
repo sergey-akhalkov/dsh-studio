@@ -154,7 +154,7 @@ describe('client bundle registration', () => {
     const registration = loadClient()
     const module = registration.factory(modules())
     expect(registration.id).toBe('@dsh-studio/plugin-notifications')
-    expect(module.inject).toEqual(['slots', 'locale', 'sessions', 'uiSession', 'layout'])
+    expect(module.inject).toEqual(['slots', 'locale', 'sessions', 'layout'])
   })
 
   it('starts the runtime and registers only the settings row under the row id', () => {

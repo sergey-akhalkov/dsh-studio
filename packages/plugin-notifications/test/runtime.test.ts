@@ -398,7 +398,7 @@ describe('runtime viewing rule', () => {
 
   it('posts when the window is hidden even if it still reports focus', () => {
     const h = harness({
-      rows: [['s1', { running: true, displayTitle: 'Session 1' }]],
+      rows: [['s1', { running: true, displayTitle: 'Session 1', retainedBy: { mainView: 1 } }]],
       focused: true,
       hidden: true,
       panel: null,
@@ -406,6 +406,34 @@ describe('runtime viewing rule', () => {
     })
     h.setRow('s1', { running: false })
     h.advance(7000)
+    expect(FakeNotification.instances).toHaveLength(1)
+    expect(FakeNotification.instances[0]?.title).toBe('Session 1')
+    expect(h.doc.title).toBe('(1) Session — DeepSeek Product')
+  })
+
+  it('posts a finished turn when only focus differs from the watched case', () => {
+    const h = harness({
+      rows: [['s1', { running: true, displayTitle: 'Session 1', retainedBy: { mainView: 1 } }]],
+      focused: false,
+      panel: null,
+      audioUnlocked: false,
+    })
+    h.setRow('s1', { running: false })
+    h.advance(7000)
+    expect(FakeNotification.instances).toHaveLength(1)
+    expect(FakeNotification.instances[0]?.title).toBe('Session 1')
+    expect(h.doc.title).toBe('(1) Session — DeepSeek Product')
+  })
+
+  it('posts a question when only focus differs from the watched case', () => {
+    const h = harness({
+      withStatus: true,
+      rows: [['s1', { running: true, displayTitle: 'Session 1', retainedBy: { mainView: 1 } }]],
+      status: [['s1', questions()]],
+      focused: false,
+      panel: null,
+      audioUnlocked: false,
+    })
     expect(FakeNotification.instances).toHaveLength(1)
     expect(FakeNotification.instances[0]?.title).toBe('Session 1')
     expect(h.doc.title).toBe('(1) Session — DeepSeek Product')
