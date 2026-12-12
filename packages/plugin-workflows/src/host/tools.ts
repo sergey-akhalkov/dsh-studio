@@ -29,6 +29,8 @@ export type WorkflowsToolAction = (typeof WORKFLOWS_TOOL_ACTIONS)[number]
 
 export interface WorkflowsToolRequest {
   readonly action: WorkflowsToolAction
+  /** The batch form of `start`: every due review unit of the calling workspace. */
+  readonly all?: boolean
   readonly definitionId?: string
   readonly runId?: string
   readonly stepId?: string
@@ -55,6 +57,25 @@ export interface ReviewLiveness {
   readonly reason?: string
 }
 
+/**
+ * One due review unit the batch form selects: how its explicit start is
+ * addressed and how the bounded report names it.
+ */
+export interface DueReviewStart {
+  /** The installed definition whose explicit start reviews the unit. */
+  readonly definition: string
+  /** The report label: the change, the definition, and the unit. */
+  readonly label: string
+  /** The explicit start's selector. */
+  readonly selection: {
+    readonly change: string
+    readonly task?: string
+    readonly section?: string
+  }
+  /** A live or waiting review already covers the unit: report it, never start it. */
+  readonly live?: boolean
+}
+
 export interface WorkflowsToolHost {
   readonly workspace: string
   readonly session: string
@@ -67,6 +88,8 @@ export interface WorkflowsToolHost {
   readonly sessionExecuting?: (session: string) => boolean
   /** The host's review-step liveness; absent means the status line has no token. */
   readonly reviewLiveness?: (run: WorkflowRun) => ReviewLiveness | undefined
+  /** The due review units of the calling workspace; absent means no batch form. */
+  dueReviewStarts?(): Promise<readonly DueReviewStart[]>
   /** The host-owned starter; it persists the run before returning. */
   startRun(
     definition: Definition,
@@ -76,7 +99,7 @@ export interface WorkflowsToolHost {
       readonly task?: string
       readonly section?: string
     },
-  ): Promise<{ readonly run: WorkflowRun; readonly firstStep: string }>
+  ): Promise<{ readonly run: WorkflowRun; readonly firstStep: string; readonly reused?: boolean }>
   resumeRun(
     runId: string,
     at: number,
@@ -108,6 +131,7 @@ export function parseWorkflowsToolArgs(value: unknown): WorkflowsToolRequest {
   const args = objectArgs(value)
   const allowed = new Set([
     'action',
+    'all',
     'definitionId',
     'runId',
     'stepId',
@@ -170,6 +194,21 @@ export function parseWorkflowsToolArgs(value: unknown): WorkflowsToolRequest {
   const task = text('task')
   const section = text('section')
   const reason = text('reason')
+  const all = args.all
+  if (all !== undefined && typeof all !== 'boolean') fail('all must be a boolean')
+  // The batch form owns the selection, so a named definition or selector is
+  // refused instead of being silently ignored.
+  if (all === true) {
+    if (action !== 'start') fail('all is available only to the start action')
+    if (
+      definitionId !== undefined ||
+      change !== undefined ||
+      task !== undefined ||
+      section !== undefined
+    ) {
+      fail('all: true starts every due review unit; omit definitionId, change, task, and section')
+    }
+  }
   if ((task !== undefined || section !== undefined) && change === undefined) {
     fail('a task or section selector needs the change it reviews')
   }
@@ -181,6 +220,7 @@ export function parseWorkflowsToolArgs(value: unknown): WorkflowsToolRequest {
   }
   return {
     action: action as WorkflowsToolAction,
+    ...(all === undefined ? {} : { all }),
     ...(definitionId === undefined ? {} : { definitionId }),
     ...(runId === undefined ? {} : { runId }),
     ...(stepId === undefined ? {} : { stepId }),
@@ -220,6 +260,103 @@ async function verifiedReferences(
 
 function bounded(text: string, max = 1200): string {
   return text.length <= max ? text : `${text.slice(0, max - 1)}…`
+}
+
+/** Most unit lines one batch report shows; the rest is a single remainder line. */
+const MAX_BATCH_UNIT_LINES = 12
+/** Longest one batch report line, label and refusal reason included. */
+const MAX_BATCH_LINE_CHARS = 200
+
+function batchLine(text: string): string {
+  const single = text.replace(/\s+/gu, ' ').trim()
+  return single.length <= MAX_BATCH_LINE_CHARS
+    ? single
+    : `${single.slice(0, MAX_BATCH_LINE_CHARS - 1)}…`
+}
+
+interface BatchOutcome {
+  readonly outcome: 'started' | 'live' | 'refused'
+  readonly label: string
+  readonly reason?: string
+}
+
+/**
+ * The batch form of `start`: every selected unit's start is issued before any
+ * is awaited, so the call's wall clock is the slowest admission instead of the
+ * sum. The per-unit start gates run first, and a refused or failed unit stays
+ * one bounded line instead of failing the call.
+ */
+async function startDueReviews(host: WorkflowsToolHost, at: number): Promise<string> {
+  if (host.dueReviewStarts === undefined) fail('this host cannot select the due review units')
+  const due = await host.dueReviewStarts()
+  if (due.length === 0) return 'no due review units'
+  const issued = due.map(async (unit): Promise<BatchOutcome> => {
+    if (unit.live === true) return { outcome: 'live', label: unit.label }
+    const definition = host.definitions.find((entry) => entry.id === unit.definition)
+    if (definition === undefined) {
+      return {
+        outcome: 'refused',
+        label: unit.label,
+        reason: `no definition "${unit.definition}" is installed`,
+      }
+    }
+    if (!definition.settings.allowModelStart) {
+      return {
+        outcome: 'refused',
+        label: unit.label,
+        reason: `definition "${definition.id}" refuses a model start; the user must run /workflows run ${definition.id}`,
+      }
+    }
+    // A batch never asks: a high-risk unit is reported refused and stays for
+    // the per-unit form's direct user yes.
+    if (definition.settings.risk === 'high') {
+      return {
+        outcome: 'refused',
+        label: unit.label,
+        reason: `the high-risk start of "${definition.id}" needs a direct user yes; nothing started`,
+      }
+    }
+    try {
+      const started = await host.startRun(definition, at, unit.selection)
+      return { outcome: started.reused === true ? 'live' : 'started', label: unit.label }
+    } catch (error) {
+      return {
+        outcome: 'refused',
+        label: unit.label,
+        reason: error instanceof Error ? error.message : String(error),
+      }
+    }
+  })
+  const settled = await Promise.allSettled(issued)
+  const outcomes = settled.map(
+    (result, index): BatchOutcome =>
+      result.status === 'fulfilled'
+        ? result.value
+        : {
+            outcome: 'refused',
+            label: due[index]?.label ?? '',
+            reason: result.reason instanceof Error ? result.reason.message : String(result.reason),
+          },
+  )
+  const started = outcomes.filter((entry) => entry.outcome === 'started').length
+  const live = outcomes.filter((entry) => entry.outcome === 'live').length
+  const lines = [
+    `${String(outcomes.length)} due review unit${outcomes.length === 1 ? '' : 's'}: ${String(started)} started, ${String(outcomes.length - started - live)} refused, ${String(live)} already live`,
+  ]
+  for (const entry of outcomes.slice(0, MAX_BATCH_UNIT_LINES)) {
+    lines.push(
+      batchLine(
+        `- ${
+          entry.outcome === 'refused'
+            ? `${entry.label}: refused (${entry.reason})`
+            : `${entry.label}: ${entry.outcome}`
+        }`,
+      ),
+    )
+  }
+  const hidden = outcomes.length - MAX_BATCH_UNIT_LINES
+  if (hidden > 0) lines.push(`- and ${String(hidden)} more due review units not shown`)
+  return lines.join('\n')
 }
 
 async function confirmHighRisk(host: WorkflowsToolHost, title: string): Promise<boolean> {
@@ -275,6 +412,7 @@ export async function executeWorkflowsTool(
       return bounded(lines.length === 0 ? 'no definitions are installed' : lines.join('\n'))
     }
     case 'start': {
+      if (request.all === true) return await startDueReviews(host, at)
       if (request.definitionId === undefined) fail('start needs a definitionId')
       if (!CHANGE_NAME.test(request.definitionId))
         fail('definitionId must be a plain id, not a script or path')

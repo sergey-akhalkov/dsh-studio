@@ -15,6 +15,8 @@ export declare const WORKFLOWS_TOOL_ACTIONS: readonly ["list", "start", "resume"
 export type WorkflowsToolAction = (typeof WORKFLOWS_TOOL_ACTIONS)[number];
 export interface WorkflowsToolRequest {
     readonly action: WorkflowsToolAction;
+    /** The batch form of `start`: every due review unit of the calling workspace. */
+    readonly all?: boolean;
     readonly definitionId?: string;
     readonly runId?: string;
     readonly stepId?: string;
@@ -42,6 +44,24 @@ export interface ReviewLiveness {
     /** The bounded reason a pending review step has no executor. */
     readonly reason?: string;
 }
+/**
+ * One due review unit the batch form selects: how its explicit start is
+ * addressed and how the bounded report names it.
+ */
+export interface DueReviewStart {
+    /** The installed definition whose explicit start reviews the unit. */
+    readonly definition: string;
+    /** The report label: the change, the definition, and the unit. */
+    readonly label: string;
+    /** The explicit start's selector. */
+    readonly selection: {
+        readonly change: string;
+        readonly task?: string;
+        readonly section?: string;
+    };
+    /** A live or waiting review already covers the unit: report it, never start it. */
+    readonly live?: boolean;
+}
 export interface WorkflowsToolHost {
     readonly workspace: string;
     readonly session: string;
@@ -54,6 +74,8 @@ export interface WorkflowsToolHost {
     readonly sessionExecuting?: (session: string) => boolean;
     /** The host's review-step liveness; absent means the status line has no token. */
     readonly reviewLiveness?: (run: WorkflowRun) => ReviewLiveness | undefined;
+    /** The due review units of the calling workspace; absent means no batch form. */
+    dueReviewStarts?(): Promise<readonly DueReviewStart[]>;
     /** The host-owned starter; it persists the run before returning. */
     startRun(definition: Definition, at: number, selection?: {
         readonly change?: string;
@@ -62,6 +84,7 @@ export interface WorkflowsToolHost {
     }): Promise<{
         readonly run: WorkflowRun;
         readonly firstStep: string;
+        readonly reused?: boolean;
     }>;
     resumeRun(runId: string, at: number): Promise<{
         readonly run: WorkflowRun;

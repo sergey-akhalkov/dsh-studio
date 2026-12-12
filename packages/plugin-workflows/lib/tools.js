@@ -34,6 +34,7 @@ export function parseWorkflowsToolArgs(value) {
     const args = objectArgs(value);
     const allowed = new Set([
         'action',
+        'all',
         'definitionId',
         'runId',
         'stepId',
@@ -91,6 +92,21 @@ export function parseWorkflowsToolArgs(value) {
     const task = text('task');
     const section = text('section');
     const reason = text('reason');
+    const all = args.all;
+    if (all !== undefined && typeof all !== 'boolean')
+        fail('all must be a boolean');
+    // The batch form owns the selection, so a named definition or selector is
+    // refused instead of being silently ignored.
+    if (all === true) {
+        if (action !== 'start')
+            fail('all is available only to the start action');
+        if (definitionId !== undefined ||
+            change !== undefined ||
+            task !== undefined ||
+            section !== undefined) {
+            fail('all: true starts every due review unit; omit definitionId, change, task, and section');
+        }
+    }
     if ((task !== undefined || section !== undefined) && change === undefined) {
         fail('a task or section selector needs the change it reviews');
     }
@@ -102,6 +118,7 @@ export function parseWorkflowsToolArgs(value) {
     }
     return {
         action: action,
+        ...(all === undefined ? {} : { all }),
         ...(definitionId === undefined ? {} : { definitionId }),
         ...(runId === undefined ? {} : { runId }),
         ...(stepId === undefined ? {} : { stepId }),
@@ -137,6 +154,90 @@ async function verifiedReferences(evidence, context) {
 }
 function bounded(text, max = 1200) {
     return text.length <= max ? text : `${text.slice(0, max - 1)}…`;
+}
+/** Most unit lines one batch report shows; the rest is a single remainder line. */
+const MAX_BATCH_UNIT_LINES = 12;
+/** Longest one batch report line, label and refusal reason included. */
+const MAX_BATCH_LINE_CHARS = 200;
+function batchLine(text) {
+    const single = text.replace(/\s+/gu, ' ').trim();
+    return single.length <= MAX_BATCH_LINE_CHARS
+        ? single
+        : `${single.slice(0, MAX_BATCH_LINE_CHARS - 1)}…`;
+}
+/**
+ * The batch form of `start`: every selected unit's start is issued before any
+ * is awaited, so the call's wall clock is the slowest admission instead of the
+ * sum. The per-unit start gates run first, and a refused or failed unit stays
+ * one bounded line instead of failing the call.
+ */
+async function startDueReviews(host, at) {
+    if (host.dueReviewStarts === undefined)
+        fail('this host cannot select the due review units');
+    const due = await host.dueReviewStarts();
+    if (due.length === 0)
+        return 'no due review units';
+    const issued = due.map(async (unit) => {
+        if (unit.live === true)
+            return { outcome: 'live', label: unit.label };
+        const definition = host.definitions.find((entry) => entry.id === unit.definition);
+        if (definition === undefined) {
+            return {
+                outcome: 'refused',
+                label: unit.label,
+                reason: `no definition "${unit.definition}" is installed`,
+            };
+        }
+        if (!definition.settings.allowModelStart) {
+            return {
+                outcome: 'refused',
+                label: unit.label,
+                reason: `definition "${definition.id}" refuses a model start; the user must run /workflows run ${definition.id}`,
+            };
+        }
+        // A batch never asks: a high-risk unit is reported refused and stays for
+        // the per-unit form's direct user yes.
+        if (definition.settings.risk === 'high') {
+            return {
+                outcome: 'refused',
+                label: unit.label,
+                reason: `the high-risk start of "${definition.id}" needs a direct user yes; nothing started`,
+            };
+        }
+        try {
+            const started = await host.startRun(definition, at, unit.selection);
+            return { outcome: started.reused === true ? 'live' : 'started', label: unit.label };
+        }
+        catch (error) {
+            return {
+                outcome: 'refused',
+                label: unit.label,
+                reason: error instanceof Error ? error.message : String(error),
+            };
+        }
+    });
+    const settled = await Promise.allSettled(issued);
+    const outcomes = settled.map((result, index) => result.status === 'fulfilled'
+        ? result.value
+        : {
+            outcome: 'refused',
+            label: due[index]?.label ?? '',
+            reason: result.reason instanceof Error ? result.reason.message : String(result.reason),
+        });
+    const started = outcomes.filter((entry) => entry.outcome === 'started').length;
+    const live = outcomes.filter((entry) => entry.outcome === 'live').length;
+    const lines = [
+        `${String(outcomes.length)} due review unit${outcomes.length === 1 ? '' : 's'}: ${String(started)} started, ${String(outcomes.length - started - live)} refused, ${String(live)} already live`,
+    ];
+    for (const entry of outcomes.slice(0, MAX_BATCH_UNIT_LINES)) {
+        lines.push(batchLine(`- ${entry.outcome === 'refused'
+            ? `${entry.label}: refused (${entry.reason})`
+            : `${entry.label}: ${entry.outcome}`}`));
+    }
+    const hidden = outcomes.length - MAX_BATCH_UNIT_LINES;
+    if (hidden > 0)
+        lines.push(`- and ${String(hidden)} more due review units not shown`);
+    return lines.join('\n');
 }
 async function confirmHighRisk(host, title) {
     if (host.questions === undefined)
@@ -180,6 +281,8 @@ export async function executeWorkflowsTool(value, host) {
             return bounded(lines.length === 0 ? 'no definitions are installed' : lines.join('\n'));
         }
         case 'start': {
+            if (request.all === true)
+                return await startDueReviews(host, at);
             if (request.definitionId === undefined)
                 fail('start needs a definitionId');
             if (!CHANGE_NAME.test(request.definitionId))

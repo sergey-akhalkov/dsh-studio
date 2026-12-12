@@ -289,7 +289,12 @@ import {
   taskOf,
   taskSections,
 } from './tasks.js'
-import { executeWorkflowsTool, type ReviewLiveness, type WorkflowsToolHost } from './tools.js'
+import {
+  type DueReviewStart,
+  executeWorkflowsTool,
+  type ReviewLiveness,
+  type WorkflowsToolHost,
+} from './tools.js'
 import {
   askResultOutcome,
   checkpointRequired,
@@ -12367,6 +12372,52 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
         await recoverIfNeeded(workspace)
         return readAuthenticatedRun(workspace, runId, auth)
       },
+      dueReviewStarts: async () => {
+        const sessionId = String(agent.session.id)
+        // The feed read seeds this session's due rows from its persisted
+        // involvement and reconciles them, exactly as the review panel does.
+        const feed = await liveReviewsIn(workspace, [sessionId])
+        const rows = (dueReviewsByWorkspace.get(workspace) ?? []).filter((row) =>
+          (row.sessions ?? [row.session]).includes(sessionId),
+        )
+        const starts: DueReviewStart[] = []
+        for (const row of rows) {
+          // A settled unit is history; a live or waiting one is selected only to
+          // be reported, never to start a second reviewer.
+          if (uncoveredDueReviews([row], [], feed.settled).length === 0) continue
+          let selector: { readonly task?: string; readonly section?: string } | undefined = {}
+          if (row.unit === 'tasks') {
+            const key = row.unitKey ?? ''
+            selector = key.startsWith('section:')
+              ? { section: `id:${key.slice('section:'.length)}` }
+              : key.startsWith('task:')
+                ? { task: key.slice('task:'.length) }
+                : undefined
+            if (selector === undefined) continue
+          }
+          starts.push({
+            definition: row.definition,
+            label: `${row.change} ${row.definition} ${
+              row.unit === 'tasks' ? (row.label ?? row.unitKey ?? row.unit) : row.unit
+            }`,
+            selection: { change: row.change, ...selector },
+            ...(uncoveredDueReviews([row], feed.live, []).length === 0 ? { live: true } : {}),
+          })
+        }
+        const phaseOf = (definitionId: string): string => {
+          const step = definitions
+            .find((entry) => entry.id === definitionId)
+            ?.steps.find((entry) => entry.executor === 'review')
+          return reviewPhase(step?.review?.scope ?? 'whole', step?.review?.phase)
+        }
+        // Whole-scope units first by phase and change, then task units by change
+        // and label, so the report is deterministic.
+        const keyOf = (unit: DueReviewStart): string =>
+          unit.selection.task === undefined && unit.selection.section === undefined
+            ? `0\u0000${phaseOf(unit.definition)}\u0000${unit.selection.change}`
+            : `1\u0000${unit.selection.change}\u0000${unit.label}`
+        return starts.sort((left, right) => keyOf(left).localeCompare(keyOf(right)))
+      },
       startRun: async (definition, _at, selection) => {
         const sessionId = String(agent.session.id)
         const reviewStep = definition.steps.find((step) => step.executor === 'review')
@@ -12438,6 +12489,9 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
         // live covering run is never advanced through this caller.
         let run: WorkflowRun
         let dispatchNow = false
+        // Whether an existing run already covered the unit: the batch form
+        // reports that unit live instead of started.
+        let reused = false
         const release = await acquireAdmission(workspace)
         try {
           if (reviewStep === undefined) {
@@ -12524,6 +12578,7 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
             })
             if (complete !== undefined) {
               run = complete
+              reused = true
               // A run this host resumed elsewhere (the watcher) but never
               // dispatched is claimed here: the marker covers it, and this start
               // is the dispatch it was waiting for.
@@ -12571,6 +12626,7 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
                 dispatchNow = true
               } else if (started.kind === 'live') {
                 run = started.run
+                reused = true
               } else if (started.kind === 'stopped') {
                 throw new Error('the review start was stopped by the user')
               } else if (started.kind === 'deferred') {
@@ -12595,7 +12651,7 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
         } finally {
           release()
         }
-        if (!dispatchNow) return { run, firstStep: definition.steps[0]?.id ?? 'end' }
+        if (!dispatchNow) return { run, firstStep: definition.steps[0]?.id ?? 'end', reused }
         const admitsReview = reviewStep !== undefined
         try {
           // A model start executes its first step now: a review dispatch admits
@@ -12616,7 +12672,7 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
             undefined,
             cancelled,
           )
-          return { run: current, firstStep: definition.steps[0]?.id ?? 'end' }
+          return { run: current, firstStep: definition.steps[0]?.id ?? 'end', reused }
         } finally {
           if (admitsReview) reviewStarting.delete(run.id)
         }
@@ -12685,6 +12741,11 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
                 type: 'string',
                 enum: ['list', 'start', 'resume', 'status', 'evidence', 'cancel', 'adopt', 'note'],
                 description: 'The bounded action to run.',
+              },
+              all: {
+                type: 'boolean',
+                description:
+                  'The start action only: start every due review unit of this workspace in one call and report each outcome; omit definitionId, change, task, and section.',
               },
               definitionId: { type: 'string', description: 'A stored definition id.' },
               runId: { type: 'string', description: 'A workflow run id.' },

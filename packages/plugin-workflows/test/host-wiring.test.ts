@@ -17240,6 +17240,68 @@ describe('public review start through the workflows tool', { timeout: 120_000 },
     for (const release of stub.releases.splice(0)) release()
     delete process.env.DSH_WORKFLOWS_HOST_KEY
   }, 120_000)
+
+  it('starts every due review unit concurrently in one batch call', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const { dir } = await reviewWorkspace()
+    // An unchecked task keeps the plan incomplete, so only the whole-spec and
+    // the task lane are due; no close has run yet, so the batch's own feed read
+    // seeds both rows from the persisted involvement.
+    await writeFile(
+      join(dir, 'openspec', 'changes', 'auth', 'tasks.md'),
+      '# Tasks\n\n- [x] 1.1 Task\n- [ ] 1.2 Later\n',
+      'utf8',
+    )
+    await mkdir(join(dir, '.dsh', 'workflows', 'involvement'), { recursive: true })
+    await writeFile(
+      join(dir, '.dsh', 'workflows', 'involvement', 'session-1.json'),
+      `${JSON.stringify({ changes: ['auth'], at: 1 })}\n`,
+      'utf8',
+    )
+    const activations: string[] = []
+    let releaseFirst: (() => void) | undefined
+    const firstHeld = new Promise<void>((resolve) => {
+      releaseFirst = resolve
+    })
+    const runtime = {
+      getProvider: (provider: string) => (provider === 'codex-subagent' ? {} : undefined),
+      startActivation: async (spec: { prompt: Array<{ text: string }> }) => {
+        const instruction = spec.prompt.map((block) => block.text).join('\n')
+        activations.push(instruction)
+        // The first activation is held until the second start is issued: a
+        // sequential `for … await` loop never reaches it, only the fan-out does.
+        if (activations.length === 1) await firstHeld
+        else releaseFirst?.()
+        const digest = /- Digest: ([a-f0-9]{64})/u.exec(instruction)?.[1] ?? ''
+        return {
+          childId: `child-${String(activations.length)}`,
+          result: Promise.resolve({
+            output: [
+              {
+                type: 'text',
+                text: `\`\`\`json\n${JSON.stringify({ digest, verdict: 'PASS', findings: [] })}\n\`\`\``,
+              },
+            ],
+            stopReason: 'completed',
+          }),
+          dispose: async () => {},
+        }
+      },
+    }
+    const host = fakeHost(dir, { subagents: runtime })
+    apply(host.ctx as never, {
+      reviewers: { codex: { provider: 'codex-subagent' } },
+      reviewAutostart: false,
+    })
+    const text = await runStart(host, { action: 'start', all: true })
+    // Both starts were issued before the first activation resolved, so both
+    // reviewers exist without a second call.
+    expect(activations).toHaveLength(2)
+    expect(text.split('\n')[0]).toBe('2 due review units: 2 started, 0 refused, 0 already live')
+    expect(text).toContain('auth spec-review spec: started')
+    expect(text).toContain('auth task-review 1.1 Task: started')
+    delete process.env.DSH_WORKFLOWS_HOST_KEY
+  }, 120_000)
 })
 
 describe('agent archive integration review requirement', () => {

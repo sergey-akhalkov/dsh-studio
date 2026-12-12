@@ -8,6 +8,7 @@ import { HostAuth } from '../src/host/host-auth.ts'
 import { registerActiveRunsContext, renderActiveRunsContext } from '../src/host/prompt.ts'
 import { createRun, type WorkflowRun } from '../src/host/runs.ts'
 import {
+  type DueReviewStart,
   executeWorkflowsTool,
   parseWorkflowsToolArgs,
   type WorkflowsToolHost,
@@ -458,6 +459,149 @@ describe('workflows tool', () => {
     await expect(
       executeWorkflowsTool(evidence('file-step', 'file', 'missing.md') as never, target),
     ).rejects.toThrow(/not the host-verified evidence/u)
+  })
+})
+
+describe('batch review start', () => {
+  function settings(allowModelStart = true): Record<string, unknown> {
+    return { allowModelStart, risk: 'low', gateOwnership: 'own', maxBlocks: 3, allowIntent: false }
+  }
+
+  it('parses the batch form and refuses a mixed or non-boolean call', () => {
+    expect(parseWorkflowsToolArgs({ action: 'start', all: true })).toEqual({
+      action: 'start',
+      all: true,
+    })
+    expect(
+      parseWorkflowsToolArgs({ action: 'start', all: false, definitionId: 'x' }),
+    ).toMatchObject({ all: false, definitionId: 'x' })
+    expect(() => parseWorkflowsToolArgs({ action: 'start', all: 'yes' })).toThrow(
+      /all must be a boolean/u,
+    )
+    for (const extra of [
+      { definitionId: 'task-review' },
+      { change: 'auth' },
+      { change: 'auth', task: '1.1 Task' },
+      { change: 'auth', section: '1' },
+    ]) {
+      expect(() => parseWorkflowsToolArgs({ action: 'start', all: true, ...extra })).toThrow(
+        /all: true starts every due review unit; omit definitionId, change, task, and section/u,
+      )
+    }
+    expect(() => parseWorkflowsToolArgs({ action: 'list', all: true })).toThrow(
+      /available only to the start action/u,
+    )
+  })
+
+  it('starts an allowed unit, reports a live and two refused units, and never asks', async () => {
+    const allowed = definition('spec-review', { settings: settings() })
+    const noStart = definition('no-start', { settings: settings(false) })
+    const high = definition('high-risk', { settings: { ...settings(), risk: 'high' } })
+    const calls: Calls = { starts: 0, resumes: 0, cancels: 0 }
+    const asks: string[] = []
+    const due: DueReviewStart[] = [
+      { definition: 'spec-review', label: 'auth spec-review spec', selection: { change: 'auth' } },
+      { definition: 'no-start', label: 'auth no-start spec', selection: { change: 'auth' } },
+      {
+        definition: 'high-risk',
+        label: 'auth high-risk integration',
+        selection: { change: 'auth' },
+      },
+      {
+        definition: 'spec-review',
+        label: 'auth spec-review spec-live',
+        selection: { change: 'auth' },
+        live: true,
+      },
+    ]
+    const target: WorkflowsToolHost = {
+      ...host([allowed, noStart, high], [], calls),
+      questions: {
+        ask: async () => {
+          asks.push('ask')
+          return { answer: 'yes' }
+        },
+      },
+      dueReviewStarts: async () => due,
+    }
+    const text = await executeWorkflowsTool({ action: 'start', all: true }, target)
+    expect(text.split('\n')[0]).toBe('4 due review units: 1 started, 2 refused, 1 already live')
+    expect(text).toContain('- auth spec-review spec: started')
+    expect(text).toContain('- auth no-start spec: refused (')
+    expect(text).toContain('refuses a model start')
+    expect(text).toContain('needs a direct user yes')
+    expect(text).toContain('- auth spec-review spec-live: live')
+    expect(asks).toEqual([])
+    expect(calls.starts).toBe(1)
+  })
+
+  it('reports a coverage reuse as already live and starts nothing for it', async () => {
+    const calls: Calls = { starts: 0, resumes: 0, cancels: 0 }
+    const entry = definition('task-review', { settings: settings() })
+    const target: WorkflowsToolHost = {
+      ...host([entry], [], calls),
+      dueReviewStarts: async () => [
+        {
+          definition: 'task-review',
+          label: 'auth task-review 1.1 Task',
+          selection: { change: 'auth', task: 'task-1' },
+        },
+      ],
+      startRun: async () => ({
+        run: runFor('/workspace'),
+        firstStep: 'requirements',
+        reused: true,
+      }),
+    }
+    const text = await executeWorkflowsTool({ action: 'start', all: true }, target)
+    expect(text.split('\n')[0]).toBe('1 due review unit: 0 started, 0 refused, 1 already live')
+    expect(text).toContain('- auth task-review 1.1 Task: live')
+    expect(calls.starts).toBe(0)
+  })
+
+  it('bounds the report and turns one failed start into its own refusal line', async () => {
+    const calls: Calls = { starts: 0, resumes: 0, cancels: 0 }
+    const entry = definition('task-review', { settings: settings() })
+    const due: DueReviewStart[] = Array.from({ length: 15 }, (_, index) => ({
+      definition: 'task-review',
+      label: `change-${String(index)} task-review 1.${String(index)} Task${index === 9 ? ` ${'x'.repeat(300)}` : ''}`,
+      selection: { change: `change-${String(index)}`, task: `task-${String(index)}` },
+    }))
+    const target: WorkflowsToolHost = {
+      ...host([entry], [], calls),
+      dueReviewStarts: async () => due,
+      startRun: async (_definition, _at, selection) => {
+        calls.starts += 1
+        if (selection?.change === 'change-4') {
+          throw new Error('the reviewer provider is unavailable')
+        }
+        return {
+          run: runFor('/workspace', `run-${String(calls.starts)}`),
+          firstStep: 'requirements',
+        }
+      },
+    }
+    const text = await executeWorkflowsTool({ action: 'start', all: true }, target)
+    const lines = text.split('\n')
+    expect(lines[0]).toBe('15 due review units: 14 started, 1 refused, 0 already live')
+    expect(lines).toHaveLength(1 + 12 + 1)
+    expect(lines.at(-1)).toBe('- and 3 more due review units not shown')
+    for (const line of lines.slice(1)) expect(line.length).toBeLessThanOrEqual(200)
+    expect(text).toContain('refused (the reviewer provider is unavailable)')
+    // An oversized unit line is clipped instead of growing the report.
+    expect(lines.some((line) => line.endsWith('…'))).toBe(true)
+    // One failure never fails the call or stops another unit's start.
+    expect(calls.starts).toBe(15)
+  })
+
+  it('reports no due units without failing the call', async () => {
+    const target: WorkflowsToolHost = {
+      ...host([definition('task-review', { settings: settings() })]),
+      dueReviewStarts: async () => [],
+    }
+    expect(await executeWorkflowsTool({ action: 'start', all: true }, target)).toBe(
+      'no due review units',
+    )
   })
 })
 
