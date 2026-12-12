@@ -469,6 +469,31 @@ describe('openspec archive route', () => {
     expect(execFileMock.mock.calls.length).toBeGreaterThan(gitCalls)
   })
 
+  it('decides from a read started after the POST instead of joining a pending counter read', async () => {
+    const cwd = workspace()
+    const held = deferred<unknown>()
+    // The counters request reads the archive family and stays open while the
+    // CLI result changes from 2/2 to 1/2 on disk.
+    rowsMock
+      .mockReturnValueOnce(held.promise)
+      .mockResolvedValueOnce(rowsOf([{ name: 'add-auth', completedTasks: 1, totalTasks: 2 }]))
+    archiveMock.mockResolvedValue(undefined)
+    const target = harness(new Map([['s1', cwd]]))
+
+    const pendingTotals = getRoute(target, CHANGES_ROUTE, '?session=s1&totals=1')
+    expect(rowsMock).toHaveBeenCalledTimes(1)
+
+    const response = await target.route.fetch(archiveRequest({ session: 's1', name: 'add-auth' }))
+    expect(response.status).toBe(409)
+    expect(String((await bodyOf(response)).error)).toMatch(/not complete \(1\/2/u)
+    expect(archiveMock).not.toHaveBeenCalled()
+    // The decision started its own membership-and-progress read.
+    expect(rowsMock).toHaveBeenCalledTimes(2)
+
+    held.resolve(rowsOf([{ name: 'add-auth', completedTasks: 2, totalTasks: 2 }]))
+    expect((await pendingTotals).status).toBe(200)
+  })
+
   it('does not publish a pre-archive read over the new archived state', async () => {
     const cwd = workspace()
     const held = deferred<unknown>()

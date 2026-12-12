@@ -889,9 +889,7 @@ function registerRoutes(ctx: Context): void {
           }
           // The inventory alone validates the id, so an unreported capability
           // never starts membership, producer or history reads.
-          const inventoryAndRest = async (
-            fresh: boolean,
-          ): Promise<CapabilityReadOptions> => {
+          const inventoryAndRest = async (fresh: boolean): Promise<CapabilityReadOptions> => {
             const inventory = await workspaceCapabilities(reads, workspace, fresh).then(
               (read) => read.value,
             )
@@ -983,14 +981,17 @@ function registerRoutes(ctx: Context): void {
         if ('response' in resolved) return resolved.response
         const workspace = canonicalWorkspace(resolved.workspace)
         // The archive decision needs the CLI's own membership and counts, not the
-        // card facts; a fresh read refuses a stale pre-archive view.
-        let listed: VersionedRead<WorkspaceChangeRows>
+        // card facts, and it must observe the CLI now: a read started before the
+        // click can still finish with the state the user saw, so joining it would
+        // archive on a stale completion. The decision therefore reads directly
+        // and never joins the shared reads.
+        let listed: WorkspaceChangeRows
         try {
-          listed = await workspaceMembership(reads, workspace, true)
+          listed = await readWorkspaceChangeRows(workspace)
         } catch (error) {
           return errorResponse(error, 'The change list could not be read.')
         }
-        const change = listed.value.changes.find((row) => row.name === name)
+        const change = listed.changes.find((row) => row.name === name)
         if (change === undefined) {
           return jsonResponse(409, {
             error: boundedReason(`The change "${name}" is not an active change in this workspace.`),
@@ -1016,7 +1017,7 @@ function registerRoutes(ctx: Context): void {
         // The archive family before the CLI call distinguishes the newly added
         // row from a pre-existing archive with the same base name.
         const archivedBefore: ReadonlySet<string> | undefined = new Set(
-          listed.value.archived.map((row) => row.name),
+          listed.archived.map((row) => row.name),
         )
         try {
           await archiveWorkspaceChange(workspace, name)
