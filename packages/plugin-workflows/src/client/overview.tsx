@@ -18,6 +18,8 @@ import {
   LoadMore,
   type Page,
   type PageStates,
+  type PhaseSpanView,
+  type PhaseStepView,
   pageLoadProps,
   projectedRunId,
   type RunStatsView,
@@ -620,6 +622,103 @@ export function workflowCanvasModel(
   const run =
     selectedRunId === undefined ? runs[0] : runs.find((entry) => entry.id === selectedRunId)
   return { graph, overlay: overlayFor(run, definition), ...(run === undefined ? {} : { run }) }
+}
+
+/** The documented boundary of one phase name; a listener phase keeps its event. */
+export function phaseBoundary(phase: string, t: Translate): string {
+  const known = t(`phases.boundary.${phase}`)
+  if (known !== `phases.boundary.${phase}`) return known
+  const listener = /^listener:(.+):(before|after)$/u.exec(phase)
+  if (listener === null) return t('phases.boundary.unknown')
+  return `${t(`phases.boundary.${listener[2]}`)} (${listener[1]})`
+}
+
+/** A pair's duration in milliseconds; an unpaired mark has none, never zero. */
+export function phaseDuration(span: PhaseSpanView): number | undefined {
+  return span.end === undefined ? undefined : Math.max(0, span.end - span.start)
+}
+
+/** A duration in the surface's own units: milliseconds under one second. */
+export function durationMs(ms: number): string {
+  return ms < 1000 ? `${String(Math.round(ms))} ms` : `${(ms / 1000).toFixed(2)} s`
+}
+
+/**
+ * The newest measured steps and their phase breakdown. Every row is a pair the
+ * host journaled; an unpaired mark stays "Not measured", so a zero duration is
+ * never confused with a missing measurement.
+ */
+export function StepPreparation(props: {
+  readonly steps: readonly PhaseStepView[]
+  readonly t: Translate
+}): ReactNode {
+  const { steps, t } = props
+  return (
+    <section className="dsh-wf-section" data-section="step-phases">
+      <h3 className="dsh-wf-heading">{t('phases.heading')}</h3>
+      <p className="dsh-wf-muted">{t('phases.intro')}</p>
+      {steps.length === 0 ? (
+        <p className="dsh-wf-muted" data-state="empty">
+          {t('phases.empty')}
+        </p>
+      ) : (
+        steps.map((step, index) => (
+          <div
+            className="dsh-wf-group"
+            key={`${String(step.at)}:${String(index)}`}
+            data-step-phases={step.step === undefined ? '' : String(step.step)}
+          >
+            <div className="dsh-wf-event-head">
+              <span className="dsh-wf-subject">
+                {`${t('phases.turn')} ${step.turn === undefined ? '—' : String(step.turn)} · ${t('phases.step')} ${step.step === undefined ? '—' : String(step.step)}`}
+              </span>
+              <span className="dsh-wf-time">{formatTime(step.at, t)}</span>
+              <Tag tone={step.interrupted ? 'warning' : 'quiet'}>
+                {step.interrupted ? t('phases.interrupted') : t('phases.measured')}
+              </Tag>
+            </div>
+            {step.phases.length === 0 ? (
+              <p className="dsh-wf-muted" data-state="unmeasured">
+                {t('phases.legacy')}
+              </p>
+            ) : (
+              <table className="dsh-wf-table">
+                <thead>
+                  <tr>
+                    <th>{t('phases.phase')}</th>
+                    <th>{t('phases.duration')}</th>
+                    <th>{t('phases.boundary')}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {step.phases.map((span, spanIndex) => {
+                    const duration = phaseDuration(span)
+                    return (
+                      <tr
+                        key={`${span.phase}:${String(spanIndex)}`}
+                        data-phase={span.phase}
+                        data-unmeasured={duration === undefined ? 'true' : 'false'}
+                      >
+                        <td>{span.phase}</td>
+                        <td>
+                          {duration === undefined ? (
+                            <span className="dsh-wf-muted">{t('phases.notMeasured')}</span>
+                          ) : (
+                            <span className="dsh-wf-time">{durationMs(duration)}</span>
+                          )}
+                        </td>
+                        <td className="dsh-wf-muted">{phaseBoundary(span.phase, t)}</td>
+                      </tr>
+                    )
+                  })}
+                </tbody>
+              </table>
+            )}
+          </div>
+        ))
+      )}
+    </section>
+  )
 }
 
 /** The workflow page: document facts, read-only canvas and chain, runs, history. */

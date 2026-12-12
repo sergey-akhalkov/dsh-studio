@@ -26,6 +26,7 @@ export interface JournalEvent {
   readonly at: number
   readonly session: string
   readonly turn?: number
+  readonly step?: number
   readonly kind: string
   readonly subject: string
   readonly callId?: string
@@ -34,6 +35,22 @@ export interface JournalEvent {
   readonly bytes: number
   readonly truncated: boolean
   readonly triggers?: readonly TriggerEvaluation[]
+}
+
+/** One paired phase mark; a missing `end` is an unfinished, unmeasured phase. */
+export interface PhaseSpanView {
+  readonly phase: string
+  readonly start: number
+  readonly end?: number
+}
+
+/** One measured step as the phases route serves it. */
+export interface PhaseStepView {
+  readonly turn?: number
+  readonly step?: number
+  readonly at: number
+  readonly interrupted: boolean
+  readonly phases: readonly PhaseSpanView[]
 }
 
 /** The session evaluation counts of one trigger (absent until the host serves them). */
@@ -253,6 +270,7 @@ export const TRIGGERS_PATH = '/api/workflows/triggers'
 export const HEALTH_PATH = '/api/workflows/health'
 export const EVIDENCE_PATH = '/api/workflows/evidence'
 export const DEFINITIONS_PATH = '/api/workflows/definitions'
+export const PHASES_PATH = '/api/workflows/phases'
 
 function pageUrl(
   path: string,
@@ -324,6 +342,11 @@ export function evidenceUrl(session: string, path: string): string {
 
 export function healthUrl(session: string): string {
   return pageUrl(HEALTH_PATH, session)
+}
+
+/** The newest measured pre-step durations of one session. */
+export function phasesUrl(session: string): string {
+  return pageUrl(PHASES_PATH, session)
 }
 
 /** Fetch one JSON response; a failure carries the host's bounded message. */

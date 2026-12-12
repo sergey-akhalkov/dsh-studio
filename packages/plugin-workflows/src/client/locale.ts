@@ -55,6 +55,37 @@ export const EN: Record<string, string> = {
   'events.truncated': 'payload truncated',
   'events.evaluations': 'Trigger evaluations',
   'events.openRun': 'Open run',
+  'phases.heading': 'Step preparation',
+  'phases.intro':
+    'Measured on the host clock from the existing session journal. A phase with no end mark is Not measured; a measured zero stays a measured zero.',
+  'phases.empty': 'No measured step is recorded in this session yet.',
+  'phases.legacy':
+    'This step carries no phase marks: the journal was written before phase timing, or the step was interrupted before it started.',
+  'phases.turn': 'Turn',
+  'phases.step': 'Step',
+  'phases.at': 'Measured',
+  'phases.phase': 'Phase',
+  'phases.duration': 'Duration',
+  'phases.boundary': 'Boundary',
+  'phases.notMeasured': 'Not measured',
+  'phases.interrupted': 'interrupted',
+  'phases.measured': 'measured',
+  'phases.boundary.queue-wait':
+    'the event was observed until its record started, spent behind earlier events of the same session',
+  'phases.boundary.history-seeding':
+    'reading the authenticated run history to restore this session’s trigger identities',
+  'phases.boundary.history-verification':
+    'verifying the authenticated run history for a tool admission, before shared access',
+  'phases.boundary.shared-wait': 'waiting for the workspace’s shared admission access',
+  'phases.boundary.shared-hold':
+    'holding shared admission access: other admissions wait for this interval',
+  'phases.boundary.intent': 'classifying the step’s intent and preparing its runs',
+  'phases.boundary.recorder': 'work inside the recorder, from its entry to its return',
+  'phases.boundary.fingerprint':
+    'the implementation fingerprint taken before the recorder, from entry to return',
+  'phases.boundary.before': 'the listener’s own work before it delegates with next()',
+  'phases.boundary.after': 'the listener’s own work after next() returned, until it exits',
+  'phases.boundary.unknown': 'no documented boundary for this phase name',
   'overview.unknownKind': 'unknown trigger',
   'overview.empty': 'No workflow definition is installed in this workspace yet.',
   'overview.noWorkflows': 'No workflow is bound to this trigger.',

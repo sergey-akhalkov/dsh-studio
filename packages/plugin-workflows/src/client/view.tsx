@@ -4,7 +4,12 @@ import {
 } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { ReactNode, RefObject } from 'react'
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { definitionEvaluationId, WorkflowOverview, WorkflowPage } from './overview.tsx'
+import {
+  definitionEvaluationId,
+  StepPreparation,
+  WorkflowOverview,
+  WorkflowPage,
+} from './overview.tsx'
 import {
   type DefinitionView,
   definitionsUrl,
@@ -18,7 +23,9 @@ import {
   LoadMore,
   type Page,
   type PageStates,
+  type PhaseStepView,
   pageLoadProps,
+  phasesUrl,
   type RunStatsView,
   type RunView,
   requestJson,
@@ -109,6 +116,8 @@ export interface Loaded {
   readonly stats?: RunStatsView
   /** The newest run per definition, fetched independently of the run pages. */
   readonly latestRuns?: Readonly<Record<string, RunView>>
+  /** The newest measured step phase breakdowns of the session. */
+  readonly phases?: readonly PhaseStepView[]
 }
 
 export type Segment = 'workflows' | 'runs'
@@ -237,6 +246,16 @@ export async function readRunStats(session: string): Promise<RunStatsView | unde
     return undefined
   }
   return { definitions: definitions as RunStatsView['definitions'] }
+}
+
+/** The newest measured steps; an older host without the route reads as empty. */
+export async function readPhases(session: string): Promise<readonly PhaseStepView[]> {
+  try {
+    const body = await requestJson<{ steps?: PhaseStepView[] }>(phasesUrl(session))
+    return Array.isArray(body.steps) ? body.steps : []
+  } catch {
+    return []
+  }
 }
 
 /** The newest run per installed definition, independent of the run pages. */
@@ -424,16 +443,19 @@ export function WorkflowsLoaded(props: WorkflowsLoadedProps): ReactNode {
     )
   } else if (segment === 'workflows') {
     body = (
-      <WorkflowOverview
-        definitions={loaded.definitions}
-        triggers={loaded.triggers}
-        {...(loaded.stats === undefined ? {} : { stats: loaded.stats })}
-        {...(props.latestRuns === undefined ? {} : { latestRuns: props.latestRuns })}
-        runs={loaded.runs.items}
-        t={t}
-        {...(props.now === undefined ? {} : { now: props.now })}
-        onOpen={props.onOpenWorkflow ?? empty}
-      />
+      <>
+        <StepPreparation steps={loaded.phases ?? []} t={t} />
+        <WorkflowOverview
+          definitions={loaded.definitions}
+          triggers={loaded.triggers}
+          {...(loaded.stats === undefined ? {} : { stats: loaded.stats })}
+          {...(props.latestRuns === undefined ? {} : { latestRuns: props.latestRuns })}
+          runs={loaded.runs.items}
+          t={t}
+          {...(props.now === undefined ? {} : { now: props.now })}
+          onOpen={props.onOpenWorkflow ?? empty}
+        />
+      </>
     )
   } else {
     body = (
@@ -680,8 +702,9 @@ export function WorkflowsView(props: {
       readDefinitions(sessionId),
       readTriggers(sessionId),
       readRunStats(sessionId),
+      readPhases(sessionId),
     ]).then(
-      async ([health, runs, definitions, triggers, stats]) => {
+      async ([health, runs, definitions, triggers, stats, phases]) => {
         if (isStaleGeneration(generation, loadId.current)) return
         const latestResult = await readLatestRuns(
           sessionId,
@@ -707,6 +730,7 @@ export function WorkflowsView(props: {
             definitions,
             triggers,
             latestRuns,
+            phases,
             ...(stats === undefined ? {} : { stats }),
           },
           ...(latestResult.failed.length === 0
