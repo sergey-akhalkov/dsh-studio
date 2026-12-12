@@ -53,6 +53,13 @@ export class WorkspaceReads {
                 state.retained.set(name, { version, value });
                 trimRetained(state);
             }
+            // A write advanced the version while this read ran, so the value
+            // describes a state no caller may paint any more. Re-read what is
+            // current (joining its read or retained value) instead of handing an
+            // obsolete value back to a caller.
+            if (this.states.get(workspace) === state && state.version !== version) {
+                return this.read(workspace, name, run);
+            }
             return { version, value };
         }, (error) => {
             if (state.running.get(name)?.token === token)
