@@ -1460,3 +1460,23 @@ adapter acceptance passed both turns on `0.177.3`, and a real review settled a `
 second round on the documented live-partial-overlap refusal (a timing path in the harness, not an
 assertion), no change folder records this release, and the owner has not installed 6.0.1 into a
 profile yet.
+
+The `remove-in-app-notification-channel` change (lane `lane/remove-in-app-notification-channel`,
+merged at `758b246c6`, docs at `18be6a5d4`) removes the in-app channel entirely:
+`src/client/notice.tsx`, `src/client/notices.ts` and `test/notices.test.ts` are deleted, and with them
+the `shell.overlay` registration, the notice store, the expiry timers, the Escape handling,
+`ChannelPlan.notice`, and the `notice.*`/`interactionLabel` keys; the localized "Session" fallback
+stays under an OS key. An eligible event now posts to the OS whenever the owner is outside the
+affected conversation, including while another chat or Settings has focus, and finished sound
+follows the notifier's actual posting result. The reported symptom traced to a missing `layout`
+injection: `panelShowsConversation()` compared `undefined === null` and returned false, so a focused
+window showing chat A was routed to the in-app card; `sessions`, `uiSession` and `layout` are now
+required injections and an absent panel source reads as the conversation, covered by a
+`withLayout: false` test. Delivery keeps the settings row id `dsh-studio-notifications`, its three
+enabled defaults, the `dsh-setup-notifications` key, the page-title counter, root-session filtering
+and privacy. 12 of 17 tasks are checked: `pnpm dogfood` stops on the unrelated live-profile row
+`dsh-setup-goal-continuity` (the documented pre-rebrand id the installer never rewrites), so 4.1
+stays open, while 4.2/4.3 need the owner's native-Windows-toast check and 5.1/5.2 are the integration
+gate. Narrow evidence: 92 tests across the package's 8 files after a rebuild, `pnpm typecheck` clean,
+`gen:check` 889 files across 29 plugins, and Biome clean. The three task reviews started on the
+integrated tree; `docs/plugins.md` now documents three channels and the exact viewing rule.
