@@ -3,12 +3,17 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-const { listMock, archiveMock, rowsMock, capabilitiesMock } = vi.hoisted(() => ({
-  listMock: vi.fn(),
-  archiveMock: vi.fn(),
-  rowsMock: vi.fn(),
-  capabilitiesMock: vi.fn(),
-}))
+const { listMock, archiveMock, rowsMock, activeRowsMock, capabilitiesMock, execFileMock } =
+  vi.hoisted(() => ({
+    listMock: vi.fn(),
+    archiveMock: vi.fn(),
+    rowsMock: vi.fn(),
+    activeRowsMock: vi.fn(),
+    capabilitiesMock: vi.fn(),
+    execFileMock: vi.fn(),
+  }))
+
+vi.mock('node:child_process', () => ({ spawn: vi.fn(), execFile: execFileMock }))
 
 // The route's host-side effects are replaced: the CLI runner and every read are
 // faked, so no process and no real OpenSpec root are needed.
@@ -19,6 +24,7 @@ vi.mock('../src/host/change-list.ts', async (importOriginal) => {
     listWorkspaceChanges: listMock,
     archiveWorkspaceChange: archiveMock,
     readWorkspaceChangeRows: rowsMock,
+    readActiveWorkspaceRows: activeRowsMock,
     listWorkspaceCapabilities: capabilitiesMock,
   }
 })
@@ -28,6 +34,7 @@ import {
   CHANGES_ROUTE,
   canonicalWorkspace,
   registerChangeRoute,
+  SPECS_ROUTE,
 } from '../src/host/index.ts'
 
 interface FetchRoute {
@@ -192,6 +199,19 @@ function archiveRequest(body: unknown): Request {
   })
 }
 
+interface Deferred<T> {
+  readonly promise: Promise<T>
+  resolve(value: T): void
+}
+
+function deferred<T>(): Deferred<T> {
+  let resolve: (value: T) => void = () => {}
+  const promise = new Promise<T>((done) => {
+    resolve = done
+  })
+  return { promise, resolve }
+}
+
 function bodyOf(response: Response): Promise<Record<string, unknown>> {
   return response.json() as Promise<Record<string, unknown>>
 }
@@ -200,8 +220,16 @@ afterEach(() => {
   listMock.mockReset()
   archiveMock.mockReset()
   rowsMock.mockReset()
+  activeRowsMock.mockReset()
   capabilitiesMock.mockReset()
+  execFileMock.mockReset()
   capabilitiesMock.mockResolvedValue([])
+  activeRowsMock.mockResolvedValue([])
+  execFileMock.mockImplementation(
+    (_file: string, _args: string[], _options: unknown, callback: (error: Error) => void) => {
+      callback(new Error('not a git repository'))
+    },
+  )
   for (const directory of temporary.splice(0)) rmSync(directory, { recursive: true, force: true })
 })
 
@@ -299,11 +327,16 @@ describe('openspec archive route', () => {
     rowsMock
       .mockResolvedValueOnce(rowsOf([{ name: 'add-auth', completedTasks: 2, totalTasks: 2 }]))
       .mockRejectedValueOnce(new Error('the confirmation list failed'))
+      .mockResolvedValue(rowsOf([], []))
     archiveMock.mockResolvedValue(undefined)
     const target = harness(new Map([['s1', cwd]]))
     const response = await target.route.fetch(archiveRequest({ session: 's1', name: 'add-auth' }))
     expect(response.status).toBe(200)
     expect(await bodyOf(response)).toEqual({ ok: true })
+    // The success still invalidated the workspace reads.
+    const after = await getRoute(target, CHANGES_ROUTE, '?session=s1&active=1')
+    expect(after.status).toBe(200)
+    expect(activeRowsMock).toHaveBeenCalledTimes(1)
   })
 
   it('refuses an incomplete change without calling the gate or the CLI', async () => {
@@ -344,6 +377,133 @@ describe('openspec archive route', () => {
     expect(response.status).toBe(200)
     expect(await bodyOf(response)).toEqual({ ok: true, name: '2026-11-11-add-auth' })
     expect(archiveMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('refuses a stale active row without running the gate or the archive', async () => {
+    const cwd = workspace()
+    rowsMock.mockResolvedValueOnce(rowsOf([]))
+    const gate: Gate = { authorizeAndCheck: async () => ({ ok: true }) }
+    const target = harness(new Map([['s1', cwd]]), gate)
+    const response = await target.route.fetch(archiveRequest({ session: 's1', name: 'add-auth' }))
+    expect(response.status).toBe(409)
+    expect(String((await bodyOf(response)).error)).toMatch(/not an active change/u)
+    expect(target.gateCalls).toEqual([])
+    expect(archiveMock).not.toHaveBeenCalled()
+  })
+
+  it('rechecks completion at execution time even when the displayed row was complete', async () => {
+    const cwd = workspace()
+    activeRowsMock.mockResolvedValueOnce([
+      {
+        name: 'add-auth',
+        completedTasks: 2,
+        totalTasks: 2,
+        status: 'complete',
+        modified: null,
+        archived: false,
+      },
+    ])
+    rowsMock.mockResolvedValueOnce(rowsOf([{ name: 'add-auth', completedTasks: 1, totalTasks: 2 }]))
+    const target = harness(new Map([['s1', cwd]]))
+    const warm = await getRoute(target, CHANGES_ROUTE, '?session=s1&active=1')
+    expect(warm.status).toBe(200)
+    const warmBody = (await warm.json()) as { changes: Array<{ status: string }> }
+    expect(warmBody.changes[0]?.status).toBe('complete')
+
+    const response = await target.route.fetch(archiveRequest({ session: 's1', name: 'add-auth' }))
+    expect(response.status).toBe(409)
+    expect(String((await bodyOf(response)).error)).toMatch(/not complete/u)
+    expect(archiveMock).not.toHaveBeenCalled()
+  })
+
+  it('invalidates Changes, Archive and Specs reads for every session after success', async () => {
+    const cwd = workspace()
+    const activeRow = {
+      name: 'add-auth',
+      completedTasks: 2,
+      totalTasks: 2,
+      status: 'complete',
+      modified: null,
+      archived: false,
+    }
+    activeRowsMock.mockResolvedValueOnce([activeRow]).mockResolvedValue([])
+    rowsMock
+      .mockResolvedValueOnce(rowsOf([{ name: 'add-auth', completedTasks: 2, totalTasks: 2 }]))
+      .mockResolvedValueOnce(rowsOf([{ name: 'add-auth', completedTasks: 2, totalTasks: 2 }]))
+      .mockResolvedValue(
+        rowsOf([], [{ name: '2026-11-11-add-auth', completedTasks: 2, totalTasks: 2 }]),
+      )
+    archiveMock.mockResolvedValue(undefined)
+    const target = harness(
+      new Map([
+        ['s1', cwd],
+        ['s2', cwd],
+      ]),
+    )
+
+    expect((await getRoute(target, CHANGES_ROUTE, '?session=s1&active=1')).status).toBe(200)
+    expect((await getRoute(target, SPECS_ROUTE, '?session=s1')).status).toBe(200)
+    expect(activeRowsMock).toHaveBeenCalledTimes(1)
+    expect(capabilitiesMock).toHaveBeenCalledTimes(1)
+    const gitCalls = execFileMock.mock.calls.length
+
+    const archived = await target.route.fetch(archiveRequest({ session: 's1', name: 'add-auth' }))
+    expect(archived.status).toBe(200)
+    expect(await bodyOf(archived)).toEqual({ ok: true, name: '2026-11-11-add-auth' })
+
+    // Changes re-reads the active family; the empty preview reuses the archived rows.
+    const changes = await getRoute(target, CHANGES_ROUTE, '?session=s1&active=1')
+    expect(changes.status).toBe(200)
+    expect((await changes.json()) as { changes: unknown[] }).toMatchObject({ changes: [] })
+    expect(activeRowsMock).toHaveBeenCalledTimes(2)
+
+    // A second session of the same workspace shares the new version.
+    const shared = await getRoute(target, CHANGES_ROUTE, '?session=s2&active=1')
+    expect(shared.status).toBe(200)
+    expect(activeRowsMock).toHaveBeenCalledTimes(2)
+
+    // Specs re-reads its inventory; the archive cards re-read file facts and Git.
+    expect((await getRoute(target, SPECS_ROUTE, '?session=s2')).status).toBe(200)
+    expect(capabilitiesMock).toHaveBeenCalledTimes(2)
+    expect((await getRoute(target, CHANGES_ROUTE, '?session=s2&archive=1')).status).toBe(200)
+    expect(execFileMock.mock.calls.length).toBeGreaterThan(gitCalls)
+  })
+
+  it('does not publish a pre-archive read over the new archived state', async () => {
+    const cwd = workspace()
+    const held = deferred<unknown>()
+    activeRowsMock.mockReturnValueOnce(held.promise).mockResolvedValue([])
+    rowsMock
+      .mockResolvedValueOnce(rowsOf([{ name: 'add-auth', completedTasks: 2, totalTasks: 2 }]))
+      .mockResolvedValue(
+        rowsOf([], [{ name: '2026-11-11-add-auth', completedTasks: 2, totalTasks: 2 }]),
+      )
+    archiveMock.mockResolvedValue(undefined)
+    const target = harness(new Map([['s1', cwd]]))
+
+    const pending = getRoute(target, CHANGES_ROUTE, '?session=s1&active=1')
+    const archived = await target.route.fetch(archiveRequest({ session: 's1', name: 'add-auth' }))
+    expect(archived.status).toBe(200)
+    held.resolve([
+      {
+        name: 'add-auth',
+        completedTasks: 2,
+        totalTasks: 2,
+        status: 'complete',
+        modified: null,
+        archived: false,
+      },
+    ])
+    const stale = await pending
+    expect(stale.status).toBe(200)
+    // The obsolete response reached only its caller; it was not stored as current.
+    expect((await stale.json()) as { changes: Array<{ name: string }> }).toMatchObject({
+      changes: [{ name: 'add-auth' }],
+    })
+    const fresh = await getRoute(target, CHANGES_ROUTE, '?session=s1&active=1')
+    expect(fresh.status).toBe(200)
+    expect((await fresh.json()) as { changes: unknown[] }).toMatchObject({ changes: [] })
+    expect(activeRowsMock).toHaveBeenCalledTimes(2)
   })
 
   it('refuses a session that is not live in this host', async () => {

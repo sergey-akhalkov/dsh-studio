@@ -188,7 +188,7 @@ describe('openspec apply picker', () => {
     const rows = await contribution().ui.options({ sessionId: 's1' })
     expect(rows).toEqual([{ id: 'add-auth', label: 'add-auth', detail: '3/14' }])
     expect(fetchMock).toHaveBeenCalledWith(
-      `${CHANGES_PATH}?session=s1`,
+      `${CHANGES_PATH}?session=s1&active=1`,
       expect.objectContaining({ credentials: 'same-origin' }),
     )
   })

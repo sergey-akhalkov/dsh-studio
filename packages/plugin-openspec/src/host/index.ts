@@ -7,19 +7,32 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { SkillCandidate, SkillProvider } from '@deepseek-ai/dsh-skill'
 import type { PromptSection } from '@deepseek-ai/dsh-system-prompt'
 import {
+  type CapabilityReadOptions,
+  limitConcurrency,
   listWorkspaceCapabilityRows,
+  readCapabilityOverview,
   readWorkspaceCapability,
+  readWorkspaceCapabilityExtra,
+  readWorkspaceCapabilityHeader,
   readWorkspaceChange,
+  readWorkspaceChangeExtra,
+  readWorkspaceChangeHeader,
   UnreportedItemError,
 } from './change-detail.js'
 import {
+  type ArchiveProducer,
   archiveWorkspaceChange,
   type CapabilitySummary,
+  enrichActiveChanges,
+  enrichArchivedChanges,
   listWorkspaceCapabilities,
   listWorkspaceChanges,
   NO_LOCAL_ROOT_MESSAGE,
+  readActiveWorkspaceRows,
   readWorkspaceChangeRows,
+  scanArchiveProducers,
   type WorkspaceChangeList,
+  type WorkspaceChangeRow,
 } from './change-list.js'
 import { registerWorkflowsContribution } from './workflows.js'
 import { type VersionedRead, type WorkspaceChangeRows, WorkspaceReads } from './workspace-reads.js'
@@ -497,6 +510,29 @@ function workspaceCapabilities(
   })
 }
 
+/** The current-version active-only CLI rows of one workspace. */
+function workspaceActiveRows(
+  reads: WorkspaceReads,
+  workspace: string,
+  fresh = false,
+): Promise<VersionedRead<WorkspaceChangeRow[]>> {
+  return reads.read(workspace, 'activeRows', () => readActiveWorkspaceRows(workspace), { fresh })
+}
+
+/** The archive producer index, deferred until a Specs or history read needs it. */
+function workspaceProducers(
+  reads: WorkspaceReads,
+  workspace: string,
+  fresh = false,
+): Promise<VersionedRead<ReadonlyMap<string, ArchiveProducer[]>>> {
+  return reads.read(
+    workspace,
+    'producers',
+    () => Promise.resolve().then(() => scanArchiveProducers(workspace)),
+    { fresh },
+  )
+}
+
 /**
  * One shared route read. The request's `fresh=1` forces verification even when
  * a current value is retained, and a request that displays the workspace's
@@ -540,6 +576,15 @@ function registerRoutes(ctx: Context): void {
   const services = changeRouteServices(ctx)
   if (services === undefined) return
   const reads = new WorkspaceReads()
+  // One overview fallback at a time per capability; the bounded wrapper keeps an
+  // inventory with many purpose-less specs from spawning one CLI per row at once.
+  const overviewLimit = limitConcurrency(4)
+  const overviewOf = (workspace: string, id: string, fresh: boolean): Promise<string> =>
+    overviewLimit(() =>
+      reads
+        .read(workspace, `overview:${id}`, () => readCapabilityOverview(workspace, id), { fresh })
+        .then((read) => read.value),
+    )
   const routes: readonly FetchRoute[] = [
     {
       path: CHANGES_ROUTE,
@@ -549,18 +594,107 @@ function registerRoutes(ctx: Context): void {
         const resolved = readWorkspaceOf(services, request)
         if ('response' in resolved) return resolved.response
         const workspace = resolved.workspace
+        const params = new URL(request.url).searchParams
+        const mode =
+          params.get('active') === '1'
+            ? 'active'
+            : params.get('totals') === '1'
+              ? 'totals'
+              : params.get('archive') === '1'
+                ? 'archive'
+                : 'full'
         try {
-          const result = await routeRead(reads, workspace, request, 'changes', async (fresh) => {
-            const rows = workspaceMembership(reads, workspace, fresh).then((read) => read.value)
-            const capabilities = workspaceCapabilities(reads, workspace, fresh).then(
-              (read) => read.value,
-            )
-            return withReviewFacts(
-              await listWorkspaceChanges(workspace, { rows, capabilities }),
-              workspace,
-              reviewStatusOf(ctx),
-            )
-          })
+          if (mode === 'full') {
+            const result = await routeRead(reads, workspace, request, 'changes', async (fresh) => {
+              const rows = workspaceMembership(reads, workspace, fresh).then((read) => read.value)
+              const capabilities = workspaceCapabilities(reads, workspace, fresh).then(
+                (read) => read.value,
+              )
+              return withReviewFacts(
+                await listWorkspaceChanges(workspace, { rows, capabilities }),
+                workspace,
+                reviewStatusOf(ctx),
+              )
+            })
+            return jsonResponse(200, {
+              ...result.value,
+              ...readResponse(workspace, result.version),
+            })
+          }
+          const result = await routeRead(
+            reads,
+            workspace,
+            request,
+            `changes:${mode}`,
+            async (fresh): Promise<WorkspaceChangeList | Record<string, unknown>> => {
+              if (mode === 'totals') {
+                const [rows, capabilities] = await Promise.all([
+                  workspaceMembership(reads, workspace, fresh),
+                  workspaceCapabilities(reads, workspace, fresh),
+                ])
+                return {
+                  counts: {
+                    active: rows.value.changes.length,
+                    archived: rows.value.archived.length,
+                    capabilities: capabilities.value.length,
+                  },
+                  pending: [],
+                }
+              }
+              if (mode === 'archive') {
+                const [rows, capabilities] = await Promise.all([
+                  workspaceMembership(reads, workspace, fresh),
+                  workspaceCapabilities(reads, workspace, fresh),
+                ])
+                return {
+                  changes: [],
+                  archived: await enrichArchivedChanges(workspace, rows.value.archived),
+                  counts: {
+                    active: rows.value.changes.length,
+                    archived: rows.value.archived.length,
+                    capabilities: capabilities.value.length,
+                  },
+                  pending: [],
+                }
+              }
+              // Active paint: one active CLI list and active-row file facts. A
+              // known total is used as is; an unknown one is reported as pending
+              // and loaded by the totals read after paint.
+              const active = await workspaceActiveRows(reads, workspace, fresh)
+              const changes = await enrichActiveChanges(workspace, active.value)
+              const archivedKnown = reads.retained<WorkspaceChangeRows>(workspace, 'rows')
+              const capabilitiesKnown = reads.retained<CapabilitySummary[]>(
+                workspace,
+                'capabilities',
+              )
+              let archived: WorkspaceChangeList['archived'] = []
+              let archivedCount = archivedKnown?.value.archived.length
+              if (changes.length === 0) {
+                // The empty view previews the newest archived cards; their rows
+                // also supply the count without enriching the rest.
+                const all = await workspaceMembership(reads, workspace, fresh)
+                archivedCount = all.value.archived.length
+                archived = await enrichArchivedChanges(workspace, all.value.archived, 3)
+              }
+              const pending: ('archive' | 'specs')[] = []
+              if (archivedCount === undefined) pending.push('archive')
+              if (capabilitiesKnown === undefined) pending.push('specs')
+              return withReviewFacts(
+                {
+                  changes,
+                  archived,
+                  counts: {
+                    active: changes.length,
+                    archived: archivedCount ?? 0,
+                    capabilities: capabilitiesKnown?.value.length ?? 0,
+                  },
+                  pending,
+                },
+                workspace,
+                reviewStatusOf(ctx),
+              )
+            },
+          )
           return jsonResponse(200, {
             ...result.value,
             ...readResponse(workspace, result.version),
@@ -584,12 +718,54 @@ function registerRoutes(ctx: Context): void {
           return jsonResponse(400, { error: 'A change name is required.' })
         }
         const archived = params.get('archived') === '1'
+        const family = archived ? 'archived' : 'active'
         try {
+          if (params.get('fast') === '1') {
+            const result = await routeRead(
+              reads,
+              workspace,
+              request,
+              `change-header:${family}:${name}`,
+              async (fresh) => {
+                const rows = await workspaceMembership(reads, workspace, fresh)
+                return {
+                  change: await readWorkspaceChangeHeader(workspace, name, archived, {
+                    rows: rows.value,
+                  }),
+                  pending: archived ? ['tasks', 'commit'] : ['deltas', 'tasks', 'commit'],
+                }
+              },
+            )
+            return jsonResponse(200, {
+              ...result.value,
+              ...readResponse(workspace, result.version),
+            })
+          }
+          if (params.get('rest') === '1') {
+            const result = await routeRead(
+              reads,
+              workspace,
+              request,
+              `change-extra:${family}:${name}`,
+              async (fresh) => {
+                const rows = await workspaceMembership(reads, workspace, fresh)
+                return {
+                  extra: await readWorkspaceChangeExtra(workspace, name, archived, {
+                    rows: rows.value,
+                  }),
+                }
+              },
+            )
+            return jsonResponse(200, {
+              ...result.value,
+              ...readResponse(workspace, result.version),
+            })
+          }
           const result = await routeRead(
             reads,
             workspace,
             request,
-            `change:${archived ? 'archived' : 'active'}:${name}`,
+            `change:${family}:${name}`,
             async (fresh) => {
               const rows = await workspaceMembership(reads, workspace, fresh)
               return {
@@ -620,16 +796,79 @@ function registerRoutes(ctx: Context): void {
           return jsonResponse(400, { error: 'A capability id is required.' })
         }
         try {
-          const result = await routeRead(
-            reads,
-            workspace,
-            request,
-            id === null ? 'specs' : `spec:${id}`,
-            async (): Promise<Record<string, unknown>> =>
-              id === null
-                ? { capabilities: await listWorkspaceCapabilityRows(workspace) }
-                : { capability: await readWorkspaceCapability(workspace, id) },
-          )
+          if (id === null) {
+            const result = await routeRead(
+              reads,
+              workspace,
+              request,
+              'specs',
+              async (fresh): Promise<Record<string, unknown>> => {
+                const [capabilities, rows, producers] = await Promise.all([
+                  workspaceCapabilities(reads, workspace, fresh).then((read) => read.value),
+                  workspaceMembership(reads, workspace, fresh).then((read) => read.value),
+                  workspaceProducers(reads, workspace, fresh).then((read) => read.value),
+                ])
+                return {
+                  capabilities: await listWorkspaceCapabilityRows(workspace, {
+                    inventory: capabilities,
+                    rows,
+                    producers,
+                    overview: (capabilityId) => overviewOf(workspace, capabilityId, fresh),
+                  }),
+                }
+              },
+            )
+            return jsonResponse(200, {
+              ...result.value,
+              ...readResponse(workspace, result.version),
+            })
+          }
+          const capabilityReads = async (): Promise<CapabilityReadOptions> => {
+            const [inventory, rows, producers] = await Promise.all([
+              workspaceCapabilities(reads, workspace).then((read) => read.value),
+              workspaceMembership(reads, workspace).then((read) => read.value),
+              workspaceProducers(reads, workspace).then((read) => read.value),
+            ])
+            return { inventory, rows, producers }
+          }
+          if (params.get('fast') === '1') {
+            const result = await routeRead(
+              reads,
+              workspace,
+              request,
+              `spec-header:${id}`,
+              async (fresh) => ({
+                capability: await readWorkspaceCapabilityHeader(workspace, id, {
+                  inventory: await workspaceCapabilities(reads, workspace, fresh).then(
+                    (read) => read.value,
+                  ),
+                }),
+                pending: ['purpose', 'requirements', 'history', 'commit'],
+              }),
+            )
+            return jsonResponse(200, {
+              ...result.value,
+              ...readResponse(workspace, result.version),
+            })
+          }
+          if (params.get('rest') === '1') {
+            const result = await routeRead(
+              reads,
+              workspace,
+              request,
+              `spec-extra:${id}`,
+              async () => ({
+                extra: await readWorkspaceCapabilityExtra(workspace, id, await capabilityReads()),
+              }),
+            )
+            return jsonResponse(200, {
+              ...result.value,
+              ...readResponse(workspace, result.version),
+            })
+          }
+          const result = await routeRead(reads, workspace, request, `spec:${id}`, async () => ({
+            capability: await readWorkspaceCapability(workspace, id, await capabilityReads()),
+          }))
           return jsonResponse(200, {
             ...result.value,
             ...readResponse(workspace, result.version),

@@ -1129,7 +1129,7 @@ describe('OpenSpec panel data layer', () => {
     expect(decoded.counts).toEqual({ active: 1, archived: 0, capabilities: 0 })
     expect(decoded.changes[0]?.deltaCapabilities).toBeUndefined()
     expect(fetchMock).toHaveBeenCalledWith(
-      `${CHANGES_PATH}?session=s1`,
+      `${CHANGES_PATH}?session=s1&active=1`,
       expect.objectContaining({ credentials: 'same-origin' }),
     )
   })
@@ -2562,6 +2562,8 @@ describe('OpenSpec root view', () => {
     expect(opened).toEqual([changeAddress('add-auth')])
     ;(segmented(view()).props.onChange as (value: string) => void)('archive')
     body.render()
+    await settle()
+    body.render()
     click(cardButtons(view())[0])
     expect(opened).toEqual([changeAddress('add-auth'), archivedChangeAddress(ARCHIVED_ROW.name)])
     expect(openSpecTarget(opened[1] as string)).toEqual({
@@ -2738,42 +2740,340 @@ describe('OpenSpec panel snapshot paint', () => {
     }
   }
 
-  it('paints the last successful read before the new read lands and replaces it after', async () => {
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(async () => response({ change: FULL })),
-    )
-    await requestChange('s1', 'add-auth')
-    const pending = deferred<Response>()
+  it('paints only after the Host response and replaces it after a refresh', async () => {
+    const first = deferred<Response>()
+    const second = deferred<Response>()
     let calls = 0
     const fetchMock = vi.fn((_url: string) => {
       calls += 1
-      return calls === 1 ? pending.promise : Promise.resolve(response({ change: LATER }))
+      return calls === 1 ? first.promise : second.promise
     })
     vi.stubGlobal('fetch', fetchMock)
     const tab = fakeTab(changeAddress('add-auth'))
     const body = mount(ChangeBody as never, changeProps({ tab: tab.tab }) as never)
     body.render()
 
-    // The seed paints the previous rows with the refreshing flag while the read runs.
-    const painted = viewProps(body.tree, ChangeView)
-    expect(painted.refreshing).toBe(true)
-    expect((painted.change as ChangeDetail).completedTasks).toBe(4)
+    // Nothing is painted from page memory before the Host confirms the view.
+    expect(textOf(body.tree)).toContain('Loading…')
+    expect(nodes(body.tree).some((node) => node.type === ChangeView)).toBe(false)
     expect(fetchMock).toHaveBeenCalledTimes(1)
 
-    pending.resolve(response({ change: COMPLETE }))
+    first.resolve(response({ change: FULL }))
+    await settle()
+    body.render()
+    const painted = viewProps(body.tree, ChangeView)
+    expect(painted.refreshing).toBe(false)
+    expect((painted.change as ChangeDetail).completedTasks).toBe(4)
+
+    // The native refresh checks the source again and replaces the shown row.
+    tab.commands[0]?.refresh?.()
+    expect(String(fetchMock.mock.calls.at(-1)?.[0])).toContain('fresh=1')
+    second.resolve(response({ change: COMPLETE }))
     await settle()
     body.render()
     const replaced = viewProps(body.tree, ChangeView)
     expect(replaced.refreshing).toBe(false)
     expect((replaced.change as ChangeDetail).completedTasks).toBe(12)
+    body.destroy()
+  })
 
-    // The native refresh bypasses the Host snapshot and replaces the shown row.
-    tab.commands[0]?.refresh?.()
-    expect(String(fetchMock.mock.calls.at(-1)?.[0])).toContain('fresh=1')
+  it('never paints a foreign workspace and repaints after page memory is reset', async () => {
+    const s1Row = row('add-auth', 'in-progress', 4, 12, EMPTY_PRESENCE, { summary: 'Active.' })
+    const s2Row = row('other-change', 'in-progress', 2, 3, EMPTY_PRESENCE, { summary: 'Other.' })
+    const listBody = (changes: ChangeRow[], workspace: string): unknown => ({
+      changes,
+      archived: [],
+      counts: { active: 1, archived: 0, capabilities: 0 },
+      workspace,
+      version: 0,
+    })
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) =>
+        String(url).includes('session=s2')
+          ? response(listBody([s2Row], 'w2'))
+          : response(listBody([s1Row], 'w1')),
+      ),
+    )
+    const rootText = (body: Mounted<never>): string =>
+      textOf(RootView(viewProps(body.tree, RootView) as never))
+    const first = mount(RootBody as never, rootBodyProps() as never)
+    first.render()
+    await settle()
+    first.render()
+    expect(rootText(first)).toContain('add-auth')
+
+    // A page-memory reset leaves nothing to paint; the warm Host response supplies rows.
+    clearReads()
+    const second = mount(RootBody as never, rootBodyProps({ sessionId: 's2' }) as never)
+    second.render()
+    expect(rootText(second)).toContain('Loading…')
+    expect(rootText(second)).not.toContain('add-auth')
+    await settle()
+    second.render()
+    expect(rootText(second)).toContain('other-change')
+    expect(rootText(second)).not.toContain('add-auth')
+    first.destroy()
+    second.destroy()
+  })
+
+  it('replaces the painted rows when the session root changes during a pending read', async () => {
+    const first = deferred<Response>()
+    const second = deferred<Response>()
+    let calls = 0
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(() => {
+        calls += 1
+        return calls === 1 ? first.promise : second.promise
+      }),
+    )
+    const tab = fakeTab(ROOT_ADDRESS)
+    const body = mount(RootBody as never, rootBodyProps({ tab: tab.tab }) as never)
+    const rootText = (): string => textOf(RootView(viewProps(body.tree, RootView) as never))
+    body.render()
+    first.resolve(
+      response({
+        changes: [row('add-auth', 'in-progress', 1, 2, EMPTY_PRESENCE, { summary: 'Old root.' })],
+        archived: [],
+        counts: { active: 1, archived: 0, capabilities: 0 },
+        workspace: 'w1',
+        version: 0,
+      }),
+    )
     await settle()
     body.render()
-    expect((viewProps(body.tree, ChangeView).change as ChangeDetail).completedTasks).toBe(5)
+    expect(rootText()).toContain('add-auth')
+
+    // Root switch: the confirmation arrives while the read is pending.
+    tab.commands[0]?.refresh?.()
+    second.resolve(
+      response({
+        changes: [row('moved-root', 'in-progress', 1, 2, EMPTY_PRESENCE, { summary: 'New root.' })],
+        archived: [],
+        counts: { active: 1, archived: 0, capabilities: 0 },
+        workspace: 'w2',
+        version: 0,
+      }),
+    )
+    await settle()
+    body.render()
+    expect(rootText()).toContain('moved-root')
+    expect(rootText()).not.toContain('add-auth')
+    body.destroy()
+  })
+
+  it('clears the body as soon as the session loses access', () => {
+    const state = { openState: 'open' as 'open' | 'loading' }
+    const mounted = mount(
+      OpenSpecTab as never,
+      {
+        useTabInfo: () => ({ tab: fakeTab(ROOT_ADDRESS).tab }),
+        sessionId: 's1',
+        t,
+        handoff: { draft: () => {}, open: () => {} },
+        useSession: (select: (snapshot: { openState: string }) => unknown) => select(state),
+      } as never,
+    )
+    mounted.render()
+    expect(nodes(mounted.tree).some((node) => node.type === RootBody)).toBe(true)
+    state.openState = 'loading'
+    mounted.render()
+    expect(nodes(mounted.tree).some((node) => node.type === RootBody)).toBe(false)
+    expect(textOf(mounted.tree)).toContain('Loading…')
+    mounted.destroy()
+  })
+
+  it('shows a pending total as … and fills it without leaving Changes', async () => {
+    const activeRow = row('add-auth', 'in-progress', 1, 2)
+    const fetchMock = vi.fn(async (url: string) => {
+      if (String(url).includes('totals=1')) {
+        return response({
+          counts: { active: 1, archived: 5, capabilities: 3 },
+          pending: [],
+          workspace: 'w',
+          version: 0,
+        })
+      }
+      return response({
+        changes: [activeRow],
+        archived: [],
+        counts: { active: 1, archived: 0, capabilities: 0 },
+        pending: ['archive', 'specs'],
+        workspace: 'w',
+        version: 0,
+      })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const body = mount(RootBody as never, rootBodyProps() as never)
+    body.render()
+    await settle()
+    body.render()
+    const labels = (): unknown[] =>
+      (
+        segmented(RootView(viewProps(body.tree, RootView) as never)).props.options as Array<{
+          label: string
+        }>
+      ).map((option) => option.label)
+    expect(labels()).toEqual(['Changes 1', 'Specs …', 'Archive …'])
+    await settle()
+    body.render()
+    expect(labels()).toEqual(['Changes 1', 'Specs 3', 'Archive 5'])
+    expect(viewProps(body.tree, RootView).segment).toBe('changes')
+    body.destroy()
+  })
+
+  it('renders a confirmed empty family as 0 rather than …', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) =>
+        String(url).includes('totals=1')
+          ? response({
+              counts: { active: 0, archived: 0, capabilities: 0 },
+              pending: [],
+              workspace: 'w',
+              version: 0,
+            })
+          : response({
+              changes: [],
+              archived: [],
+              counts: { active: 0, archived: 0, capabilities: 0 },
+              pending: ['archive', 'specs'],
+              workspace: 'w',
+              version: 0,
+            }),
+      ),
+    )
+    const body = mount(RootBody as never, rootBodyProps() as never)
+    body.render()
+    await settle()
+    body.render()
+    await settle()
+    body.render()
+    const labels = (
+      segmented(RootView(viewProps(body.tree, RootView) as never)).props.options as Array<{
+        label: string
+      }>
+    ).map((option) => option.label)
+    expect(labels).toEqual(['Changes 0', 'Specs 0', 'Archive 0'])
+    body.destroy()
+  })
+
+  it('previews the newest archived changes in the empty Changes view', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) =>
+        String(url).includes('totals=1')
+          ? response({
+              counts: { active: 0, archived: 2, capabilities: 0 },
+              pending: [],
+              workspace: 'w',
+              version: 0,
+            })
+          : response({
+              changes: [],
+              archived: [ARCHIVED_ROW, OLDER_ARCHIVED_ROW],
+              counts: { active: 0, archived: 2, capabilities: 0 },
+              pending: ['specs'],
+              workspace: 'w',
+              version: 0,
+            }),
+      ),
+    )
+    const body = mount(RootBody as never, rootBodyProps() as never)
+    body.render()
+    await settle()
+    body.render()
+    const text = textOf(RootView(viewProps(body.tree, RootView) as never))
+    expect(text).toContain('Recently archived')
+    expect(text).toContain(ARCHIVED_ROW.name)
+    expect(text).toContain(OLDER_ARCHIVED_ROW.name)
+    expect(viewProps(body.tree, RootView).segment).toBe('changes')
+    body.destroy()
+  })
+
+  it('keeps the rows, filter and file time through a background failure, then Retry recovers', async () => {
+    const failures = { active: false }
+    const fetchMock = vi.fn(async (url: string) => {
+      if (String(url).includes('/specs')) {
+        if (failures.active) return response({ error: 'the inventory read failed' }, false)
+        return response({ capabilities: CAPABILITY_ROWS, workspace: 'w', version: 0 })
+      }
+      return response({
+        changes: [],
+        archived: [],
+        counts: { active: 0, archived: 0, capabilities: 2 },
+        workspace: 'w',
+        version: 0,
+      })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const tab = fakeTab(ROOT_ADDRESS)
+    const body = mount(
+      RootBody as never,
+      rootBodyProps({ tab: tab.tab, initialSegment: 'specs' }) as never,
+    )
+    body.render()
+    await settle()
+    body.render()
+    const rootView = (): ReturnType<typeof RootView> =>
+      RootView(viewProps(body.tree, RootView) as never)
+    ;(viewProps(body.tree, RootView).onSpecQuery as (value: string) => void)('admin')
+    body.render()
+    expect(textOf(rootView())).toContain('admin-indicator')
+    expect(textOf(rootView())).toContain('2026-10-27')
+
+    failures.active = true
+    tab.commands[0]?.refresh?.()
+    await settle()
+    body.render()
+    // The rows, the filter and the file time stay; the cause and Retry appear.
+    expect(textOf(rootView())).toContain('admin-indicator')
+    expect(textOf(rootView())).toContain('2026-10-27')
+    expect(textOf(rootView())).toContain('the inventory read failed')
+    expect(buttonByText(rootView(), 'Retry')).toBeDefined()
+    const filter = typed(rootView(), 'Input')[0]
+    expect(filter?.props.value).toBe('admin')
+
+    failures.active = false
+    click(buttonByText(rootView(), 'Retry') as Found)
+    await settle()
+    body.render()
+    expect(textOf(rootView())).not.toContain('the inventory read failed')
+    expect(textOf(rootView())).toContain('admin-indicator')
+    body.destroy()
+  })
+
+  it('cannot move the shown modification time with an older reply', async () => {
+    const older = deferred<Response>()
+    const newer = deferred<Response>()
+    let calls = 0
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(() => {
+        calls += 1
+        if (calls === 1) return Promise.resolve(response({ change: FULL }))
+        return calls === 2 ? older.promise : newer.promise
+      }),
+    )
+    const tab = fakeTab(changeAddress('add-auth'))
+    const body = mount(ChangeBody as never, changeProps({ tab: tab.tab }) as never)
+    body.render()
+    await settle()
+    body.render()
+    expect(viewProps(body.tree, ChangeView).change).toMatchObject({ modified: FULL.modified })
+
+    tab.commands[0]?.refresh?.()
+    tab.commands[0]?.refresh?.()
+    newer.resolve(response({ change: LATER }))
+    await settle()
+    body.render()
+    expect((viewProps(body.tree, ChangeView).change as ChangeDetail).modified).toBe(LATER.modified)
+
+    older.resolve(response({ change: FULL }))
+    await settle()
+    body.render()
+    expect((viewProps(body.tree, ChangeView).change as ChangeDetail).modified).toBe(LATER.modified)
     body.destroy()
   })
 
@@ -3311,7 +3611,7 @@ describe('OpenSpec tab bodies', () => {
     await settle()
     body.render()
     expect(fetchMock).toHaveBeenCalledWith(
-      `${CHANGE_PATH}?session=s1&name=${ARCHIVED.name}&archived=1`,
+      `${CHANGE_PATH}?session=s1&name=${ARCHIVED.name}&archived=1&fast=1`,
       expect.objectContaining({ credentials: 'same-origin' }),
     )
     expect(nodes(body.tree).filter((node) => node.type === FileWatch)).toHaveLength(0)
@@ -4524,7 +4824,8 @@ describe('OpenSpec live observation', () => {
       expect(vi.getTimerCount()).toBe(0)
       vi.advanceTimersByTime(300)
       await settle()
-      expect(fetchMock).toHaveBeenCalledTimes(1)
+      // Opening Archive loaded its cards; the list itself was not re-read.
+      expect(fetchMock).toHaveBeenCalledTimes(2)
       // Returning reconciles once even though the address set did not change.
       leave('changes')
       const again = mount(ChangeListObservation as never, observationOf(body.tree).props as never)
@@ -4535,7 +4836,7 @@ describe('OpenSpec live observation', () => {
       vi.advanceTimersByTime(300)
       await settle()
       body.render()
-      expect(fetchMock).toHaveBeenCalledTimes(2)
+      expect(fetchMock).toHaveBeenCalledTimes(3)
       expect(vi.getTimerCount()).toBe(0)
       again.destroy()
       body.destroy()

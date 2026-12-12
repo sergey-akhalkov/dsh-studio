@@ -122,6 +122,21 @@ function answerList(children: readonly FakeChild[], list: string, specs: string)
   complete(children[1], 0, specs)
 }
 
+/** The CLI arguments after the `openspec` token, on either platform branch. */
+function commandOf(args: readonly string[]): string[] {
+  if (args[0] === '/d') {
+    const line = args[3] ?? ''
+    const tokens = [...line.matchAll(/"([^"]*)"|(\S+)/g)].map((match) => match[1] ?? match[2] ?? '')
+    return tokens.slice(1)
+  }
+  return [...args]
+}
+
+/** Every spawned CLI command, in spawn order. */
+function spawnedCommands(): string[][] {
+  return spawnMock.mock.calls.map((call) => commandOf(call[1] as readonly string[]))
+}
+
 interface ChangeFixture {
   readonly proposal?: string
   readonly design?: string
@@ -1034,6 +1049,269 @@ describe('change list route', () => {
     const response = await pending
     expect(response.status).toBe(200)
     expect(spawnMock.mock.calls[0]?.[2]).toMatchObject({ cwd })
+  })
+
+  it('serves cold Changes from one active list and active-row facts only', async () => {
+    const cwd = workspace(true)
+    writeChange(cwd, 'add-auth', {
+      proposal: '# Proposal\n\n## Why\n\nAdds authentication.\n',
+      specs: { alpha: '# Delta\n' },
+    })
+    writeChange(cwd, '2026-10-01-old', { proposal: '# Why\n\nOld.\n' }, true)
+    const harness = routeHarness(new Map([['s1', cwd]]))
+    const children = spawnQueue()
+    const pending = harness.route.fetch(
+      new Request(`http://localhost${CHANGES_ROUTE}?session=s1&active=1`, { method: 'GET' }),
+    )
+    expect(children).toHaveLength(1)
+    complete(
+      children[0],
+      0,
+      listOutput(cwd, [
+        { name: 'add-auth', completedTasks: 0, totalTasks: 2, status: 'in-progress' },
+      ]),
+    )
+    const response = await pending
+    expect(response.status).toBe(200)
+    const body = (await response.json()) as {
+      changes: Array<{
+        name: string
+        presence: unknown
+        summary: string
+        commit: unknown
+        phase: string
+      }>
+      archived: unknown[]
+      counts: unknown
+      pending: string[]
+    }
+    expect(body.changes).toHaveLength(1)
+    expect(body.changes[0]).toMatchObject({
+      name: 'add-auth',
+      phase: 'ready-to-apply',
+      summary: 'Adds authentication.',
+      commit: null,
+      presence: { proposal: true, design: false, tasks: false, specs: 1 },
+    })
+    expect(body.archived).toEqual([])
+    expect(body.counts).toMatchObject({ active: 1 })
+    expect(body.pending).toEqual(['archive', 'specs'])
+    expect(spawnedCommands()).toEqual([['list', '--json']])
+    expect(execFileMock).not.toHaveBeenCalled()
+  })
+
+  it('loads the missing totals after paint without enriching the archive', async () => {
+    const cwd = workspace(true)
+    writeChange(cwd, 'add-auth', { proposal: '# Why\n\nActive.\n' })
+    writeChange(cwd, '2026-10-01-old', { proposal: '# Why\n\nOldest.\n' }, true)
+    writeChange(cwd, '2026-10-05-newest', { proposal: '# Why\n\nNewest.\n' }, true)
+    const harness = routeHarness(new Map([['s1', cwd]]))
+
+    const first = spawnQueue()
+    const active = harness.route.fetch(
+      new Request(`http://localhost${CHANGES_ROUTE}?session=s1&active=1`, { method: 'GET' }),
+    )
+    complete(
+      first[0],
+      0,
+      listOutput(cwd, [
+        { name: 'add-auth', completedTasks: 0, totalTasks: 1, status: 'in-progress' },
+      ]),
+    )
+    const activeBody = (await (await active).json()) as {
+      counts: unknown
+      pending: string[]
+      archived: unknown[]
+    }
+    expect(activeBody.counts).toMatchObject({ active: 1, archived: 0, capabilities: 0 })
+    expect(activeBody.pending).toEqual(['archive', 'specs'])
+    expect(execFileMock).not.toHaveBeenCalled()
+
+    const totalsRead = spawnQueue()
+    const totals = harness.route.fetch(
+      new Request(`http://localhost${CHANGES_ROUTE}?session=s1&totals=1`, { method: 'GET' }),
+    )
+    expect(totalsRead).toHaveLength(2)
+    complete(
+      totalsRead[0],
+      0,
+      listOutput(cwd, [
+        { name: 'add-auth', completedTasks: 0, totalTasks: 1, status: 'in-progress' },
+        {
+          name: '2026-10-01-old',
+          completedTasks: 1,
+          totalTasks: 1,
+          status: 'complete',
+          archived: true,
+        },
+        {
+          name: '2026-10-05-newest',
+          completedTasks: 2,
+          totalTasks: 2,
+          status: 'complete',
+          archived: true,
+        },
+      ]),
+    )
+    complete(totalsRead[1], 0, specsOutput(cwd, [{ id: 'alpha', requirementCount: 3 }]))
+    const totalsBody = (await (await totals).json()) as { counts: unknown; pending: string[] }
+    expect(totalsBody.counts).toEqual({ active: 1, archived: 2, capabilities: 1 })
+    expect(totalsBody.pending).toEqual([])
+    // Counting the archive reuses the CLI rows; only opening Archive enriches cards.
+    expect(execFileMock).not.toHaveBeenCalled()
+    expect(spawnedCommands()).toEqual([
+      ['list', '--json'],
+      ['list', '--all', '--json'],
+      ['list', '--specs', '--json'],
+    ])
+
+    const archiveRead = spawnQueue()
+    const archive = harness.route.fetch(
+      new Request(`http://localhost${CHANGES_ROUTE}?session=s1&archive=1`, { method: 'GET' }),
+    )
+    expect(archiveRead).toHaveLength(0)
+    const archiveBody = (await (await archive).json()) as {
+      archived: Array<{ name: string; summary: string }>
+      counts: unknown
+    }
+    // The CLI order is preserved; the client sorts the archive newest first.
+    expect(archiveBody.archived.map((row) => row.name)).toEqual([
+      '2026-10-01-old',
+      '2026-10-05-newest',
+    ])
+    expect(archiveBody.counts).toEqual({ active: 1, archived: 2, capabilities: 1 })
+    // The archive cards now read their files and their Git provenance.
+    expect(execFileMock).toHaveBeenCalled()
+  })
+
+  it('enriches only the latest three archived rows for the empty Changes view', async () => {
+    const cwd = workspace(true)
+    for (const day of ['01', '02', '03', '04', '05']) {
+      writeChange(cwd, `2026-10-${day}-old-${day}`, { proposal: `# Why\n\nDay ${day}.\n` }, true)
+    }
+    const harness = routeHarness(new Map([['s1', cwd]]))
+    const children = spawnQueue()
+    const pending = harness.route.fetch(
+      new Request(`http://localhost${CHANGES_ROUTE}?session=s1&active=1`, { method: 'GET' }),
+    )
+    expect(children).toHaveLength(1)
+    complete(children[0], 0, listOutput(cwd, []))
+    await vi.waitFor(() => {
+      expect(children).toHaveLength(2)
+    })
+    complete(
+      children[1],
+      0,
+      listOutput(
+        cwd,
+        ['01', '02', '03', '04', '05'].map((day) => ({
+          name: `2026-10-${day}-old-${day}`,
+          completedTasks: 1,
+          totalTasks: 1,
+          status: 'complete' as const,
+          archived: true,
+        })),
+      ),
+    )
+    const response = await pending
+    expect(response.status).toBe(200)
+    const body = (await response.json()) as {
+      changes: unknown[]
+      archived: Array<{ name: string; summary: string }>
+      counts: unknown
+      pending: string[]
+    }
+    expect(body.changes).toEqual([])
+    expect(body.archived.map((row) => row.name)).toEqual([
+      '2026-10-05-old-05',
+      '2026-10-04-old-04',
+      '2026-10-03-old-03',
+    ])
+    expect(body.archived[0]?.summary).toBe('Day 05.')
+    expect(body.counts).toMatchObject({ active: 0, archived: 5, capabilities: 0 })
+    expect(body.pending).toEqual(['specs'])
+  })
+
+  it('enriches every archived row for the empty Changes view when fewer than three exist', async () => {
+    const cwd = workspace(true)
+    writeChange(cwd, '2026-10-01-old-a', { proposal: '# Why\n\nOnly one.\n' }, true)
+    writeChange(cwd, '2026-10-02-old-b', { proposal: '# Why\n\nOnly two.\n' }, true)
+    const harness = routeHarness(new Map([['s1', cwd]]))
+    const children = spawnQueue()
+    const pending = harness.route.fetch(
+      new Request(`http://localhost${CHANGES_ROUTE}?session=s1&active=1`, { method: 'GET' }),
+    )
+    complete(children[0], 0, listOutput(cwd, []))
+    await vi.waitFor(() => {
+      expect(children).toHaveLength(2)
+    })
+    complete(
+      children[1],
+      0,
+      listOutput(cwd, [
+        {
+          name: '2026-10-01-old-a',
+          completedTasks: 1,
+          totalTasks: 1,
+          status: 'complete',
+          archived: true,
+        },
+        {
+          name: '2026-10-02-old-b',
+          completedTasks: 1,
+          totalTasks: 1,
+          status: 'complete',
+          archived: true,
+        },
+      ]),
+    )
+    const body = (await (await pending).json()) as { archived: Array<{ name: string }> }
+    expect(body.archived.map((row) => row.name)).toEqual(['2026-10-02-old-b', '2026-10-01-old-a'])
+  })
+
+  it('keeps the active read failures readable and the no-root refusal CLI-free', async () => {
+    const harness = routeHarness(new Map([['s1', workspace(true)]]))
+    const malformed = spawnQueue()
+    const malformedPending = harness.route.fetch(
+      new Request(`http://localhost${CHANGES_ROUTE}?session=s1&active=1`, { method: 'GET' }),
+    )
+    complete(malformed[0], 0, 'not json')
+    const malformedResponse = await malformedPending
+    expect(malformedResponse.status).toBe(500)
+    await expect(malformedResponse.json()).resolves.toEqual({ error: MALFORMED_MESSAGE })
+
+    const rootless = routeHarness(new Map([['s1', workspace(false)]]))
+    const noRoot = await rootless.route.fetch(
+      new Request(`http://localhost${CHANGES_ROUTE}?session=s1&active=1`, { method: 'GET' }),
+    )
+    expect(noRoot.status).toBe(500)
+    await expect(noRoot.json()).resolves.toEqual({ error: NO_LOCAL_ROOT_MESSAGE })
+    expect(spawnMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('bounds the active list read with the same timeout as the full list', async () => {
+    vi.useFakeTimers()
+    execFileMock.mockImplementation(
+      (_file: string, _args: string[], _options: unknown, callback: (error: null) => void) => {
+        callback(null)
+      },
+    )
+    try {
+      const cwd = workspace(true)
+      const harness = routeHarness(new Map([['s1', cwd]]))
+      const kill = vi.spyOn(process, 'kill').mockReturnValue(true)
+      spawnQueue()
+      const pending = harness.route.fetch(
+        new Request(`http://localhost${CHANGES_ROUTE}?session=s1&active=1`, { method: 'GET' }),
+      )
+      await vi.advanceTimersByTimeAsync(LIST_TIMEOUT_MS)
+      const response = await pending
+      expect(response.status).toBe(500)
+      await expect(response.json()).resolves.toEqual({ error: TIMEOUT_MESSAGE })
+      kill.mockRestore()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('registers nothing on a host without the connection fetch registry', () => {
