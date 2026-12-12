@@ -1719,6 +1719,9 @@ function serveDetail(
     if (command[0] === 'list' && command[1] === '--all') {
       return { stdout: listOutput(cwd, options.rows) }
     }
+    if (command[0] === 'list' && command[1] === '--json') {
+      return { stdout: listOutput(cwd, options.rows.filter((row) => row.archived !== true)) }
+    }
     if (command[0] === 'list' && command[1] === '--specs') {
       return { stdout: specsOutput(cwd, options.capabilities ?? []) }
     }
@@ -2079,11 +2082,8 @@ describe('openspec read routes', () => {
       taskPaths: [join(directory, 'tasks.md')],
     })
 
-    expect((await harness.request(CHANGES_ROUTE, '?session=s1')).status).toBe(200)
-    expect(spawnedCommands()).toEqual([
-      ['list', '--all', '--json'],
-      ['list', '--specs', '--json'],
-    ])
+    expect((await harness.request(CHANGES_ROUTE, '?session=s1&active=1')).status).toBe(200)
+    expect(spawnedCommands()).toEqual([['list', '--json']])
 
     const detail = await harness.request(CHANGE_DETAIL_ROUTE, '?session=s1&name=add-auth')
     expect(detail.status).toBe(200)
@@ -2092,11 +2092,10 @@ describe('openspec read routes', () => {
     })
     // The detail shares the list's membership read; only its own named reads run.
     expect(
-      spawnedCommands().filter((command) => command[0] === 'list' && command[1] === '--all'),
+      spawnedCommands().filter((command) => command[0] === 'list' && command[1] === '--json'),
     ).toHaveLength(1)
     expect(spawnedCommands()).toEqual([
-      ['list', '--all', '--json'],
-      ['list', '--specs', '--json'],
+      ['list', '--json'],
       ['status', '--change', 'add-auth', '--json'],
       ['show', 'add-auth', '--json', '--type', 'change'],
     ])
@@ -2104,7 +2103,7 @@ describe('openspec read routes', () => {
     // A warm detail is served from the shared read without another CLI call.
     const warm = await harness.request(CHANGE_DETAIL_ROUTE, '?session=s1&name=add-auth')
     expect(warm.status).toBe(200)
-    expect(spawnedCommands()).toHaveLength(4)
+    expect(spawnedCommands()).toHaveLength(3)
   })
 
   it('coalesces simultaneous list and detail readers into one membership read', async () => {
@@ -2115,10 +2114,10 @@ describe('openspec read routes', () => {
     })
     const harness = routeHarness(new Map([['s1', cwd]]))
     const children = spawnQueue()
-    const listPending = harness.request(CHANGES_ROUTE, '?session=s1')
+    const listPending = harness.request(CHANGES_ROUTE, '?session=s1&active=1')
     const detailPending = harness.request(CHANGE_DETAIL_ROUTE, '?session=s1&name=add-auth')
-    // Both readers start from the same membership and inventory promises.
-    expect(children).toHaveLength(2)
+    // One active membership read is shared; the detail's named reads wait for it.
+    expect(children).toHaveLength(1)
     complete(
       children[0] as FakeChild,
       0,
@@ -2126,24 +2125,22 @@ describe('openspec read routes', () => {
         { name: 'add-auth', completedTasks: 0, totalTasks: 1, status: 'in-progress' },
       ]),
     )
-    complete(children[1] as FakeChild, 0, specsOutput(cwd, []))
     await vi.waitFor(() => {
-      expect(children).toHaveLength(4)
+      expect(children).toHaveLength(3)
     })
     // The detail's own named reads start after the shared membership settles.
     complete(
-      children[2] as FakeChild,
+      children[1] as FakeChild,
       0,
       statusOutput(cwd, 'add-auth', [join(directory, 'tasks.md')]),
     )
-    complete(children[3] as FakeChild, 0, changeShowOutput(cwd, []))
+    complete(children[2] as FakeChild, 0, changeShowOutput(cwd, []))
 
     const [listResponse, detailResponse] = await Promise.all([listPending, detailPending])
     expect(listResponse.status).toBe(200)
     expect(detailResponse.status).toBe(200)
-    expect(children).toHaveLength(4)
     expect(
-      spawnedCommands().filter((command) => command[0] === 'list' && command[1] === '--all'),
+      spawnedCommands().filter((command) => command[0] === 'list' && command[1] === '--json'),
     ).toHaveLength(1)
   })
 
@@ -2156,7 +2153,7 @@ describe('openspec read routes', () => {
     ]
     autoCli((args) => {
       const command = commandOf(args)
-      if (command[0] === 'list' && command[1] === '--all') {
+      if (command[0] === 'list' && command[1] === '--json') {
         return { stdout: listOutput(cwd, rows) }
       }
       if (command[0] === 'list' && command[1] === '--specs') {
@@ -2165,7 +2162,7 @@ describe('openspec read routes', () => {
       return { stdout: '', code: 1, stderr: 'unexpected call' }
     })
 
-    const first = await harness.request(CHANGES_ROUTE, '?session=s1')
+    const first = await harness.request(CHANGES_ROUTE, '?session=s1&active=1')
     const firstBody = (await first.json()) as { version: number }
     rows.length = 0
     const detail = await harness.request(
@@ -2174,7 +2171,7 @@ describe('openspec read routes', () => {
     )
     expect(detail.status).toBe(400)
     await expect(detail.json()).resolves.toEqual({ error: unreportedChangeMessage('add-auth') })
-    expect(spawnedCommands().filter((command) => command[1] === '--all')).toHaveLength(2)
+    expect(spawnedCommands().filter((command) => command[1] === '--json')).toHaveLength(2)
   })
 
   it('refuses a detail directory that links outside the OpenSpec root', async () => {
@@ -2785,8 +2782,8 @@ describe('openspec read routes', () => {
     const change = await harness.request(CHANGE_DETAIL_ROUTE, '?session=s1&name=add-auth')
     expect(change.status).toBe(400)
     await expect(change.json()).resolves.toEqual({ error: unreportedChangeMessage('add-auth') })
-    // Only the family list ran; no named show or status call reached the CLI.
-    expect(spawnedCommands()).toEqual([['list', '--all', '--json']])
+    // Only the active family list ran; no named show or status call reached the CLI.
+    expect(spawnedCommands()).toEqual([['list', '--json']])
 
     const capability = await harness.request(SPECS_ROUTE, '?session=s1&id=missing')
     expect(capability.status).toBe(400)
@@ -2794,7 +2791,7 @@ describe('openspec read routes', () => {
       error: unreportedCapabilityMessage('missing'),
     })
     expect(spawnedCommands()).toEqual([
-      ['list', '--all', '--json'],
+      ['list', '--json'],
       ['list', '--specs', '--json'],
     ])
   })
@@ -2804,7 +2801,7 @@ describe('openspec read routes', () => {
     const harness = routeHarness(new Map([['s1', cwd]]))
     autoCli((args) => {
       const command = commandOf(args)
-      if (command[0] === 'list' && command[1] === '--all') {
+      if (command[0] === 'list' && command[1] === '--json') {
         return { stdout: '', code: 1, stderr: 'not a valid workspace' }
       }
       return { stdout: '', code: 1, stderr: 'inventory unavailable' }
@@ -2812,7 +2809,7 @@ describe('openspec read routes', () => {
     const change = await harness.request(CHANGE_DETAIL_ROUTE, '?session=s1&name=add-auth')
     expect(change.status).toBe(500)
     await expect(change.json()).resolves.toEqual({
-      error: '`openspec list --all` failed: not a valid workspace',
+      error: '`openspec list` failed: not a valid workspace',
     })
 
     const inventory = await harness.request(SPECS_ROUTE, '?session=s1')

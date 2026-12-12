@@ -290,6 +290,13 @@ export interface ChangeExtraResponse {
   readonly version?: number
 }
 
+/** One affected active row after a save; `row: null` means it left the family. */
+export interface ActiveRowResponse {
+  readonly row: ChangeRow | null
+  readonly workspace?: string
+  readonly version?: number
+}
+
 /** One row of the capability inventory. */
 export interface CapabilitySummary {
   readonly id: string
@@ -460,6 +467,27 @@ export function fileAddress(sessionId: string, path: string): string {
   return `dsh-resource://file/session/${sessionId}/${path}`
 }
 
+/**
+ * What one observed file address affects: the active change whose path it is, or
+ * the workspace's active membership when it is the changes directory itself.
+ * Archived paths and every other address are not observed.
+ */
+export function observedChange(
+  sessionId: string,
+  address: string,
+): { readonly name: string } | { readonly membership: true } | undefined {
+  const prefix = `dsh-resource://file/session/${sessionId}/`
+  if (!address.startsWith(prefix)) return undefined
+  const path = address.slice(prefix.length)
+  if (path === 'openspec/changes' || path === 'openspec/changes/') return { membership: true }
+  if (!path.startsWith('openspec/changes/')) return undefined
+  const rest = path.slice('openspec/changes/'.length)
+  if (rest === '' || rest.startsWith('archive/') || rest === 'archive') return undefined
+  const name = rest.split('/')[0]
+  if (name === undefined || name === '') return undefined
+  return { name }
+}
+
 /** The three fixed artifacts every change view observes. */
 export type ChangeArtifactFile = 'proposal' | 'design' | 'tasks'
 
@@ -497,6 +525,23 @@ export function changeListWatchAddresses(sessionId: string, rows: readonly Chang
         fileAddress(sessionId, path),
       ),
     )
+}
+
+/**
+ * The directory entries the Changes segment observes: the active membership
+ * root (new, renamed and archived changes) and each row's delta directory
+ * (nested delta creation and deletion). Archived rows and the archive tree are
+ * never observed.
+ */
+export function changeListDirectoryAddresses(
+  sessionId: string,
+  rows: readonly ChangeRow[],
+): string[] {
+  const paths = ['openspec/changes']
+  for (const row of rows) {
+    if (row.archived !== true) paths.push(`openspec/changes/${row.name}/specs`)
+  }
+  return paths.map((path) => fileAddress(sessionId, path))
 }
 
 /** Derived status of one row; an explicit host `phase` wins. */
@@ -1478,6 +1523,27 @@ const lastReads = new Map<string, unknown>()
 /** The Host-issued workspace identity last confirmed for one session. */
 const sessionBindings = new Map<string, { readonly workspace: string; readonly version?: number }>()
 
+/**
+ * The last live version this page observed per resource address, so a resumed
+ * view can tell whether the provider proves continuity from its previous read.
+ */
+const observedVersions = new Map<string, string>()
+
+/**
+ * Record one live resource version. `first` means nothing was remembered, so
+ * continuity from the previous read is unproven; `changed` means the resource
+ * moved while the view was not observing it.
+ */
+export function rememberObservedVersion(
+  address: string,
+  version: string,
+): 'first' | 'continued' | 'changed' {
+  const remembered = observedVersions.get(address)
+  observedVersions.set(address, version)
+  if (remembered === undefined) return 'first'
+  return remembered === version ? 'continued' : 'changed'
+}
+
 /** One page-memory key: workspace, view, item and family. */
 function readKey(workspace: string, view: ReadView, item: string, archived: boolean): string {
   return `${workspace}\u0000${view}\u0000${item}\u0000${archived ? 'archived' : 'active'}`
@@ -1507,6 +1573,7 @@ export function lastReadForWorkspace<T>(
 export function clearReads(): void {
   lastReads.clear()
   sessionBindings.clear()
+  observedVersions.clear()
 }
 
 /** The query fragment a forced read sends so the Host can reconcile a write. */
@@ -1691,6 +1758,39 @@ export async function requestChangeRest(
         ...(version === undefined ? {} : { version }),
       }
     },
+    false,
+  )
+}
+
+/** Decode one affected active row; a missing row is a membership change. */
+export function decodeActiveRow(body: Record<string, unknown>): ActiveRowResponse | undefined {
+  const raw = body.row
+  const row = raw === null || raw === undefined ? null : decodeChangeRow(raw)
+  if (raw !== null && raw !== undefined && row === undefined) return undefined
+  const workspace = typeof body.workspace === 'string' ? body.workspace : undefined
+  const version = integer(body.version)
+  return {
+    row: row ?? null,
+    ...(workspace === undefined ? {} : { workspace }),
+    ...(version === undefined ? {} : { version }),
+  }
+}
+
+/** Read the one active row a saved file affects. */
+export async function requestActiveRow(
+  sessionId: string,
+  name: string,
+  fresh = false,
+): Promise<ActiveRowResponse> {
+  return request(
+    sessionId,
+    'changes',
+    name,
+    false,
+    `${CHANGES_PATH}?session=${encodeURIComponent(sessionId)}&row=${encodeURIComponent(name)}${freshness(sessionId, fresh)}`,
+    'The OpenSpec change row request failed',
+    'The OpenSpec change row response was not understood.',
+    decodeActiveRow,
     false,
   )
 }

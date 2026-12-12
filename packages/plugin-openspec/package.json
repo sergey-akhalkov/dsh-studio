@@ -26,6 +26,8 @@
     "lib/index.d.ts",
     "lib/workflows.js",
     "lib/workflows.d.ts",
+    "lib/workspace-reads.js",
+    "lib/workspace-reads.d.ts",
     "lib/change-list.js",
     "lib/change-list.d.ts",
     "lib/change-detail.js",

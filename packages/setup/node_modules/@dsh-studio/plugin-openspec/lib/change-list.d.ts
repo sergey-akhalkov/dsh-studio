@@ -1,3 +1,4 @@
+import type { WorkspaceChangeRows } from './workspace-reads.js';
 /**
  * Read the workspace's OpenSpec changes through the documented CLI, then join
  * the file facts the panel renders onto each CLI row.
@@ -62,8 +63,18 @@ export interface WorkspaceChangeList {
     readonly changes: WorkspaceChange[];
     readonly archived: WorkspaceChange[];
     readonly counts: ChangeListCounts;
+    /** Totals the active fast path has not read yet; absent means all are known. */
+    readonly pending?: readonly ('archive' | 'specs')[];
     /** The workflows engine is present; its live route may be polled. */
     readonly reviewAvailable?: boolean;
+}
+/**
+ * Already running workspace reads of the same data version, so the list and a
+ * detail read share one CLI membership and inventory execution.
+ */
+export interface WorkspaceReadOptions {
+    readonly rows?: WorkspaceChangeRows | Promise<WorkspaceChangeRows>;
+    readonly capabilities?: readonly CapabilitySummary[] | Promise<readonly CapabilitySummary[]>;
 }
 /** One row of the capability inventory. */
 export interface CapabilitySummary {
@@ -182,10 +193,7 @@ export declare function presenceAt(workspace: string, directory: string, deltaFi
  * @param workspace - absolute session working directory.
  * @throws a readable error for a missing CLI, no local root, a timeout, or malformed output.
  */
-export declare function readWorkspaceChangeRows(workspace: string): Promise<{
-    readonly changes: WorkspaceChangeRow[];
-    readonly archived: WorkspaceChangeRow[];
-}>;
+export declare function readWorkspaceChangeRows(workspace: string): Promise<WorkspaceChangeRows>;
 /**
  * List the capability specs of the workspace's own OpenSpec root.
  * @param workspace - absolute session working directory.
@@ -257,7 +265,34 @@ export declare function requireSafeCliName(name: string, kind: string): void;
  * rows travel only in `archived`, and `counts` makes the root header complete
  * before the Specs segment has ever loaded.
  * @param workspace - absolute session working directory.
+ * @param options - an already running membership read to share, when the caller
+ *   read the same workspace's CLI rows for this version.
  * @throws a readable error for a missing CLI, no local root, a timeout, or malformed output.
  */
-export declare function listWorkspaceChanges(workspace: string): Promise<WorkspaceChangeList>;
+export declare function listWorkspaceChanges(workspace: string, options?: WorkspaceReadOptions): Promise<WorkspaceChangeList>;
+/**
+ * List the active change rows `openspec list --json` reports.
+ *
+ * This is the cold Changes read: it never asks the CLI for the archive family,
+ * so a workspace with a large archive pays only for the active rows.
+ * @param workspace - absolute session working directory.
+ * @throws a readable error for a missing CLI, no local root, a timeout, or malformed output.
+ */
+export declare function readActiveWorkspaceRows(workspace: string): Promise<WorkspaceChangeRow[]>;
+/**
+ * Enrich the active CLI rows with their file facts. Active cards state no
+ * commit fact, so this read performs no Git history call.
+ * @param workspace - absolute session working directory.
+ * @param rows - the CLI's active rows.
+ */
+export declare function enrichActiveChanges(workspace: string, rows: readonly WorkspaceChangeRow[]): Promise<WorkspaceChange[]>;
+/**
+ * Enrich archived rows with their card facts and the batched commit history.
+ * A limit enriches only the newest rows, which is all the empty Changes view
+ * shows; opening Archive asks for all of them.
+ * @param workspace - absolute session working directory.
+ * @param rows - the CLI's archived rows.
+ * @param limit - enrich only this many newest rows; absent enriches every row.
+ */
+export declare function enrichArchivedChanges(workspace: string, rows: readonly WorkspaceChangeRow[], limit?: number): Promise<WorkspaceChange[]>;
 export {};

@@ -51,6 +51,7 @@ import {
   capabilityAddress,
   capabilitySpecPath,
   changeAddress,
+  changeListDirectoryAddresses,
   changeListWatchAddresses,
   changeProgress,
   changeWatchPaths,
@@ -71,6 +72,7 @@ import {
   mergeCapabilityDetail,
   mergeChangeDetail,
   mergeCounts,
+  observedChange,
   OPENSPEC_ID,
   OPENSPEC_KIND,
   openSpecTarget,
@@ -91,7 +93,9 @@ import {
   type RootSegment,
   readSegment,
   relativeLabel,
+  rememberObservedVersion,
   repairDraft,
+  requestActiveRow,
   requestArchive,
   requestArchiveList,
   requestCapabilities,
@@ -635,7 +639,13 @@ function useRead<T>(read: (fresh: boolean) => Promise<T>): ReadHandle<T> {
       },
     )
   }
-  return { state, refreshing, failure, reload }
+  const apply = (update: (value: T) => T): void => {
+    if (shown.current === undefined) return
+    const next = update(shown.current)
+    shown.current = next
+    setState({ phase: 'ready', value: next })
+  }
+  return { state, refreshing, failure, reload, apply }
 }
 
 /** One panel read's state, its background failure, and the way to run it again. */
@@ -644,6 +654,7 @@ interface ReadHandle<T> {
   readonly refreshing: boolean
   readonly failure: string | undefined
   reload(fresh?: boolean): void
+  apply(update: (value: T) => T): void
 }
 
 /**
@@ -707,7 +718,13 @@ function usePartialRead<T, F, X>(options: {
       },
     )
   }
-  return { state, refreshing, failure, reload }
+  const apply = (update: (value: T) => T): void => {
+    if (shown.current === undefined) return
+    const next = update(shown.current)
+    shown.current = next
+    setState({ phase: 'ready', value: next })
+  }
+  return { state, refreshing, failure, reload, apply }
 }
 
 /**
@@ -735,16 +752,17 @@ interface WatchState {
 }
 
 /**
- * One hidden, no-output observation of a workspace file.
+ * One hidden, no-output observation of a workspace file or directory entry.
  *
  * Its first non-loading report settles the view's observation batch and states
- * whether the file is observable; later version changes, appearances after a
- * failure/absence, and live -> failed/absent transitions report a change.
+ * whether the target is observable and whether the provider proved continuity
+ * from the last version this page saw. Later version changes, appearances after
+ * a failure/absence, and live -> failed/absent transitions report a change.
  */
 export function FileWatch(props: {
   readonly address: string
   readonly useResource: UseResource
-  settle(address: string, observable: boolean): void
+  settle(address: string, observable: boolean, continuous: boolean): void
   change(): void
 }): null {
   const file = props.useResource(props.address)
@@ -760,9 +778,17 @@ export function FileWatch(props: {
     if (status === 'loading') return
     if (!current.settled) {
       current.settled = true
-      settled.current(props.address, status === 'live')
       current.baseline = version
       current.live = status === 'live'
+      if (status !== 'live' || version === undefined) {
+        settled.current(props.address, status === 'live', false)
+        return
+      }
+      const continuity = rememberObservedVersion(props.address, version)
+      settled.current(props.address, true, continuity === 'continued')
+      // A resumed view whose remembered version already moved sees the same
+      // signal a live bump would produce: one changed report after settling.
+      if (continuity === 'changed') changed.current()
       return
     }
     if (status === 'live') {
@@ -772,6 +798,7 @@ export function FileWatch(props: {
         current.live = true
       } else if (version !== current.baseline) {
         current.baseline = version
+        if (version !== undefined) rememberObservedVersion(props.address, version)
         changed.current()
       }
       return
@@ -787,21 +814,22 @@ export function FileWatch(props: {
 /** Coordinates the first observation of every subscription a view renders. */
 interface ObservationBatch {
   add(addresses: readonly string[]): void
-  settle(address: string, observable: boolean): void
+  settle(address: string, observable: boolean, continuous: boolean): void
   clear(): void
 }
 
 /**
  * The view owns one batch at a time. Every address it renders joins the open
- * batch; only when all joined addresses have reported once and at least one
- * was observable is one reconciliation read scheduled. A newly discovered
- * address opens a new batch, so even staggered first reports cannot schedule
- * one read per file.
+ * batch; only when all joined addresses have reported once and the provider
+ * could not prove continuity is one post-subscription check scheduled. A newly
+ * discovered address opens a new batch, so even staggered first reports cannot
+ * schedule one read per file.
  */
 function createObservationBatch(reconcile: () => void): ObservationBatch {
   const known = new Set<string>()
   const pending = new Set<string>()
   let observable = false
+  let unproven = false
   let closed = true
   return {
     add(addresses) {
@@ -814,12 +842,16 @@ function createObservationBatch(reconcile: () => void): ObservationBatch {
       }
       if (added) closed = false
     },
-    settle(address, live) {
+    settle(address, live, continuous) {
       if (closed || !pending.delete(address)) return
       if (live) observable = true
+      if (!continuous) unproven = true
       if (pending.size > 0) return
-      const fire = observable
+      // One check when subscriptions became ready without proven continuity;
+      // later changes report through the debounced reload, not this batch.
+      const fire = observable && unproven
       observable = false
+      unproven = false
       closed = true
       if (fire) reconcile()
     },
@@ -827,6 +859,7 @@ function createObservationBatch(reconcile: () => void): ObservationBatch {
       known.clear()
       pending.clear()
       observable = false
+      unproven = false
       closed = true
     },
   }
@@ -835,7 +868,7 @@ function createObservationBatch(reconcile: () => void): ObservationBatch {
 /** View-level observation bookkeeping; all of it disposed with the body. */
 function useObservation(reconcile: () => void): {
   add(addresses: readonly string[]): void
-  settle(address: string, observable: boolean): void
+  settle(address: string, observable: boolean, continuous: boolean): void
   change(): void
 } {
   const batch = useRef<ObservationBatch | undefined>(undefined)
@@ -852,8 +885,8 @@ function useObservation(reconcile: () => void): {
     add(addresses) {
       if (!disposed.current) batch.current?.add(addresses)
     },
-    settle(address, observable) {
-      if (!disposed.current) batch.current?.settle(address, observable)
+    settle(address, observable, continuous) {
+      if (!disposed.current) batch.current?.settle(address, observable, continuous)
     },
     change() {
       if (!disposed.current) reconcile()
@@ -896,7 +929,7 @@ const LIVE_REVIEW_POLL_MS = 4000
 function useLiveReviews(
   sessionId: string,
   active: boolean,
-  onSettled: () => void,
+  onSettled: (entries: readonly ReviewLiveEntry[]) => void,
 ): Readonly<Record<string, readonly ReviewLiveEntry[]>> {
   const [live, setLive] = useState<Readonly<Record<string, readonly ReviewLiveEntry[]>>>({})
   const settled = useRef(onSettled)
@@ -934,7 +967,7 @@ function useLiveReviews(
         const previous = observed.current.sessionId === sessionId ? observed.current.entries : []
         const done = settledReviews(previous, entries)
         observed.current = { sessionId, entries }
-        if (done.length > 0) settled.current()
+        if (done.length > 0) settled.current(done)
       } catch {
         // A failed read keeps the last state; the next tick retries.
       } finally {
@@ -976,30 +1009,86 @@ interface RootBodyProps extends DraftAndOpen {
 }
 
 /**
- * One hidden watch per file of the Changes segment's active rows.
- *
- * It is a component of its own so leaving Changes or unmounting the body
- * disposes the batch and cancels a pending debounce.
+ * One hidden watch per file and observed directory of the Changes segment's
+ * active rows. A file or delta-directory event refreshes only its own row; a
+ * membership event (a change added, renamed or moved out) reconciles the list
+ * through the CLI. Archived rows and the archive tree are never observed.
  */
 export function ChangeListObservation(props: {
   readonly sessionId: string
   readonly rows: readonly ChangeRow[]
   readonly useResource: UseResource
-  reload(): void
+  /** One affected active row after its files changed. */
+  refreshRow(name: string): void
+  /** Reconcile active CLI membership after a directory membership event. */
+  reconcile(): void
 }): ReactNode {
-  const notify = useLiveReload(props.reload)
-  const observation = useObservation(notify)
-  const addresses = changeListWatchAddresses(props.sessionId, props.rows)
+  const batch = useRef({ names: new Set<string>(), membership: false })
+  const latest = useRef(props)
+  latest.current = props
+  const disposed = useRef(false)
+  useEffect(
+    () => () => {
+      disposed.current = true
+    },
+    [],
+  )
+  const notify = useLiveReload(() => {
+    const pending = batch.current
+    batch.current = { names: new Set(), membership: false }
+    if (pending.membership) {
+      latest.current.reconcile()
+      return
+    }
+    for (const name of pending.names) latest.current.refreshRow(name)
+  })
+  const observation = useObservation(() => {
+    // Subscriptions became ready without proven continuity: reconcile membership.
+    batch.current.membership = true
+    notify()
+  })
+  const fileAddresses = changeListWatchAddresses(props.sessionId, props.rows)
+  const directoryAddresses = changeListDirectoryAddresses(props.sessionId, props.rows)
+  const addresses = [...fileAddresses, ...directoryAddresses]
   observation.add(addresses)
+  const changed = (address: string): void => {
+    if (disposed.current) return
+    const target = observedChange(props.sessionId, address)
+    if (target === undefined) return
+    if ('membership' in target) batch.current.membership = true
+    else batch.current.names.add(target.name)
+    notify()
+  }
   return addresses.map((address) => (
     <FileWatch
       key={address}
       address={address}
       useResource={props.useResource}
       settle={observation.settle}
-      change={observation.change}
+      change={() => changed(address)}
     />
   ))
+}
+
+/** One hidden watch per directory whose entries a visible segment reads. */
+export function DirectoryObservation(props: {
+  readonly sessionId: string
+  readonly path: string
+  readonly useResource: UseResource
+  reload(): void
+}): ReactNode {
+  const notify = useLiveReload(props.reload)
+  const observation = useObservation(notify)
+  const address = fileAddress(props.sessionId, props.path)
+  observation.add([address])
+  return (
+    <FileWatch
+      address={address}
+      useResource={props.useResource}
+      settle={observation.settle}
+      change={observation.change}
+    />
+  )
 }
 
 /** Root container: the fast Changes read, its deferred totals, and lazy segments. */
@@ -1042,12 +1131,46 @@ export function RootBody(props: RootBodyProps): ReactNode {
     changes.state.phase === 'ready'
       ? { phase: 'ready', value: mergedList ?? changes.state.value }
       : changes.state
+  // One affected row re-read after a save: the Host confirms the name from CLI
+  // membership, enriches only that row, and shares the progress read with an
+  // open detail. A failed read falls back to the full list read.
+  const rowSequences = useRef(new Map<string, number>())
+  const refreshRow = (name: string): void => {
+    const current = (rowSequences.current.get(name) ?? 0) + 1
+    rowSequences.current.set(name, current)
+    requestActiveRow(sessionId, name, true).then(
+      (response) => {
+        // A newer write's read owns this row; an obsolete reply changes nothing.
+        if (rowSequences.current.get(name) !== current) return
+        changes.apply((value) => {
+          const row = response.row
+          const next =
+            row === null || row === undefined
+              ? value.changes.filter((entry) => entry.name !== name)
+              : value.changes.map((entry) => (entry.name === name ? row : entry))
+          return { ...value, changes: next, counts: { ...value.counts, active: next.length } }
+        })
+      },
+      () => {
+        if (rowSequences.current.get(name) === current) changes.reload(true)
+      },
+    )
+  }
   // The live reviews ride a separate route so the CLI-backed list is never
-  // polled; a settled verdict triggers one debounced list re-read below. The
+  // polled; a settled verdict refreshes once, scoped to the affected rows. The
   // host's `reviewAvailable` flag enables the poll independently of the static
   // summaries (a failed summary still leaves the live route usable); an older
   // host is recognized by any active row carrying the review field.
-  const settleReload = useLiveReload(() => changes.reload(true))
+  const settledNames = useRef(new Set<string>())
+  const settleReload = useLiveReload(() => {
+    const names = [...settledNames.current]
+    settledNames.current.clear()
+    for (const name of names) refreshRow(name)
+  })
+  const onSettled = (entries: readonly ReviewLiveEntry[]): void => {
+    for (const entry of entries) settledNames.current.add(entry.change)
+    settleReload()
+  }
   const enginePresent =
     changes.state.phase === 'ready' &&
     (changes.state.value.reviewAvailable === true ||
@@ -1055,7 +1178,7 @@ export function RootBody(props: RootBodyProps): ReactNode {
   const live = useLiveReviews(
     sessionId,
     segment === 'changes' && tab.visible && enginePresent,
-    settleReload,
+    onSettled,
   )
   // A fresh list without the engine flag means the live route is gone too: a
   // retained entry must not render a spinner on the stale card.
@@ -1130,7 +1253,16 @@ export function RootBody(props: RootBodyProps): ReactNode {
           sessionId={sessionId}
           rows={knownRows.current}
           useResource={useResource}
-          reload={() => changes.reload(true)}
+          refreshRow={refreshRow}
+          reconcile={() => changes.reload(true)}
+        />
+      ) : null}
+      {segment === 'specs' ? (
+        <DirectoryObservation
+          sessionId={sessionId}
+          path="openspec/specs"
+          useResource={useResource}
+          reload={() => capabilities.reload(true)}
         />
       ) : null}
       <RootView
@@ -1239,9 +1371,16 @@ export function ChangeBody(props: ChangeBodyProps): ReactNode {
     for (const entry of read.state.value.deltas ?? []) knownDeltas.current.add(entry.capability)
   }
   // Archived views are immutable by convention: no file observation (D12).
+  // The delta directory is observed too, so a nested delta added or removed
+  // while the view is open is discovered and the detail read again.
   const addresses = archived
     ? []
-    : changeWatchPaths(name, [...knownDeltas.current]).map((path) => fileAddress(sessionId, path))
+    : [
+        ...changeWatchPaths(name, [...knownDeltas.current]).map((path) =>
+          fileAddress(sessionId, path),
+        ),
+        fileAddress(sessionId, `openspec/changes/${name}/specs`),
+      ]
   observation.add(addresses)
   const useResource = props.useResource ?? noResource
   return (

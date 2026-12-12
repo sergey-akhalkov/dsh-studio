@@ -1,0 +1,102 @@
+/** Most workspaces whose reads stay retained; the least recently used is dropped. */
+export const WORKSPACE_READ_MAX = 32;
+/** Most named reads retained per workspace; every name keeps one current value. */
+export const WORKSPACE_READ_ENTRIES_MAX = 16;
+/** Shares named workspace reads by canonical workspace and data version. */
+export class WorkspaceReads {
+    states = new Map();
+    /** The current version of one workspace; zero until the first write. */
+    versionOf(workspace) {
+        return this.state(workspace).version;
+    }
+    /** The retained version of one named read; absent when nothing is retained. */
+    retainedVersion(workspace, name) {
+        return this.state(workspace).retained.get(name)?.version;
+    }
+    /** One retained current value, for a route that only needs a known total. */
+    retained(workspace, name) {
+        const state = this.state(workspace);
+        const retained = state.retained.get(name);
+        if (retained === undefined || retained.version !== state.version)
+            return undefined;
+        return { version: retained.version, value: retained.value };
+    }
+    /** How many workspace states stay retained; diagnostics and tests only. */
+    get size() {
+        return this.states.size;
+    }
+    /**
+     * Read one named value for the workspace's current version.
+     *
+     * A retained current value answers immediately; a read already in flight for
+     * that version is joined. Only a success publishes, and only while it still
+     * describes the current version. A forced read skips the retained value but
+     * still joins work already running for this version.
+     */
+    read(workspace, name, run, options = {}) {
+        const state = this.state(workspace);
+        const version = state.version;
+        const retained = state.retained.get(name);
+        if (options.fresh !== true && retained !== undefined && retained.version === version) {
+            return Promise.resolve({ version, value: retained.value });
+        }
+        const running = state.running.get(name);
+        if (running !== undefined && running.version === version) {
+            return running.promise;
+        }
+        const token = {};
+        const promise = run().then((value) => {
+            if (this.states.get(workspace) === state &&
+                state.version === version &&
+                state.running.get(name)?.token === token) {
+                state.running.delete(name);
+                state.retained.set(name, { version, value });
+                trimRetained(state);
+            }
+            return { version, value };
+        }, (error) => {
+            if (state.running.get(name)?.token === token)
+                state.running.delete(name);
+            throw error;
+        });
+        state.running.set(name, { version, token, promise });
+        return promise;
+    }
+    /**
+     * A write: advance the workspace version so retained and in-flight values
+     * stop being current. Reads already running still resolve to their callers.
+     */
+    invalidate(workspace) {
+        const state = this.state(workspace);
+        state.version += 1;
+        state.retained.clear();
+        return state.version;
+    }
+    /** Touch one workspace state, creating it and evicting the least recently used. */
+    state(workspace) {
+        const existing = this.states.get(workspace);
+        if (existing !== undefined) {
+            this.states.delete(workspace);
+            this.states.set(workspace, existing);
+            return existing;
+        }
+        const created = { version: 0, retained: new Map(), running: new Map() };
+        this.states.set(workspace, created);
+        while (this.states.size > WORKSPACE_READ_MAX) {
+            const oldest = this.states.keys().next().value;
+            if (oldest === undefined)
+                break;
+            this.states.delete(oldest);
+        }
+        return created;
+    }
+}
+/** Keep each workspace's retained names within the fixed bound. */
+function trimRetained(state) {
+    while (state.retained.size > WORKSPACE_READ_ENTRIES_MAX) {
+        const oldest = state.retained.keys().next().value;
+        if (oldest === undefined)
+            break;
+        state.retained.delete(oldest);
+    }
+}

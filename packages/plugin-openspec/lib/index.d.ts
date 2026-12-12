@@ -46,15 +46,14 @@ export declare const SPECS_ROUTE = "/api/plugins/dsh-studio-openspec/specs";
  * the change, never a path.
  */
 export declare const ARCHIVE_ROUTE = "/api/plugins/dsh-studio-openspec/archive";
+/** Canonical path of one confirmed workspace; aliases of one directory share reads. */
+export declare function canonicalWorkspace(workspace: string): string;
 /**
- * How long a stored route response answers a repeated read before the readers
- * run again. Every read triggered by a file change, a refresh, or a retry
- * passes `fresh=1`, so the window only covers a panel reopen or a segment
- * return.
+ * An opaque, stable identity of one confirmed workspace. The client keys its
+ * page memory by it, so two sessions of the same directory can share a paint
+ * without either supplying a path.
  */
-export declare const SNAPSHOT_TTL_MS = 5000;
-/** Most stored responses kept per workspace; the oldest read is dropped first. */
-export declare const SNAPSHOT_MAX_ENTRIES = 32;
+export declare function workspaceIdentity(workspace: string): string;
 /**
  * Register the OpenSpec routes when the Host services exist.
  *

@@ -7,6 +7,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { SkillCandidate, SkillProvider } from '@deepseek-ai/dsh-skill'
 import type { PromptSection } from '@deepseek-ai/dsh-system-prompt'
 import {
+  assertReportedCapability,
   type CapabilityReadOptions,
   limitConcurrency,
   listWorkspaceCapabilityRows,
@@ -499,6 +500,18 @@ function workspaceMembership(
   return reads.read(workspace, 'rows', () => readWorkspaceChangeRows(workspace), { fresh })
 }
 
+/** The active-only membership in the shape a change detail validates against. */
+function workspaceActiveMembership(
+  reads: WorkspaceReads,
+  workspace: string,
+  fresh = false,
+): Promise<VersionedRead<WorkspaceChangeRows>> {
+  return workspaceActiveRows(reads, workspace, fresh).then((read) => ({
+    version: read.version,
+    value: { changes: read.value, archived: [] },
+  }))
+}
+
 /** The current-version capability inventory, shared by the list and the Specs view. */
 function workspaceCapabilities(
   reads: WorkspaceReads,
@@ -537,7 +550,9 @@ function workspaceProducers(
  * One shared route read. The request's `fresh=1` forces verification even when
  * a current value is retained, and a request that displays the workspace's
  * current version and observed a write advances that version first, so no
- * in-flight read from before the write can publish.
+ * in-flight read from before the write can publish. A request whose displayed
+ * version is older than the current one already has a post-write read in hand:
+ * it joins that version instead of starting another CLI run.
  */
 function routeRead<T>(
   reads: WorkspaceReads,
@@ -548,10 +563,11 @@ function routeRead<T>(
 ): Promise<VersionedRead<T>> {
   const params = new URL(request.url).searchParams
   const fresh = params.get('fresh') === '1'
-  if (fresh && params.get('version') === String(reads.versionOf(workspace))) {
-    reads.invalidate(workspace)
-  }
-  return reads.read(workspace, name, () => run(fresh), { fresh })
+  const observed = params.get('version')
+  const current = reads.versionOf(workspace)
+  const reconcile = fresh && (observed === null || observed === String(current))
+  if (reconcile && observed !== null) reads.invalidate(workspace)
+  return reads.read(workspace, name, () => run(reconcile), { fresh: reconcile })
 }
 
 /** The additive response fields every read route carries. */
@@ -595,6 +611,48 @@ function registerRoutes(ctx: Context): void {
         if ('response' in resolved) return resolved.response
         const workspace = resolved.workspace
         const params = new URL(request.url).searchParams
+        const rowName = params.get('row')
+        if (rowName !== null) {
+          // One affected row after a save: the CLI-confirmed name gates the
+          // read and only that row's files are enriched.
+          try {
+            const result = await routeRead(
+              reads,
+              workspace,
+              request,
+              `row:${rowName}`,
+              async (fresh) => {
+                const rows = await workspaceActiveRows(reads, workspace, fresh)
+                const row = rows.value.find((entry) => entry.name === rowName)
+                if (row === undefined) return { row: null, removed: true }
+                const [enriched] = await enrichActiveChanges(workspace, [row])
+                const listed = await withReviewFacts(
+                  {
+                    changes: enriched === undefined ? [] : [enriched],
+                    archived: [],
+                    counts: {
+                      active: rows.value.length,
+                      archived: 0,
+                      capabilities: 0,
+                    },
+                  },
+                  workspace,
+                  reviewStatusOf(ctx),
+                )
+                return {
+                  row: listed.changes[0] ?? null,
+                  ...(listed.reviewAvailable === true ? { reviewAvailable: true } : {}),
+                }
+              },
+            )
+            return jsonResponse(200, {
+              ...result.value,
+              ...readResponse(workspace, result.version),
+            })
+          } catch (error) {
+            return errorResponse(error, 'The change row could not be read.')
+          }
+        }
         const mode =
           params.get('active') === '1'
             ? 'active'
@@ -727,7 +785,9 @@ function registerRoutes(ctx: Context): void {
               request,
               `change-header:${family}:${name}`,
               async (fresh) => {
-                const rows = await workspaceMembership(reads, workspace, fresh)
+                const rows = archived
+                  ? await workspaceMembership(reads, workspace, fresh)
+                  : await workspaceActiveMembership(reads, workspace, fresh)
                 return {
                   change: await readWorkspaceChangeHeader(workspace, name, archived, {
                     rows: rows.value,
@@ -748,7 +808,9 @@ function registerRoutes(ctx: Context): void {
               request,
               `change-extra:${family}:${name}`,
               async (fresh) => {
-                const rows = await workspaceMembership(reads, workspace, fresh)
+                const rows = archived
+                  ? await workspaceMembership(reads, workspace, fresh)
+                  : await workspaceActiveMembership(reads, workspace, fresh)
                 return {
                   extra: await readWorkspaceChangeExtra(workspace, name, archived, {
                     rows: rows.value,
@@ -767,7 +829,9 @@ function registerRoutes(ctx: Context): void {
             request,
             `change:${family}:${name}`,
             async (fresh) => {
-              const rows = await workspaceMembership(reads, workspace, fresh)
+              const rows = archived
+                ? await workspaceMembership(reads, workspace, fresh)
+                : await workspaceActiveMembership(reads, workspace, fresh)
               return {
                 change: await readWorkspaceChange(workspace, name, archived, { rows: rows.value }),
               }
@@ -823,11 +887,18 @@ function registerRoutes(ctx: Context): void {
               ...readResponse(workspace, result.version),
             })
           }
-          const capabilityReads = async (): Promise<CapabilityReadOptions> => {
-            const [inventory, rows, producers] = await Promise.all([
-              workspaceCapabilities(reads, workspace).then((read) => read.value),
-              workspaceMembership(reads, workspace).then((read) => read.value),
-              workspaceProducers(reads, workspace).then((read) => read.value),
+          // The inventory alone validates the id, so an unreported capability
+          // never starts membership, producer or history reads.
+          const inventoryAndRest = async (
+            fresh: boolean,
+          ): Promise<CapabilityReadOptions> => {
+            const inventory = await workspaceCapabilities(reads, workspace, fresh).then(
+              (read) => read.value,
+            )
+            assertReportedCapability(inventory, id)
+            const [rows, producers] = await Promise.all([
+              workspaceMembership(reads, workspace, fresh).then((read) => read.value),
+              workspaceProducers(reads, workspace, fresh).then((read) => read.value),
             ])
             return { inventory, rows, producers }
           }
@@ -857,8 +928,12 @@ function registerRoutes(ctx: Context): void {
               workspace,
               request,
               `spec-extra:${id}`,
-              async () => ({
-                extra: await readWorkspaceCapabilityExtra(workspace, id, await capabilityReads()),
+              async (fresh) => ({
+                extra: await readWorkspaceCapabilityExtra(
+                  workspace,
+                  id,
+                  await inventoryAndRest(fresh),
+                ),
               }),
             )
             return jsonResponse(200, {
@@ -866,9 +941,19 @@ function registerRoutes(ctx: Context): void {
               ...readResponse(workspace, result.version),
             })
           }
-          const result = await routeRead(reads, workspace, request, `spec:${id}`, async () => ({
-            capability: await readWorkspaceCapability(workspace, id, await capabilityReads()),
-          }))
+          const result = await routeRead(
+            reads,
+            workspace,
+            request,
+            `spec:${id}`,
+            async (fresh) => ({
+              capability: await readWorkspaceCapability(
+                workspace,
+                id,
+                await inventoryAndRest(fresh),
+              ),
+            }),
+          )
           return jsonResponse(200, {
             ...result.value,
             ...readResponse(workspace, result.version),

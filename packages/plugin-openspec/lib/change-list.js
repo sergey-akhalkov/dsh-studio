@@ -840,12 +840,14 @@ function defaultGitRunner(args, cwd) {
  * rows travel only in `archived`, and `counts` makes the root header complete
  * before the Specs segment has ever loaded.
  * @param workspace - absolute session working directory.
+ * @param options - an already running membership read to share, when the caller
+ *   read the same workspace's CLI rows for this version.
  * @throws a readable error for a missing CLI, no local root, a timeout, or malformed output.
  */
-export async function listWorkspaceChanges(workspace) {
+export async function listWorkspaceChanges(workspace, options = {}) {
     const [rows, capabilities] = await Promise.all([
-        readWorkspaceChangeRows(workspace),
-        listWorkspaceCapabilities(workspace),
+        options.rows ?? readWorkspaceChangeRows(workspace),
+        options.capabilities ?? listWorkspaceCapabilities(workspace),
     ]);
     const git = await readGitLog(workspace, ['openspec/specs', 'openspec/changes']);
     const root = canonicalRoot(workspace);
@@ -926,4 +928,79 @@ async function proposalFactsAt(root, directory) {
     catch {
         return { summary: null, why: null };
     }
+}
+/**
+ * List the active change rows `openspec list --json` reports.
+ *
+ * This is the cold Changes read: it never asks the CLI for the archive family,
+ * so a workspace with a large archive pays only for the active rows.
+ * @param workspace - absolute session working directory.
+ * @throws a readable error for a missing CLI, no local root, a timeout, or malformed output.
+ */
+export async function readActiveWorkspaceRows(workspace) {
+    const parsed = await runOpenSpecJson(workspace, ['list', '--json'], 'list');
+    if (!Array.isArray(parsed.changes))
+        throw new Error(MALFORMED_MESSAGE);
+    return parsed.changes.map(parseCliRow).filter((row) => !row.archived);
+}
+/** One row's file facts, joined from the workspace root and the batched Git log. */
+async function enrichRow(workspace, root, row, archived, git) {
+    const path = archived ? `openspec/changes/archive/${row.name}` : `openspec/changes/${row.name}`;
+    const directory = resolve(workspace, path);
+    // One delta walk feeds the presence count, the requirement count, and the
+    // capability ids the client observes.
+    const specFiles = deltaSpecFiles(root, directory);
+    const presence = presenceAt(workspace, directory, specFiles);
+    const facts = presence.proposal
+        ? await proposalFactsAt(root, directory)
+        : { summary: null, why: null };
+    const requirementCount = await deltaRequirementCount(specFiles);
+    return {
+        ...row,
+        archived,
+        phase: changePhase({ ...row, archived }),
+        archivedAt: archived ? archivedDate(row.name) : null,
+        summary: facts.summary,
+        why: facts.why,
+        requirementCount,
+        deltaCapabilities: specFiles.map((spec) => spec.capability),
+        commit: commitFor(git, path),
+        presence,
+    };
+}
+/**
+ * Enrich the active CLI rows with their file facts. Active cards state no
+ * commit fact, so this read performs no Git history call.
+ * @param workspace - absolute session working directory.
+ * @param rows - the CLI's active rows.
+ */
+export async function enrichActiveChanges(workspace, rows) {
+    const root = canonicalRoot(workspace);
+    return Promise.all(rows.map((row) => enrichRow(workspace, root, row, false, null)));
+}
+/** Newest-first archived rows for a bounded preview. */
+function newestArchived(rows, limit) {
+    return [...rows]
+        .sort((left, right) => {
+        const leftDate = archivedDate(left.name) ?? '';
+        const rightDate = archivedDate(right.name) ?? '';
+        if (leftDate !== rightDate)
+            return rightDate.localeCompare(leftDate);
+        return right.name.localeCompare(left.name);
+    })
+        .slice(0, limit);
+}
+/**
+ * Enrich archived rows with their card facts and the batched commit history.
+ * A limit enriches only the newest rows, which is all the empty Changes view
+ * shows; opening Archive asks for all of them.
+ * @param workspace - absolute session working directory.
+ * @param rows - the CLI's archived rows.
+ * @param limit - enrich only this many newest rows; absent enriches every row.
+ */
+export async function enrichArchivedChanges(workspace, rows, limit) {
+    const selected = limit === undefined ? [...rows] : newestArchived(rows, limit);
+    const git = selected.length === 0 ? [] : await readGitLog(workspace, ['openspec/changes/archive']);
+    const root = canonicalRoot(workspace);
+    return Promise.all(selected.map((row) => enrichRow(workspace, root, row, true, git)));
 }

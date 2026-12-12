@@ -2,8 +2,15 @@ import { readdirSync, realpathSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { join, relative, resolve, sep } from 'node:path';
 import { archivedDate, artifactPresent, artifactReadMessage, canonicalRoot, capabilityReadMessage, changePhase, commitFor, containedArtifact, containedItem, deltaSpecFiles, isoMtime, listWorkspaceCapabilities, newestModified, planningRoot, proposalSummary, purposeSection, readGitLog, readWorkspaceChangeRows, requireSafeCliName, runOpenSpecJson, scanArchiveProducers, specsRoot, } from './change-list.js';
-/** The requested change or capability is not in the CLI's list for the workspace. */
+/** The requested capability or change is not in the CLI's list for the workspace. */
 export class UnreportedItemError extends Error {
+}
+/** Validate a capability against the current inventory before any named read. */
+export function assertReportedCapability(inventory, id) {
+    const capability = inventory.find((entry) => entry.id === id);
+    if (capability === undefined)
+        throw new UnreportedItemError(unreportedCapabilityMessage(id));
+    return capability;
 }
 /** The requested change is not in the CLI's list for this workspace. */
 export function unreportedChangeMessage(name) {
@@ -432,14 +439,11 @@ function historyEntries(producers, archivedRows, git) {
     return entries;
 }
 /**
- * Read one change's artifact bodies, deltas, task files and progress.
- * @param workspace - absolute session working directory.
- * @param name - a change name the CLI reports for the matching family.
- * @param archived - resolve the name against the archived list only.
- * @throws a readable error when the change is unreported, escapes the root, or an artifact is unreadable.
+ * Validate the CLI membership of the requested family, then the change's
+ * directory containment. Every named CLI call and file read starts after both.
  */
-export async function readWorkspaceChange(workspace, name, archived = false) {
-    const rows = await readWorkspaceChangeRows(workspace);
+async function changeLocation(workspace, name, archived, options) {
+    const rows = await (options.rows ?? readWorkspaceChangeRows(workspace));
     const family = archived ? rows.archived : rows.changes;
     const row = family.find((change) => change.name === name);
     if (row === undefined) {
@@ -450,38 +454,35 @@ export async function readWorkspaceChange(workspace, name, archived = false) {
     if (containedArtifact(root, directory, artifactReadMessage) === null) {
         throw new Error(artifactReadMessage(directory, 'the change directory is missing'));
     }
-    // The membership and containment checks above gate every named CLI call.
-    // The remaining reads are independent of one another, so they start together
-    // instead of waiting for the previous one: the artifacts and delta specs, the
-    // active `show` read (once the proposal proves it is needed), the `status`
-    // read inside the task files, and the git log.
-    // The synchronous scan can throw; run it before any read promise exists so a
-    // sibling rejection cannot become an unhandled rejection.
-    const specFiles = deltaSpecFiles(root, directory);
-    const proposalRead = readOptionalArtifact(root, join(directory, 'proposal.md'));
-    const artifacts = Promise.all([
-        proposalRead,
+    return { row, root, directory, specFiles: deltaSpecFiles(root, directory) };
+}
+/**
+ * Read one change's header, artifact files and delta spec bodies.
+ *
+ * No `show`, `status` or Git read runs here, so the requested artifact renders
+ * as soon as its file facts are ready. Archived deltas parse from the files this
+ * read already holds; an active change's structured deltas come from the extra
+ * read, because they need the CLI.
+ * @param workspace - absolute session working directory.
+ * @param name - a change name the CLI reports for the matching family.
+ * @param archived - resolve the name against the archived list only.
+ * @param options - the current CLI membership read to share with the list route.
+ * @throws a readable error when the change is unreported, escapes the root, or an artifact is unreadable.
+ */
+export async function readWorkspaceChangeHeader(workspace, name, archived = false, options = {}) {
+    const { row, root, directory, specFiles } = await changeLocation(workspace, name, archived, options);
+    const [proposal, design, tasks] = await Promise.all([
+        readOptionalArtifact(root, join(directory, 'proposal.md')),
         readOptionalArtifact(root, join(directory, 'design.md')),
         readOptionalArtifact(root, join(directory, 'tasks.md')),
     ]);
-    const specReads = Promise.all(specFiles.map(async ({ capability, file }) => ({
+    const specs = await Promise.all(specFiles.map(async ({ capability, file }) => ({
         capability,
         ...(await readRequiredArtifact(root, file)),
     })));
-    const deltaReads = archived
-        ? specReads.then((loaded) => archivedDeltas(specFiles, new Map(loaded.map((spec) => [spec.capability, spec.body]))))
-        : proposalRead.then((proposal) => (proposal === null ? [] : activeDeltas(workspace, name)));
-    const taskFileReads = readTaskFiles(workspace, root, directory, name, archived);
-    const path = archived ? `openspec/changes/archive/${name}` : `openspec/changes/${name}`;
-    const gitRead = readGitLog(workspace, [path]);
-    const [artifactValues, specs, deltas, taskFiles, git] = await Promise.all([
-        artifacts,
-        specReads,
-        deltaReads,
-        taskFileReads,
-        gitRead,
-    ]);
-    const [proposal, design, tasks] = artifactValues;
+    const deltas = archived
+        ? archivedDeltas(specFiles, new Map(specs.map((spec) => [spec.capability, spec.body])))
+        : undefined;
     return {
         name: row.name,
         status: row.status,
@@ -497,7 +498,6 @@ export async function readWorkspaceChange(workspace, name, archived = false) {
             ...(tasks === null ? [] : [tasks.modified]),
             ...specs.map((spec) => spec.modified),
         ]),
-        commit: commitFor(git, path),
         presence: {
             proposal: proposal !== null,
             design: design !== null,
@@ -510,21 +510,79 @@ export async function readWorkspaceChange(workspace, name, archived = false) {
             tasks: tasks?.body ?? null,
         },
         specs,
-        deltas,
-        taskFiles,
+        ...(deltas === undefined ? {} : { deltas }),
+    };
+}
+/**
+ * Read the parts an opened change still needs: structured deltas, task files
+ * and the commit fact. Each is independent and starts together.
+ * @param workspace - absolute session working directory.
+ * @param name - a change name the CLI reports for the matching family.
+ * @param archived - resolve the name against the archived list only.
+ * @param options - the current CLI membership read to share with the list route.
+ */
+export async function readWorkspaceChangeExtra(workspace, name, archived = false, options = {}) {
+    const { root, directory, specFiles } = await changeLocation(workspace, name, archived, options);
+    const proposalRead = readOptionalArtifact(root, join(directory, 'proposal.md'));
+    const deltaReads = archived
+        ? Promise.all(specFiles.map(async ({ capability, file }) => ({
+            capability,
+            ...(await readRequiredArtifact(root, file)),
+        }))).then((loaded) => archivedDeltas(specFiles, new Map(loaded.map((spec) => [spec.capability, spec.body]))))
+        : proposalRead.then((proposal) => (proposal === null ? [] : activeDeltas(workspace, name)));
+    const taskFileReads = readTaskFiles(workspace, root, directory, name, archived);
+    const path = archived ? `openspec/changes/archive/${name}` : `openspec/changes/${name}`;
+    const gitRead = readGitLog(workspace, [path]);
+    const [deltas, taskFiles, git] = await Promise.all([deltaReads, taskFileReads, gitRead]);
+    return { commit: commitFor(git, path), deltas, taskFiles };
+}
+/**
+ * Read one change's artifact bodies, deltas, task files and progress.
+ * @param workspace - absolute session working directory.
+ * @param name - a change name the CLI reports for the matching family.
+ * @param archived - resolve the name against the archived list only.
+ * @param options - the current CLI membership read to share with the list route.
+ * @throws a readable error when the change is unreported, escapes the root, or an artifact is unreadable.
+ */
+export async function readWorkspaceChange(workspace, name, archived = false, options = {}) {
+    const rows = options.rows ?? readWorkspaceChangeRows(workspace);
+    const [header, extra] = await Promise.all([
+        readWorkspaceChangeHeader(workspace, name, archived, { rows }),
+        readWorkspaceChangeExtra(workspace, name, archived, { rows }),
+    ]);
+    return { ...header, ...extra };
+}
+/** Run at most `max` reads at once; the rest wait their turn. */
+export function limitConcurrency(max) {
+    let active = 0;
+    const waiting = [];
+    return async (run) => {
+        if (active >= max)
+            await new Promise((resolve) => waiting.push(resolve));
+        active += 1;
+        try {
+            return await run();
+        }
+        finally {
+            active -= 1;
+            waiting.shift()?.();
+        }
     };
 }
 /** The capability rows for the Specs segment, with purpose and provenance. */
-async function capabilityRows(workspace) {
-    const [inventory, changes, producers] = await Promise.all([
-        listWorkspaceCapabilities(workspace),
-        readWorkspaceChangeRows(workspace),
-        Promise.resolve().then(() => scanArchiveProducers(workspace)),
+async function capabilityRows(workspace, options = {}) {
+    const inventory = options.inventory ?? listWorkspaceCapabilities(workspace);
+    const [capabilities, changes, producers] = await Promise.all([
+        inventory,
+        options.rows ?? readWorkspaceChangeRows(workspace),
+        options.producers ?? Promise.resolve().then(() => scanArchiveProducers(workspace)),
     ]);
     const archivedRows = new Map(changes.archived.map((row) => [row.name, row]));
     const git = await readGitLog(workspace, ['openspec/specs', 'openspec/changes/archive']);
     const root = canonicalRoot(workspace);
-    const rows = await Promise.all(inventory.map(async (capability) => {
+    const overview = options.overview ?? ((id) => readCapabilityOverview(workspace, id));
+    const bound = limitConcurrency(4);
+    const rows = await Promise.all(capabilities.map(async (capability) => {
         const file = join(specsRoot(workspace), capability.id, 'spec.md');
         const actual = containedArtifact(root, file, capabilityReadMessage);
         let body = '';
@@ -546,7 +604,7 @@ async function capabilityRows(workspace) {
         return {
             id: capability.id,
             requirementCount: capability.requirementCount,
-            purpose: purposeSection(body) ?? (await capabilityOverview(workspace, capability.id)),
+            purpose: purposeSection(body) ?? (await bound(() => overview(capability.id)).catch(() => '')),
             modified,
             lastChange: history[0] ?? null,
             // The accepted spec FILE, not a newer neighbouring file in its directory.
@@ -556,7 +614,7 @@ async function capabilityRows(workspace) {
     return rows;
 }
 /** The CLI's normalized overview for a capability, or '' when it cannot be read. */
-async function capabilityOverview(workspace, id) {
+export async function readCapabilityOverview(workspace, id) {
     try {
         requireSafeCliName(id, 'capability');
         const parsed = await runOpenSpecJson(workspace, ['show', id, '--json', '--type', 'spec'], 'show --type spec');
@@ -570,31 +628,57 @@ async function capabilityOverview(workspace, id) {
 /**
  * List the capability inventory with purpose, last modification and provenance.
  * @param workspace - absolute session working directory.
+ * @param options - current-version inventory, membership and producer reads to
+ *   share with the other routes; the overview fallback is bounded here.
  * @throws a readable error for a missing CLI, no local root, a timeout, or malformed output.
  */
-export async function listWorkspaceCapabilityRows(workspace) {
-    return capabilityRows(workspace);
+export async function listWorkspaceCapabilityRows(workspace, options = {}) {
+    return capabilityRows(workspace, options);
 }
-/**
- * Read one capability's accepted spec, structured requirements and history.
- * @param workspace - absolute session working directory.
- * @param id - a capability id the CLI reports for this workspace.
- * @throws a readable error when the capability is unreported, escapes the root, or an artifact is unreadable.
- */
-export async function readWorkspaceCapability(workspace, id) {
-    const inventory = await listWorkspaceCapabilities(workspace);
+/** Validate a capability against the current inventory and read its spec body. */
+async function capabilityLocation(workspace, id, options) {
+    const inventory = await (options.inventory ?? listWorkspaceCapabilities(workspace));
     const capability = inventory.find((entry) => entry.id === id);
     if (capability === undefined)
         throw new UnreportedItemError(unreportedCapabilityMessage(id));
     requireSafeCliName(id, 'capability');
     const root = canonicalRoot(workspace);
     const file = join(containedItem(specsRoot(workspace), id), 'spec.md');
-    // The containment check inside this read must pass before any named CLI
-    // call; the remaining reads then start together.
+    // The containment check passes before any named CLI call.
     const artifact = await readRequiredCapability(root, file);
+    return { capability, artifact };
+}
+/**
+ * Read one capability's accepted spec body before its requirements and history.
+ * @param workspace - absolute session working directory.
+ * @param id - a capability id the CLI reports for this workspace.
+ * @param options - the current-version inventory read to share.
+ * @throws a readable error when the capability is unreported, escapes the root, or its file is unreadable.
+ */
+export async function readWorkspaceCapabilityHeader(workspace, id, options = {}) {
+    const { capability, artifact } = await capabilityLocation(workspace, id, options);
+    return {
+        id: capability.id,
+        requirementCount: capability.requirementCount,
+        body: artifact.body,
+        modified: artifact.modified,
+        purpose: purposeSection(artifact.body),
+    };
+}
+/**
+ * Read the requirements, history and provenance of one capability.
+ * @param workspace - absolute session working directory.
+ * @param id - a capability id the CLI reports for this workspace.
+ * @param options - the current-version inventory, membership and producer reads to share.
+ * @throws a readable error when the capability is unreported or escapes the root.
+ */
+export async function readWorkspaceCapabilityExtra(workspace, id, options = {}) {
+    const { artifact } = await capabilityLocation(workspace, id, options);
     const showRead = runOpenSpecJson(workspace, ['show', id, '--json', '--type', 'spec'], 'show --type spec');
-    const changesRead = readWorkspaceChangeRows(workspace);
-    const producersRead = Promise.resolve().then(() => scanArchiveProducers(workspace).get(id) ?? []);
+    const changesRead = options.rows ?? readWorkspaceChangeRows(workspace);
+    const producersRead = options.producers === undefined
+        ? Promise.resolve().then(() => scanArchiveProducers(workspace).get(id) ?? [])
+        : Promise.resolve(options.producers).then((producers) => producers.get(id) ?? []);
     const specFile = `openspec/specs/${id}/spec.md`;
     const gitRead = producersRead.then((producers) => readGitLog(workspace, [
         specFile,
@@ -611,15 +695,35 @@ export async function readWorkspaceCapability(workspace, id) {
     const archivedRows = new Map(changes.archived.map((row) => [row.name, row]));
     const history = historyEntries(producers, archivedRows, git);
     return {
-        id: capability.id,
-        requirementCount: capability.requirementCount,
         purpose: purposeSection(artifact.body) ??
             (overview === null ? '' : overview.replace(/\s+/g, ' ').trim()),
-        modified: artifact.modified,
-        lastChange: history[0] ?? null,
-        commit: commitFor(git, specFile),
-        body: artifact.body,
         requirements,
         history,
+        commit: commitFor(git, specFile),
+    };
+}
+/**
+ * Read one capability's accepted spec, structured requirements and history.
+ * @param workspace - absolute session working directory.
+ * @param id - a capability id the CLI reports for this workspace.
+ * @param options - the current-version inventory, membership and producer reads to share.
+ * @throws a readable error when the capability is unreported, escapes the root, or an artifact is unreadable.
+ */
+export async function readWorkspaceCapability(workspace, id, options = {}) {
+    const inventory = options.inventory ?? listWorkspaceCapabilities(workspace);
+    const [header, extra] = await Promise.all([
+        readWorkspaceCapabilityHeader(workspace, id, { ...options, inventory }),
+        readWorkspaceCapabilityExtra(workspace, id, { ...options, inventory }),
+    ]);
+    return {
+        id: header.id,
+        requirementCount: header.requirementCount,
+        body: header.body,
+        modified: header.modified,
+        purpose: extra.purpose,
+        requirements: extra.requirements,
+        history: extra.history,
+        lastChange: extra.history[0] ?? null,
+        commit: extra.commit,
     };
 }

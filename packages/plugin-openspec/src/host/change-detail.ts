@@ -169,8 +169,18 @@ export interface CapabilityReadOptions extends WorkspaceReadOptions {
   readonly overview?: (id: string) => Promise<string>
 }
 
-/** The requested change or capability is not in the CLI's list for the workspace. */
+/** The requested capability or change is not in the CLI's list for the workspace. */
 export class UnreportedItemError extends Error {}
+
+/** Validate a capability against the current inventory before any named read. */
+export function assertReportedCapability(
+  inventory: readonly CapabilitySummary[],
+  id: string,
+): CapabilitySummary {
+  const capability = inventory.find((entry) => entry.id === id)
+  if (capability === undefined) throw new UnreportedItemError(unreportedCapabilityMessage(id))
+  return capability
+}
 
 /** The requested change is not in the CLI's list for this workspace. */
 export function unreportedChangeMessage(name: string): string {
