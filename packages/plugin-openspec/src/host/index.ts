@@ -9,6 +9,7 @@ import type { PromptSection } from '@deepseek-ai/dsh-system-prompt'
 import {
   assertReportedCapability,
   type CapabilityReadOptions,
+  type ChangeArtifactKind,
   capabilitySpecVersion,
   limitConcurrency,
   listWorkspaceCapabilityRows,
@@ -17,8 +18,12 @@ import {
   readWorkspaceCapabilityExtra,
   readWorkspaceCapabilityHeader,
   readWorkspaceChange,
+  readWorkspaceChangeBodies,
+  readWorkspaceChangeCommit,
+  readWorkspaceChangeDeltas,
   readWorkspaceChangeExtra,
   readWorkspaceChangeHeader,
+  readWorkspaceChangeTasks,
   UnreportedItemError,
 } from './change-detail.js'
 import {
@@ -293,6 +298,24 @@ export const SPECS_ROUTE = '/api/plugins/dsh-studio-openspec/specs'
  * the change, never a path.
  */
 export const ARCHIVE_ROUTE = '/api/plugins/dsh-studio-openspec/archive'
+
+/** The artifact kinds a change detail can carry before its other bodies arrive. */
+const CHANGE_ARTIFACTS: readonly ChangeArtifactKind[] = ['proposal', 'design', 'specs', 'tasks']
+
+/** Whether a request's artifact selector names one real artifact. */
+function isChangeArtifact(value: string): value is ChangeArtifactKind {
+  return (CHANGE_ARTIFACTS as readonly string[]).includes(value)
+}
+
+/** The named reads a change detail can perform after its first paint. */
+const CHANGE_PARTS = ['bodies', 'deltas', 'tasks', 'commit'] as const
+
+type ChangePart = (typeof CHANGE_PARTS)[number]
+
+/** Whether a request's part selector names one named read. */
+function isChangePart(value: string): value is ChangePart {
+  return (CHANGE_PARTS as readonly string[]).includes(value)
+}
 
 /** One exact Fetch route of the Host Connection service. */
 interface FetchRoute {
@@ -825,13 +848,23 @@ function registerRoutes(ctx: Context): void {
         }
         const archived = params.get('archived') === '1'
         const family = archived ? 'archived' : 'active'
+        const requestedArtifact = params.get('artifact')
+        const artifact =
+          requestedArtifact === 'auto' || requestedArtifact === null
+            ? undefined
+            : isChangeArtifact(requestedArtifact)
+              ? requestedArtifact
+              : 'invalid'
+        if (artifact === 'invalid') {
+          return jsonResponse(400, { error: 'The requested artifact is not a known kind.' })
+        }
         try {
           if (params.get('fast') === '1') {
             const result = await routeRead(
               reads,
               workspace,
               request,
-              `change-header:${family}:${name}`,
+              `change-header:${family}:${name}:${requestedArtifact ?? 'legacy'}`,
               async (fresh) => {
                 const rows = archived
                   ? await workspaceMembership(reads, workspace, fresh)
@@ -839,8 +872,17 @@ function registerRoutes(ctx: Context): void {
                 return {
                   change: await readWorkspaceChangeHeader(workspace, name, archived, {
                     rows: rows.value,
+                    ...(requestedArtifact === null ? {} : { artifact: artifact ?? 'auto' }),
                   }),
-                  pending: archived ? ['tasks', 'commit'] : ['deltas', 'tasks', 'commit'],
+                  // An artifact request marks a Host that reads parts on demand:
+                  // the rest are deferred and advertised by name.
+                  pending:
+                    requestedArtifact === null
+                      ? archived
+                        ? ['tasks', 'commit']
+                        : ['deltas', 'tasks', 'commit']
+                      : ['bodies', 'deltas', 'tasks', 'commit'],
+                  ...(requestedArtifact === null ? {} : { parts: true }),
                 }
               },
             )
@@ -863,6 +905,46 @@ function registerRoutes(ctx: Context): void {
                   extra: await readWorkspaceChangeExtra(workspace, name, archived, {
                     rows: rows.value,
                   }),
+                }
+              },
+            )
+            return jsonResponse(200, {
+              ...result.value,
+              ...readResponse(workspace, result.version),
+            })
+          }
+          const part = params.get('part')
+          if (part !== null) {
+            if (!isChangePart(part)) {
+              return jsonResponse(400, { error: 'The requested part is not known.' })
+            }
+            const result = await routeRead(
+              reads,
+              workspace,
+              request,
+              `change-${part}:${family}:${name}`,
+              async (fresh) => {
+                const rows = archived
+                  ? await workspaceMembership(reads, workspace, fresh)
+                  : await workspaceActiveMembership(reads, workspace, fresh)
+                const options = { rows: rows.value }
+                switch (part) {
+                  case 'bodies':
+                    return {
+                      bodies: await readWorkspaceChangeBodies(workspace, name, archived, options),
+                    }
+                  case 'deltas':
+                    return {
+                      deltas: await readWorkspaceChangeDeltas(workspace, name, archived, options),
+                    }
+                  case 'tasks':
+                    return {
+                      taskFiles: await readWorkspaceChangeTasks(workspace, name, archived, options),
+                    }
+                  case 'commit':
+                    return {
+                      commit: await readWorkspaceChangeCommit(workspace, name, archived, options),
+                    }
                 }
               },
             )

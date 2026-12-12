@@ -240,6 +240,8 @@ export interface HistoryEntry {
 export interface TaskFile {
   readonly path: string
   readonly body: string
+  /** The file's own ISO modification time; absent on an older host. */
+  readonly modified?: string
 }
 
 /** One change's artifact bodies, delta specs, and progress. */
@@ -263,6 +265,10 @@ export interface ChangeDetail {
   readonly commit?: CommitFact | null
   readonly deltas?: readonly Delta[]
   readonly taskFiles?: readonly TaskFile[]
+  /** Task files the local walk found; their bodies may still be deferred. */
+  readonly taskFilePaths?: readonly string[]
+  /** The artifact the first response already carries. */
+  readonly initial?: ArtifactKind
   /** Reads the fast part still waits for; absent means the view is complete. */
   readonly pending?: readonly string[]
   readonly workspace?: string
@@ -273,6 +279,29 @@ export interface ChangeDetail {
 export interface ChangeHeaderResponse {
   readonly change: ChangeDetail
   readonly pending: readonly string[]
+  /** The Host serves the deferred parts on demand; absent means the older read. */
+  readonly parts?: boolean
+  readonly workspace?: string
+  readonly version?: number
+}
+
+/** The artifact bodies a change detail defers until after its first paint. */
+export interface ChangeBodies {
+  readonly artifacts: {
+    readonly proposal: string | null
+    readonly design: string | null
+    readonly tasks: string | null
+  }
+  readonly specs: readonly DeltaSpec[]
+  /** Archived deltas parse from the bodies read with them. */
+  readonly deltas?: readonly Delta[]
+  readonly summary?: string | null
+  readonly taskFilePaths?: readonly string[]
+}
+
+/** The deferred-bodies response. */
+export interface ChangeBodiesResponse {
+  readonly bodies: ChangeBodies
   readonly workspace?: string
   readonly version?: number
 }
@@ -1030,10 +1059,21 @@ export const ARTIFACT_KINDS: readonly ArtifactKind[] = ['proposal', 'design', 's
 
 /** Whether the change carries this artifact kind. */
 export function hasArtifact(change: ChangeDetail, kind: ArtifactKind): boolean {
-  if (kind === 'specs') return (change.deltas?.length ?? 0) > 0 || change.specs.length > 0
+  if (kind === 'specs') {
+    return (
+      (change.deltas?.length ?? 0) > 0 ||
+      change.specs.length > 0 ||
+      (change.presence?.specs ?? 0) > 0
+    )
+  }
   // Archived changes may carry only nested tasks/**/*.md files.
-  if (kind === 'tasks')
-    return change.artifacts.tasks !== null || (change.taskFiles?.length ?? 0) > 0
+  if (kind === 'tasks') {
+    return (
+      change.artifacts.tasks !== null ||
+      (change.taskFiles?.length ?? 0) > 0 ||
+      (change.taskFilePaths?.length ?? 0) > 0
+    )
+  }
   return change.artifacts[kind] !== null
 }
 
@@ -1359,9 +1399,26 @@ function decodeTaskFiles(value: unknown): TaskFile[] | undefined {
   for (const entry of value) {
     if (!isRecord(entry) || typeof entry.path !== 'string' || typeof entry.body !== 'string')
       return undefined
-    files.push({ path: entry.path, body: entry.body })
+    files.push({
+      path: entry.path,
+      body: entry.body,
+      ...(typeof entry.modified === 'string' ? { modified: entry.modified } : {}),
+    })
   }
   return files
+}
+
+/** One artifact selector the first response used; a malformed value is dropped. */
+function decodeArtifactKind(value: unknown): ArtifactKind | undefined {
+  return value === 'proposal' || value === 'design' || value === 'specs' || value === 'tasks'
+    ? value
+    : undefined
+}
+
+/** Workspace-relative task paths from the local walk; a malformed value is dropped. */
+function decodeTaskFilePaths(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined
+  return value.filter((entry): entry is string => typeof entry === 'string' && entry !== '')
 }
 
 function decodeChangeDetail(value: unknown): ChangeDetail | undefined {
@@ -1378,6 +1435,8 @@ function decodeChangeDetail(value: unknown): ChangeDetail | undefined {
   )
     return undefined
   const phase = decodePhase(value.phase)
+  const initial = decodeArtifactKind(value.initial)
+  const taskFilePaths = decodeTaskFilePaths(value.taskFilePaths)
   return {
     name: value.name,
     status: typeof value.status === 'string' ? value.status : 'no-tasks',
@@ -1388,6 +1447,8 @@ function decodeChangeDetail(value: unknown): ChangeDetail | undefined {
     modified: stringOrNull(value.modified),
     deltas,
     ...(taskFiles.length === 0 ? {} : { taskFiles }),
+    ...(taskFilePaths === undefined ? {} : { taskFilePaths }),
+    ...(initial === undefined ? {} : { initial }),
     ...(value.presence === undefined ? {} : { presence: decodePresence(value.presence) }),
     ...(phase === undefined ? {} : { phase }),
     ...(typeof value.archived === 'boolean' ? { archived: value.archived } : {}),
@@ -1481,6 +1542,87 @@ export function decodeCapabilityExtra(body: Record<string, unknown>): Capability
     requirements,
     history,
     commit: decodeCommit(extra.commit),
+  }
+}
+
+/** Decode the deferred change bodies; malformed parts are not understood. */
+export function decodeChangeBodies(body: Record<string, unknown>): ChangeBodies | undefined {
+  if (!isRecord(body.bodies)) return undefined
+  const bodies = body.bodies
+  const artifacts = decodeArtifacts(bodies.artifacts)
+  const specs = decodeDeltaSpecs(bodies.specs)
+  const deltas = decodeDeltas(bodies.deltas)
+  if (artifacts === undefined || specs === undefined || deltas === undefined) return undefined
+  const taskFilePaths = decodeTaskFilePaths(bodies.taskFilePaths)
+  return {
+    artifacts,
+    specs,
+    ...(bodies.deltas === undefined ? {} : { deltas }),
+    ...(bodies.summary === undefined ? {} : { summary: summaryText(bodies.summary) }),
+    ...(taskFilePaths === undefined ? {} : { taskFilePaths }),
+  }
+}
+
+/** The named change reads an opened detail can perform after its first paint. */
+export interface ChangeParts {
+  readonly bodies?: ChangeBodies
+  readonly deltas?: readonly Delta[]
+  readonly taskFiles?: readonly TaskFile[]
+  readonly commit?: CommitFact | null
+}
+
+/** Whether one advertised pending name was answered by the parts merged so far. */
+function partSettled(part: string, parts: ChangeParts): boolean {
+  if (part === 'bodies') return parts.bodies !== undefined
+  if (part === 'deltas') return parts.deltas !== undefined || parts.bodies?.deltas !== undefined
+  if (part === 'tasks') return parts.taskFiles !== undefined
+  if (part === 'commit') return parts.commit !== undefined
+  return false
+}
+
+/** The newest parseable ISO time among the given values. */
+function newestOf(times: readonly (string | null | undefined)[]): string | null {
+  let newest: string | null = null
+  for (const time of times) {
+    if (typeof time !== 'string' || Number.isNaN(Date.parse(time))) continue
+    if (newest === null || Date.parse(time) > Date.parse(newest)) newest = time
+  }
+  return newest
+}
+
+/**
+ * Merge the named reads into the painted detail. Deferred bodies replace their
+ * artifact fields, task file times may advance the modification fact, and each
+ * merged part leaves the pending list.
+ */
+export function mergeChangeParts(detail: ChangeDetail, parts: ChangeParts): ChangeDetail {
+  if (
+    parts.bodies === undefined &&
+    parts.deltas === undefined &&
+    parts.taskFiles === undefined &&
+    parts.commit === undefined
+  ) {
+    return detail
+  }
+  const bodies = parts.bodies
+  const taskFiles = parts.taskFiles ?? detail.taskFiles
+  return {
+    ...detail,
+    ...(bodies === undefined
+      ? {}
+      : {
+          artifacts: bodies.artifacts,
+          specs: bodies.specs,
+          ...(bodies.deltas === undefined ? {} : { deltas: bodies.deltas }),
+          summary: summaryText(detail.summary) ?? bodies.summary ?? detail.summary,
+          ...(bodies.taskFilePaths === undefined ? {} : { taskFilePaths: bodies.taskFilePaths }),
+        }),
+    ...(parts.deltas === undefined ? {} : { deltas: parts.deltas }),
+    ...(taskFiles === undefined ? {} : { taskFiles }),
+    ...(parts.commit === undefined ? {} : { commit: parts.commit }),
+    // A schema-defined task path may carry the newest time the header had not seen.
+    modified: newestOf([detail.modified, ...(taskFiles ?? []).map((file) => file.modified)]),
+    pending: (detail.pending ?? []).filter((part) => !partSettled(part, parts)),
   }
 }
 
@@ -1814,12 +1956,13 @@ export async function requestChange(
   )
 }
 
-/** Read a change's header and requested artifact before its named readers. */
+/** Read a change's header and one artifact body before its named readers. */
 export async function requestChangeFast(
   sessionId: string,
   name: string,
   archived = false,
   fresh = false,
+  artifact?: ArtifactKind | 'auto',
 ): Promise<ChangeHeaderResponse> {
   return request(
     sessionId,
@@ -1828,7 +1971,7 @@ export async function requestChangeFast(
     archived,
     `${CHANGE_PATH}?session=${encodeURIComponent(sessionId)}&name=${encodeURIComponent(name)}${
       archived ? '&archived=1' : ''
-    }&fast=1${freshness(sessionId, fresh)}`,
+    }&fast=1${artifact === undefined ? '' : `&artifact=${artifact}`}${freshness(sessionId, fresh)}`,
     'The OpenSpec change request failed',
     'The OpenSpec change response was not understood.',
     (body) => {
@@ -1840,6 +1983,7 @@ export async function requestChangeFast(
       return {
         change: pending.length === 0 ? change : { ...change, pending },
         pending,
+        ...(body.parts === true ? { parts: true } : {}),
         ...(workspace === undefined ? {} : { workspace }),
         ...(version === undefined ? {} : { version }),
       }
@@ -1875,6 +2019,104 @@ export async function requestChangeRest(
         ...(version === undefined ? {} : { version }),
       }
     },
+    false,
+  )
+}
+
+/** One named change-part URL: the same route with the part selector. */
+function changePartPath(
+  sessionId: string,
+  name: string,
+  archived: boolean,
+  part: 'bodies' | 'deltas' | 'tasks' | 'commit',
+): string {
+  return `${CHANGE_PATH}?session=${encodeURIComponent(sessionId)}&name=${encodeURIComponent(name)}${
+    archived ? '&archived=1' : ''
+  }&part=${part}`
+}
+
+/** Read the artifact bodies a change header deferred. */
+export async function requestChangeBodies(
+  sessionId: string,
+  name: string,
+  archived = false,
+): Promise<ChangeBodiesResponse> {
+  return request(
+    sessionId,
+    'change',
+    name,
+    archived,
+    changePartPath(sessionId, name, archived, 'bodies'),
+    'The OpenSpec change bodies request failed',
+    'The OpenSpec change bodies response was not understood.',
+    (body) => {
+      const bodies = decodeChangeBodies(body)
+      if (bodies === undefined) return undefined
+      const workspace = typeof body.workspace === 'string' ? body.workspace : undefined
+      const version = integer(body.version)
+      return {
+        bodies,
+        ...(workspace === undefined ? {} : { workspace }),
+        ...(version === undefined ? {} : { version }),
+      }
+    },
+    false,
+  )
+}
+
+/** Read the structured deltas of an opened change. */
+export async function requestChangeDeltas(
+  sessionId: string,
+  name: string,
+  archived = false,
+): Promise<readonly Delta[]> {
+  return request(
+    sessionId,
+    'change',
+    name,
+    archived,
+    changePartPath(sessionId, name, archived, 'deltas'),
+    'The OpenSpec change deltas request failed',
+    'The OpenSpec change deltas response was not understood.',
+    (body) => decodeDeltas(body.deltas),
+    false,
+  )
+}
+
+/** Read the task files of an opened change, with their modification times. */
+export async function requestChangeTasks(
+  sessionId: string,
+  name: string,
+  archived = false,
+): Promise<readonly TaskFile[]> {
+  return request(
+    sessionId,
+    'change',
+    name,
+    archived,
+    changePartPath(sessionId, name, archived, 'tasks'),
+    'The OpenSpec change task files request failed',
+    'The OpenSpec change task files response was not understood.',
+    (body) => decodeTaskFiles(body.taskFiles),
+    false,
+  )
+}
+
+/** Read one change's commit fact. */
+export async function requestChangeCommit(
+  sessionId: string,
+  name: string,
+  archived = false,
+): Promise<CommitFact | null> {
+  return request(
+    sessionId,
+    'change',
+    name,
+    archived,
+    changePartPath(sessionId, name, archived, 'commit'),
+    'The OpenSpec change commit request failed',
+    'The OpenSpec change commit response was not understood.',
+    (body) => (body.commit === undefined ? null : decodeCommit(body.commit)),
     false,
   )
 }

@@ -41,11 +41,14 @@ import {
   type CapabilityExtraResponse,
   type CapabilityHeaderResponse,
   type CapabilitySummary,
+  type ChangeBodiesResponse,
   type ChangeDetail,
   type ChangeExtraResponse,
   type ChangeHeaderResponse,
   type ChangeListResponse,
+  type ChangeParts,
   type ChangeRow,
+  type CommitFact,
   type CountsResponse,
   canOpenOpenSpec,
   capabilityAddress,
@@ -72,6 +75,7 @@ import {
   matchesQuery,
   mergeCapabilityDetail,
   mergeChangeDetail,
+  mergeChangeParts,
   OPENSPEC_ID,
   OPENSPEC_KIND,
   observedChange,
@@ -102,9 +106,13 @@ import {
   requestCapabilities,
   requestCapabilityFast,
   requestCapabilityRest,
+  requestChangeBodies,
+  requestChangeCommit,
+  requestChangeDeltas,
   requestChangeFast,
   requestChangeList,
   requestChangeRest,
+  requestChangeTasks,
   requestLiveReviews,
   requestPreview,
   requestTotalSegment,
@@ -1035,6 +1043,207 @@ function useLiveReviews(
   return live
 }
 
+/** One named read a change detail performs after its first paint. */
+type ChangePart = 'bodies' | 'deltas' | 'tasks' | 'commit'
+
+interface ChangeReadOptions {
+  readonly fast: (fresh: boolean) => Promise<ChangeHeaderResponse>
+  /** The older single extra read, used when the Host does not serve parts. */
+  readonly rest: () => Promise<ChangeExtraResponse>
+  readonly bodies: () => Promise<ChangeBodiesResponse>
+  readonly deltas: () => Promise<readonly Delta[]>
+  readonly tasks: () => Promise<readonly TaskFile[]>
+  readonly commit: () => Promise<CommitFact | null>
+}
+
+/** The named reads the selected artifact needs; the commit fact always does. */
+function changePartsFor(
+  detail: ChangeDetail,
+  artifact: ArtifactKind | undefined,
+  archived: boolean,
+): readonly ChangePart[] {
+  const kind = artifact ?? detail.initial ?? initialArtifact(detail)
+  const parts: ChangePart[] = ['bodies', 'commit']
+  if (kind === 'specs' && !archived) parts.push('deltas')
+  if (kind === 'tasks') parts.push('tasks')
+  return parts
+}
+
+/**
+ * The change detail's first paint plus its named after-paint reads.
+ *
+ * The header and the requested artifact render as soon as the fast response
+ * settles. The other bodies, the structured deltas, the task files and the
+ * commit fact are then requested only when the selected artifact needs them and
+ * merged as each completes; a failed named read keeps the shown detail and
+ * reports its cause. A Host that does not advertise parts is read through the
+ * one older extra request instead.
+ */
+function useChangeRead(options: ChangeReadOptions): ReadHandle<ChangeDetail> & {
+  ensure(artifact?: ArtifactKind): void
+} {
+  const [state, setState] = useState<ReadState<ChangeDetail>>(LOADING)
+  const [refreshing, setRefreshing] = useState(false)
+  const [failure, setFailure] = useState<string | undefined>(undefined)
+  const sequence = useRef(0)
+  const shown = useRef<ChangeDetail | undefined>(undefined)
+  const base = useRef<ChangeDetail | undefined>(undefined)
+  const parts = useRef<ChangeParts>({})
+  const requested = useRef(new Set<ChangePart>())
+  const due = useRef(new Set<ChangePart>())
+  const failures = useRef(new Map<ChangePart, string>())
+  // Only a Host that advertised parts is asked for them; an older one uses rest.
+  const servesParts = useRef(false)
+  if (state.phase === 'ready') shown.current = state.value
+  const publish = (): void => {
+    if (base.current === undefined) return
+    const merged = mergeChangeParts(base.current, parts.current)
+    shown.current = merged
+    setState({ phase: 'ready', value: merged })
+  }
+  const fail = (error: unknown): void => {
+    if (error instanceof StaleBindingError) return
+    const message = error instanceof Error ? error.message : String(error)
+    if (error instanceof SessionLostError) {
+      shown.current = undefined
+      setState({ phase: 'error', message })
+      setFailure(undefined)
+      setRefreshing(false)
+      return
+    }
+    if (shown.current === undefined) setState({ phase: 'error', message })
+    else setFailure(message)
+    setRefreshing(false)
+  }
+  const settlePart = (part: ChangePart): void => {
+    if (!due.current.delete(part)) return
+    if (due.current.size === 0) setRefreshing(false)
+  }
+  const requestPart = (part: ChangePart): void => {
+    if (requested.current.has(part)) return
+    requested.current.add(part)
+    const current = sequence.current
+    const read: Promise<unknown> =
+      part === 'bodies'
+        ? options.bodies()
+        : part === 'deltas'
+          ? options.deltas()
+          : part === 'tasks'
+            ? options.tasks()
+            : options.commit()
+    void read.then(
+      (value) => {
+        if (sequence.current !== current) return
+        if (part === 'bodies')
+          parts.current = {
+            ...parts.current,
+            bodies: (value as ChangeBodiesResponse).bodies,
+          }
+        else if (part === 'deltas')
+          parts.current = { ...parts.current, deltas: value as readonly Delta[] }
+        else if (part === 'tasks')
+          parts.current = { ...parts.current, taskFiles: value as readonly TaskFile[] }
+        else parts.current = { ...parts.current, commit: value as CommitFact | null }
+        failures.current.delete(part)
+        setFailure(
+          failures.current.size === 0 ? undefined : [...failures.current.values()].join(' '),
+        )
+        publish()
+        settlePart(part)
+      },
+      (error: unknown) => {
+        if (sequence.current !== current) return
+        if (error instanceof StaleBindingError) return
+        if (error instanceof SessionLostError) {
+          fail(error)
+          return
+        }
+        const message = error instanceof Error ? error.message : String(error)
+        failures.current.set(part, message)
+        setFailure([...failures.current.values()].join(' '))
+        settlePart(part)
+      },
+    )
+  }
+  const ensure = (artifact?: ArtifactKind): void => {
+    if (base.current === undefined || !servesParts.current) return
+    for (const part of changePartsFor(base.current, artifact, base.current.archived === true)) {
+      requestPart(part)
+    }
+  }
+  const reload = (fresh = false): void => {
+    const current = sequence.current + 1
+    sequence.current = current
+    if (shown.current === undefined) setState(LOADING)
+    else setRefreshing(true)
+    options.fast(fresh).then((fast) => {
+      if (sequence.current !== current) return
+      base.current = fast.change
+      // Keep the previously merged parts visible while their replacement
+      // arrives; the pending list is rebuilt from the fresh header.
+      requested.current.clear()
+      failures.current.clear()
+      due.current.clear()
+      servesParts.current = fast.parts === true
+      setFailure(undefined)
+      publish()
+      if (fast.parts === true) {
+        setRefreshing(true)
+        for (const part of changePartsFor(fast.change, undefined, fast.change.archived === true)) {
+          due.current.add(part)
+        }
+        ensure()
+        if (due.current.size === 0) setRefreshing(false)
+        return
+      }
+      if (fast.pending.length === 0) {
+        setRefreshing(false)
+        return
+      }
+      setRefreshing(true)
+      void options.rest().then(
+        (rest) => {
+          if (sequence.current !== current) return
+          const merged = mergeChangeDetail(fast.change, rest.extra)
+          base.current = merged
+          shown.current = merged
+          setState({ phase: 'ready', value: merged })
+          setRefreshing(false)
+        },
+        (error: unknown) => {
+          if (sequence.current !== current) return
+          fail(error)
+        },
+      )
+    }, fail)
+  }
+  const reset = (): void => {
+    sequence.current += 1
+    shown.current = undefined
+    base.current = undefined
+    parts.current = {}
+    requested.current.clear()
+    due.current.clear()
+    failures.current.clear()
+    setState(LOADING)
+    setFailure(undefined)
+    setRefreshing(false)
+  }
+  return {
+    state,
+    refreshing,
+    failure,
+    reload,
+    reset,
+    apply(update) {
+      if (shown.current === undefined) return
+      const next = update(shown.current)
+      shown.current = next
+      setState({ phase: 'ready', value: next })
+    },
+    ensure,
+  }
+}
 /** Reference-stable Markdown chrome for the current locale. */
 function useMarkdownLabels(t: Translate): MarkdownLabels {
   return useMemo(
@@ -1530,16 +1739,22 @@ interface ChangeBodyProps extends DraftAndOpen {
 export function ChangeBody(props: ChangeBodyProps): ReactNode {
   const { tab, name, sessionId, t, draft } = props
   const archived = props.archived === true
-  const read = usePartialRead<ChangeDetail, ChangeHeaderResponse, ChangeExtraResponse>({
-    fast: (fresh) => requestChangeFast(sessionId, name, archived, fresh),
+  const read = useChangeRead({
+    fast: (fresh) =>
+      requestChangeFast(sessionId, name, archived, fresh, props.initialArtifact ?? 'auto'),
     rest: () => requestChangeRest(sessionId, name, archived),
-    initial: (fast) => fast.change,
-    merge: (fast, rest) => mergeChangeDetail(fast.change, rest.extra),
-    needsRest: (fast) => fast.pending.length > 0,
+    bodies: () => requestChangeBodies(sessionId, name, archived),
+    deltas: () => requestChangeDeltas(sessionId, name, archived),
+    tasks: () => requestChangeTasks(sessionId, name, archived),
+    commit: () => requestChangeCommit(sessionId, name, archived),
   })
   const [artifact, setArtifact] = useState<ArtifactKind | undefined>(props.initialArtifact)
   const [delta, setDelta] = useState<string | undefined>(undefined)
   const [requirementQuery, setRequirementQuery] = useState('')
+  // Each named read starts only when the selected artifact needs it.
+  useEffect(() => {
+    if (read.state.phase === 'ready') read.ensure(artifact)
+  }, [read.state, artifact])
   const [archiveState, setArchiveState] = useState<{ busy: boolean; reason?: string }>({
     busy: false,
   })
@@ -1605,7 +1820,7 @@ export function ChangeBody(props: ChangeBodyProps): ReactNode {
           <ChangeView
             change={change}
             refreshing={read.refreshing}
-            artifact={artifact ?? initialArtifact(change)}
+            artifact={artifact ?? change.initial ?? initialArtifact(change)}
             delta={delta ?? capabilityList(change)[0]}
             requirementQuery={requirementQuery}
             t={t}
@@ -2825,6 +3040,12 @@ function artifactLabel(kind: ArtifactKind, change: ChangeDetail, t: Translate): 
   return `${t('artifact.specs')} (${String(capabilityList(change).length)})`
 }
 
+/** Whether the header's file facts state that this artifact exists. */
+function artifactKnown(change: ChangeDetail, kind: ArtifactKind): boolean {
+  if (kind === 'specs') return (change.presence?.specs ?? 0) > 0
+  return change.presence?.[kind] === true
+}
+
 /** The selected artifact: Markdown body, delta cards, or the task checklist. */
 function artifactBody(
   change: ChangeDetail,
@@ -2835,8 +3056,13 @@ function artifactBody(
   labels: MarkdownLabels,
   props: ChangeViewProps,
 ): ReactNode {
+  // A body the Host deferred renders its loading line, not "not written".
+  const deferred = (change.pending ?? []).length > 0
   if (artifact === 'specs') {
     if (capabilityList(change).length === 0) {
+      if (deferred && artifactKnown(change, 'specs')) {
+        return <p className="dsh-openspec-state">{t('state.loading')}</p>
+      }
       return <p className="dsh-openspec-state">{t('artifact.notWritten')}</p>
     }
     return DeltaView({
@@ -2861,7 +3087,12 @@ function artifactBody(
     })
   }
   const body = change.artifacts[artifact]
-  if (body === null) return <p className="dsh-openspec-state">{t('artifact.notWritten')}</p>
+  if (body === null) {
+    if (deferred && artifactKnown(change, artifact)) {
+      return <p className="dsh-openspec-state">{t('state.loading')}</p>
+    }
+    return <p className="dsh-openspec-state">{t('artifact.notWritten')}</p>
+  }
   return (
     <div className="dsh-openspec-body">
       <MarkdownText text={body} labels={labels} />

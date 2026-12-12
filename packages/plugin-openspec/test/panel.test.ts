@@ -1398,6 +1398,7 @@ describe('OpenSpec panel data layer', () => {
       deltas: [],
       specs: [],
       artifacts: { proposal: null, design: null, tasks: null },
+      presence: { proposal: false, design: false, tasks: false, specs: 0 },
       taskFiles: [
         { path: 'openspec/changes/add-auth/tasks/nested.md', body: '## Nested\n- [ ] one' },
       ],
@@ -1405,6 +1406,13 @@ describe('OpenSpec panel data layer', () => {
     expect(hasArtifact(nested, 'tasks')).toBe(true)
     expect(initialArtifact(nested)).toBe('tasks')
     expect(hasArtifact({ ...nested, taskFiles: [] }, 'tasks')).toBe(false)
+    // The header's local walk enables the tab before the bodies arrive.
+    expect(
+      hasArtifact(
+        { ...nested, taskFiles: [], taskFilePaths: ['openspec/changes/a/tasks/1.md'] },
+        'tasks',
+      ),
+    ).toBe(true)
   })
 
   it('sorts unfinished changes before complete ones, stable within each group', () => {
@@ -3555,6 +3563,159 @@ describe('OpenSpec panel snapshot paint', () => {
     body.destroy()
   })
 
+  /** A first detail response that carries one artifact and advertises the parts. */
+  function deferredChangeBody(overrides: Partial<ChangeDetail> = {}): unknown {
+    return {
+      change: {
+        name: 'add-auth',
+        status: 'in-progress',
+        completedTasks: 4,
+        totalTasks: 12,
+        artifacts: { proposal: '# Why', design: null, tasks: null },
+        specs: [],
+        modified: '2026-11-05T14:03:00',
+        presence: { proposal: true, design: true, tasks: true, specs: 1 },
+        taskFilePaths: ['openspec/changes/add-auth/tasks.md'],
+        initial: 'proposal',
+        ...overrides,
+      },
+      pending: ['bodies', 'deltas', 'tasks', 'commit'],
+      parts: true,
+      workspace: 'w',
+      version: 0,
+    }
+  }
+
+  it('paints the requested artifact before its deferred peers settle', async () => {
+    const bodies = deferred<Response>()
+    const fetchMock = vi.fn((url: string) => {
+      const target = String(url)
+      if (target.includes('part=bodies')) return bodies.promise
+      if (target.includes('part=commit')) return Promise.resolve(response({ commit: COMMIT }))
+      return Promise.resolve(response(deferredChangeBody()))
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const body = mount(ChangeBody as never, changeProps() as never)
+    body.render()
+    await settle()
+    body.render()
+    const view = (): Record<string, unknown> => viewProps(body.tree, ChangeView)
+    expect(typed(ChangeView(view() as never), 'MarkdownText')[0]?.props.text).toBe('# Why')
+    expect(view().refreshing).toBe(true)
+
+    bodies.resolve(
+      response({
+        bodies: {
+          artifacts: { proposal: '# Why revised', design: '# Design', tasks: null },
+          specs: [],
+        },
+        workspace: 'w',
+        version: 0,
+      }),
+    )
+    await settle()
+    body.render()
+    expect(typed(ChangeView(view() as never), 'MarkdownText')[0]?.props.text).toBe('# Why revised')
+    expect(view().refreshing).toBe(false)
+    body.destroy()
+  })
+
+  it('keeps the painted artifact when a deferred peer fails and recovers on Retry', async () => {
+    let bodiesFail = true
+    const fetchMock = vi.fn(async (url: string) => {
+      const target = String(url)
+      if (target.includes('part=bodies')) {
+        return bodiesFail
+          ? response({ error: 'the design artifact could not be read' }, false)
+          : response({
+              bodies: {
+                artifacts: { proposal: '# Why revised', design: '# Design', tasks: null },
+                specs: [],
+              },
+            })
+      }
+      if (target.includes('part=commit')) return response({ commit: null })
+      return response(deferredChangeBody())
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const body = mount(ChangeBody as never, changeProps() as never)
+    const view = (): Record<string, unknown> => viewProps(body.tree, ChangeView)
+    body.render()
+    await settle()
+    body.render()
+    await settle()
+    body.render()
+    // The shown artifact stays; the failed peer states its cause beside it.
+    expect(typed(ChangeView(view() as never), 'MarkdownText')[0]?.props.text).toBe('# Why')
+    expect(textOf(body.tree)).toContain('the design artifact could not be read')
+    expect(buttonByText(body.tree, 'Retry')).toBeDefined()
+
+    bodiesFail = false
+    click(buttonByText(body.tree, 'Retry') as Found)
+    await settle()
+    body.render()
+    await settle()
+    body.render()
+    expect(textOf(body.tree)).not.toContain('the design artifact could not be read')
+    expect(typed(ChangeView(view() as never), 'MarkdownText')[0]?.props.text).toBe('# Why revised')
+    body.destroy()
+  })
+
+  it('reads task paths and structured deltas only when their artifact is selected', async () => {
+    const urls: string[] = []
+    const fetchMock = vi.fn(async (url: string) => {
+      const target = String(url)
+      urls.push(target)
+      if (target.includes('part=bodies')) {
+        return response({
+          bodies: {
+            artifacts: { proposal: '# Why', design: '# Design', tasks: '- [ ] one' },
+            specs: [],
+          },
+        })
+      }
+      if (target.includes('part=commit')) return response({ commit: null })
+      if (target.includes('part=tasks')) {
+        return response({
+          taskFiles: [
+            {
+              path: 'openspec/changes/add-auth/tasks.md',
+              body: '- [ ] one',
+              modified: '2026-11-05T15:00:00.000Z',
+            },
+          ],
+        })
+      }
+      if (target.includes('part=deltas')) return response({ deltas: [AUTH_DELTA] })
+      return response(deferredChangeBody())
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const body = mount(ChangeBody as never, changeProps() as never)
+    const view = (): Record<string, unknown> => viewProps(body.tree, ChangeView)
+    body.render()
+    await settle()
+    body.render()
+    // The proposal view requested only its own body and the commit fact.
+    expect(urls.some((url) => url.includes('part=bodies'))).toBe(true)
+    expect(urls.some((url) => url.includes('part=deltas'))).toBe(false)
+    expect(urls.some((url) => url.includes('part=tasks'))).toBe(false)
+
+    ;(view().onArtifact as (kind: string) => void)('tasks')
+    body.render()
+    await settle()
+    body.render()
+    expect(urls.some((url) => url.includes('part=tasks'))).toBe(true)
+    // The schema-defined task file's time advances the shown modification fact.
+    expect((view().change as ChangeDetail).modified).toBe('2026-11-05T15:00:00.000Z')
+
+    ;(view().onArtifact as (kind: string) => void)('specs')
+    body.render()
+    await settle()
+    body.render()
+    expect(urls.some((url) => url.includes('part=deltas'))).toBe(true)
+    body.destroy()
+  })
+
   it('shows the loading line when the page load has no successful read yet', async () => {
     const pending = deferred<Response>()
     vi.stubGlobal(
@@ -4119,7 +4280,7 @@ describe('OpenSpec tab bodies', () => {
     await settle()
     body.render()
     expect(fetchMock).toHaveBeenCalledWith(
-      `${CHANGE_PATH}?session=s1&name=${ARCHIVED.name}&archived=1&fast=1`,
+      `${CHANGE_PATH}?session=s1&name=${ARCHIVED.name}&archived=1&fast=1&artifact=auto`,
       expect.objectContaining({ credentials: 'same-origin' }),
     )
     expect(nodes(body.tree).filter((node) => node.type === FileWatch)).toHaveLength(0)

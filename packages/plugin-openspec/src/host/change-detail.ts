@@ -76,7 +76,12 @@ export interface Delta {
 export interface TaskFile {
   readonly path: string
   readonly body: string
+  /** The file's own ISO modification time; absent on an older host. */
+  readonly modified?: string
 }
+
+/** The one artifact a detail response can carry before the rest arrive. */
+export type ChangeArtifactKind = 'proposal' | 'design' | 'specs' | 'tasks'
 
 /** Everything the change view renders for one CLI-reported change. */
 export interface WorkspaceChangeDetail {
@@ -99,6 +104,10 @@ export interface WorkspaceChangeDetail {
   readonly specs: DeltaSpec[]
   readonly deltas: Delta[]
   readonly taskFiles: TaskFile[]
+  /** The artifact this response already carries; the rest are deferred. */
+  readonly initial?: ChangeArtifactKind
+  /** Task files the local walk found; their bodies may still be deferred. */
+  readonly taskFilePaths?: readonly string[]
 }
 
 /** The header and file artifacts of one change, before its named CLI reads. */
@@ -108,6 +117,7 @@ export type WorkspaceChangeHeader = Omit<
 > & {
   /** Archived deltas parse from the files the header already read. */
   readonly deltas?: Delta[]
+  readonly taskFiles?: TaskFile[]
 }
 
 /** The read an opened change still needs after its header and artifacts paint. */
@@ -115,6 +125,20 @@ export interface WorkspaceChangeExtra {
   readonly commit: CommitFact | null
   readonly deltas: Delta[]
   readonly taskFiles: TaskFile[]
+}
+
+/** The deferred artifact bodies of one change. */
+export interface WorkspaceChangeBodies {
+  readonly artifacts: {
+    readonly proposal: string | null
+    readonly design: string | null
+    readonly tasks: string | null
+  }
+  readonly specs: DeltaSpec[]
+  /** Archived deltas parse from the bodies read here. */
+  readonly deltas?: Delta[]
+  readonly summary: string | null
+  readonly taskFilePaths: string[]
 }
 
 /** One archived change that produced a capability, with its commit facts. */
@@ -326,6 +350,28 @@ async function activeTaskPaths(workspace: string, name: string): Promise<string[
   return paths
 }
 
+/** The task file the local walk finds: `tasks.md` plus every nested Markdown file. */
+function localTaskPaths(root: string, directory: string): string[] {
+  const paths = nestedTaskFiles(root, directory)
+  const tasksFile = join(directory, 'tasks.md')
+  if (artifactPresent(root, tasksFile)) paths.unshift(tasksFile)
+  return paths
+}
+
+/** The local task files with their own modification times; no body read. */
+function localTaskFacts(
+  root: string,
+  directory: string,
+): Array<{ readonly path: string; readonly modified: string }> {
+  const facts: Array<{ path: string; modified: string }> = []
+  for (const file of localTaskPaths(root, directory)) {
+    const actual = containedArtifact(root, file, artifactReadMessage)
+    const modified = actual === null ? null : isoMtime(actual, file, artifactReadMessage)
+    if (actual !== null && modified !== null) facts.push({ path: actual, modified })
+  }
+  return facts
+}
+
 /** Read every task file the checklist must parse, active or archived. */
 async function readTaskFiles(
   workspace: string,
@@ -336,31 +382,27 @@ async function readTaskFiles(
 ): Promise<TaskFile[]> {
   let paths: string[]
   if (archived) {
-    paths = nestedTaskFiles(root, directory)
-    if (artifactPresent(root, join(directory, 'tasks.md')))
-      paths.unshift(join(directory, 'tasks.md'))
+    paths = localTaskPaths(root, directory)
   } else {
-    let statusRead = true
     try {
       paths = await activeTaskPaths(workspace, name)
     } catch {
-      // The status read is an optimization for custom schemas; the default
-      // artifact still answers when it is unavailable.
-      paths = []
-      statusRead = false
-    }
-    if (!statusRead && artifactPresent(root, join(directory, 'tasks.md'))) {
-      paths.push(join(directory, 'tasks.md'))
+      // The status read is an optimization for custom schemas; the default and
+      // nested artifacts under the change directory still answer without it.
+      paths = localTaskPaths(root, directory)
     }
   }
   const files: TaskFile[] = []
   for (const path of paths) {
     const actual = containedArtifact(root, path, artifactReadMessage)
     if (actual === null) continue
+    const modified = isoMtime(actual, path, artifactReadMessage)
+    if (modified === null) continue
     try {
       files.push({
         path: workspaceRelative(workspace, actual),
         body: await readFile(actual, 'utf8'),
+        modified,
       })
     } catch (error) {
       if (isMissing(error)) continue
@@ -682,66 +724,82 @@ async function changeLocation(
   return { row, root, directory, specFiles: deltaSpecFiles(root, directory) }
 }
 
-/**
- * Read one change's header, artifact files and delta spec bodies.
- *
- * No `show`, `status` or Git read runs here, so the requested artifact renders
- * as soon as its file facts are ready. Archived deltas parse from the files this
- * read already holds; an active change's structured deltas come from the extra
- * read, because they need the CLI.
- * @param workspace - absolute session working directory.
- * @param name - a change name the CLI reports for the matching family.
- * @param archived - resolve the name against the archived list only.
- * @param options - the current CLI membership read to share with the list route.
- * @throws a readable error when the change is unreported, escapes the root, or an artifact is unreadable.
- */
-export async function readWorkspaceChangeHeader(
-  workspace: string,
-  name: string,
-  archived = false,
-  options: WorkspaceReadOptions = {},
-): Promise<WorkspaceChangeHeader> {
-  const { row, root, directory, specFiles } = await changeLocation(
-    workspace,
-    name,
-    archived,
-    options,
-  )
-  const [proposal, design, tasks] = await Promise.all([
-    readOptionalArtifact(root, join(directory, 'proposal.md')),
-    readOptionalArtifact(root, join(directory, 'design.md')),
-    readOptionalArtifact(root, join(directory, 'tasks.md')),
-  ])
-  const specs = await Promise.all(
-    specFiles.map(async ({ capability, file }) => ({
-      capability,
-      ...(await readRequiredArtifact(root, file)),
-    })),
-  )
-  const deltas = archived
-    ? archivedDeltas(specFiles, new Map(specs.map((spec) => [spec.capability, spec.body])))
-    : undefined
+/** The artifact kinds in the order a fresh detail opens, matching the client. */
+const ARTIFACT_ORDER: readonly ChangeArtifactKind[] = ['proposal', 'design', 'specs', 'tasks']
+
+/** The artifact facts the header can state without reading a body. */
+function presenceOf(
+  root: string,
+  directory: string,
+  specFiles: readonly DeltaSpecFile[],
+): ChangePresence {
   return {
-    name: row.name,
-    status: row.status,
-    phase: changePhase({ ...row, archived }),
-    completedTasks: row.completedTasks,
-    totalTasks: row.totalTasks,
-    archived,
-    archivedAt: archived ? archivedDate(name) : null,
-    summary: proposalSummary(proposal?.body ?? null),
-    modified: newestModified([
-      ...(proposal === null ? [] : [proposal.modified]),
-      ...(design === null ? [] : [design.modified]),
-      ...(tasks === null ? [] : [tasks.modified]),
-      ...specs.map((spec) => spec.modified),
-    ]),
-    presence: {
-      proposal: proposal !== null,
-      design: design !== null,
-      tasks: tasks !== null,
-      specs: specs.length,
-    },
+    proposal: artifactPresent(root, join(directory, 'proposal.md')),
+    design: artifactPresent(root, join(directory, 'design.md')),
+    tasks: artifactPresent(root, join(directory, 'tasks.md')),
+    specs: specFiles.length,
+  }
+}
+
+/** The artifact a fresh detail opens: the first one the change carries. */
+function initialArtifactOf(presence: ChangePresence): ChangeArtifactKind {
+  for (const kind of ARTIFACT_ORDER) {
+    if (kind === 'specs') {
+      if (presence.specs > 0) return kind
+    } else if (presence[kind]) return kind
+  }
+  return 'tasks'
+}
+
+/** The times of the three fixed artifact files, without reading their bodies. */
+function artifactTimes(root: string, directory: string): string[] {
+  const times: string[] = []
+  for (const name of ['proposal.md', 'design.md', 'tasks.md']) {
+    const path = join(directory, name)
+    const actual = containedArtifact(root, path, artifactReadMessage)
+    const modified = actual === null ? null : isoMtime(actual, path, artifactReadMessage)
+    if (modified !== null) times.push(modified)
+  }
+  return times
+}
+
+/** One artifact body read, with the delta files it implied. */
+interface ChangeArtifacts {
+  readonly artifacts: WorkspaceChangeDetail['artifacts']
+  readonly specs: DeltaSpec[]
+  readonly deltas?: Delta[]
+}
+
+/**
+ * Read the selected artifact body, or every artifact body for the full read.
+ * A deferred artifact stays null and is read by the bodies read instead.
+ */
+async function readChangeArtifacts(
+  root: string,
+  directory: string,
+  specFiles: readonly DeltaSpecFile[],
+  selected: ChangeArtifactKind | 'all',
+  archived: boolean,
+): Promise<ChangeArtifacts> {
+  const wanted = (kind: ChangeArtifactKind): boolean => selected === 'all' || selected === kind
+  const [proposal, design, tasks] = await Promise.all([
+    wanted('proposal') ? readOptionalArtifact(root, join(directory, 'proposal.md')) : null,
+    wanted('design') ? readOptionalArtifact(root, join(directory, 'design.md')) : null,
+    wanted('tasks') ? readOptionalArtifact(root, join(directory, 'tasks.md')) : null,
+  ])
+  const specs = wanted('specs')
+    ? await Promise.all(
+        specFiles.map(async ({ capability, file }) => ({
+          capability,
+          ...(await readRequiredArtifact(root, file)),
+        })),
+      )
+    : []
+  const deltas =
+    archived && wanted('specs')
+      ? archivedDeltas(specFiles, new Map(specs.map((spec) => [spec.capability, spec.body])))
+      : undefined
+  return {
     artifacts: {
       proposal: proposal?.body ?? null,
       design: design?.body ?? null,
@@ -750,6 +808,154 @@ export async function readWorkspaceChangeHeader(
     specs,
     ...(deltas === undefined ? {} : { deltas }),
   }
+}
+
+/**
+ * Read one change's header and one artifact body.
+ *
+ * No `show`, `status` or Git read runs here, so the requested artifact renders
+ * as soon as its own file facts are ready; every other body is deferred to the
+ * bodies read. Task-file discovery and structured active deltas are named reads
+ * of their own. Archived deltas parse from the bodies this read already holds
+ * when the Specs artifact is the requested one.
+ * @param workspace - absolute session working directory.
+ * @param name - a change name the CLI reports for the matching family.
+ * @param archived - resolve the name against the archived list only.
+ * @param options - the current CLI membership read, plus the requested artifact.
+ * @throws a readable error when the change is unreported, escapes the root, or an artifact is unreadable.
+ */
+async function readChangeHeader(
+  workspace: string,
+  name: string,
+  archived: boolean,
+  options: WorkspaceReadOptions & { readonly artifact?: ChangeArtifactKind | 'auto' },
+  allBodies: boolean,
+): Promise<WorkspaceChangeHeader> {
+  const { row, root, directory, specFiles } = await changeLocation(
+    workspace,
+    name,
+    archived,
+    options,
+  )
+  const presence = presenceOf(root, directory, specFiles)
+  const taskFacts = localTaskFacts(root, directory)
+  const requested = options.artifact
+  const first =
+    requested === undefined || requested === 'auto' ? initialArtifactOf(presence) : requested
+  const loaded = await readChangeArtifacts(
+    root,
+    directory,
+    specFiles,
+    allBodies ? 'all' : first,
+    archived,
+  )
+  return {
+    name: row.name,
+    status: row.status,
+    phase: changePhase({ ...row, archived }),
+    completedTasks: row.completedTasks,
+    totalTasks: row.totalTasks,
+    archived,
+    archivedAt: archived ? archivedDate(name) : null,
+    summary: proposalSummary(loaded.artifacts.proposal),
+    modified: newestModified([
+      ...artifactTimes(root, directory),
+      ...specFiles.map((spec) => isoMtime(spec.file, spec.file, artifactReadMessage) ?? ''),
+      ...taskFacts.map((fact) => fact.modified),
+    ]),
+    presence,
+    artifacts: loaded.artifacts,
+    specs: loaded.specs,
+    initial: first,
+    taskFilePaths: taskFacts.map((fact) => workspaceRelative(workspace, fact.path)),
+    ...(loaded.deltas === undefined ? {} : { deltas: loaded.deltas }),
+  }
+}
+
+/**
+ * Read one change's header and the requested artifact body.
+ * @param options.artifact - the artifact the open view starts on; absent reads
+ *   every body (an older client), and `auto` picks the first present artifact.
+ */
+export function readWorkspaceChangeHeader(
+  workspace: string,
+  name: string,
+  archived = false,
+  options: WorkspaceReadOptions & { readonly artifact?: ChangeArtifactKind | 'auto' } = {},
+): Promise<WorkspaceChangeHeader> {
+  return readChangeHeader(workspace, name, archived, options, options.artifact === undefined)
+}
+
+/**
+ * Read the artifact bodies the header deferred: the other artifacts, the delta
+ * spec files, the archived deltas parsed from them and the summary.
+ */
+export async function readWorkspaceChangeBodies(
+  workspace: string,
+  name: string,
+  archived = false,
+  options: WorkspaceReadOptions = {},
+): Promise<WorkspaceChangeBodies> {
+  const { root, directory, specFiles } = await changeLocation(workspace, name, archived, options)
+  const loaded = await readChangeArtifacts(root, directory, specFiles, 'all', archived)
+  return {
+    artifacts: loaded.artifacts,
+    specs: loaded.specs,
+    summary: proposalSummary(loaded.artifacts.proposal),
+    taskFilePaths: localTaskFacts(root, directory).map((fact) =>
+      workspaceRelative(workspace, fact.path),
+    ),
+    ...(loaded.deltas === undefined ? {} : { deltas: loaded.deltas }),
+  }
+}
+
+/**
+ * Read the structured deltas of one change: the CLI's `show` for an active
+ * change, or the archived delta files parsed locally.
+ */
+export async function readWorkspaceChangeDeltas(
+  workspace: string,
+  name: string,
+  archived = false,
+  options: WorkspaceReadOptions = {},
+): Promise<Delta[]> {
+  const { root, directory, specFiles } = await changeLocation(workspace, name, archived, options)
+  if (!archived) {
+    // A change without a proposal is a scaffold; the CLI has no deltas to show.
+    const proposal = await readOptionalArtifact(root, join(directory, 'proposal.md'))
+    return proposal === null ? [] : activeDeltas(workspace, name)
+  }
+  const loaded = await Promise.all(
+    specFiles.map(async ({ capability, file }) => ({
+      capability,
+      ...(await readRequiredArtifact(root, file)),
+    })),
+  )
+  return archivedDeltas(specFiles, new Map(loaded.map((spec) => [spec.capability, spec.body])))
+}
+
+/** Read the task files with their own modification times. */
+export async function readWorkspaceChangeTasks(
+  workspace: string,
+  name: string,
+  archived = false,
+  options: WorkspaceReadOptions = {},
+): Promise<TaskFile[]> {
+  const { root, directory } = await changeLocation(workspace, name, archived, options)
+  return readTaskFiles(workspace, root, directory, name, archived)
+}
+
+/** Read one change's commit fact; membership and containment are checked first. */
+export async function readWorkspaceChangeCommit(
+  workspace: string,
+  name: string,
+  archived = false,
+  options: WorkspaceReadOptions = {},
+): Promise<CommitFact | null> {
+  await changeLocation(workspace, name, archived, options)
+  const path = archived ? `openspec/changes/archive/${name}` : `openspec/changes/${name}`
+  const git = await readGitLog(workspace, [path])
+  return commitFor(git, path)
 }
 
 /**
@@ -766,23 +972,12 @@ export async function readWorkspaceChangeExtra(
   archived = false,
   options: WorkspaceReadOptions = {},
 ): Promise<WorkspaceChangeExtra> {
-  const { root, directory, specFiles } = await changeLocation(workspace, name, archived, options)
-  const proposalRead = readOptionalArtifact(root, join(directory, 'proposal.md'))
-  const deltaReads = archived
-    ? Promise.all(
-        specFiles.map(async ({ capability, file }) => ({
-          capability,
-          ...(await readRequiredArtifact(root, file)),
-        })),
-      ).then((loaded) =>
-        archivedDeltas(specFiles, new Map(loaded.map((spec) => [spec.capability, spec.body]))),
-      )
-    : proposalRead.then((proposal) => (proposal === null ? [] : activeDeltas(workspace, name)))
-  const taskFileReads = readTaskFiles(workspace, root, directory, name, archived)
-  const path = archived ? `openspec/changes/archive/${name}` : `openspec/changes/${name}`
-  const gitRead = readGitLog(workspace, [path])
-  const [deltas, taskFiles, git] = await Promise.all([deltaReads, taskFileReads, gitRead])
-  return { commit: commitFor(git, path), deltas, taskFiles }
+  const [deltas, taskFiles, commit] = await Promise.all([
+    readWorkspaceChangeDeltas(workspace, name, archived, options),
+    readWorkspaceChangeTasks(workspace, name, archived, options),
+    readWorkspaceChangeCommit(workspace, name, archived, options),
+  ])
+  return { commit, deltas, taskFiles }
 }
 
 /**
@@ -801,10 +996,10 @@ export async function readWorkspaceChange(
 ): Promise<WorkspaceChangeDetail> {
   const rows = options.rows ?? readWorkspaceChangeRows(workspace)
   const [header, extra] = await Promise.all([
-    readWorkspaceChangeHeader(workspace, name, archived, { rows }),
+    readChangeHeader(workspace, name, archived, { rows }, true),
     readWorkspaceChangeExtra(workspace, name, archived, { rows }),
   ])
-  return { ...header, ...extra }
+  return { ...header, taskFiles: extra.taskFiles, commit: extra.commit, deltas: extra.deltas }
 }
 
 /** Run at most `max` reads at once; the rest wait their turn. */
