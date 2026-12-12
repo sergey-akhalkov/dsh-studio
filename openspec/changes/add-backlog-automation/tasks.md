@@ -146,10 +146,10 @@
       registry, bootstrap, the owner review, proposal/implementation approval, the board, the retro row and
       migration, rollback, superseded `add-autobatch`) and the `docs/plugins.md` row; verify `pnpm exec biome
       check --write` on both files.
-- [ ] 9.2 Retire `add-autobatch` without syncing its deltas: move the change out of the active set in a way
+- [x] 9.2 Retire `add-autobatch` without syncing its deltas: move the change out of the active set in a way
       that does not install its `/approve` requirement into the main specs; verify no second approval protocol
       appears in `openspec/specs/`.
-- [ ] 9.3 Record the supersede in `docs/openspec-status.md` and document the worktree reuse and the
+- [x] 9.3 Record the supersede in `docs/openspec-status.md` and document the worktree reuse and the
       `autoRemove` default; verify no code in `packages/plugin-worktrees` changed and the documented config
       matches the plugin defaults.
 
