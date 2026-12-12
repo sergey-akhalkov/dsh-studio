@@ -570,6 +570,27 @@ export async function openProposal(input: OpenProposalInput): Promise<OpenedProp
   if (status.stdout.trim() !== '') {
     fail('the proposal change has uncommitted files; commit the plan on the branch first')
   }
+  // The pull request is plan-only: every committed change on the branch stays
+  // inside this change directory, so no code, archive, or version change rides along.
+  const diff = await input.git.run(
+    'git',
+    ['diff', '--name-only', `origin/${TARGET_BRANCH}...HEAD`],
+    options,
+  )
+  if (diff.exitCode !== 0) {
+    fail(`the proposal branch diff could not be read: ${firstLine(diff.stderr)}`)
+  }
+  const prefix = `openspec/changes/${name}/`
+  for (const path of diff.stdout
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line !== '')) {
+    if (!path.startsWith(prefix) || path.includes('/archive/')) {
+      fail(
+        `the proposal branch changes ${path} outside ${prefix}; a proposal pull request carries only plan artifacts, no code, archive, or version change`,
+      )
+    }
+  }
   const validated = await input.openspec.run('openspec', ['validate', name, '--strict'], options)
   if (validated.exitCode !== 0) {
     fail(

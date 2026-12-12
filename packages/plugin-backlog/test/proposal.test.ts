@@ -292,12 +292,19 @@ function openRunner(overrides: {
   readonly validate?: CommandResult
   readonly openPullRequests?: unknown
   readonly status?: string
+  readonly branchPaths?: string
   readonly postedBody?: string
   readonly author?: string
 }): Stub {
   return new Stub((command, args) => {
     if (command === 'git' && args[0] === 'rev-parse') return ok('automation/change/add-thing\n')
     if (command === 'git' && args[0] === 'status') return ok(overrides.status ?? '')
+    if (command === 'git' && args[0] === 'diff') {
+      return ok(
+        overrides.branchPaths ??
+          'openspec/changes/add-thing/.openspec.yaml\nopenspec/changes/add-thing/proposal.md\n',
+      )
+    }
     if (command === 'git' && args[0] === 'push') return ok()
     if (command === 'openspec' && args[0] === 'validate') return overrides.validate ?? ok()
     if (command === 'gh' && args[0] === 'pr' && args[1] === 'list') {
@@ -408,6 +415,19 @@ describe('proposal pull request', () => {
 
     const dirty = openRunner({ status: ' M openspec/changes/add-thing/tasks.md\n' })
     await expect(openFixture(dirty, { reviews: passReviews() })).rejects.toThrow(/uncommitted/u)
+
+    const foreign = openRunner({ branchPaths: 'packages/plugin-x/src/host/x.ts\n' })
+    await expect(openFixture(foreign, { reviews: passReviews() })).rejects.toThrow(
+      /carries only plan artifacts/u,
+    )
+
+    const archived = openRunner({
+      branchPaths:
+        'openspec/changes/add-thing/proposal.md\nopenspec/changes/archive/x/proposal.md\n',
+    })
+    await expect(openFixture(archived, { reviews: passReviews() })).rejects.toThrow(
+      /carries only plan artifacts/u,
+    )
 
     const existing = openRunner({ openPullRequests: [{ number: 9 }] })
     await expect(openFixture(existing, { reviews: passReviews() })).rejects.toThrow(
