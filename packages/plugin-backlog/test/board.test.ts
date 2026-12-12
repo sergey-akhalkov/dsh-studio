@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
@@ -95,14 +95,53 @@ describe('owner board', () => {
     ])
   })
 
+  it('prefers the current proposal pull request by state and number', () => {
+    const rows = buildBoard([
+      { number: 9, headRefName: 'automation/change/one', state: 'CLOSED', mergedAt: null },
+      { number: 15, headRefName: 'automation/change/one', state: 'OPEN', headRefOid: 'head-15' },
+    ])
+    expect(rows).toHaveLength(1)
+    expect(rows[0]).toMatchObject({ change: 'one', proposal: '#15 open' })
+    expect(rows[0]?.nextAction).toMatch(/Approve proposal pull request #15/u)
+    expect(rows[0]?.state).not.toContain('#9')
+  })
+
+  it('waits for the implementation pull request when the merged proposal is claimed', () => {
+    const now = 10_000
+    const rows = buildBoard(
+      [proposal],
+      {
+        claims: [
+          {
+            change: 'one',
+            ref: 'refs/heads/automation/claim/one',
+            sha: 'a'.repeat(40),
+            runId: 'run-5',
+            acquiredAt: 1,
+            expiresAt: now + 60_000,
+          },
+        ],
+      },
+      now,
+    )
+    expect(rows[0]).toMatchObject({ change: 'one', proposal: '#11 merged' })
+    expect(rows[0]?.state).toContain('implementation claimed')
+    expect(rows[0]?.nextAction).toMatch(/Wait for the implementation pull request for change "one"/u)
+  })
+
   it('reads the board without an agent session and never writes', async () => {
-    const root = await tempRoot()
-    await writeApproval(root, 12, {
+    const main = await tempRoot()
+    const checkout = `${main}-automation`
+    cleanups.push(async () => {
+      await rm(checkout, { recursive: true, force: true })
+    })
+    await mkdir(join(checkout, '.dsh'), { recursive: true })
+    await writeApproval(checkout, 12, {
       reviewId: 5,
       commitSha: 'head-2',
       approvedAt: '2026-12-12T12:00:00Z',
     })
-    await writeClaimRecord(root, {
+    await writeClaimRecord(checkout, {
       change: 'four',
       ref: 'refs/heads/automation/claim/four',
       sha: 'b'.repeat(40),
@@ -110,10 +149,14 @@ describe('owner board', () => {
       acquiredAt: 1,
       expiresAt: Date.now() + 60_000,
     })
-    const calls: Array<{ args: readonly string[]; env?: NodeJS.ProcessEnv }> = []
+    const calls: Array<{ args: readonly string[]; env?: NodeJS.ProcessEnv; cwd?: string }> = []
     const gh: CommandRunner = {
       run(_command, args, options) {
-        calls.push({ args, ...(options?.env === undefined ? {} : { env: options.env }) })
+        calls.push({
+          args,
+          ...(options?.env === undefined ? {} : { env: options.env }),
+          ...(options?.cwd === undefined ? {} : { cwd: options.cwd }),
+        })
         return Promise.resolve({
           exitCode: 0,
           stdout: JSON.stringify([
@@ -126,13 +169,14 @@ describe('owner board', () => {
       },
     }
     const tool = buildBoardTool({
-      resolveRoot: () => root,
+      resolveRoot: () => main,
       gh,
       token: () => Promise.resolve('ghs_app'),
     })
+    // No agent session: the process works in the main checkout, while the
+    // approval lives in the configured dedicated checkout.
     const exec = {
       signal: new AbortController().signal,
-      agent: { session: { header: { cwd: root } } },
     } as unknown as ToolRunContext
     const value = (await tool.execute({}, exec)) as { rows: Array<Record<string, string>> }
     expect(value.rows).toHaveLength(3)
@@ -146,9 +190,11 @@ describe('owner board', () => {
       proposal: '#11 merged',
       implementation: '#12 open',
     })
+    expect(value.rows[1]?.state).toContain('implementation head approved')
     expect(value.rows[1]?.nextAction).toContain('archive and merge')
     expect(calls).toHaveLength(1)
     expect(calls[0]?.args.slice(0, 6)).toEqual(['pr', 'list', '--state', 'all', '--limit', '100'])
+    expect(calls[0]?.cwd).toBe(checkout)
     expect(calls[0]?.env?.GH_TOKEN).toBe('ghs_app')
     for (const forbidden of ['create', 'comment', 'edit', 'merge', 'reopen', 'delete']) {
       expect(calls[0]?.args).not.toContain(forbidden)
