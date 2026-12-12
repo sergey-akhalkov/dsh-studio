@@ -188,9 +188,26 @@ describe('openspec apply picker', () => {
     const rows = await contribution().ui.options({ sessionId: 's1' })
     expect(rows).toEqual([{ id: 'add-auth', label: 'add-auth', detail: '3/14' }])
     expect(fetchMock).toHaveBeenCalledWith(
-      `${CHANGES_PATH}?session=s1&active=1`,
+      `${CHANGES_PATH}?session=s1&active=1&fresh=1`,
       expect.objectContaining({ credentials: 'same-origin' }),
     )
+  })
+
+  it('revalidates the active family when the picker opens behind a stored snapshot', async () => {
+    const fetchMock = vi.fn(async (url: string) =>
+      String(url).includes('fresh=1')
+        ? changesResponse([
+            { name: 'just-finished', completedTasks: 4, totalTasks: 4, status: 'complete' },
+          ])
+        : changesResponse([
+            { name: 'just-finished', completedTasks: 3, totalTasks: 4, status: 'in-progress' },
+          ]),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+    const rows = await contribution().ui.options({ sessionId: 's1' })
+    // The Host was asked to verify: the completed change is not offered.
+    expect(rows).toEqual([])
+    expect(String(fetchMock.mock.calls[0]?.[0])).toContain('fresh=1')
   })
 
   it('ignores the additive archived list and counts in the extended response', async () => {

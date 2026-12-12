@@ -1514,6 +1514,15 @@ export function mergeCounts(list: ChangeListResponse, totals: CountsResponse): C
 export type ReadView = 'changes' | 'archive' | 'specs' | 'change' | 'capability'
 
 /**
+ * A completion that belongs to a session binding the panel has left. It must
+ * paint nothing and must not reach page memory.
+ */
+export class StaleBindingError extends Error {}
+
+/** The Host no longer knows the session; the view must clear its content. */
+export class SessionLostError extends Error {}
+
+/**
  * The last successful value this page load read, keyed by the Host-issued
  * workspace identity. A value never crosses a workspace or a connection
  * binding: only a response that confirmed the identity records one.
@@ -1522,6 +1531,20 @@ const lastReads = new Map<string, unknown>()
 
 /** The Host-issued workspace identity last confirmed for one session. */
 const sessionBindings = new Map<string, { readonly workspace: string; readonly version?: number }>()
+
+/**
+ * The newest data version this page confirmed per workspace, advanced by a
+ * write this page performed. A completion below it describes a state the page
+ * already superseded, so it is re-read instead of published.
+ */
+const workspaceVersions = new Map<string, number>()
+
+/**
+ * A binding generation per session: any response that confirms a different
+ * workspace than the one the session had advances it, so reads still in flight
+ * for the old binding can be recognized and discarded.
+ */
+const bindingGenerations = new Map<string, number>()
 
 /**
  * The last live version this page observed per resource address, so a resumed
@@ -1559,6 +1582,11 @@ export function versionOf(sessionId: string): number | undefined {
   return sessionBindings.get(sessionId)?.version
 }
 
+/** The binding generation of one session; a root change or loss advances it. */
+export function bindingGeneration(sessionId: string): number {
+  return bindingGenerations.get(sessionId) ?? 0
+}
+
 /** The last successful value for a confirmed workspace and view, if any. */
 export function lastReadForWorkspace<T>(
   workspace: string,
@@ -1569,10 +1597,32 @@ export function lastReadForWorkspace<T>(
   return lastReads.get(readKey(workspace, view, item, archived)) as T | undefined
 }
 
+/**
+ * The page-memory value to paint for one session and view, but only once the
+ * Host confirmed that session's current binding.
+ */
+export function confirmedSnapshot<T>(sessionId: string, view: ReadView): T | undefined {
+  const workspace = workspaceOf(sessionId)
+  if (workspace === undefined) return undefined
+  return lastReadForWorkspace<T>(workspace, view)
+}
+
+/**
+ * Drop every page-memory value of one workspace after this page archived a
+ * change there, so a later mount cannot paint the pre-archive rows.
+ */
+export function invalidateWorkspaceReads(workspace: string): void {
+  const prefix = `${workspace}\u0000`
+  for (const key of [...lastReads.keys()]) if (key.startsWith(prefix)) lastReads.delete(key)
+  workspaceVersions.set(workspace, (workspaceVersions.get(workspace) ?? 0) + 1)
+}
+
 /** Forget every painted value and binding; one page load shares one seed map. */
 export function clearReads(): void {
   lastReads.clear()
   sessionBindings.clear()
+  workspaceVersions.clear()
+  bindingGenerations.clear()
   observedVersions.clear()
 }
 
@@ -1583,11 +1633,24 @@ function freshness(sessionId: string, fresh: boolean): string {
   return version === undefined ? '&fresh=1' : `&fresh=1&version=${String(version)}`
 }
 
+/** The Host's 400 cause that means the session itself is gone, not a bad item. */
+function isSessionLoss(message: string, body: Record<string, unknown> | undefined): boolean {
+  return body?.code === 'session' || /not live in this host|A session id is required/u.test(message)
+}
+
+/** The Host no longer knows this session: advance the binding so reads discard. */
+function loseBinding(sessionId: string): void {
+  bindingGenerations.set(sessionId, bindingGeneration(sessionId) + 1)
+  sessionBindings.delete(sessionId)
+}
+
 /**
  * One panel read. The Host returns `{ error }` for every failure, exactly like
  * the picker's change-list route, so the message reaches the panel unchanged.
  * A response that carries the Host-issued workspace identity records it and the
  * value under that identity; a path or session id never establishes either.
+ * A response that belongs to a binding this page already left is discarded, and
+ * one older than a write this page saw is read again instead of painted.
  */
 async function request<T>(
   sessionId: string,
@@ -1600,27 +1663,59 @@ async function request<T>(
   decode: (body: Record<string, unknown>) => T | undefined,
   store = true,
 ): Promise<T> {
+  const generation = bindingGeneration(sessionId)
   const response = await fetch(path, {
     headers: { accept: 'application/json' },
     credentials: 'same-origin',
   })
   if (!response.ok) {
-    const body = (await response.json().catch(() => undefined)) as { error?: unknown } | undefined
-    throw new Error(
-      typeof body?.error === 'string' ? body.error : `${failure} (${String(response.status)}).`,
-    )
+    const body = (await response.json().catch(() => undefined)) as
+      | { error?: unknown; code?: unknown }
+      | undefined
+    const message =
+      typeof body?.error === 'string' ? body.error : `${failure} (${String(response.status)}).`
+    if (response.status === 400 && isSessionLoss(message, body)) {
+      loseBinding(sessionId)
+      throw new SessionLostError(message)
+    }
+    throw new Error(message)
   }
   const body: unknown = await response.json()
   const value = isRecord(body) ? decode(body) : undefined
   if (value === undefined) throw new Error(notUnderstood)
-  if (isRecord(body)) {
-    const workspace = typeof body.workspace === 'string' ? body.workspace : undefined
-    const version = integer(body.version)
-    if (workspace !== undefined) {
-      sessionBindings.set(sessionId, { workspace, ...(version === undefined ? {} : { version }) })
-      if (store) lastReads.set(readKey(workspace, view, item, archived), value)
+  if (!isRecord(body)) return value
+  const workspace = typeof body.workspace === 'string' ? body.workspace : undefined
+  const version = integer(body.version)
+  if (workspace === undefined) return value
+  const currentBinding = workspaceOf(sessionId)
+  if (bindingGeneration(sessionId) !== generation) {
+    // Another response rebound this session while this request ran.
+    if (workspace !== currentBinding) {
+      throw new StaleBindingError(
+        'The OpenSpec response belongs to a workspace this panel already left.',
+      )
     }
+  } else {
+    if (currentBinding !== undefined && currentBinding !== workspace) {
+      // The session's root changed: everything painted for the old workspace is
+      // foreign now, and reads still in flight for it must discard.
+      bindingGenerations.set(sessionId, generation + 1)
+    }
+    sessionBindings.set(sessionId, {
+      workspace,
+      ...(version === undefined ? {} : { version }),
+    })
   }
+  const knownVersion = workspaceVersions.get(workspace)
+  if (version !== undefined && knownVersion !== undefined && version < knownVersion) {
+    // A write this page saw already superseded this completion; read the current
+    // version instead of publishing an obsolete value.
+    return request(sessionId, view, item, archived, path, failure, notUnderstood, decode, store)
+  }
+  if (version !== undefined && (knownVersion === undefined || version > knownVersion)) {
+    workspaceVersions.set(workspace, version)
+  }
+  if (store) lastReads.set(readKey(workspace, view, item, archived), value)
   return value
 }
 
@@ -1939,6 +2034,10 @@ export async function requestArchive(sessionId: string, name: string): Promise<s
   if (!isRecord(body) || body.ok !== true) {
     throw new Error('The OpenSpec archive response was not understood.')
   }
+  // The write advanced the workspace version for every session: this page's
+  // snapshots of that workspace must not paint the pre-archive rows again.
+  const workspace = workspaceOf(sessionId)
+  if (workspace !== undefined) invalidateWorkspaceReads(workspace)
   if (body.name === undefined) return undefined
   if (typeof body.name !== 'string' || body.name === '') {
     throw new Error('The OpenSpec archive response was not understood.')

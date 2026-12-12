@@ -690,6 +690,12 @@ function segmented(tree: unknown): Found {
   return found
 }
 
+/** Choose one root segment through the rendered control. */
+function chooseSegment(tree: unknown, value: string): void {
+  const control = segmented(tree)
+  ;(control.props.onChange as (next: string) => void)(value)
+}
+
 /** The artifact/capability tab control. */
 function tabControl(tree: unknown): Found {
   const found = nodes(tree).find(
@@ -2864,6 +2870,256 @@ describe('OpenSpec panel snapshot paint', () => {
     body.destroy()
   })
 
+  it('clears every loaded segment when the session root changes', async () => {
+    const oldRow = row('old-change', 'in-progress', 1, 2, EMPTY_PRESENCE, { summary: 'Old.' })
+    const newRow = row('new-change', 'in-progress', 1, 2, EMPTY_PRESENCE, { summary: 'New.' })
+    const oldArchived = row('old-archive', 'complete', 1, 1, EMPTY_PRESENCE, {
+      archived: true,
+      archivedAt: '2026-10-27',
+      phase: 'archived',
+      summary: 'Old archived.',
+    })
+    const newArchived = row('new-archive', 'complete', 1, 1, EMPTY_PRESENCE, {
+      archived: true,
+      archivedAt: '2026-11-11',
+      phase: 'archived',
+      summary: 'New archived.',
+    })
+    let root = 'w1'
+    const fetchMock = vi.fn(async (url: string) => {
+      const current = root === 'w1'
+      if (String(url).includes('archive=1')) {
+        return response({
+          changes: [],
+          archived: current ? [oldArchived] : [newArchived],
+          counts: { active: 0, archived: 1, capabilities: 0 },
+          pending: [],
+          workspace: root,
+          version: 0,
+        })
+      }
+      return response({
+        changes: current ? [oldRow] : [newRow],
+        archived: [],
+        counts: { active: 1, archived: 1, capabilities: 0 },
+        pending: [],
+        workspace: root,
+        version: 0,
+      })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const tab = fakeTab(ROOT_ADDRESS)
+    const body = mount(RootBody as never, rootBodyProps({ tab: tab.tab }) as never)
+    const rootText = (): string => textOf(RootView(viewProps(body.tree, RootView) as never))
+    body.render()
+    await settle()
+    body.render()
+    expect(rootText()).toContain('old-change')
+
+    // Both segments are loaded for the first root.
+    chooseSegment(RootView(viewProps(body.tree, RootView) as never), 'archive')
+    body.render()
+    await settle()
+    body.render()
+    expect(rootText()).toContain('old-archive')
+    chooseSegment(RootView(viewProps(body.tree, RootView) as never), 'changes')
+    body.render()
+
+    // The session root moves; the Changes refresh confirms the new workspace.
+    root = 'w2'
+    tab.commands[0]?.refresh?.()
+    await settle()
+    body.render()
+    expect(rootText()).toContain('new-change')
+    const beforeArchive = fetchMock.mock.calls.length
+
+    // The Archive segment must be read against the new root, not kept.
+    chooseSegment(RootView(viewProps(body.tree, RootView) as never), 'archive')
+    body.render()
+    await settle()
+    body.render()
+    expect(rootText()).not.toContain('old-archive')
+    expect(rootText()).toContain('new-archive')
+    expect(fetchMock.mock.calls.length).toBeGreaterThan(beforeArchive)
+    body.destroy()
+  })
+
+  it('clears a loaded segment when the Host refuses the session', async () => {
+    const archived = row('old-archive', 'complete', 1, 1, EMPTY_PRESENCE, {
+      archived: true,
+      archivedAt: '2026-10-27',
+      phase: 'archived',
+      summary: 'Old archived.',
+    })
+    let live = true
+    const fetchMock = vi.fn(async (url: string) => {
+      if (!live) {
+        return response(
+          { error: 'The session is not live in this host.', code: 'session' },
+          false,
+          400,
+        )
+      }
+      if (String(url).includes('archive=1')) {
+        return response({
+          changes: [],
+          archived: [archived],
+          counts: { active: 0, archived: 1, capabilities: 0 },
+          pending: [],
+          workspace: 'w1',
+          version: 0,
+        })
+      }
+      return response({
+        changes: [],
+        archived: [],
+        counts: { active: 0, archived: 1, capabilities: 0 },
+        pending: [],
+        workspace: 'w1',
+        version: 0,
+      })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const tab = fakeTab(ROOT_ADDRESS)
+    const body = mount(RootBody as never, rootBodyProps({ tab: tab.tab }) as never)
+    const rootTree = (): unknown => RootView(viewProps(body.tree, RootView) as never)
+    body.render()
+    await settle()
+    body.render()
+    chooseSegment(rootTree(), 'archive')
+    body.render()
+    await settle()
+    body.render()
+    expect(textOf(rootTree())).toContain('old-archive')
+
+    // A Refresh after the session left the registry is refused; no row survives.
+    live = false
+    tab.commands[0]?.refresh?.()
+    await settle()
+    body.render()
+    await settle()
+    body.render()
+    expect(textOf(rootTree())).not.toContain('old-archive')
+    expect(textOf(rootTree())).toContain('not live in this host')
+    expect(buttonByText(rootTree(), 'Retry')).toBeDefined()
+    body.destroy()
+  })
+
+  it('paints a confirmed page snapshot while verification runs and never foreign content', async () => {
+    const base = row('add-auth', 'in-progress', 1, 2, EMPTY_PRESENCE, { summary: 'Warm.' })
+    const later = row('later-change', 'in-progress', 1, 2, EMPTY_PRESENCE, { summary: 'Newer.' })
+    const other = row('other-change', 'in-progress', 1, 2, EMPTY_PRESENCE, { summary: 'Other.' })
+    const bodyOf = (rows: ChangeRow[], workspace: string): unknown => ({
+      changes: rows,
+      archived: [],
+      counts: { active: rows.length, archived: 0, capabilities: 0 },
+      workspace,
+      version: 0,
+    })
+    const verification = deferred<Response>()
+    let calls = 0
+    const fetchMock = vi.fn((url: string) => {
+      if (String(url).includes('session=s2')) {
+        return Promise.resolve(response(bodyOf([other], 'w2')))
+      }
+      calls += 1
+      return calls === 2 ? verification.promise : Promise.resolve(response(bodyOf([base], 'w1')))
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const firstTab = fakeTab(ROOT_ADDRESS)
+    const first = mount(RootBody as never, rootBodyProps({ tab: firstTab.tab }) as never)
+    first.render()
+    await settle()
+    first.render()
+    expect(textOf(RootView(viewProps(first.tree, RootView) as never))).toContain('add-auth')
+
+    // The same session's second tab paints the confirmed snapshot at once.
+    const secondTab = fakeTab(ROOT_ADDRESS)
+    const second = mount(RootBody as never, rootBodyProps({ tab: secondTab.tab }) as never)
+    second.render()
+    const secondTree = (): unknown => RootView(viewProps(second.tree, RootView) as never)
+    expect(textOf(secondTree())).toContain('add-auth')
+    expect(viewProps(second.tree, RootView).refreshing).toBe(true)
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+
+    // The delayed verification replaces the painted rows and clears the flag.
+    verification.resolve(response(bodyOf([later], 'w1')))
+    await settle()
+    second.render()
+    expect(textOf(secondTree())).toContain('later-change')
+    expect(textOf(secondTree())).not.toContain('add-auth')
+    expect(viewProps(second.tree, RootView).refreshing).toBe(false)
+
+    // A session without a confirmed binding paints nothing from page memory.
+    const third = mount(
+      RootBody as never,
+      rootBodyProps({ sessionId: 's2', tab: fakeTab(ROOT_ADDRESS).tab }) as never,
+    )
+    third.render()
+    expect(textOf(RootView(viewProps(third.tree, RootView) as never))).not.toContain('add-auth')
+    await settle()
+    third.render()
+    expect(textOf(RootView(viewProps(third.tree, RootView) as never))).toContain('other-change')
+
+    // Tab actions stay session-local: this tab refreshes its own session only.
+    const before = fetchMock.mock.calls.length
+    secondTab.commands[0]?.refresh?.()
+    await settle()
+    expect(fetchMock.mock.calls.length).toBe(before + 1)
+    expect(String(fetchMock.mock.calls.at(-1)?.[0])).toContain('session=s1')
+    first.destroy()
+    second.destroy()
+    third.destroy()
+  })
+
+  it('uses the confirmed Archive count after the Archive segment refreshes', async () => {
+    let archivedCount = 5
+    const fetchMock = vi.fn(async (url: string) => {
+      if (String(url).includes('archive=1')) {
+        return response({
+          changes: [],
+          archived: [],
+          counts: { active: 0, archived: archivedCount, capabilities: 0 },
+          pending: [],
+          workspace: 'w',
+          version: 0,
+        })
+      }
+      return response({
+        changes: [],
+        archived: [],
+        counts: { active: 0, archived: 2, capabilities: 0 },
+        pending: [],
+        workspace: 'w',
+        version: 0,
+      })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const tab = fakeTab(ROOT_ADDRESS)
+    const body = mount(RootBody as never, rootBodyProps({ tab: tab.tab }) as never)
+    const labels = (): string[] =>
+      (
+        segmented(RootView(viewProps(body.tree, RootView) as never)).props.options as Array<{
+          label: string
+        }>
+      ).map((option) => option.label)
+    body.render()
+    await settle()
+    body.render()
+    chooseSegment(RootView(viewProps(body.tree, RootView) as never), 'archive')
+    body.render()
+    await settle()
+    body.render()
+    expect(labels()).toContain('Archive 5')
+
+    archivedCount = 7
+    tab.commands[0]?.refresh?.()
+    await settle()
+    body.render()
+    expect(labels()).toContain('Archive 7')
+    body.destroy()
+  })
+
   it('clears the body as soon as the session loses access', () => {
     const state = { openState: 'open' as 'open' | 'loading' }
     const mounted = mount(
@@ -3075,6 +3331,49 @@ describe('OpenSpec panel snapshot paint', () => {
     await settle()
     body.render()
     expect((viewProps(body.tree, ChangeView).change as ChangeDetail).modified).toBe(LATER.modified)
+    body.destroy()
+  })
+
+  it('keeps the shown artifact through a failed background read and recovers on Retry', async () => {
+    let failing = false
+    const fetchMock = vi.fn(async () =>
+      failing ? response({ error: 'the change read failed' }, false) : response({ change: FULL }),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+    const tab = fakeTab(changeAddress('add-auth'))
+    const body = mount(ChangeBody as never, changeProps({ tab: tab.tab }) as never)
+    body.render()
+    await settle()
+    body.render()
+    const shown = (): Record<string, unknown> => viewProps(body.tree, ChangeView)
+    const bodyText = (): unknown =>
+      typed(ChangeView(shown() as never), 'MarkdownText')[0]?.props.text
+    expect((shown().change as ChangeDetail).name).toBe('add-auth')
+    expect(bodyText()).toBe('# Why')
+
+    // A failed background verification keeps the content, its scroll container
+    // and the file time, and puts the cause and Retry beside them.
+    failing = true
+    tab.commands[0]?.refresh?.()
+    await settle()
+    body.render()
+    expect(nodes(body.tree).some((node) => node.type === ChangeView)).toBe(true)
+    expect((shown().change as ChangeDetail).modified).toBe(FULL.modified)
+    expect(textOf(body.tree)).toContain('the change read failed')
+    expect(buttonByText(body.tree, 'Retry')).toBeDefined()
+    expect(
+      nodes(ChangeView(shown() as never)).some(
+        (node) => String(node.props.className ?? '') === 'dsh-openspec-scroll',
+      ),
+    ).toBe(true)
+
+    // Retry clears the cause without unmounting the shown artifact.
+    failing = false
+    click(buttonByText(body.tree, 'Retry') as Found)
+    await settle()
+    body.render()
+    expect(textOf(body.tree)).not.toContain('the change read failed')
+    expect((shown().change as ChangeDetail).name).toBe('add-auth')
     body.destroy()
   })
 
@@ -4413,8 +4712,7 @@ describe('OpenSpec live observation', () => {
       })
       const listCalls = (): number =>
         fetchMock.mock.calls.filter(
-          ([url]) =>
-            !String(url).includes('reviews/live') && !String(url).includes('row='),
+          ([url]) => !String(url).includes('reviews/live') && !String(url).includes('row='),
         ).length
       const rowCalls = (): number =>
         fetchMock.mock.calls.filter(([url]) => String(url).includes('row=add-auth')).length
@@ -4505,7 +4803,9 @@ describe('OpenSpec live observation', () => {
         const target = String(url)
         if (target.includes('row=')) {
           return new Promise<Response>((resolve) => {
-            pendingRows.push({ resolve: (row) => resolve(response({ row, workspace: 'w', version: 0 })) })
+            pendingRows.push({
+              resolve: (row) => resolve(response({ row, workspace: 'w', version: 0 })),
+            })
           })
         }
         return Promise.resolve(
@@ -4648,15 +4948,11 @@ describe('OpenSpec live observation', () => {
       expect(rootText(one)).toContain('new-change')
       expect(rootText(two)).toContain('new-change')
       // The new change installs its own file and delta-directory subscriptions.
-      const updated = mount(
-        ChangeListObservation as never,
-        observationOf(one.tree).props as never,
-      )
+      const updated = mount(ChangeListObservation as never, observationOf(one.tree).props as never)
       updated.render()
-      const addresses = updated.tree === null ? [] : watchesOf(updated.tree).map((w) => w.props.address)
-      expect(addresses).toContain(
-        fileAddress('s1', 'openspec/changes/new-change/specs'),
-      )
+      const addresses =
+        updated.tree === null ? [] : watchesOf(updated.tree).map((w) => w.props.address)
+      expect(addresses).toContain(fileAddress('s1', 'openspec/changes/new-change/specs'))
       // Leaving one view disposes only its own observation.
       observations[0]?.destroy()
       watchMaps[0]?.clear()
@@ -4716,7 +5012,6 @@ describe('OpenSpec live observation', () => {
     }
   })
 
-
   it('polls live reviews independently of summaries and refreshes per settled review', async () => {
     vi.useFakeTimers()
     try {
@@ -4769,7 +5064,9 @@ describe('OpenSpec live observation', () => {
         }
         if (target.includes('row=')) return response({ row: null, workspace: 'w', version: 0 })
         return response({
-          changes: [verdict === undefined ? activeRow : { ...activeRow, review: verdict as unknown }],
+          changes: [
+            verdict === undefined ? activeRow : { ...activeRow, review: verdict as unknown },
+          ],
           archived: [],
           counts: { active: 1, archived: 0, capabilities: 0 },
           reviewAvailable: true,
@@ -4779,8 +5076,7 @@ describe('OpenSpec live observation', () => {
       })
       const listCalls = (): number =>
         fetchMock.mock.calls.filter(
-          ([url]) =>
-            !String(url).includes('reviews/live') && !String(url).includes('row='),
+          ([url]) => !String(url).includes('reviews/live') && !String(url).includes('row='),
         ).length
       const rowCalls = (): number =>
         fetchMock.mock.calls.filter(([url]) => String(url).includes('row=')).length
@@ -5147,9 +5443,7 @@ describe('OpenSpec live observation', () => {
       // A membership directory that moved while the view was away rechecks once.
       const changesDirectory = fileAddress('s1', 'openspec/changes')
       const bumped = (address: string): ResourceFacts =>
-        address === changesDirectory
-          ? { status: 'live', value: { version: 'v2' } }
-          : liveV1()
+        address === changesDirectory ? { status: 'live', value: { version: 'v2' } } : liveV1()
       syncWatches(again.tree, returned, bumped)
       expect(vi.getTimerCount()).toBe(1)
       vi.advanceTimersByTime(300)

@@ -55,6 +55,7 @@ import {
   changeListWatchAddresses,
   changeProgress,
   changeWatchPaths,
+  confirmedSnapshot,
   type Delta,
   type DeltaSpec,
   defaultSegmentStorage,
@@ -72,9 +73,9 @@ import {
   mergeCapabilityDetail,
   mergeChangeDetail,
   mergeCounts,
-  observedChange,
   OPENSPEC_ID,
   OPENSPEC_KIND,
+  observedChange,
   openSpecTarget,
   openSpecTitle,
   type Phase,
@@ -84,6 +85,7 @@ import {
   phaseOf,
   phaseTone,
   type ReadState,
+  type ReadView,
   type RepairAction,
   type Requirement,
   type ReviewLiveEntry,
@@ -108,6 +110,8 @@ import {
   requestTotals,
   reviewUnits,
   type SegmentStorage,
+  SessionLostError,
+  StaleBindingError,
   settledReviews,
   sortArchived,
   sortChanges,
@@ -115,6 +119,7 @@ import {
   summaryText,
   type TaskFile,
   type TaskLine,
+  workspaceOf,
   writeSegment,
 } from './panel.ts'
 
@@ -202,7 +207,10 @@ export function apply(ctx: ClientContext): void {
       available: () => true,
       ui: {
         kind: 'popupSelect',
-        options: async (session) => optionsOf((await requestChangeList(session.sessionId)).changes),
+        // The picker offers unfinished work only, so it verifies the active
+        // family when it opens instead of trusting a stored list snapshot.
+        options: async (session) =>
+          optionsOf((await requestChangeList(session.sessionId, true)).changes),
         onSelect: async (option, session) => {
           const actx = sessions.scope(session.sessionId)
           if (actx === undefined) {
@@ -603,20 +611,35 @@ export function OpenSpecTab(props: TabBodyProps): ReactNode {
 /**
  * A panel read that keeps its latest request when refresh runs repeatedly.
  *
- * Nothing is painted from page memory before the Host confirms the current
- * connection's workspace: a mount starts on the loading line and the first
- * response supplies the rows (the Host may answer it from a warm snapshot). A
- * re-read leaves the last ready value on screen and flags `refreshing`; a
- * background failure keeps that content and reports its cause for Retry. A
- * stale reply cannot replace a newer one.
+ * After the current connection's binding is confirmed, the page-memory value
+ * for that session paints at once with a refreshing indicator; before that the
+ * view starts on the loading line and the first response supplies the rows (the
+ * Host may answer it from a warm snapshot). A re-read leaves the last ready
+ * value on screen and flags `refreshing`; a background failure keeps that
+ * content and reports its cause for Retry. A stale reply cannot replace a newer
+ * one, a reply for a binding the panel left paints nothing, and a lost session
+ * clears the shown content.
  */
-function useRead<T>(read: (fresh: boolean) => Promise<T>): ReadHandle<T> {
-  const [state, setState] = useState<ReadState<T>>(LOADING)
-  const [refreshing, setRefreshing] = useState(false)
+function useRead<T>(
+  read: (fresh: boolean) => Promise<T>,
+  seed?: { readonly sessionId: string; readonly view: ReadView },
+): ReadHandle<T> {
+  const seeded = seed === undefined ? undefined : confirmedSnapshot<T>(seed.sessionId, seed.view)
+  const [state, setState] = useState<ReadState<T>>(
+    seeded === undefined ? LOADING : { phase: 'ready', value: seeded },
+  )
+  const [refreshing, setRefreshing] = useState(seeded !== undefined)
   const [failure, setFailure] = useState<string | undefined>(undefined)
   const sequence = useRef(0)
-  const shown = useRef<T | undefined>(undefined)
+  const shown = useRef<T | undefined>(seeded)
   if (state.phase === 'ready') shown.current = state.value
+  const reset = (): void => {
+    sequence.current += 1
+    shown.current = undefined
+    setState(LOADING)
+    setFailure(undefined)
+    setRefreshing(false)
+  }
   const reload = (fresh = false): void => {
     const current = sequence.current + 1
     sequence.current = current
@@ -632,7 +655,15 @@ function useRead<T>(read: (fresh: boolean) => Promise<T>): ReadHandle<T> {
       },
       (error: unknown) => {
         if (sequence.current !== current) return
+        if (error instanceof StaleBindingError) return
         const message = error instanceof Error ? error.message : String(error)
+        if (error instanceof SessionLostError) {
+          shown.current = undefined
+          setState({ phase: 'error', message })
+          setFailure(undefined)
+          setRefreshing(false)
+          return
+        }
         if (shown.current === undefined) setState({ phase: 'error', message })
         else setFailure(message)
         setRefreshing(false)
@@ -645,7 +676,7 @@ function useRead<T>(read: (fresh: boolean) => Promise<T>): ReadHandle<T> {
     shown.current = next
     setState({ phase: 'ready', value: next })
   }
-  return { state, refreshing, failure, reload, apply }
+  return { state, refreshing, failure, reload, apply, reset }
 }
 
 /** One panel read's state, its background failure, and the way to run it again. */
@@ -655,6 +686,8 @@ interface ReadHandle<T> {
   readonly failure: string | undefined
   reload(fresh?: boolean): void
   apply(update: (value: T) => T): void
+  /** Drop the shown value and any pending reply; a root change or loss calls it. */
+  reset(): void
 }
 
 /**
@@ -677,6 +710,27 @@ function usePartialRead<T, F, X>(options: {
   const sequence = useRef(0)
   const shown = useRef<T | undefined>(undefined)
   if (state.phase === 'ready') shown.current = state.value
+  const fail = (error: unknown): void => {
+    if (error instanceof StaleBindingError) return
+    const message = error instanceof Error ? error.message : String(error)
+    if (error instanceof SessionLostError) {
+      shown.current = undefined
+      setState({ phase: 'error', message })
+      setFailure(undefined)
+      setRefreshing(false)
+      return
+    }
+    if (shown.current === undefined) setState({ phase: 'error', message })
+    else setFailure(message)
+    setRefreshing(false)
+  }
+  const reset = (): void => {
+    sequence.current += 1
+    shown.current = undefined
+    setState(LOADING)
+    setFailure(undefined)
+    setRefreshing(false)
+  }
   const reload = (fresh = false): void => {
     const current = sequence.current + 1
     sequence.current = current
@@ -704,17 +758,13 @@ function usePartialRead<T, F, X>(options: {
           },
           (error: unknown) => {
             if (sequence.current !== current) return
-            setFailure(error instanceof Error ? error.message : String(error))
-            setRefreshing(false)
+            fail(error)
           },
         )
       },
       (error: unknown) => {
         if (sequence.current !== current) return
-        const message = error instanceof Error ? error.message : String(error)
-        if (shown.current === undefined) setState({ phase: 'error', message })
-        else setFailure(message)
-        setRefreshing(false)
+        fail(error)
       },
     )
   }
@@ -724,7 +774,7 @@ function usePartialRead<T, F, X>(options: {
     shown.current = next
     setState({ phase: 'ready', value: next })
   }
-  return { state, refreshing, failure, reload, apply }
+  return { state, refreshing, failure, reload, apply, reset }
 }
 
 /**
@@ -1100,10 +1150,20 @@ export function RootBody(props: RootBodyProps): ReactNode {
   const [specOrder, setSpecOrder] = useState<SpecOrder>('newest')
   const [specQuery, setSpecQuery] = useState('')
   const [archiveQuery, setArchiveQuery] = useState('')
-  const changes = useRead<ChangeListResponse>((fresh) => requestChangeList(sessionId, fresh))
-  const archive = useRead<ChangeListResponse>((fresh) => requestArchiveList(sessionId, fresh))
-  const capabilities = useRead<CapabilitySummary[]>((fresh) =>
-    requestCapabilities(sessionId, fresh),
+  const changes = useRead<ChangeListResponse>((fresh) => requestChangeList(sessionId, fresh), {
+    sessionId,
+    view: 'changes',
+  })
+  const archive = useRead<ChangeListResponse>((fresh) => requestArchiveList(sessionId, fresh), {
+    sessionId,
+    view: 'archive',
+  })
+  const capabilities = useRead<CapabilitySummary[]>(
+    (fresh) => requestCapabilities(sessionId, fresh),
+    {
+      sessionId,
+      view: 'specs',
+    },
   )
   // Missing totals load after the active rows paint, without a segment switch.
   const [totals, setTotals] = useState<CountsResponse | undefined>(undefined)
@@ -1218,6 +1278,43 @@ export function RootBody(props: RootBodyProps): ReactNode {
     if (next === 'specs' && !started.current.specs) loadSpecs()
     if (next === 'archive' && !started.current.archive) loadArchive()
   }
+  // Every painted segment belongs to the session's confirmed workspace. A root
+  // change drops the other segments and their pending replies; a lost session
+  // clears what is still shown and reports the refusal on its own.
+  const confirmedWorkspace = useRef<string | undefined>(undefined)
+  useEffect(() => {
+    const dropSegments = (): void => {
+      setTotals(undefined)
+      totalsKey.current = undefined
+      started.current = { specs: false, archive: false }
+      if (archive.state.phase !== 'error') archive.reset()
+      if (capabilities.state.phase !== 'error') capabilities.reset()
+    }
+    const bound = workspaceOf(sessionId)
+    if (bound === undefined) {
+      if (confirmedWorkspace.current === undefined) return
+      // A refused read deleted the binding: the Host no longer knows the session.
+      confirmedWorkspace.current = undefined
+      dropSegments()
+      if (changes.state.phase !== 'error') changes.reload(true)
+      return
+    }
+    const current = changes.state.phase === 'ready' ? changes.state.value.workspace : undefined
+    if (current === undefined) return
+    const previous = confirmedWorkspace.current
+    confirmedWorkspace.current = current
+    if (bound !== current) {
+      // Another view confirmed the new root first; the Changes rows are foreign.
+      dropSegments()
+      changes.reload(true)
+      return
+    }
+    if (previous === undefined || previous === current) return
+    dropSegments()
+    if (segment === 'archive') loadArchive()
+    else if (segment === 'specs') loadSpecs()
+    // The Changes read itself already holds the new binding's rows.
+  }, [changes.state, archive.state, capabilities.state, segment])
   // A successful archive invalidates every affected read for the workspace:
   // reload the active list, the archive cards and the Specs inventory together.
   const [archiveState, setArchiveState] = useState<{
@@ -1417,6 +1514,7 @@ export function ChangeBody(props: ChangeBodyProps): ReactNode {
             onOpenCapability={(id) => props.open(capabilityAddress(id))}
           />
         ),
+        read.failure,
       )}
     </>
   )
@@ -1479,6 +1577,7 @@ export function CapabilityBody(props: CapabilityBodyProps): ReactNode {
             onOpenArchived={(name) => open(archivedChangeAddress(name))}
           />
         ),
+        read.failure,
       )}
     </>
   )
@@ -1612,6 +1711,9 @@ export function RootView(props: RootViewProps): ReactNode {
   const { t } = props
   const list = props.changes.phase === 'ready' ? props.changes.value : undefined
   const capabilityRows = props.capabilities.phase === 'ready' ? props.capabilities.value : undefined
+  // The Archive segment's own confirmed read owns its count once it has one; the
+  // first Changes response only fills it in while Archive has not been read.
+  const archiveRows = props.archive?.phase === 'ready' ? props.archive.value : undefined
   const pending = list?.pending ?? []
   const labels: Record<RootSegment, string> = {
     changes: t('segment.changes'),
@@ -1627,7 +1729,12 @@ export function RootView(props: RootViewProps): ReactNode {
         : pending.includes('specs')
           ? 'pending'
           : list?.counts.capabilities,
-    archive: pending.includes('archive') ? 'pending' : list?.counts.archived,
+    archive:
+      archiveRows !== undefined
+        ? archiveRows.counts.archived
+        : pending.includes('archive')
+          ? 'pending'
+          : list?.counts.archived,
   }
   const options: SegmentedControlOption<RootSegment>[] = ROOT_SEGMENTS.map((value) => {
     const total = totals[value]

@@ -2726,7 +2726,7 @@ describe('openspec read routes', () => {
       if (command[0] === 'list') return { stdout: listOutput(cwd, []) }
       if (command[0] === 'show') {
         return showFails
-          ? { code: 1, stderr: 'the CLI is unavailable' }
+          ? { stdout: '', code: 1, stderr: 'the CLI is unavailable' }
           : { stdout: specShowOutput(cwd, 'alpha', 'The CLI overview.', []) }
       }
       return undefined

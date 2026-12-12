@@ -370,11 +370,18 @@ type ResolvedWorkspace =
  */
 function liveWorkspace(services: ChangeRouteServices, sessionId: string | null): ResolvedWorkspace {
   if (sessionId === null || sessionId === '') {
-    return { response: jsonResponse(400, { error: 'A session id is required.' }) }
+    return {
+      response: jsonResponse(400, { error: 'A session id is required.', code: 'session' }),
+    }
   }
   const agent = services.agents.get(sessionId)
   if (agent === undefined) {
-    return { response: jsonResponse(400, { error: 'The session is not live in this host.' }) }
+    return {
+      response: jsonResponse(400, {
+        error: 'The session is not live in this host.',
+        code: 'session',
+      }),
+    }
   }
   return { workspace: services.workingDirectory.get(agent.session), session: sessionId }
 }
