@@ -4,10 +4,10 @@ The three groups are serial. Each extends the same Host read path and its client
 
 ## 1. Share CLI membership between the list and detail
 
-- [ ] 1.1 Resolve the live session, canonical workspace and local OpenSpec root before shared reads. Verify in `change-detail.test.ts` that two sessions of the same workspace can share a result and different workspaces, lost sessions and missing roots cannot.
-- [ ] 1.2 Share bounded successful `readWorkspaceChangeRows` results and same-version reads in flight between list and detail, initially preserving the route response shape. Count CLI executions in `change-detail.test.ts` for list then click, simultaneous readers, bounded retention, and retry after a failed read.
-- [ ] 1.3 Validate named detail requests against current membership of the requested family before containment checks and file access. Cover direct opens, the same name in both families, a name in the wrong family, an expired membership result and a symlink escape in `change-detail.test.ts`.
-- [ ] 1.4 Version reads and invalidations so obsolete work cannot publish. In `change-detail.test.ts`, hold a read open, issue a write, join the new read from two sessions, issue a second write, and finish the oldest read last. Assert executed read counts and the final returned and cached version.
+- [x] 1.1 Resolve the live session, canonical workspace and local OpenSpec root before shared reads. Verify in `change-detail.test.ts` that two sessions of the same workspace can share a result and different workspaces, lost sessions and missing roots cannot.
+- [x] 1.2 Share bounded successful `readWorkspaceChangeRows` results and same-version reads in flight between list and detail, initially preserving the route response shape. Count CLI executions in `change-detail.test.ts` for list then click, simultaneous readers, bounded retention, and retry after a failed read.
+- [x] 1.3 Validate named detail requests against current membership of the requested family before containment checks and file access. Cover direct opens, the same name in both families, a name in the wrong family, an expired membership result and a symlink escape in `change-detail.test.ts`.
+- [x] 1.4 Version reads and invalidations so obsolete work cannot publish. In `change-detail.test.ts`, hold a read open, issue a write, join the new read from two sessions, issue a second write, and finish the oldest read last. Assert executed read counts and the final returned and cached version.
 - [ ] 1.5 Update the snapshot and workspace-scoping paragraphs in `docs/plugins.md` for shared membership and session-local actions. Verify the documented list-to-detail reuse and refusal cases against the route tests, and run Biome on the touched Markdown.
 
 ## 2. Split cold loading and paint confirmed workspace snapshots

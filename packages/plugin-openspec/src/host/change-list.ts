@@ -81,11 +81,12 @@ export interface WorkspaceChangeList {
 }
 
 /**
- * An already running CLI membership read of the same workspace, so the list and
- * a detail read for the current version share one `openspec list` execution.
+ * Already running workspace reads of the same data version, so the list and a
+ * detail read share one CLI membership and inventory execution.
  */
 export interface WorkspaceReadOptions {
   readonly rows?: WorkspaceChangeRows | Promise<WorkspaceChangeRows>
+  readonly capabilities?: readonly CapabilitySummary[] | Promise<readonly CapabilitySummary[]>
 }
 
 /** One row of the capability inventory. */
@@ -1023,7 +1024,7 @@ export async function listWorkspaceChanges(
 ): Promise<WorkspaceChangeList> {
   const [rows, capabilities] = await Promise.all([
     options.rows ?? readWorkspaceChangeRows(workspace),
-    listWorkspaceCapabilities(workspace),
+    options.capabilities ?? listWorkspaceCapabilities(workspace),
   ])
   const git = await readGitLog(workspace, ['openspec/specs', 'openspec/changes'])
   const root = canonicalRoot(workspace)

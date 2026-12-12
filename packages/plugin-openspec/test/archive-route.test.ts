@@ -1,18 +1,34 @@
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-const { listMock, archiveMock } = vi.hoisted(() => ({
+const { listMock, archiveMock, rowsMock, capabilitiesMock } = vi.hoisted(() => ({
   listMock: vi.fn(),
   archiveMock: vi.fn(),
+  rowsMock: vi.fn(),
+  capabilitiesMock: vi.fn(),
 }))
 
-// The route's two host-side effects are replaced: the CLI runner is faked and
-// the CLI read is answered directly, so no process and no workspace are needed.
+// The route's host-side effects are replaced: the CLI runner and every read are
+// faked, so no process and no real OpenSpec root are needed.
 vi.mock('../src/host/change-list.ts', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../src/host/change-list.ts')>()
-  return { ...actual, listWorkspaceChanges: listMock, archiveWorkspaceChange: archiveMock }
+  return {
+    ...actual,
+    listWorkspaceChanges: listMock,
+    archiveWorkspaceChange: archiveMock,
+    readWorkspaceChangeRows: rowsMock,
+    listWorkspaceCapabilities: capabilitiesMock,
+  }
 })
 
-import { ARCHIVE_ROUTE, CHANGES_ROUTE, registerChangeRoute } from '../src/host/index.ts'
+import {
+  ARCHIVE_ROUTE,
+  CHANGES_ROUTE,
+  canonicalWorkspace,
+  registerChangeRoute,
+} from '../src/host/index.ts'
 
 interface FetchRoute {
   readonly path: string
@@ -36,6 +52,33 @@ interface Harness {
   readonly route: FetchRoute
   readonly routes: Map<string, FetchRoute>
   readonly gateCalls: Array<{ workspace: string; change: string }>
+}
+
+interface CliRowFixture {
+  readonly name: string
+  readonly completedTasks: number
+  readonly totalTasks: number
+  readonly archived?: boolean
+}
+
+/** The CLI membership rows the route reads and shares. */
+function rowsOf(
+  changes: readonly CliRowFixture[],
+  archived: readonly CliRowFixture[] = [],
+): {
+  changes: Array<Record<string, unknown>>
+  archived: Array<Record<string, unknown>>
+} {
+  const row = (entry: CliRowFixture, familyArchived: boolean) => ({
+    ...entry,
+    status: entry.completedTasks === entry.totalTasks ? 'complete' : 'in-progress',
+    modified: null,
+    archived: familyArchived,
+  })
+  return {
+    changes: changes.map((entry) => row(entry, false)),
+    archived: archived.map((entry) => row(entry, true)),
+  }
 }
 
 function listOf(
@@ -124,6 +167,16 @@ function harness(workspaces: ReadonlyMap<string, string>, gate?: Gate): Harness 
   return { route, routes, gateCalls }
 }
 
+const temporary: string[] = []
+
+/** A real workspace directory: the route confirms and canonicalizes it. */
+function workspace(): string {
+  const directory = mkdtempSync(join(tmpdir(), 'openspec-archive-'))
+  mkdirSync(join(directory, 'openspec'))
+  temporary.push(directory)
+  return directory
+}
+
 /** One GET request through the registered route. */
 function getRoute(target: Harness, path: string, query: string): Promise<Response> {
   const route = target.routes.get(path)
@@ -146,6 +199,10 @@ function bodyOf(response: Response): Promise<Record<string, unknown>> {
 afterEach(() => {
   listMock.mockReset()
   archiveMock.mockReset()
+  rowsMock.mockReset()
+  capabilitiesMock.mockReset()
+  capabilitiesMock.mockResolvedValue([])
+  for (const directory of temporary.splice(0)) rmSync(directory, { recursive: true, force: true })
 })
 
 describe('openspec archive route', () => {
@@ -159,44 +216,56 @@ describe('openspec archive route', () => {
   })
 
   it('archives a complete change after the engine gate allows and returns the new archived name', async () => {
-    listMock
-      .mockResolvedValueOnce(listOf([{ name: 'add-auth', completedTasks: 2, totalTasks: 2 }]))
-      .mockResolvedValueOnce(listOf([], []))
-      .mockResolvedValueOnce(listOf([], [{ name: '2026-11-11-add-auth' }]))
+    const cwd = workspace()
+    rowsMock
+      .mockResolvedValueOnce(rowsOf([{ name: 'add-auth', completedTasks: 2, totalTasks: 2 }]))
+      .mockResolvedValueOnce(
+        rowsOf([], [{ name: '2026-11-11-add-auth', completedTasks: 2, totalTasks: 2 }]),
+      )
     archiveMock.mockResolvedValue(undefined)
     const gate: Gate = { authorizeAndCheck: async () => ({ ok: true }) }
-    const target = harness(new Map([['s1', '/workspace']]), gate)
+    const target = harness(new Map([['s1', cwd]]), gate)
     const response = await target.route.fetch(archiveRequest({ session: 's1', name: 'add-auth' }))
     expect(response.status).toBe(200)
     expect(await bodyOf(response)).toEqual({ ok: true, name: '2026-11-11-add-auth' })
-    expect(target.gateCalls).toEqual([{ workspace: '/workspace', change: 'add-auth' }])
-    expect(archiveMock).toHaveBeenCalledWith('/workspace', 'add-auth')
+    expect(target.gateCalls).toEqual([{ workspace: canonicalWorkspace(cwd), change: 'add-auth' }])
+    expect(archiveMock).toHaveBeenCalledWith(canonicalWorkspace(cwd), 'add-auth')
+    expect(rowsMock).toHaveBeenCalledTimes(2)
   })
 
   it('returns the newly added row when a same-name change is already archived', async () => {
-    const old = { name: '2026-10-27-add-auth' }
-    listMock
+    const cwd = workspace()
+    const old = { name: '2026-10-27-add-auth', completedTasks: 2, totalTasks: 2, archived: true }
+    rowsMock
       .mockResolvedValueOnce(
-        listOf([{ name: 'add-auth', completedTasks: 2, totalTasks: 2 }], [old]),
+        rowsOf([{ name: 'add-auth', completedTasks: 2, totalTasks: 2 }], [old]),
       )
-      .mockResolvedValueOnce(listOf([], [old]))
-      .mockResolvedValueOnce(listOf([], [old, { name: '2026-11-11-add-auth' }]))
+      .mockResolvedValueOnce(
+        rowsOf([], [old, { name: '2026-11-11-add-auth', completedTasks: 2, totalTasks: 2 }]),
+      )
     archiveMock.mockResolvedValue(undefined)
-    const target = harness(new Map([['s1', '/workspace']]))
+    const target = harness(new Map([['s1', cwd]]))
     const response = await target.route.fetch(archiveRequest({ session: 's1', name: 'add-auth' }))
     expect(response.status).toBe(200)
     expect(await bodyOf(response)).toEqual({ ok: true, name: '2026-11-11-add-auth' })
   })
 
-  it('drops the workspace snapshot after a completed archive', async () => {
+  it('invalidates the workspace reads after a completed archive', async () => {
+    const cwd = workspace()
     listMock
       .mockResolvedValueOnce(listOf([{ name: 'add-auth', completedTasks: 2, totalTasks: 2 }]))
-      .mockResolvedValueOnce(listOf([{ name: 'add-auth', completedTasks: 2, totalTasks: 2 }]))
-      .mockResolvedValueOnce(listOf([], []))
       .mockResolvedValueOnce(listOf([], [{ name: '2026-11-11-add-auth' }]))
-      .mockResolvedValueOnce(listOf([], [{ name: '2026-11-11-add-auth' }]))
+    rowsMock
+      .mockResolvedValueOnce(rowsOf([{ name: 'add-auth', completedTasks: 2, totalTasks: 2 }]))
+      .mockResolvedValueOnce(rowsOf([{ name: 'add-auth', completedTasks: 2, totalTasks: 2 }]))
+      .mockResolvedValueOnce(
+        rowsOf([], [{ name: '2026-11-11-add-auth', completedTasks: 2, totalTasks: 2 }]),
+      )
+      .mockResolvedValueOnce(
+        rowsOf([], [{ name: '2026-11-11-add-auth', completedTasks: 2, totalTasks: 2 }]),
+      )
     archiveMock.mockResolvedValue(undefined)
-    const target = harness(new Map([['s1', '/workspace']]))
+    const target = harness(new Map([['s1', cwd]]))
 
     const warm = await getRoute(target, CHANGES_ROUTE, '?session=s1')
     expect(warm.status).toBe(200)
@@ -210,7 +279,7 @@ describe('openspec archive route', () => {
     expect(archived.status).toBe(200)
     expect(await bodyOf(archived)).toEqual({ ok: true, name: '2026-11-11-add-auth' })
 
-    // The completed archive dropped the stored list, so this read is fresh.
+    // The completed archive advanced the workspace version, so this read is fresh.
     const after = await getRoute(target, CHANGES_ROUTE, '?session=s1')
     expect(after.status).toBe(200)
     const body = (await after.json()) as {
@@ -219,25 +288,29 @@ describe('openspec archive route', () => {
     }
     expect(body.changes).toEqual([])
     expect(body.archived.map((row) => row.name)).toEqual(['2026-11-11-add-auth'])
-    expect(listMock).toHaveBeenCalledTimes(5)
+    expect(listMock).toHaveBeenCalledTimes(2)
+    // The archive's confirmation read is the current version, so the list after
+    // it reuses that membership instead of starting a fourth CLI read.
+    expect(rowsMock).toHaveBeenCalledTimes(3)
   })
 
   it('reports success without an address when the confirmation read fails', async () => {
-    listMock
-      .mockResolvedValueOnce(listOf([{ name: 'add-auth', completedTasks: 2, totalTasks: 2 }]))
-      .mockResolvedValueOnce(listOf([], []))
+    const cwd = workspace()
+    rowsMock
+      .mockResolvedValueOnce(rowsOf([{ name: 'add-auth', completedTasks: 2, totalTasks: 2 }]))
       .mockRejectedValueOnce(new Error('the confirmation list failed'))
     archiveMock.mockResolvedValue(undefined)
-    const target = harness(new Map([['s1', '/workspace']]))
+    const target = harness(new Map([['s1', cwd]]))
     const response = await target.route.fetch(archiveRequest({ session: 's1', name: 'add-auth' }))
     expect(response.status).toBe(200)
     expect(await bodyOf(response)).toEqual({ ok: true })
   })
 
   it('refuses an incomplete change without calling the gate or the CLI', async () => {
-    listMock.mockResolvedValueOnce(listOf([{ name: 'add-auth', completedTasks: 1, totalTasks: 2 }]))
+    const cwd = workspace()
+    rowsMock.mockResolvedValueOnce(rowsOf([{ name: 'add-auth', completedTasks: 1, totalTasks: 2 }]))
     const gate: Gate = { authorizeAndCheck: async () => ({ ok: true }) }
-    const target = harness(new Map([['s1', '/workspace']]), gate)
+    const target = harness(new Map([['s1', cwd]]), gate)
     const response = await target.route.fetch(archiveRequest({ session: 's1', name: 'add-auth' }))
     expect(response.status).toBe(409)
     expect(String((await bodyOf(response)).error)).toMatch(/not complete/u)
@@ -246,11 +319,12 @@ describe('openspec archive route', () => {
   })
 
   it('returns the gate refusal and archives nothing', async () => {
-    listMock.mockResolvedValueOnce(listOf([{ name: 'add-auth', completedTasks: 2, totalTasks: 2 }]))
+    const cwd = workspace()
+    rowsMock.mockResolvedValueOnce(rowsOf([{ name: 'add-auth', completedTasks: 2, totalTasks: 2 }]))
     const reason =
       'the archive of "add-auth" is refused: the current whole-spec PASS record is stale'
     const gate: Gate = { authorizeAndCheck: async () => ({ ok: false, reason }) }
-    const target = harness(new Map([['s1', '/workspace']]), gate)
+    const target = harness(new Map([['s1', cwd]]), gate)
     const response = await target.route.fetch(archiveRequest({ session: 's1', name: 'add-auth' }))
     expect(response.status).toBe(409)
     expect((await bodyOf(response)).error).toBe(reason)
@@ -258,12 +332,14 @@ describe('openspec archive route', () => {
   })
 
   it('proceeds with the task check only when the engine gate is absent', async () => {
-    listMock
-      .mockResolvedValueOnce(listOf([{ name: 'add-auth', completedTasks: 2, totalTasks: 2 }]))
-      .mockResolvedValueOnce(listOf([], []))
-      .mockResolvedValueOnce(listOf([], [{ name: '2026-11-11-add-auth' }]))
+    const cwd = workspace()
+    rowsMock
+      .mockResolvedValueOnce(rowsOf([{ name: 'add-auth', completedTasks: 2, totalTasks: 2 }]))
+      .mockResolvedValueOnce(
+        rowsOf([], [{ name: '2026-11-11-add-auth', completedTasks: 2, totalTasks: 2 }]),
+      )
     archiveMock.mockResolvedValue(undefined)
-    const target = harness(new Map([['s1', '/workspace']]))
+    const target = harness(new Map([['s1', cwd]]))
     const response = await target.route.fetch(archiveRequest({ session: 's1', name: 'add-auth' }))
     expect(response.status).toBe(200)
     expect(await bodyOf(response)).toEqual({ ok: true, name: '2026-11-11-add-auth' })
@@ -277,6 +353,7 @@ describe('openspec archive route', () => {
     )
     expect(response.status).toBe(400)
     expect((await bodyOf(response)).error).toMatch(/not live/u)
+    expect(rowsMock).not.toHaveBeenCalled()
     expect(listMock).not.toHaveBeenCalled()
     expect(archiveMock).not.toHaveBeenCalled()
   })

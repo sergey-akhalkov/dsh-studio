@@ -63,6 +63,14 @@ export class WorkspaceReads {
     return this.state(workspace).retained.get(name)?.version
   }
 
+  /** One retained current value, for a route that only needs a known total. */
+  retained<T>(workspace: string, name: string): VersionedRead<T> | undefined {
+    const state = this.state(workspace)
+    const retained = state.retained.get(name)
+    if (retained === undefined || retained.version !== state.version) return undefined
+    return { version: retained.version, value: retained.value as T }
+  }
+
   /** How many workspace states stay retained; diagnostics and tests only. */
   get size(): number {
     return this.states.size
@@ -73,13 +81,19 @@ export class WorkspaceReads {
    *
    * A retained current value answers immediately; a read already in flight for
    * that version is joined. Only a success publishes, and only while it still
-   * describes the current version.
+   * describes the current version. A forced read skips the retained value but
+   * still joins work already running for this version.
    */
-  read<T>(workspace: string, name: string, run: () => Promise<T>): Promise<VersionedRead<T>> {
+  read<T>(
+    workspace: string,
+    name: string,
+    run: () => Promise<T>,
+    options: { readonly fresh?: boolean } = {},
+  ): Promise<VersionedRead<T>> {
     const state = this.state(workspace)
     const version = state.version
     const retained = state.retained.get(name)
-    if (retained !== undefined && retained.version === version) {
+    if (options.fresh !== true && retained !== undefined && retained.version === version) {
       return Promise.resolve({ version, value: retained.value as T })
     }
     const running = state.running.get(name)

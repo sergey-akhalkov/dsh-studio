@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { readFileSync, realpathSync, statSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { dirname, join, resolve, sep } from 'node:path'
@@ -13,14 +14,15 @@ import {
 } from './change-detail.js'
 import {
   archiveWorkspaceChange,
+  type CapabilitySummary,
+  listWorkspaceCapabilities,
   listWorkspaceChanges,
   NO_LOCAL_ROOT_MESSAGE,
   readWorkspaceChangeRows,
-  type WorkspaceChangeRows,
   type WorkspaceChangeList,
 } from './change-list.js'
 import { registerWorkflowsContribution } from './workflows.js'
-import { type VersionedRead, WorkspaceReads } from './workspace-reads.js'
+import { type VersionedRead, type WorkspaceChangeRows, WorkspaceReads } from './workspace-reads.js'
 
 /**
  * OpenSpec plugin: registers the six generated core skills from a pinned
@@ -437,109 +439,6 @@ function boundedReason(text: string): string {
   return text.length > 500 ? `${text.slice(0, 499)}…` : text
 }
 
-/**
- * How long a stored route response answers a repeated read before the readers
- * run again. Every read triggered by a file change, a refresh, or a retry
- * passes `fresh=1`, so the window only covers a panel reopen or a segment
- * return.
- */
-export const SNAPSHOT_TTL_MS = 5_000
-
-/** Most stored responses kept per workspace; the oldest read is dropped first. */
-export const SNAPSHOT_MAX_ENTRIES = 32
-
-/** One stored successful route response, the data version it describes, and when it was read. */
-interface SnapshotEntry {
-  readonly at: number
-  readonly version: number
-  readonly value: unknown
-}
-
-/** One workspace's stored responses and its in-flight reads, keyed per view. */
-interface SnapshotStore {
-  readonly entries: Map<string, SnapshotEntry>
-  readonly reads: Map<string, Promise<unknown>>
-}
-
-/** The snapshot state of one route registration, keyed by canonical workspace. */
-type SnapshotStores = Map<string, SnapshotStore>
-
-/** The request identity the route already uses: view, item, family. */
-function snapshotKey(view: string, item: string, archived: boolean): string {
-  return `${view}\u0000${item}\u0000${archived ? 'archived' : 'active'}`
-}
-
-/** Drop every entry past the window and every workspace store left empty. */
-function pruneSnapshots(stores: SnapshotStores, now: number): void {
-  for (const [workspace, store] of stores) {
-    for (const [key, entry] of store.entries) {
-      if (now - entry.at >= SNAPSHOT_TTL_MS) store.entries.delete(key)
-    }
-    if (store.entries.size === 0 && store.reads.size === 0) stores.delete(workspace)
-  }
-}
-
-/**
- * Serve one repeated read from the workspace snapshot, or run and store it.
- *
- * A stored value of the current data version inside the window wins unless the
- * request passes `fresh=1`; a concurrent request joins the in-flight read for
- * the same key. Only a successful read is stored, and a result computed from a
- * version a write already superseded is returned to its caller but never
- * stored as current.
- */
-async function snapshotRead<T>(
-  stores: SnapshotStores,
-  workspace: string,
-  key: string,
-  fresh: boolean,
-  currentVersion: () => number,
-  read: () => Promise<VersionedRead<T>>,
-): Promise<T> {
-  pruneSnapshots(stores, Date.now())
-  let store = stores.get(workspace)
-  if (store === undefined) {
-    store = { entries: new Map(), reads: new Map() }
-    stores.set(workspace, store)
-  }
-  if (!fresh) {
-    const stored = store.entries.get(key)
-    if (stored !== undefined && stored.version === currentVersion()) return stored.value as T
-    const running = store.reads.get(key)
-    if (running !== undefined) return running as Promise<T>
-  }
-  const run: Promise<T> = read().then(
-    (result) => {
-      // A newer read for this key owns the entry; an older one never publishes.
-      if (store.reads.get(key) !== run) return result.value
-      store.reads.delete(key)
-      if (result.version === currentVersion()) {
-        store.entries.delete(key)
-        store.entries.set(key, { at: Date.now(), version: result.version, value: result.value })
-        while (store.entries.size > SNAPSHOT_MAX_ENTRIES) {
-          const oldest = store.entries.keys().next().value
-          if (oldest === undefined) break
-          store.entries.delete(oldest)
-        }
-      } else {
-        store.entries.delete(key)
-      }
-      return result.value
-    },
-    (error: unknown) => {
-      if (store.reads.get(key) === run) store.reads.delete(key)
-      throw error
-    },
-  )
-  store.reads.set(key, run)
-  return run
-}
-
-/** A completed archive drops every stored response of that workspace. */
-function clearWorkspaceSnapshots(stores: SnapshotStores, workspace: string): void {
-  stores.delete(workspace)
-}
-
 /** Canonical path of one confirmed workspace; aliases of one directory share reads. */
 export function canonicalWorkspace(workspace: string): string {
   try {
@@ -549,10 +448,17 @@ export function canonicalWorkspace(workspace: string): string {
   }
 }
 
+/**
+ * An opaque, stable identity of one confirmed workspace. The client keys its
+ * page memory by it, so two sessions of the same directory can share a paint
+ * without either supplying a path.
+ */
+export function workspaceIdentity(workspace: string): string {
+  return createHash('sha256').update(workspace).digest('hex').slice(0, 16)
+}
+
 /** A canonical workspace whose own local OpenSpec root was confirmed, or the refusal. */
-type ResolvedReadWorkspace =
-  | { readonly workspace: string }
-  | { readonly response: Response }
+type ResolvedReadWorkspace = { readonly workspace: string } | { readonly response: Response }
 
 /**
  * Resolve the live session's workspace, canonicalize it, and confirm its own
@@ -575,8 +481,46 @@ function readWorkspaceOf(services: ChangeRouteServices, request: Request): Resol
 function workspaceMembership(
   reads: WorkspaceReads,
   workspace: string,
+  fresh = false,
 ): Promise<VersionedRead<WorkspaceChangeRows>> {
-  return reads.read(workspace, 'rows', () => readWorkspaceChangeRows(workspace))
+  return reads.read(workspace, 'rows', () => readWorkspaceChangeRows(workspace), { fresh })
+}
+
+/** The current-version capability inventory, shared by the list and the Specs view. */
+function workspaceCapabilities(
+  reads: WorkspaceReads,
+  workspace: string,
+  fresh = false,
+): Promise<VersionedRead<CapabilitySummary[]>> {
+  return reads.read(workspace, 'capabilities', () => listWorkspaceCapabilities(workspace), {
+    fresh,
+  })
+}
+
+/**
+ * One shared route read. The request's `fresh=1` forces verification even when
+ * a current value is retained, and a request that displays the workspace's
+ * current version and observed a write advances that version first, so no
+ * in-flight read from before the write can publish.
+ */
+function routeRead<T>(
+  reads: WorkspaceReads,
+  workspace: string,
+  request: Request,
+  name: string,
+  run: (fresh: boolean) => Promise<T>,
+): Promise<VersionedRead<T>> {
+  const params = new URL(request.url).searchParams
+  const fresh = params.get('fresh') === '1'
+  if (fresh && params.get('version') === String(reads.versionOf(workspace))) {
+    reads.invalidate(workspace)
+  }
+  return reads.read(workspace, name, () => run(fresh), { fresh })
+}
+
+/** The additive response fields every read route carries. */
+function readResponse(workspace: string, version: number): Record<string, number | string> {
+  return { workspace: workspaceIdentity(workspace), version }
 }
 
 /**
@@ -595,30 +539,32 @@ function workspaceMembership(
 function registerRoutes(ctx: Context): void {
   const services = changeRouteServices(ctx)
   if (services === undefined) return
-  const snapshots: SnapshotStores = new Map()
+  const reads = new WorkspaceReads()
   const routes: readonly FetchRoute[] = [
     {
       path: CHANGES_ROUTE,
       methods: ['GET'],
       requestBody: 'buffered',
       async fetch(request) {
-        const resolved = sessionWorkspace(services, request)
+        const resolved = readWorkspaceOf(services, request)
         if ('response' in resolved) return resolved.response
-        const fresh = new URL(request.url).searchParams.get('fresh') === '1'
+        const workspace = resolved.workspace
         try {
-          const list = await snapshotRead(
-            snapshots,
-            resolved.workspace,
-            snapshotKey(resolved.session, 'changes', '', false),
-            fresh,
-            async () =>
-              withReviewFacts(
-                await listWorkspaceChanges(resolved.workspace),
-                resolved.workspace,
-                reviewStatusOf(ctx),
-              ),
-          )
-          return jsonResponse(200, list)
+          const result = await routeRead(reads, workspace, request, 'changes', async (fresh) => {
+            const rows = workspaceMembership(reads, workspace, fresh).then((read) => read.value)
+            const capabilities = workspaceCapabilities(reads, workspace, fresh).then(
+              (read) => read.value,
+            )
+            return withReviewFacts(
+              await listWorkspaceChanges(workspace, { rows, capabilities }),
+              workspace,
+              reviewStatusOf(ctx),
+            )
+          })
+          return jsonResponse(200, {
+            ...result.value,
+            ...readResponse(workspace, result.version),
+          })
         } catch (error) {
           return errorResponse(error, 'The change list could not be read.')
         }
@@ -629,8 +575,9 @@ function registerRoutes(ctx: Context): void {
       methods: ['GET'],
       requestBody: 'buffered',
       async fetch(request) {
-        const resolved = sessionWorkspace(services, request)
+        const resolved = readWorkspaceOf(services, request)
         if ('response' in resolved) return resolved.response
+        const workspace = resolved.workspace
         const params = new URL(request.url).searchParams
         const name = params.get('name')
         if (name === null || name === '') {
@@ -638,14 +585,22 @@ function registerRoutes(ctx: Context): void {
         }
         const archived = params.get('archived') === '1'
         try {
-          const body = await snapshotRead(
-            snapshots,
-            resolved.workspace,
-            snapshotKey(resolved.session, 'change', name, archived),
-            params.get('fresh') === '1',
-            async () => ({ change: await readWorkspaceChange(resolved.workspace, name, archived) }),
+          const result = await routeRead(
+            reads,
+            workspace,
+            request,
+            `change:${archived ? 'archived' : 'active'}:${name}`,
+            async (fresh) => {
+              const rows = await workspaceMembership(reads, workspace, fresh)
+              return {
+                change: await readWorkspaceChange(workspace, name, archived, { rows: rows.value }),
+              }
+            },
           )
-          return jsonResponse(200, body)
+          return jsonResponse(200, {
+            ...result.value,
+            ...readResponse(workspace, result.version),
+          })
         } catch (error) {
           return readErrorResponse(error, 'The change could not be read.')
         }
@@ -656,30 +611,29 @@ function registerRoutes(ctx: Context): void {
       methods: ['GET'],
       requestBody: 'buffered',
       async fetch(request) {
-        const resolved = sessionWorkspace(services, request)
+        const resolved = readWorkspaceOf(services, request)
         if ('response' in resolved) return resolved.response
+        const workspace = resolved.workspace
         const params = new URL(request.url).searchParams
         const id = params.get('id')
         if (id === '') {
           return jsonResponse(400, { error: 'A capability id is required.' })
         }
         try {
-          const body = await snapshotRead(
-            snapshots,
-            resolved.workspace,
-            snapshotKey(
-              resolved.session,
-              id === null ? 'capabilities' : 'capability',
-              id ?? '',
-              false,
-            ),
-            params.get('fresh') === '1',
+          const result = await routeRead(
+            reads,
+            workspace,
+            request,
+            id === null ? 'specs' : `spec:${id}`,
             async (): Promise<Record<string, unknown>> =>
               id === null
-                ? { capabilities: await listWorkspaceCapabilityRows(resolved.workspace) }
-                : { capability: await readWorkspaceCapability(resolved.workspace, id) },
+                ? { capabilities: await listWorkspaceCapabilityRows(workspace) }
+                : { capability: await readWorkspaceCapability(workspace, id) },
           )
-          return jsonResponse(200, body)
+          return jsonResponse(200, {
+            ...result.value,
+            ...readResponse(workspace, result.version),
+          })
         } catch (error) {
           return readErrorResponse(error, 'The capability could not be read.')
         }
@@ -703,13 +657,16 @@ function registerRoutes(ctx: Context): void {
         }
         const resolved = liveWorkspace(services, sessionId)
         if ('response' in resolved) return resolved.response
-        let listed: Awaited<ReturnType<typeof listWorkspaceChanges>>
+        const workspace = canonicalWorkspace(resolved.workspace)
+        // The archive decision needs the CLI's own membership and counts, not the
+        // card facts; a fresh read refuses a stale pre-archive view.
+        let listed: VersionedRead<WorkspaceChangeRows>
         try {
-          listed = await listWorkspaceChanges(resolved.workspace)
+          listed = await workspaceMembership(reads, workspace, true)
         } catch (error) {
           return errorResponse(error, 'The change list could not be read.')
         }
-        const change = listed.changes.find((row) => row.name === name)
+        const change = listed.value.changes.find((row) => row.name === name)
         if (change === undefined) {
           return jsonResponse(409, {
             error: boundedReason(`The change "${name}" is not an active change in this workspace.`),
@@ -726,7 +683,7 @@ function registerRoutes(ctx: Context): void {
         if (gate !== undefined) {
           let decision: Awaited<ReturnType<ArchiveGateService['authorizeAndCheck']>>
           try {
-            decision = await gate.authorizeAndCheck(resolved.workspace, name)
+            decision = await gate.authorizeAndCheck(workspace, name)
           } catch (error) {
             return errorResponse(error, 'The archive gate could not be evaluated.')
           }
@@ -734,36 +691,31 @@ function registerRoutes(ctx: Context): void {
         }
         // The archive family before the CLI call distinguishes the newly added
         // row from a pre-existing archive with the same base name.
-        let archivedBefore: ReadonlySet<string> | undefined
+        const archivedBefore: ReadonlySet<string> | undefined = new Set(
+          listed.value.archived.map((row) => row.name),
+        )
         try {
-          archivedBefore = new Set(
-            (await listWorkspaceChanges(resolved.workspace)).archived.map((row) => row.name),
-          )
-        } catch {
-          archivedBefore = undefined
-        }
-        try {
-          await archiveWorkspaceChange(resolved.workspace, name)
+          await archiveWorkspaceChange(workspace, name)
         } catch (error) {
           return jsonResponse(409, {
             error: boundedReason(error instanceof Error ? error.message : String(error)),
           })
         }
-        // The change must never show in both segments: the next read is fresh.
-        clearWorkspaceSnapshots(snapshots, resolved.workspace)
+        // Every session of this workspace must see the row leave Changes and
+        // enter Archive: the write advances the shared version and drops the
+        // data read before it.
+        reads.invalidate(workspace)
         // The CLI renames the directory `<date>-<name>`; report the newly added
         // row so the client can open the real archived tab. A failed confirmation
         // read, or no identifiable new row, succeeds without an address: a
         // fabricated name is not a valid archived address.
         let archivedName: string | undefined
-        if (archivedBefore !== undefined) {
-          try {
-            archivedName = (await listWorkspaceChanges(resolved.workspace)).archived
-              .filter((row) => !archivedBefore?.has(row.name))
-              .find((row) => row.name.replace(/^\d{4}-\d{2}-\d{2}-/u, '') === name)?.name
-          } catch {
-            archivedName = undefined
-          }
+        try {
+          archivedName = (await workspaceMembership(reads, workspace, true)).value.archived
+            .filter((row) => !archivedBefore.has(row.name))
+            .find((row) => row.name.replace(/^\d{4}-\d{2}-\d{2}-/u, '') === name)?.name
+        } catch {
+          archivedName = undefined
         }
         return jsonResponse(
           200,
