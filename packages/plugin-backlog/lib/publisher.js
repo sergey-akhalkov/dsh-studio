@@ -15,19 +15,21 @@ const PRIVATE_KEY_MARKER = new RegExp(['-----BEGIN ', '(?:RSA |EC |DSA |OPENSSH 
 const SECRET_PATTERNS = [
     PRIVATE_KEY_MARKER,
     // Proven patterns from scripts/session-retro.ts: tokens and credential fields.
-    /\b(?:ghp_|gho_|ghu_|ghs_|github_pat_|sk-)[A-Za-z0-9_-]{8,}|\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/iu,
+    // `ghr_` is the GitHub refresh-token prefix; dropping it let one reach a body.
+    /\b(?:ghp_|gho_|ghu_|ghs_|ghr_|github_pat_|sk-)[A-Za-z0-9_-]{8,}|\bBearer\s+[A-Za-z0-9._~+/=-]{8,}/iu,
     /\bAKIA[0-9A-Z]{16}\b/u,
     /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/u,
     /\b(?:api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|token|secret|password|passwd)\b["']?\s*[:=]\s*["']?[^\s"',;]{1,}/iu,
 ];
 const MACHINE_PATH_PATTERNS = [
-    // A drive-letter absolute path with either separator.
-    /(?:^|[\s`([{"'>])[A-Za-z]:[\\/]/u,
+    // A drive-letter absolute path with either separator; `=` is a diagnostic
+    // boundary too, because a tool prints an absolute path after `cwd=`.
+    /(?:^|[\s`([{"'=>])[A-Za-z]:[\\/]/u,
     /\\\\[A-Za-z0-9._-]+\\[A-Za-z0-9$._-]+/u,
-    /(?:^|[\s`([{"'>])~[\\/]/u,
+    /(?:^|[\s`([{"'=>])~[\\/]/u,
     /\/Users\/[A-Za-z0-9._-]+\//u,
     /\/home\/[A-Za-z0-9._-]+\//u,
-    /(?:^|[\s`([{"'>])\/(?:root|tmp|var|opt|etc|srv|usr)\//u,
+    /(?:^|[\s`([{"'=>])\/(?:root|tmp|var|opt|etc|srv|usr)\//u,
 ];
 const SESSION_ID_PATTERNS = [
     /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/iu,
@@ -103,7 +105,7 @@ function matchingIssues(issues, job, fingerprint, identity) {
         if (match === null || match[1] !== job || match[2] !== fingerprint)
             return false;
         // A copied marker is not a publication: only the app's own issue counts.
-        return identity === undefined || isAppAuthor(issue, identity);
+        return isAppAuthor(issue, identity);
     });
 }
 function issueNumberOf(createOutput) {
@@ -119,6 +121,23 @@ function numberOf(issue) {
     }
     throw new Error('backlog publish: the canonical issue has no readable number');
 }
+/**
+ * One label argument GitHub may apply. `gh --label` parses its value as CSV, so
+ * a comma or a quote can smuggle a second label (the approval included) past a
+ * raw-string comparison; every label, the fallback included, goes through this
+ * one check before any `gh` call. The owner's approval label is never applied.
+ */
+function labelArgument(raw, approval) {
+    const label = raw.trim();
+    if (label === '')
+        return undefined;
+    if (label.includes(',') || label.includes('"')) {
+        throw new Error(`backlog publish: the label ${JSON.stringify(label)} contains a comma or quote; pass one plain label per entry because gh would split it`);
+    }
+    if (label.toLowerCase() === approval)
+        return undefined;
+    return label;
+}
 function labelsForJob(config, jobId, draftLabels) {
     const approval = config.labels.approval.trim().toLowerCase();
     const defaults = [];
@@ -128,28 +147,17 @@ function labelsForJob(config, jobId, draftLabels) {
         defaults.push(config.labels.refactoring);
     const labels = [];
     for (const raw of [...defaults, ...draftLabels]) {
-        // `gh --label` splits on commas, so a comma-joined argument would smuggle
-        // labels past this filter; one argument is one label or the call is refused.
-        if (raw.includes(',')) {
-            throw new Error(`backlog publish: the label "${raw.trim()}" contains a comma; pass one label per entry because gh would split it`);
-        }
-        const label = raw.trim();
-        if (label === '')
-            continue;
-        // The owner's approval label is excluded case-insensitively, even inside
-        // an argument that gh would otherwise split.
-        if (label.toLowerCase() === approval)
-            continue;
-        labels.push(label);
+        const label = labelArgument(raw, approval);
+        if (label !== undefined)
+            labels.push(label);
     }
     const unique = [...new Set(labels)];
-    // The fallback label is filtered too: the automation never approves, even
-    // when the configured automation label happens to name the approval label.
-    if (unique.length === 0) {
-        const fallback = config.labels.automation.trim();
-        return fallback === '' || fallback.toLowerCase() === approval ? [] : [fallback];
-    }
-    return unique;
+    if (unique.length > 0)
+        return unique;
+    // The fallback label is checked by the same rule: the automation never
+    // approves, even when the configured automation label names the approval.
+    const fallback = labelArgument(config.labels.automation, approval);
+    return fallback === undefined ? [] : [fallback];
 }
 /** The final guard: nothing the create sends may be the owner's approval label. */
 function assertNoApprovalLabel(labels, approval) {
@@ -198,7 +206,7 @@ async function readBackIssue(input, number, options) {
     }
     return issue;
 }
-function assertCreateReadBack(issue, input, number, title, marker, labels) {
+function assertCreateReadBack(issue, identity, number, title, marker, labels) {
     if (issue.title !== title) {
         throw new Error(`backlog publish: the created issue #${String(number)} read back a different title`);
     }
@@ -211,8 +219,8 @@ function assertCreateReadBack(issue, input, number, title, marker, labels) {
             throw new Error(`backlog publish: the created issue #${String(number)} read back without the label "${label}"`);
         }
     }
-    if (input.identity !== undefined && !isAppAuthor(issue, input.identity)) {
-        throw new Error(`backlog publish: the created issue #${String(number)} was not authored by the app ${input.identity.appLogin}`);
+    if (!isAppAuthor(issue, identity)) {
+        throw new Error(`backlog publish: the created issue #${String(number)} was not authored by the app ${identity.appLogin}`);
     }
 }
 function recordOf(record) {
@@ -240,32 +248,36 @@ async function listIssues(input, label) {
         ensureSuccess(listed, 'listing the canonical issues');
         const parsed = parseJson(listed.stdout, 'gh issue list');
         issues = Array.isArray(parsed) ? parsed : [];
-        // shortcut: the labelled list stops at 1000 items; the stored issue number
-        // is checked first, so only a copied marker outside that window is missed.
-        if (issues.length < limit || limit >= LIST_MAX)
-            break;
+        if (issues.length < limit)
+            return { issues, complete: true };
+        if (limit >= LIST_MAX)
+            return { issues, complete: false };
         limit = Math.min(limit * 2, LIST_MAX);
     }
-    return issues;
 }
 /** The recorded canonical issue, checked before any list can page it away. */
-async function storedIssueOf(input, record, job, fingerprint) {
+async function storedIssueOf(input, record, job, fingerprint, identity) {
     const stored = record.findings[fingerprint]?.issue;
     if (stored === undefined)
         return undefined;
     const view = await ghResult(input.gh, ['issue', 'view', String(stored), '--json', 'number,title,body,state,labels,author'], input.token, input.root, input.signal);
-    if (view.exitCode !== 0)
-        return undefined;
+    if (view.exitCode !== 0) {
+        // The local record names this issue, so an unreadable read leaves its true
+        // state unknown; creating anything now could duplicate it.
+        throw new Error(`backlog publish: the recorded canonical issue #${String(stored)} could not be read (gh exit ${String(view.exitCode)}): ${view.stderr.trim().slice(0, 300)}; nothing was sent`);
+    }
     const parsed = parseJson(view.stdout, 'gh issue view');
-    if (typeof parsed !== 'object' || parsed === null)
-        return undefined;
+    if (typeof parsed !== 'object' || parsed === null) {
+        throw new Error('backlog publish: the recorded issue read-back was not an object; nothing was sent');
+    }
     const issue = parsed;
-    if (issue.number !== stored)
-        return undefined;
+    if (issue.number !== stored) {
+        throw new Error(`backlog publish: the read-back of the recorded issue #${String(stored)} reported another number; nothing was sent`);
+    }
     const marker = typeof issue.body === 'string' ? MARKER.exec(issue.body) : null;
     if (marker === null || marker[1] !== job || marker[2] !== fingerprint)
         return undefined;
-    if (input.identity !== undefined && !isAppAuthor(issue, input.identity))
+    if (!isAppAuthor(issue, identity))
         return undefined;
     return issue;
 }
@@ -300,6 +312,12 @@ export async function publishDraft(input) {
         throw new Error('backlog publish: an issue title is required');
     if (input.body.trim() === '')
         throw new Error('backlog publish: an issue body is required');
+    // The author check is the only thing that separates our canonical issue from
+    // a copied marker, so publication stops when the app identity is unknown.
+    const identity = input.identity ?? (await readIdentity(input.root));
+    if (identity === undefined) {
+        throw new Error('backlog publish: the app identity is not recorded in this checkout; run `backlog_admin` with action "bootstrap" from the main checkout to record it');
+    }
     const sanitized = sanitizePublicContent(`${title}\n${input.body}`);
     if (!sanitized.ok)
         throw new PublicationRejectedError(sanitized.rule);
@@ -317,11 +335,25 @@ export async function publishDraft(input) {
     await ensureStateDirectory(input.root);
     const record = recordOf(await readPublication(input.root, job.id));
     const primaryLabel = labels[0] ?? input.config.labels.automation;
-    let canonical = await storedIssueOf(input, record, job.id, fingerprint);
+    let canonical = await storedIssueOf(input, record, job.id, fingerprint, identity);
+    if (canonical !== undefined) {
+        // A canonical issue that lost the configured label left the public record
+        // scope design.md sets; stop with a private diagnostic instead of reopening
+        // an unlabeled issue or creating a duplicate.
+        const seen = labelNames(canonical.labels);
+        if (labels.length > 0 && !seen.includes(primaryLabel)) {
+            throw new Error(`backlog publish: the canonical issue #${String(numberOf(canonical))} no longer carries the label "${primaryLabel}"; re-add the label or remove the saved publication record, nothing was sent`);
+        }
+    }
     if (canonical === undefined) {
-        const issues = await listIssues(input, primaryLabel);
-        const matches = matchingIssues(issues, job.id, fingerprint, input.identity);
+        const listed = await listIssues(input, primaryLabel);
+        const matches = matchingIssues(listed.issues, job.id, fingerprint, identity);
         canonical = matches.find((issue) => issue.state === 'OPEN') ?? matches[0];
+        if (canonical === undefined && !listed.complete) {
+            // A full page at the bound means an older match may exist outside it:
+            // absence is not proven, so no create may run.
+            throw new Error(`backlog publish: the labelled issue search reached its ${String(LIST_MAX)}-issue bound without proving absence; nothing was sent`);
+        }
     }
     if (canonical === undefined) {
         const used = record.runs[runId] ?? 0;
@@ -344,7 +376,7 @@ export async function publishDraft(input) {
         ensureSuccess(created, 'creating the issue');
         const number = issueNumberOf(created.stdout);
         const readBack = await readBackIssue(input, number, { expectState: 'OPEN' });
-        assertCreateReadBack(readBack, input, number, title, marker, labels);
+        assertCreateReadBack(readBack, identity, number, title, marker, labels);
         const next = {
             findings: {
                 ...record.findings,
@@ -378,6 +410,10 @@ export async function publishDraft(input) {
         runs: record.runs,
     };
     if (current.comments.some((comment) => comment.includes(markerText))) {
+        // The comment landed earlier; confirm the issue is open and still carries
+        // the marker before recording the occurrence. An indeterminate read throws
+        // and records nothing, so a retry re-compares instead of skipping it.
+        await readBackIssue(input, number, { expectState: 'OPEN', commentMarker: markerText });
         await writePublication(input.root, job.id, next);
         return { action: 'unchanged', issue: number, fingerprint };
     }
@@ -387,13 +423,14 @@ export async function publishDraft(input) {
         throw new PublicationRejectedError(rejection.rule);
     const commented = await ghResult(input.gh, ['issue', 'comment', String(number), '--body', commentBody], input.token, input.root, input.signal);
     ensureSuccess(commented, `commenting on issue #${String(number)}`);
-    // The write is confirmed; record it before the read-back so an indeterminate
-    // read-back never turns into a repeated comment.
-    await writePublication(input.root, job.id, next);
+    // Record the occurrence only after the read-back confirms both the open
+    // state and the comment marker: a failed verification is not a publication,
+    // and a retry re-checks them before it can comment again.
     await readBackIssue(input, number, {
         expectState: 'OPEN',
         commentMarker: markerText,
     });
+    await writePublication(input.root, job.id, next);
     return { action: reopened ? 'reopened' : 'commented', issue: number, fingerprint };
 }
 const OUTPUT = {
@@ -465,7 +502,6 @@ export function buildPublishTool(deps) {
             const root = deps.resolveRoot(exec);
             const config = readConfig(root);
             const token = await deps.token(root, exec.signal);
-            const identity = await readIdentity(root);
             const labels = Array.isArray(record.labels)
                 ? record.labels.filter((label) => typeof label === 'string')
                 : undefined;
@@ -481,7 +517,6 @@ export function buildPublishTool(deps) {
                 ...(typeof record.cap === 'number' ? { cap: record.cap } : {}),
                 token,
                 gh: deps.gh,
-                ...(identity === undefined ? {} : { identity }),
                 ...(exec.signal === undefined ? {} : { signal: exec.signal }),
             });
         },
