@@ -505,7 +505,7 @@ window.__ModuleLoader__.load({
         return (change.deltas?.length ?? 0) > 0 || change.specs.length > 0 || (change.presence?.specs ?? 0) > 0;
       }
       if (kind === "tasks") {
-        return change.artifacts.tasks !== null || (change.taskFiles?.length ?? 0) > 0 || (change.taskFilePaths?.length ?? 0) > 0;
+        return change.artifacts.tasks !== null || (change.taskFiles?.length ?? 0) > 0 || (change.taskFilePaths?.length ?? 0) > 0 || change.archived !== true && change.totalTasks > 0;
       }
       return change.artifacts[kind] !== null;
     }
@@ -929,6 +929,12 @@ window.__ModuleLoader__.load({
       if (parts.bodies === void 0 && parts.deltas === void 0 && parts.taskFiles === void 0 && parts.commit === void 0) {
         return detail;
       }
+      if (parts.workspace !== void 0 && detail.workspace !== void 0 && parts.workspace !== detail.workspace) {
+        return detail;
+      }
+      if (parts.version !== void 0 && detail.version !== void 0 && parts.version < detail.version) {
+        return detail;
+      }
       const bodies = parts.bodies;
       const taskFiles = parts.taskFiles ?? detail.taskFiles;
       return {
@@ -971,6 +977,30 @@ window.__ModuleLoader__.load({
     };
     var SessionLostError = class extends Error {
     };
+    var bindingListeners = /* @__PURE__ */ new Set();
+    function onBindingNotice(listener) {
+      bindingListeners.add(listener);
+      return () => bindingListeners.delete(listener);
+    }
+    function notifyBinding(notice) {
+      for (const listener of [...bindingListeners]) listener(notice);
+    }
+    var sessionHolds = /* @__PURE__ */ new Map();
+    function holdSessionBinding(sessionId) {
+      sessionHolds.set(sessionId, (sessionHolds.get(sessionId) ?? 0) + 1);
+      let held = true;
+      return () => {
+        if (!held) return;
+        held = false;
+        const remaining = (sessionHolds.get(sessionId) ?? 1) - 1;
+        if (remaining > 0) {
+          sessionHolds.set(sessionId, remaining);
+          return;
+        }
+        sessionHolds.delete(sessionId);
+        sessionBindings.delete(sessionId);
+      };
+    }
     var lastReads = /* @__PURE__ */ new Map();
     var sessionBindings = /* @__PURE__ */ new Map();
     var workspaceVersions = /* @__PURE__ */ new Map();
@@ -1002,10 +1032,11 @@ window.__ModuleLoader__.load({
       if (workspace === void 0) return void 0;
       return lastReadForWorkspace(workspace, view);
     }
-    function invalidateWorkspaceReads(workspace) {
+    function invalidateWorkspaceReads(workspace, version) {
       const prefix = `${workspace}\0`;
       for (const key of [...lastReads.keys()]) if (key.startsWith(prefix)) lastReads.delete(key);
-      workspaceVersions.set(workspace, (workspaceVersions.get(workspace) ?? 0) + 1);
+      if (version === void 0) return;
+      if (version > (workspaceVersions.get(workspace) ?? 0)) workspaceVersions.set(workspace, version);
     }
     function freshness(sessionId, fresh) {
       if (!fresh) return "";
@@ -1015,11 +1046,12 @@ window.__ModuleLoader__.load({
     function isSessionLoss(message, body) {
       return body?.code === "session" || /not live in this host|A session id is required/u.test(message);
     }
-    function loseBinding(sessionId) {
+    function loseBinding(sessionId, message) {
       bindingGenerations.set(sessionId, bindingGeneration(sessionId) + 1);
       sessionBindings.delete(sessionId);
+      notifyBinding({ kind: "lost", sessionId, message });
     }
-    async function request(sessionId, view, item, archived, path, failure, notUnderstood, decode, store = true) {
+    async function request(sessionId, view, item, archived, path, failure, notUnderstood, decode, store = true, stale) {
       const generation = bindingGeneration(sessionId);
       const response = await fetch(path, {
         headers: { accept: "application/json" },
@@ -1029,7 +1061,7 @@ window.__ModuleLoader__.load({
         const body2 = await response.json().catch(() => void 0);
         const message = typeof body2?.error === "string" ? body2.error : `${failure} (${String(response.status)}).`;
         if (response.status === 400 && isSessionLoss(message, body2)) {
-          loseBinding(sessionId);
+          loseBinding(sessionId, message);
           throw new SessionLostError(message);
         }
         throw new Error(message);
@@ -1056,10 +1088,19 @@ window.__ModuleLoader__.load({
           workspace,
           ...version === void 0 ? {} : { version }
         });
+        notifyBinding({ kind: "confirmed", sessionId });
       }
       const knownVersion = workspaceVersions.get(workspace);
       if (version !== void 0 && knownVersion !== void 0 && version < knownVersion) {
-        return request(sessionId, view, item, archived, path, failure, notUnderstood, decode, store);
+        if (stale !== void 0 && (version <= stale.version || stale.count >= 2)) {
+          throw new Error(
+            `${failure}: the Host kept returning an older workspace version than this page already saw.`
+          );
+        }
+        return request(sessionId, view, item, archived, path, failure, notUnderstood, decode, store, {
+          version,
+          count: (stale?.count ?? 0) + 1
+        });
       }
       if (version !== void 0 && (knownVersion === void 0 || version > knownVersion)) {
         workspaceVersions.set(workspace, version);
@@ -1074,6 +1115,18 @@ window.__ModuleLoader__.load({
         "",
         false,
         `${CHANGES_PATH}?session=${encodeURIComponent(sessionId)}&active=1${freshness(sessionId, fresh)}`,
+        "The OpenSpec change list request failed",
+        "The OpenSpec change list response was not understood.",
+        decodeChangeList
+      );
+    }
+    async function requestPickerChangeList(sessionId) {
+      return request(
+        sessionId,
+        "changes",
+        "",
+        false,
+        `${CHANGES_PATH}?session=${encodeURIComponent(sessionId)}&active=1&fresh=1`,
         "The OpenSpec change list request failed",
         "The OpenSpec change list response was not understood.",
         decodeChangeList
@@ -1132,8 +1185,13 @@ window.__ModuleLoader__.load({
           const pending = decodePendingReads(body.pending);
           const workspace = typeof body.workspace === "string" ? body.workspace : void 0;
           const version = integer(body.version);
+          const bound = {
+            ...pending.length === 0 ? change : { ...change, pending },
+            ...workspace === void 0 ? {} : { workspace },
+            ...version === void 0 ? {} : { version }
+          };
           return {
-            change: pending.length === 0 ? change : { ...change, pending },
+            change: bound,
             pending,
             ...body.parts === true ? { parts: true } : {},
             ...workspace === void 0 ? {} : { workspace },
@@ -1349,13 +1407,14 @@ window.__ModuleLoader__.load({
       if (!isRecord(body) || body.ok !== true) {
         throw new Error("The OpenSpec archive response was not understood.");
       }
+      const version = integer(body.version);
       const workspace = workspaceOf(sessionId);
-      if (workspace !== void 0) invalidateWorkspaceReads(workspace);
-      if (body.name === void 0) return void 0;
+      if (workspace !== void 0) invalidateWorkspaceReads(workspace, version);
+      if (body.name === void 0) return version === void 0 ? {} : { version };
       if (typeof body.name !== "string" || body.name === "") {
         throw new Error("The OpenSpec archive response was not understood.");
       }
-      return body.name;
+      return version === void 0 ? { name: body.name } : { name: body.name, version };
     }
 
     // packages/plugin-openspec/src/client/index.tsx
@@ -1383,7 +1442,7 @@ window.__ModuleLoader__.load({
             kind: "popupSelect",
             // The picker offers unfinished work only, so it verifies the active
             // family when it opens instead of trusting a stored list snapshot.
-            options: async (session) => optionsOf((await requestChangeList(session.sessionId, true)).changes),
+            options: async (session) => optionsOf((await requestPickerChangeList(session.sessionId)).changes),
             onSelect: async (option, session) => {
               const actx = sessions.scope(session.sessionId);
               if (actx === void 0) {
@@ -1563,7 +1622,7 @@ window.__ModuleLoader__.load({
     }
     async function archiveChange(sessionId, name, open) {
       const archived = await requestArchive(sessionId, name);
-      if (archived !== void 0) open(archivedChangeAddress(archived));
+      if (archived.name !== void 0) open(archivedChangeAddress(archived.name));
     }
     function OpenSpecTab(props) {
       const { tab } = props.useTabInfo();
@@ -1635,6 +1694,19 @@ window.__ModuleLoader__.load({
         body
       ] });
     }
+    function useSessionHold(sessionId) {
+      (0, import_react.useEffect)(() => holdSessionBinding(sessionId), [sessionId]);
+    }
+    function useBindingLoss(sessionId, lose) {
+      const latest = (0, import_react.useRef)(lose);
+      latest.current = lose;
+      (0, import_react.useEffect)(() => {
+        if (sessionId === void 0) return void 0;
+        return onBindingNotice((notice) => {
+          if (notice.kind === "lost" && notice.sessionId === sessionId) latest.current(notice.message);
+        });
+      }, [sessionId]);
+    }
     function useRead(read, seed) {
       const seeded = seed === void 0 ? void 0 : confirmedSnapshot(seed.sessionId, seed.view);
       const [state, setState] = (0, import_react.useState)(
@@ -1652,6 +1724,28 @@ window.__ModuleLoader__.load({
         setFailure(void 0);
         setRefreshing(false);
       };
+      const lose = (message) => {
+        sequence.current += 1;
+        shown.current = void 0;
+        setState({ phase: "error", message });
+        setFailure(void 0);
+        setRefreshing(false);
+      };
+      const seedView = seed?.view;
+      const seedSession = seed?.sessionId;
+      useBindingLoss(seedSession, lose);
+      (0, import_react.useEffect)(() => {
+        if (seedSession === void 0 || seedView === void 0) return void 0;
+        return onBindingNotice((notice) => {
+          if (notice.kind !== "confirmed" || notice.sessionId !== seedSession) return;
+          if (shown.current !== void 0) return;
+          const snapshot = confirmedSnapshot(seedSession, seedView);
+          if (snapshot === void 0) return;
+          shown.current = snapshot;
+          setState({ phase: "ready", value: snapshot });
+          setRefreshing(true);
+        });
+      }, [seedSession, seedView]);
       const reload = (fresh = false) => {
         const current = sequence.current + 1;
         sequence.current = current;
@@ -1670,10 +1764,7 @@ window.__ModuleLoader__.load({
             if (error instanceof StaleBindingError) return;
             const message = error instanceof Error ? error.message : String(error);
             if (error instanceof SessionLostError) {
-              shown.current = void 0;
-              setState({ phase: "error", message });
-              setFailure(void 0);
-              setRefreshing(false);
+              lose(message);
               return;
             }
             if (shown.current === void 0) setState({ phase: "error", message });
@@ -1697,20 +1788,25 @@ window.__ModuleLoader__.load({
       const sequence = (0, import_react.useRef)(0);
       const shown = (0, import_react.useRef)(void 0);
       if (state.phase === "ready") shown.current = state.value;
+      const lose = (message) => {
+        sequence.current += 1;
+        shown.current = void 0;
+        setState({ phase: "error", message });
+        setFailure(void 0);
+        setRefreshing(false);
+      };
       const fail = (error) => {
         if (error instanceof StaleBindingError) return;
         const message = error instanceof Error ? error.message : String(error);
         if (error instanceof SessionLostError) {
-          shown.current = void 0;
-          setState({ phase: "error", message });
-          setFailure(void 0);
-          setRefreshing(false);
+          lose(message);
           return;
         }
         if (shown.current === void 0) setState({ phase: "error", message });
         else setFailure(message);
         setRefreshing(false);
       };
+      useBindingLoss(options.sessionId, lose);
       const reset = () => {
         sequence.current += 1;
         shown.current = void 0;
@@ -1726,7 +1822,7 @@ window.__ModuleLoader__.load({
         options.fast(fresh).then(
           (fast) => {
             if (sequence.current !== current) return;
-            const painted = options.initial(fast);
+            const painted = options.initial(fast, shown.current);
             shown.current = painted;
             setState({ phase: "ready", value: painted });
             setFailure(void 0);
@@ -1963,6 +2059,7 @@ window.__ModuleLoader__.load({
       const due = (0, import_react.useRef)(/* @__PURE__ */ new Set());
       const failures = (0, import_react.useRef)(/* @__PURE__ */ new Map());
       const servesParts = (0, import_react.useRef)(false);
+      const binding = (0, import_react.useRef)({});
       if (state.phase === "ready") shown.current = state.value;
       const publish = () => {
         if (base.current === void 0) return;
@@ -1970,14 +2067,25 @@ window.__ModuleLoader__.load({
         shown.current = merged;
         setState({ phase: "ready", value: merged });
       };
+      const lose = (message) => {
+        sequence.current += 1;
+        shown.current = void 0;
+        base.current = void 0;
+        parts.current = {};
+        binding.current = {};
+        requested.current.clear();
+        due.current.clear();
+        failures.current.clear();
+        setState({ phase: "error", message });
+        setFailure(void 0);
+        setRefreshing(false);
+      };
+      useBindingLoss(options.sessionId, lose);
       const fail = (error) => {
         if (error instanceof StaleBindingError) return;
         const message = error instanceof Error ? error.message : String(error);
         if (error instanceof SessionLostError) {
-          shown.current = void 0;
-          setState({ phase: "error", message });
-          setFailure(void 0);
-          setRefreshing(false);
+          lose(message);
           return;
         }
         if (shown.current === void 0) setState({ phase: "error", message });
@@ -1996,16 +2104,22 @@ window.__ModuleLoader__.load({
         void read.then(
           (value) => {
             if (sequence.current !== current) return;
+            const bound = binding.current;
+            const tagged = {
+              ...bound.workspace === void 0 ? {} : { workspace: bound.workspace },
+              ...bound.version === void 0 ? {} : { version: bound.version }
+            };
             if (part === "bodies")
               parts.current = {
                 ...parts.current,
-                bodies: value.bodies
+                bodies: value.bodies,
+                ...tagged
               };
             else if (part === "deltas")
-              parts.current = { ...parts.current, deltas: value };
+              parts.current = { ...parts.current, deltas: value, ...tagged };
             else if (part === "tasks")
-              parts.current = { ...parts.current, taskFiles: value };
-            else parts.current = { ...parts.current, commit: value };
+              parts.current = { ...parts.current, taskFiles: value, ...tagged };
+            else parts.current = { ...parts.current, commit: value, ...tagged };
             failures.current.delete(part);
             setFailure(
               failures.current.size === 0 ? void 0 : [...failures.current.values()].join(" ")
@@ -2038,50 +2152,66 @@ window.__ModuleLoader__.load({
         sequence.current = current;
         if (shown.current === void 0) setState(LOADING);
         else setRefreshing(true);
-        options.fast(fresh).then((fast) => {
-          if (sequence.current !== current) return;
-          base.current = fast.change;
-          requested.current.clear();
-          failures.current.clear();
-          due.current.clear();
-          servesParts.current = fast.parts === true;
-          setFailure(void 0);
-          publish();
-          if (fast.parts === true) {
-            setRefreshing(true);
-            for (const part of changePartsFor(fast.change, void 0, fast.change.archived === true)) {
-              due.current.add(part);
+        options.fast(fresh).then(
+          (fast) => {
+            if (sequence.current !== current) return;
+            const previous = binding.current;
+            const next = { workspace: fast.change.workspace, version: fast.change.version };
+            const moved = previous.workspace !== void 0 && next.workspace !== void 0 && previous.workspace !== next.workspace || previous.version !== void 0 && next.version !== void 0 && previous.version !== next.version;
+            if (moved) parts.current = {};
+            binding.current = next;
+            base.current = fast.change;
+            requested.current.clear();
+            failures.current.clear();
+            due.current.clear();
+            servesParts.current = fast.parts === true;
+            setFailure(void 0);
+            publish();
+            if (fast.parts === true) {
+              setRefreshing(true);
+              for (const part of changePartsFor(
+                fast.change,
+                void 0,
+                fast.change.archived === true
+              )) {
+                due.current.add(part);
+              }
+              ensure();
+              if (due.current.size === 0) setRefreshing(false);
+              return;
             }
-            ensure();
-            if (due.current.size === 0) setRefreshing(false);
-            return;
-          }
-          if (fast.pending.length === 0) {
-            setRefreshing(false);
-            return;
-          }
-          setRefreshing(true);
-          void options.rest().then(
-            (rest) => {
-              if (sequence.current !== current) return;
-              const merged = mergeChangeDetail(fast.change, rest.extra);
-              base.current = merged;
-              shown.current = merged;
-              setState({ phase: "ready", value: merged });
+            if (fast.pending.length === 0) {
               setRefreshing(false);
-            },
-            (error) => {
-              if (sequence.current !== current) return;
-              fail(error);
+              return;
             }
-          );
-        }, fail);
+            setRefreshing(true);
+            void options.rest().then(
+              (rest) => {
+                if (sequence.current !== current) return;
+                const merged = mergeChangeDetail(fast.change, rest.extra);
+                base.current = merged;
+                shown.current = merged;
+                setState({ phase: "ready", value: merged });
+                setRefreshing(false);
+              },
+              (error) => {
+                if (sequence.current !== current) return;
+                fail(error);
+              }
+            );
+          },
+          (error) => {
+            if (sequence.current !== current) return;
+            fail(error);
+          }
+        );
       };
       const reset = () => {
         sequence.current += 1;
         shown.current = void 0;
         base.current = void 0;
         parts.current = {};
+        binding.current = {};
         requested.current.clear();
         due.current.clear();
         failures.current.clear();
@@ -2177,6 +2307,7 @@ window.__ModuleLoader__.load({
     }
     function RootBody(props) {
       const { tab, initialSegment, sessionId, t, draft, open } = props;
+      useSessionHold(sessionId);
       const storage = props.storage ?? defaultSegmentStorage();
       const start = initialRootSegment(initialSegment, readSegment(storage, sessionId));
       const [segment, setSegment] = (0, import_react.useState)(start);
@@ -2198,7 +2329,7 @@ window.__ModuleLoader__.load({
           view: "specs"
         }
       );
-      const [totals, setTotals] = (0, import_react.useState)({ counts: {} });
+      const [totals, setTotals] = (0, import_react.useState)({ counts: {}, failures: {} });
       const totalsRequests = (0, import_react.useRef)(/* @__PURE__ */ new Set());
       const list = changes.state.phase === "ready" ? changes.state.value : void 0;
       const pending = list?.pending ?? [];
@@ -2209,12 +2340,17 @@ window.__ModuleLoader__.load({
         const current = listRef.current;
         if (current === void 0) return;
         if (response.workspace !== current.workspace || response.version !== current.version) return;
-        setTotals((previous) => ({
-          workspace: current.workspace,
-          version: current.version,
-          counts: { ...previous.counts, ...response.counts },
-          ...previous.failure === void 0 ? {} : { failure: previous.failure }
-        }));
+        setTotals((previous) => {
+          const failures = { ...previous.failures };
+          if (response.counts.archived !== void 0) delete failures.archive;
+          if (response.counts.capabilities !== void 0) delete failures.specs;
+          return {
+            workspace: current.workspace,
+            version: current.version,
+            counts: { ...previous.counts, ...response.counts },
+            failures
+          };
+        });
       };
       (0, import_react.useEffect)(() => {
         if (list === void 0 || listKey === void 0) return;
@@ -2228,11 +2364,12 @@ window.__ModuleLoader__.load({
           requestTotalSegment(sessionId, segment2).then(
             (response) => mergeTotals(response),
             (error) => {
+              if (error instanceof SessionLostError) return;
               setTotals((previous) => ({
                 ...previous,
-                failure: {
-                  segment: segment2,
-                  message: error instanceof Error ? error.message : String(error)
+                failures: {
+                  ...previous.failures,
+                  [segment2]: error instanceof Error ? error.message : String(error)
                 }
               }));
             }
@@ -2256,11 +2393,14 @@ window.__ModuleLoader__.load({
             setTotals((previous) => ({
               workspace: current.workspace,
               version: current.version,
-              counts: { ...previous.counts, ...response.counts },
-              ...previous.failure === void 0 ? {} : { failure: previous.failure }
+              counts: { ...previous.counts, archived: response.counts.archived },
+              failures: previous.failures
             }));
           },
-          (error) => setPreviewFailure(error instanceof Error ? error.message : String(error))
+          (error) => {
+            if (error instanceof SessionLostError) return;
+            setPreviewFailure(error instanceof Error ? error.message : String(error));
+          }
         );
       });
       const mergedList = list === void 0 ? void 0 : {
@@ -2274,13 +2414,16 @@ window.__ModuleLoader__.load({
           (segment2) => segment2 === "archive" ? totals.workspace !== list.workspace || totals.version !== list.version || totals.counts.archived === void 0 : totals.workspace !== list.workspace || totals.version !== list.version || totals.counts.capabilities === void 0
         )
       };
-      const backgroundFailure = totals.failure?.message ?? previewFailure;
+      const backgroundFailure = [...Object.values(totals.failures), previewFailure].filter((message) => message !== void 0).join(" ") || void 0;
       const retryBackground = () => {
-        if (totals.failure !== void 0) {
+        const failed = Object.keys(totals.failures);
+        if (failed.length > 0) {
           for (const key of [...totalsRequests.current]) {
-            if (key.endsWith(`\0${totals.failure.segment}`)) totalsRequests.current.delete(key);
+            if (failed.some((segment2) => key.endsWith(`\0${segment2}`))) {
+              totalsRequests.current.delete(key);
+            }
           }
-          setTotals((previous) => ({ ...previous, failure: void 0 }));
+          setTotals((previous) => ({ ...previous, failures: {} }));
         }
         if (previewFailure !== void 0) {
           if (listKey !== void 0) previewRequests.current.delete(listKey);
@@ -2353,9 +2496,22 @@ window.__ModuleLoader__.load({
         if (next === "archive" && !started.current.archive) loadArchive();
       };
       const confirmedWorkspace = (0, import_react.useRef)(void 0);
+      (0, import_react.useEffect)(
+        () => onBindingNotice((notice) => {
+          if (notice.kind !== "lost" || notice.sessionId !== sessionId) return;
+          confirmedWorkspace.current = void 0;
+          setTotals({ counts: {}, failures: {} });
+          setPreview(void 0);
+          setPreviewFailure(void 0);
+          totalsRequests.current.clear();
+          previewRequests.current.clear();
+          started.current = { specs: false, archive: false };
+        }),
+        [sessionId]
+      );
       (0, import_react.useEffect)(() => {
         const dropSegments = () => {
-          setTotals({ counts: {} });
+          setTotals({ counts: {}, failures: {} });
           setPreview(void 0);
           setPreviewFailure(void 0);
           totalsRequests.current.clear();
@@ -2393,7 +2549,7 @@ window.__ModuleLoader__.load({
         archiveChange(sessionId, name, open).then(
           () => {
             setArchiveState({ busy: false });
-            setTotals({ counts: {} });
+            setTotals({ counts: {}, failures: {} });
             setPreview(void 0);
             setPreviewFailure(void 0);
             totalsRequests.current.clear();
@@ -2475,7 +2631,9 @@ window.__ModuleLoader__.load({
     function ChangeBody(props) {
       const { tab, name, sessionId, t, draft } = props;
       const archived = props.archived === true;
+      useSessionHold(sessionId);
       const read = useChangeRead({
+        sessionId,
         fast: (fresh) => requestChangeFast(sessionId, name, archived, fresh, props.initialArtifact ?? "auto"),
         rest: () => requestChangeRest(sessionId, name, archived),
         bodies: () => requestChangeBodies(sessionId, name, archived),
@@ -2565,10 +2723,23 @@ window.__ModuleLoader__.load({
     }
     function CapabilityBody(props) {
       const { tab, id, sessionId, t, open } = props;
+      useSessionHold(sessionId);
       const read = usePartialRead({
+        sessionId,
         fast: (fresh) => requestCapabilityFast(sessionId, id, fresh),
         rest: () => requestCapabilityRest(sessionId, id),
-        initial: (fast) => fast.capability,
+        initial: (fast, previous) => {
+          if (previous === void 0) return fast.capability;
+          const deferred = new Set(fast.pending);
+          const painted = fast.capability;
+          return {
+            ...painted,
+            ...deferred.has("requirements") && previous.requirements !== void 0 ? { requirements: previous.requirements } : {},
+            ...deferred.has("history") && previous.history !== void 0 ? { history: previous.history } : {},
+            ...deferred.has("purpose") && painted.purpose === void 0 && previous.purpose !== void 0 ? { purpose: previous.purpose } : {},
+            ...deferred.has("commit") && painted.commit === void 0 && previous.commit !== void 0 ? { commit: previous.commit } : {}
+          };
+        },
         merge: (fast, rest) => mergeCapabilityDetail(fast.capability, rest.extra),
         needsRest: (fast) => fast.pending.length > 0
       });
@@ -2655,10 +2826,11 @@ window.__ModuleLoader__.load({
         specs: t("segment.specs"),
         archive: t("segment.archive")
       };
+      const archiveFromOwnRead = archiveRows !== void 0 && (list === void 0 || archiveRows.workspace === list.workspace) && (list === void 0 || (archiveRows.version ?? 0) >= (list.version ?? 0));
       const totals = {
         changes: list === void 0 ? void 0 : list.counts.active,
         specs: capabilityRows !== void 0 ? capabilityRows.length : pending.includes("specs") ? "pending" : list?.counts.capabilities,
-        archive: archiveRows !== void 0 ? archiveRows.counts.archived : pending.includes("archive") ? "pending" : list?.counts.archived
+        archive: archiveFromOwnRead ? archiveRows.counts.archived : pending.includes("archive") ? "pending" : list?.counts.archived
       };
       const options = ROOT_SEGMENTS.map((value) => {
         const total = totals[value];
@@ -3368,6 +3540,7 @@ window.__ModuleLoader__.load({
     }
     function artifactKnown(change, kind) {
       if (kind === "specs") return (change.presence?.specs ?? 0) > 0;
+      if (kind === "tasks") return hasArtifact(change, "tasks");
       return change.presence?.[kind] === true;
     }
     function artifactBody(change, artifact, delta, deltas, t, labels, props) {

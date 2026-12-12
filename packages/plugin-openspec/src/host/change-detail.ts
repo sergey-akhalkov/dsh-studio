@@ -1055,8 +1055,9 @@ async function capabilityRows(
       return {
         id: capability.id,
         requirementCount: capability.requirementCount,
-        purpose:
-          purposeSection(body) ?? (await bound(() => overview(capability.id)).catch(() => '')),
+        // A failed fallback must fail the response: an empty purpose stored as a
+        // success would hide the cause and never be retried.
+        purpose: purposeSection(body) ?? (await bound(() => overview(capability.id))),
         modified,
         lastChange: history[0] ?? null,
         // The accepted spec FILE, not a newer neighbouring file in its directory.

@@ -145,6 +145,7 @@ import {
   hasArtifact,
   initialArtifact,
   initialRootSegment,
+  invalidateWorkspaceReads,
   isoDate,
   isRootSegment,
   LOADING,
@@ -1405,7 +1406,10 @@ describe('OpenSpec panel data layer', () => {
     }
     expect(hasArtifact(nested, 'tasks')).toBe(true)
     expect(initialArtifact(nested)).toBe('tasks')
-    expect(hasArtifact({ ...nested, taskFiles: [] }, 'tasks')).toBe(false)
+    // CLI-confirmed active tasks keep the tab available before any file is known.
+    expect(hasArtifact({ ...nested, taskFiles: [] }, 'tasks')).toBe(true)
+    // An archived change with no local task file has no Tasks artifact.
+    expect(hasArtifact({ ...nested, archived: true, taskFiles: [] }, 'tasks')).toBe(false)
     // The header's local walk enables the tab before the bodies arrive.
     expect(
       hasArtifact(
@@ -3328,7 +3332,7 @@ describe('OpenSpec panel snapshot paint', () => {
       const target = String(url)
       if (init?.method === 'POST') {
         version = 1
-        return Promise.resolve(response({ ok: true, name: '2026-11-11-done-move' }))
+        return Promise.resolve(response({ ok: true, name: '2026-11-11-done-move', version: 1 }))
       }
       if (!target.includes('session=s2')) return Promise.resolve(listBody())
       if (target.includes('active=1')) secondSessionReads += 1
@@ -3928,6 +3932,760 @@ describe('OpenSpec panel snapshot paint', () => {
     } finally {
       vi.useRealTimers()
     }
+  })
+
+  it('never paints a closed panel’s previous workspace after the root changed', async () => {
+    const oldRow = row('old-active', 'in-progress', 1, 2, EMPTY_PRESENCE, { summary: 'Old root.' })
+    const newRow = row('new-active', 'in-progress', 1, 2, EMPTY_PRESENCE, { summary: 'New root.' })
+    let root = 'w1'
+    const listBody = (rows: ChangeRow[], workspace: string): unknown => ({
+      changes: rows,
+      archived: [],
+      counts: { active: rows.length, archived: 0, capabilities: 0 },
+      workspace,
+      version: 0,
+    })
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => response(listBody(root === 'w1' ? [oldRow] : [newRow], root))),
+    )
+    const text = (mounted: Mounted<never>): string =>
+      textOf(RootView(viewProps(mounted.tree, RootView) as never))
+    const first = mount(RootBody as never, rootBodyProps() as never)
+    first.render()
+    await settle()
+    first.render()
+    expect(text(first)).toContain('old-active')
+    first.destroy()
+
+    // The panel was closed while the session's root moved to another workspace.
+    root = 'w2'
+    const reopened = mount(RootBody as never, rootBodyProps() as never)
+    reopened.render()
+    // The first frame has no current-connection confirmation: no cached rows.
+    expect(text(reopened)).toContain('Loading…')
+    expect(text(reopened)).not.toContain('old-active')
+    await settle()
+    reopened.render()
+    expect(text(reopened)).toContain('new-active')
+    expect(text(reopened)).not.toContain('old-active')
+    reopened.destroy()
+  })
+
+  it('clears the rows when a counter read reports the session is gone', async () => {
+    const activeRow = row('visible-change', 'in-progress', 1, 2)
+    const heldTotals = deferred<Response>()
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((url: string) => {
+        const target = String(url)
+        if (target.includes('totals=1')) return heldTotals.promise
+        return Promise.resolve(
+          response({
+            changes: [activeRow],
+            archived: [],
+            counts: { active: 1, archived: 0, capabilities: 0 },
+            pending: ['archive', 'specs'],
+            workspace: 'w',
+            version: 0,
+          }),
+        )
+      }),
+    )
+    const body = mount(RootBody as never, rootBodyProps() as never)
+    const rootTree = (): unknown => RootView(viewProps(body.tree, RootView) as never)
+    body.render()
+    await settle()
+    body.render()
+    expect(textOf(rootTree())).toContain('visible-change')
+
+    // The session leaves the host registry; only the counter reads are refused.
+    heldTotals.resolve(
+      response({ error: 'The session is not live in this host.', code: 'session' }, false, 400),
+    )
+    await settle()
+    body.render()
+    await settle()
+    body.render()
+    expect(textOf(rootTree())).not.toContain('visible-change')
+    expect(textOf(rootTree())).toContain('not live in this host')
+    expect(buttonByText(rootTree(), 'Retry')).toBeDefined()
+    body.destroy()
+  })
+
+  it('paints an available snapshot once another view confirms the second session', async () => {
+    const baseRow = row('base-change', 'in-progress', 1, 2, EMPTY_PRESENCE, {
+      summary: 'Confirmed.',
+    })
+    const delayed = deferred<Response>()
+    const fetchMock = vi.fn((url: string) => {
+      const target = String(url)
+      if (target.includes('session=s3')) {
+        return Promise.resolve(
+          response({
+            changes: [row('other-root', 'in-progress', 1, 2)],
+            archived: [],
+            counts: { active: 1, archived: 0, capabilities: 0 },
+            workspace: 'w2',
+            version: 0,
+          }),
+        )
+      }
+      if (target.includes('session=s2') && !target.includes('archive=1')) return delayed.promise
+      const archived = target.includes('archive=1')
+      return Promise.resolve(
+        response({
+          changes: archived ? [] : [baseRow],
+          archived: [],
+          counts: { active: archived ? 0 : 1, archived: 0, capabilities: 0 },
+          pending: [],
+          workspace: 'w1',
+          version: 0,
+        }),
+      )
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const first = mount(RootBody as never, rootBodyProps() as never)
+    first.render()
+    await settle()
+    first.render()
+    expect(textOf(RootView(viewProps(first.tree, RootView) as never))).toContain('base-change')
+
+    // The second session of the same workspace: its Changes read is delayed.
+    const tab = fakeTab(ROOT_ADDRESS)
+    const second = mount(
+      RootBody as never,
+      rootBodyProps({ sessionId: 's2', tab: tab.tab }) as never,
+    )
+    const secondTree = (): unknown => RootView(viewProps(second.tree, RootView) as never)
+    second.render()
+    expect(textOf(secondTree())).toContain('Loading…')
+    // Its Archive read confirms the workspace first.
+    chooseSegment(secondTree(), 'archive')
+    second.render()
+    await settle()
+    second.render()
+    chooseSegment(secondTree(), 'changes')
+    second.render()
+    // The confirmed snapshot paints while its own verification is in flight.
+    expect(textOf(secondTree())).toContain('base-change')
+    expect(viewProps(second.tree, RootView).refreshing).toBe(true)
+
+    // A third session on another root never paints this workspace's rows.
+    const third = mount(
+      RootBody as never,
+      rootBodyProps({ sessionId: 's3', tab: fakeTab(ROOT_ADDRESS).tab }) as never,
+    )
+    third.render()
+    expect(textOf(RootView(viewProps(third.tree, RootView) as never))).not.toContain('base-change')
+    await settle()
+    third.render()
+    expect(textOf(RootView(viewProps(third.tree, RootView) as never))).toContain('other-root')
+
+    // Tab actions stay session-local.
+    tab.commands[0]?.refresh?.()
+    await settle()
+    expect(String(fetchMock.mock.calls.at(-1)?.[0])).toContain('session=s2')
+
+    delayed.resolve(
+      response({
+        changes: [row('fresh-change', 'in-progress', 1, 2)],
+        archived: [],
+        counts: { active: 1, archived: 0, capabilities: 0 },
+        workspace: 'w1',
+        version: 0,
+      }),
+    )
+    await settle()
+    second.render()
+    expect(textOf(secondTree())).toContain('fresh-change')
+    expect(textOf(secondTree())).not.toContain('base-change')
+    first.destroy()
+    second.destroy()
+    third.destroy()
+  })
+
+  it('retries every failed total, not only the last one', async () => {
+    const failing = { archive: true, specs: true }
+    const activeRow = row('add-auth', 'in-progress', 1, 2)
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        const target = String(url)
+        if (target.includes('totals=1')) {
+          if (target.includes('segment=archive')) {
+            return failing.archive
+              ? response({ error: 'the archive counter failed' }, false)
+              : response({ counts: { archived: 5 }, pending: [], workspace: 'w', version: 0 })
+          }
+          return failing.specs
+            ? response({ error: 'the specs counter failed' }, false)
+            : response({ counts: { capabilities: 3 }, pending: [], workspace: 'w', version: 0 })
+        }
+        return response({
+          changes: [activeRow],
+          archived: [],
+          counts: { active: 1, archived: 0, capabilities: 0 },
+          pending: ['archive', 'specs'],
+          workspace: 'w',
+          version: 0,
+        })
+      }),
+    )
+    const body = mount(RootBody as never, rootBodyProps() as never)
+    const rootTree = (): unknown => RootView(viewProps(body.tree, RootView) as never)
+    const labels = (): unknown[] =>
+      (segmented(rootTree()).props.options as Array<{ label: string }>).map(
+        (option) => option.label,
+      )
+    body.render()
+    await settle()
+    body.render()
+    await settle()
+    body.render()
+    expect(labels()).toEqual(['Changes 1', 'Specs …', 'Archive …'])
+    expect(textOf(rootTree())).toContain('the archive counter failed')
+    expect(textOf(rootTree())).toContain('the specs counter failed')
+
+    failing.archive = false
+    failing.specs = false
+    click(buttonByText(rootTree(), 'Retry') as Found)
+    await settle()
+    body.render()
+    await settle()
+    body.render()
+    await settle()
+    body.render()
+    expect(labels()).toEqual(['Changes 1', 'Specs 3', 'Archive 5'])
+    expect(textOf(rootTree())).not.toContain('counter failed')
+    body.destroy()
+  })
+
+  it('keeps the loaded capability history when the second stage fails', async () => {
+    const capability = {
+      id: 'auth',
+      requirementCount: 1,
+      body: '# auth',
+      modified: '2026-10-27T10:00:00',
+      purpose: 'Authenticate requests.',
+    }
+    const extra = {
+      purpose: 'Authenticate requests.',
+      requirements: [SIGN_IN],
+      history: [
+        {
+          name: '2026-10-27-add-admin-indicator',
+          date: '2026-10-27',
+          completedTasks: 5,
+          totalTasks: 5,
+          commit: null,
+        },
+      ],
+      commit: null,
+    }
+    let restFails = false
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        const target = String(url)
+        if (target.includes('&rest=1')) {
+          return restFails
+            ? response({ error: 'the history read failed' }, false)
+            : response({ extra, workspace: 'w', version: 0 })
+        }
+        return response({
+          capability,
+          pending: ['purpose', 'requirements', 'history', 'commit'],
+          workspace: 'w',
+          version: 0,
+        })
+      }),
+    )
+    const tab = fakeTab(capabilityAddress('auth'))
+    const body = mount(
+      CapabilityBody as never,
+      { tab: tab.tab, id: 'auth', sessionId: 's1', t, open: () => {} } as never,
+    )
+    const view = (): Record<string, unknown> => viewProps(body.tree, CapabilityView)
+    const viewText = (): string => textOf(CapabilityView(view() as never))
+    body.render()
+    await settle()
+    body.render()
+    const historyControl = nodes(CapabilityView(view() as never)).find(
+      (node) => Array.isArray(node.props.options) && typeof node.props.onChange === 'function',
+    )
+    if (historyControl === undefined) throw new Error('capability tabs missing')
+    ;(historyControl.props.onChange as (next: string) => void)('history')
+    body.render()
+    expect(viewText()).toContain('2026-10-27-add-admin-indicator')
+
+    // Refresh paints the header, then the second stage fails: the history stays.
+    restFails = true
+    tab.commands[0]?.refresh?.()
+    await settle()
+    body.render()
+    expect(viewText()).toContain('2026-10-27-add-admin-indicator')
+    expect(viewText()).not.toContain('No archived change produced this capability.')
+    expect(textOf(body.tree)).toContain('the history read failed')
+    expect(buttonByText(body.tree, 'Retry')).toBeDefined()
+
+    restFails = false
+    click(buttonByText(body.tree, 'Retry') as Found)
+    await settle()
+    body.render()
+    expect(textOf(body.tree)).not.toContain('the history read failed')
+    expect(viewText()).toContain('2026-10-27-add-admin-indicator')
+    body.destroy()
+  })
+
+  it('keeps the fresh selected artifact when retained parts describe an older version', async () => {
+    let phase = 0
+    const fast = (text: string, version: number): unknown => ({
+      change: {
+        ...(deferredChangeBody() as { change: Record<string, unknown> }).change,
+        artifacts: { proposal: text, design: null, tasks: null },
+        initial: 'proposal',
+      },
+      pending: ['bodies', 'deltas', 'tasks', 'commit'],
+      parts: true,
+      workspace: 'w',
+      version,
+    })
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        const target = String(url)
+        if (target.includes('part=bodies')) {
+          if (phase === 1) return response({ error: 'the bodies read failed' }, false)
+          return response({
+            bodies: {
+              artifacts: { proposal: '# Why zero', design: null, tasks: null },
+              specs: [],
+            },
+            workspace: 'w',
+            version: 0,
+          })
+        }
+        if (target.includes('part=commit')) return response({ commit: null })
+        return response(fast(phase === 0 ? '# Why zero' : '# Why one', phase))
+      }),
+    )
+    const tab = fakeTab(changeAddress('add-auth'))
+    const body = mount(ChangeBody as never, changeProps({ tab: tab.tab }) as never)
+    body.render()
+    await settle()
+    body.render()
+    const proposal = (): unknown =>
+      typed(ChangeView(viewProps(body.tree, ChangeView) as never), 'MarkdownText')[0]?.props.text
+    expect(proposal()).toBe('# Why zero')
+
+    phase = 1
+    tab.commands[0]?.refresh?.()
+    await settle()
+    body.render()
+    await settle()
+    body.render()
+    // The version-0 bodies never replace the version-1 fast artifact.
+    expect(proposal()).toBe('# Why one')
+    expect(textOf(body.tree)).toContain('the bodies read failed')
+    body.destroy()
+  })
+
+  it('keeps the fresh selected artifact when the workspace moved', async () => {
+    let phase = 0
+    const fast = (text: string, workspace: string): unknown => ({
+      change: {
+        ...(deferredChangeBody() as { change: Record<string, unknown> }).change,
+        artifacts: { proposal: text, design: null, tasks: null },
+        initial: 'proposal',
+      },
+      pending: ['bodies', 'deltas', 'tasks', 'commit'],
+      parts: true,
+      workspace,
+      version: 0,
+    })
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        const target = String(url)
+        if (target.includes('part=bodies')) {
+          if (phase === 1) return response({ error: 'the bodies read failed' }, false)
+          return response({
+            bodies: {
+              artifacts: { proposal: '# Why zero', design: null, tasks: null },
+              specs: [],
+            },
+            workspace: 'w1',
+            version: 0,
+          })
+        }
+        if (target.includes('part=commit')) return response({ commit: null })
+        return response(fast(phase === 0 ? '# Why zero' : '# Why two', phase === 0 ? 'w1' : 'w2'))
+      }),
+    )
+    const tab = fakeTab(changeAddress('add-auth'))
+    const body = mount(ChangeBody as never, changeProps({ tab: tab.tab }) as never)
+    body.render()
+    await settle()
+    body.render()
+    const proposal = (): unknown =>
+      typed(ChangeView(viewProps(body.tree, ChangeView) as never), 'MarkdownText')[0]?.props.text
+    expect(proposal()).toBe('# Why zero')
+
+    // Same version, another workspace: only the binding can reject the parts.
+    phase = 1
+    tab.commands[0]?.refresh?.()
+    await settle()
+    body.render()
+    await settle()
+    body.render()
+    expect(proposal()).toBe('# Why two')
+    body.destroy()
+  })
+
+  it('never paints a stale read error over a newer success', async () => {
+    const stale = deferred<Response>()
+    const newer = deferred<Response>()
+    let calls = 0
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((url: string) => {
+        const target = String(url)
+        if (target.includes('part=bodies')) {
+          return Promise.resolve(
+            response({
+              bodies: {
+                artifacts: { proposal: '# Why loaded', design: null, tasks: null },
+                specs: [],
+              },
+            }),
+          )
+        }
+        if (target.includes('part=commit')) return Promise.resolve(response({ commit: null }))
+        calls += 1
+        if (calls === 1) {
+          return Promise.resolve(
+            response({
+              change: { ...FULL, artifacts: { ...FULL.artifacts, proposal: '# Why loaded' } },
+            }),
+          )
+        }
+        return calls === 2 ? stale.promise : newer.promise
+      }),
+    )
+    const tab = fakeTab(changeAddress('add-auth'))
+    const body = mount(ChangeBody as never, changeProps({ tab: tab.tab }) as never)
+    body.render()
+    await settle()
+    body.render()
+    tab.commands[0]?.refresh?.()
+    tab.commands[0]?.refresh?.()
+    newer.resolve(
+      response({ change: { ...FULL, artifacts: { ...FULL.artifacts, proposal: '# Why newest' } } }),
+    )
+    await settle()
+    body.render()
+    stale.resolve(response({ error: 'the older read failed' }, false))
+    await settle()
+    body.render()
+    expect(textOf(body.tree)).not.toContain('the older read failed')
+    expect(textOf(ChangeView(viewProps(body.tree, ChangeView) as never))).toContain('add-auth')
+    body.destroy()
+  })
+
+  it('never turns an unconfirmed Specs counter into a zero', async () => {
+    const specsTotal = deferred<Response>()
+    let specsAttempts = 0
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((url: string) => {
+        const target = String(url)
+        if (target.includes('totals=1') && target.includes('segment=archive')) {
+          return Promise.resolve(
+            response({ counts: { archived: 2 }, pending: [], workspace: 'w', version: 0 }),
+          )
+        }
+        if (target.includes('totals=1')) {
+          specsAttempts += 1
+          if (specsAttempts === 1) return specsTotal.promise
+          return Promise.resolve(
+            response({ counts: { capabilities: 1 }, pending: [], workspace: 'w', version: 0 }),
+          )
+        }
+        if (target.includes('preview=1')) {
+          return Promise.resolve(
+            response({
+              changes: [],
+              archived: [ARCHIVED_ROW],
+              counts: { archived: 2 },
+              pending: [],
+              workspace: 'w',
+              version: 0,
+            }),
+          )
+        }
+        return Promise.resolve(
+          response({
+            changes: [],
+            archived: [],
+            counts: { active: 0, archived: 0, capabilities: 0 },
+            pending: ['archive', 'specs'],
+            workspace: 'w',
+            version: 0,
+          }),
+        )
+      }),
+    )
+    const body = mount(RootBody as never, rootBodyProps() as never)
+    const rootTree = (): unknown => RootView(viewProps(body.tree, RootView) as never)
+    const labels = (): unknown[] =>
+      (segmented(rootTree()).props.options as Array<{ label: string }>).map(
+        (option) => option.label,
+      )
+    body.render()
+    await settle()
+    body.render()
+    await settle()
+    body.render()
+    // The preview confirms the archive count only; Specs stays unknown.
+    expect(labels()).toEqual(['Changes 0', 'Specs …', 'Archive 2'])
+
+    specsTotal.resolve(response({ error: 'the specs read failed' }, false))
+    await settle()
+    body.render()
+    await settle()
+    body.render()
+    expect(labels()).toEqual(['Changes 0', 'Specs …', 'Archive 2'])
+    expect(textOf(rootTree())).toContain('the specs read failed')
+
+    click(buttonByText(rootTree(), 'Retry') as Found)
+    await settle()
+    body.render()
+    await settle()
+    body.render()
+    expect(labels()).toEqual(['Changes 0', 'Specs 1', 'Archive 2'])
+    body.destroy()
+  })
+
+  it('uses the newest confirmed archive count in both directions', async () => {
+    let listVersion = 0
+    let listArchived = 1
+    let archiveVersion = 0
+    let archiveCount = 1
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        const target = String(url)
+        if (target.includes('archive=1')) {
+          return response({
+            changes: [],
+            archived: [],
+            counts: { active: 0, archived: archiveCount, capabilities: 0 },
+            pending: [],
+            workspace: 'w',
+            version: archiveVersion,
+          })
+        }
+        return response({
+          changes: [],
+          archived: [],
+          counts: { active: 0, archived: listArchived, capabilities: 0 },
+          pending: [],
+          workspace: 'w',
+          version: listVersion,
+        })
+      }),
+    )
+    const tab = fakeTab(ROOT_ADDRESS)
+    const body = mount(RootBody as never, rootBodyProps({ tab: tab.tab }) as never)
+    const rootTree = (): unknown => RootView(viewProps(body.tree, RootView) as never)
+    const labels = (): unknown[] =>
+      (segmented(rootTree()).props.options as Array<{ label: string }>).map(
+        (option) => option.label,
+      )
+    body.render()
+    await settle()
+    body.render()
+    chooseSegment(rootTree(), 'archive')
+    body.render()
+    await settle()
+    body.render()
+    expect(labels()).toContain('Archive 1')
+
+    // A fresher Changes read carries the newer archive count.
+    chooseSegment(rootTree(), 'changes')
+    body.render()
+    listVersion = 1
+    listArchived = 2
+    tab.commands[0]?.refresh?.()
+    await settle()
+    body.render()
+    expect(labels()).toContain('Archive 2')
+
+    // A fresher Archive read takes over again.
+    chooseSegment(rootTree(), 'archive')
+    body.render()
+    archiveVersion = 2
+    archiveCount = 3
+    tab.commands[0]?.refresh?.()
+    await settle()
+    body.render()
+    expect(labels()).toContain('Archive 3')
+    body.destroy()
+  })
+
+  it('opens the Tasks tab for a schema-defined task file the walk cannot see', async () => {
+    const urls: string[] = []
+    const schemaChange = {
+      change: {
+        name: 'schema-change',
+        status: 'in-progress',
+        completedTasks: 0,
+        totalTasks: 1,
+        artifacts: { proposal: '# Why\n\nSchema.', design: null, tasks: null },
+        specs: [],
+        modified: null,
+        presence: { proposal: true, design: false, tasks: false, specs: 0 },
+        taskFilePaths: [],
+        initial: 'proposal',
+      },
+      pending: ['bodies', 'deltas', 'tasks', 'commit'],
+      parts: true,
+      workspace: 'w',
+      version: 0,
+    }
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        const target = String(url)
+        urls.push(target)
+        if (target.includes('part=tasks')) {
+          return response({
+            taskFiles: [
+              {
+                path: 'openspec/changes/schema-change/plan.md',
+                body: '- [ ] schema task',
+                modified: '2026-11-05T15:00:00.000Z',
+              },
+            ],
+          })
+        }
+        if (target.includes('part=bodies')) {
+          return response({
+            bodies: {
+              artifacts: { proposal: '# Why\n\nSchema.', design: null, tasks: null },
+              specs: [],
+            },
+          })
+        }
+        if (target.includes('part=commit')) return response({ commit: null })
+        return response(schemaChange)
+      }),
+    )
+    const body = mount(
+      ChangeBody as never,
+      changeProps({
+        name: 'schema-change',
+        tab: fakeTab(changeAddress('schema-change')).tab,
+      }) as never,
+    )
+    body.render()
+    await settle()
+    body.render()
+    expect(urls.some((url) => url.includes('part=tasks'))).toBe(false)
+    const view = (): Record<string, unknown> => viewProps(body.tree, ChangeView)
+    const control = nodes(ChangeView(view() as never)).find(
+      (node) => Array.isArray(node.props.options) && typeof node.props.onChange === 'function',
+    )
+    if (control === undefined) throw new Error('artifact control missing')
+    const tasks = (
+      control.props.options as Array<{ value: string; disabled?: boolean; label: string }>
+    ).find((option) => option.value === 'tasks')
+    expect(tasks?.disabled).not.toBe(true)
+    ;(control.props.onChange as (next: string) => void)('tasks')
+    body.render()
+    await settle()
+    body.render()
+    expect(urls.some((url) => url.includes('part=tasks'))).toBe(true)
+    expect(textOf(ChangeView(viewProps(body.tree, ChangeView) as never))).toContain('schema task')
+    body.destroy()
+  })
+
+  it('accepts the archive write’s version and bounds a stale-reply retry', async () => {
+    const done = row('done-move', 'complete', 1, 1, EMPTY_PRESENCE, { phase: 'complete' })
+    const archivedRow = row('2026-11-11-done-move', 'complete', 1, 1, EMPTY_PRESENCE, {
+      phase: 'archived',
+      archived: true,
+      archivedAt: '2026-11-11',
+    })
+    const fetchMock = vi.fn(async (url: string, init?: { method?: string }) => {
+      if (init?.method === 'POST') {
+        return response({ ok: true, name: '2026-11-11-done-move', version: 1 })
+      }
+      const target = String(url)
+      if (target.includes('archive=1')) {
+        return response({
+          changes: [],
+          archived: [archivedRow],
+          counts: { active: 0, archived: 1, capabilities: 0 },
+          pending: [],
+          workspace: 'w',
+          version: 1,
+        })
+      }
+      return response({
+        changes: [done],
+        archived: [],
+        counts: { active: 1, archived: 0, capabilities: 0 },
+        pending: [],
+        workspace: 'w',
+        version: 1,
+      })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const body = mount(RootBody as never, rootBodyProps() as never)
+    body.render()
+    await settle()
+    body.render()
+    // This page already knows the post-write version from another view.
+    invalidateWorkspaceReads('w', 1)
+    const card = cardButtons(RootView(viewProps(body.tree, RootView) as never))[0]
+    if (card === undefined) throw new Error('card missing')
+    ;(rowButton(card, 'Archive').props.onClick as (event: { stopPropagation(): void }) => void)({
+      stopPropagation: () => {},
+    })
+    await settle()
+    body.render()
+    // The POST's real version is accepted, so no reply is marked obsolete.
+    expect(fetchMock.mock.calls.length).toBeLessThan(10)
+    expect(textOf(RootView(viewProps(body.tree, RootView) as never))).not.toContain(
+      'older workspace version',
+    )
+    body.destroy()
+  })
+
+  it('stops a stale-reply retry when the Host version does not advance', async () => {
+    invalidateWorkspaceReads('w', 2)
+    const fetchMock = vi.fn(async () =>
+      response({
+        changes: [],
+        archived: [],
+        counts: { active: 0, archived: 0, capabilities: 0 },
+        pending: [],
+        workspace: 'w',
+        version: 1,
+      }),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+    const body = mount(RootBody as never, rootBodyProps() as never)
+    body.render()
+    await settle()
+    body.render()
+    expect(fetchMock.mock.calls.length).toBeLessThanOrEqual(3)
+    const rootTree = RootView(viewProps(body.tree, RootView) as never)
+    expect(textOf(rootTree)).toContain('older workspace version')
+    expect(buttonByText(rootTree, 'Retry')).toBeDefined()
+    body.destroy()
   })
 
   it('sends the shown version with the review-settled row re-read', async () => {

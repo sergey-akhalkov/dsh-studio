@@ -26,6 +26,7 @@ vi.mock('@deepseek-ai/dsh-client-ui-primitives', () => ({
 }))
 
 import { apply, CHANGES_PATH, inject } from '../src/client/index.tsx'
+import { clearReads, requestChangeList } from '../src/client/panel.ts'
 import {
   MALFORMED_MESSAGE,
   MISSING_CLI_MESSAGE,
@@ -146,6 +147,7 @@ function extendedResponse(
 }
 
 afterEach(() => {
+  clearReads()
   vi.unstubAllGlobals()
 })
 
@@ -208,6 +210,32 @@ describe('openspec apply picker', () => {
     // The Host was asked to verify: the completed change is not offered.
     expect(rows).toEqual([])
     expect(String(fetchMock.mock.calls[0]?.[0])).toContain('fresh=1')
+    // The check carries no remembered version to join another session's write.
+    expect(String(fetchMock.mock.calls[0]?.[0])).not.toContain('version=')
+  })
+
+  it('sends no remembered version after this page confirmed an older one', async () => {
+    const fetchMock = vi.fn(
+      async (_url: string) =>
+        ({
+          ok: true,
+          status: 200,
+          json: async () => ({
+            changes: [],
+            archived: [],
+            counts: { active: 0, archived: 0, capabilities: 0 },
+            workspace: 'w',
+            version: 1,
+          }),
+        }) as unknown as Response,
+    )
+    vi.stubGlobal('fetch', fetchMock)
+    // A panel read confirms version 1 for this page and session.
+    await requestChangeList('s1')
+    await contribution().ui.options({ sessionId: 's1' })
+    const url = String(fetchMock.mock.calls.at(-1)?.[0])
+    expect(url).toContain('fresh=1')
+    expect(url).not.toContain('version=')
   })
 
   it('ignores the additive archived list and counts in the extended response', async () => {

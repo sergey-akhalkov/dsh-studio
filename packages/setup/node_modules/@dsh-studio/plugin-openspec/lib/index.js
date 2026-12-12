@@ -224,6 +224,8 @@ function isChangeArtifact(value) {
 }
 /** The named reads a change detail can perform after its first paint. */
 const CHANGE_PARTS = ['bodies', 'deltas', 'tasks', 'commit'];
+/** Most successful CLI overview fallbacks one host context retains. */
+const OVERVIEW_RETAIN_MAX = 64;
 /** Whether a request's part selector names one named read. */
 function isChangePart(value) {
     return CHANGE_PARTS.includes(value);
@@ -431,14 +433,30 @@ function registerRoutes(ctx) {
     const reads = new WorkspaceReads();
     // One overview fallback at a time per capability; the bounded wrapper keeps an
     // inventory with many purpose-less specs from spawning one CLI per row at once.
-    // The successful overview is keyed to the spec file's own version, so an
-    // unrelated write neither renews it nor keeps a changed file's copy.
+    // A successful overview is cached by the spec file's own version, outside the
+    // workspace version, so an unrelated write neither clears it nor reruns it.
     const overviewLimit = limitConcurrency(4);
-    const overviewOf = (workspace, id, fresh) => Promise.resolve()
+    const overviews = new Map();
+    const overviewOf = (workspace, id) => Promise.resolve()
         .then(() => capabilitySpecVersion(workspace, id))
-        .then((version) => overviewLimit(() => reads
-        .read(workspace, `overview:${id}:${version}`, () => readCapabilityOverview(workspace, id), { fresh })
-        .then((read) => read.value)));
+        .then((version) => {
+        const cached = overviews.get(`${workspace}\u0000${id}`);
+        if (cached !== undefined && cached.version === version)
+            return cached.value;
+        return overviewLimit(() => readCapabilityOverview(workspace, id)).then((value) => {
+            // Only a success that still describes the file may be retained.
+            if (capabilitySpecVersion(workspace, id) === version) {
+                overviews.set(`${workspace}\u0000${id}`, { version, value });
+                while (overviews.size > OVERVIEW_RETAIN_MAX) {
+                    const oldest = overviews.keys().next().value;
+                    if (oldest === undefined)
+                        break;
+                    overviews.delete(oldest);
+                }
+            }
+            return value;
+        });
+    });
     const routes = [
         {
             path: CHANGES_ROUTE,
@@ -748,7 +766,7 @@ function registerRoutes(ctx) {
                                     inventory: capabilities,
                                     rows,
                                     producers,
-                                    overview: (capabilityId) => overviewOf(workspace, capabilityId, fresh),
+                                    overview: (capabilityId) => overviewOf(workspace, capabilityId),
                                 }),
                             };
                         });
@@ -871,7 +889,8 @@ function registerRoutes(ctx) {
                 }
                 // Every session of this workspace must see the row leave Changes and
                 // enter Archive: the write advances the shared version and drops the
-                // data read before it.
+                // data read before it. The real version is reported to the client so it
+                // never has to invent one (which would make every reply look obsolete).
                 reads.invalidate(workspace);
                 // The CLI renames the directory `<date>-<name>`; report the newly added
                 // row so the client can open the real archived tab. A failed confirmation
@@ -886,7 +905,11 @@ function registerRoutes(ctx) {
                 catch {
                     archivedName = undefined;
                 }
-                return jsonResponse(200, archivedName === undefined ? { ok: true } : { ok: true, name: archivedName });
+                return jsonResponse(200, {
+                    ok: true,
+                    version: reads.versionOf(workspace),
+                    ...(archivedName === undefined ? {} : { name: archivedName }),
+                });
             },
         },
     ];
