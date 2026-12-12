@@ -34,14 +34,7 @@ window.__ModuleLoader__.load({
     // packages/plugin-notifications/src/client/i18n.ts
     var NS = "dsh-studio-notifications";
     var EN = {
-      "notice.region": "Notifications",
-      "notice.finished": "Turn finished",
-      "notice.summary": "{count} sessions finished",
-      "notice.untitled": "Session",
-      "notice.waiting": "Waiting for you",
-      "notice.approval": "Approval needed",
-      "notice.question": "A question needs your answer",
-      "notice.planReview": "A plan needs your review",
+      "os.untitled": "Session",
       "os.finished": "Turn finished",
       "os.summary": "{count} sessions finished",
       "os.waiting": "Waiting for you",
@@ -56,120 +49,6 @@ window.__ModuleLoader__.load({
       "settings.permissionDenied": "System notifications are blocked in the browser settings.",
       "settings.permissionUnsupported": "This surface has no system notifications."
     };
-    function interactionLabel(kind) {
-      switch (kind) {
-        case "approval":
-          return "notice.approval";
-        case "question":
-          return "notice.question";
-        case "plan-review":
-          return "notice.planReview";
-        default:
-          return "notice.waiting";
-      }
-    }
-
-    // packages/plugin-notifications/src/client/notice.tsx
-    var import_jsx_runtime = require("react/jsx-runtime");
-    var NOTICE_CSS = `
-    .dsh-notifications-stack {
-      position: fixed;
-      right: 16px;
-      bottom: 16px;
-      z-index: 60;
-      display: flex;
-      flex-direction: column;
-      gap: 8px;
-      max-width: min(360px, calc(100vw - 32px));
-      color: var(--dsw-alias-label-primary, #111827);
-    }
-    .dsh-notifications-notice {
-      display: flex;
-      flex-direction: column;
-      align-items: flex-start;
-      gap: 2px;
-      padding: 10px 14px;
-      border: 1px solid var(--dsw-alias-border-l1, rgba(0, 0, 0, 0.14));
-      border-left: 3px solid var(--dsw-alias-label-secondary, #6b7280);
-      border-radius: 10px;
-      background: var(--dsw-alias-bg-base, #fff);
-      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
-      font: inherit;
-      color: inherit;
-      text-align: left;
-      cursor: pointer;
-    }
-    .dsh-notifications-notice:focus-visible {
-      outline: 2px solid var(--dsw-alias-brand-primary, #4d6bfe);
-      outline-offset: 2px;
-    }
-    .dsh-notifications-notice.is-waiting {
-      border-left-color: var(--dsw-alias-state-warning, #d97706);
-    }
-    .dsh-notifications-notice.is-finished,
-    .dsh-notifications-notice.is-summary {
-      border-left-color: var(--dsw-alias-state-success, #16a34a);
-    }
-    .dsh-notifications-title {
-      font-size: 13px;
-      font-weight: 600;
-      overflow-wrap: anywhere;
-    }
-    .dsh-notifications-detail {
-      font-size: 12px;
-      color: var(--dsw-alias-label-secondary, #4b5563);
-    }
-    `;
-    function detailOf(entry, t) {
-      if (entry.kind === "waiting") return t(interactionLabel(entry.interactionKind));
-      if (entry.kind === "finished") return t("notice.finished");
-      return void 0;
-    }
-    function activate(entry, props) {
-      if (entry.kind === "summary") {
-        props.focus();
-        props.dismiss(entry.id);
-        return;
-      }
-      if (entry.sessionId !== void 0) props.open(entry.sessionId);
-      if (entry.kind !== "waiting") props.dismiss(entry.id);
-    }
-    function NoticesHost(props) {
-      const state = props.useNotices((value) => value);
-      if (state.entries.length === 0) return null;
-      return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
-        "section",
-        {
-          className: "dsh-notifications-stack",
-          "aria-label": props.t("notice.region"),
-          "aria-live": "polite",
-          children: [
-            /* @__PURE__ */ (0, import_jsx_runtime.jsx)("style", { children: NOTICE_CSS }),
-            state.entries.map((entry) => {
-              const detail = detailOf(entry, props.t);
-              return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(
-                "button",
-                {
-                  type: "button",
-                  className: `dsh-notifications-notice is-${entry.kind}`,
-                  onClick: () => activate(entry, props),
-                  onKeyDown: (event) => {
-                    if (event.key !== "Escape" || entry.kind === "waiting") return;
-                    event.stopPropagation();
-                    props.dismiss(entry.id);
-                  },
-                  children: [
-                    /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-notifications-title", children: entry.kind === "summary" ? props.t("notice.summary", { count: entry.count ?? 0 }) : entry.title }),
-                    detail === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: "dsh-notifications-detail", children: detail })
-                  ]
-                },
-                entry.id
-              );
-            })
-          ]
-        }
-      );
-    }
 
     // packages/plugin-notifications/src/client/engine.ts
     var FINISH_DEBOUNCE_MS = 2e3;
@@ -217,6 +96,10 @@ window.__ModuleLoader__.load({
         const sessions = [.../* @__PURE__ */ new Set([...this.waitingTrace.keys(), ...this.finishedTrace])];
         return { sessions, count: sessions.length };
       }
+      /** Claim the shared sound rate limit when delivery found the OS post failed. */
+      claimSound(eligible) {
+        return this.takeSound(eligible, this.clock());
+      }
       /** Remove a viewed session from a queued burst and clear its unseen finished trace. */
       markViewed(sessionId) {
         this.finishedTrace.delete(sessionId);
@@ -226,7 +109,7 @@ window.__ModuleLoader__.load({
           if (this.burst.members.size === 0) this.burst = void 0;
         }
       }
-      /** Apply one full snapshot; waiting signals and closed notices leave immediately. */
+      /** Apply one full snapshot; waiting signals and their closures leave immediately. */
       observe(observations, facts) {
         const now = this.clock();
         const events = [];
@@ -307,15 +190,14 @@ window.__ModuleLoader__.load({
             longs.set(id, member.long);
           }
           if (ids.length > 0) {
-            const system = !facts.focused && canUseSystem(facts);
             const sound = this.takeSound(
-              canUseSound(facts) && (system === false || [...longs.values()].some((long) => long)),
+              canUseSound(facts) && [...longs.values()].some((long) => long),
               now
             );
             events.push({
               kind: "finished",
               sessionIds: ids,
-              channels: { notice: facts.focused || !system, system, sound }
+              channels: { system: canUseSystem(facts), sound }
             });
           }
         }
@@ -365,14 +247,13 @@ window.__ModuleLoader__.load({
         const visible = viewing(facts, id);
         if (!visible) this.waitingTrace.set(id, interaction.key);
         if (visible) return;
-        const system = !facts.focused && canUseSystem(facts);
         const sound = this.takeSound(canUseSound(facts), now);
         events.push({
           kind: "waiting",
           sessionId: id,
           key: interaction.key,
           interactionKind: interaction.kind,
-          channels: { notice: !system, system, sound }
+          channels: { system: canUseSystem(facts), sound }
         });
       }
       enqueueBurst(id, long, readyAt, now) {
@@ -416,88 +297,6 @@ window.__ModuleLoader__.load({
         }
       }
     };
-
-    // packages/plugin-notifications/src/client/notices.ts
-    var FINISHED_NOTICE_MS = 8e3;
-    var EMPTY = Object.freeze({ entries: [] });
-    function waitingId(sessionId) {
-      return `waiting:${sessionId}`;
-    }
-    function createNoticeStore() {
-      let state = EMPTY;
-      const listeners = /* @__PURE__ */ new Set();
-      const publish = (entries) => {
-        state = entries.length === 0 ? EMPTY : Object.freeze({ entries: Object.freeze([...entries]) });
-        for (const listener of listeners) listener();
-      };
-      return {
-        getSnapshot: () => state,
-        subscribe(listener) {
-          listeners.add(listener);
-          return () => {
-            listeners.delete(listener);
-          };
-        },
-        waiting(sessionId, key, interactionKind, title) {
-          const entry = {
-            id: waitingId(sessionId),
-            kind: "waiting",
-            sessionId,
-            interactionKey: key,
-            interactionKind,
-            title
-          };
-          publish([...state.entries.filter((item) => item.id !== entry.id), entry]);
-        },
-        closeWaiting(sessionId, key) {
-          const id = waitingId(sessionId);
-          const found = state.entries.find((item) => item.id === id);
-          if (found?.interactionKey !== key) return;
-          publish(state.entries.filter((item) => item.id !== id));
-        },
-        finished(sessionIds, titles, now) {
-          const expiresAt = now + FINISHED_NOTICE_MS;
-          const entries = sessionIds.length === 1 ? [
-            {
-              id: `finished:${sessionIds[0] ?? ""}:${String(now)}`,
-              kind: "finished",
-              sessionId: sessionIds[0],
-              title: titles[sessionIds[0] ?? ""] ?? "",
-              expiresAt
-            }
-          ] : [
-            {
-              id: `summary:${String(now)}`,
-              kind: "summary",
-              title: "",
-              count: sessionIds.length,
-              expiresAt
-            }
-          ];
-          publish([...state.entries, ...entries]);
-        },
-        remove(id) {
-          publish(state.entries.filter((item) => item.id !== id));
-        },
-        expire(now) {
-          const kept = state.entries.filter(
-            (item) => item.expiresAt === void 0 || item.expiresAt > now
-          );
-          if (kept.length !== state.entries.length) publish(kept);
-        },
-        nextDue() {
-          let due;
-          for (const entry of state.entries) {
-            if (entry.expiresAt === void 0) continue;
-            if (due === void 0 || entry.expiresAt < due) due = entry.expiresAt;
-          }
-          return due;
-        },
-        clear() {
-          if (state.entries.length > 0) publish([]);
-        }
-      };
-    }
 
     // packages/plugin-notifications/src/client/permission.ts
     function read(face) {
@@ -576,7 +375,7 @@ window.__ModuleLoader__.load({
       if (Constructor === void 0) return UNSUPPORTED;
       const permission = () => notificationPermissionOf(scope);
       const active = /* @__PURE__ */ new Map();
-      const show = (title, options, activate2) => {
+      const show = (title, options, activate) => {
         if (permission() !== "granted") return false;
         const tag = options.tag;
         try {
@@ -592,7 +391,7 @@ window.__ModuleLoader__.load({
           if (tag !== void 0) active.set(tag, notification);
           notification.onclick = () => {
             try {
-              activate2();
+              activate();
             } finally {
               try {
                 notification.close();
@@ -617,19 +416,19 @@ window.__ModuleLoader__.load({
           }
           return permission();
         },
-        waiting(title, kind, tag, activate2) {
+        waiting(title, kind, tag, activate) {
           return show(
             title,
             { body: t(bodyKey(kind)), tag, silent: true, requireInteraction: true },
-            activate2
+            activate
           );
         },
-        finished(title, count, tag, activate2) {
+        finished(title, count, tag, activate) {
           const single = count === 1 && title !== void 0;
           return show(
             single ? title : t("os.summary", { count }),
             single ? { body: t("os.finished"), tag, silent: true } : { tag, silent: true },
-            activate2
+            activate
           );
         },
         dismiss(tag) {
@@ -850,7 +649,6 @@ window.__ModuleLoader__.load({
       const sound = options.sound ?? createSound(win);
       const notifier = options.notifier ?? createNotifier(win, t);
       const title = options.title ?? createTitleTrace(doc);
-      const notices = options.notices ?? createNoticeStore();
       const engine = new AttentionEngine(now);
       let timer;
       let started = false;
@@ -900,7 +698,7 @@ window.__ModuleLoader__.load({
       };
       const panelShowsConversation = () => {
         try {
-          return layout?.panelInfo?.getSnapshot().activePanelId === null;
+          return layout?.panelInfo?.getSnapshot().activePanelId == null;
         } catch {
           return true;
         }
@@ -926,15 +724,10 @@ window.__ModuleLoader__.load({
       const titleOf = (sessionId) => {
         try {
           const row = sessions?.list?.getSnapshot().byId?.[sessionId];
-          return row?.displayTitle ?? row?.title ?? t("notice.untitled");
+          return row?.displayTitle ?? row?.title ?? t("os.untitled");
         } catch {
-          return t("notice.untitled");
+          return t("os.untitled");
         }
-      };
-      const titlesOf = (sessionIds) => {
-        const titles = {};
-        for (const id of sessionIds) titles[id] = titleOf(id);
-        return titles;
       };
       const open = (sessionId) => {
         engine.markViewed(sessionId);
@@ -954,26 +747,9 @@ window.__ModuleLoader__.load({
         } catch {
         }
       };
-      const activate2 = (entry) => {
-        if (entry.sessionId !== void 0) {
-          open(entry.sessionId);
-          return;
-        }
-        focus();
-        notices.remove(entry.id);
-        run();
-      };
-      const deliver = (event) => {
+      const deliver = (event, facts) => {
         switch (event.kind) {
           case "waiting": {
-            if (event.channels.notice) {
-              notices.waiting(
-                event.sessionId,
-                event.key,
-                event.interactionKind,
-                titleOf(event.sessionId)
-              );
-            }
             if (event.channels.system) {
               notifier.waiting(
                 titleOf(event.sessionId),
@@ -986,25 +762,22 @@ window.__ModuleLoader__.load({
             return;
           }
           case "waiting-closed": {
-            notices.closeWaiting(event.sessionId, event.key);
             notifier.dismiss(notificationTag("waiting", `${event.sessionId}:${event.key}`));
             return;
           }
           case "finished": {
-            if (event.channels.notice) {
-              notices.finished(event.sessionIds, titlesOf(event.sessionIds), now());
-            }
+            let posted = false;
             if (event.channels.system) {
               if (event.sessionIds.length === 1) {
                 const sessionId = event.sessionIds[0] ?? "";
-                notifier.finished(
+                posted = notifier.finished(
                   titleOf(sessionId),
                   1,
                   notificationTag("finished", sessionId),
                   () => open(sessionId)
                 );
               } else {
-                notifier.finished(
+                posted = notifier.finished(
                   void 0,
                   event.sessionIds.length,
                   notificationTag("summary", String(now())),
@@ -1012,7 +785,8 @@ window.__ModuleLoader__.load({
                 );
               }
             }
-            if (event.channels.sound) sound.play();
+            const audio = facts.sound && facts.hasAudio && facts.audioUnlocked;
+            if (event.channels.sound || !posted && engine.claimSound(audio)) sound.play();
             return;
           }
         }
@@ -1022,11 +796,8 @@ window.__ModuleLoader__.load({
           clearTimeout(timer);
           timer = void 0;
         }
-        const due = [engine.nextDue(), notices.nextDue()].filter(
-          (value) => value !== void 0
-        );
-        if (due.length === 0) return;
-        const next = Math.min(...due);
+        const next = engine.nextDue();
+        if (next === void 0) return;
         timer = setTimeout(
           () => {
             timer = void 0;
@@ -1040,12 +811,10 @@ window.__ModuleLoader__.load({
         const observations = rows();
         if (observations === void 0) return;
         const facts = factsOf();
-        for (const event of engine.observe(observations, facts)) deliver(event);
-        for (const event of engine.flush(facts)) deliver(event);
-        if (!facts.enabled) notices.clear();
+        for (const event of engine.observe(observations, facts)) deliver(event, facts);
+        for (const event of engine.flush(facts)) deliver(event, facts);
         title.update(engine.trace().count);
         permission.refresh();
-        notices.expire(now());
         schedule();
       };
       const start = () => {
@@ -1086,7 +855,6 @@ window.__ModuleLoader__.load({
       return {
         preferences,
         permission,
-        notices,
         title,
         sound,
         notifier,
@@ -1094,11 +862,6 @@ window.__ModuleLoader__.load({
         run,
         open,
         focus,
-        dismiss: (id) => {
-          notices.remove(id);
-          run();
-        },
-        activate: activate2,
         requestPermission() {
           void permission.request().then(() => run());
         },
@@ -1110,7 +873,7 @@ window.__ModuleLoader__.load({
     }
 
     // packages/plugin-notifications/src/client/settings.tsx
-    var import_jsx_runtime2 = require("react/jsx-runtime");
+    var import_jsx_runtime = require("react/jsx-runtime");
     var SETTINGS_CSS = `
     .dsh-notifications-settings {
       display: flex;
@@ -1151,8 +914,8 @@ window.__ModuleLoader__.load({
     }
     `;
     function Switch(props) {
-      return /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("label", { className: "dsh-notifications-switch", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+      return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", { className: "dsh-notifications-switch", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
           "input",
           {
             type: "checkbox",
@@ -1160,16 +923,16 @@ window.__ModuleLoader__.load({
             onChange: (event) => props.onChange(event.currentTarget.checked)
           }
         ),
-        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("span", { children: props.label })
+        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: props.label })
       ] });
     }
     function NotificationsSettingsRow(props) {
       const preferences = props.usePreferences((value) => value);
       const permission = props.usePermission((value) => value);
-      return /* @__PURE__ */ (0, import_jsx_runtime2.jsxs)("div", { className: "dsh-notifications-settings", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("style", { children: SETTINGS_CSS }),
-        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("div", { className: "dsh-notifications-settings-title", children: props.t("settings.title") }),
-        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+      return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { className: "dsh-notifications-settings", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("style", { children: SETTINGS_CSS }),
+        /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { className: "dsh-notifications-settings-title", children: props.t("settings.title") }),
+        /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
           Switch,
           {
             label: props.t("settings.enabled"),
@@ -1177,7 +940,7 @@ window.__ModuleLoader__.load({
             onChange: (value) => props.setPreference("enabled", value)
           }
         ),
-        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+        /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
           Switch,
           {
             label: props.t("settings.sound"),
@@ -1185,7 +948,7 @@ window.__ModuleLoader__.load({
             onChange: (value) => props.setPreference("sound", value)
           }
         ),
-        /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+        /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
           Switch,
           {
             label: props.t("settings.system"),
@@ -1193,7 +956,7 @@ window.__ModuleLoader__.load({
             onChange: (value) => props.setPreference("system", value)
           }
         ),
-        permission === "default" ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)(
+        permission === "default" ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(
           "button",
           {
             type: "button",
@@ -1202,13 +965,13 @@ window.__ModuleLoader__.load({
             children: props.t("settings.permission")
           }
         ) : null,
-        permission === "denied" ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("p", { className: "dsh-notifications-hint", role: "status", children: props.t("settings.permissionDenied") }) : null,
-        permission === "unsupported" ? /* @__PURE__ */ (0, import_jsx_runtime2.jsx)("p", { className: "dsh-notifications-hint", role: "status", children: props.t("settings.permissionUnsupported") }) : null
+        permission === "denied" ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "dsh-notifications-hint", role: "status", children: props.t("settings.permissionDenied") }) : null,
+        permission === "unsupported" ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", { className: "dsh-notifications-hint", role: "status", children: props.t("settings.permissionUnsupported") }) : null
       ] });
     }
 
     // packages/plugin-notifications/src/client/index.tsx
-    var inject = ["slots", "locale"];
+    var inject = ["slots", "locale", "sessions", "uiSession", "layout"];
     var REGISTRATION_ID = "dsh-studio-notifications";
     function apply(ctx) {
       const slots = ctx.get("slots");
@@ -1224,26 +987,6 @@ window.__ModuleLoader__.load({
       effect(() => locale.register(NS, "en", { ...EN }));
       const runtime = createRuntime(ctx, { translate: locale.bind(NS) });
       effect(() => runtime.start());
-      effect(
-        () => slots.inject(
-          "shell.overlay",
-          () => slots.register(
-            {
-              name: "shell.overlay",
-              id: REGISTRATION_ID,
-              order: 60,
-              locale: NS,
-              inject: () => ({
-                hooks: { notices: runtime.notices },
-                open: runtime.open,
-                focus: runtime.focus,
-                dismiss: runtime.dismiss
-              })
-            },
-            NoticesHost
-          )
-        )
-      );
       effect(
         () => slots.inject(
           "settings.general.item",

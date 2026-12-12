@@ -54,7 +54,6 @@ export interface AttentionFacts {
 
 /** The channels one delivered signal uses; the title trace is not listed. */
 export interface ChannelPlan {
-  readonly notice: boolean
   readonly system: boolean
   readonly sound: boolean
 }
@@ -150,6 +149,11 @@ export class AttentionEngine {
     return { sessions, count: sessions.length }
   }
 
+  /** Claim the shared sound rate limit when delivery found the OS post failed. */
+  claimSound(eligible: boolean): boolean {
+    return this.takeSound(eligible, this.clock())
+  }
+
   /** Remove a viewed session from a queued burst and clear its unseen finished trace. */
   markViewed(sessionId: string): void {
     this.finishedTrace.delete(sessionId)
@@ -160,7 +164,7 @@ export class AttentionEngine {
     }
   }
 
-  /** Apply one full snapshot; waiting signals and closed notices leave immediately. */
+  /** Apply one full snapshot; waiting signals and their closures leave immediately. */
   observe(observations: readonly SessionObservation[], facts: AttentionFacts): AttentionEvent[] {
     const now = this.clock()
     const events: AttentionEvent[] = []
@@ -250,17 +254,16 @@ export class AttentionEngine {
         longs.set(id, member.long)
       }
       if (ids.length > 0) {
-        const system = !facts.focused && canUseSystem(facts)
+        // A short finish only sounds when its post fails, so delivery decides
+        // that half from the adapter's result; a long turn always sounds.
         const sound = this.takeSound(
-          canUseSound(facts) && (system === false || [...longs.values()].some((long) => long)),
+          canUseSound(facts) && [...longs.values()].some((long) => long),
           now,
         )
-        // One path per signal: the OS channel when the window is unfocused or
-        // hidden, the in-app notice otherwise or when the OS cannot deliver.
         events.push({
           kind: 'finished',
           sessionIds: ids,
-          channels: { notice: facts.focused || !system, system, sound },
+          channels: { system: canUseSystem(facts), sound },
         })
       }
     }
@@ -320,16 +323,13 @@ export class AttentionEngine {
     const visible = viewing(facts, id)
     if (!visible) this.waitingTrace.set(id, interaction.key)
     if (visible) return
-    // One path per signal: the OS channel when the window is unfocused or
-    // hidden, the in-app notice otherwise or when the OS cannot deliver.
-    const system = !facts.focused && canUseSystem(facts)
     const sound = this.takeSound(canUseSound(facts), now)
     events.push({
       kind: 'waiting',
       sessionId: id,
       key: interaction.key,
       interactionKind: interaction.kind,
-      channels: { notice: !system, system, sound },
+      channels: { system: canUseSystem(facts), sound },
     })
   }
 

@@ -1,9 +1,9 @@
 /**
  * The Client runtime: reads the session source (uiSession first, the catalog
  * list as the finished-signal fallback), feeds the attention engine, and lets
- * the emitted channel plan drive the notice stack, the system notification, the
- * sound, and the title trace. Every service read is optional and guarded, so a
- * host without one channel degrades instead of throwing.
+ * the emitted channel plan drive the system notification, the sound, and the
+ * title trace. Every service read is optional and guarded, so a host without
+ * one channel degrades instead of throwing.
  */
 
 import {
@@ -13,7 +13,6 @@ import {
   type SessionObservation,
 } from './engine.ts'
 import type { Translate } from './i18n.ts'
-import { createNoticeStore, type NoticeEntry, type NoticeStore } from './notices.ts'
 import { createNotifier, type Notifier } from './notifier.ts'
 import { createPermissionSource, type PermissionSource } from './permission.ts'
 import {
@@ -105,16 +104,14 @@ export interface RuntimeOptions {
   readonly sound?: Sound
   readonly notifier?: Notifier
   readonly title?: TitleTrace
-  readonly notices?: NoticeStore
   readonly preferences?: PreferenceStore
   readonly permission?: PermissionSource
 }
 
-/** The runtime the two slot registrations talk to. */
+/** The runtime the slot registration talks to. */
 export interface Runtime {
   readonly preferences: PreferenceStore
   readonly permission: PermissionSource
-  readonly notices: NoticeStore
   readonly title: TitleTrace
   readonly sound: Sound
   readonly notifier: Notifier
@@ -122,8 +119,6 @@ export interface Runtime {
   run(): void
   open(sessionId: string): void
   focus(): void
-  dismiss(id: string): void
-  activate(entry: NoticeEntry): void
   requestPermission(): void
   setPreference(name: PreferenceName, value: boolean): void
 }
@@ -173,7 +168,6 @@ export function createRuntime(ctx: ClientContextLike, options: RuntimeOptions): 
   const sound = options.sound ?? createSound(win as unknown as SoundScope)
   const notifier = options.notifier ?? createNotifier(win, t)
   const title = options.title ?? createTitleTrace(doc)
-  const notices = options.notices ?? createNoticeStore()
   const engine = new AttentionEngine(now)
 
   let timer: ReturnType<typeof setTimeout> | undefined
@@ -229,7 +223,9 @@ export function createRuntime(ctx: ClientContextLike, options: RuntimeOptions): 
 
   const panelShowsConversation = (): boolean => {
     try {
-      return layout?.panelInfo?.getSnapshot().activePanelId === null
+      // The nullish panel is the conversation; a missing panel source cannot
+      // prove another panel is covering it, so the conversation is the reading.
+      return layout?.panelInfo?.getSnapshot().activePanelId == null
     } catch {
       return true
     }
@@ -257,16 +253,10 @@ export function createRuntime(ctx: ClientContextLike, options: RuntimeOptions): 
   const titleOf = (sessionId: string): string => {
     try {
       const row = sessions?.list?.getSnapshot().byId?.[sessionId]
-      return row?.displayTitle ?? row?.title ?? t('notice.untitled')
+      return row?.displayTitle ?? row?.title ?? t('os.untitled')
     } catch {
-      return t('notice.untitled')
+      return t('os.untitled')
     }
-  }
-
-  const titlesOf = (sessionIds: readonly string[]): Record<string, string> => {
-    const titles: Record<string, string> = {}
-    for (const id of sessionIds) titles[id] = titleOf(id)
-    return titles
   }
 
   const open = (sessionId: string): void => {
@@ -293,27 +283,9 @@ export function createRuntime(ctx: ClientContextLike, options: RuntimeOptions): 
     }
   }
 
-  const activate = (entry: NoticeEntry): void => {
-    if (entry.sessionId !== undefined) {
-      open(entry.sessionId)
-      return
-    }
-    focus()
-    notices.remove(entry.id)
-    run()
-  }
-
-  const deliver = (event: AttentionEvent): void => {
+  const deliver = (event: AttentionEvent, facts: AttentionFacts): void => {
     switch (event.kind) {
       case 'waiting': {
-        if (event.channels.notice) {
-          notices.waiting(
-            event.sessionId,
-            event.key,
-            event.interactionKind,
-            titleOf(event.sessionId),
-          )
-        }
         if (event.channels.system) {
           notifier.waiting(
             titleOf(event.sessionId),
@@ -326,22 +298,22 @@ export function createRuntime(ctx: ClientContextLike, options: RuntimeOptions): 
         return
       }
       case 'waiting-closed': {
-        notices.closeWaiting(event.sessionId, event.key)
         notifier.dismiss(notificationTag('waiting', `${event.sessionId}:${event.key}`))
         return
       }
       case 'finished': {
-        if (event.channels.notice) {
-          notices.finished(event.sessionIds, titlesOf(event.sessionIds), now())
-        }
+        let posted = false
         if (event.channels.system) {
           if (event.sessionIds.length === 1) {
             const sessionId = event.sessionIds[0] ?? ''
-            notifier.finished(titleOf(sessionId), 1, notificationTag('finished', sessionId), () =>
-              open(sessionId),
+            posted = notifier.finished(
+              titleOf(sessionId),
+              1,
+              notificationTag('finished', sessionId),
+              () => open(sessionId),
             )
           } else {
-            notifier.finished(
+            posted = notifier.finished(
               undefined,
               event.sessionIds.length,
               notificationTag('summary', String(now())),
@@ -349,7 +321,10 @@ export function createRuntime(ctx: ClientContextLike, options: RuntimeOptions): 
             )
           }
         }
-        if (event.channels.sound) sound.play()
+        // A short turn sounds only when the post did not carry it, so the
+        // adapter's result decides that half; the rate limit is shared.
+        const audio = facts.sound && facts.hasAudio && facts.audioUnlocked
+        if (event.channels.sound || (!posted && engine.claimSound(audio))) sound.play()
         return
       }
     }
@@ -360,11 +335,8 @@ export function createRuntime(ctx: ClientContextLike, options: RuntimeOptions): 
       clearTimeout(timer)
       timer = undefined
     }
-    const due = [engine.nextDue(), notices.nextDue()].filter(
-      (value): value is number => value !== undefined,
-    )
-    if (due.length === 0) return
-    const next = Math.min(...due)
+    const next = engine.nextDue()
+    if (next === undefined) return
     timer = setTimeout(
       () => {
         timer = undefined
@@ -379,12 +351,10 @@ export function createRuntime(ctx: ClientContextLike, options: RuntimeOptions): 
     const observations = rows()
     if (observations === undefined) return
     const facts = factsOf()
-    for (const event of engine.observe(observations, facts)) deliver(event)
-    for (const event of engine.flush(facts)) deliver(event)
-    if (!facts.enabled) notices.clear()
+    for (const event of engine.observe(observations, facts)) deliver(event, facts)
+    for (const event of engine.flush(facts)) deliver(event, facts)
     title.update(engine.trace().count)
     permission.refresh()
-    notices.expire(now())
     schedule()
   }
 
@@ -436,7 +406,6 @@ export function createRuntime(ctx: ClientContextLike, options: RuntimeOptions): 
   return {
     preferences,
     permission,
-    notices,
     title,
     sound,
     notifier,
@@ -444,11 +413,6 @@ export function createRuntime(ctx: ClientContextLike, options: RuntimeOptions): 
     run,
     open,
     focus,
-    dismiss: (id) => {
-      notices.remove(id)
-      run()
-    },
-    activate,
     requestPermission() {
       void permission.request().then(() => run())
     },

@@ -1,19 +1,23 @@
 /**
- * Session notifications Client half: registers the frame-wide overlay notice
- * stack and the Settings → General preference row, then starts the runtime that
- * reads the session source and drives the channels.
+ * Session notifications Client half: registers the Settings → General preference
+ * row, then starts the runtime that reads the session source and drives the OS
+ * notification, the sound, and the title trace.
  */
 
 import type { ReactNode } from 'react'
 import { EN, NS, type Translate } from './i18n.ts'
-import { NoticesHost } from './notice.tsx'
 import { createRuntime } from './runtime.ts'
 import { NotificationsSettingsRow } from './settings.tsx'
 
-/** Client services the bundle needs; a host without them stays inert. */
-export const inject = ['slots', 'locale']
+/**
+ * Client services the bundle needs; a host without them stays inert. The three
+ * sources are required so the runtime never captures them as absent: without
+ * them the viewed conversation cannot be identified and a focused owner would
+ * be notified about the chat already on screen.
+ */
+export const inject = ['slots', 'locale', 'sessions', 'uiSession', 'layout']
 
-/** The registration id in both slots; it matches the generated row id. */
+/** The registration id of the settings row; it matches the generated row id. */
 export const REGISTRATION_ID = 'dsh-studio-notifications'
 
 interface SlotsFace {
@@ -34,7 +38,7 @@ interface ClientContext {
   effect?(callback: () => () => void): () => void
 }
 
-/** Register the overlay and the preference row. */
+/** Start the runtime and register the preference row. */
 export function apply(ctx: ClientContext): void {
   const slots = ctx.get('slots') as SlotsFace | undefined
   const locale = ctx.get('locale') as LocaleFace | undefined
@@ -48,27 +52,8 @@ export function apply(ctx: ClientContext): void {
   }
   effect(() => locale.register(NS, 'en', { ...EN }))
   const runtime = createRuntime(ctx, { translate: locale.bind(NS) })
+  // Startup is its own effect, so delivery never waits for Settings to open.
   effect(() => runtime.start())
-
-  effect(() =>
-    slots.inject('shell.overlay', () =>
-      slots.register<Parameters<typeof NoticesHost>[0]>(
-        {
-          name: 'shell.overlay',
-          id: REGISTRATION_ID,
-          order: 60,
-          locale: NS,
-          inject: () => ({
-            hooks: { notices: runtime.notices },
-            open: runtime.open,
-            focus: runtime.focus,
-            dismiss: runtime.dismiss,
-          }),
-        },
-        NoticesHost,
-      ),
-    ),
-  )
 
   effect(() =>
     slots.inject('settings.general.item', () =>

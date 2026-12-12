@@ -51,11 +51,13 @@ function fakeContext(options: { withSessions?: boolean } = {}): {
   ctx: unknown
   slots: SlotCall[]
   injected: string[]
+  events: string[]
   locale: { namespace?: string; dictionary?: Record<string, string> }
   dispose: () => void
 } {
   const slotsCalls: SlotCall[] = []
   const injected: string[] = []
+  const events: string[] = []
   const locale: { namespace?: string; dictionary?: Record<string, string> } = {}
   const disposers: Array<() => void> = []
   const rows = { s1: { displayTitle: 'Session 1', running: true } }
@@ -65,6 +67,7 @@ function fakeContext(options: { withSessions?: boolean } = {}): {
         return {
           inject(key: string, callback: () => () => void) {
             injected.push(key)
+            events.push(`inject:${key}`)
             const dispose = callback()
             return () => dispose()
           },
@@ -97,7 +100,21 @@ function fakeContext(options: { withSessions?: boolean } = {}): {
         return {
           list: {
             getSnapshot: () => ({ ids: Object.keys(rows), byId: rows }),
-            subscribe: () => () => {},
+            subscribe: () => {
+              events.push('subscribe:sessions')
+              return () => {}
+            },
+          },
+        }
+      }
+      if (name === 'uiSession') {
+        return {
+          sessionStatus: {
+            getSnapshot: () => new Map(),
+            subscribe: () => {
+              events.push('subscribe:status')
+              return () => {}
+            },
           },
         }
       }
@@ -105,7 +122,10 @@ function fakeContext(options: { withSessions?: boolean } = {}): {
         return {
           panelInfo: {
             getSnapshot: () => ({ activePanelId: null }),
-            subscribe: () => () => {},
+            subscribe: () => {
+              events.push('subscribe:panel')
+              return () => {}
+            },
           },
         }
       }
@@ -121,6 +141,7 @@ function fakeContext(options: { withSessions?: boolean } = {}): {
     ctx,
     slots: slotsCalls,
     injected,
+    events,
     locale,
     dispose: () => {
       for (const dispose of disposers.splice(0)) dispose()
@@ -133,32 +154,46 @@ describe('client bundle registration', () => {
     const registration = loadClient()
     const module = registration.factory(modules())
     expect(registration.id).toBe('@dsh-studio/plugin-notifications')
-    expect(module.inject).toEqual(['slots', 'locale'])
+    expect(module.inject).toEqual(['slots', 'locale', 'sessions', 'uiSession', 'layout'])
   })
 
-  it('registers the overlay and the settings row under the row id', () => {
+  it('starts the runtime and registers only the settings row under the row id', () => {
     const registration = loadClient()
     const module = registration.factory(modules())
     const fake = fakeContext()
     module.apply?.(fake.ctx)
     expect(fake.locale.namespace).toBe('dsh-studio-notifications')
-    expect(fake.locale.dictionary?.['notice.region']).toBeDefined()
-    expect(fake.injected).toEqual(['shell.overlay', 'settings.general.item'])
-    const overlay = fake.slots.find((slot) => slot.name === 'shell.overlay')
-    expect(overlay?.options.id).toBe('dsh-studio-notifications')
-    expect(overlay?.options.locale).toBe('dsh-studio-notifications')
-    expect(typeof overlay?.component).toBe('function')
-    const injected = (overlay?.options.inject as () => Record<string, unknown>)?.()
-    expect(injected?.hooks).toBeDefined()
-    expect(typeof injected?.open).toBe('function')
-    expect(typeof injected?.focus).toBe('function')
-    expect(typeof injected?.dismiss).toBe('function')
-    const settings = fake.slots.find((slot) => slot.name === 'settings.general.item')
+    expect(fake.locale.dictionary?.['os.untitled']).toBe('Session')
+    expect(fake.locale.dictionary?.['os.approval']).toBeDefined()
+    expect(
+      Object.keys(fake.locale.dictionary ?? {}).filter((key) => key.startsWith('notice.')),
+    ).toEqual([])
+    expect(fake.injected).toEqual(['settings.general.item'])
+    expect(fake.slots.filter((slot) => slot.name === 'shell.overlay')).toHaveLength(0)
+    expect(fake.slots).toHaveLength(1)
+    const settings = fake.slots[0]
+    expect(settings?.name).toBe('settings.general.item')
     expect(settings?.options.id).toBe('dsh-studio-notifications')
     const settingsInjected = (settings?.options.inject as () => Record<string, unknown>)?.()
     expect(settingsInjected?.hooks).toBeDefined()
     expect(typeof settingsInjected?.setPreference).toBe('function')
     expect(typeof settingsInjected?.requestPermission).toBe('function')
+    fake.dispose()
+  })
+
+  it('subscribes to the session sources before Settings opens', () => {
+    const registration = loadClient()
+    const module = registration.factory(modules())
+    const fake = fakeContext()
+    module.apply?.(fake.ctx)
+    const status = fake.events.indexOf('subscribe:status')
+    const sessions = fake.events.indexOf('subscribe:sessions')
+    const opened = fake.events.indexOf('inject:settings.general.item')
+    expect(status).toBeGreaterThanOrEqual(0)
+    expect(sessions).toBeGreaterThanOrEqual(0)
+    expect(opened).toBeGreaterThanOrEqual(0)
+    expect(status).toBeLessThan(opened)
+    expect(sessions).toBeLessThan(opened)
     fake.dispose()
   })
 

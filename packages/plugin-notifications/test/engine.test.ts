@@ -69,7 +69,7 @@ describe('finished edge', () => {
     expect(events[0]).toMatchObject({
       kind: 'finished',
       sessionIds: ['s1'],
-      channels: { notice: false, system: true, sound: false },
+      channels: { system: true, sound: false },
     })
   })
 
@@ -91,7 +91,7 @@ describe('finished edge', () => {
     const events = h.flush()
     expect(events[0]).toMatchObject({
       kind: 'finished',
-      channels: { notice: false, system: true, sound: true },
+      channels: { system: true, sound: true },
     })
   })
 
@@ -147,7 +147,7 @@ describe('pending interactions', () => {
         kind: 'waiting',
         sessionId: 's1',
         key: 'a',
-        channels: { notice: true, system: false, sound: true },
+        channels: { system: true, sound: true },
       }),
     ])
     expect(h.engine.trace().count).toBe(1)
@@ -201,12 +201,12 @@ describe('pending interactions', () => {
     expect(events).toEqual([
       expect.objectContaining({
         kind: 'waiting',
-        channels: { notice: false, system: true, sound: true },
+        channels: { system: true, sound: true },
       }),
     ])
   })
 
-  it('uses the in-app notice when permission is denied and the interaction waits', () => {
+  it('drops the system channel and keeps the sound when permission is denied', () => {
     const h = harness({ notificationPermission: 'denied' })
     const events = h.observe([
       root('s1', true, { pendingInteraction: { key: 'a', kind: 'approval' } }),
@@ -214,7 +214,7 @@ describe('pending interactions', () => {
     expect(events).toEqual([
       expect.objectContaining({
         kind: 'waiting',
-        channels: { notice: true, system: false, sound: true },
+        channels: { system: false, sound: true },
       }),
     ])
   })
@@ -230,33 +230,35 @@ describe('channel precedence', () => {
     expect(h.engine.trace().count).toBe(0)
   })
 
-  it('uses the notice and the sound for a focused client on another session', () => {
+  it('posts for a focused client on another session and keeps a short finish silent', () => {
     const h = harness({ focused: true, conversationPanel: true, visibleSessionId: 'other' })
+    h.observe([root('s1', false)])
     h.observe([root('s1', true)])
     h.observe([root('s1', false)])
     h.at(T0 + 2 * FINISH_DEBOUNCE_MS + BURST_WINDOW_MS)
     expect(h.flush()).toEqual([
       expect.objectContaining({
         kind: 'finished',
-        channels: { notice: true, system: false, sound: true },
+        channels: { system: true, sound: false },
       }),
     ])
   })
 
-  it('uses the notice and the sound when the focused client shows another panel', () => {
+  it('posts when the focused client shows another panel and keeps a short finish silent', () => {
     const h = harness({ focused: true, conversationPanel: false, visibleSessionId: 's1' })
+    h.observe([root('s1', false)])
     h.observe([root('s1', true)])
     h.observe([root('s1', false)])
     h.at(T0 + 2 * FINISH_DEBOUNCE_MS + BURST_WINDOW_MS)
     expect(h.flush()).toEqual([
       expect.objectContaining({
         kind: 'finished',
-        channels: { notice: true, system: false, sound: true },
+        channels: { system: true, sound: false },
       }),
     ])
   })
 
-  it('falls back to the in-app notice when permission is unset and the sound is locked', () => {
+  it('drops the system channel when permission is unset and stays silent when locked', () => {
     const h = harness({
       notificationPermission: 'default',
       audioUnlocked: false,
@@ -267,21 +269,22 @@ describe('channel precedence', () => {
     expect(h.flush()).toEqual([
       expect.objectContaining({
         kind: 'finished',
-        channels: { notice: true, system: false, sound: false },
+        channels: { system: false, sound: false },
       }),
     ])
     expect(h.engine.trace().count).toBe(1)
   })
 
-  it('falls back to the in-app notice when permission is denied', () => {
+  it('drops the system channel when permission is denied', () => {
     const h = harness({ notificationPermission: 'denied' })
+    h.observe([root('s1', false)])
     h.observe([root('s1', true)])
     h.observe([root('s1', false)])
     h.at(T0 + 2 * FINISH_DEBOUNCE_MS + BURST_WINDOW_MS)
     expect(h.flush()).toEqual([
       expect.objectContaining({
         kind: 'finished',
-        channels: { notice: true, system: false, sound: true },
+        channels: { system: false, sound: false },
       }),
     ])
   })
@@ -300,7 +303,7 @@ describe('bursts and the rate limit', () => {
       expect.objectContaining({
         kind: 'finished',
         sessionIds: ['a', 'b', 'c'],
-        channels: { notice: false, system: true, sound: false },
+        channels: { system: true, sound: false },
       }),
     ])
   })
@@ -315,7 +318,7 @@ describe('bursts and the rate limit', () => {
       expect.objectContaining({
         kind: 'finished',
         sessionIds: ['long', 'short'],
-        channels: { notice: false, system: true, sound: true },
+        channels: { system: true, sound: true },
       }),
     ])
   })
@@ -353,6 +356,16 @@ describe('bursts and the rate limit', () => {
     expect(
       events.map((event) => (event as { channels: { sound: boolean } }).channels.sound),
     ).toEqual([true, false])
+  })
+
+  it('shares the sound rate limit with a failed-post claim', () => {
+    const h = harness({ focused: true, visibleSessionId: 'other' })
+    const events = h.observe([root('s1', true, { pendingInteraction: { key: 'a' } })])
+    expect((events[0] as { channels: { sound: boolean } }).channels.sound).toBe(true)
+    expect(h.engine.claimSound(true)).toBe(false)
+    h.at(T0 + 5000)
+    expect(h.engine.claimSound(false)).toBe(false)
+    expect(h.engine.claimSound(true)).toBe(true)
   })
 })
 
