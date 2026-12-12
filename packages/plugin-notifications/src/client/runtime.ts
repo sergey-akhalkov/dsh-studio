@@ -260,12 +260,17 @@ export function createRuntime(ctx: ClientContextLike, options: RuntimeOptions): 
   }
 
   const open = (sessionId: string): void => {
-    engine.markViewed(sessionId)
-    try {
-      // Resolved at activation so a Workspace loaded after this bundle still works.
-      service<WorkspaceFace>(ctx, 'uiWorkspace')?.openSession?.(sessionId)
-    } catch {
-      // The session may have gone away; the trace was still cleared.
+    // Only an opening service that accepted the session clears the finished
+    // signal; a missing or failing one leaves it for the next observation.
+    const workspace = service<WorkspaceFace>(ctx, 'uiWorkspace')
+    const openSession = workspace?.openSession
+    if (openSession !== undefined) {
+      try {
+        openSession.call(workspace, sessionId)
+        engine.markViewed(sessionId)
+      } catch {
+        // The session may have gone away; the trace keeps its signal.
+      }
     }
     try {
       win?.focus?.()
@@ -350,11 +355,13 @@ export function createRuntime(ctx: ClientContextLike, options: RuntimeOptions): 
     if (stopped) return
     const observations = rows()
     if (observations === undefined) return
+    // Read the live permission before the delivery facts: it can change outside
+    // the page (site settings) between runs.
+    permission.refresh()
     const facts = factsOf()
     for (const event of engine.observe(observations, facts)) deliver(event, facts)
     for (const event of engine.flush(facts)) deliver(event, facts)
     title.update(engine.trace().count)
-    permission.refresh()
     schedule()
   }
 
