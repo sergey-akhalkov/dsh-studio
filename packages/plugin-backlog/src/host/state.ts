@@ -484,6 +484,25 @@ export interface BatchRecord {
   readonly updatedAt: string
 }
 
+/** The scheduled tasks one main checkout owns, keyed by registry job id. */
+export interface TaskBinding {
+  readonly checkout: string
+  readonly jobs: Readonly<Record<string, string>>
+}
+
+/** The persisted task binding of the main checkout that ran bootstrap or sync. */
+export function taskBindingFile(root: string): string {
+  return join(stateDirectory(root), 'tasks.json')
+}
+
+export function readTaskBinding(root: string): Promise<TaskBinding | undefined> {
+  return readJsonFile<TaskBinding>(taskBindingFile(root))
+}
+
+export async function writeTaskBinding(root: string, binding: TaskBinding): Promise<void> {
+  await writeJsonFile(taskBindingFile(root), binding)
+}
+
 /** Store one batch journal entry. */
 export async function writeBatch(root: string, record: BatchRecord): Promise<void> {
   await writeJsonFile(recordFile(root, 'batches', record.id), record)

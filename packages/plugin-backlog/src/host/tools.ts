@@ -236,6 +236,7 @@ export function buildAdminTool(seams: HostSeams): ToolDefinition {
       const plan = await applyBacklogTasks({
         config,
         checkoutPath: checkout,
+        stateRoot: mainRoot,
         schedule,
         ...(typeof actorSessionId === 'string' ? { actorSessionId } : {}),
         ...(exec.signal === undefined ? {} : { signal: exec.signal }),
