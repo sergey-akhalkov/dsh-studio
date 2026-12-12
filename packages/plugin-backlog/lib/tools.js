@@ -1,6 +1,6 @@
 import { existsSync } from 'node:fs';
 import { provisionAutomationCheckout, validateAutomationCheckout } from './checkout.js';
-import { activeClaim, createClaim, releaseClaim } from './claim.js';
+import { activeClaim, createClaim, holdsOpenClaim, releaseClaim } from './claim.js';
 import { copyRegistryToCheckout } from './config.js';
 import { appTokenEnv, mintInstallationToken, readPrivateKey, } from './github.js';
 import { runPreflight } from './preflight.js';
@@ -191,7 +191,7 @@ export function buildAdminTool(seams) {
 export function buildClaimTool(seams) {
     return {
         name: 'backlog_claim',
-        description: 'Create, release, or read one implementation claim through the GitHub Create Reference API. The full ref refs/heads/automation/claim/<change> fails when it exists; the run id and lease are recorded before the create, the 201 response is read back, and release deletes the ref. A live claim is never replaced.',
+        description: "Create, release, or read one implementation claim through the GitHub Create Reference API. The full ref refs/heads/automation/claim/<change> fails when it exists; the run id and lease are recorded before the create, the 201 response is read back, and release deletes the ref. The implementation lease ends with the run's last active or unresolved claim. A live claim is never replaced.",
         parameters: {
             action: {
                 type: 'string',
@@ -298,10 +298,12 @@ export function buildClaimTool(seams) {
                 };
             }
             finally {
-                // A create keeps the lease for the rest of the run (its claim and lease
-                // expire together); a release ends the run's claim and its lease.
-                if (action === 'release')
+                // The lease covers the run's claims, not one call: a create that left
+                // no claim must not block the next run, while a kept record (a failed
+                // release or an unknown create outcome) keeps the lease.
+                if (!(await holdsOpenClaim(root, runId, seams.now()))) {
                     await releaseLease(root, 'implementation', runId);
+                }
             }
         },
     };
@@ -378,11 +380,18 @@ export function buildLockTool(seams) {
                 ...(exec.signal === undefined ? {} : { signal: exec.signal }),
             });
             if (result.acquired) {
+                // A cancellation that lands between the lock write and this return must
+                // release the lock before any heartbeat renews it for an abandoned run.
+                const signal = exec.signal;
+                if (signal?.aborted) {
+                    await releaseCheckoutLock(root, runId);
+                    signal.throwIfAborted();
+                }
                 // Extend the lock on the tool's own path, where the protected operation
                 // outlives this call; withCheckoutLock's heartbeat covers the other path.
                 const key = keyOf(root, runId);
                 held.get(key)?.();
-                held.set(key, holdCheckoutLock(root, runId, ttlMs, seams.now));
+                held.set(key, holdCheckoutLock(root, runId, ttlMs, seams.now, signal));
             }
             return { action, ...result };
         },
