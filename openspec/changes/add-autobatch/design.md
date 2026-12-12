@@ -88,12 +88,13 @@ bare interval (rejected: a quiet repository would release forever).
 Cross-machine ownership uses a claim ref created with the GitHub refs API
 (`POST /repos/{owner}/{repo}/git/refs`), which returns 422 when the ref exists: an atomic
 compare-and-set across machines. A plain push of the same object exits successfully, so it cannot
-arbitrate. The claim lives until its pull request merges or closes and is deleted on failure; an
-abandoned claim is reclaimed only after its board lease expired and no open automation PR covers the
-change. The manual remedy is `git push origin :refs/heads/automation/claim/<change>`. The board is
-machine-local; the ref is the cross-machine truth. Alternatives: a committed board (rejected:
-machine data in the repository), the coordinator lease table (rejected: one Host only), a non-forced
-push (rejected: not atomic for an identical object).
+arbitrate. The claim lives until its pull request merges or closes and is deleted on failure. The
+claim commit carries its deadline, so any machine can decide; an abandoned claim is reclaimed only
+after that deadline passed and no open automation PR covers the change. The manual remedy is
+`git push origin :refs/heads/automation/claim/<change>`. The board is machine-local; the ref is the
+cross-machine truth. Alternatives: a committed board (rejected: machine data in the repository), the
+coordinator lease table (rejected: one Host only), a non-forced push (rejected: not atomic for an
+identical object).
 
 ### D7. The setup ships the row disabled and creates no schedule
 
@@ -118,20 +119,23 @@ A script committed in this repository would not exist in other projects, which t
 The bundle ships the Host tool, the skill, and the command, so any checkout that installs the setup
 gets the protocol; the repository configuration only names commands and limits.
 
-### D10. Authority and evidence come from the engine's tool, never from a re-implemented check
+### D10. The engine's gates decide authorization; the plan does not re-read receipts
 
 Authenticated receipts and the integration-review state are not exposed by the public Host services,
-and re-implementing the HMAC boundary in the plugin would duplicate a security boundary. The tick
-session reads intake, adoption, and integration state through the `workflows` tool and the committed
-records, and the plugin parses only files it is handed; it never decides review authority.
+and re-implementing the HMAC boundary in the plugin would duplicate a security boundary. Selection
+therefore does not require a receipt: the pre-execute archive gate is the authority, and a change
+that cannot archive parks at the gate with adoption named. The tick session starts reviews through
+the `workflows` tool and waits for the run to settle, and it reads committed task-review records from
+the change directory; the plugin parses only files it is handed and decides no authorization.
 Alternative: add a read service to `workflows` (deferred: it changes another plugin and its gate
 model, out of this change's scope).
 
-### D11. Clean checkout or a dedicated worktree
+### D11. The tick runs in the owner's clean checkout; worktrees carry lane work only
 
-The repository allows concurrent sessions, and a tick that switches branches or commits in the
-owner's checkout would stage another session's files. The tick therefore refuses a dirty checkout and
-runs in its own clean worktree when the checkout is busy, naming that remedy.
+The engine's receipts and whole-spec records are bound to the workspace path, and `.dsh/` is
+git-ignored, so a linked worktree is a different workspace with no evidence. The tick therefore runs
+in the owner's clean checkout, refuses a dirty one with a named remedy, and uses worktrees only as
+lane working directories; a busy checkout is the owner's decision, not something the tick overrides.
 
 ## Risks / Trade-offs
 
@@ -149,10 +153,14 @@ runs in its own clean worktree when the checkout is busy, naming that remedy.
 - [A same-object claim push is not a lock] → the GitHub refs API returns 422 on an existing ref.
 - [A released claim could re-select a change with an open PR] → selection requires no open automation
   PR, and the claim lives until merge or close.
-- [A dirty checkout would stage another session's files] → the clean-checkout precondition and the
-  dedicated worktree.
-- [Pre-existing changes need an adoption answer] → the tick selects only intake-created changes; a
-  pre-existing change waits for one owner adoption.
+- [A dirty checkout would stage another session's files] → the tick runs only in a clean checkout and
+  uses worktrees for lane work only.
+- [A foreign comment could direct a branch update] → remarks are accepted only from the repository
+  owner; every other account is ignored.
+- [The dispatcher's own comments are new ids] → it records its own posted ids in the watermark, so
+  none is read as a remark or an approval.
+- [A change without intake evidence can never archive] → the archive gate names adoption and the
+  change parks instead of merging; the owner decides whether to adopt it.
 - [Escalation has no push channel] → the monitor posts the report to the pull request and the tick
   session; a real push channel is an owner setting, not an assumption.
 

@@ -51,9 +51,10 @@ obligation the engine does not enforce.
 **D2 — Read the record and judge it at the gate's digest, not through the gate's PASS evidence.** The
 summary reads `.dsh/workflows/records/integration-review/<change>/integration.json`, validates its
 rule, change, phase, and scope as `readSpecState` validates the whole-spec record, and marks it
-current when the record's `digest` (and its `scopeDigest` when the record carries one) equals the
-current scoped worktree digest the archive gate binds: `currentSpecDigest` plus the change's owned
-paths through `scopedCurrentWorktreeDigest`. Alternative: force the record evidence to verdict `PASS`
+current with the archive gate's own two branches: when the record carries a string `scopeDigest`, it
+is current when that value equals `scopedCurrentWorktreeDigest(workspace, change, currentSpecDigest,
+runGit)`; otherwise it is current when `record.digest` equals `reviewDigest({ scope: 'whole',
+specDigest: currentSpecDigest, tree: reviewInputTree(workspace, changeDir, runGit) })`. Alternative: force the record evidence to verdict `PASS`
 and reuse `verifyEvidence` as the archive gate does — rejected because `verifyEvidence` checks the
 verdict before the digest, so a `FINDINGS` or `ERROR` record never reaches currentness and the unit
 would misread a current finding as outdated. Alternative: compare the change-artifact digest, which

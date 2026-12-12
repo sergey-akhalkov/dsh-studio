@@ -11,20 +11,14 @@ implements and monitors, and the owner keeps the approval and the release merge.
 ### Requirement: Eligible change selection
 
 The dispatcher SHALL select a change only when its plan artifacts are complete, its tasks include
-unchecked work, strict validation passes, it holds an authenticated intake or adoption receipt, no
-open automation pull request covers it, and no live claim or lease covers it. It SHALL report the
-reason for every skipped change.
+unchecked work, strict validation passes, no open automation pull request covers it, and no live
+claim or lease covers it. It SHALL report the reason for every skipped change.
 
 #### Scenario: A complete plan becomes a candidate
 
 - **WHEN** a change has its proposal, design, delta spec, and tasks, has unchecked tasks, passes
-  `openspec validate --strict`, holds an intake receipt, and has no claim or open pull request
+  `openspec validate --strict`, and has no claim or open pull request
 - **THEN** the change becomes a batch candidate
-
-#### Scenario: A complete plan without intake evidence is skipped
-
-- **WHEN** a complete plan holds no authenticated intake or adoption receipt
-- **THEN** the dispatcher skips it and names adoption as the remedy
 
 #### Scenario: An open pull request blocks selection
 
@@ -78,8 +72,9 @@ archived.
 ### Requirement: Owner approval command
 
 The dispatcher SHALL treat a comment line that is exactly `/approve`, authored by the repository
-owner, as the approval command. It SHALL treat every other new comment as a remark, and SHALL NOT
-process a comment twice.
+owner, as the approval command. It SHALL treat every other new comment from the owner as a remark,
+SHALL ignore comments from other accounts, and SHALL never process its own comments or a comment
+twice.
 
 #### Scenario: The owner approves
 
@@ -90,6 +85,16 @@ process a comment twice.
 
 - **WHEN** the owner comments anything that is not an exact `/approve` line
 - **THEN** the comment is treated as a remark and the branch is updated
+
+#### Scenario: A foreign remark is ignored
+
+- **WHEN** an account other than the repository owner comments outside the command
+- **THEN** the dispatcher ignores the comment
+
+#### Scenario: The dispatcher's own comment is ignored
+
+- **WHEN** the dispatcher reads a comment id it posted itself
+- **THEN** it treats it as neither a remark nor an approval
 
 #### Scenario: A replayed comment is ignored
 
@@ -106,7 +111,8 @@ process a comment twice.
 Through the tick session the dispatcher SHALL run `openspec archive` as a shell command so the
 pre-execute archive gate applies, and SHALL start the integration review on the final branch state
 and require its `PASS` first. It SHALL push the archive as one commit, wait for that commit's pull
-request checks, and merge only when every check passes.
+request checks, and merge only when every check passes. After an owner adoption, a fresh `/approve`
+comment SHALL re-enter the approval path.
 
 #### Scenario: The archive lands as one commit
 
@@ -116,7 +122,12 @@ request checks, and merge only when every check passes.
 #### Scenario: A refused gate blocks the archive
 
 - **WHEN** the pre-execute archive gate refuses
-- **THEN** no commit is pushed and the refusal reason is reported
+- **THEN** no commit is pushed, the refusal reason is reported, and a missing receipt names adoption
+
+#### Scenario: An adopted change resumes on a fresh command
+
+- **WHEN** the owner adopts a parked change and comments `/approve` again
+- **THEN** the approval path starts again for that change
 
 #### Scenario: A remark re-runs the integration review
 
@@ -225,18 +236,19 @@ GitHub with `gh`.
 
 ### Requirement: Clean checkout precondition
 
-The dispatcher SHALL start work only in a clean checkout or a dedicated worktree and SHALL stop with
-a named remedy when the checkout holds uncommitted changes or another session's files.
+The dispatcher SHALL run the tick in a clean checkout of the workspace that holds the engine's
+records and SHALL stop with a named remedy when that checkout holds uncommitted changes or another
+session's files.
 
 #### Scenario: A dirty checkout stops the tick
 
 - **WHEN** the checkout holds uncommitted changes
-- **THEN** the tick stops before any branch switch and names the dedicated-worktree remedy
+- **THEN** the tick stops before any branch switch and names the remedy
 
-#### Scenario: A dedicated worktree proceeds
+#### Scenario: Lane worktrees stay lane-scoped
 
-- **WHEN** the tick runs in its own clean worktree
-- **THEN** it selects and implements changes without touching the owner's checkout
+- **WHEN** the tick dispatches lane workers
+- **THEN** each worker gets its own worktree and the tick itself runs in the owner's checkout
 
 ### Requirement: No scheduled work at install
 
@@ -256,8 +268,8 @@ command SHALL print one Harness task whose prompt names the checkout for the own
 ### Requirement: Claim release and reclaim
 
 The dispatcher SHALL keep a claim until its pull request merges or closes and SHALL release it on
-failure. It SHALL reclaim a claim whose board lease expired only when no open automation pull request
-covers the change.
+failure. The claim SHALL record its deadline so any machine can decide, and it SHALL be reclaimed
+only after that deadline passed and no open automation pull request covers the change.
 
 #### Scenario: A merged pull request releases the claim
 
@@ -271,10 +283,10 @@ covers the change.
 
 #### Scenario: An abandoned claim is reclaimed
 
-- **WHEN** a claim's board lease expired and no open automation pull request covers the change
+- **WHEN** a claim's recorded deadline passed and no open automation pull request covers the change
 - **THEN** the dispatcher reclaims the claim and selects the change again
 
 #### Scenario: An open pull request blocks reclaim
 
-- **WHEN** a claim's lease expired but an open automation pull request covers the change
+- **WHEN** a claim's deadline passed but an open automation pull request covers the change
 - **THEN** the claim is not reclaimed

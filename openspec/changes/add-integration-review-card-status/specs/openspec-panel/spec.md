@@ -9,8 +9,9 @@ short neutral labels. The label MUST NOT carry colour; the colour MUST live in t
 colour MUST name one disposition: the success token for a passed or complete state, the warning
 token for a state that waits on the reader, the error token for a failed state, and the neutral token
 for a running or waiting state. The state MUST be derived from the workflows review records and the
-digest each record binds: the current change-artifact digest for a whole-spec record and the current
-scoped worktree digest for an integration record. A missing local record MUST read as not run, never
+digest each record binds: the current change-artifact digest for a whole-spec record and, for an
+integration record, the scoped worktree digest when the record carries one, otherwise the whole
+reviewed-input tree digest. A missing local record MUST read as not run, never
 as a failed review.
 
 The whole-spec record SHALL read as `AI spec review passed`, `AI spec review not run`,
