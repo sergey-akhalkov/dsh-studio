@@ -41,21 +41,25 @@ import {
   interruptEndedRun,
   listAuthenticatedRuns,
   listAuthenticatedRunsReporting,
+  listingRevision,
   listRuns,
   liveSlotCount,
   openRunCount,
   pruneRuns,
   readAuthenticatedRun,
+  readVerifiedSnapshot,
   requestStep,
   reviewContextWithinBound,
   runLimitExceeded,
   runPath,
   runStoreRevision,
   runsDirectory,
+  runsDirectoryProbe,
   sessionRunsFor,
   setRunStatus,
   settleStep,
   storedRuns,
+  verifiedSnapshotPath,
   type WorkflowRun,
   writeRun,
   writeRunSync,
@@ -821,3 +825,118 @@ it.runIf(process.platform === 'win32')(
     expect(runStoreRevision(flipped)).toBe(before + 1)
   },
 )
+
+describe('verified history reuse by store revision', () => {
+  it('reuses another process’s verified listing at the same revision instead of re-reading the files', async () => {
+    const workspace = await tempWorkspace()
+    const first = await writeAndComplete(workspace, 'one', 1_000, 'run-aaa-00000001')
+    const second = await writeAndComplete(workspace, 'two', 2_000, 'run-aaa-00000002')
+    const fullVerifications: number[] = []
+    const verify = (): ReturnType<typeof listAuthenticatedRunsReporting> =>
+      listAuthenticatedRunsReporting(workspace, auth(), {
+        onFullVerification: () => fullVerifications.push(1),
+      })
+    const verified = await verify()
+    expect(verified.complete).toBe(true)
+    expect(verified.runs.map((run) => run.id).sort()).toEqual([first.id, second.id].sort())
+    expect(fullVerifications).toHaveLength(1)
+    const snapshot = JSON.parse(await readFile(verifiedSnapshotPath(workspace), 'utf8')) as Record<
+      string,
+      unknown
+    >
+    expect(snapshot.authority).toBe(auth().authority())
+    expect(typeof snapshot.signature).toBe('string')
+    expect(snapshot.revision).toBe(listingRevision(await storedRuns(workspace)))
+    // A second process at the same revision obtains the same result. The run
+    // files are not read again or re-verified: the only remaining copy of the
+    // state is the host-signed snapshot (removing a file would change the
+    // revision and force a full verification).
+    const reused = await verify()
+    expect(fullVerifications).toHaveLength(1)
+    expect(reused.runs).toEqual(verified.runs)
+    expect(reused.complete).toBe(true)
+  })
+
+  it('verifies again after tampering instead of trusting altered evidence', async () => {
+    const workspace = await tempWorkspace()
+    const first = await writeAndComplete(workspace, 'one', 1_000, 'run-aaa-00000001')
+    await writeAndComplete(workspace, 'two', 2_000, 'run-aaa-00000002')
+    const fullVerifications: number[] = []
+    const verify = (): ReturnType<typeof listAuthenticatedRunsReporting> =>
+      listAuthenticatedRunsReporting(workspace, auth(), {
+        onFullVerification: () => fullVerifications.push(1),
+      })
+    await verify()
+    expect(fullVerifications).toHaveLength(1)
+    // An altered run file changes the listing, so its revision no longer matches
+    // the verified snapshot: the history is read again and the unsigned edit is
+    // refused rather than carried over.
+    const target = runPath(workspace, first.id)
+    const raw = await readFile(target, 'utf8')
+    await writeFile(target, raw.replace('"status": "completed"', '"status": "running"'), 'utf8')
+    await utimes(target, new Date(), new Date())
+    const after = await verify()
+    expect(fullVerifications).toHaveLength(2)
+    expect(after.runs.map((run) => run.id)).not.toContain(first.id)
+  })
+
+  it('rejects evidence another process added, replaced, or deleted since verification', async () => {
+    const workspace = await tempWorkspace()
+    const first = await writeAndComplete(workspace, 'one', 1_000, 'run-aaa-00000001')
+    const second = await writeAndComplete(workspace, 'two', 2_000, 'run-aaa-00000002')
+    await listAuthenticatedRunsReporting(workspace, auth())
+    // A new file the host never signed cannot ride on the verified revision.
+    await writeFile(
+      runPath(workspace, 'run-aaa-00000003'),
+      JSON.stringify({ ...first, id: 'run-aaa-00000003', status: 'completed' }),
+      'utf8',
+    )
+    const added = await listAuthenticatedRunsReporting(workspace, auth())
+    expect(added.runs.map((run) => run.id)).not.toContain('run-aaa-00000003')
+    expect(added.runs).toHaveLength(2)
+    // A deletion removes the run from the current revision.
+    await unlink(runPath(workspace, first.id))
+    const deleted = await listAuthenticatedRunsReporting(workspace, auth())
+    expect(deleted.runs.map((run) => run.id)).toEqual([second.id])
+    // An in-place replacement carries the new signed state and nothing else.
+    const replaced = await writeAndComplete(workspace, 'two', 2_000, second.id)
+    const after = await listAuthenticatedRunsReporting(workspace, auth())
+    expect(after.runs.map((run) => run.id)).toEqual([replaced.id])
+  })
+
+  it('ignores a forged snapshot and a snapshot from another signing authority', async () => {
+    const workspace = await tempWorkspace()
+    const run = await writeAndComplete(workspace, 'one', 1_000, 'run-aaa-00000001')
+    await listAuthenticatedRunsReporting(workspace, auth())
+    const path = verifiedSnapshotPath(workspace)
+    const record = JSON.parse(await readFile(path, 'utf8')) as Record<string, unknown>
+    const rows = record.runs as Array<Record<string, unknown>>
+    // An edited snapshot fails its signature: the files are verified again.
+    await writeFile(
+      path,
+      JSON.stringify({
+        ...record,
+        runs: [{ ...(rows[0] as Record<string, unknown>), status: 'running' }],
+      }),
+      'utf8',
+    )
+    const afterForge = await listAuthenticatedRunsReporting(workspace, auth())
+    expect(afterForge.runs.find((entry) => entry.id === run.id)?.status).toBe('completed')
+    // Another signing authority can prove neither the snapshot nor the runs.
+    const other = HostAuth.fromKey('another-host-key-0123456789')
+    const revision = listingRevision(await storedRuns(workspace))
+    expect(await readVerifiedSnapshot(workspace, other, revision)).toBeUndefined()
+    expect((await listAuthenticatedRunsReporting(workspace, other)).runs).toEqual([])
+  })
+
+  it('exposes the run store directory as a cheap cross-process change probe', async () => {
+    const workspace = await tempWorkspace()
+    expect(await runsDirectoryProbe(workspace)).toBe('absent')
+    await writeAndComplete(workspace, 'one', 1_000, 'run-aaa-00000001')
+    const firstWrite = await runsDirectoryProbe(workspace)
+    expect(firstWrite).not.toBe('absent')
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    await writeAndComplete(workspace, 'two', 2_000, 'run-aaa-00000002')
+    expect(await runsDirectoryProbe(workspace)).not.toBe(firstWrite)
+  })
+})
