@@ -13,6 +13,12 @@ import {
   mintInstallationToken,
   readPrivateKey,
 } from './github.js'
+import {
+  type AutomationReceiptApi,
+  buildImplementationTool,
+  type ReviewStatusApi,
+} from './implementation.js'
+import { buildMonitorTool } from './monitor.js'
 import { buildPublishTool } from './publisher.js'
 import type { ScheduleApi } from './schedule.js'
 import {
@@ -35,9 +41,6 @@ export const name = '@dsh-studio/plugin-backlog'
 /** Services the registrations depend on. */
 export const inject = ['credentials', 'skills', 'tools']
 
-/** Skill name advertised in the catalog and loaded on demand. */
-const SKILL_NAME = 'backlog'
-
 /** Skill provider name unique inside the global skill layer. */
 const PROVIDER_NAME = 'dsh-studio-backlog'
 
@@ -47,12 +50,36 @@ const PROVIDER_NAME = 'dsh-studio-backlog'
  */
 const BUNDLED_SKILL_RANK = 600
 
-/** Catalog text; a test keeps it identical to the asset's frontmatter. */
-const SKILL_DESCRIPTION =
-  'Backlog automation: run the configured nightly jobs through one machine-local registry and the GitHub App identity. Use for the backlog bootstrap, sync, preflight, dedicated checkout, claims, checkout lock, owner board, and issue publication; the jobs themselves are separate skills.'
+/** One shipped skill: its asset directory and the catalog text of its frontmatter. */
+interface SkillAsset {
+  readonly name: string
+  readonly description: string
+  readonly directory: string
+}
 
-const assetsDirectory = fileURLToPath(new URL('../assets/backlog', import.meta.url))
-const skillFile = join(assetsDirectory, 'SKILL.md')
+/** Catalog text; a test keeps each one identical to its asset's frontmatter. */
+const SKILLS: readonly SkillAsset[] = [
+  {
+    name: 'backlog',
+    directory: 'backlog',
+    description:
+      'Backlog automation: run the configured nightly jobs through one machine-local registry and the GitHub App identity. Use for the backlog bootstrap, sync, preflight, dedicated checkout, claims, checkout lock, owner board, and issue publication; the jobs themselves are separate skills.',
+  },
+  {
+    name: 'backlog-implementation',
+    directory: 'backlog-implementation',
+    description:
+      'Backlog implementation job: select the merged changes whose receipt matches the current whole-spec PASS, compose the capped batch, run one tagged worker and one worktree per lane, start the task reviews explicitly, open one app-authored implementation pull request per change, run the owner H1 approval, the shell archive and the H2 approval, merge on green, and open the batched release pull request. Use for the implementation, archive, unarchive, and release boundaries; it writes no review verdict and never force-pushes.',
+  },
+  {
+    name: 'backlog-monitor',
+    directory: 'backlog-monitor',
+    description:
+      'Backlog monitor job: process every open automation pull request. Use for the presentation head, the owner APPROVED review filter, the host-signing receipt, the proposal merge, the implementation H1/H2 approvals, the archive and unarchive path, the remark update, the conflict base merge, the check wait, and the one escalation per stall or repeated failure.',
+  },
+]
+
+const skillsRoot = fileURLToPath(new URL('../assets', import.meta.url))
 
 const invocation = { modelInvocable: true, userInvocable: true }
 
@@ -66,27 +93,35 @@ function skillAdapterNote(): string {
   ].join('\n')
 }
 
-/** Build the provider that lists one candidate and reads its body on demand. */
+/** Build the provider that lists every shipped skill and reads each body on demand. */
 function createSkillProvider(note: string): SkillProvider {
-  const candidate: SkillCandidate = {
-    name: SKILL_NAME,
-    description: SKILL_DESCRIPTION,
-    invocation,
-    provider: PROVIDER_NAME,
-    source: 'bundled',
-    resourceBase: { kind: 'directory', path: assetsDirectory.replaceAll('\\', '/') },
-    rank: BUNDLED_SKILL_RANK,
-    locator: skillFile,
-  }
+  const candidates = SKILLS.map((skill): SkillCandidate => {
+    const directory = join(skillsRoot, skill.directory)
+    return {
+      name: skill.name,
+      description: skill.description,
+      invocation,
+      provider: PROVIDER_NAME,
+      source: 'bundled',
+      resourceBase: { kind: 'directory', path: directory.replaceAll('\\', '/') },
+      rank: BUNDLED_SKILL_RANK,
+      locator: join(directory, 'SKILL.md'),
+    }
+  })
   return {
     name: PROVIDER_NAME,
-    list: () => Promise.resolve([candidate]),
+    list: () => Promise.resolve(candidates),
     async get(loaded, options) {
-      if (loaded.name !== SKILL_NAME) return undefined
-      const body = await readFile(skillFile, { encoding: 'utf8', signal: options.signal })
+      const index = candidates.findIndex((candidate) => candidate.name === loaded.name)
+      const candidate = candidates[index]
+      const skill = SKILLS[index]
+      if (candidate === undefined || skill === undefined || typeof candidate.locator !== 'string') {
+        return undefined
+      }
+      const body = await readFile(candidate.locator, { encoding: 'utf8', signal: options.signal })
       return {
-        name: SKILL_NAME,
-        description: SKILL_DESCRIPTION,
+        name: skill.name,
+        description: skill.description,
         invocation,
         provider: PROVIDER_NAME,
         source: 'bundled',
@@ -104,7 +139,7 @@ function workspaceOf(exec: ToolRunContext): string {
   return typeof cwd === 'string' && cwd.trim() !== '' ? cwd : process.cwd()
 }
 
-/** Register the on-demand skill and the shared Host tools; no scan runs at registration. */
+/** Register the on-demand skills and the shared Host tools; no scan runs at registration. */
 export function apply(ctx: Context): void {
   ctx.skills.registerProvider(() => createSkillProvider(skillAdapterNote()))
 
@@ -138,6 +173,22 @@ export function apply(ctx: Context): void {
     ).token
   }
 
+  /** The workflows services are optional; the job stops with a remedy when absent. */
+  const reviews = (): ReviewStatusApi | undefined => {
+    try {
+      return ctx.get('workflowsReviewStatus') as ReviewStatusApi | undefined
+    } catch {
+      return undefined
+    }
+  }
+  const receipts = (): AutomationReceiptApi | undefined => {
+    try {
+      return ctx.get('workflowsAutomationReceipt') as AutomationReceiptApi | undefined
+    } catch {
+      return undefined
+    }
+  }
+
   const tools: ToolDefinition[] = [
     buildConfigTool(seams),
     buildAdminTool(seams),
@@ -150,6 +201,28 @@ export function apply(ctx: Context): void {
       readConfig,
     }),
     buildPublishTool({ resolveRoot: workspaceOf, gh: defaultCommandRunner, token }),
+    buildImplementationTool({
+      resolveRoot: workspaceOf,
+      gh: defaultCommandRunner,
+      git: defaultCommandRunner,
+      openspec: defaultCommandRunner,
+      token,
+      reviews,
+      receipts,
+      readConfig,
+      now: () => Date.now(),
+    }),
+    buildMonitorTool({
+      resolveRoot: workspaceOf,
+      gh: defaultCommandRunner,
+      git: defaultCommandRunner,
+      token,
+      api,
+      reviews,
+      receipts,
+      readConfig,
+      now: () => Date.now(),
+    }),
   ]
   for (const tool of tools) ctx.tools.register(tool)
 }

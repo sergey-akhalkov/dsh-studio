@@ -298,6 +298,11 @@ export function checkoutLockFile(root: string): string {
   return join(stateDirectory(root), 'checkout.lock')
 }
 
+/** The current checkout lock record, when one exists; a corrupt record reads as absent. */
+export function readCheckoutLock(root: string): Promise<LockRecord | undefined> {
+  return readEphemeral<LockRecord>(checkoutLockFile(root))
+}
+
 export interface LockRequest {
   readonly root: string
   readonly job: string
@@ -555,6 +560,44 @@ export function readApproval(
   pullRequest: number,
 ): Promise<ApprovalRecord | undefined> {
   return readJsonFile<ApprovalRecord>(recordFile(root, 'approvals', String(pullRequest)))
+}
+
+/** The archive commit a monitor recorded for an implementation pull request. */
+export interface ArchiveRecord {
+  readonly change: string
+  readonly pullRequest: number
+  /** The owner-approved pre-archive head the archive commit was made on. */
+  readonly h1: string
+  /** The archive commit the owner reviews before the merge. */
+  readonly h2: string
+  readonly archivedAt: string
+}
+
+/** The per-pull-request monitor record: processed reviews and one escalation. */
+export interface MonitorRecord {
+  /** Owner reviews already handled; a review is never processed twice. */
+  readonly processedReviews?: readonly number[]
+  /** When the one escalation was sent, so a stall or repeat failure escalates once. */
+  readonly escalatedAt?: string
+  /** Consecutive red or failed observations behind the repeated-failure escalation. */
+  readonly failures?: number
+  /** The archive commit state of an implementation pull request. */
+  readonly archive?: ArchiveRecord
+}
+
+export function readMonitorRecord(
+  root: string,
+  pullRequest: number,
+): Promise<MonitorRecord | undefined> {
+  return readJsonFile<MonitorRecord>(recordFile(root, 'monitor', String(pullRequest)))
+}
+
+export function writeMonitorRecord(
+  root: string,
+  pullRequest: number,
+  record: MonitorRecord,
+): Promise<void> {
+  return writeJsonFile(recordFile(root, 'monitor', String(pullRequest)), record)
 }
 
 export interface IdentityRecord {
