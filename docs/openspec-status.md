@@ -1481,3 +1481,25 @@ stays open, while 4.2/4.3 need the owner's native-Windows-toast check and 5.1/5.
 gate. Narrow evidence: 92 tests across the package's 8 files after a rebuild, `pnpm typecheck` clean,
 `gen:check` 889 files across 29 plugins, and Biome clean. The three task reviews started on the
 integrated tree; `docs/plugins.md` now documents three channels and the exact viewing rule.
+
+The `speed-up-openspec-panel` change (lanes `lane/speed-up-openspec-panel` merged at `53f932bb6`
+and its hardening lane `lane/openspec-p0` at `734292c95`) makes the OpenSpec panel load against the
+active changes instead of the whole archived history, and it landed through three review rounds that
+each found real defects. Reads are now shared per canonical workspace and version: a successful
+`readWorkspaceChangeRows` result and an in-flight read of the same version are reused between list
+and detail, a write bumps the version so a completion that finished before the write is never stored
+as current, and retention is bounded per workspace and by workspace count. Cold Changes paints from
+one `openspec list --json` plus active-row file facts; `totals=1&segment=` resolves the Specs and
+Archive counts independently with `…` until each arrives, an empty Changes paints before an archive
+`preview=1` read, and a fast `/change` answer carries only the selected artifact plus header facts
+while `part=deltas|tasks|bodies` follow. The client paints a confirmed page snapshot from memory,
+clears every segment and pending read when the session root changes or the Host refuses the session,
+keeps the last confirmed artifact through a failed background read with cause and Retry, and
+revalidates the active family when the picker opens. The two P0s are the reason the hardening lane
+exists: an archive POST used to join an earlier in-flight `list --all` and could archive at a stale
+2/2 while the current progress was 1/2, and the panel used to keep rendering a previous workspace's
+Archive row after a root switch or an access denial. Tasks 1.5, 2.8, 3.1, 3.6 and 3.7 stay open:
+`docs/plugins.md` is still the lead's single-writer file, and open-to-usable-rows p95 plus the
+two-session directory probe need a live GUI this session must not reload. Host-side p95 measured on
+a 5 active / 154 archived / 35 spec workspace: cold active paint 2593 ms, warm paint 0.8 ms, change
+header 10.8 ms, and task save to CLI-confirmed counts 1724 ms.
