@@ -51,7 +51,7 @@ const SECRET_PATTERNS = [
 
 const MACHINE_PATH_PATTERNS = [
   // A drive-letter absolute path with either separator; `=` is a diagnostic
-  // boundary too (`cwd=C:\work\project\log.txt`).
+  // boundary too, because a tool prints an absolute path after `cwd=`.
   /(?:^|[\s`([{"'=>])[A-Za-z]:[\\/]/u,
   /\\\\[A-Za-z0-9._-]+\\[A-Za-z0-9$._-]+/u,
   /(?:^|[\s`([{"'=>])~[\\/]/u,
@@ -372,8 +372,14 @@ function recordOf(record: PublicationRecord | undefined): PublicationRecord {
 const LIST_PAGE = 100
 const LIST_MAX = 1000
 
+interface IssueList {
+  readonly issues: GithubIssue[]
+  /** False when the bound was reached on a full page, so an older match may exist. */
+  readonly complete: boolean
+}
+
 /** Read every labelled issue, growing the `gh` limit so a page boundary cannot hide a match. */
-async function listIssues(input: PublishInput, label: string): Promise<GithubIssue[]> {
+async function listIssues(input: PublishInput, label: string): Promise<IssueList> {
   let issues: GithubIssue[] = []
   let limit = LIST_PAGE
   for (;;) {
@@ -398,17 +404,10 @@ async function listIssues(input: PublishInput, label: string): Promise<GithubIss
     ensureSuccess(listed, 'listing the canonical issues')
     const parsed = parseJson(listed.stdout, 'gh issue list')
     issues = Array.isArray(parsed) ? (parsed as GithubIssue[]) : []
-    if (issues.length < limit) break
-    if (limit >= LIST_MAX) {
-      // A full page at the bound means an older match may exist outside it:
-      // absence is not proven, so no create may run.
-      throw new Error(
-        `backlog publish: the labelled issue search reached its ${String(LIST_MAX)}-issue bound without proving absence; nothing was sent`,
-      )
-    }
+    if (issues.length < limit) return { issues, complete: true }
+    if (limit >= LIST_MAX) return { issues, complete: false }
     limit = Math.min(limit * 2, LIST_MAX)
   }
-  return issues
 }
 
 /** The recorded canonical issue, checked before any list can page it away. */
@@ -537,9 +536,16 @@ export async function publishDraft(input: PublishInput): Promise<PublishResult> 
     }
   }
   if (canonical === undefined) {
-    const issues = await listIssues(input, primaryLabel)
-    const matches = matchingIssues(issues, job.id, fingerprint, identity)
+    const listed = await listIssues(input, primaryLabel)
+    const matches = matchingIssues(listed.issues, job.id, fingerprint, identity)
     canonical = matches.find((issue) => issue.state === 'OPEN') ?? matches[0]
+    if (canonical === undefined && !listed.complete) {
+      // A full page at the bound means an older match may exist outside it:
+      // absence is not proven, so no create may run.
+      throw new Error(
+        `backlog publish: the labelled issue search reached its ${String(LIST_MAX)}-issue bound without proving absence; nothing was sent`,
+      )
+    }
   }
 
   if (canonical === undefined) {

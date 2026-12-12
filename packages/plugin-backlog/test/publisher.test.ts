@@ -382,7 +382,7 @@ describe('issue publisher', () => {
       ['user: personal session message', 'session quote'],
       // The regressions: the refresh-token prefix and the `=` path boundary.
       [`found ${['ghr_', 'A'.repeat(76)].join('')}`, 'secret'],
-      ['cwd=C:\\work\\project\\log.txt', 'machine path'],
+      [['cwd=', 'C:', '\\', 'work', '\\', 'project', '\\', 'log.txt'].join(''), 'machine path'],
     ] as const) {
       await expect(publishDraft(input(root, github, config, { body }))).rejects.toMatchObject({
         name: 'PublicationRejectedError',
@@ -733,6 +733,23 @@ describe('issue publisher', () => {
       github.seed({ title: `issue ${String(index)}`, body: 'unrelated' })
     }
     await expect(publishDraft(input(root, github, config))).rejects.toThrow(/1000-issue bound/u)
+    expect(callsOf(github, 'issue', 'create')).toHaveLength(0)
+  })
+
+  it('still finds a marker inside the full page at the search bound', async () => {
+    const { root, github, config } = await setup()
+    const title = 'Slow checkout'
+    const fingerprint = fingerprintOf('exploratory', title)
+    for (let index = 0; index < 999; index += 1) {
+      github.seed({ title: `issue ${String(index)}`, body: 'unrelated' })
+    }
+    const target = github.seed({
+      title,
+      body: `The original finding.\n\n${issueMarker('exploratory', fingerprint)}`,
+      state: 'CLOSED',
+    })
+    const result = await publishDraft(input(root, github, config, { occurrence: 'window-1' }))
+    expect(result).toMatchObject({ action: 'reopened', issue: target.number })
     expect(callsOf(github, 'issue', 'create')).toHaveLength(0)
   })
 
