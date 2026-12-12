@@ -9,7 +9,7 @@
       defaults, precedence, an unknown kind, a disabled monitor, and an invalid value.
 - [x] 1.3 Add the bundle dependency, the `disabled: true` row, and the skill registration to `packages/setup`,
       then verify `pnpm gen`, `pnpm gen:check`, and `pnpm validate:repo` pass.
-- [ ] 1.4 Implement the GitHub App token helper (app id, installation id, private key from a profile secret,
+- [x] 1.4 Implement the GitHub App token helper (app id, installation id, private key from a profile secret,
       per-run installation token) and make every automation write use the app's token; verify no private key
       or token is tracked and a review by the app cannot count as the owner's approval.
 - [ ] 1.5 Implement the git-ignored `.dsh/backlog/` state (lease, batch journal, presentation comment and

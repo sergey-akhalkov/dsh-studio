@@ -1,0 +1,34 @@
+/**
+ * The owner's standard GitHub review is the one approval. The app's own and
+ * foreign reviews never count, and a review of an earlier head is stale.
+ */
+/** The accepted owner review, or undefined when nothing qualifies. */
+export function ownerApprovalOf(input) {
+    if (input.ownerLogin === '' || input.appLogin === '' || input.ownerLogin === input.appLogin) {
+        return undefined;
+    }
+    const presentedAt = Date.parse(input.presentation.presentedAt);
+    if (Number.isNaN(presentedAt))
+        return undefined;
+    let accepted;
+    for (const review of input.reviews) {
+        if (review.state !== 'APPROVED')
+            continue;
+        if (review.user.login !== input.ownerLogin)
+            continue;
+        if (review.commit_id !== input.presentation.headSha)
+            continue;
+        if (input.processedReviewIds?.has(review.id) === true)
+            continue;
+        const submittedAt = Date.parse(review.submitted_at);
+        if (Number.isNaN(submittedAt) || submittedAt < presentedAt)
+            continue;
+        if (accepted === undefined || review.id > accepted.id)
+            accepted = review;
+    }
+    return accepted;
+}
+/** Whether a review or comment was authored by the automation app itself. */
+export function isAppAuthored(entry, appLogin) {
+    return entry?.user?.login === appLogin;
+}
