@@ -59,6 +59,10 @@ export function commandInvocation(
 /** The real runner: no shell, bounded time and output, errors reported as exit codes. */
 export const defaultCommandRunner: CommandRunner = {
   run(command, args, options = {}) {
+    // A `cmd.exe /c` shim carries one pre-quoted command line; Node must pass
+    // it verbatim or cmd receives the quotes as literal characters. Every other
+    // program keeps Node's normal argument quoting.
+    const windowsShim = process.platform === 'win32' && /(?:^|[\\/])cmd(?:\.exe)?$/iu.test(command)
     return new Promise((resolve) => {
       execFile(
         command,
@@ -67,6 +71,7 @@ export const defaultCommandRunner: CommandRunner = {
           ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
           ...(options.env === undefined ? {} : { env: options.env }),
           ...(options.signal === undefined ? {} : { signal: options.signal }),
+          ...(windowsShim ? { windowsVerbatimArguments: true } : {}),
           windowsHide: true,
           maxBuffer: MAX_OUTPUT_BYTES,
           timeout: TIMEOUT_MS,
