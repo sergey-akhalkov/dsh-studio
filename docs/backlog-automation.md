@@ -12,6 +12,13 @@ checkout and its lock, the issue publisher, the job skills, the proposal and imp
 pull-request protocols, the owner board, and the monitor. It writes no review verdict: the `workflows`
 engine decides reviews, and the automation starts and waits.
 
+> **Do not enable this row yet.** The automation flow still carries open defects in its publication
+> journal and its owner-approval binding, tracked in
+> [issue #55](https://github.com/sergey-akhalkov/dsh-studio/issues/55). Until that issue is closed,
+> enabling `dsh-studio-backlog` can act on a pull request the app did not author and can record a
+> publication it never confirmed. The row ships disabled for this reason, and the guidance below
+> describes the intended behaviour, not a certified one.
+
 ## Prerequisites
 
 - A GitHub App installed on the repository, with contents, issues, and pull-request write access plus
