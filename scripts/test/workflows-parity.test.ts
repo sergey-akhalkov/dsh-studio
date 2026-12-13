@@ -343,7 +343,7 @@ describe('retirement parity report', { timeout: 180_000 }, () => {
       const report = await buildParityReport(new Date('2026-11-08T00:00:00.000Z'), cases)
       expect(report.mismatches.join('\n'), detail).toContain(detail)
       // `node scripts/workflows-parity.ts --check` calls this same check.
-      const check = await checkParityReport(shippedParityReportPath(), cases)
+      const check = await checkParityReport(shippedParityReportPath(), cases, report)
       expect(check.ok, detail).toBe(false)
       expect(check.detail, detail).toContain(detail)
     }
@@ -619,7 +619,10 @@ describe('retirement parity report', { timeout: 180_000 }, () => {
     const file = join(directory, 'retire-legacy-gates.json')
     const written = await writeParityReport(file)
     expect(written.mismatches).toEqual([])
-    expect((await checkParityReport(file)).ok).toBe(true)
+    // One replay of the gate table is the whole cost of this case; the same
+    // built report is compared against every report variant below instead of
+    // rebuilding an identical table nine times.
+    expect((await checkParityReport(file, PARITY_CASES, written)).ok).toBe(true)
 
     const clean = await readFile(file, 'utf8')
     for (const template of [
@@ -635,7 +638,7 @@ describe('retirement parity report', { timeout: 180_000 }, () => {
       }
       parsed.templates[template] = `sha256-${'a'.repeat(64)}`
       await writeFile(file, JSON.stringify(parsed), 'utf8')
-      const stale = await checkParityReport(file)
+      const stale = await checkParityReport(file, PARITY_CASES, written)
       expect(stale.ok, template).toBe(false)
       expect(stale.detail, template).toContain(template)
       expect(stale.detail, template).toContain('stale')
@@ -644,20 +647,19 @@ describe('retirement parity report', { timeout: 180_000 }, () => {
 
     await rm(file)
     await rm(join(directory, 'empty'), { recursive: true, force: true })
-    const missing = await checkParityReport(file)
+    const missing = await checkParityReport(file, PARITY_CASES, written)
     expect(missing.ok).toBe(false)
     expect(missing.detail).toContain('missing')
 
-    const passing = await writeParityReport(join(directory, 'gates.json'))
     const gatesFile = join(directory, 'gates.json')
-    const gateValue = JSON.parse(await readFile(gatesFile, 'utf8')) as {
+    const gateValue = JSON.parse(clean) as {
       gates: Record<string, { status: string }>
     }
     gateValue.gates.verification = { status: 'fail' }
     await writeFile(gatesFile, JSON.stringify(gateValue), 'utf8')
-    const failedGate = await checkParityReport(gatesFile)
+    const failedGate = await checkParityReport(gatesFile, PARITY_CASES, written)
     expect(failedGate.ok).toBe(false)
-    expect(passing.gates.verification?.status).toBe('pass')
+    expect(written.gates.verification?.status).toBe('pass')
   })
 
   it('writes a bounded artifact without prompts, credentials, or machine paths', async () => {
