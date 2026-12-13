@@ -1834,7 +1834,13 @@ export function publishPlan(options: PublishOptions): PublishResult {
         )
       }
     }
-    if (resolve(options.planFile) !== resolve(savedPlan)) persistPlan(savedPlan, planText)
+    // A retry of a pending window keeps an existing saved plan: it is the
+    // recovery copy of the original attempt. Only a first attempt (or a fresh
+    // window) records its validated plan now.
+    const keptRecoveryPlan = progress.pending !== undefined && existsSync(savedPlan)
+    if (!keptRecoveryPlan && resolve(options.planFile) !== resolve(savedPlan)) {
+      persistPlan(savedPlan, planText)
+    }
 
     // Issues this pending window already created count against the cap even
     // when the create response was lost. Only the issue body can prove a create;
