@@ -1,6 +1,6 @@
 import { generateKeyPairSync } from 'node:crypto'
 import { existsSync } from 'node:fs'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -265,6 +265,98 @@ describe('backlog preflight', () => {
     if (result.ok) return
     expect(result.remedy).toContain('Create the missing label "exploratory testing"')
     expect(calls.map((call) => call.args.join(' '))).toContain('label list --limit 100 --json name')
+  })
+
+  it('stops an enabled dependency job on a missing label and writes nothing', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'backlog-preflight-'))
+    cleanups.push(async () => {
+      await rm(root, { recursive: true, force: true })
+    })
+    const { runner: gh } = fakeRunner(GH_COMMANDS)
+    const config = parseBacklogConfig(
+      JSON.stringify({
+        app: { appId: '12345', installationId: '67890' },
+        jobs: [{ id: 'dependency-update', enabled: true }],
+      }),
+      root,
+    )
+    const { api } = fakeApi()
+    const result = await runPreflight({ ...input().value, root, config, gh, api })
+    expect(result).toEqual({
+      ok: false,
+      remedy:
+        'Create the missing label "dependencies-updates" with `gh label create "dependencies-updates"`',
+    })
+    expect(await readdir(root)).toEqual([])
+  })
+
+  it('stops an enabled dependency job when the checkout has no readable inventory', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'backlog-preflight-'))
+    cleanups.push(async () => {
+      await rm(root, { recursive: true, force: true })
+    })
+    const { runner: gh } = fakeRunner({
+      ...GH_COMMANDS,
+      'gh label list --limit 100 --json name': {
+        stdout: JSON.stringify([
+          { name: 'approved for work' },
+          { name: 'automation' },
+          { name: 'dependencies-updates' },
+          { name: 'exploratory testing' },
+          { name: 'refactoring' },
+        ]),
+      },
+    })
+    const config = parseBacklogConfig(
+      JSON.stringify({
+        app: { appId: '12345', installationId: '67890' },
+        jobs: [{ id: 'dependency-update', enabled: true }],
+      }),
+      root,
+    )
+    const { api } = fakeApi()
+    const result = await runPreflight({ ...input().value, root, config, gh, api })
+    expect(result).toEqual({
+      ok: false,
+      remedy:
+        'Restore packages/plugin-dependencies/dependencies.yml in the automation checkout; the dependency inventory could not be read',
+    })
+    expect(await readdir(root)).toEqual([])
+  })
+
+  it('accepts an enabled dependency job with its label and a readable inventory', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'backlog-preflight-'))
+    cleanups.push(async () => {
+      await rm(root, { recursive: true, force: true })
+    })
+    await mkdir(join(root, 'packages', 'plugin-dependencies'), { recursive: true })
+    await writeFile(
+      join(root, 'packages', 'plugin-dependencies', 'dependencies.yml'),
+      'version: 1\nrows: []\n',
+      'utf8',
+    )
+    const { runner: gh } = fakeRunner({
+      ...GH_COMMANDS,
+      'gh label list --limit 100 --json name': {
+        stdout: JSON.stringify([
+          { name: 'approved for work' },
+          { name: 'automation' },
+          { name: 'dependencies-updates' },
+          { name: 'exploratory testing' },
+          { name: 'refactoring' },
+        ]),
+      },
+    })
+    const config = parseBacklogConfig(
+      JSON.stringify({
+        app: { appId: '12345', installationId: '67890' },
+        jobs: [{ id: 'dependency-update', enabled: true }],
+      }),
+      root,
+    )
+    const { api } = fakeApi()
+    const result = await runPreflight({ ...input().value, root, config, gh, api })
+    expect(result).toMatchObject({ ok: true, repository: 'owner/name' })
   })
 
   it('stops on a missing OpenSpec root', async () => {

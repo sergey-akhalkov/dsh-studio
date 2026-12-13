@@ -12,13 +12,13 @@
 
 ## 2. Registry, label, preflight, and schedule — `packages/plugin-backlog/src/host/`
 
-- [ ] 2.1 Add `dependency-update` to the accepted job kinds and the default job (`skill:
+- [x] 2.1 Add `dependency-update` to the accepted job kinds and the default job (`skill:
       backlog-dependency-update`, disabled, cap 1, `DTSTART:20260101T000000Z` + `RRULE:FREQ=DAILY`); verify
       the registry tests cover the new default, an override, and the unknown-kind message.
-- [ ] 2.2 Add the `labels.dependencies` key with the `dependencies-updates` default and the conditional
+- [x] 2.2 Add the `labels.dependencies` key with the `dependencies-updates` default and the conditional
       preflight check (label, inventory, app); verify a missing label stops with the exact remedy and writes
       nothing.
-- [ ] 2.3 Verify the bootstrap creates exactly one `Backlog: dependency-update` task when enabled and the
+- [x] 2.3 Verify the bootstrap creates exactly one `Backlog: dependency-update` task when enabled and the
       sync edits or removes it; extend the existing schedule tests and keep the other jobs unchanged.
 
 ## 3. Dependency Host tool and procedures — `packages/plugin-backlog/src/host/`

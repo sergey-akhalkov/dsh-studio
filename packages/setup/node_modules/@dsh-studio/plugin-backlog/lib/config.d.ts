@@ -5,8 +5,8 @@
  */
 /** Repository-relative path of the registry document. */
 export declare const CONFIG_RELATIVE_PATH: string;
-/** The four job kinds; a monitor is one registry entry of its own kind. */
-export declare const JOB_KINDS: readonly ["proposal", "discovery", "implementation", "monitor"];
+/** The five job kinds; a monitor is one registry entry of its own kind. */
+export declare const JOB_KINDS: readonly ["proposal", "discovery", "implementation", "dependency-update", "monitor"];
 export type JobKind = (typeof JOB_KINDS)[number];
 /** One configured job; the scheduler, publisher, and monitor share its rules. */
 export interface JobConfig {
@@ -27,6 +27,7 @@ export interface AppSettings {
 export interface LabelMap {
     readonly approval: string;
     readonly automation: string;
+    readonly dependencies: string;
     readonly exploratory: string;
     readonly refactoring: string;
     readonly priorityPrefix: string;

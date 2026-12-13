@@ -8,12 +8,19 @@ import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
  */
 /** Repository-relative path of the registry document. */
 export const CONFIG_RELATIVE_PATH = join('.dsh', 'backlog.json');
-/** The four job kinds; a monitor is one registry entry of its own kind. */
-export const JOB_KINDS = ['proposal', 'discovery', 'implementation', 'monitor'];
+/** The five job kinds; a monitor is one registry entry of its own kind. */
+export const JOB_KINDS = [
+    'proposal',
+    'discovery',
+    'implementation',
+    'dependency-update',
+    'monitor',
+];
 /** Default labels; a file may override any of them. */
 export const DEFAULT_LABELS = {
     approval: 'approved for work',
     automation: 'automation',
+    dependencies: 'dependencies-updates',
     exploratory: 'exploratory testing',
     refactoring: 'refactoring',
     priorityPrefix: 'priority:',
@@ -76,6 +83,14 @@ export const DEFAULT_JOBS = [
         rrule: 'DTSTART:20260101T000000Z\nRRULE:FREQ=MINUTELY;INTERVAL=30',
         cap: 1,
     },
+    {
+        id: 'dependency-update',
+        kind: 'dependency-update',
+        skill: 'backlog-dependency-update',
+        enabled: false,
+        rrule: 'DTSTART:20260101T000000Z\nRRULE:FREQ=DAILY',
+        cap: 1,
+    },
 ];
 const JOB_ID = /^[a-z][a-z0-9-]{0,63}$/u;
 const REPOSITORY = /^[^/\s]+\/[^/\s]+$/u;
@@ -87,6 +102,7 @@ const APP_KEYS = new Set(['appId', 'installationId', 'privateKeySecret']);
 const LABEL_KEYS = new Set([
     'approval',
     'automation',
+    'dependencies',
     'exploratory',
     'refactoring',
     'priorityPrefix',
@@ -198,6 +214,7 @@ export function parseBacklogConfig(text, root) {
     const labels = {
         approval: labelValue('approval'),
         automation: labelValue('automation'),
+        dependencies: labelValue('dependencies'),
         exploratory: labelValue('exploratory'),
         refactoring: labelValue('refactoring'),
         priorityPrefix: labelValue('priorityPrefix'),

@@ -1,3 +1,5 @@
+import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { commandInvocation } from './command.js';
 import { appLoginOf, appTokenEnv, mintInstallationToken, readPrivateKey, } from './github.js';
 function failure(remedy) {
@@ -17,6 +19,8 @@ function jsonOf(text) {
         return undefined;
     }
 }
+/** Repository path of the inventory the dependency job checks. */
+const DEPENDENCY_INVENTORY = 'packages/plugin-dependencies/dependencies.yml';
 /** Run every missing-prerequisite check; the first failure owns the one remedy line. */
 export async function runPreflight(input) {
     const signal = input.signal;
@@ -143,6 +147,24 @@ export async function runPreflight(input) {
     ]) {
         if (!labelNames.includes(label)) {
             return failure(`Create the missing label "${label}" with \`gh label create "${label}"\``);
+        }
+    }
+    // The dependency job ships disabled, so its label and inventory are required
+    // only once the owner enables a job of that kind.
+    if (input.config.jobs.some((job) => job.kind === 'dependency-update' && job.enabled)) {
+        const label = input.config.labels.dependencies;
+        if (!labelNames.includes(label)) {
+            return failure(`Create the missing label "${label}" with \`gh label create "${label}"\``);
+        }
+        let inventory = '';
+        try {
+            inventory = await readFile(join(input.root, DEPENDENCY_INVENTORY), { encoding: 'utf8' });
+        }
+        catch {
+            inventory = '';
+        }
+        if (inventory.trim() === '') {
+            return failure(`Restore ${DEPENDENCY_INVENTORY} in the automation checkout; the dependency inventory could not be read`);
         }
     }
     const retro = input.config.jobs.find((job) => job.id === 'retro');
