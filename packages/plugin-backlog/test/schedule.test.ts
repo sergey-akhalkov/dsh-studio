@@ -279,6 +279,30 @@ describe('bootstrap and sync', () => {
     expect(schedule.creates.some((create) => create.title === backlogTaskTitle('retro'))).toBe(false)
   })
 
+  it('recognizes a reordered seven-day rrule as the old weekly task', async () => {
+    const schedule = new FakeSchedule()
+    schedule.tasks.push({
+      id: 'owner-weekly-reordered',
+      title: 'Retrospective',
+      prompt: 'Run the session-retro skill in this checkout.',
+      rrule: 'DTSTART:20260104T010000Z\nRRULE:FREQ=DAILY;COUNT=52;INTERVAL=7',
+      status: 'active',
+    })
+    const checkout = await tempCheckout()
+    const config = parseBacklogConfig(
+      JSON.stringify({ jobs: [{ id: 'retro', enabled: true }] }),
+      ROOT,
+    )
+    const plan = await applyBacklogTasks({
+      config,
+      checkoutPath: checkout,
+      registryRoot: ROOT,
+      schedule,
+    })
+    expect(plan.blocked).toEqual(['retro'])
+    expect(schedule.creates.some((create) => create.title === backlogTaskTitle('retro'))).toBe(false)
+  })
+
   it('creates the daily retro task after the old weekly task is disabled', async () => {
     const schedule = new FakeSchedule()
     schedule.tasks.push({

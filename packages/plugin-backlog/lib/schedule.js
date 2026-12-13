@@ -95,12 +95,27 @@ function isOldRetroTask(task, managed) {
     const text = `${task.title}\n${task.prompt ?? ''}`;
     if (!/session-retro/iu.test(text))
         return false;
-    // A weekly cadence can be FREQ=WEEKLY or its equivalent FREQ=DAILY;INTERVAL=7;
-    // the owner's old task used either shape.
-    const rrule = task.rrule ?? '';
-    return (/FREQ=WEEKLY/iu.test(rrule) ||
-        /FREQ=DAILY;INTERVAL=7\b/iu.test(rrule) ||
-        /\bweekly\b/iu.test(text));
+    return weeklyCadence(task.rrule ?? '') || /\bweekly\b/iu.test(text);
+}
+/**
+ * Whether an rrule runs weekly: FREQ=WEEKLY, or the equivalent seven-day daily
+ * rule. The RRULE parameters are read by name, so their order does not matter
+ * (`FREQ=DAILY;COUNT=52;INTERVAL=7` is the same cadence).
+ */
+function weeklyCadence(rrule) {
+    const line = rrule
+        .split(/\r?\n/u)
+        .map((entry) => entry.trim())
+        .find((entry) => /^RRULE:/iu.test(entry));
+    if (line === undefined)
+        return false;
+    const params = new Map();
+    for (const part of line.replace(/^RRULE:/iu, '').split(';')) {
+        const [key = '', value = ''] = part.split('=');
+        params.set(key.trim().toUpperCase(), value.trim());
+    }
+    const frequency = params.get('FREQ');
+    return frequency === 'WEEKLY' || (frequency === 'DAILY' && params.get('INTERVAL') === '7');
 }
 /**
  * Apply the registry to the schedule. A task of a job that is disabled or was

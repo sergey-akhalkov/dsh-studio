@@ -84,14 +84,14 @@ const SESSION_SEPARATED =
 const SESSION_SPACED = /\b(?:session|ses)\.?\s+[0-9a-f]{8,}\b/iu
 
 const QUOTED_SESSION_LINE =
-  /^\s*>\s*(?:\*\*|__)?\s*(?:user|assistant|system|tool)\s*:\s*(?:\*\*|__)?/imu
+  /^\s*>\s*(?:\*\*|__)?\s*(?:user|assistant|system|tool)\s*(?:\*\*|__)?\s*:\s*(?:\*\*|__)?/imu
 // A structured session message: `{"role": "user", "content": ...}`.
 const SESSION_JSON = /"\s*role\s*"\s*:\s*"(?:user|assistant|system|tool)"/iu
 // A quoted session line in the reviewer's form: `> User said: "..."`.
 const QUOTED_SESSION_SPEECH =
   /^\s*>\s*(?:user|assistant|system|tool)\s+(?:said|wrote|asked|replied|typed|answered)\b/imu
 const PLAIN_SESSION_LINE =
-  /^\s*(?:\*\*|__)?\s*(?:user|assistant|system|tool)\s*:\s*(?:\*\*|__)?/imu
+  /^\s*(?:\*\*|__)?\s*(?:user|assistant|system|tool)\s*(?:\*\*|__)?\s*:\s*(?:\*\*|__)?/imu
 
 /**
  * The public-content rules in refusal order. Every rule carries a corpus: the
@@ -289,6 +289,8 @@ export const SANITIZER_RULES: readonly SanitizerRuleSpec[] = [
       '\tuser: personal session message',
       'The reproduction steps:\nuser: personal session message',
       '> **User:** personal session message',
+      '> **User**: personal session message',
+      '> __User__: personal session message',
       '{"role":"user","content":"personal session message"}',
     ],
     accepted: [
