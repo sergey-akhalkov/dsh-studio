@@ -19,6 +19,17 @@ engine decides reviews, and the automation starts and waits.
 > publication it never confirmed. The row ships disabled for this reason, and the guidance below
 > describes the intended behaviour, not a certified one.
 
+> **Three further defects are open and named here so they are not lost in a review record.** The public
+> text filter still passes Unicode absolute paths and quoted session text into an issue or comment
+> ([issue #58](https://github.com/sergey-akhalkov/dsh-studio/issues/58)). The implementation job runs in
+> the owner's main checkout and switches HEAD there, dispatches without a live confirmed claim, reads a
+> different worktree than it assigned, and publishes after a FINDINGS verdict
+> ([issue #59](https://github.com/sergey-akhalkov/dsh-studio/issues/59)). The retro publisher can still
+> lose saved event positions on a transient read error, and only the recovery-plan half of that class is
+> fixed ([issue #60](https://github.com/sergey-akhalkov/dsh-studio/issues/60)). The first of these is
+> why the row stays disabled even where the publication journal is the only concern: enabling it can leak
+> a private path into a public issue and can move the owner's own working tree.
+
 ## Prerequisites
 
 - A GitHub App installed on the repository, with contents, issues, and pull-request write access plus
