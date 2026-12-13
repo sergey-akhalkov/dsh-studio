@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { mkdirSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
-import { lstat, mkdir, readdir, readFile, realpath, rename, stat, unlink, writeFile, } from 'node:fs/promises';
+import { mkdir, readdir, readFile, realpath, rename, stat, unlink, writeFile, } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { isInside } from './fs-change.js';
@@ -329,6 +329,12 @@ async function readStored(workspace, id) {
     return (await readStoredReporting(workspace, id)).parsed;
 }
 /**
+ * Run files stat at once. Each stat is its own event-loop round trip, so
+ * overlapping a bounded batch keeps the metadata revision cheap next to the
+ * full verification it replaces.
+ */
+const STORE_STAT_CONCURRENCY = 16;
+/**
  * Every run file on disk, oldest first, as retention sees it. Only `ENOENT`
  * means absent history; any other listing or stat failure propagates so a gate
  * cannot read an unreadable store as an empty one.
@@ -336,7 +342,7 @@ async function readStored(workspace, id) {
 export async function storedRuns(workspace) {
     let names;
     try {
-        names = await readdir(runsDirectory(workspace));
+        names = (await readdir(runsDirectory(workspace))).filter((name) => name.endsWith('.json'));
     }
     catch (error) {
         if (error.code === 'ENOENT')
@@ -344,33 +350,47 @@ export async function storedRuns(workspace) {
         throw error;
     }
     const entries = [];
-    for (const name of names) {
-        if (!name.endsWith('.json'))
-            continue;
-        try {
-            const info = await stat(join(runsDirectory(workspace), name));
-            entries.push({ id: name.slice(0, -'.json'.length), size: info.size, mtimeMs: info.mtimeMs });
+    let next = 0;
+    const worker = async () => {
+        for (;;) {
+            const name = names[next];
+            if (name === undefined)
+                return;
+            next += 1;
+            try {
+                const info = await stat(join(runsDirectory(workspace), name));
+                entries.push({
+                    id: name.slice(0, -'.json'.length),
+                    size: info.size,
+                    mtimeMs: info.mtimeMs,
+                    ctimeMs: info.ctimeMs,
+                    ino: info.ino,
+                });
+            }
+            catch (error) {
+                // A file another pass removed is simply gone; anything else is a fault.
+                if (error.code === 'ENOENT')
+                    continue;
+                throw error;
+            }
         }
-        catch (error) {
-            // A file another pass removed is simply gone; anything else is a fault.
-            if (error.code === 'ENOENT')
-                continue;
-            throw error;
-        }
-    }
+    };
+    await Promise.all(Array.from({ length: Math.min(STORE_STAT_CONCURRENCY, names.length) }, worker));
     return entries.sort((left, right) => left.mtimeMs - right.mtimeMs || left.id.localeCompare(right.id));
 }
 /**
- * The store revision of one listing: a digest over every run file's identity
- * and, once read, its content. A filename, size, or modification time alone
- * cannot authenticate a revision: a replacement can keep both and still carry
- * different bytes, so the content digest is what makes reuse safe. The verified
- * runs bound to it are what the host key signs, so a listing alone can never
- * authorize anything.
+ * The store revision of one listing: a digest over every run file's identity.
+ * Size and modification time alone can be restored after a replacement, so the
+ * change time (which `utimes` cannot set) and the filesystem identity are part of
+ * the proof. This is a freshness proof, never authentication: the runs bound to
+ * the revision are what the host key signs.
+ * shortcut: freshness rides on the OS change time, which user-mode writers
+ * cannot restore; upgrade to a content digest if an actor able to forge file
+ * times is inside the threat model.
  */
 export function listingRevision(entries) {
     const text = entries
-        .map((entry) => `${entry.id}:${entry.size}:${entry.mtimeMs}:${entry.contentDigest ?? ''}`)
+        .map((entry) => `${entry.id}:${entry.size}:${entry.mtimeMs}:${entry.ctimeMs}:${entry.ino}`)
         .join('\n');
     return createHash('sha256').update(text).digest('hex');
 }
@@ -386,62 +406,17 @@ async function runsDirectoryContained(workspace) {
     }
 }
 /**
- * Hash one run file for revision binding. This never decides whether a run is
- * authentic: it only binds the revision to the bytes on disk, so a signed
- * replacement of the same size with a restored mtime still changes it.
+ * The current run-store revision, from file metadata only. A warm cache compares
+ * this string instead of reading every record: any in-place replacement moves a
+ * file's change time, and any addition, deletion, or rename moves the listing.
  */
-async function readStoredContent(workspace, id, contained) {
-    // A store that escapes the workspace is not ours; bind nothing there.
-    if (!contained)
-        return { complete: true };
-    const target = runPath(workspace, id);
-    try {
-        // A link has no content of its own, so it is left unbound; anything else
-        // is read so a broken path still marks the listing incomplete.
-        if ((await lstat(target)).isSymbolicLink())
-            return { complete: true };
-        return {
-            digest: createHash('sha256')
-                .update(await readFile(target))
-                .digest('hex'),
-            complete: true,
-        };
-    }
-    catch (error) {
-        // Only a missing file means absent history; anything else leaves the
-        // listing incomplete, and an incomplete listing must never gate a close.
-        return { complete: error.code === 'ENOENT' };
-    }
+export async function readRunStoreProof(workspace) {
+    const entries = await storedRuns(workspace);
+    return { revision: listingRevision(entries), complete: await runsDirectoryContained(workspace) };
 }
-/**
- * The run files read at once for the revision. Each read has its own event-loop
- * round trip, so overlapping a few keeps the revision pass cheap next to the
- * full verification it replaces.
- */
-const DIGEST_CONCURRENCY = 8;
-/**
- * Bind one content digest per run file into the listing revision. A file that
- * cannot be read leaves the revision unproven, so no snapshot is reused for it.
- */
-async function bindRunDigests(workspace, entries, contained) {
-    const digests = new Map();
-    let complete = contained;
-    let next = 0;
-    const worker = async () => {
-        for (;;) {
-            const entry = entries[next];
-            if (entry === undefined)
-                return;
-            next += 1;
-            const content = await readStoredContent(workspace, entry.id, contained);
-            if (!content.complete)
-                complete = false;
-            if (content.digest !== undefined)
-                digests.set(entry.id, content.digest);
-        }
-    };
-    await Promise.all(Array.from({ length: Math.min(DIGEST_CONCURRENCY, entries.length) }, worker));
-    return { digests, complete };
+/** The metadata identity a revision binds for one run file. */
+function runIdentity(value) {
+    return `${value.size}:${value.mtimeMs}:${value.ctimeMs}:${value.ino}`;
 }
 /**
  * A cheap cross-process change probe for the run store: its own directory's
@@ -560,30 +535,60 @@ export async function listRuns(workspace) {
     }
     return runs.sort((left, right) => left.createdAt - right.createdAt || left.id.localeCompare(right.id));
 }
-/** Every run that authenticates against the host key, with its read completeness. */
+function missingFile(error) {
+    return error.code === 'ENOENT';
+}
+/**
+ * Read one listed run once and verify the signature over that read. The stat
+ * taken after the read proves the bytes belong to the identity the revision was
+ * built from: any write moves the change time, which `utimes` cannot restore, so
+ * a replacement during the read proves no revision and is never published.
+ */
+async function readStoredVerified(workspace, entry) {
+    const read = await readStoredReporting(workspace, entry.id);
+    let after;
+    try {
+        after = await stat(runPath(workspace, entry.id));
+    }
+    catch (error) {
+        // A listed file another pass removed is simply gone; anything else leaves
+        // the listing incomplete, and an incomplete listing never gates a close.
+        return { parsed: read.parsed, complete: read.complete && missingFile(error), bound: false };
+    }
+    const bound = runIdentity(after) === runIdentity(entry);
+    return { parsed: read.parsed, complete: read.complete && bound, bound };
+}
+/**
+ * Every run that authenticates against the host key. The returned revision is
+ * present only when every listed file's verified bytes proved it, so a caller
+ * may bind a cached value to that exact revision and drop it when the store's
+ * metadata proof moves.
+ */
 export async function listAuthenticatedRunsReporting(workspace, auth, options = {}) {
     const entries = await storedRuns(workspace);
-    // Bind the revision to the bytes, not only to a file's identity: another
-    // process can replace a signed completed run with a different signed run of
-    // the same size and a restored mtime, and only the content digest shows it.
+    // The revision is a freshness proof over each file's identity. It needs no
+    // content read: an in-place replacement moves the change time, which
+    // `utimes` cannot restore, and any addition, deletion, or rename moves the
+    // listing itself.
     const contained = await runsDirectoryContained(workspace);
-    const { digests, complete: digestBound } = await bindRunDigests(workspace, entries, contained);
-    const revision = listingRevision(entries.map((entry) => ({ ...entry, contentDigest: digests.get(entry.id) })));
-    // Reuse what another process verified at this exact content revision: the
-    // snapshot is signed by the current signing authority, so a forged or foreign
-    // one is a miss and the history is read again. An unbindable file always
-    // misses instead of matching a revision it does not prove.
-    const snapshot = digestBound ? await readVerifiedSnapshot(workspace, auth, revision) : undefined;
+    const revision = listingRevision(entries);
+    // Reuse what another process verified at this exact revision: the snapshot is
+    // signed by the current signing authority, so a forged or foreign one is a
+    // miss and the history is read again.
+    const snapshot = contained ? await readVerifiedSnapshot(workspace, auth, revision) : undefined;
     if (snapshot?.complete === true) {
-        return { runs: [...snapshot.runs], complete: true };
+        return { runs: [...snapshot.runs], complete: true, revision };
     }
-    options.onFullVerification?.();
+    await options.onFullVerification?.();
     const runs = [];
     let complete = true;
+    let bound = contained;
     for (const entry of entries) {
-        const read = await readStoredReporting(workspace, entry.id);
+        const read = await readStoredVerified(workspace, entry);
         if (!read.complete)
             complete = false;
+        if (!read.bound)
+            bound = false;
         const parsed = read.parsed;
         if (parsed === undefined)
             continue;
@@ -598,10 +603,14 @@ export async function listAuthenticatedRunsReporting(workspace, auth, options = 
         runs.push(parsed.run);
     }
     const sorted = runs.sort((left, right) => left.createdAt - right.createdAt || left.id.localeCompare(right.id));
-    if (complete) {
+    // Publish only the revision these bytes proved: a read that straddled a
+    // replacement or a deletion proves nothing, and its runs must not be pinned
+    // under the listing revision it happened to start from.
+    const proven = complete && bound;
+    if (proven) {
         await writeVerifiedSnapshot(workspace, auth, revision, sorted, true).catch(() => undefined);
     }
-    return { runs: sorted, complete };
+    return { runs: sorted, complete, ...(proven ? { revision } : {}) };
 }
 /** Every run that authenticates against the host key. */
 export async function listAuthenticatedRuns(workspace, auth) {

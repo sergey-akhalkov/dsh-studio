@@ -41,7 +41,7 @@ import { publishedReviewRunId, publishedReviewState, readUnitReviewRecord, recor
 import { ReviewScheduler, } from './review-scheduler.js';
 import { changedInputPaths, createReviewSnapshot, discardReviewSnapshot, mergeReviewThread, readReviewThreadSequenceStrict, reviewedInputs, reviewInputTree, scopedReviewTree, signatureHash, specInputs, } from './review-snapshot.js';
 import { createSettledReviewCache, discardSettledReview, integrationReviewEvidence, MAX_RETAINED_REVIEWS, mergeSettledReviews, reconcileDueReviews, retainDueReview, retainSettledReview, reviewStartCommand, live as reviewStatusLive, sectionVerdicts as reviewStatusSectionVerdicts, settled as reviewStatusSettled, summaries as reviewStatusSummaries, settledFromRecords, settledReviewCovers, uncoveredDueReviews, } from './review-status.js';
-import { addViolation, completeNotApplicable, createRun, DEFAULT_MAX_RUNS, incrementTurnBlocks, interruptEndedRun, isOpenRun, listAuthenticatedRuns, listAuthenticatedRunsReporting, liveSlotCount, MAX_CONTEXT_BYTES, pruneRuns, readAuthenticatedRun, reviewContextWithinBound, runFailure, runStoreRevision, runsDirectoryProbe, setRunStatus, settleStep, storedRuns, workspaceStoreKey, writeRun, writeRunSync, } from './runs.js';
+import { addViolation, completeNotApplicable, createRun, DEFAULT_MAX_RUNS, incrementTurnBlocks, interruptEndedRun, isOpenRun, listAuthenticatedRuns, listAuthenticatedRunsReporting, liveSlotCount, MAX_CONTEXT_BYTES, pruneRuns, readAuthenticatedRun, readRunStoreProof, reviewContextWithinBound, runFailure, runStoreRevision, runsDirectoryProbe, setRunStatus, settleStep, storedRuns, workspaceStoreKey, writeRun, writeRunSync, } from './runs.js';
 import { hostSubagentRunner as buildSubagentRunner } from './subagent-adapter.js';
 import { checkedTaskIds, findTaskOf, isTaskChecked, numberedTasks, resolveTaskSection, reviewOwnedPaths, sectionCoverage, sectionRecordId, sectionSelector, taskLanes, taskOf, taskSections, } from './tasks.js';
 import { executeWorkflowsTool, } from './tools.js';
@@ -2624,13 +2624,14 @@ export function apply(ctx, config = {}) {
      * before the bump cannot be paired with the post-bump generation.
      */
     const stableRuns = async (workspace, auth) => {
-        const snapshot = (runs, stable) => {
+        const snapshot = (runs, stable, revision) => {
             for (const run of runs)
                 knownRunsById.set(run.id, run.session);
             return {
                 runs,
                 generations: new Map(runs.map((run) => [run.id, runGeneration(run.id)])),
                 stable,
+                ...(revision === undefined ? {} : { revision }),
             };
         };
         // Every attempt is checked the same way, the last one included: a read that
@@ -2649,7 +2650,7 @@ export function apply(ctx, config = {}) {
             }
             last = listing;
             if (listing.complete && runStoreRevision(workspace) === epoch) {
-                return snapshot(listing.runs, true);
+                return snapshot(listing.runs, true, listing.revision);
             }
         }
         // Never act on an unchecked snapshot: a run created, resumed or cancelled
@@ -2658,17 +2659,18 @@ export function apply(ctx, config = {}) {
     };
     /**
      * The last authenticated snapshot per workspace. Every event used to re-read
-     * and verify the whole run history under the admission lock; the snapshot is
-     * exact until the store revision moves. The directory probe is the cheap
-     * cross-process signal: a write by another process renames a file into the
-     * store, so it moves even though this process's counter did not.
+     * the whole run history under the admission lock; the snapshot is exact until
+     * the store revision moves. A reuse confirms that revision with the same
+     * metadata proof the cross-process snapshot uses, so an in-place replacement
+     * no directory observer can see still invalidates the warm value.
      */
     const stableSnapshots = new Map();
     const stableRunsCached = async (workspace, auth) => {
         const key = workspaceStoreKey(workspace);
         const cached = stableSnapshots.get(key);
-        if (cached !== undefined && cached.revision === runStoreRevision(workspace)) {
-            if (cached.probe === (await runsDirectoryProbe(workspace)))
+        if (cached !== undefined) {
+            const proof = await readRunStoreProof(workspace).catch(() => undefined);
+            if (proof?.complete === true && proof.revision === cached.revision)
                 return cached.value;
             stableSnapshots.delete(key);
         }
@@ -2682,7 +2684,9 @@ export function apply(ctx, config = {}) {
             if (probe !== (await runsDirectoryProbe(workspace)))
                 continue;
             if (value.stable && runStoreRevision(workspace) === revision) {
-                stableSnapshots.set(key, { revision, probe, value });
+                if (value.revision !== undefined) {
+                    stableSnapshots.set(key, { revision: value.revision, value });
+                }
             }
             return value;
         }

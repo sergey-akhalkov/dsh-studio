@@ -268,6 +268,7 @@ import {
   MAX_CONTEXT_BYTES,
   pruneRuns,
   readAuthenticatedRun,
+  readRunStoreProof,
   reviewContextWithinBound,
   runFailure,
   runStoreRevision,
@@ -3445,14 +3446,17 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
     {
       readonly runs: WorkflowRun[]
       readonly generations: Map<string, number>
+      /** The store revision the verified runs prove, when their read was bound. */
+      readonly revision?: string
     } & { readonly stable: boolean }
   > => {
-    const snapshot = (runs: WorkflowRun[], stable: boolean) => {
+    const snapshot = (runs: WorkflowRun[], stable: boolean, revision?: string) => {
       for (const run of runs) knownRunsById.set(run.id, run.session)
       return {
         runs,
         generations: new Map(runs.map((run) => [run.id, runGeneration(run.id)] as const)),
         stable,
+        ...(revision === undefined ? {} : { revision }),
       }
     }
     // Every attempt is checked the same way, the last one included: a read that
@@ -3461,7 +3465,7 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
     let last: { readonly runs: WorkflowRun[]; readonly complete: boolean } | undefined
     for (let attempt = 0; attempt < 4; attempt += 1) {
       const epoch = runStoreRevision(workspace)
-      let listing: typeof last
+      let listing: Awaited<ReturnType<typeof listAuthenticatedRunsReporting>>
       try {
         listing = await listAuthenticatedRunsReporting(workspace, auth)
       } catch {
@@ -3470,7 +3474,7 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
       }
       last = listing
       if (listing.complete && runStoreRevision(workspace) === epoch) {
-        return snapshot(listing.runs, true)
+        return snapshot(listing.runs, true, listing.revision)
       }
     }
     // Never act on an unchecked snapshot: a run created, resumed or cancelled
@@ -3479,16 +3483,15 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
   }
   /**
    * The last authenticated snapshot per workspace. Every event used to re-read
-   * and verify the whole run history under the admission lock; the snapshot is
-   * exact until the store revision moves. The directory probe is the cheap
-   * cross-process signal: a write by another process renames a file into the
-   * store, so it moves even though this process's counter did not.
+   * the whole run history under the admission lock; the snapshot is exact until
+   * the store revision moves. A reuse confirms that revision with the same
+   * metadata proof the cross-process snapshot uses, so an in-place replacement
+   * no directory observer can see still invalidates the warm value.
    */
   const stableSnapshots = new Map<
     string,
     {
-      readonly revision: number
-      readonly probe: string
+      readonly revision: string
       readonly value: Awaited<ReturnType<typeof stableRuns>>
     }
   >()
@@ -3498,8 +3501,9 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
   ): Promise<Awaited<ReturnType<typeof stableRuns>>> => {
     const key = workspaceStoreKey(workspace)
     const cached = stableSnapshots.get(key)
-    if (cached !== undefined && cached.revision === runStoreRevision(workspace)) {
-      if (cached.probe === (await runsDirectoryProbe(workspace))) return cached.value
+    if (cached !== undefined) {
+      const proof = await readRunStoreProof(workspace).catch(() => undefined)
+      if (proof?.complete === true && proof.revision === cached.revision) return cached.value
       stableSnapshots.delete(key)
     }
     for (let attempt = 0; attempt < 4; attempt += 1) {
@@ -3511,7 +3515,9 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
       // returned nor stored under the newer marker: discard it and read again.
       if (probe !== (await runsDirectoryProbe(workspace))) continue
       if (value.stable && runStoreRevision(workspace) === revision) {
-        stableSnapshots.set(key, { revision, probe, value })
+        if (value.revision !== undefined) {
+          stableSnapshots.set(key, { revision: value.revision, value })
+        }
       }
       return value
     }

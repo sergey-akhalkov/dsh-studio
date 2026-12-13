@@ -174,8 +174,10 @@ export interface StoredRunEntry {
     readonly id: string;
     readonly size: number;
     readonly mtimeMs: number;
-    /** SHA-256 of the file's bytes; present when their content was bound. */
-    readonly contentDigest?: string;
+    /** The change time; any write moves it, and `utimes` cannot restore it. */
+    readonly ctimeMs: number;
+    /** The filesystem identity, so a rename-replacement is not the same file. */
+    readonly ino: number;
 }
 /**
  * Every run file on disk, oldest first, as retention sees it. Only `ENOENT`
@@ -184,14 +186,27 @@ export interface StoredRunEntry {
  */
 export declare function storedRuns(workspace: string): Promise<StoredRunEntry[]>;
 /**
- * The store revision of one listing: a digest over every run file's identity
- * and, once read, its content. A filename, size, or modification time alone
- * cannot authenticate a revision: a replacement can keep both and still carry
- * different bytes, so the content digest is what makes reuse safe. The verified
- * runs bound to it are what the host key signs, so a listing alone can never
- * authorize anything.
+ * The store revision of one listing: a digest over every run file's identity.
+ * Size and modification time alone can be restored after a replacement, so the
+ * change time (which `utimes` cannot set) and the filesystem identity are part of
+ * the proof. This is a freshness proof, never authentication: the runs bound to
+ * the revision are what the host key signs.
+ * shortcut: freshness rides on the OS change time, which user-mode writers
+ * cannot restore; upgrade to a content digest if an actor able to forge file
+ * times is inside the threat model.
  */
 export declare function listingRevision(entries: readonly StoredRunEntry[]): string;
+/** The run-store revision and whether it proves a store this workspace owns. */
+export interface RunStoreProof {
+    readonly revision: string;
+    readonly complete: boolean;
+}
+/**
+ * The current run-store revision, from file metadata only. A warm cache compares
+ * this string instead of reading every record: any in-place replacement moves a
+ * file's change time, and any addition, deletion, or rename moves the listing.
+ */
+export declare function readRunStoreProof(workspace: string): Promise<RunStoreProof>;
 /**
  * A cheap cross-process change probe for the run store: its own directory's
  * identity. Every durable write renames a fresh file into the directory, so any
@@ -216,12 +231,18 @@ export declare function listRuns(workspace: string): Promise<WorkflowRun[]>;
 /** Every run that authenticates against the host key, with its read completeness. */
 export interface ListReportingOptions {
     /** Test seam: called when the history is verified instead of reused. */
-    readonly onFullVerification?: () => void;
+    readonly onFullVerification?: () => void | Promise<void>;
 }
-/** Every run that authenticates against the host key, with its read completeness. */
+/**
+ * Every run that authenticates against the host key. The returned revision is
+ * present only when every listed file's verified bytes proved it, so a caller
+ * may bind a cached value to that exact revision and drop it when the store's
+ * metadata proof moves.
+ */
 export declare function listAuthenticatedRunsReporting(workspace: string, auth: HostAuth, options?: ListReportingOptions): Promise<{
     readonly runs: WorkflowRun[];
     readonly complete: boolean;
+    readonly revision?: string;
 }>;
 /** Every run that authenticates against the host key. */
 export declare function listAuthenticatedRuns(workspace: string, auth: HostAuth): Promise<WorkflowRun[]>;

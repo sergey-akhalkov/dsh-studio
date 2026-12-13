@@ -1,14 +1,6 @@
-import { readFile, stat, utimes, writeFile } from 'node:fs/promises'
+import fsp, { readFile, stat, utimes, writeFile } from 'node:fs/promises'
+import { syncBuiltinESMExports } from 'node:module'
 import { join } from 'node:path'
-import { HostAuth } from '../lib/host-auth.js'
-import {
-  createRun,
-  listAuthenticatedRunsReporting,
-  runPath,
-  setRunStatus,
-  settleStep,
-  writeRun,
-} from '../lib/runs.js'
 
 /**
  * A separate Node process for the cross-process run-store regression: one
@@ -16,13 +8,32 @@ import {
  * with different signed content of the same size and mtime, and this process
  * must read the new history instead of trusting the published listing.
  *
- * Usage: node runs-cache-child.mjs <prepare|read> <workspace> <key> [mtimeMs]
+ * Usage: node runs-cache-child.mjs <prepare|read|read-counted> <workspace> <key> [mtimeMs]
  */
 
 const [, , command, workspace, key, mtimeArgument] = process.argv
 if (command === undefined || workspace === undefined || key === undefined) {
-  throw new Error('usage: runs-cache-child.mjs <prepare|read> <workspace> <key> [mtimeMs]')
+  throw new Error(
+    'usage: runs-cache-child.mjs <prepare|read|read-counted> <workspace> <key> [mtimeMs]',
+  )
 }
+
+// The read counter must wrap the module's own binding, so it is installed
+// before the run store is imported; `syncBuiltinESMExports` republishes it.
+let reads = 0
+if (command === 'read-counted') {
+  const original = fsp.readFile
+  fsp.readFile = (...args) => {
+    reads += 1
+    return original(...args)
+  }
+  syncBuiltinESMExports()
+}
+
+const { HostAuth } = await import('../lib/host-auth.js')
+const { createRun, listAuthenticatedRunsReporting, runPath, setRunStatus, settleStep, writeRun } =
+  await import('../lib/runs.js')
+
 const auth = HostAuth.fromKey(key)
 
 function completedIntake(name, id, at) {
@@ -65,7 +76,7 @@ if (command === 'prepare') {
       replacementSize: bytes.length,
     }),
   )
-} else if (command === 'read') {
+} else if (command === 'read' || command === 'read-counted') {
   const read = async () => {
     let verifications = 0
     const listing = await listAuthenticatedRunsReporting(workspace, auth, {
@@ -77,9 +88,11 @@ if (command === 'prepare') {
       names: listing.runs.map((run) => `${run.id}:${String(run.context.name)}`).sort(),
       complete: listing.complete,
       verifications,
+      ...(command === 'read-counted' ? { reads } : {}),
     }
   }
-  console.log(JSON.stringify({ first: await read(), second: await read() }))
+  if (command === 'read') console.log(JSON.stringify({ first: await read(), second: await read() }))
+  else console.log(JSON.stringify(await read()))
 } else {
   throw new Error(`unknown command "${command}"`)
 }
