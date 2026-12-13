@@ -1519,3 +1519,21 @@ implementation job and retired as history only: it moved to the dated history en
 lane: `pnpm exec vitest run packages/plugin-backlog packages/plugin-session-retro` 275 tests passed,
 `pnpm exec tsc -p` both packages clean, and Biome clean on the touched files; the full gate remains the
 integration batch's.
+
+The `add-backlog-automation` and `improve-session-responsiveness` work continued in a long
+review-driven session. The automation flow reached its first approved unit: section 4 (approval
+receipt and monitor) settled `PASS` after closing three P0 — every review, comment and check set is
+now paged before a merge decision, a substantive `COMMENTED` owner review or an inline code comment
+cancels the merge, and the archive commit SHA stays immutable so a restore reverses only its own spec
+sync. Two rounds of patches taught the cost of not designing first: the publication journal and the
+approval binding reconstruct state by inference, so each fix closed one path and opened a neighbour.
+The remaining sections 2, 3, 5 and 8 stay on `FINDINGS` with that class, recorded with reproductions
+in issue #55, and `docs/backlog-automation.md` now opens with a warning that the `dsh-studio-backlog`
+row must not be enabled until it closes. Two safety fixes landed outside the review rounds: the App
+identity matcher no longer accepts a human login equal to the app slug, and the approval-recency
+comparison uses submission time rather than a review id, which also unblocked the GitHub CLI's string
+ids. The responsiveness run cache now binds reuse to a content digest and re-reads when the store
+directory moves during a read; the hit costs 339 ms against 1 635 ms for full verification. The full
+`pnpm check` ran for the first time this session: typecheck, lint and build pass, and 891 of 892 test
+files pass, the single failure being the documented load timeout in the parity suite, which passes in
+41 seconds in isolation.
