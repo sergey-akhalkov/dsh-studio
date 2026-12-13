@@ -399,7 +399,7 @@ async function readReviews(api, repository, token, pullRequest, signal) {
         if (!isRecord(entry))
             continue;
         const user = isRecord(entry.user) ? entry.user : {};
-        if (typeof entry.id !== 'number' ||
+        if ((typeof entry.id !== 'number' && typeof entry.id !== 'string') ||
             typeof user.login !== 'string' ||
             typeof entry.state !== 'string' ||
             typeof entry.commit_id !== 'string' ||

@@ -2,9 +2,9 @@
  * The owner's standard GitHub review is the one approval. The app's own and
  * foreign reviews never count, and a review of an earlier head is stale.
  */
-/** The review fields the approval decision reads. */
+/** The review fields the approval decision reads: the CLI may report a string id. */
 export interface GithubReview {
-    readonly id: number;
+    readonly id: number | string;
     readonly user: {
         readonly login: string;
     };
@@ -23,7 +23,7 @@ export interface OwnerApprovalInput {
     readonly ownerLogin: string;
     readonly appLogin: string;
     readonly presentation: Presentation;
-    readonly processedReviewIds?: ReadonlySet<number>;
+    readonly processedReviewIds?: ReadonlySet<number | string>;
 }
 /** The accepted owner review, or undefined when nothing qualifies. */
 export declare function ownerApprovalOf(input: OwnerApprovalInput): GithubReview | undefined;

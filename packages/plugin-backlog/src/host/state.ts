@@ -549,7 +549,8 @@ export function readPresentation(
 }
 
 export interface ApprovalRecord {
-  readonly reviewId: number
+  /** The GitHub review id: the REST API numbers it, the CLI may report a string. */
+  readonly reviewId: number | string
   readonly commitSha: string
   readonly approvedAt: string
 }
@@ -584,7 +585,7 @@ export interface ArchiveRecord {
 /** The per-pull-request monitor record: processed reviews and one escalation. */
 export interface MonitorRecord {
   /** Owner reviews already handled; a review is never processed twice. */
-  readonly processedReviews?: readonly number[]
+  readonly processedReviews?: readonly (number | string)[]
   /** When the one escalation was sent, so a stall or repeat failure escalates once. */
   readonly escalatedAt?: string
   /** Consecutive red or failed observations behind the repeated-failure escalation. */

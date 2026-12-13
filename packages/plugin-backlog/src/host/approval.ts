@@ -3,9 +3,9 @@
  * foreign reviews never count, and a review of an earlier head is stale.
  */
 
-/** The review fields the approval decision reads. */
+/** The review fields the approval decision reads: the CLI may report a string id. */
 export interface GithubReview {
-  readonly id: number
+  readonly id: number | string
   readonly user: { readonly login: string }
   readonly state: string
   readonly commit_id: string
@@ -24,7 +24,7 @@ export interface OwnerApprovalInput {
   readonly ownerLogin: string
   readonly appLogin: string
   readonly presentation: Presentation
-  readonly processedReviewIds?: ReadonlySet<number>
+  readonly processedReviewIds?: ReadonlySet<number | string>
 }
 
 /** The accepted owner review, or undefined when nothing qualifies. */
@@ -42,7 +42,10 @@ export function ownerApprovalOf(input: OwnerApprovalInput): GithubReview | undef
     if (input.processedReviewIds?.has(review.id) === true) continue
     const submittedAt = Date.parse(review.submitted_at)
     if (Number.isNaN(submittedAt) || submittedAt < presentedAt) continue
-    if (accepted === undefined || review.id > accepted.id) accepted = review
+    // Recency comes from the submission time: a string review id has no order.
+    if (accepted === undefined || submittedAt > Date.parse(accepted.submitted_at)) {
+      accepted = review
+    }
   }
   return accepted
 }

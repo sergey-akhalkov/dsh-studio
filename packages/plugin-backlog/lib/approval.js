@@ -23,8 +23,10 @@ export function ownerApprovalOf(input) {
         const submittedAt = Date.parse(review.submitted_at);
         if (Number.isNaN(submittedAt) || submittedAt < presentedAt)
             continue;
-        if (accepted === undefined || review.id > accepted.id)
+        // Recency comes from the submission time: a string review id has no order.
+        if (accepted === undefined || submittedAt > Date.parse(accepted.submitted_at)) {
             accepted = review;
+        }
     }
     return accepted;
 }

@@ -1095,6 +1095,53 @@ describe('archive path', () => {
     expect(git.calls.some((call) => call.args[0] === 'push')).toBe(false)
   })
 
+  it('accepts a string review id from the GitHub CLI and refuses a dismissed or superseded one', async () => {
+    const { root, git, gh, receipts, state } = await archivedWorkspace()
+    const approved = {
+      id: 'PRR_example',
+      author: { login: 'owner' },
+      state: 'APPROVED',
+      commit: { oid: H1 },
+      submittedAt: '2026-01-01T01:00:00.000Z',
+    }
+    state.reviews = [approved]
+    await writeApproval(root, 5, {
+      reviewId: 'PRR_example',
+      commitSha: H1,
+      approvedAt: '2026-01-01T01:00:00.000Z',
+    })
+    const input = {
+      root,
+      change: 'auth',
+      pullRequest: 5,
+      git,
+      gh,
+      receipts,
+      runId: 'run-1',
+      token: 'token',
+      now: NOW,
+    }
+    expect(await prepareArchive(input)).toMatchObject({ ok: true, h1: H1 })
+
+    state.reviews = [{ ...approved, state: 'DISMISSED' }]
+    const dismissed = await prepareArchive(input)
+    expect(dismissed.ok).toBe(false)
+    if (dismissed.ok === false) expect(dismissed.reason).toContain('standing APPROVED')
+
+    state.reviews = [
+      approved,
+      {
+        ...approved,
+        id: 'PRR_later',
+        state: 'CHANGES_REQUESTED',
+        submittedAt: '2026-01-01T02:00:00.000Z',
+      },
+    ]
+    const superseded = await prepareArchive(input)
+    expect(superseded.ok).toBe(false)
+    if (superseded.ok === false) expect(superseded.reason).toContain('superseded')
+  })
+
   it('refuses both archive stages through the public tool after the H1 review is dismissed', async () => {
     const { root, git, gh, receipts, state } = await archivedWorkspace()
     state.reviews = [
