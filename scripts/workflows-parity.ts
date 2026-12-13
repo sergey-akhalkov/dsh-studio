@@ -230,12 +230,17 @@ export interface ParityCheckResult {
   readonly detail: string
 }
 
-/** Recompute and compare with the tracked report, ignoring the informational `at`. */
+/**
+ * Recompute and compare with the tracked report, ignoring the informational `at`.
+ * `precomputed` lets a caller that just built the same table compare several
+ * report variants without replaying the gate table for each one.
+ */
 export async function checkParityReport(
   file = shippedParityReportPath(),
   cases: readonly ParityCase[] = PARITY_CASES,
+  precomputed?: BuiltReport,
 ): Promise<ParityCheckResult> {
-  const current = await buildParityReport(new Date(), cases)
+  const current = precomputed ?? (await buildParityReport(new Date(), cases))
   if (current.mismatches.length > 0) {
     return {
       ok: false,

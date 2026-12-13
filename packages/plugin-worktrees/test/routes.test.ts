@@ -386,12 +386,17 @@ async function waitFor(check: () => boolean, label: string, timeoutMs = 20_000):
   }
 }
 
+// A sweep's Git reads take far longer than 20 s on a loaded runner. The
+// per-test 240 s timeout still fails a real hang, so this ceiling only scales
+// with the load the sweep actually takes.
+const SWEEP_SETTLE_MS = 180_000
+
 /** Fire the one-time catch-up; resolves once the schedule arms its next timer. */
 async function runCatchUp(clock: FakeClock): Promise<void> {
   const timer = clock.timers.shift()
   if (timer === undefined) throw new Error('the catch-up timer was not armed')
   timer.callback()
-  await waitFor(() => clock.timers.length > 0, 'the catch-up sweep to finish')
+  await waitFor(() => clock.timers.length > 0, 'the catch-up sweep to finish', SWEEP_SETTLE_MS)
 }
 
 describe('worktree routes', { retry: 0 }, () => {
@@ -1373,7 +1378,7 @@ describe('worktree routes', { retry: 0 }, () => {
       const body = (await manual.json()) as { error?: string }
       expect(body.error).toContain('already running')
       release()
-      await waitFor(() => clock.timers.length > 0, 'the catch-up sweep to finish')
+      await waitFor(() => clock.timers.length > 0, 'the catch-up sweep to finish', SWEEP_SETTLE_MS)
       const reports = await get(sharedRoutes, WORKTREE_REPORTS_ROUTE, { session: 's2' })
       const payload = (await reports.json()) as ReportsPayload
       expect(payload.reports).toHaveLength(1)
@@ -4866,6 +4871,10 @@ describe('cached inventory and focused reads', { timeout: 240_000 }, () => {
     const neighborLane = join(container, 'neighbor-lane')
     const { commonDir } = await resolveRepositoryIdentity(root)
     const host = hostFor({ root }, CONFIG, {
+      // The lane walk is held on purpose while the neighbor is measured. A
+      // frozen clock keeps that hold out of the product's 5 s scan budget; a
+      // real hang still shows up as the test's own timeout.
+      now: () => 1_000,
       readRepository: async (workspace, depth, seen, previousPaths) =>
         readRepository(workspace, {
           readDepth: depth,

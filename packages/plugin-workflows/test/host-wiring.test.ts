@@ -7496,8 +7496,10 @@ describe('configured maxRuns', { timeout: 120_000 }, () => {
       allowIntent: true,
       reviewers: { codex: { provider: 'codex-subagent' } },
     })
-    await new Promise((resolve) => setTimeout(resolve, 100))
-    // The boot recovery interrupts runs a previous process left behind; the fixture needs live slots.
+    // The boot recovery interrupts runs a previous process left behind. Await
+    // it before restoring the live slot: a 100 ms sleep raced it, and a later
+    // recovery pass would interrupt the run again.
+    await readyWorkflowsCommand(host)
     for (const entry of await runs.listAuthenticatedRuns(workspace, auth)) {
       if (entry.status === 'interrupted') {
         await runs.writeRun(workspace, runs.setRunStatus(entry, 'running', 2_000), auth)
