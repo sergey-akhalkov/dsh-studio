@@ -1547,3 +1547,9 @@ missed until the process restarts. A P1 accompanies them: confirming the revisio
 history on a cache hit (1,553 file reads in a second process), which erodes the win the cache exists
 for. The fixes are recorded with reproductions in the review record for that unit; the direction is one
 set of bytes hashed and verified together, and a revision proof that does not re-read the history.
+
+Next for that unit: land those two together in one lane, because fixing only the double read leaves the
+warm in-process cache unsound, and fixing only the local cache leaves the cross-process snapshot
+unproven. The acceptance test is one process that replaces a signed record with an equal-length signed
+record while the cache is warm, plus a second process that must not re-read the history to prove the
+revision it trusts.

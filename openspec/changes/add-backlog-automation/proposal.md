@@ -2,96 +2,127 @@
 
 ## Why
 
-Issues are the owner's source of truth for work, but the nightly backlog work is manual. Issue triage runs
-only in an interactive session, the retrospective runs weekly, and exploratory testing and refactoring file
-no issues at all. Nothing turns an issue the owner marked `approved for work` into an OpenSpec change. The
-existing `add-autobatch` change designs the downstream implementation of merged changes but is unimplemented;
-running it as a separate schedule would leave two configurations, two boards, and two monitors. The owner
-wants one configurable loop: approved issues become reviewable change pull requests, merged changes are
-implemented in batches, and one registry, checkout, board, and monitor own both stages. A GitHub App authors
-the automation writes and the owner approves with the standard GitHub review, so the approval is a
-distinct-account action rather than a comment under the owner's shared account.
+The owner wants to drive OpenSpec work from GitHub issues, choosing when to explore, propose, and implement
+each change. The existing nightly jobs cover backlog discovery, approved issues, and merged plans, but they
+do not preserve one conversation per issue across those stages or let the owner request a stage directly.
+The owner also wants to review the implementation once, with the automation responsible for archiving the
+approved change before merging it.
+
+The label-driven flow and the nightly jobs need one registry, checkout, board, and monitor so they can share
+work without duplicating changes or pull requests. The outstanding approval, review freshness, release, and
+app identity defects must be resolved before the automation can be enabled safely.
+
+Fixes #55
 
 ## What Changes
 
-- Add the `backlog-automation` capability, delivered by a new `@dsh-studio/plugin-backlog` bundle shipped
-  disabled: a machine-local job registry, Host state and board, an issue publisher, one skill per job, a
-  bootstrap that creates the Harness tasks, and one monitor.
-- Add the GitHub App identity: the app authors the issues, pull requests, comments, labels, and branches; the
-  app's private key stays in a profile secret and a short-lived installation token is minted for each run; the
-  automation never uses the owner's credentials and cannot approve its own pull request.
-- Use the owner's standard GitHub APPROVED review as the approval, bound to the head SHA the monitor presented;
-  a new head invalidates the approval, the app's own and foreign reviews are ignored, and the `/approve` comment
-  is removed. The implementation needs the owner's H1 approval to archive and a separate H2 approval of the
-  archive commit to merge.
-- Run the proposal, implementation, and monitor sessions in one dedicated clean automation checkout with one
-  checkout lock over HEAD and index work; the bootstrap creates the checkout on the first install from the main
-  checkout; the retro job reads evidence and keeps its progress in the main checkout; the main checkout stays
-  untouched.
-- Add four nightly discovery jobs, each a fresh session with `target: new`: triage (approved issues to one
-  change pull request per change), retrospective (daily issue create or update with the bundled retro
-  publisher), exploratory discovery (read-only, bug issues with a priority label), and refactoring discovery
-  (read-only, one issue per ranked candidate).
-- Add the implementation job: the folded `add-autobatch` behavior. It selects eligible changes from the fetched
-  remote target branch's tree whose receipt digest matches the current `PASS`, composes batches, runs lanes in
-  worktrees, starts the task reviews explicitly, opens one app-authored implementation pull request per change,
-  requires the owner's H1 review as the archive permission and the H2 review of the archive commit as the merge
-  permission, passes the archive-through-the-gate and archive-time digest checks, merges on green, and opens a
-  batched release pull request with new-merge, patch/minor, major-stop, and open-release recompute rules.
-- Add the change-proposal pull request protocol: one app-authored PR per change, plan artifacts plus
-  `.openspec.yaml`, `Refs #<n>` in the body, one `Fixes #<n>` line per issue in `proposal.md`, and a current
-  whole-spec review `PASS`.
-- Extend the `workflows` host with the automation approval receipt, the archive-gate digest comparison, and the
-  read-only receipt verification: the receipt is signed for the plan digest computed from the approved commit
-  tree, the gate refuses a receipt whose digest differs from the current `PASS`, and the selection verifies an
-  existing receipt without writing.
-- Add one monitor job for both pull-request types and one read-only owner board: proposal approvals sign and
-  merge; implementation approvals require the H1 review, the integration review, the archive through the shell
-  gate, the H2 archive-commit approval, the check wait, and the merge; remarks, conflicts (resolved by a base
-  merge, never a force-push), failed checks, and stalls are handled once per pull request; a remark after the
-  archive restores the change; the board lists both pull requests, the state, and the next owner action.
-- Exclude the app's own and foreign reviews from approval and remark handling.
-- Add deterministic issue publication with hidden markers, fingerprints, caps, a sanitizer, and the active-
-  change and archived-unreleased issue exclusions.
-- Reuse `plugin-worktrees` unchanged: its existing sweep schedule and safe removal already cover the disk
-  cleanup job. The change documents the configuration and changes no code there.
-- Modify `session-retro`: configured cadence; publication targets the checkout's repository; the checked
-  publisher ships in the bundle and no longer depends on a repository-local `scripts/` file; the progress stays
-  in the main checkout's `.dsh/session-retro`; the old weekly task is disabled and a completed or pending
-  window resumes; an enabled retro job checks the `session-retro` row.
-- Supersede `add-autobatch`: its requirements are folded into the implementation job here. After this change is
-  approved, the old change is retired as history only — archived or removed without syncing its deltas — and its
-  artifacts stay as history; the new `backlog-automation` main spec is the single source.
+- Deliver the `backlog-automation` capability through `@dsh-studio/plugin-backlog`, shipped disabled, with
+  a machine-local job registry, Host state, a read-only owner board, an issue publisher, job skills, an
+  explicit Harness task bootstrap, and one monitor.
+- Run the label-driven flow alongside the existing nightly proposal, exploratory discovery, refactoring
+  discovery, retrospective, and implementation jobs. Retain the `approved for work` selection for nightly
+  proposals. An explicit stage request takes precedence for its issue, and the nightly jobs respect the
+  owner's decision to defer implementation.
+- Poll GitHub at a configurable interval without webhooks or external services. On each relevant run,
+  reconcile issue labels, linked changes and pull requests, comments, reviews, checks, and merge state
+  before acting. Resume interrupted work without repeating publications or starting duplicate work.
+- Maintain exactly one persistent DSH session per participating issue. Run independent issues in parallel
+  and deliver every stage, follow-up, and review discussion to the original issue session. A dedicated
+  `new_once` task per issue is supported. The issue description may carry its `sessionId` as public
+  routing metadata. Preserve the owner's issue text and keep session content private.
+- Allow the owner to enter at any requested stage. Related issues may share one change and its pull
+  requests while retaining separate issue sessions and status updates. Remove per-run limits on the
+  number of changes, preserving safe lane concurrency, conflict exclusions, and discovery publication caps.
+- On `openspec-explore`, run `openspec-explore` with the GitHub issue URL, publish the preliminary analysis
+  as an issue comment mentioning the repository owner, and replace the request label with
+  `openspec-explore-done` after confirming publication.
+- On `openspec-propose`, run `openspec-propose` with the issue URL, reading the issue and all its comments,
+  including any exploration report. Open one review-ready, plan-only pull request per change with the
+  `openspec-change-proposal` label. Link every covered issue in the pull request body, verify the links,
+  and replace each proposal request label with `openspec-propose-done`.
+- Preserve the proposal protocol: include the OpenSpec plan artifacts and `.openspec.yaml`, one standalone
+  `Fixes #<n>` line per resolved issue in `proposal.md`, and `Refs #<n>` links in the pull request body.
+  Require strict validation and a current whole-spec review `PASS` before publication.
+- On both proposal and implementation pull requests, address any open questions to the repository owner in
+  the description or relevant inline comments. Monitor the owner's conversation comments, inline review
+  threads, and submitted reviews, respond to each remark in context, and update the pull request in the
+  original issue session until the owner approves.
+- Use the owner's standard GitHub APPROVED review bound to the presented head. Ignore approvals from the
+  app and other accounts. After proposal approval, verify the current plan and checks, obtain the signed
+  adoption receipt, merge the proposal automatically, and add `openspec-apply-ready` to each linked issue.
+  Wait for the owner's explicit `openspec-apply` label before implementing a label-driven proposal.
+- On `openspec-apply`, run `openspec-apply` for the selected change. Support exceptional direct entry
+  without an earlier exploration or proposal pull request: prepare the OpenSpec change and its
+  implementation together, retain the required OpenSpec reviews, and present both in the implementation
+  pull request for owner approval.
+- Retain the nightly implementation job for eligible merged changes selected from the fetched target
+  branch with a verified receipt matching the current plan. Share change claims, conflict-aware batches,
+  lane worktrees, and explicit `workflows` reviews across both entry paths. Open one linked implementation
+  pull request per change with the `openspec-change-applying` label, the implementation and review
+  evidence, and no archive or version bump.
+- Require one owner approval of the implementation head. Only after that approval, complete the integration
+  review and archive checks, then add a separate archive commit to the same pull request. Merge
+  automatically when the archive commit passes the required checks, without a second owner approval for
+  that commit. After confirming the merge, replace the apply request and readiness labels with
+  `openspec-apply-done` on every covered issue. Issue closure remains part of release closeout.
+- Bind the single approval to the reviewed implementation and its subsequent archive-only commit.
+  Recheck that approval before publishing the archive and before merging. A revoked approval or a changed
+  implementation blocks further action. Restore the active change on a late remark and obtain fresh
+  approval for revised work.
+- Keep `workflows` responsible for every review verdict, authenticated plan receipt, read-only receipt
+  verification, and archive-gate digest comparison. Support adoption of a directly proposed and implemented
+  plan from the approved implementation head. Reject stale section reviews whose `PASS` covers earlier
+  work.
+- Use the GitHub App for every automation write, with its private key in a profile secret and short-lived
+  installation credentials. Recognize the installed app's own pull requests reliably and exclude foreign
+  pull requests from automation. The owner's account remains the reviewer.
+- Retain the dedicated clean automation checkout and its lock for shared branch and index operations.
+  Resolve conflicts by merging the base without force-pushing, handle failed checks and stalls once per
+  incident, and show each issue's stage, linked pull requests, and next owner action on the board.
+- Retain the owner-merged batched release pull request, created only for new implementation merges and
+  recomputed as further changes merge. Preserve patch and minor classification and stop for owner review
+  on a major change, including a removed requirement.
+- Retain deterministic issue publication with deduplication, confirmed writes, public-content sanitization,
+  and exclusions for active and archived-unreleased changes. Exploratory and refactoring discovery remain
+  read-only in the working tree and publish their findings through the issue publisher.
+- Modify `session-retro` to use the configured cadence, the checkout's repository, and the bundled checked
+  publisher. Preserve the main checkout's existing progress and resume completed or pending windows when
+  migrating from the disabled weekly task.
+- Reuse the existing `plugin-worktrees` cleanup schedule and safe removal policy unchanged. Keep
+  `add-autobatch` retired as history without syncing its deltas. Its implementation, archive, and release
+  responsibilities belong to this capability.
 
 ## Capabilities
 
 ### New Capabilities
 
-- `backlog-automation`: the universal job registry, the GitHub App identity, one dedicated automation checkout
-  and lock, scheduled jobs, approved-only change proposals, one proposal pull request per change, the owner
-  review and host receipt, one implementation pull request per change, the archive and unarchive path, the
-  batched release pull request, one monitor, issue publication, configuration, and install-time safety.
+- `backlog-automation`: the shared job registry, GitHub App identity, automation checkout and lock,
+  scheduled discovery and implementation, label-driven OpenSpec stages, persistent issue sessions,
+  proposal and implementation pull requests, owner review and discussion, approval-bound archive and
+  merge, batched release, polling monitor, owner board, issue publication, and install-time safety.
 
 ### Modified Capabilities
 
-- `session-retro`: configured scheduling cadence, the checkout-derived publication target, the bundled
-  publisher, and the preserved main-checkout progress.
-- `workflows`: the host-authenticated automation approval receipt and the archive-gate receipt-digest
+- `session-retro`: configured scheduling cadence, checkout-derived publication target, bundled publisher,
+  and preserved main-checkout progress.
+- `workflows`: host-authenticated automation approval receipts for proposal and direct implementation
+  entry, read-only receipt verification, current section review evidence, and archive-gate receipt-digest
   comparison.
 
 ## Impact
 
-- New package `packages/plugin-backlog` with Host and skill halves, tests, and a patch fragment; the setup
-  dependency and a disabled row in `packages/setup`.
-- Host change in `packages/plugin-workflows` for the approval receipt action, the archive-gate digest
-  comparison, and their write guard.
-- Change in `packages/plugin-session-retro` to ship the checked publisher with the skill; the repository
-  `scripts/session-retro.ts` becomes a thin wrapper or is retired, and its tests move with the publisher.
-- The GitHub App setup: app installation, a profile secret for the private key, and the per-run installation
-  token; no secret in the repository.
-- One dedicated automation checkout provisioned by the bootstrap; the main owner checkout is never written.
-- No change to `packages/plugin-worktrees`; its schedule and policy are reused.
-- The `add-autobatch` change is superseded: its implementation, archive, and release behavior is delivered by
-  the implementation job in this change, not by a second automation package.
-- Prerequisites: an installed GitHub App with contents, issues, and pull-request write access, the OpenSpec CLI
-  with a root, the configured labels, and the `session-retro` row for an enabled retro job.
+- `packages/plugin-backlog` and `packages/setup` deliver the disabled bundle, Host services, job skills,
+  configuration, scheduling, and tests. Existing nightly jobs and the label-driven flow share the same
+  installation and operational state.
+- `packages/plugin-workflows` owns the approval evidence, review freshness, and archive safeguards.
+  Backlog automation starts reviews and consumes their verdicts.
+- `packages/plugin-session-retro` ships the checked publisher with the skill and preserves existing
+  publisher progress. The retrospective no longer depends on a repository-local script.
+- GitHub requires an installed App with the necessary repository permissions and the configured labels.
+  The nine OpenSpec workflow labels already exist in this repository. An issue's optional `sessionId` is
+  publicly visible and grants no authority to approve work or redirect an unrelated session.
+- The bootstrap provisions the dedicated automation checkout and schedules. The owner's main working
+  tree and index remain untouched. No additional service or worktree cleanup package is required.
+- Update the operator documentation and acceptance coverage for both entry paths, session continuity,
+  review conversations, label transitions, single-approval archiving, and the regressions in #55.
+- Installation creates no schedules. Keep `dsh-studio-backlog` disabled until #55 is closed.
