@@ -129,6 +129,57 @@ describe('workflows tool', () => {
     expect(calls.starts).toBe(1)
   })
 
+  it('starts a review without reading the generic run listing', async () => {
+    const calls: Calls = { starts: 0, resumes: 0, cancels: 0 }
+    const review = definition('review-change', {
+      settings: {
+        allowModelStart: true,
+        risk: 'low',
+        gateOwnership: 'own',
+        maxBlocks: 3,
+        allowIntent: false,
+        gate: 'review',
+        gateIdentity: 'task-review',
+      },
+      steps: [
+        {
+          id: 'review',
+          title: 'Review the checked task',
+          executor: 'review',
+          review: { target: 'codex', instruction: 'review-task', scope: 'task' },
+          evidence: {
+            kind: 'record',
+            rule: 'task-review',
+            change: '{name}',
+            scope: 'task',
+            task: '{taskId}',
+            verdicts: ['PASS', 'ERROR'],
+            path: '.dsh/workflows/records/review-change/{name}/tasks/{taskId}.json',
+          },
+          next: 'end',
+          blockTurnClose: true,
+        },
+      ],
+    })
+    const generic = definition('model-start')
+    const target = host([review, generic], [], calls)
+    let listings = 0
+    const listRuns = target.listRuns
+    target.listRuns = async () => {
+      listings += 1
+      return await listRuns()
+    }
+    // A review start is bounded by the plan, not by the run history, so the
+    // generic limit listing must run at neither boundary.
+    await executeWorkflowsTool(
+      { action: 'start', definitionId: 'review-change', change: 'auth' },
+      target,
+    )
+    expect(listings).toBe(0)
+    await executeWorkflowsTool({ action: 'start', definitionId: 'model-start' }, target)
+    expect(listings).toBe(1)
+  })
+
   it('passes no review selection to a generic model start', async () => {
     const calls: Calls = { starts: 0, resumes: 0, cancels: 0 }
     const entry = definition('model-start')

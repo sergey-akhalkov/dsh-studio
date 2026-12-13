@@ -6977,7 +6977,12 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
       // start nothing; only the explicit round may adopt without autostart.
       if (!explicit && !reviewAutostartAllows(false, config.reviewAutostart)) continue
       adoptionAttempts.add(run.id)
-      const release = await acquireAdmission(workspace)
+      // The adoption inherits the owner event's cancellation: a stop ends the
+      // shared wait instead of parking it behind a slow predecessor.
+      const release = await acquireAdmission(workspace, {
+        session: sessionId,
+        ...(signal === undefined ? {} : { signal }),
+      })
       try {
         if (signal?.aborted ?? false) break
         const started = await startOrResumeReview({
@@ -8464,11 +8469,16 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
     cancelled?: () => boolean,
   ): Promise<WorkflowRun> => {
     const entryGeneration = sessionGeneration(sessionId)
-    const runs = await listAuthenticatedRuns(workspace, auth)
-    if (atRunLimit(workspace, runs) && !isReviewDefinition(definition)) {
-      throw new Error(
-        `the run limit (${String(maxRuns)}) is reached; finish or cancel an open run first`,
-      )
+    // A review start is exempt from the generic open-run limit: the number of due
+    // units is bounded by the plan, not by the run history, so it reads no full
+    // listing for that check. That listing is the expensive part of admission.
+    if (!isReviewDefinition(definition)) {
+      const runs = await listAuthenticatedRuns(workspace, auth)
+      if (atRunLimit(workspace, runs)) {
+        throw new Error(
+          `the run limit (${String(maxRuns)}) is reached; finish or cancel an open run first`,
+        )
+      }
     }
     reserveStart(workspace)
     try {
@@ -8697,11 +8707,13 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
     readonly section: boolean
     /** The caller's session: a resume marker alone covers only for its owner. */
     readonly session: string
+    /** A history the caller prepared outside the hold and pinned to its revision. */
+    readonly runs?: readonly WorkflowRun[]
   }): Promise<{ complete?: WorkflowRun; partial?: WorkflowRun }> => {
     const resumedHere = resumedReviewUnits.get(
       `${input.workspace}\u0000${input.definition.id}\u0000${input.reviewKey}`,
     )
-    const runs = await listAuthenticatedRuns(input.workspace, input.auth)
+    const runs = input.runs ?? (await listAuthenticatedRuns(input.workspace, input.auth))
     const live = runs.filter(
       (run) =>
         run.definition.id === input.definition.id &&
@@ -8808,6 +8820,8 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
      * no resume and no fresh run until an owner event supplies cancellation.
      */
     readonly deferred?: string
+    /** The history prepared outside admission, pinned to the store revision. */
+    readonly runs?: readonly WorkflowRun[]
     readonly create: (
       context: Readonly<Record<string, unknown>>,
       cancelled?: () => boolean,
@@ -9061,6 +9075,7 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
         ids,
         section: context.section !== undefined,
         session: input.sessionId,
+        ...(input.runs === undefined ? {} : { runs: input.runs }),
       })
       if (coverage.complete !== undefined) return { kind: 'live', run: coverage.complete }
       if (coverage.partial !== undefined) {
@@ -9194,6 +9209,7 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
         ids: refreshed.ids,
         section: refreshed.context.section !== undefined,
         session: input.sessionId,
+        ...(input.runs === undefined ? {} : { runs: input.runs }),
       })
       if (coverage.complete !== undefined) {
         decision = { kind: 'live', run: coverage.complete }
@@ -12898,7 +12914,50 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
         // Whether an existing run already covered the unit: the batch form
         // reports that unit live instead of started.
         let reused = false
-        const release = await acquireAdmission(workspace)
+        // A review start reads the run history before the shared hold, so a slow
+        // read of a large store never blocks an independent admission. The hold
+        // keeps the freshness check, the selection refresh, the coverage decision
+        // and the single reservation; a revision that moved meanwhile refreshes
+        // the listing outside the hold first.
+        let preparedHistory: WorkflowRun[] | undefined
+        let preparedRevision = runStoreRevision(workspace)
+        const stoppedReview = (): Error => new Error('the review start was stopped by the user')
+        const reviewWait =
+          reviewStep === undefined
+            ? undefined
+            : {
+                session: sessionId,
+                ...(startTurn === undefined ? {} : { turn: startTurn }),
+                ...(entrySignal === undefined ? {} : { signal: entrySignal }),
+              }
+        if (reviewStep !== undefined) {
+          preparedHistory = await listAuthenticatedRuns(workspace, auth)
+          preparedRevision = runStoreRevision(workspace)
+          if (cancelled()) throw stoppedReview()
+        }
+        let release = await acquireAdmission(workspace, reviewWait)
+        if (reviewStep !== undefined && cancelled()) {
+          // A turn that stopped while the queue waited starts nothing.
+          release()
+          throw stoppedReview()
+        }
+        for (let attempt = 0; attempt < 2 && reviewStep !== undefined; attempt += 1) {
+          if (runStoreRevision(workspace) === preparedRevision) break
+          release()
+          preparedHistory = await listAuthenticatedRuns(workspace, auth)
+          preparedRevision = runStoreRevision(workspace)
+          if (cancelled()) throw stoppedReview()
+          release = await acquireAdmission(workspace, reviewWait)
+          if (reviewStep !== undefined && cancelled()) {
+            release()
+            throw stoppedReview()
+          }
+        }
+        if (reviewStep !== undefined && runStoreRevision(workspace) !== preparedRevision) {
+          // The store kept moving: read under the hold rather than decide coverage
+          // from a listing another writer already superseded.
+          preparedHistory = undefined
+        }
         try {
           if (reviewStep === undefined) {
             run = await startRunForUnlocked(
@@ -12942,7 +13001,11 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
                   ? [values.taskId]
                   : []
             const wanted = idsOf(context)
-            const live = (await listAuthenticatedRuns(workspace, auth)).filter((candidate) => {
+            // The listing prepared outside the hold, or a read here when it could
+            // not be pinned to the current revision.
+            const history = preparedHistory ?? (await listAuthenticatedRuns(workspace, auth))
+            preparedHistory = undefined
+            const live = history.filter((candidate) => {
               if (
                 candidate.definition.id !== definition.id ||
                 candidate.context.name !== context.name
@@ -13016,6 +13079,7 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
                 explicit: true,
                 cancelled,
                 ...(pending === undefined ? {} : { deferred: pending }),
+                runs: history,
                 create: (selection, createCancelled) =>
                   startRunForUnlocked(
                     workspace,
