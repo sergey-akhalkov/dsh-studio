@@ -47,9 +47,56 @@ describe('backlog registry', () => {
     expect(resolved.checkoutPath).toBe(join('work', 'checkout-automation'))
     expect(resolved.jobs.map((job) => job.id)).toEqual(DEFAULT_JOBS.map((job) => job.id))
     expect(new Set(resolved.jobs.map((job) => job.kind))).toEqual(
-      new Set(['proposal', 'discovery', 'implementation', 'monitor']),
+      new Set(['proposal', 'discovery', 'implementation', 'dependency-update', 'monitor']),
     )
     expect(resolved.jobs.filter((job) => job.kind === 'monitor')).toHaveLength(1)
+  })
+
+  it('ships the dependency update job disabled with its own skill and nightly cadence', () => {
+    const resolved = config(undefined)
+    const dependency = resolved.jobs.filter((job) => job.kind === 'dependency-update')
+    expect(dependency).toEqual([
+      {
+        id: 'dependency-update',
+        kind: 'dependency-update',
+        skill: 'backlog-dependency-update',
+        enabled: false,
+        rrule: 'DTSTART:20260101T000000Z\nRRULE:FREQ=DAILY',
+        cap: 1,
+      },
+    ])
+    expect(resolved.labels.dependencies).toBe('dependencies-updates')
+    expect(DEFAULT_LABELS.dependencies).toBe('dependencies-updates')
+  })
+
+  it('lets a file entry enable the dependency job and override its fields', () => {
+    const resolved = config(
+      JSON.stringify({
+        labels: { dependencies: 'deps' },
+        jobs: [
+          {
+            id: 'dependency-update',
+            enabled: true,
+            cap: 2,
+            rrule: 'DTSTART:20270101T000000Z\nRRULE:FREQ=WEEKLY',
+          },
+        ],
+      }),
+    )
+    expect(resolved.jobs.filter((job) => job.id === 'dependency-update')).toHaveLength(1)
+    expect(resolved.jobs.find((job) => job.id === 'dependency-update')).toMatchObject({
+      kind: 'dependency-update',
+      skill: 'backlog-dependency-update',
+      enabled: true,
+      cap: 2,
+      rrule: 'DTSTART:20270101T000000Z\nRRULE:FREQ=WEEKLY',
+    })
+    expect(resolved.labels.dependencies).toBe('deps')
+    // The other jobs keep their proposed defaults.
+    expect(resolved.jobs.find((job) => job.id === 'monitor')).toMatchObject({
+      kind: 'monitor',
+      enabled: true,
+    })
   })
 
   it('lets a file entry override default fields and appends a new job', () => {
@@ -88,7 +135,7 @@ describe('backlog registry', () => {
 
   it('refuses an unknown kind with the key and the accepted kinds', () => {
     expect(() => config(JSON.stringify({ jobs: [{ id: 'proposal', kind: 'cron' }] }))).toThrow(
-      /jobs\[0\]\.kind.*cron.*proposal, discovery, implementation, monitor/u,
+      /jobs\[0\]\.kind.*cron.*proposal, discovery, implementation, dependency-update, monitor/u,
     )
   })
 

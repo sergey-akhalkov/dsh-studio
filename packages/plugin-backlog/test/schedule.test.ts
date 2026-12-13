@@ -276,7 +276,9 @@ describe('bootstrap and sync', () => {
       schedule,
     })
     expect(plan.blocked).toEqual(['retro'])
-    expect(schedule.creates.some((create) => create.title === backlogTaskTitle('retro'))).toBe(false)
+    expect(schedule.creates.some((create) => create.title === backlogTaskTitle('retro'))).toBe(
+      false,
+    )
   })
 
   it('creates the daily retro task after the old weekly task is disabled', async () => {
@@ -596,5 +598,113 @@ describe('bootstrap and sync', () => {
     expect(plan.removed).toEqual(['docs'])
     expect(schedule.tasks.some((task) => task.id === docsTask)).toBe(false)
     expect((await readTaskBinding(checkout))?.jobs.docs).toBeUndefined()
+  })
+
+  it('creates exactly one dependency task when the dependency job is enabled', async () => {
+    const schedule = new FakeSchedule()
+    const checkout = await tempCheckout()
+    const before = parseBacklogConfig(undefined, ROOT)
+    await applyBacklogTasks({
+      config: before,
+      checkoutPath: checkout,
+      registryRoot: ROOT,
+      schedule,
+    })
+    const tasksBefore = schedule.tasks.map((task) => task.id)
+    expect(
+      schedule.tasks.some((task) => task.title === backlogTaskTitle('dependency-update')),
+    ).toBe(false)
+
+    const enabled = parseBacklogConfig(
+      JSON.stringify({ jobs: [{ id: 'dependency-update', enabled: true }] }),
+      ROOT,
+    )
+    const plan = await applyBacklogTasks({
+      config: enabled,
+      checkoutPath: checkout,
+      registryRoot: ROOT,
+      schedule,
+    })
+    expect(plan.created).toEqual(['dependency-update'])
+    expect(plan.updated).toEqual([])
+    expect(plan.removed).toEqual([])
+    const creates = schedule.creates.filter(
+      (create) => create.title === backlogTaskTitle('dependency-update'),
+    )
+    expect(creates).toHaveLength(1)
+    expect(creates[0]?.rrule).toBe('DTSTART:20260101T000000Z\nRRULE:FREQ=DAILY')
+    expect(creates[0]?.prompt).toContain('"backlog-dependency-update" skill')
+    expect(creates[0]?.prompt).toContain(backlogTaskMarker('dependency-update', checkout, REGISTRY))
+    expect(creates[0]?.cwd).toBe(checkout)
+    // The already scheduled jobs keep their tasks and are neither rewritten nor removed.
+    expect(schedule.edits).toEqual([])
+    expect(schedule.tasks.slice(0, tasksBefore.length).map((task) => task.id)).toEqual(tasksBefore)
+    expect((await readTaskBinding(checkout))?.jobs['dependency-update']).toBeDefined()
+  })
+
+  it('edits the dependency task cadence in place and creates no second task', async () => {
+    const schedule = new FakeSchedule()
+    const checkout = await tempCheckout()
+    const enabled = parseBacklogConfig(
+      JSON.stringify({ jobs: [{ id: 'dependency-update', enabled: true }] }),
+      ROOT,
+    )
+    await applyBacklogTasks({
+      config: enabled,
+      checkoutPath: checkout,
+      registryRoot: ROOT,
+      schedule,
+    })
+    const rrule = 'DTSTART:20270101T000000Z\nRRULE:FREQ=WEEKLY'
+    const edited = parseBacklogConfig(
+      JSON.stringify({ jobs: [{ id: 'dependency-update', enabled: true, rrule }] }),
+      ROOT,
+    )
+    const plan = await applyBacklogTasks({
+      config: edited,
+      checkoutPath: checkout,
+      registryRoot: ROOT,
+      schedule,
+    })
+    expect(plan.created).toEqual([])
+    expect(plan.updated).toEqual(['dependency-update'])
+    expect(plan.removed).toEqual([])
+    const tasks = schedule.tasks.filter(
+      (task) => task.title === backlogTaskTitle('dependency-update'),
+    )
+    expect(tasks).toHaveLength(1)
+    expect(tasks[0]?.rrule).toBe(rrule)
+    expect(
+      schedule.creates.filter((create) => create.title === backlogTaskTitle('dependency-update')),
+    ).toHaveLength(1)
+  })
+
+  it('removes the dependency task when the job is disabled again', async () => {
+    const schedule = new FakeSchedule()
+    const checkout = await tempCheckout()
+    const enabled = parseBacklogConfig(
+      JSON.stringify({ jobs: [{ id: 'dependency-update', enabled: true }] }),
+      ROOT,
+    )
+    await applyBacklogTasks({
+      config: enabled,
+      checkoutPath: checkout,
+      registryRoot: ROOT,
+      schedule,
+    })
+    const taskId = (await readTaskBinding(checkout))?.jobs['dependency-update']
+    expect(taskId).toBeDefined()
+    const plan = await applyBacklogTasks({
+      config: parseBacklogConfig(undefined, ROOT),
+      checkoutPath: checkout,
+      registryRoot: ROOT,
+      schedule,
+    })
+    expect(plan.removed).toEqual(['dependency-update'])
+    expect(schedule.tasks.some((task) => task.id === taskId)).toBe(false)
+    expect(
+      schedule.tasks.some((task) => task.title === backlogTaskTitle('dependency-update')),
+    ).toBe(false)
+    expect((await readTaskBinding(checkout))?.jobs['dependency-update']).toBeUndefined()
   })
 })
