@@ -59,19 +59,19 @@ const CREDENTIAL_ASSIGNMENT =
 
 // A drive letter needs a non-URL boundary: `https:/` never matches on `s`.
 const DRIVE_PATH = /(?:^|[^A-Za-z0-9+.-])[A-Za-z]:[\\/]/u
-const UNC_PATH = /\\\\[A-Za-z0-9._-]+\\[A-Za-z0-9$._-]+/u
+const UNC_PATH = /\\\\[\p{L}\p{N}._-]+\\[\p{L}\p{N}$._-]+/u
 const TILDE_PATH = /(?:^|[\s`([{"'=>])~[\\/]/u
 // A POSIX absolute path must not start inside a URL host or path segment; the
 // trailing slash is optional so `/home/tester` at the end of a line is caught.
-const USERS_PATH = /(?:^|[^A-Za-z0-9+.-])\/Users\/[A-Za-z0-9._-]+/u
-const UNIX_HOME_PATH = /(?:^|[^A-Za-z0-9+.-])\/home\/[A-Za-z0-9._-]+/u
+const USERS_PATH = /(?:^|[^A-Za-z0-9+.-])\/Users\/[\p{L}\p{N}._-]+/u
+const UNIX_HOME_PATH = /(?:^|[^A-Za-z0-9+.-])\/home\/[\p{L}\p{N}._-]+/u
 const SYSTEM_PATH = /(?:^|[^A-Za-z0-9+.-])\/(?:root|tmp|var|opt|etc|srv|usr|mnt)\//u
 
 const SESSION_UUID = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/iu
 // An explicit key: `sessionId=demo...`, `session_id: ...`, `session token ...`,
 // and the quoted JSON form (`"sessionId": "demo..."`).
 const SESSION_KEYED =
-  /\b(?:session|ses)[-_.\s]*(?:id|token|key)\b["']?\s*[:=]?\s*["']?[A-Za-z0-9][A-Za-z0-9._-]{5,}/iu
+  /\b(?:session|ses)[-_.\s]*(?:id|token|key)\b["'`]?\s*[:=]?\s*["'`]?[A-Za-z0-9][A-Za-z0-9._-]{5,}/iu
 // A separator-tagged id: `ses-4f1c2f5e`, `session:abcdef12`, `Session: 4f1c2f5e3a22`.
 // The separator is `-`, `_`, `:`, or `=` with optional spaces around it, or a
 // bare `.` with no space after it, so a sentence boundary (`session. Restarting`)
@@ -83,11 +83,15 @@ const SESSION_SEPARATED =
 // so a sentence boundary such as `session. Restarting` stays accepted.
 const SESSION_SPACED = /\b(?:session|ses)\.?\s+[0-9a-f]{8,}\b/iu
 
-const QUOTED_SESSION_LINE = /^\s*>\s*(?:user|assistant|system|tool)\s*:/imu
+const QUOTED_SESSION_LINE =
+  /^\s*>\s*(?:\*\*|__)?\s*(?:user|assistant|system|tool)\s*:\s*(?:\*\*|__)?/imu
+// A structured session message: `{"role": "user", "content": ...}`.
+const SESSION_JSON = /"\s*role\s*"\s*:\s*"(?:user|assistant|system|tool)"/iu
 // A quoted session line in the reviewer's form: `> User said: "..."`.
 const QUOTED_SESSION_SPEECH =
   /^\s*>\s*(?:user|assistant|system|tool)\s+(?:said|wrote|asked|replied|typed|answered)\b/imu
-const PLAIN_SESSION_LINE = /^\s*(?:user|assistant|system|tool)\s*:/imu
+const PLAIN_SESSION_LINE =
+  /^\s*(?:\*\*|__)?\s*(?:user|assistant|system|tool)\s*:\s*(?:\*\*|__)?/imu
 
 /**
  * The public-content rules in refusal order. Every rule carries a corpus: the
@@ -170,6 +174,7 @@ export const SANITIZER_RULES: readonly SanitizerRuleSpec[] = [
       // UNC paths.
       ['Read ', '\\\\', 'server', '\\', 'share'].join(''),
       ['Read ', '\\\\', 'server', '\\', 'share', '$'].join(''),
+      ['Read ', '\\\\', 'server', '\\', 'Данные', '\\', 'test'].join(''),
       // Tilde paths with both separators and every boundary shape.
       ['Read ', '~', '/', 'private'].join(''),
       ['~', '/', 'private'].join(''),
@@ -178,9 +183,11 @@ export const SANITIZER_RULES: readonly SanitizerRuleSpec[] = [
       ['`', '~', '/', 'private', '`'].join(''),
       // POSIX home and users paths after every boundary shape.
       ['See ', '/home/', 'tester'].join(''),
+      ['See ', '/home/', 'Данные'].join(''),
       ['root=', '/home/', 'tester'].join(''),
       ['`', '/home/', 'tester', '`'].join(''),
       ['See ', '/Users/', 'tester', '/Documents'].join(''),
+      ['See ', '/Users/', 'Данные'].join(''),
       ['cwd=', '/Users/', 'tester'].join(''),
       ['"', '/Users/', 'tester', '"'].join(''),
       // Every system directory the rule names.
@@ -241,6 +248,8 @@ export const SANITIZER_RULES: readonly SanitizerRuleSpec[] = [
       // A sentence period followed by a space and a hex id is still an id:
       // only a word after the period is a sentence boundary.
       ['ses. ', '4f1c2f5e3a22'].join(''),
+      // A backticked value is still a value.
+      ['sessionId: `', 'demo01234567', '`'].join(''),
     ],
     accepted: [
       'The session ended with no errors.',
@@ -255,7 +264,7 @@ export const SANITIZER_RULES: readonly SanitizerRuleSpec[] = [
   },
   {
     name: 'session quote',
-    patterns: [QUOTED_SESSION_LINE, QUOTED_SESSION_SPEECH, PLAIN_SESSION_LINE],
+    patterns: [QUOTED_SESSION_LINE, QUOTED_SESSION_SPEECH, PLAIN_SESSION_LINE, SESSION_JSON],
     refused: [
       // Quoted roles with the plain line form.
       '> assistant: the owner asked to skip the check',
@@ -279,6 +288,8 @@ export const SANITIZER_RULES: readonly SanitizerRuleSpec[] = [
       '  user: personal session message',
       '\tuser: personal session message',
       'The reproduction steps:\nuser: personal session message',
+      '> **User:** personal session message',
+      '{"role":"user","content":"personal session message"}',
     ],
     accepted: [
       'The user reported the bug with steps to reproduce.',
