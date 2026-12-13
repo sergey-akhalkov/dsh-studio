@@ -317,4 +317,19 @@ describe('always-on contract budget', () => {
     expect(claims).toContain('one full gate per integration batch on its pinned revision')
     expect(claims).toContain('a configured command outranks')
   })
+
+  it('directs one batched review start per workspace and a lane-worktree review', () => {
+    const claims = (contract.split('## Claims are evidence or they are nothing')[1] ?? '').replace(
+      /\s+/gu,
+      ' ',
+    )
+    // The dispatch rule joins the existing section; it adds no separate always-on section.
+    expect(claims).toContain('one selector-free `workflows(action: "start", all: true)` call')
+    expect(claims).toContain('per calling session and workspace')
+    expect(claims).toContain('not one per unit')
+    expect(claims).toContain(
+      "the owning session starts each lane's task or section review in that lane's worktree before merge",
+    )
+    expect(contract).not.toContain('## Review dispatch')
+  })
 })

@@ -165,4 +165,18 @@ describe('effective defaultOnPending in the working contract', () => {
     expect(assembled).toContain('one foreground retry with enough timeout')
     expect(assembled).toContain('report the unmet gate')
   })
+
+  it('directs one batched review start and a lane-worktree review with no skill or run active', () => {
+    const { ctx, prompt } = fakeContext(true, 'operational')
+    apply(ctx)
+    const assembled = assemble(prompt, 'enabled').replace(/\s+/gu, ' ')
+    // The contract section alone carries both tactics: no skill is loaded and no run is active.
+    expect(prompt.sections).toHaveLength(1)
+    expect(assembled).toContain('one selector-free `workflows(action: "start", all: true)` call')
+    expect(assembled).toContain('per calling session and workspace')
+    expect(assembled).toContain('not one per unit')
+    expect(assembled).toContain(
+      "the owning session starts each lane's task or section review in that lane's worktree before merge",
+    )
+  })
 })

@@ -25,7 +25,7 @@ one prompt section and one skill provider over the Markdown files that ship insi
 | Contribution                         | Size        | Cost per model step |
 | ------------------------------------ | ----------- | ------------------- |
 | Packaged lazy-dev ruleset (Ponytail) | 2,721 bytes | ~0.7k tokens        |
-| This working contract (with footer)  | 6,300 bytes | ~1.6k tokens        |
+| This working contract (with footer)  | 6,295 bytes | ~1.6k tokens        |
 | **Both, active (this page)**         |             | **~2.3k tokens**    |
 
 The setup also ships the [RTK token workflow](rtk.md) routing rule, the [Serena code
@@ -35,8 +35,10 @@ counts only the two contributions this page owns.
 
 The contract is a hard budget, not a preference: `packages/plugin-working-principles/test/budget.test.ts`
 fails when the registered section (contract plus its footer) exceeds 1,575 estimated tokens, where a
-token is estimated as one quarter of the UTF-8 byte count. Raise the budget only as a deliberate
-decision, because it is paid on every step of every session.
+token is estimated as one quarter of the UTF-8 byte count. The longest of the three policy renderings
+(operational, reversible, disabled) measures 6,295 bytes, or about 1,574 estimated tokens, so the
+contract sits inside that ceiling. Raise the budget only as a deliberate decision, because it is paid
+on every step of every session.
 
 The three skills cost only their catalog descriptions. `working-principles` is 10,611 bytes,
 `verify-change` is 5,079 bytes, and `instruction-budget` is 2,241 bytes, and all load only when
@@ -74,6 +76,17 @@ the main agent, and serial work is a shared `resource:` group. The remedy is exe
 the close and the plugin checks for it; a bottleneck that survives a second checkpoint needs a route
 change (a new owner, a changed blocking lane, or a user decision), not another wait. A long run thus
 keeps surfacing what stands between the agent and done instead of waiting for the turn to end.
+
+## Review dispatch
+
+The contract also fixes how due reviews start. One selector-free
+`workflows(action: "start", all: true)` call starts every review unit due for the calling session in
+its workspace, instead of one awaited start per unit; a deliberately targeted unit or a fresh round
+keeps the selector form. A lane's task or section review starts from the session rooted in that
+lane's own worktree before merge, so a merge into the integration checkout cannot change the
+reviewed inputs. The local run record stays in that worktree while the engine-produced
+`openspec/changes/<change>/reviews/<taskId>.json` approvals commit with the lane; the combined
+revision still needs its integration review.
 
 ## Install
 
