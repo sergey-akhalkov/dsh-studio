@@ -927,6 +927,12 @@ describe('verified history reuse by store revision', () => {
     })
     expect(verifications).toBe(1)
     expect(first.runs.find((run) => run.id === id)?.status).toBe('completed')
+    // The read verified bytes outside the listing it started from, so it proved
+    // no revision and must have published nothing: restoring the original bytes
+    // afterwards moves the change time, which alone would hide a wrong snapshot.
+    expect(first.complete).toBe(false)
+    expect(first.revision).toBeUndefined()
+    await expect(readFile(verifiedSnapshotPath(workspace), 'utf8')).rejects.toThrow(/ENOENT/u)
     // The racing writer restores the original. The first call proved a revision
     // no read ever saw, so it must have published nothing to reuse.
     await writeFile(target, originalBytes)
@@ -942,8 +948,8 @@ describe('verified history reuse by store revision', () => {
 
   it('proves a warm cross-process revision without reading a run file', async () => {
     const workspace = await tempWorkspace()
-    await writeAndComplete(workspace, 'one', 1_000, 'run-aaa-00000001')
-    await writeAndComplete(workspace, 'two', 2_000, 'run-aaa-00000002')
+    const firstRun = await writeAndComplete(workspace, 'one', 1_000, 'run-aaa-00000001')
+    const secondRun = await writeAndComplete(workspace, 'two', 2_000, 'run-aaa-00000002')
     const child = fileURLToPath(new URL('./runs-cache-child.mjs', import.meta.url))
     const runChild = <T>(args: string[]): T =>
       JSON.parse(execFileSync(process.execPath, [child, ...args], { encoding: 'utf8' })) as T
@@ -953,14 +959,23 @@ describe('verified history reuse by store revision', () => {
       readonly verifications: number
       readonly reads: number
     }
+    // Both processes sign with the same key as the records; a different key
+    // would leave both listings empty and prove nothing.
+    const key = 'test-runs-host-key-0123456789'
+    const expected = [`${firstRun.id}:one`, `${secondRun.id}:two`].sort()
     // A first process verifies the history and publishes the signed snapshot.
-    const first = runChild<Counted>(['read-counted', workspace, 'runs-cache-child-key-0123456789'])
+    const first = runChild<Counted>(['read-counted', workspace, key])
     expect(first.verifications).toBe(1)
+    expect(first.complete).toBe(true)
+    expect(first.names).toEqual(expected)
+    expect(first.names).toHaveLength(2)
     // A second process proves the same revision from the listing metadata and
     // the signed snapshot alone: the only file it reads is the snapshot itself.
-    const second = runChild<Counted>(['read-counted', workspace, 'runs-cache-child-key-0123456789'])
+    const second = runChild<Counted>(['read-counted', workspace, key])
     expect(second.verifications).toBe(0)
     expect(second.reads).toBe(1)
+    expect(second.complete).toBe(true)
+    expect(second.names).toEqual(expected)
     expect(second.names).toEqual(first.names)
   })
 

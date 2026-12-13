@@ -7911,12 +7911,19 @@ export function apply(ctx, config = {}) {
             // work needs the verified history, and that read happens before admission
             // so a slow one never blocks an independent admission. The in-process
             // snapshot keeps the common case free; its probe re-checks the store.
-            const prepareHistory = async () => auth === undefined ? [] : [...(await stableRunsCached(workspace, auth)).runs];
-            let preparedRuns;
+            // The completeness flag travels with the runs: a partial listing must
+            // never stand in for an empty history at the intake decision.
+            const prepareHistory = async () => {
+                if (auth === undefined)
+                    return { runs: [], complete: true };
+                const snapshot = await stableRunsCached(workspace, auth);
+                return { runs: [...snapshot.runs], complete: snapshot.stable };
+            };
+            let preparedHistory;
             let preparedRevision = runStoreRevision(workspace);
             const couldAct = definitions.some((definition) => evaluateDefinitionTrigger(definition, observed, { isDuplicate: () => false }).matched);
             if (couldAct) {
-                preparedRuns =
+                preparedHistory =
                     trace === undefined
                         ? await prepareHistory()
                         : await trace.measure('history-verification', prepareHistory);
@@ -7937,11 +7944,11 @@ export function apply(ctx, config = {}) {
             // A prepared listing authorizes a reservation only at the revision it was
             // read at: when another admission wrote meanwhile, release access and
             // refresh outside the hold before checking coverage again.
-            for (let attempt = 0; attempt < 2 && couldAct && preparedRuns !== undefined; attempt += 1) {
+            for (let attempt = 0; attempt < 2 && couldAct && preparedHistory !== undefined; attempt += 1) {
                 if (runStoreRevision(workspace) === preparedRevision)
                     break;
                 releaseAdmission();
-                preparedRuns = await prepareHistory();
+                preparedHistory = await prepareHistory();
                 preparedRevision = runStoreRevision(workspace);
                 trace?.begin('shared-wait');
                 releaseAdmission = await acquireAdmission(workspace, {
@@ -7952,11 +7959,11 @@ export function apply(ctx, config = {}) {
                 trace?.end('shared-wait');
             }
             if (couldAct &&
-                preparedRuns !== undefined &&
+                preparedHistory !== undefined &&
                 runStoreRevision(workspace) !== preparedRevision) {
                 // The store keeps moving: verify under the hold rather than reserve
                 // from a listing another writer already superseded.
-                preparedRuns = undefined;
+                preparedHistory = undefined;
             }
             if (cancelled()) {
                 releaseAdmission();
@@ -7964,11 +7971,19 @@ export function apply(ctx, config = {}) {
             }
             trace?.begin('shared-hold');
             try {
-                // The full run history is read only when a definition can actually act:
-                // most tool admissions never touch it.
-                let knownRunsCache = preparedRuns;
-                const knownRuns = async () => (knownRunsCache ??=
-                    auth === undefined ? [] : await listAuthenticatedRuns(workspace, auth));
+                let knownRunsCache = preparedHistory;
+                const knownRuns = async () => {
+                    if (knownRunsCache !== undefined)
+                        return knownRunsCache;
+                    const loaded = auth === undefined
+                        ? { runs: [], complete: true }
+                        : await listAuthenticatedRunsReporting(workspace, auth).then((listing) => ({
+                            runs: listing.runs,
+                            complete: listing.complete,
+                        }));
+                    knownRunsCache = loaded;
+                    return loaded;
+                };
                 const sessionSeen = seen.get(sessionId) ?? new Map();
                 seen.set(sessionId, sessionSeen);
                 const currentMetrics = turnMetrics.get(sessionId);
@@ -7977,6 +7992,7 @@ export function apply(ctx, config = {}) {
                 let concurrentIntakeReason;
                 let capacityReason;
                 let keyUnavailableReason;
+                let historyIncompleteReason;
                 let intakeDecision;
                 for (const definition of definitions) {
                     const applicability = definition.trigger.applicability === 'checkpoint-required'
@@ -8058,6 +8074,21 @@ export function apply(ctx, config = {}) {
                                 keyUnavailableReason = `workflows: the host key is unavailable, so the intake run for "${capture}" was not created; the call was refused`;
                                 continue;
                             }
+                            // An unreadable record cannot stand in for an absent run: the
+                            // gate would start a second intake over a resumable one it could
+                            // not see. Defer the admission instead of deciding on partial
+                            // history; the next call retries the read.
+                            const history = await knownRuns();
+                            if (!history.complete) {
+                                triggerRows.push({
+                                    ...row,
+                                    matched: true,
+                                    reason: 'run-suppressed',
+                                    detail: 'the run history could not be read completely; no intake run was created',
+                                });
+                                historyIncompleteReason = `workflows: the run history could not be read completely, so the intake run for "${capture}" was not created; retry the call`;
+                                continue;
+                            }
                             let decision;
                             try {
                                 decision = await evaluateIntakeGate({
@@ -8066,13 +8097,13 @@ export function apply(ctx, config = {}) {
                                     workspace,
                                     callId: String(exec.callId),
                                     definition,
-                                    runs: await knownRuns(),
+                                    runs: history.runs,
                                     receipts: await listReceipts(workspace, auth),
                                     ownedCallIds: new Set(ownedCalls.list()),
                                     changeExists: await changeDirectoryExists(workspace, capture),
                                     startRun: async (entry, name) => {
-                                        if (atRunLimit(workspace, await knownRuns()) ||
-                                            liveSlotCount(await knownRuns()) + startedThisEvent >= maxRuns) {
+                                        if (atRunLimit(workspace, (await knownRuns()).runs) ||
+                                            liveSlotCount((await knownRuns()).runs) + startedThisEvent >= maxRuns) {
                                             throw new Error('workflows-run-limit');
                                         }
                                         const run = await startRunForUnlocked(workspace, sessionId, auth, entry, { name }, dedupeKey, cancelled);
@@ -8162,8 +8193,8 @@ export function apply(ctx, config = {}) {
                             continue;
                         }
                         if (definition.settings.gate !== 'review' &&
-                            (atRunLimit(workspace, await knownRuns()) ||
-                                liveSlotCount(await knownRuns()) + startedThisEvent >= maxRuns)) {
+                            (atRunLimit(workspace, (await knownRuns()).runs) ||
+                                liveSlotCount((await knownRuns()).runs) + startedThisEvent >= maxRuns)) {
                             triggerRows.push({
                                 ...row,
                                 matched: true,
@@ -8241,6 +8272,9 @@ export function apply(ctx, config = {}) {
                 await recordEngineEvaluation(workspace, sessionId, turns.get(sessionId), 'tools/pre-execute', exec.name, `pre-execute ${exec.name}`, triggerRows);
                 if (intakeDecision?.kind === 'deny') {
                     return { kind: 'deny', reason: intakeDecision.reason };
+                }
+                if (historyIncompleteReason !== undefined) {
+                    return { kind: 'deny', reason: historyIncompleteReason };
                 }
                 if (concurrentIntakeReason !== undefined) {
                     return { kind: 'deny', reason: concurrentIntakeReason };
