@@ -213,6 +213,68 @@ describe('run store', () => {
     expect(reloaded?.steps[1]?.reason).toBe('user cancelled')
   })
 
+  it('persists the review input mode and fallback category across settlement', async () => {
+    const workspace = await tempWorkspace()
+    const reviewRun = (now: number, mode: 'snapshot' | 'live', fallbackReason?: string) => {
+      const run = createRun({
+        definition: 'task-review',
+        trigger: 'turn.stopping',
+        session: 'session-1',
+        workspace,
+        context: { name: 'auth', taskId: 'aaaaaaaaaaaaaaaa' },
+        steps: ['review'],
+        now,
+      })
+      return {
+        ...run,
+        steps: run.steps.map((step) =>
+          step.id === 'review'
+            ? {
+                ...step,
+                reviewMode: mode,
+                ...(fallbackReason === undefined ? {} : { fallbackReason }),
+              }
+            : step,
+        ),
+      }
+    }
+    // The authenticated run exposes the selection before any verdict exists.
+    const prepared = reviewRun(1_000, 'live', 'unmerged-index')
+    await writeRun(workspace, prepared, auth())
+    const reloaded = await readAuthenticatedRun(workspace, prepared.id, auth())
+    expect(reloaded?.steps[0]).toMatchObject({
+      state: 'open',
+      reviewMode: 'live',
+      fallbackReason: 'unmerged-index',
+    })
+    if (reloaded === undefined) throw new Error('expected the prepared run')
+    // Settlement preserves the same diagnostic.
+    const settled = settleStep(reloaded, 'review', 'blocked', {
+      at: 2_000,
+      reason: 'the review is settled on FINDINGS (1 P0/P1)',
+    })
+    await writeRun(workspace, settled, auth())
+    expect((await readAuthenticatedRun(workspace, prepared.id, auth()))?.steps[0]).toMatchObject({
+      state: 'blocked',
+      reviewMode: 'live',
+      fallbackReason: 'unmerged-index',
+    })
+
+    // A successful snapshot carries its mode and no fallback cause.
+    const snapshot = reviewRun(3_000, 'snapshot')
+    await writeRun(workspace, snapshot, auth())
+    const snapshotStep = (await readAuthenticatedRun(workspace, snapshot.id, auth()))?.steps[0]
+    expect(snapshotStep).toMatchObject({ reviewMode: 'snapshot' })
+    expect(snapshotStep?.fallbackReason).toBeUndefined()
+
+    // A legacy signed run without the optional fields stays readable.
+    const legacy = intakeRun(workspace, 'legacy', 4_000)
+    await writeRun(workspace, legacy, auth())
+    const legacyRead = await readAuthenticatedRun(workspace, legacy.id, auth())
+    expect(legacyRead).toEqual(legacy)
+    expect(legacyRead?.steps[0]?.reviewMode).toBeUndefined()
+  })
+
   it('prunes expired terminal runs first and keeps open runs and receipts', async () => {
     const workspace = await tempWorkspace()
     const oldCompleted = await writeAndComplete(workspace, 'old-done', 1_000)

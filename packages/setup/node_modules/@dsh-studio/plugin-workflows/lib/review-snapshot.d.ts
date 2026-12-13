@@ -5,6 +5,13 @@ import { type GitRunner } from './git.js';
  */
 export declare const SNAPSHOT_DIR = ".dsh/workflows/snapshots";
 export declare const SCRATCH_DIR = ".dsh/workflows/scratch";
+/**
+ * The fixed vocabulary for a snapshot that could not be built. The category is
+ * the decisive failing stage; the human-readable explanation is rendered from
+ * this literal, never from a raw error or a machine path.
+ */
+export declare const SNAPSHOT_FALLBACK_CATEGORIES: readonly ["repo-root", "change-outside-root", "scratch-ignore", "unmerged-index", "tree", "commit", "worktree", "artifact-copy", "digest", "thread-context"];
+export type SnapshotFallbackCategory = (typeof SNAPSHOT_FALLBACK_CATEGORIES)[number];
 export interface ReviewThreadEntry {
     readonly key: string;
     readonly [name: string]: unknown;
@@ -106,11 +113,12 @@ export declare function specInputs(changeDir: string): Promise<InputSignature>; 
  * checkout lives at the stable path of `key` (the unit key; a run id also
  * works) and replaces any leftover checkout at that path. Returns undefined
  * when it cannot be built safely; the caller reviews the live worktree with the
- * mutation guard instead and gets the cause through `onUnavailable`.
+ * mutation guard instead and gets the decisive failing stage through
+ * `onUnavailable`.
  */
 export declare function createReviewSnapshot(cwd: string, change: {
     readonly dir: string;
-}, key: string, runGit: GitRunner, signal: AbortSignal, afterCopy?: () => Promise<void> | void, onUnavailable?: (reason: string) => void, owner?: string): Promise<ReviewSnapshot | undefined>;
+}, key: string, runGit: GitRunner, signal: AbortSignal, afterCopy?: () => Promise<void> | void, onUnavailable?: (category: SnapshotFallbackCategory) => void, owner?: string): Promise<ReviewSnapshot | undefined>;
 /**
  * The reviewed input set of a review: every file the reviewer can read, with a
  * stat signature that survives an edit-read-restore (content digests do not).

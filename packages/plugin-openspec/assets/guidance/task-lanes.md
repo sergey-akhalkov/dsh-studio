@@ -20,10 +20,19 @@ OpenSpec skill.
 - Within one lane the sequential loop still runs. For two or more independent lanes, start parallel
   writers in separate git worktrees with their task ids and owned paths, merge each after its checks
   and any configured task review, then run the serial lane.
-- When any task of a lane is checked, start that lane's review at once with `workflows(action:
+- When any task of a lane is checked, start that lane's review at once. Start every due lane in the
+  same pass with one selector-free `workflows(action: "start", all: true)` call for the calling
+  session and workspace; no lane waits for another's verdict. Inspect the reported outcomes: leave a
+  unit reported `already live` alone, and address a refusal through its own remedy.
+- For a deliberately targeted unit or a fresh round, start it by selector at once: `workflows(action:
   "start", definitionId: "task-review", change: "<change>", section: "<section key>")` (or `task:
-  "<taskId>"` when the task is outside a section). Start every due lane in the same pass; no lane
-  waits for another's verdict.
+  "<taskId>"` when the task is outside a section); omit `all: true`.
+- Start each lane's task or section review from the session rooted in that lane's own worktree,
+  before merge, so a merge into the integration checkout cannot change its reviewed inputs. Collect
+  the verdict and the lane's local run record in that worktree; commit the engine-produced
+  `openspec/changes/<change>/reviews/<taskId>.json` approvals with the lane and carry them through
+  the merge, leaving `.dsh/workflows/runs/` and `.dsh/workflows/records/` local. The combined
+  revision still needs its integration review.
 - While a review runs on a frozen snapshot, keep implementing another independent lane that does
   not depend on its verdict. When the run reports that it fell back to the live worktree, a write
   can discard its verdict: restore snapshot support and re-run, or defer writes until the run

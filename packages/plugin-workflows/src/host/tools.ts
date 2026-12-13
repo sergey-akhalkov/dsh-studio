@@ -457,10 +457,14 @@ export async function executeWorkflowsTool(
           `definition "${definition.id}" refuses a model start; the user must run /workflows run ${definition.id}`,
         )
       }
-      const runs = await host.listRuns()
       const maxRuns = host.maxRuns ?? 20
-      if (definition.settings.gate !== 'review' && liveSlotCount(runs) >= maxRuns) {
-        fail(`the run limit (${String(maxRuns)}) is reached; finish or cancel an open run first`)
+      // A review start is bounded by the plan, not by the run history, so it
+      // reads no store listing for the generic limit.
+      if (definition.settings.gate !== 'review') {
+        const runs = await host.listRuns()
+        if (liveSlotCount(runs) >= maxRuns) {
+          fail(`the run limit (${String(maxRuns)}) is reached; finish or cancel an open run first`)
+        }
       }
       if (definition.settings.risk === 'high' && !(await confirmHighRisk(host, definition.name))) {
         fail(`the high-risk start of "${definition.id}" needs a direct user yes; nothing started`)

@@ -296,9 +296,17 @@ describe('openspec plugin', () => {
   it('starts every due lane at once and treats the waiting close as the verdict pause', () => {
     const text = guidance.replace(/\s+/gu, ' ')
     expect(text).toContain("When any task of a lane is checked, start that lane's review at once")
-    expect(text).toContain('section: "<section key>"')
+    expect(text).toContain('one selector-free `workflows(action: "start", all: true)` call')
+    expect(text).toContain('for the calling session and workspace')
     expect(text).toContain('Start every due lane in the same pass')
     expect(text).toContain("no lane waits for another's verdict")
+    expect(text).toContain('already live')
+    expect(text).toContain('address a refusal')
+    expect(text).toContain('section: "<section key>"')
+    expect(text).toContain('omit `all: true`')
+    expect(text).toContain("from the session rooted in that lane's own worktree")
+    expect(text).toContain('reviews/<taskId>.json')
+    expect(text).toContain('The combined revision still needs its integration review')
     expect(text).toContain(
       'While a review runs on a frozen snapshot, keep implementing another independent lane',
     )
@@ -306,6 +314,23 @@ describe('openspec plugin', () => {
     expect(text).toContain('the next turn resumes the loop on the same lane unit')
     expect(text).toContain('The waiting close approves nothing')
     expect(text).toContain('collect the record before ticking coverage or archive')
+  })
+
+  it('carries both dispatch tactics into every loaded task-lane skill body', async () => {
+    const plugin = await loadPlugin()
+    const { ctx, providers } = createContext()
+    plugin.apply(ctx)
+    const provider = providers[0]
+    if (provider === undefined) throw new Error('provider was not registered')
+    const candidates = await provider.list()
+    for (const name of ['openspec-apply-change', 'openspec-propose', 'openspec-update-change']) {
+      const candidate = candidates.find((entry) => entry.name === name)
+      if (candidate === undefined) throw new Error(`${name} was not listed`)
+      const text = ((await provider.get(candidate, {}))?.content ?? '').replace(/\s+/gu, ' ')
+      expect(text).toContain('one selector-free `workflows(action: "start", all: true)` call')
+      expect(text).toContain("the session rooted in that lane's own worktree")
+      expect(text).toContain('reviews/<taskId>.json')
+    }
   })
 
   it('ships the task-lane guidance outside the pinned asset directory', () => {

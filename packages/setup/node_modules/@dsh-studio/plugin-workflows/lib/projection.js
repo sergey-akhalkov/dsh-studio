@@ -638,6 +638,9 @@ export async function engineRuns(workspace) {
                 ...(typeof entry.failureClass === 'string'
                     ? { failureClass: safeText(entry.failureClass) }
                     : {}),
+                ...(entry.reviewMode === 'snapshot' || entry.reviewMode === 'live'
+                    ? { reviewMode: entry.reviewMode }
+                    : {}),
                 ...(typeof entry.fallbackReason === 'string'
                     ? { fallbackReason: safeText(entry.fallbackReason) }
                     : {}),

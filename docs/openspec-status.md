@@ -1552,16 +1552,37 @@ Next for that unit: land those two together in one lane, because fixing only the
 warm in-process cache unsound, and fixing only the local cache leaves the cross-process snapshot
 unproven. The acceptance test is one process that replaces a signed record with an equal-length signed
 record while the cache is warm, plus a second process that must not re-read the history to prove the
-revision it trusts. That pair landed afterwards as `bb0640d25`.
+revision it trusts.
 
-The active-change scope was corrected in the same session: the plan carries ten changes and 322 tasks
-with 79 ticked, not the six changes and 140 tasks the earlier continuation goal named. Four changes
-were never in that goal — `add-performance-tuning-automation` (0/30),
-`add-dependency-update-automation` (0/24), `add-daily-backlog-release` (0/66) and
-`reduce-review-start-latency` (0/45). The goal now covers every active change and ends with a 7.0.0
-release on a green gate; the owner archives the changes by hand.
+## Release 7.0.0-rc1 (2026-12-13)
 
-The full gate does not converge on a machine that also carries the agent work: `review-host` needs
-735 s and fails two cases, `plugin-worktrees/git.test.ts` needs 815 s, and the parity case reaches
-241 s against a 240 s limit, while each of the three passes alone. The gate therefore runs once on a
-quiet machine before the release instead of in a loop.
+The release ships the first slices of three active changes, one batch on the pinned commit
+`594fd7cb4`. `improve-session-responsiveness` 3.2 and 3.3 are done: a review start prepares its
+verified history before the workspace hold, pins it to the run-store revision, and refreshes it
+outside the hold when the revision moved, while the hold keeps the freshness check, the selection
+refresh, the coverage decision and the single reservation; the review start and the load-time
+adoption pass their owning turn and signal into the admission wait, so a stop releases the hold and
+starts nothing. `reduce-review-start-latency` 1.6, 1.11, 1.12 and 1.13 are done: a review start no
+longer reads the store for the generic run limit at either the tool or the host boundary, the single
+start exemption and its prepared history are documented, and the ten snapshot fallback categories are
+emitted at their originating stage and persisted with the selected `snapshot` or `live` mode before
+activation. `ship-review-dispatch-guidance` section 1 and 2 are done: the always-on working contract
+and the OpenSpec task-lane addendum both start each due review wave with one selector-free
+`workflows(action: "start", all: true)` call and start each lane's review in that lane's own worktree
+before merge (contract 6,295 bytes and 1,573.75 tokens against its 6,300 and 1,575 ceilings, addendum
+3,407 bytes under 4,096).
+
+The release also carries two repairs found by the CI gate rather than by the changes: the snapshot
+step merge could write `attempts: undefined`, which the host signature canonicalizer refuses, so the
+queue-off settlement, the unavailable review-status steer and the duplicate-attempt settlement
+stopped advancing; and on the Windows runner an 8.3 short temp path (`RUNNER~1`) did not compare equal
+to the long path Git reports, so the automation checkout refused a clone that was exactly where it was
+asked to be and six OpenSpec route cases mismatched their expected paths. Both are fixed with the
+repository's own regressions green.
+
+Remaining for the next batch: the rest of `reduce-review-start-latency` (the admission measurement,
+snapshot-defect reproduction with the category distribution, engine-owned task-review completion, the
+read-only diagnostics projection, and restart recovery) and the DSH-side half of
+`improve-session-responsiveness` (workspace composer before connect, chat phase status, Stop
+acknowledgement). DSH 0.3.0 stays outside the supported range; the client incompatibilities reported
+against it are tracked in issue #56.

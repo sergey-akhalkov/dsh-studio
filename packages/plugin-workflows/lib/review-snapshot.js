@@ -14,6 +14,23 @@ const SNAPSHOT_LEASE_MS = 5 * 60_000;
 const SNAPSHOT_REFRESH_MS = 30_000;
 const SNAPSHOT_SWEEP_MS = 10 * 60_000;
 const SNAPSHOT_NO_LEASE_GRACE_MS = 10 * 60_000;
+/**
+ * The fixed vocabulary for a snapshot that could not be built. The category is
+ * the decisive failing stage; the human-readable explanation is rendered from
+ * this literal, never from a raw error or a machine path.
+ */
+export const SNAPSHOT_FALLBACK_CATEGORIES = [
+    'repo-root',
+    'change-outside-root',
+    'scratch-ignore',
+    'unmerged-index',
+    'tree',
+    'commit',
+    'worktree',
+    'artifact-copy',
+    'digest',
+    'thread-context',
+];
 /** Durable copy of the Codex thread map; the snapshot checkout itself is disposable. */
 const REVIEW_THREADS_STATE = '.dsh/workflows/review-threads.json';
 const CODEX_THREADS_STATE = '.dsh/delegation/codex-review-threads.json';
@@ -770,9 +787,17 @@ async function changeCopyFilter(changeDir, source) {
  * checkout lives at the stable path of `key` (the unit key; a run id also
  * works) and replaces any leftover checkout at that path. Returns undefined
  * when it cannot be built safely; the caller reviews the live worktree with the
- * mutation guard instead and gets the cause through `onUnavailable`.
+ * mutation guard instead and gets the decisive failing stage through
+ * `onUnavailable`.
  */
 export async function createReviewSnapshot(cwd, change, key, runGit, signal, afterCopy, onUnavailable, owner) {
+    // The decisive failing stage, decided where the failure happens so a later
+    // cleanup cannot replace the original category.
+    let stage = 'repo-root';
+    const unavailable = (category) => {
+        onUnavailable?.(category);
+        return undefined;
+    };
     await sweepReviewSnapshots(cwd, runGit);
     const name = reviewSnapshotName(key);
     const root = await repositoryRoot(cwd, runGit, signal);
@@ -783,37 +808,31 @@ export async function createReviewSnapshot(cwd, change, key, runGit, signal, aft
             .join('/');
     }
     catch {
-        onUnavailable?.('the repository or change directory path could not be resolved');
-        return undefined;
+        return unavailable('repo-root');
     }
     if (relChange === '' ||
         relChange === '.' ||
         relChange === '..' ||
         relChange.startsWith('../') ||
         isAbsolute(relChange)) {
-        onUnavailable?.('the change directory is outside the repository');
-        return undefined;
+        return unavailable('change-outside-root');
     }
     try {
         await mkdir(resolve(cwd, '.dsh'), { recursive: true });
     }
     catch {
-        onUnavailable?.('the .dsh scratch directory could not be created');
-        return undefined;
+        return unavailable('scratch-ignore');
     }
     if (!(await ensureScratchIgnored(root, cwd, runGit, signal))) {
-        onUnavailable?.('the .dsh scratch directory could not be Git-ignored (add .dsh/ to .gitignore or .git/info/exclude)');
-        return undefined;
+        return unavailable('scratch-ignore');
     }
     try {
         if ((await runGit(['ls-files', '-u'], root, signal)).toString('utf8').trim() !== '') {
-            onUnavailable?.('the repository index has unmerged entries');
-            return undefined;
+            return unavailable('unmerged-index');
         }
     }
     catch {
-        onUnavailable?.('the repository index could not be read for unmerged entries');
-        return undefined;
+        return unavailable('unmerged-index');
     }
     const worktree = resolve(cwd, SNAPSHOT_DIR, name);
     const scratch = resolve(cwd, SCRATCH_DIR, `${name}.index`);
@@ -828,8 +847,7 @@ export async function createReviewSnapshot(cwd, change, key, runGit, signal, aft
         // overwriting a checkout whose evidence is still recoverable.
         const discarded = await discardSnapshotUnlocked(cwd, name, key, runGit);
         if (discarded !== 'cleared') {
-            onUnavailable?.('the previous review snapshot could not be cleaned up safely; the rebuild was deferred');
-            return undefined;
+            return unavailable('worktree');
         }
         try {
             await runGit(['worktree', 'prune'], cwd);
@@ -838,8 +856,11 @@ export async function createReviewSnapshot(cwd, change, key, runGit, signal, aft
             // Pruning is best effort.
         }
         try {
+            stage = 'tree';
             const tree = await writeInputTree(root, relChange, runGit, signal, scratch);
+            stage = 'worktree';
             await mkdir(dirname(worktree), { recursive: true });
+            stage = 'commit';
             let parent;
             try {
                 parent = (await runGit(['rev-parse', '--verify', 'HEAD'], root, signal))
@@ -864,14 +885,16 @@ export async function createReviewSnapshot(cwd, change, key, runGit, signal, aft
                 .trim();
             // One verified baseline feeds both the lease and the prepared request; a
             // transient map fault defers instead of recording a false zero.
+            stage = 'thread-context';
             const threadSequence = await readReviewThreadSequenceStrict(cwd, key);
             if (threadSequence === undefined) {
-                onUnavailable?.('the durable review-thread map could not be read; the rebuild was deferred');
-                return undefined;
+                return unavailable('thread-context');
             }
+            stage = 'worktree';
             await startSnapshotLeaseByName(cwd, name, key, undefined, owner, threadSequence);
             await runGit(['worktree', 'add', '--detach', worktree, commit], root, signal);
             await restoreReviewThreads(cwd, worktree, key);
+            stage = 'artifact-copy';
             const frozenChange = resolve(worktree, relChange);
             await mkdir(dirname(frozenChange), { recursive: true });
             await cp(change.dir, frozenChange, {
@@ -882,6 +905,7 @@ export async function createReviewSnapshot(cwd, change, key, runGit, signal, aft
             });
             if (afterCopy !== undefined)
                 await afterCopy();
+            stage = 'digest';
             const frozenSpec = await specDigest(frozenChange);
             return {
                 tree,
@@ -893,9 +917,10 @@ export async function createReviewSnapshot(cwd, change, key, runGit, signal, aft
             };
         }
         catch {
-            await discardSnapshotUnlocked(cwd, name, key, runGit);
-            onUnavailable?.('the snapshot worktree could not be built (git error during snapshot creation)');
-            return undefined;
+            // The category was decided before this cleanup: a failed removal cannot
+            // replace the decisive stage.
+            await discardSnapshotUnlocked(cwd, name, key, runGit).catch(() => undefined);
+            return unavailable(stage);
         }
     });
 }

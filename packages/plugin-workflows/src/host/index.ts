@@ -226,6 +226,7 @@ import {
   readReviewThreadSequenceStrict,
   reviewedInputs,
   reviewInputTree,
+  type SnapshotFallbackCategory,
   scopedReviewTree,
   signatureHash,
   specInputs,
@@ -267,6 +268,8 @@ import {
   liveSlotCount,
   MAX_CONTEXT_BYTES,
   pruneRuns,
+  type ReviewMode,
+  type RunStep,
   readAuthenticatedRun,
   readRunStoreProof,
   reviewContextWithinBound,
@@ -6421,8 +6424,6 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
     return published
   }
   /** Persist an advance unless the run's snapshot, session or state moved. */
-  /** A bounded snapshot-fallback cause per run id, kept until the step settles. */
-  const fallbackReasons = new Map<string, string>()
   const persistRunLocked = async (
     workspace: string,
     run: WorkflowRun,
@@ -6490,32 +6491,33 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
     )
     const withAttempts = (): WorkflowRun => {
       const storedSteps = new Map(current.steps.map((step) => [step.id, step]))
-      const fallback = fallbackReasons.get(run.id)
-      const source =
-        fallback === undefined
-          ? run
-          : {
-              ...run,
-              steps: run.steps.map((step) =>
-                reviewStepIds.has(step.id) && step.fallbackReason === undefined
-                  ? { ...step, fallbackReason: fallback.slice(0, 200) }
-                  : step,
-              ),
-            }
-      let changed = source !== run
       // The queue's live facts cover the window before its write lands: this
       // lifecycle snapshot may otherwise predate the retry stamp entirely.
       const live = reviewScheduler.attemptFacts(run.id)
-      const steps = source.steps.map((step) => {
-        // Only a review step carries retry facts across a stale lifecycle
-        // write; a non-review step keeps the gate's own counts and resets.
+      let changed = false
+      const steps = run.steps.map((step) => {
+        // Only a review step carries retry and input-selection facts across a
+        // stale lifecycle write; a non-review step keeps the gate's own counts.
         if (!reviewStepIds.has(step.id)) return step
         const stored = storedSteps.get(step.id)
-        if (stored?.attempts === undefined && live.attempts === undefined) return step
+        // A settlement write built from a run snapshot without the selection
+        // keeps the durable one; a step whose own preparation selected a mode
+        // is the newer fact, and its absent cause clears a replaced attempt's.
+        const reviewMode = step.reviewMode ?? stored?.reviewMode
+        const fallbackReason =
+          step.reviewMode !== undefined
+            ? step.fallbackReason
+            : (step.fallbackReason ?? stored?.fallbackReason)
+        const retryKnown = stored?.attempts !== undefined || live.attempts !== undefined
         const incoming = step.attempts
         const base = Math.max(stored?.attempts ?? 0, live.attempts ?? 0)
-        const attempts =
-          incoming === undefined ? base : incoming === 0 ? 0 : Math.max(incoming, base)
+        const attempts = !retryKnown
+          ? incoming
+          : incoming === undefined
+            ? base
+            : incoming === 0
+              ? 0
+              : Math.max(incoming, base)
         const settled = step.state === 'done' || step.state === 'cancelled'
         // A failed attempt keeps its class visible while the unit is still due;
         // a successful settlement must never inherit an old retry class.
@@ -6524,33 +6526,27 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
         // failure class must not be restored by this stale lifecycle write.
         const failureClass =
           !settled && attempts !== 0 && step.failureClass === undefined ? retryClass : undefined
-        // A settlement write built from an earlier snapshot must not drop the
-        // fallback cause the live step already carries.
-        const fallbackReason =
-          stored?.fallbackReason !== undefined && step.fallbackReason === undefined
-            ? stored.fallbackReason
-            : undefined
-        if (
-          attempts === step.attempts &&
-          failureClass === undefined &&
-          fallbackReason === undefined
-        ) {
+        const selectionChanged =
+          reviewMode !== step.reviewMode || fallbackReason !== step.fallbackReason
+        if (attempts === step.attempts && failureClass === undefined && !selectionChanged) {
           return step
         }
         changed = true
+        const { fallbackReason: _staleReason, reviewMode: _staleMode, ...rest } = step
         return {
-          ...step,
-          attempts,
+          ...rest,
+          // An absent count is omitted, never written: a signed payload cannot
+          // carry an explicitly undefined field.
+          ...(attempts === undefined ? {} : { attempts }),
           ...(failureClass === undefined ? {} : { failureClass }),
+          ...(reviewMode === undefined ? {} : { reviewMode }),
           ...(fallbackReason === undefined ? {} : { fallbackReason }),
         }
       })
-      return changed ? { ...source, steps } : source
+      return changed ? { ...run, steps } : run
     }
     const merged = withAttempts()
     if (merged !== current) await writeCommit(workspace, merged, auth, cancelled)
-    // The cause is durably on the step now; drop the pending copy.
-    if (merged !== current && fallbackReasons.has(run.id)) fallbackReasons.delete(run.id)
     // A disposal can fence the session during the write; the lock serializes
     // the writers, but the fence and the session generation are set
     // synchronously, so re-check both after the write.
@@ -6581,6 +6577,45 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
         cancelled,
       ),
     )
+  /**
+   * Record the review attempt's selected input mode and fallback cause on its
+   * step. The write keeps the stored revision: a diagnostic never advances the
+   * lifecycle an in-flight advance was guarded by.
+   */
+  const persistReviewMode = async (
+    workspace: string,
+    runId: string,
+    stepId: string,
+    reviewMode: ReviewMode,
+    fallbackReason?: SnapshotFallbackCategory,
+  ): Promise<void> => {
+    const auth = storedAuth
+    if (auth === undefined) return
+    try {
+      const stored = await readAuthenticatedRun(workspace, runId, auth)
+      if (stored === undefined) return
+      const entry = stored.steps.find((step) => step.id === stepId)
+      if (
+        entry === undefined ||
+        (entry.reviewMode === reviewMode && entry.fallbackReason === fallbackReason)
+      ) {
+        return
+      }
+      const { fallbackReason: _previous, ...rest } = entry
+      const step: RunStep = {
+        ...rest,
+        reviewMode,
+        ...(fallbackReason === undefined ? {} : { fallbackReason }),
+      }
+      const stamped: WorkflowRun = {
+        ...stored,
+        steps: stored.steps.map((candidate) => (candidate.id === stepId ? step : candidate)),
+      }
+      await persistRun(workspace, stamped, auth, runGeneration(runId), undefined, stored.updatedAt)
+    } catch {
+      // The selection is a diagnostic; a failed write never fails the review.
+    }
+  }
   /**
    * Commit one resume inside the caller's per-run lock. A disposal that lands
    * while the write is pending keeps its interrupted state instead of the
@@ -6977,7 +7012,12 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
       // start nothing; only the explicit round may adopt without autostart.
       if (!explicit && !reviewAutostartAllows(false, config.reviewAutostart)) continue
       adoptionAttempts.add(run.id)
-      const release = await acquireAdmission(workspace)
+      // The adoption inherits the owner event's cancellation: a stop ends the
+      // shared wait instead of parking it behind a slow predecessor.
+      const release = await acquireAdmission(workspace, {
+        session: sessionId,
+        ...(signal === undefined ? {} : { signal }),
+      })
       try {
         if (signal?.aborted ?? false) break
         const started = await startOrResumeReview({
@@ -7936,7 +7976,11 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
             const sequence = await reviewThreadBaseline()
             return sequence === undefined ? {} : { threadSequence: sequence }
           }
+          // The decisive fallback stage of this preparation attempt: reset when
+          // a preparation starts and set only by a snapshot that could not be built.
+          let fallbackCategory: SnapshotFallbackCategory | undefined
           const prepareInputs = async (signature: InputSignature): Promise<PreparedReview> => {
+            fallbackCategory = undefined
             // The change's plan headings declare the code paths the change owns;
             // the scoped digest binds only those, so an unrelated commit does not
             // make a settled unit due again. A plan with no owned paths keeps the
@@ -7989,12 +8033,11 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
                 defaultGit,
                 AbortSignal.timeout(reviewTimeoutMs()),
                 undefined,
-                (reason: string) => fallbackReasons.set(reviewRun.id, reason.slice(0, 200)),
+                (category) => {
+                  fallbackCategory = category
+                },
                 reviewRun.id,
-              ).catch(() => {
-                fallbackReasons.set(reviewRun.id, 'the snapshot could not be built')
-                return undefined
-              })
+              )
               if (snapshot !== undefined) {
                 // The record binds the frozen content tree, so a write between the
                 // live hash and the snapshot cannot leave a PASS for code the
@@ -8083,12 +8126,11 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
               defaultGit,
               AbortSignal.timeout(reviewTimeoutMs()),
               undefined,
-              (reason: string) => fallbackReasons.set(reviewRun.id, reason.slice(0, 200)),
+              (category) => {
+                fallbackCategory = category
+              },
               reviewRun.id,
-            ).catch(() => {
-              fallbackReasons.set(reviewRun.id, 'the snapshot could not be built')
-              return undefined
-            })
+            )
             const liveTree = await worktreeDigest(workspace, defaultGit).catch(() => undefined)
             // Re-resolve the section from the live plan: the submitted covered set
             // never widens, and a changed checkbox needs a fresh review.
@@ -8258,6 +8300,8 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
                   : reviewDigest({ scope: 'task', specDigest, tree: liveTree }),
             }
           }
+          const selectedModeOf = (prepared: ReviewRunInput['prepared']): ReviewMode =>
+            prepared.reviewCwd === undefined ? 'live' : 'snapshot'
           let current: PreparedReview
           try {
             current = await prepareInputs(captured)
@@ -8276,6 +8320,16 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
             await discardReviewSnapshot(workspace, unitKey, defaultGit).catch(() => undefined)
             return undefined
           }
+          // The authenticated run exposes the chosen input before the reviewer is
+          // admitted; a successful snapshot never carries a fallback cause.
+          const selectedMode = selectedModeOf(current.prepared)
+          await persistReviewMode(
+            workspace,
+            reviewRun.id,
+            step.id,
+            selectedMode,
+            selectedMode === 'live' ? fallbackCategory : undefined,
+          )
           // A queued entry re-checks the live source set when a slot frees; one
           // re-preparation replaces the identity atomically before the start.
           const reprepare = async (alreadyReprepared: boolean): Promise<ReviewReprepareOutcome> => {
@@ -8314,6 +8368,16 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
             captured = next
             capturedHash = nextHash
             current = await prepareInputs(next)
+            // A replacement attempt publishes its own mode and cause; a safe
+            // snapshot clears the replaced attempt's live-fallback diagnostic.
+            const replacedMode = selectedModeOf(current.prepared)
+            await persistReviewMode(
+              workspace,
+              reviewRun.id,
+              step.id,
+              replacedMode,
+              replacedMode === 'live' ? fallbackCategory : undefined,
+            )
             return {
               kind: 'replaced',
               prepared: current.prepared,
@@ -8322,8 +8386,18 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
               ...(nextTask === undefined ? {} : { task: nextTask }),
             }
           }
+          // The scheduler settles from this run: a step that predates this
+          // attempt must not carry an older selection back over the durable one.
+          const settlementRun: WorkflowRun = {
+            ...reviewRun,
+            steps: reviewRun.steps.map((entry) => {
+              if (entry.reviewMode === undefined && entry.fallbackReason === undefined) return entry
+              const { reviewMode: _mode, fallbackReason: _reason, ...rest } = entry
+              return rest
+            }),
+          }
           const request: ReviewRunInput = {
-            run: reviewRun,
+            run: settlementRun,
             definition: reviewDefinition,
             step,
             reviewer: resolved.reviewer,
@@ -8359,7 +8433,7 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
           }
           const admission = await reviewScheduler.enqueue({
             workspace,
-            run: reviewRun,
+            run: settlementRun,
             request,
             rule: reviewRule,
             change,
@@ -8373,7 +8447,12 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
           // A live successor already covers this unit: this attempt is terminal,
           // not a waiter, and writes no record.
           if (admission.kind === 'duplicate' && admission.runId !== reviewRun.id) {
-            return settleDuplicateReviewAttempt(reviewRun, step.id, admission.runId, journal.time())
+            return settleDuplicateReviewAttempt(
+              settlementRun,
+              step.id,
+              admission.runId,
+              journal.time(),
+            )
           }
           // The review is admitted (or a duplicate is already live): the step
           // stays open and the background settlement writes the record.
@@ -8464,11 +8543,16 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
     cancelled?: () => boolean,
   ): Promise<WorkflowRun> => {
     const entryGeneration = sessionGeneration(sessionId)
-    const runs = await listAuthenticatedRuns(workspace, auth)
-    if (atRunLimit(workspace, runs) && !isReviewDefinition(definition)) {
-      throw new Error(
-        `the run limit (${String(maxRuns)}) is reached; finish or cancel an open run first`,
-      )
+    // A review start is exempt from the generic open-run limit: the number of due
+    // units is bounded by the plan, not by the run history, so it reads no full
+    // listing for that check. That listing is the expensive part of admission.
+    if (!isReviewDefinition(definition)) {
+      const runs = await listAuthenticatedRuns(workspace, auth)
+      if (atRunLimit(workspace, runs)) {
+        throw new Error(
+          `the run limit (${String(maxRuns)}) is reached; finish or cancel an open run first`,
+        )
+      }
     }
     reserveStart(workspace)
     try {
@@ -8697,11 +8781,13 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
     readonly section: boolean
     /** The caller's session: a resume marker alone covers only for its owner. */
     readonly session: string
+    /** A history the caller prepared outside the hold and pinned to its revision. */
+    readonly runs?: readonly WorkflowRun[]
   }): Promise<{ complete?: WorkflowRun; partial?: WorkflowRun }> => {
     const resumedHere = resumedReviewUnits.get(
       `${input.workspace}\u0000${input.definition.id}\u0000${input.reviewKey}`,
     )
-    const runs = await listAuthenticatedRuns(input.workspace, input.auth)
+    const runs = input.runs ?? (await listAuthenticatedRuns(input.workspace, input.auth))
     const live = runs.filter(
       (run) =>
         run.definition.id === input.definition.id &&
@@ -8808,6 +8894,8 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
      * no resume and no fresh run until an owner event supplies cancellation.
      */
     readonly deferred?: string
+    /** The history prepared outside admission, pinned to the store revision. */
+    readonly runs?: readonly WorkflowRun[]
     readonly create: (
       context: Readonly<Record<string, unknown>>,
       cancelled?: () => boolean,
@@ -9061,6 +9149,7 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
         ids,
         section: context.section !== undefined,
         session: input.sessionId,
+        ...(input.runs === undefined ? {} : { runs: input.runs }),
       })
       if (coverage.complete !== undefined) return { kind: 'live', run: coverage.complete }
       if (coverage.partial !== undefined) {
@@ -9194,6 +9283,7 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
         ids: refreshed.ids,
         section: refreshed.context.section !== undefined,
         session: input.sessionId,
+        ...(input.runs === undefined ? {} : { runs: input.runs }),
       })
       if (coverage.complete !== undefined) {
         decision = { kind: 'live', run: coverage.complete }
@@ -12898,7 +12988,50 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
         // Whether an existing run already covered the unit: the batch form
         // reports that unit live instead of started.
         let reused = false
-        const release = await acquireAdmission(workspace)
+        // A review start reads the run history before the shared hold, so a slow
+        // read of a large store never blocks an independent admission. The hold
+        // keeps the freshness check, the selection refresh, the coverage decision
+        // and the single reservation; a revision that moved meanwhile refreshes
+        // the listing outside the hold first.
+        let preparedHistory: WorkflowRun[] | undefined
+        let preparedRevision = runStoreRevision(workspace)
+        const stoppedReview = (): Error => new Error('the review start was stopped by the user')
+        const reviewWait =
+          reviewStep === undefined
+            ? undefined
+            : {
+                session: sessionId,
+                ...(startTurn === undefined ? {} : { turn: startTurn }),
+                ...(entrySignal === undefined ? {} : { signal: entrySignal }),
+              }
+        if (reviewStep !== undefined) {
+          preparedHistory = await listAuthenticatedRuns(workspace, auth)
+          preparedRevision = runStoreRevision(workspace)
+          if (cancelled()) throw stoppedReview()
+        }
+        let release = await acquireAdmission(workspace, reviewWait)
+        if (reviewStep !== undefined && cancelled()) {
+          // A turn that stopped while the queue waited starts nothing.
+          release()
+          throw stoppedReview()
+        }
+        for (let attempt = 0; attempt < 2 && reviewStep !== undefined; attempt += 1) {
+          if (runStoreRevision(workspace) === preparedRevision) break
+          release()
+          preparedHistory = await listAuthenticatedRuns(workspace, auth)
+          preparedRevision = runStoreRevision(workspace)
+          if (cancelled()) throw stoppedReview()
+          release = await acquireAdmission(workspace, reviewWait)
+          if (reviewStep !== undefined && cancelled()) {
+            release()
+            throw stoppedReview()
+          }
+        }
+        if (reviewStep !== undefined && runStoreRevision(workspace) !== preparedRevision) {
+          // The store kept moving: read under the hold rather than decide coverage
+          // from a listing another writer already superseded.
+          preparedHistory = undefined
+        }
         try {
           if (reviewStep === undefined) {
             run = await startRunForUnlocked(
@@ -12942,7 +13075,11 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
                   ? [values.taskId]
                   : []
             const wanted = idsOf(context)
-            const live = (await listAuthenticatedRuns(workspace, auth)).filter((candidate) => {
+            // The listing prepared outside the hold, or a read here when it could
+            // not be pinned to the current revision.
+            const history = preparedHistory ?? (await listAuthenticatedRuns(workspace, auth))
+            preparedHistory = undefined
+            const live = history.filter((candidate) => {
               if (
                 candidate.definition.id !== definition.id ||
                 candidate.context.name !== context.name
@@ -13016,6 +13153,7 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
                 explicit: true,
                 cancelled,
                 ...(pending === undefined ? {} : { deferred: pending }),
+                runs: history,
                 create: (selection, createCancelled) =>
                   startRunForUnlocked(
                     workspace,
