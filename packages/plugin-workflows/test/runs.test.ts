@@ -1,3 +1,5 @@
+import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import {
   mkdir,
   mkdtemp,
@@ -13,6 +15,7 @@ import {
 } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, it } from 'vitest'
 import { HostAuth } from '../src/host/host-auth.ts'
 import {
@@ -827,7 +830,21 @@ it.runIf(process.platform === 'win32')(
 )
 
 describe('verified history reuse by store revision', () => {
-  it('reuses another process’s verified listing at the same revision instead of re-reading the files', async () => {
+  /** The content-bound revision the listing writes and reads. */
+  async function contentRevision(workspace: string): Promise<string> {
+    const entries = await storedRuns(workspace)
+    const bound = await Promise.all(
+      entries.map(async (entry) => ({
+        ...entry,
+        contentDigest: createHash('sha256')
+          .update(await readFile(runPath(workspace, entry.id)))
+          .digest('hex'),
+      })),
+    )
+    return listingRevision(bound)
+  }
+
+  it('reuses another process’s verified listing at the same revision without re-verifying the files', async () => {
     const workspace = await tempWorkspace()
     const first = await writeAndComplete(workspace, 'one', 1_000, 'run-aaa-00000001')
     const second = await writeAndComplete(workspace, 'two', 2_000, 'run-aaa-00000002')
@@ -846,15 +863,59 @@ describe('verified history reuse by store revision', () => {
     >
     expect(snapshot.authority).toBe(auth().authority())
     expect(typeof snapshot.signature).toBe('string')
-    expect(snapshot.revision).toBe(listingRevision(await storedRuns(workspace)))
-    // A second process at the same revision obtains the same result. The run
-    // files are not read again or re-verified: the only remaining copy of the
-    // state is the host-signed snapshot (removing a file would change the
-    // revision and force a full verification).
+    expect(snapshot.revision).toBe(await contentRevision(workspace))
+    // A second process at the same revision obtains the same result. The file
+    // bytes are read to bind the revision, but they are neither parsed nor
+    // signature-checked: the only remaining copy of the state is the
+    // host-signed snapshot (removing a file would change the revision and force
+    // a full verification).
     const reused = await verify()
     expect(fullVerifications).toHaveLength(1)
     expect(reused.runs).toEqual(verified.runs)
     expect(reused.complete).toBe(true)
+  })
+
+  it('reads a same-size, same-mtime replacement by another process instead of the published listing', async () => {
+    const workspace = await tempWorkspace()
+    const key = 'runs-cache-child-key-0123456789'
+    const mtimeMs = 1_700_000_000_123
+    const child = fileURLToPath(new URL('./runs-cache-child.mjs', import.meta.url))
+    const runChild = <T>(args: string[]): T =>
+      JSON.parse(execFileSync(process.execPath, [child, ...args], { encoding: 'utf8' })) as T
+    type Read = {
+      readonly first: { names: string[]; verifications: number; complete: boolean }
+      readonly second: { names: string[]; verifications: number; complete: boolean }
+    }
+    // One process prepares two signed runs of identical length and, after the
+    // first is written, the exact same mtime.
+    const prepared = runChild<{
+      id: string
+      mtimeMs: number
+      replacementSize: number
+    }>(['prepare', workspace, key, String(mtimeMs)])
+    const id = prepared.id
+    expect(prepared.mtimeMs).toBe(mtimeMs)
+    // A second process publishes a verified listing without a full read later.
+    const published = runChild<Read>(['read', workspace, key])
+    expect(published.first).toEqual({ names: [`${id}:one`], verifications: 1, complete: true })
+    expect(published.second).toEqual({ names: [`${id}:one`], verifications: 0, complete: true })
+    // A third process replaces the signed run with the other signed run: same
+    // byte length and mtime, different content and signature.
+    const target = runPath(workspace, id)
+    const before = await stat(target)
+    const replacement = await readFile(join(workspace, 'replacement.json'))
+    expect(replacement.length).toBe(before.size)
+    expect(prepared.replacementSize).toBe(before.size)
+    await writeFile(target, replacement)
+    await utimes(target, new Date(mtimeMs), new Date(mtimeMs))
+    const after = await stat(target)
+    expect(after.size).toBe(before.size)
+    expect(after.mtimeMs).toBe(before.mtimeMs)
+    // The published listing belongs to the old bytes: a fresh process must
+    // verify the history again and report the replacement.
+    const reread = runChild<Read>(['read', workspace, key])
+    expect(reread.first).toEqual({ names: [`${id}:two`], verifications: 1, complete: true })
+    expect(reread.second).toEqual({ names: [`${id}:two`], verifications: 0, complete: true })
   })
 
   it('verifies again after tampering instead of trusting altered evidence', async () => {
@@ -924,8 +985,9 @@ describe('verified history reuse by store revision', () => {
     expect(afterForge.runs.find((entry) => entry.id === run.id)?.status).toBe('completed')
     // Another signing authority can prove neither the snapshot nor the runs.
     const other = HostAuth.fromKey('another-host-key-0123456789')
-    const revision = listingRevision(await storedRuns(workspace))
-    expect(await readVerifiedSnapshot(workspace, other, revision)).toBeUndefined()
+    expect(
+      await readVerifiedSnapshot(workspace, other, await contentRevision(workspace)),
+    ).toBeUndefined()
     expect((await listAuthenticatedRunsReporting(workspace, other)).runs).toEqual([])
   })
 

@@ -10,6 +10,7 @@ import {
   rename,
   rm,
   stat,
+  utimes,
   writeFile,
 } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -8976,6 +8977,97 @@ describe('intake runtime', () => {
     })
     const all = await runs.listAuthenticatedRuns(workspace, auth)
     expect(all.filter((entry) => entry.definition.id === 'change-intake')).toHaveLength(1)
+  })
+
+  it('never reuses a run listing read across a deletion by another process', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await tempWorkspace()
+    const host = fakeHost(workspace)
+    apply(host.ctx as never)
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    const runs = await import('../src/host/runs.ts')
+    const { HostAuth } = await import('../src/host/host-auth.ts')
+    const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+    const completedIntake = (name: string, id: string, now: number) => {
+      let run = runs.createRun({
+        definition: 'change-intake',
+        trigger: 'tool.pre-execute',
+        session: 'session-0',
+        workspace,
+        context: { name },
+        steps: ['requirements', 'approval'],
+        id,
+        now,
+      })
+      run = runs.settleStep(run, 'requirements', 'done', { at: now + 1 })
+      run = runs.settleStep(run, 'approval', 'done', { at: now + 2 })
+      return runs.setRunStatus(run, 'completed', now + 3)
+    }
+    // The completed intake is the evidence that would allow the call; the
+    // filler run keeps the read busy after the intake has already been read.
+    const allowed = completedIntake('auth', 'run-cache-intake', 1_000)
+    await runs.writeRun(workspace, allowed, auth)
+    await runs.writeRun(workspace, completedIntake('other', 'run-cache-filler', 2_000), auth)
+    // Fix the listing order: the intake is read first, the filler second.
+    await utimes(
+      runs.runPath(workspace, allowed.id),
+      new Date(1_700_000_000_000),
+      new Date(1_700_000_000_000),
+    )
+    await utimes(
+      runs.runPath(workspace, 'run-cache-filler'),
+      new Date(1_700_000_001_000),
+      new Date(1_700_000_001_000),
+    )
+    // Hold the close's read on the later file, then let another process delete
+    // the intake file. The first read of the pair seeds trigger identities; the
+    // second is the close's cache read, so the intake is already read when the
+    // deletion lands and the directory marker moves through that read.
+    let fillerReads = 0
+    let releaseRead: () => void = () => undefined
+    const readGate = new Promise<void>((resolve) => {
+      releaseRead = resolve
+    })
+    let paused = (): void => undefined
+    const pausedGate = new Promise<void>((resolve) => {
+      paused = resolve
+    })
+    runStoreFaults.pauseNextRead = readGate
+    runStoreFaults.onReadPaused = () => paused()
+    runStoreFaults.pauseReadFor = (path) => {
+      if (!path.endsWith('/runs/run-cache-filler.json')) return false
+      fillerReads += 1
+      return fillerReads === 2
+    }
+    const closing = host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
+    await pausedGate
+    expect(fillerReads).toBe(2)
+    execFileSync(
+      process.execPath,
+      [
+        '-e',
+        `require('node:fs').unlinkSync(${JSON.stringify(runs.runPath(workspace, allowed.id))})`,
+      ],
+      { stdio: 'ignore' },
+    )
+    releaseRead()
+    await closing
+    // The close must not have pinned the deleted record: the admission reads
+    // the fresh store and starts a new intake instead of trusting the cached
+    // completed one.
+    const decision = (await host.emit(
+      'tools/pre-execute',
+      {
+        agent: host.agent,
+        callId: 'call-after-delete',
+        name: 'pwsh',
+        arguments: { command: 'openspec new change auth' },
+      },
+      async () => ({ kind: 'continue' }),
+    )) as { kind?: string; reason?: string } | undefined
+    expect(decision?.kind).toBe('deny')
+    expect(decision?.reason).toContain('started')
+    expect(decision?.reason).not.toContain('is completed')
   })
 })
 
