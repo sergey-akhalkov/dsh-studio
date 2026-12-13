@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import type { CommandRunner } from './command.js'
 import { type BacklogConfig, jobById, readBacklogConfig } from './config.js'
-import { appTokenEnv } from './github.js'
+import { appTokenEnv, isAppLogin } from './github.js'
 import {
   emptyPublication,
   ensureStateDirectory,
@@ -344,22 +344,13 @@ interface GithubIssue {
   readonly comments?: readonly { readonly body?: unknown }[]
 }
 
-const APP_SUFFIX = '[bot]'
-
 /** Whether the author is the configured GitHub App in the CLI's response format. */
 function isAppAuthor(issue: GithubIssue, identity: IdentityRecord): boolean {
   const login = issue.author?.login
   if (typeof login !== 'string') return false
-  const slug = identity.appLogin.endsWith(APP_SUFFIX)
-    ? identity.appLogin.slice(0, -APP_SUFFIX.length)
-    : identity.appLogin
   // `gh` serializes an app bot as `app/<slug>` with `is_bot: true`; older
   // responses use `<slug>[bot]`, which is why both forms are accepted.
-  const expected =
-    login === identity.appLogin ||
-    login === `app/${slug}` ||
-    (identity.appLogin.endsWith(APP_SUFFIX) && login === slug)
-  return expected && issue.author?.is_bot === true
+  return isAppLogin(login, identity.appLogin) && issue.author?.is_bot === true
 }
 
 function parseJson(text: string, what: string): unknown {

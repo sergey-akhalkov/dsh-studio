@@ -15,7 +15,8 @@ GitHub review and green checks, never force-pushes, and never writes a review ve
 ## Inputs
 
 - Registry: `.dsh/backlog.json`. The `monitor` job is the one entry of kind `monitor`.
-- Tools: `backlog_monitor`, `backlog_lock`, `backlog_claim`, `backlog_board`.
+- Tools: `backlog_monitor`, `backlog_lock`, `backlog_claim`, `backlog_board`, and the `workflows` tool
+  for the explicit integration-review start.
 - The GitHub reads and writes use the app installation token. The app never approves its own pull
   request; the owner's user account is the only approver.
 
@@ -27,12 +28,15 @@ request with the ignored-review lines. Then run each planned action once.
 
 - Only an `APPROVED` review by the repository owner's account, on the presented head, submitted after
   the presentation comment counts. The app's own reviews and comments and a foreign account's review
-  are ignored and reported.
+  are ignored and reported. The app is recognised in both GitHub forms (`<slug>[bot]` and the CLI's
+  `app/<slug>`); do not compare the login literally.
 - A `CHANGES_REQUESTED` review, an owner comment, and a `DISMISSED` review are remarks or revoked
-  approvals: they never merge, they update the branch or unarchive it.
+  approvals: they never merge, they update the branch or unarchive it. A remark already handled before
+  the approval or the archive commit never decides a later action again.
 - A review before the presentation and a review of an older head authorize nothing. A new head needs a
   new presentation, a new review, and a new approval.
-- A review is processed once. The monitor record holds the processed review ids.
+- A review is processed once. The monitor record holds the processed review ids and the processed-remark
+  boundary.
 - The approval record names the review's own commit, which is the presented and current head. Every
   write re-reads the head, the reviews, the remarks, the checks, and the receipt first: `present`,
   `approve`, `merge`, `update`, `unarchive`, and `archive` run only while the current decision names
@@ -59,17 +63,21 @@ request with the ignored-review lines. Then run each planned action once.
    the archive. It never authorizes the H2 merge. When the receipt does not match the current
    whole-spec `PASS`, the monitor re-presents the plan B head; the owner approves it, `approve` signs
    the B receipt, and the archive resumes.
-2. `archive-prepare` checks H1 against the presented head, the local branch head, the live GitHub
-   pull-request head, and the archive-time receipt digest. The agent session then runs the standard
-   shell `openspec archive <name> --yes`; the workflows gate enforces the current integration `PASS`,
-   all required steps, and the digest comparison. A green integration `PASS` with an open required
-   step still refuses, and the branch and change directory stay unchanged. Report the refusal; never
-   work around it.
-3. `commit-archive` reads the same H1 binding again immediately before the commit and pushes the
-   archive commit as H2 — one commit on the same branch. A branch that moved, a dismissed review, or
-   a replaced receipt refuses the commit and pushes nothing. The merge waits for the owner's
-   `APPROVED` review on H2 and every check on H2 to pass. `action: "merge"` refuses an implementation
-   head that is not the recorded archive commit.
+2. After H1 is recorded, `action: "review"` returns the explicit `workflows` start for
+   `integration-review` on the final branch. Check out `automation/impl/<name>` under the checkout lock,
+   run that start, and wait for a current integration `PASS`; the monitor keeps refusing the archive
+   until it exists. Then `archive-prepare` checks H1 against the presented head, the live GitHub
+   pull-request head, and the live `APPROVED` owner review on H1, plus the local branch head and the
+   archive-time receipt digest. The agent session then runs the standard shell
+   `openspec archive <name> --yes`; the workflows gate enforces the current integration `PASS`, all
+   required steps, and the digest comparison. A green integration `PASS` with an open required step
+   still refuses, and the branch and change directory stay unchanged. Report the refusal; never work
+   around it.
+3. `commit-archive` reads the same H1 binding again immediately before the commit — including a live
+   `APPROVED` owner review on H1 — and pushes the archive commit as H2 — one commit on the same branch.
+   A branch that moved, a dismissed review, or a replaced receipt refuses the commit and pushes
+   nothing. The merge waits for the owner's `APPROVED` review on H2 and every check on H2 to pass.
+   `action: "merge"` refuses an implementation head that is not the recorded archive commit.
 4. A remark after the archive commit but before the merge: `action: "unarchive"` restores the change
    under `openspec/changes/<name>/`, pushes a new head, and requires a new approval; the old approval
    applies to nothing. A remark the owner approved afterwards still restores first: the order is the
@@ -77,11 +85,15 @@ request with the ignored-review lines. Then run each planned action once.
 
 ## Remarks, conflicts, and escalation
 
-- A remark updates the branch under the checkout lock: checkout the pull-request branch and merge the
-  base into it with a merge commit, then push an ordinary update. Re-run the affected validation and
-  reviews; the new head is presented for a new approval. Never amend or force-push.
+- A remark updates the branch under the checkout lock: checkout the pull-request branch, **fetch the
+  live base**, and merge it into the branch with a merge commit, then push an ordinary update. Re-run
+  the affected validation and reviews; the new head is presented for a new approval. Never amend or
+  force-push. When the update answers a remark, apply the change the remark asks for on the branch,
+  commit and push it, and re-run the checks and reviews; a returned `fixRequired` names the remark
+  content and is never ignored. An update that changes no head pushes nothing and re-runs nothing.
 - A conflicting branch takes the same base merge. If the merge conflicts, abort it, leave the branch
-  unchanged, and escalate instead of forcing anything.
+  unchanged, and escalate instead of forcing anything. An archived branch that gains a new head records
+  that head as the archive state and then needs its own approval.
 - Escalate a stall (no owner activity inside the configured window) or a repeated check failure once
   per pull request. A second scan reports the same condition without a second escalation.
 

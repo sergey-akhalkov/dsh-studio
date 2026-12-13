@@ -243,6 +243,19 @@ describe('monitor review filter', () => {
     })
     expect(moved?.action).toBe('present')
   })
+
+  it('recognises the app in the GitHub CLI format and still refuses foreign authors and forks', () => {
+    const cliApp = plan({ pullRequest: { ...entry().pullRequest, author: 'app/dsh-agent' } })
+    expect(cliApp?.kind).toBe('proposal')
+    expect(cliApp?.action).toBe('approve')
+    // The foreign-author and fork refusals stay.
+    expect(plan({ pullRequest: { ...entry().pullRequest, author: 'stranger' } })?.action).toBe(
+      'ignore',
+    )
+    expect(
+      plan({ pullRequest: { ...entry().pullRequest, headRepositoryOwner: 'fork' } })?.action,
+    ).toBe('ignore')
+  })
 })
 
 describe('monitor decisions', () => {
@@ -283,7 +296,7 @@ describe('monitor decisions', () => {
         ...overrides,
       })
     expect(implementation()?.action).toBe('archive')
-    expect(implementation({ integration: false })?.action).toBe('wait')
+    expect(implementation({ integration: false })?.action).toBe('review')
     expect(implementation({ receipt: 'mismatch' })?.action).toBe('wait')
     expect(implementation({ receipt: 'mismatch', monitor: undefined })?.action).toBe('approve')
     const awaitingH2 = plan({
@@ -315,6 +328,73 @@ describe('monitor decisions', () => {
       },
     })
     expect(unapprovedH2?.action).toBe('wait')
+  })
+
+  it('starts the integration review for a recorded H1 and never waits for a start nobody does', () => {
+    const approved = {
+      pullRequest: { ...entry().pullRequest, headRefName: 'automation/impl/auth' },
+      monitor: { processedReviews: [5], failures: 0 },
+      approval: { reviewId: 5, commitSha: HEAD, approvedAt: APPROVED_AT },
+    }
+    expect(plan({ ...approved, integration: false })?.action).toBe('review')
+    expect(plan({ ...approved, integration: true })?.action).toBe('archive')
+  })
+
+  it('does not update for a remark that the approval or the archive already processed', () => {
+    const oldRemark = {
+      id: 9,
+      login: 'owner',
+      state: 'CHANGES_REQUESTED' as const,
+      commitId: HEAD,
+      submittedAt: '2026-01-01T02:00:00.000Z',
+      body: 'please fix this',
+    }
+    const implementation = {
+      pullRequest: { ...entry().pullRequest, headRefName: 'automation/impl/auth' },
+      reviews: [...entry().reviews, oldRemark],
+    }
+    // Without a processing boundary the old remark asks for another update.
+    expect(plan(implementation)?.action).toBe('update')
+    expect(
+      plan({
+        ...implementation,
+        monitor: {
+          processedReviews: [5],
+          remarksProcessedAt: '2026-01-01T02:30:00.000Z',
+        },
+        integration: true,
+        approval: { reviewId: 5, commitSha: HEAD, approvedAt: APPROVED_AT },
+      })?.action,
+    ).toBe('archive')
+    // The reviewer's archive sequence: a 09:15 remark, H1 approved, the archive
+    // at 09:50, H2 presented at 10:00. The archived head waits for its own
+    // approval instead of updating for the old remark.
+    expect(
+      plan({
+        pullRequest: {
+          ...entry().pullRequest,
+          headRefName: 'automation/impl/auth',
+          headRefOid: NEXT,
+        },
+        reviews: [{ ...oldRemark, commitId: NEXT, submittedAt: '2026-01-01T09:15:00.000Z' }],
+        presentation: {
+          headSha: NEXT,
+          presentedAt: '2026-01-01T10:00:00.000Z',
+          commentId: 2,
+        },
+        monitor: {
+          processedReviews: [5],
+          archive: {
+            change: 'auth',
+            pullRequest: 5,
+            h1: HEAD,
+            h2: NEXT,
+            archivedAt: '2026-01-01T09:50:00.000Z',
+          },
+          remarksProcessedAt: '2026-01-01T09:50:00.000Z',
+        },
+      })?.action,
+    ).toBe('wait')
   })
 
   it('unarchives a late remark and updates a conflicting branch', () => {
@@ -528,6 +608,139 @@ describe('monitor write actions', () => {
     expect((await readMonitorRecord(root, 5))?.processedReviews).toEqual([5])
   })
 
+  it('scans the app pull request in the GitHub CLI login format and refuses a foreign author', async () => {
+    const own = await harness({ author: 'app/dsh-agent' })
+    const scannedOwn = (await own.tool.execute({ action: 'scan' }, EXEC)) as {
+      decisions: Array<{ action: string }>
+    }
+    expect(scannedOwn.decisions[0]?.action).toBe('present')
+    const foreign = await harness({ author: 'stranger' })
+    const scannedForeign = (await foreign.tool.execute({ action: 'scan' }, EXEC)) as {
+      decisions: Array<{ action: string }>
+    }
+    expect(scannedForeign.decisions[0]?.action).toBe('ignore')
+  })
+
+  it('scans an archived head without updating for an already processed remark', async () => {
+    const current = await harness({
+      headRefOid: NEXT,
+      reviews: [
+        {
+          id: 9,
+          user: { login: 'owner' },
+          state: 'CHANGES_REQUESTED',
+          commit_id: NEXT,
+          submitted_at: '2026-01-01T02:00:00.000Z',
+          body: 'an old remark',
+        },
+      ],
+    })
+    await writePresentation(current.root, 5, {
+      headSha: NEXT,
+      presentedAt: '2026-01-01T10:00:00.000Z',
+      commentId: 1,
+    })
+    await writeMonitorRecord(current.root, 5, {
+      processedReviews: [5],
+      archive: {
+        change: 'auth',
+        pullRequest: 5,
+        h1: HEAD,
+        h2: NEXT,
+        archivedAt: '2026-01-01T09:50:00.000Z',
+      },
+      remarksProcessedAt: '2026-01-01T09:50:00.000Z',
+    })
+    const scanned = (await current.tool.execute({ action: 'scan' }, EXEC)) as {
+      decisions: Array<{ action: string }>
+    }
+    // The pre-archive remark never re-triggers an update; the head waits for the
+    // owner's H2 approval.
+    expect(scanned.decisions[0]?.action).toBe('wait')
+  })
+
+  it('returns the explicit integration-review start for a recorded H1', async () => {
+    const current = await harness()
+    await writePresentation(current.root, 5, {
+      headSha: HEAD,
+      presentedAt: PRESENTED_AT,
+      commentId: 1,
+    })
+    const approved = (await current.tool.execute({ action: 'approve', pullRequest: 5 }, EXEC)) as {
+      ok: boolean
+    }
+    expect(approved.ok).toBe(true)
+    // The archive needs a current integration PASS, and only this tool names the
+    // explicit start that produces it.
+    current.reviews.integrationPass = () => Promise.resolve(false)
+    const scan = (await current.tool.execute({ action: 'scan' }, EXEC)) as {
+      decisions: Array<{ action: string }>
+    }
+    expect(scan.decisions[0]?.action).toBe('review')
+    const started = (await current.tool.execute({ action: 'review', pullRequest: 5 }, EXEC)) as {
+      reviewStart?: { definition: string; change: string }
+      command?: string
+    }
+    expect(started.reviewStart).toEqual({ definition: 'integration-review', change: 'auth' })
+    expect(started.command).toContain('definitionId: "integration-review"')
+    current.reviews.integrationPass = () => Promise.resolve(true)
+    const after = (await current.tool.execute({ action: 'scan' }, EXEC)) as {
+      decisions: Array<{ action: string }>
+    }
+    expect(after.decisions[0]?.action).toBe('archive')
+  })
+
+  it('fetches the live base and hands a remark to the agent instead of re-pushing the same head', async () => {
+    const current = await harness({
+      reviews: [
+        {
+          id: 9,
+          user: { login: 'owner' },
+          state: 'CHANGES_REQUESTED',
+          commit_id: HEAD,
+          submitted_at: '2026-01-01T02:00:00.000Z',
+          body: 'rename the field',
+        },
+      ],
+    })
+    await writePresentation(current.root, 5, {
+      headSha: HEAD,
+      presentedAt: PRESENTED_AT,
+      commentId: 1,
+    })
+    const { acquireCheckoutLock } = await import('../src/host/state.ts')
+    const lockGit = new Stub((command, args) =>
+      command === 'git' && args[0] === 'rev-parse' ? ok('automation/impl/auth\n') : ok(),
+    )
+    await acquireCheckoutLock({
+      root: current.root,
+      job: 'monitor',
+      runId: 'run-1',
+      git: lockGit,
+      ttlMs: 600_000,
+      waitMs: 0,
+      now: () => NOW,
+    })
+    const result = (await current.tool.execute(
+      { action: 'update', pullRequest: 5, runId: 'run-1' },
+      EXEC,
+    )) as {
+      ok: boolean
+      unchanged?: boolean
+      fixRequired?: boolean
+      remark?: { body?: string }
+    }
+    expect(result).toMatchObject({ ok: true, unchanged: true, fixRequired: true })
+    expect(result.remark?.body).toBe('rename the field')
+    // The base is fetched live before the merge, and a no-op update pushes nothing.
+    expect(
+      current.git.calls.some(
+        (call) => call.args[0] === 'fetch' && call.args.some((arg) => arg.startsWith('main:')),
+      ),
+    ).toBe(true)
+    expect(current.git.calls.some((call) => call.args[0] === 'push')).toBe(false)
+  })
+
   it('merges a proposal only after the presented head approval and green checks', async () => {
     const { root, gh, tool } = await harness({ headRefName: 'automation/change/auth' })
     await writePresentation(root, 5, { headSha: HEAD, presentedAt: PRESENTED_AT, commentId: 1 })
@@ -661,9 +874,21 @@ describe('monitor write actions', () => {
     ).toBe(true)
     expect(conflictGit.calls.some((call) => call.args[0] === 'push')).toBe(false)
 
+    // An archived branch whose recorded h2 is stale updates and then carries the
+    // new head, so the next decision is the owner's approval.
+    await writeMonitorRecord(conflictHarness.root, 5, {
+      archive: {
+        change: 'auth',
+        pullRequest: 5,
+        h1: HEAD,
+        h2: 'c'.repeat(40),
+        archivedAt: new Date(NOW).toISOString(),
+      },
+    })
+    let headReads = 0
     const updatedGit = new Stub((command, args) =>
       command === 'git' && args[0] === 'rev-parse'
-        ? ok(`${NEXT}\n`)
+        ? ok(`${headReads++ === 0 ? HEAD : NEXT}\n`)
         : command === 'git' && args[0] === 'remote' && args[1] === 'get-url'
           ? ok('https://github.com/owner/repo.git\n')
           : ok(),
@@ -687,6 +912,14 @@ describe('monitor write actions', () => {
       EXEC,
     )) as { ok: boolean; head: string }
     expect(updated).toMatchObject({ ok: true, head: NEXT })
+    expect(
+      updatedGit.calls.some(
+        (call) => call.args[0] === 'fetch' && call.args.some((arg) => arg.startsWith('main:')),
+      ),
+    ).toBe(true)
+    // The archived branch carries the new head, so the next decision is the
+    // owner's H2 approval instead of another update.
+    expect((await readMonitorRecord(conflictHarness.root, 5))?.archive?.h2).toBe(NEXT)
     const push = updatedGit.calls.find((call) => call.args[0] === 'push')
     expect(push?.args[1]).toBe('https://github.com/owner/repo.git')
     expect(push?.args.join(' ')).not.toContain('--force')

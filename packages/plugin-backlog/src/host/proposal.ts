@@ -4,7 +4,7 @@ import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { samePath } from './checkout.js'
 import { type CommandRunner, commandInvocation } from './command.js'
 import { type BacklogConfig, jobById, readBacklogConfig } from './config.js'
-import { appTokenEnv } from './github.js'
+import { appTokenEnv, isAppLogin } from './github.js'
 import {
   type IdentityRecord,
   type PendingProposalPublication,
@@ -701,13 +701,6 @@ function wholeSpecGate(
     return { ok: false, reason: `the whole-spec review settled ${verdict}${findings}` }
   }
   return { ok: true }
-}
-
-function isAppLogin(login: string, appLogin: string): boolean {
-  const slug = appLogin.endsWith('[bot]') ? appLogin.slice(0, -5) : appLogin
-  return (
-    login === appLogin || login === `app/${slug}` || (appLogin.endsWith('[bot]') && login === slug)
-  )
 }
 
 /** The `git push` environment the app installation token travels in, never an argument. */

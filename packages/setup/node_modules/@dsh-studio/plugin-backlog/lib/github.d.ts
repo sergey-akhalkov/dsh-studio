@@ -57,6 +57,12 @@ export declare function appLoginOf(input: {
     readonly signal?: AbortSignal;
 }): Promise<string>;
 /**
+ * Whether a GitHub-reported login is the configured app. The API identifies the
+ * bot as `<slug>[bot]`, while the GitHub CLI serializes the same app as
+ * `app/<slug>`; an older CLI payload uses the bare slug.
+ */
+export declare function isAppLogin(login: string, appLogin: string): boolean;
+/**
  * `gh` environment for an app-authored write. Both token variables are set so
  * `gh` cannot fall back to the owner's stored login; the token is never passed
  * as an argument.

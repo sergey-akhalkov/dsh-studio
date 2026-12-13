@@ -1,18 +1,20 @@
-import { readdir, readFile } from 'node:fs/promises'
+import { readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { basename, dirname, join } from 'node:path'
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { type CommandRunner, commandInvocation } from './command.js'
 import { type BacklogConfig, readBacklogConfig } from './config.js'
-import { appTokenEnv } from './github.js'
+import { appTokenEnv, isAppLogin } from './github.js'
 import { CLOSING_KEYWORD, githubHttpsUrl } from './proposal.js'
 import {
   type ArchiveRecord,
   type ClaimRecord,
   listClaimRecords,
   type MonitorRecord,
+  type PresentationRecord,
   readApproval,
   readCheckoutLock,
   readClaimRecord,
+  readIdentity,
   readMonitorRecord,
   readPresentation,
   writeMonitorRecord,
@@ -133,6 +135,52 @@ function parseJson(text: string, what: string): unknown {
 
 function repositoryPath(path: string): string {
   return `openspec/changes/${path}`
+}
+
+/** One pull-request review as GitHub reports it. */
+export interface OwnerReview {
+  readonly id: number
+  readonly login: string
+  readonly state: string
+  readonly commitId: string
+  readonly submittedAt: string
+}
+
+function reviewTime(value: string): number {
+  const parsed = Date.parse(value)
+  return Number.isNaN(parsed) ? 0 : parsed
+}
+
+/**
+ * The standing owner APPROVED review on the presented head: the owner (never
+ * the app) approved the presented commit after its presentation. The monitor
+ * decision and the archive authority share this one filter; the archive stage
+ * additionally refuses a later changes-requested review.
+ */
+export function ownerApprovalOnHead(input: {
+  readonly reviews: readonly OwnerReview[]
+  readonly presentation: PresentationRecord | undefined
+  readonly ownerLogin: string
+  readonly appLogin: string
+}): OwnerReview | undefined {
+  const presentation = input.presentation
+  const owner = input.ownerLogin.trim()
+  const app = input.appLogin.trim()
+  if (presentation === undefined || owner === '' || app === '' || owner === app) {
+    return undefined
+  }
+  if (!COMMIT.test(presentation.headSha)) return undefined
+  const presentedAt = reviewTime(presentation.presentedAt)
+  let accepted: OwnerReview | undefined
+  for (const review of input.reviews) {
+    if (isAppLogin(review.login, app)) continue
+    if (review.state !== 'APPROVED' || review.login !== owner) continue
+    if (review.commitId !== presentation.headSha) continue
+    if (reviewTime(review.submittedAt) < presentedAt) continue
+    if (accepted === undefined || review.id > accepted.id) accepted = review
+  }
+  if (accepted === undefined) return undefined
+  return accepted
 }
 
 /** One file of a change read from the target tree. */
@@ -494,8 +542,15 @@ export function composeBatches(
   const changeCap = Math.max(1, Math.floor(options.changeCap))
   const laneCap = Math.max(1, Math.floor(options.laneCap ?? LANE_CAP))
   const groups: ImplementationCandidate[][] = []
+  const deferred: ImplementationCandidate[] = []
   for (const candidate of candidates) {
     const lanes = Math.max(1, candidate.lanes.length)
+    // The section limit is checked before a group is created: a plan that alone
+    // exceeds it is deferred instead of starting an over-limit batch.
+    if (lanes > laneCap) {
+      deferred.push(candidate)
+      continue
+    }
     let placed = false
     for (const group of groups) {
       if (group.length >= changeCap) continue
@@ -511,7 +566,7 @@ export function composeBatches(
   const first = groups[0] ?? []
   return {
     batch: first,
-    waiting: groups.slice(1).flat(),
+    waiting: [...groups.slice(1).flat(), ...deferred],
   }
 }
 
@@ -596,11 +651,50 @@ export async function dispatchLanes(input: DispatchInput): Promise<LaneDispatch[
     if (created.exitCode !== 0) {
       fail(`the implementation branch could not be created: ${firstLine(created.stderr)}`)
     }
+  } else {
+    // A branch left from an earlier attempt is reused only when it descends from
+    // the commit the selection verified; another base would implement an
+    // unreviewed tree.
+    const tip = (
+      await input.git.run('git', ['rev-parse', '--verify', branch], options)
+    ).stdout.trim()
+    const based = await input.git.run(
+      'git',
+      ['merge-base', '--is-ancestor', input.sha, tip],
+      options,
+    )
+    if (based.exitCode !== 0) {
+      fail(
+        `the existing implementation branch ${branch} at ${tip} does not contain the selected commit ${input.sha}; re-select the change or remove the branch before dispatch`,
+      )
+    }
+  }
+  // The plan's heading position is the lane identity the workflows tag resolver
+  // reads; the dispatch's own list order is not that position when an earlier
+  // section was already checked.
+  const plan = await readFile(
+    join(input.root, 'openspec', 'changes', input.change, 'tasks.md'),
+    'utf8',
+  ).catch(() => undefined)
+  const ordinals = new Map<string, number>()
+  if (plan !== undefined) {
+    let number = 0
+    for (const line of plan.split(/\r?\n/u)) {
+      const heading = /^##\s+(.+?)\s*$/u.exec(line)
+      if (heading?.[1] === undefined) continue
+      number += 1
+      ordinals.set(heading[1], number)
+    }
   }
   const titleList = input.lanes.length === 0 ? ['the change'] : input.lanes
   const dispatches: LaneDispatch[] = []
-  for (const [index, title] of titleList.entries()) {
-    const lane = index + 1
+  for (const title of titleList) {
+    const lane = input.lanes.length === 0 ? 1 : ordinals.get(title)
+    if (lane === undefined) {
+      fail(
+        `the lane "${title}" is not a level-2 heading of ${input.change}/tasks.md; dispatch the titles the plan names`,
+      )
+    }
     const worktree = worktreePath(input.root, input.change, lane)
     const laneBranchName = laneBranch(input.change, lane)
     const added = await input.git.run(
@@ -1039,7 +1133,7 @@ async function confirmArchiveHead(
   }
   const viewed = await input.gh.run(
     'gh',
-    ['pr', 'view', String(input.pullRequest), '--json', 'headRefName,headRefOid,state'],
+    ['pr', 'view', String(input.pullRequest), '--json', 'headRefName,headRefOid,state,reviews'],
     {
       cwd: input.root,
       env: appTokenEnv(input.token),
@@ -1063,6 +1157,67 @@ async function confirmArchiveHead(
     return {
       ok: false,
       reason: `the implementation pull request head is ${live.headRefOid}, not the owner-approved head ${input.h1}; archive nothing`,
+    }
+  }
+  // The local approval record is not the authority: the owner may have dismissed
+  // the H1 review after the monitor recorded it. Both archive stages ask GitHub
+  // for the reviews of the presented head on every call.
+  const identity = await readIdentity(input.root)
+  if (identity === undefined) {
+    return {
+      ok: false,
+      reason: 'the app and owner identities are not recorded; the owner review cannot be verified',
+    }
+  }
+  const reviews: OwnerReview[] = []
+  if (Array.isArray(live.reviews)) {
+    for (const entry of live.reviews) {
+      if (!isRecord(entry)) continue
+      const author = isRecord(entry.author) ? entry.author.login : undefined
+      const commit = isRecord(entry.commit) ? entry.commit.oid : undefined
+      if (
+        typeof entry.id !== 'number' ||
+        typeof author !== 'string' ||
+        typeof entry.state !== 'string' ||
+        typeof commit !== 'string' ||
+        typeof entry.submittedAt !== 'string'
+      ) {
+        continue
+      }
+      reviews.push({
+        id: entry.id,
+        login: author,
+        state: entry.state,
+        commitId: commit,
+        submittedAt: entry.submittedAt,
+      })
+    }
+  }
+  const standing = ownerApprovalOnHead({
+    reviews,
+    presentation,
+    ownerLogin: identity.ownerLogin,
+    appLogin: identity.appLogin,
+  })
+  if (standing === undefined) {
+    return {
+      ok: false,
+      reason: `the owner has no standing APPROVED review on h1 ${input.h1}; a dismissed, moved, or superseded review archives nothing`,
+    }
+  }
+  // A changes-requested review after the approval supersedes it even when the
+  // earlier APPROVED row is still listed; GitHub only rewrites a dismissed one.
+  if (
+    reviews.some(
+      (review) =>
+        review.login === identity.ownerLogin &&
+        review.state === 'CHANGES_REQUESTED' &&
+        reviewTime(review.submittedAt) > reviewTime(standing.submittedAt),
+    )
+  ) {
+    return {
+      ok: false,
+      reason: `the owner requested changes after approving h1 ${input.h1}; the standing approval is superseded`,
     }
   }
   const receipt = await input.receipts.verify({
@@ -1215,7 +1370,11 @@ export async function commitArchive(input: ArchiveCommitInput): Promise<{
     archivedAt: new Date(input.now ?? Date.now()).toISOString(),
   }
   const previous = await readMonitorRecord(input.root, input.pullRequest)
-  await writeMonitorRecord(input.root, input.pullRequest, { ...previous, archive: record })
+  await writeMonitorRecord(input.root, input.pullRequest, {
+    ...previous,
+    archive: record,
+    remarksProcessedAt: record.archivedAt,
+  })
   return { ok: true, h2, record }
 }
 
@@ -1254,6 +1413,39 @@ export async function unarchiveChange(
     { cwd: input.root },
   )
   if (moved.exitCode !== 0) return { ok: false, reason: firstLine(moved.stderr) }
+  // The archive commit also synchronized the main specs. Reverse only that
+  // commit's spec effect, so an independent later spec change survives; the
+  // patch stays unapplied when it no longer matches the current tree.
+  const diff = await input.git.run(
+    'git',
+    ['diff', archive.h1, archive.h2, '--', 'openspec/specs'],
+    { cwd: input.root },
+  )
+  if (diff.exitCode !== 0) {
+    return {
+      ok: false,
+      reason: `the archive commit's spec changes could not be read: ${firstLine(diff.stderr)}`,
+    }
+  }
+  if (diff.stdout.trim() !== '') {
+    const patch = join(
+      input.root,
+      '.dsh',
+      'backlog',
+      `unarchive-${String(input.pullRequest)}.patch`,
+    )
+    await writeFile(patch, diff.stdout, 'utf8')
+    const applied = await input.git.run('git', ['apply', '--reverse', '--index', patch], {
+      cwd: input.root,
+    })
+    await rm(patch, { force: true })
+    if (applied.exitCode !== 0) {
+      return {
+        ok: false,
+        reason: `the specs the archive synchronized could not be restored: ${firstLine(applied.stderr)}`,
+      }
+    }
+  }
   const committed = await input.git.run(
     'git',
     ['commit', '-m', `fix(openspec): restore ${input.change} after the owner remark`],
@@ -1281,6 +1473,7 @@ export async function unarchiveChange(
     ...monitor,
     archive: undefined,
     failures: 0,
+    remarksProcessedAt: new Date(input.now ?? Date.now()).toISOString(),
   })
   return { ok: true, head: restored }
 }
@@ -1335,9 +1528,74 @@ function classifyChange(text: string): { addsCapability: boolean; major: string 
   const newCapabilities = sectionBody(text, '### New Capabilities')
   const removed = sectionBody(text, '### Removed Capabilities')
   const addsCapability =
-    /^\s*-\s+\S/mu.test(newCapabilities) || /^## ADDED Requirements\s*$/mu.test(text)
-  const major = removed.trim() !== '' ? 'a removed capability' : undefined
+    /^\s*-\s+\S/mu.test(newCapabilities) || /^#{2,}\s+ADDED Requirements\s*$/mu.test(text)
+  // A removed requirement is a major decision exactly like a removed
+  // capability; the delta heading alone must stop the release.
+  const major =
+    removed.trim() !== ''
+      ? 'a removed capability'
+      : /^#{2,}\s+REMOVED Requirements\s*$/mu.test(text)
+        ? 'a removed requirement'
+        : undefined
   return { addsCapability, major }
+}
+
+/**
+ * The proposal and delta specs of one change as the target tree carries them.
+ * A merged implementation change lives under `openspec/changes/archive/`, so the
+ * active directory alone would classify it as a fix.
+ */
+async function changeArtifacts(
+  input: ReleaseInput,
+  directory: string,
+  options: { readonly cwd: string; readonly signal?: AbortSignal },
+): Promise<string | undefined> {
+  const texts: string[] = []
+  const proposal = await input.git.run(
+    'git',
+    ['show', `origin/${TARGET_BRANCH}:${directory}/proposal.md`],
+    options,
+  )
+  if (proposal.exitCode === 0 && proposal.stdout.trim() !== '') texts.push(proposal.stdout)
+  const files = await input.git.run(
+    'git',
+    ['ls-tree', '-r', '--name-only', `origin/${TARGET_BRANCH}`, '--', `${directory}/specs`],
+    options,
+  )
+  if (files.exitCode === 0) {
+    for (const path of files.stdout
+      .split(/\r?\n/u)
+      .map((line) => line.trim())
+      .filter((line) => line.endsWith('/spec.md'))) {
+      const shown = await input.git.run('git', ['show', `origin/${TARGET_BRANCH}:${path}`], options)
+      if (shown.exitCode === 0) texts.push(shown.stdout)
+    }
+  }
+  return texts.length === 0 ? undefined : texts.join('\n')
+}
+
+/** The archive directory of a merged change, when the target tree carries one. */
+async function archivedDirectory(
+  input: ReleaseInput,
+  change: string,
+  options: { readonly cwd: string; readonly signal?: AbortSignal },
+): Promise<string | undefined> {
+  const listed = await input.git.run(
+    'git',
+    ['ls-tree', '-r', '--name-only', `origin/${TARGET_BRANCH}`, '--', 'openspec/changes/archive'],
+    options,
+  )
+  if (listed.exitCode !== 0) return undefined
+  const matches = new Set<string>()
+  for (const path of listed.stdout.split(/\r?\n/u)) {
+    const match = /^openspec\/changes\/archive\/([^/]+)\//u.exec(path)
+    const name = match?.[1]
+    if (name === undefined) continue
+    if (name === change || name.endsWith(`-${change}`)) {
+      matches.add(`openspec/changes/archive/${name}`)
+    }
+  }
+  return [...matches].sort().at(-1)
 }
 
 export interface ReleaseInput {
@@ -1430,35 +1688,27 @@ export async function planRelease(input: ReleaseInput): Promise<ReleasePlan> {
     : undefined
   let bump: ReleaseBump = 'patch'
   const majors: string[] = []
+  const unreadable: string[] = []
   for (const entry of implementations) {
     const change = entry.headRefName.slice(IMPLEMENTATION_PREFIX.length)
     if (!CHANGE_NAME.test(change)) continue
-    const proposal = await input.git
-      .run(
-        'git',
-        ['show', `origin/${TARGET_BRANCH}:openspec/changes/${change}/proposal.md`],
-        options,
-      )
-      .catch(() => undefined)
-    const text = proposal !== undefined && proposal.exitCode === 0 ? proposal.stdout : ''
-    const delta = await input.git
-      .run(
-        'git',
-        [
-          'grep',
-          '-l',
-          'REMOVED Requirements',
-          `origin/${TARGET_BRANCH}`,
-          '--',
-          `openspec/changes/${change}/specs`,
-        ],
-        options,
-      )
-      .catch(() => undefined)
-    const removedDelta = delta !== undefined && delta.exitCode === 0
-    const classified = classifyChange(removedDelta ? `${text}\n## REMOVED Requirements` : text)
+    const archived = await archivedDirectory(input, change, options)
+    const text =
+      (await changeArtifacts(input, archived ?? `openspec/changes/${change}`, options)) ?? ''
+    if (text.trim() === '') {
+      unreadable.push(change)
+      continue
+    }
+    const classified = classifyChange(text)
     if (classified.major !== undefined) majors.push(`${change}: ${classified.major}`)
     if (classified.addsCapability) bump = 'minor'
+  }
+  if (unreadable.length > 0) {
+    return {
+      action: 'stop',
+      reason: `the merged change artifacts of ${unreadable.join(', ')} could not be read from ${TARGET_BRANCH}; the release class cannot be decided`,
+      merged: implementations.map((entry) => entry.number),
+    }
   }
   const packageFile = await input.git.run(
     'git',

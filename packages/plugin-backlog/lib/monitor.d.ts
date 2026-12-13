@@ -1,8 +1,8 @@
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools';
 import type { CommandRunner } from './command.js';
 import { type BacklogConfig } from './config.js';
-import type { GithubApi } from './github.js';
-import { type AutomationReceiptApi, type ReviewStatusApi } from './implementation.js';
+import { type GithubApi } from './github.js';
+import { type AutomationReceiptApi, type OwnerReview, ownerApprovalOnHead, type ReviewStatusApi } from './implementation.js';
 import { type ApprovalRecord, type MonitorRecord, type PresentationRecord } from './state.js';
 /**
  * The one automation monitor. It reads every open automation pull request,
@@ -14,12 +14,8 @@ import { type ApprovalRecord, type MonitorRecord, type PresentationRecord } from
  * and a stall or a repeated failure escalates once.
  */
 /** One pull-request review as the GitHub API reports it. */
-export interface MonitorReview {
-    readonly id: number;
-    readonly login: string;
-    readonly state: string;
-    readonly commitId: string;
-    readonly submittedAt: string;
+export interface MonitorReview extends OwnerReview {
+    readonly body?: string;
 }
 /** One pull-request check as the GitHub API reports it. */
 export interface MonitorCheck {
@@ -32,6 +28,7 @@ export interface MonitorComment {
     readonly id: number;
     readonly login: string;
     readonly createdAt: string;
+    readonly body?: string;
 }
 /** One open automation pull request and the state the monitor read for it. */
 export interface MonitorEntry {
@@ -57,7 +54,7 @@ export interface MonitorEntry {
     /** Whether the current integration review PASS exists for the change. */
     readonly integration: boolean;
 }
-export type MonitorAction = 'ignore' | 'present' | 'approve' | 'archive' | 'merge' | 'update' | 'unarchive' | 'escalate' | 'wait';
+export type MonitorAction = 'ignore' | 'present' | 'approve' | 'review' | 'archive' | 'merge' | 'update' | 'unarchive' | 'escalate' | 'wait';
 export interface MonitorDecision {
     readonly number: number;
     readonly kind: 'proposal' | 'implementation' | 'unknown';
@@ -88,12 +85,7 @@ export declare function pullRequestKind(headRefName: string): {
     readonly change: string;
 } | undefined;
 /** The latest APPROVED owner review on the presented head after the presentation. */
-export declare function acceptedMonitorApproval(input: {
-    readonly reviews: readonly MonitorReview[];
-    readonly presentation: PresentationRecord | undefined;
-    readonly ownerLogin: string;
-    readonly appLogin: string;
-}): MonitorReview | undefined;
+export declare const acceptedMonitorApproval: typeof ownerApprovalOnHead;
 /** The ignored-review lines for one entry: app, foreign, stale-head, pre-presentation. */
 export declare function ignoredReviewLines(input: {
     readonly reviews: readonly MonitorReview[];

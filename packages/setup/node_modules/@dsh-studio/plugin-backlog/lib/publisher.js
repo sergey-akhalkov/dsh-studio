@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { jobById, readBacklogConfig } from './config.js';
-import { appTokenEnv } from './github.js';
+import { appTokenEnv, isAppLogin } from './github.js';
 import { emptyPublication, ensureStateDirectory, readIdentity, readPublication, withPublicationLock, writePublication, } from './state.js';
 export class PublicationRejectedError extends Error {
     rule;
@@ -267,21 +267,14 @@ function commentMarker(job, fingerprint, occurrence) {
     const digest = createHash('sha256').update(occurrence).digest('hex').slice(0, 16);
     return `<!-- dsh-studio:backlog-comment job=${job} fingerprint=${fingerprint} occurrence=${digest} -->`;
 }
-const APP_SUFFIX = '[bot]';
 /** Whether the author is the configured GitHub App in the CLI's response format. */
 function isAppAuthor(issue, identity) {
     const login = issue.author?.login;
     if (typeof login !== 'string')
         return false;
-    const slug = identity.appLogin.endsWith(APP_SUFFIX)
-        ? identity.appLogin.slice(0, -APP_SUFFIX.length)
-        : identity.appLogin;
     // `gh` serializes an app bot as `app/<slug>` with `is_bot: true`; older
     // responses use `<slug>[bot]`, which is why both forms are accepted.
-    const expected = login === identity.appLogin ||
-        login === `app/${slug}` ||
-        (identity.appLogin.endsWith(APP_SUFFIX) && login === slug);
-    return expected && issue.author?.is_bot === true;
+    return isAppLogin(login, identity.appLogin) && issue.author?.is_bot === true;
 }
 function parseJson(text, what) {
     try {

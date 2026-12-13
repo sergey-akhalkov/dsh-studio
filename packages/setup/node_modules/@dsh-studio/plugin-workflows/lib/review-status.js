@@ -444,6 +444,11 @@ export async function sectionVerdicts(workspace, change, sections, settled) {
             continue;
         }
         const unitKey = `section:${sectionRecordId(section.key)}`;
+        // A section whose assigned work is not all checked has no current verdict:
+        // a PASS of the earlier checked tasks must never complete the newly
+        // dispatched ones.
+        if (section.unchecked.length > 0)
+            continue;
         // A reviewed set is current only while the section still holds exactly that
         // checked set: the engine re-reviews a grown or shrunk section.
         const current = new Set(section.covered.map((task) => task.id));
