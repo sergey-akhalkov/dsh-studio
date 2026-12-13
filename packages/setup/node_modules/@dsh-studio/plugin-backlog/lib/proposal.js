@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { samePath } from './checkout.js';
 import { commandInvocation } from './command.js';
 import { jobById, readBacklogConfig } from './config.js';
-import { appTokenEnv } from './github.js';
+import { appTokenEnv, isAppLogin } from './github.js';
 import { readCheckoutLock, readIdentity, readProposalRun, readSelection, readTaskBinding, writeProposalRun, writeSelection, } from './state.js';
 /**
  * The proposal job: approved-only issue selection, change artifact creation on
@@ -512,10 +512,6 @@ function wholeSpecGate(summary, name) {
         return { ok: false, reason: `the whole-spec review settled ${verdict}${findings}` };
     }
     return { ok: true };
-}
-function isAppLogin(login, appLogin) {
-    const slug = appLogin.endsWith('[bot]') ? appLogin.slice(0, -5) : appLogin;
-    return (login === appLogin || login === `app/${slug}` || (appLogin.endsWith('[bot]') && login === slug));
 }
 /** The `git push` environment the app installation token travels in, never an argument. */
 export function pushEnvironment(token, base = process.env) {

@@ -1,6 +1,6 @@
 import { readBacklogConfig } from './config.js';
-import { appTokenEnv } from './github.js';
-import { appPushUrl, commitArchive, prepareArchive, pushEnvironment, unarchiveChange, } from './implementation.js';
+import { appTokenEnv, isAppLogin } from './github.js';
+import { appPushUrl, commitArchive, implementationBranch, ownerApprovalOnHead, prepareArchive, pushEnvironment, unarchiveChange, } from './implementation.js';
 import { readApproval, readCheckoutLock, readIdentity, readMonitorRecord, readPresentation, writeApproval, writeMonitorRecord, writePresentation, } from './state.js';
 /** The automation branch a pull request belongs to. */
 export function pullRequestKind(headRefName) {
@@ -22,35 +22,12 @@ function parseTime(value) {
     return Number.isNaN(parsed) ? 0 : parsed;
 }
 /** The latest APPROVED owner review on the presented head after the presentation. */
-export function acceptedMonitorApproval(input) {
-    const presentation = input.presentation;
-    const owner = input.ownerLogin.trim();
-    const app = input.appLogin.trim();
-    if (presentation === undefined || owner === '' || app === '' || owner === app)
-        return undefined;
-    if (!COMMIT.test(presentation.headSha))
-        return undefined;
-    const presentedAt = parseTime(presentation.presentedAt);
-    let accepted;
-    for (const review of input.reviews) {
-        if (review.login === app)
-            continue;
-        if (review.state !== 'APPROVED' || review.login !== owner)
-            continue;
-        if (review.commitId !== presentation.headSha)
-            continue;
-        if (parseTime(review.submittedAt) < presentedAt)
-            continue;
-        if (accepted === undefined || review.id > accepted.id)
-            accepted = review;
-    }
-    return accepted;
-}
+export const acceptedMonitorApproval = ownerApprovalOnHead;
 /** The ignored-review lines for one entry: app, foreign, stale-head, pre-presentation. */
 export function ignoredReviewLines(input) {
     const ignored = [];
     for (const review of input.reviews) {
-        if (review.login === input.appLogin) {
+        if (isAppLogin(review.login, input.appLogin)) {
             ignored.push(`review ${String(review.id)} is the automation app's own and is ignored`);
             continue;
         }
@@ -79,36 +56,43 @@ export function monitorChecksGreen(checks) {
             check.conclusion === 'neutral' ||
             check.conclusion === 'skipped'));
 }
-/** The newest owner remark — a changes-requested review or an owner comment. */
+/**
+ * The newest owner remark — a changes-requested review or an owner comment —
+ * after the processing boundary. A remark the monitor already handed to the
+ * update path, an approval, or the archive commit superseded never decides the
+ * next action again.
+ */
 function latestRemark(entry, identity) {
     let newest;
-    const consider = (at, reason) => {
-        if (Number.isNaN(at) || at <= 0)
+    const boundary = parseTime(entry.monitor?.remarksProcessedAt ?? '');
+    const consider = (at, reason, kind, body) => {
+        if (Number.isNaN(at) || at <= 0 || at <= boundary)
             return;
-        if (newest === undefined || at > newest.at)
-            newest = { at, reason };
+        if (newest === undefined || at > newest.at) {
+            newest = { at, reason, kind, ...(body === undefined || body.trim() === '' ? {} : { body }) };
+        }
     };
     for (const review of entry.reviews) {
-        if (review.login !== identity.ownerLogin)
+        if (review.login !== identity.ownerLogin || isAppLogin(review.login, identity.appLogin))
             continue;
         if (review.state !== 'CHANGES_REQUESTED')
             continue;
         // A changes-requested review on an earlier head still reworks the branch.
-        consider(parseTime(review.submittedAt), 'changes-requested review');
+        consider(parseTime(review.submittedAt), 'changes-requested review', 'review', review.body);
     }
     for (const comment of entry.comments) {
         if (comment.login !== identity.ownerLogin)
             continue;
-        if (comment.login === identity.appLogin)
+        if (isAppLogin(comment.login, identity.appLogin))
             continue;
-        consider(parseTime(comment.createdAt), 'owner comment');
+        consider(parseTime(comment.createdAt), 'owner comment', 'comment', comment.body);
     }
     return newest;
 }
 /** Why the monitor must not automate this pull request, or undefined when it may. */
 function foreignPullRequest(entry, input) {
     const app = input.identity.appLogin.trim();
-    if (app === '' || entry.pullRequest.author !== app) {
+    if (app === '' || !isAppLogin(entry.pullRequest.author, app)) {
         return `pull request #${String(entry.pullRequest.number)} is not authored by the automation app; it is never automated`;
     }
     const repositoryOwner = input.repository.split('/')[0]?.toLowerCase() ?? '';
@@ -328,21 +312,23 @@ function decideEntry(entry, input) {
             ignored,
         };
     }
-    if (!entry.integration) {
-        return {
-            ...base,
-            action: 'wait',
-            reasons: [
-                'the implementation head needs a current integration review PASS before the archive',
-            ],
-            ignored,
-        };
-    }
     if (!processed || entry.approval?.commitSha !== head) {
         return {
             ...base,
             action: 'approve',
             reasons: ['the owner approved the implementation head; record H1 as the archive permission'],
+            ignored,
+        };
+    }
+    if (!entry.integration) {
+        // Recording H1 is not enough: the final branch must have its own current
+        // integration-review PASS, and nobody else starts that review.
+        return {
+            ...base,
+            action: 'review',
+            reasons: [
+                'H1 is recorded; start the integration-review on the final implementation branch and wait for its current PASS',
+            ],
             ignored,
         };
     }
@@ -426,6 +412,7 @@ async function readReviews(api, repository, token, pullRequest, signal) {
             state: entry.state,
             commitId: entry.commit_id,
             submittedAt: entry.submitted_at,
+            ...(typeof entry.body === 'string' ? { body: entry.body } : {}),
         });
     }
     return reviews;
@@ -451,7 +438,12 @@ async function readComments(api, repository, token, pullRequest, signal) {
             typeof entry.created_at !== 'string') {
             continue;
         }
-        comments.push({ id: entry.id, login: user.login, createdAt: entry.created_at });
+        comments.push({
+            id: entry.id,
+            login: user.login,
+            createdAt: entry.created_at,
+            ...(typeof entry.body === 'string' ? { body: entry.body } : {}),
+        });
     }
     return comments;
 }
@@ -648,7 +640,7 @@ export function buildMonitorTool(deps) {
     const now = deps.now ?? Date.now;
     return {
         name: 'backlog_monitor',
-        description: 'Run the automation monitor steps. "scan" reads every open automation pull request and reports the planned action for each, including the ignored app/foreign/stale reviews; "present" posts and records the head the owner must review; "approve" records the owner\'s APPROVED review and signs the workflows receipt; "archive" prepares/commits the archive after the standard shell `openspec archive` command; "merge" merges only an owner-approved head with green checks; "update" resolves a remark or a conflict by a base merge with an ordinary push; "unarchive" restores the change after a late remark; "escalate" tells the owner once. It never force-pushes and never writes a review verdict.',
+        description: 'Run the automation monitor steps. "scan" reads every open automation pull request and reports the planned action for each, including the ignored app/foreign/stale reviews; "present" posts and records the head the owner must review; "approve" records the owner\'s APPROVED review and signs the workflows receipt; "review" returns the explicit integration-review start an approved implementation head needs; "archive" prepares/commits the archive after the standard shell `openspec archive` command; "merge" merges only an owner-approved head with green checks; "update" fetches the live base, resolves a conflict by an ordinary base merge, and hands a remark to the agent; "unarchive" restores the change after a late remark; "escalate" tells the owner once. It never force-pushes and never writes a review verdict.',
         parameters: {
             action: {
                 type: 'string',
@@ -657,6 +649,7 @@ export function buildMonitorTool(deps) {
                     'scan',
                     'present',
                     'approve',
+                    'review',
                     'archive',
                     'merge',
                     'update',
@@ -782,6 +775,7 @@ export function buildMonitorTool(deps) {
                     await writeMonitorRecord(root, number, {
                         ...records,
                         processedReviews: [...new Set([...(records.processedReviews ?? []), accepted.id])],
+                        remarksProcessedAt: accepted.submittedAt,
                     });
                     return { ok: true, reviewId: accepted.id };
                 }
@@ -825,6 +819,7 @@ export function buildMonitorTool(deps) {
                 await writeMonitorRecord(root, number, {
                     ...records,
                     processedReviews: [...new Set([...(records?.processedReviews ?? []), accepted.id])],
+                    remarksProcessedAt: accepted.submittedAt,
                 });
                 return { ok: true, digest: issued.digest, reviewId: accepted.id };
             }
@@ -869,6 +864,22 @@ export function buildMonitorTool(deps) {
                 }
                 return { ok: true, merged: number };
             }
+            if (action === 'review') {
+                if (live.decision.action !== 'review')
+                    return refusal('started');
+                const change = live.decision.change;
+                if (change === undefined || live.decision.kind !== 'implementation') {
+                    return { ok: false, reason: 'only an implementation head starts an integration review' };
+                }
+                return {
+                    ok: true,
+                    change,
+                    branch: implementationBranch(change),
+                    reviewStart: { definition: 'integration-review', change },
+                    command: `workflows(action: "start", definitionId: "integration-review", change: "${change}")`,
+                    next: 'after the review settles, scan again; the archive stays blocked until its current PASS',
+                };
+            }
             if (action === 'update') {
                 if (live.decision.action !== 'update')
                     return refusal('updated');
@@ -885,6 +896,18 @@ export function buildMonitorTool(deps) {
                 if (switched.exitCode !== 0) {
                     fail(`the pull-request branch could not be checked out: ${firstLine(switched.stderr)}`);
                 }
+                // A conflict is resolved against the live base, never the remote reading
+                // of an earlier scan.
+                const fetched = await deps.git.run('git', [
+                    'fetch',
+                    '--quiet',
+                    'origin',
+                    `${pullRequest.baseRefName}:refs/remotes/origin/${pullRequest.baseRefName}`,
+                ], { cwd: root, env: appTokenEnv(token), ...(signal === undefined ? {} : { signal }) });
+                if (fetched.exitCode !== 0) {
+                    fail(`the base branch could not be fetched: ${firstLine(fetched.stderr)}`);
+                }
+                const before = (await deps.git.run('git', ['rev-parse', 'HEAD'], { cwd: root })).stdout.trim();
                 const merged = await deps.git.run('git', ['merge', '--no-ff', `origin/${pullRequest.baseRefName}`], { cwd: root });
                 if (merged.exitCode !== 0) {
                     await deps.git.run('git', ['merge', '--abort'], { cwd: root });
@@ -892,6 +915,32 @@ export function buildMonitorTool(deps) {
                         ok: false,
                         conflict: true,
                         reason: 'the base merge conflicts; the branch was aborted and is unchanged, so the owner must be escalated instead of force-pushed',
+                    };
+                }
+                const remark = latestRemark(live.entry, {
+                    ownerLogin: live.identity.ownerLogin,
+                    appLogin: live.identity.appLogin,
+                });
+                const head = (await deps.git.run('git', ['rev-parse', 'HEAD'], { cwd: root })).stdout.trim();
+                if (!COMMIT.test(head) || head === before) {
+                    // A base merge can be a no-op. The remark content is then the whole
+                    // handoff: the agent applies it on this branch, commits, and pushes.
+                    return {
+                        ok: true,
+                        head: before,
+                        unchanged: true,
+                        ...(remark === undefined
+                            ? {}
+                            : {
+                                fixRequired: true,
+                                remark: {
+                                    kind: remark.kind,
+                                    at: new Date(remark.at).toISOString(),
+                                    ...(remark.body === undefined ? {} : { body: remark.body }),
+                                },
+                                instruction: 'the base is current; apply the remark on this branch, commit, push, and start the affected reviews again',
+                            }),
+                        revalidate: { change: live.decision.change, definition: 'integration-review' },
                     };
                 }
                 const pushed = await deps.git.run('git', [
@@ -905,10 +954,26 @@ export function buildMonitorTool(deps) {
                         reason: `the updated branch could not be pushed: ${firstLine(pushed.stderr)}`,
                     };
                 }
-                const head = await deps.git.run('git', ['rev-parse', 'HEAD'], { cwd: root });
+                // An archived branch keeps its archive state on the new head; the owner
+                // then approves that head, so the update never loops on a stale h2.
+                await writeMonitorRecord(root, number, {
+                    ...records,
+                    ...(records?.archive === undefined ? {} : { archive: { ...records.archive, h2: head } }),
+                    remarksProcessedAt: new Date(now()).toISOString(),
+                });
                 return {
                     ok: true,
-                    head: head.stdout.trim(),
+                    head,
+                    ...(remark === undefined
+                        ? {}
+                        : {
+                            fixRequired: true,
+                            remark: {
+                                kind: remark.kind,
+                                at: new Date(remark.at).toISOString(),
+                                ...(remark.body === undefined ? {} : { body: remark.body }),
+                            },
+                        }),
                     revalidate: { change: live.decision.change, definition: 'integration-review' },
                 };
             }
@@ -948,7 +1013,7 @@ export function buildMonitorTool(deps) {
                 }
                 return prepareArchive(io);
             }
-            throw new Error('backlog monitor: action must be scan, present, approve, archive, commit-archive, merge, update, unarchive, or escalate');
+            throw new Error('backlog monitor: action must be scan, present, approve, review, archive, commit-archive, merge, update, unarchive, or escalate');
         },
     };
 }

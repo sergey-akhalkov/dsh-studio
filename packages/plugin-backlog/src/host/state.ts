@@ -589,6 +589,8 @@ export interface MonitorRecord {
   readonly escalatedAt?: string
   /** Consecutive red or failed observations behind the repeated-failure escalation. */
   readonly failures?: number
+  /** The newest owner remark already handled; an older remark never re-triggers. */
+  readonly remarksProcessedAt?: string
   /** The archive commit state of an implementation pull request. */
   readonly archive?: ArchiveRecord
 }

@@ -186,6 +186,18 @@ export async function appLoginOf(input: {
 }
 
 /**
+ * Whether a GitHub-reported login is the configured app. The API identifies the
+ * bot as `<slug>[bot]`, while the GitHub CLI serializes the same app as
+ * `app/<slug>`; an older CLI payload uses the bare slug.
+ */
+export function isAppLogin(login: string, appLogin: string): boolean {
+  const app = appLogin.trim()
+  if (app === '') return false
+  const slug = app.endsWith('[bot]') ? app.slice(0, -5) : app
+  return login === app || login === `app/${slug}` || (app.endsWith('[bot]') && login === slug)
+}
+
+/**
  * `gh` environment for an app-authored write. Both token variables are set so
  * `gh` cannot fall back to the owner's stored login; the token is never passed
  * as an argument.

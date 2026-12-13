@@ -1,7 +1,12 @@
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import {
+  type ReviewSettledEntry,
+  sectionVerdicts as workflowsSectionVerdicts,
+} from '../../plugin-workflows/src/host/review-status.ts'
+import { sectionRecordId, taskIdOf } from '../../plugin-workflows/src/host/tasks.ts'
 import type { CommandResult, CommandRunner } from '../src/host/command.ts'
 import { parseBacklogConfig } from '../src/host/config.ts'
 import {
@@ -20,7 +25,6 @@ import {
   pushEnvironment,
   type ReviewStatusApi,
   selectEligibleChanges,
-  unarchiveChange,
 } from '../src/host/implementation.ts'
 import {
   acquireCheckoutLock,
@@ -454,6 +458,48 @@ describe('batch composition', () => {
     expect(plan.batch.map((entry) => entry.change)).toEqual(['wide'])
     expect(plan.waiting.map((entry) => entry.change)).toEqual(['next'])
   })
+
+  it('never starts a first batch whose single candidate exceeds the lane cap', async () => {
+    const root = await tempRoot()
+    await acquireRunLock(root, 'run-1')
+    const change = 'wide'
+    const files: Record<string, string> = {
+      'proposal.md': 'Fixes #1\n',
+      'design.md': '# Design\n',
+      'tasks.md': `${Array.from(
+        { length: 5 },
+        (_, index) => `## ${String(index + 1)}. Lane\n- [ ] ${String(index + 1)}.1 Task`,
+      ).join('\n\n')}\n`,
+      '.openspec.yaml': 'schema: spec-driven\ncreated: 2025-12-01\n',
+      'specs/core/spec.md': '# Spec\n',
+    }
+    const git = new Stub((command, args) => {
+      if (command === 'git' && args[0] === 'fetch') return ok()
+      if (command === 'git' && args[0] === 'rev-parse') return ok(`${SHA}\n`)
+      if (command === 'git' && args[0] === 'ls-tree') {
+        return ok(
+          Object.keys(files)
+            .map((name) => `openspec/changes/${change}/${name}`)
+            .join('\0'),
+        )
+      }
+      if (command === 'git' && args[0] === 'show') {
+        const name = new RegExp(`^openspec/changes/${change}/(.+)$`, 'u').exec(
+          args[1]?.split(':')[1] ?? '',
+        )?.[1]
+        return ok(name === undefined ? '' : (files[name] ?? ''))
+      }
+      if (command === 'gh' && args[0] === 'pr' && args[1] === 'list') return ok('[]')
+      return ok()
+    })
+    const tool = implementationTool(root, { git, gh: git, openspec: git })
+    const planned = (await tool.execute({ action: 'plan', runId: 'run-1' }, EXEC)) as {
+      batch: Array<{ change: string }>
+      waiting: Array<{ change: string }>
+    }
+    expect(planned.batch).toEqual([])
+    expect(planned.waiting.map((entry) => entry.change)).toEqual([change])
+  })
 })
 
 // ---------------------------------------------------------------------------
@@ -464,6 +510,15 @@ describe('lane dispatch and review waits', () => {
   it('creates one worktree per lane with one tagged worker and one review start each', async () => {
     const root = await tempRoot()
     await claimChange(root, 'auth', SHA)
+    await writePlan(root, 'auth', {
+      files: {
+        'proposal.md': 'Fixes #1\n',
+        'design.md': '# Design\n',
+        'tasks.md': '## Runtime\n- [ ] 1.1 Task\n\n## Tests\n- [ ] 2.1 Task\n',
+        '.openspec.yaml': 'schema: spec-driven\ncreated: 2026-01-01\n',
+        'specs/core/spec.md': '# Spec\n',
+      },
+    })
     const git = new Stub((command, args) => {
       if (command === 'git' && args[0] === 'rev-parse' && args[1] === '--verify') return failed()
       if (command === 'git' && args[0] === 'rev-parse') return ok(`${SHA}\n`)
@@ -518,6 +573,72 @@ describe('lane dispatch and review waits', () => {
         lanes: ['Runtime'],
       }),
     ).rejects.toThrow('backlog_claim before dispatch')
+  })
+
+  it('refuses an existing implementation branch that does not descend from the selected commit', async () => {
+    const root = await tempRoot()
+    await claimChange(root, 'auth', SHA)
+    await writePlan(root, 'auth', {
+      files: {
+        'proposal.md': 'Fixes #1\n',
+        'design.md': '# Design\n',
+        'tasks.md': '## Runtime\n- [ ] 1.1 Task\n',
+        '.openspec.yaml': 'schema: spec-driven\ncreated: 2026-01-01\n',
+        'specs/core/spec.md': '# Spec\n',
+      },
+    })
+    const git = new Stub((command, args) => {
+      if (
+        command === 'git' &&
+        args[0] === 'rev-parse' &&
+        args[1] === '--verify' &&
+        args[2] === '--quiet'
+      ) {
+        return ok(`${H2}\n`)
+      }
+      if (command === 'git' && args[0] === 'rev-parse' && args[1] === '--verify')
+        return ok(`${H2}\n`)
+      if (command === 'git' && args[0] === 'rev-parse') return ok(`${SHA}\n`)
+      if (command === 'git' && args[0] === 'merge-base') return failed('not an ancestor')
+      return ok()
+    })
+    const tool = implementationTool(root, { git, gh: git, openspec: git })
+    await expect(
+      tool.execute({ action: 'dispatch', change: 'auth', sha: SHA, lanes: ['Runtime'] }, EXEC),
+    ).rejects.toThrow('does not contain the selected commit')
+    expect(git.calls.some((call) => call.args[0] === 'worktree')).toBe(false)
+  })
+
+  it('keeps the tasks.md heading position in the tag when an earlier section is checked', async () => {
+    const root = await tempRoot()
+    await claimChange(root, 'auth', SHA)
+    await writePlan(root, 'auth', {
+      files: {
+        'proposal.md': 'Fixes #1\n',
+        'design.md': '# Design\n',
+        'tasks.md':
+          '## 1. First\n- [x] 1.1 Done\n\n## 2. Two\n- [ ] 2.1 Task\n\n## 3. Three\n- [ ] 3.1 Task\n',
+        '.openspec.yaml': 'schema: spec-driven\ncreated: 2026-01-01\n',
+        'specs/core/spec.md': '# Spec\n',
+      },
+    })
+    const git = new Stub((command, args) => {
+      if (command === 'git' && args[0] === 'rev-parse' && args[1] === '--verify') return failed()
+      if (command === 'git' && args[0] === 'rev-parse') return ok(`${SHA}\n`)
+      return ok()
+    })
+    const tool = implementationTool(root, { git, gh: git, openspec: git })
+    const dispatched = (await tool.execute(
+      { action: 'dispatch', change: 'auth', sha: SHA, lanes: ['2. Two', '3. Three'] },
+      EXEC,
+    )) as { lanes: Array<{ tag: string; branch: string }> }
+    // The tag names the heading position the workflows resolver reads, not the
+    // dispatch list index: section 2 must not become #1.
+    expect(dispatched.lanes.map((lane) => lane.tag)).toEqual(['auth#2', 'auth#3'])
+    expect(dispatched.lanes.map((lane) => lane.branch)).toEqual([
+      'automation/impl/auth-lane-2',
+      'automation/impl/auth-lane-3',
+    ])
   })
 
   it('reads each started lane verdict from its own worktree and never invents one', async () => {
@@ -738,7 +859,12 @@ describe('archive path', () => {
     git: Stub
     gh: Stub
     receipts: AutomationReceiptApi
-    state: { phase: string; heads: number; remoteHead: string }
+    state: {
+      phase: string
+      heads: number
+      remoteHead: string
+      reviews: Array<Record<string, unknown>>
+    }
   }> {
     const root = await tempRoot()
     await acquireRunLock(root, 'run-1')
@@ -753,7 +879,20 @@ describe('archive path', () => {
       commitSha: H1,
       approvedAt: '2026-01-01T01:00:00.000Z',
     })
-    const state = { phase: 'prepare', heads: 0, remoteHead: H1 }
+    const state = {
+      phase: 'prepare',
+      heads: 0,
+      remoteHead: H1,
+      reviews: [
+        {
+          id: 3,
+          author: { login: 'owner' },
+          state: 'APPROVED',
+          commit: { oid: H1 },
+          submittedAt: '2026-01-01T01:00:00.000Z',
+        },
+      ] as Array<Record<string, unknown>>,
+    }
     const git = new Stub((command, args) => {
       if (command === 'git' && args[0] === 'rev-parse' && args[1] === '--abbrev-ref') {
         return ok('automation/impl/auth\n')
@@ -776,6 +915,12 @@ describe('archive path', () => {
         )
       }
       if (command === 'git' && args[0] === 'push') return ok()
+      if (command === 'git' && args[0] === 'diff') {
+        return ok(
+          'diff --git a/openspec/specs/core/spec.md b/openspec/specs/core/spec.md\n--- a/openspec/specs/core/spec.md\n+++ b/openspec/specs/core/spec.md\n@@ -1 +1 @@\n-before\n+archived\n',
+        )
+      }
+      if (command === 'git' && args[0] === 'apply') return ok()
       return ok()
     })
     const gh = new Stub((command, args) => {
@@ -785,6 +930,7 @@ describe('archive path', () => {
             headRefName: 'automation/impl/auth',
             headRefOid: state.remoteHead,
             state: 'OPEN',
+            reviews: state.reviews,
           }),
         )
       }
@@ -949,6 +1095,43 @@ describe('archive path', () => {
     expect(git.calls.some((call) => call.args[0] === 'push')).toBe(false)
   })
 
+  it('refuses both archive stages through the public tool after the H1 review is dismissed', async () => {
+    const { root, git, gh, receipts, state } = await archivedWorkspace()
+    state.reviews = [
+      {
+        id: 3,
+        author: { login: 'owner' },
+        state: 'DISMISSED',
+        commit: { oid: H1 },
+        submittedAt: '2026-01-01T01:00:00.000Z',
+      },
+    ]
+    const tool = implementationTool(root, { git, gh, openspec: git }, undefined, receipts)
+    const prepared = (await tool.execute(
+      { action: 'archive-prepare', change: 'auth', pullRequest: 5, runId: 'run-1' },
+      EXEC,
+    )) as { ok: boolean; reason?: string }
+    expect(prepared.ok).toBe(false)
+    expect(prepared.reason).toContain('standing APPROVED')
+    await mkdir(join(root, 'openspec', 'changes', 'archive', '2026-01-01-auth'), {
+      recursive: true,
+    })
+    await writeFile(
+      join(root, 'openspec', 'changes', 'archive', '2026-01-01-auth', 'proposal.md'),
+      'Fixes #7\n',
+      'utf8',
+    )
+    state.phase = 'commit'
+    const committed = (await tool.execute(
+      { action: 'archive-commit', change: 'auth', pullRequest: 5, runId: 'run-1', h1: H1 },
+      EXEC,
+    )) as { ok: boolean; reason?: string }
+    expect(committed.ok).toBe(false)
+    expect(committed.reason).toContain('standing APPROVED')
+    expect(git.calls.some((call) => call.args[0] === 'commit')).toBe(false)
+    expect(git.calls.some((call) => call.args[0] === 'push')).toBe(false)
+  })
+
   it('restores the change on a late remark and records the new head', async () => {
     const { root, git, gh, receipts, state } = await archivedWorkspace()
     state.phase = 'unarchive'
@@ -973,19 +1156,23 @@ describe('archive path', () => {
         archivedAt: new Date(NOW).toISOString(),
       },
     })
-    const restored = await unarchiveChange({
-      root,
-      change: 'auth',
-      pullRequest: 5,
-      git,
-      gh,
-      receipts,
-      runId: 'run-1',
-      token: 'token',
-      now: NOW,
-    })
+    const tool = implementationTool(root, { git, gh, openspec: git }, undefined, receipts)
+    const restored = (await tool.execute(
+      { action: 'unarchive', change: 'auth', pullRequest: 5, runId: 'run-1' },
+      EXEC,
+    )) as { ok: boolean; head?: string }
     expect(restored).toMatchObject({ ok: true, head: H3 })
     expect(git.calls.some((call) => call.args[0] === 'mv')).toBe(true)
+    // The archive commit's synchronized main specs are reversed, not the whole
+    // current spec tree, so an independent later change survives.
+    const diff = git.calls.find((call) => call.args[0] === 'diff')
+    expect(diff?.args.join(' ')).toBe(`diff ${H1} ${H2} -- openspec/specs`)
+    expect(
+      git.calls.some(
+        (call) =>
+          call.args[0] === 'apply' && call.args[1] === '--reverse' && call.args[2] === '--index',
+      ),
+    ).toBe(true)
     expect((await readMonitorRecord(root, 5))?.archive).toBeUndefined()
   })
 })
@@ -1045,6 +1232,94 @@ describe('lane status through the tool', () => {
     const all = await status(await statusTool({ 1: { Runtime: 'PASS' }, 2: { Tests: 'PASS' } }))
     expect(all.advance.done).toBe(true)
     expect(all.reviews.map((review) => review.verdict)).toEqual(['PASS', 'PASS'])
+  })
+
+  it('never completes a section with the PASS of its earlier checked work', async () => {
+    const root = await tempRoot()
+    const change = 'auth'
+    // `status` reads each lane from its own worktree, a sibling of the checkout.
+    const laneWorkspace = join(dirname(root), `${basename(root)}-lane-${change}-1`)
+    cleanups.push(async () => {
+      await rm(laneWorkspace, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
+    })
+    const taskFile = join(laneWorkspace, 'openspec', 'changes', change, 'tasks.md')
+    await mkdir(dirname(taskFile), { recursive: true })
+    const tasks = [
+      '## 1. First',
+      '',
+      '- [x] 1.1 One',
+      '',
+      '## 2. Second',
+      '',
+      '- [x] 2.1 Alpha',
+      '- [x] 2.2 Beta',
+      '- [x] 2.3 Gamma',
+      '- [ ] 2.4 Delta',
+      '',
+    ].join('\n')
+    await writeFile(taskFile, tasks, 'utf8')
+    const settled = (covered: readonly string[], settledAt: string): ReviewSettledEntry[] => [
+      {
+        session: 'session-1',
+        runId: 'run-1',
+        change,
+        definition: 'task-review',
+        unit: 'tasks',
+        unitKey: `section:${sectionRecordId('2')}`,
+        state: 'settled',
+        attempt: 1,
+        title: 'Task review',
+        verdict: 'PASS',
+        findings: 0,
+        classes: [],
+        covered,
+        settledAt,
+        since: '2026-12-11T00:00:00.000Z',
+      },
+    ]
+    const reviewsWith = (entries: ReviewSettledEntry[]): ReviewStatusApi => ({
+      summaries: () => Promise.resolve({}),
+      sectionVerdicts: (workspace, requestedChange, sections) =>
+        workflowsSectionVerdicts(workspace, requestedChange, sections, entries),
+    })
+    const git = new Stub(() => ok())
+    const earlier = implementationTool(
+      root,
+      { git, gh: git, openspec: git },
+      // 2.1-2.3 were reviewed before 2.4 was dispatched: that PASS is not the
+      // completion of the new work.
+      reviewsWith(
+        settled(
+          [taskIdOf('Alpha'), taskIdOf('Beta'), taskIdOf('Gamma')],
+          '2026-12-12T00:00:00.000Z',
+        ),
+      ),
+    )
+    const pending = (await earlier.execute(
+      { action: 'status', change, lanes: ['2. Second'] },
+      EXEC,
+    )) as { reviews: Array<{ unit: string; verdict: string }>; advance: { done: boolean } }
+    expect(pending.reviews).toEqual([{ change, unit: '2. Second', verdict: 'PENDING' }])
+    expect(pending.advance.done).toBe(false)
+
+    // With 2.4 checked and its own PASS, the same section completes.
+    await writeFile(taskFile, tasks.replace('- [ ] 2.4 Delta', '- [x] 2.4 Delta'), 'utf8')
+    const current = implementationTool(
+      root,
+      { git, gh: git, openspec: git },
+      reviewsWith(
+        settled(
+          [taskIdOf('Alpha'), taskIdOf('Beta'), taskIdOf('Gamma'), taskIdOf('Delta')],
+          '2026-12-12T01:00:00.000Z',
+        ),
+      ),
+    )
+    const done = (await current.execute(
+      { action: 'status', change, lanes: ['2. Second'] },
+      EXEC,
+    )) as { reviews: Array<{ unit: string; verdict: string }>; advance: { done: boolean } }
+    expect(done.reviews).toEqual([{ change, unit: '2. Second', verdict: 'PASS' }])
+    expect(done.advance.done).toBe(true)
   })
 })
 
@@ -1131,6 +1406,66 @@ describe('release planning', () => {
     const plan = await planRelease({ root, git: gh, gh, token: 'token', now: NOW })
     expect(plan.action).toBe('stop')
     expect(plan.major).toContain('alpha')
+  })
+
+  function archivedReleaseStub(input: { readonly proposal: string; readonly delta: string }): Stub {
+    return new Stub((command, args) => {
+      if (command === 'gh' && args[0] === 'pr' && args[1] === 'list') {
+        return ok(
+          JSON.stringify(
+            args.includes('merged')
+              ? RELEASE_MERGED
+              : [{ number: 45, headRefName: 'automation/release/1.2.3' }],
+          ),
+        )
+      }
+      if (command === 'git' && args[0] === 'ls-tree' && args.includes('-d')) {
+        return ok('openspec/changes/archive/2026-11-24-alpha\n')
+      }
+      if (command === 'git' && args[0] === 'ls-tree') {
+        return ok('openspec/changes/archive/2026-11-24-alpha/specs/core/spec.md\n')
+      }
+      if (command === 'git' && args[0] === 'show' && args[1]?.endsWith('package.json')) {
+        return ok('{"version":"1.2.3"}')
+      }
+      if (command === 'git' && args[0] === 'show' && args[1]?.endsWith('/proposal.md')) {
+        return ok(input.proposal)
+      }
+      if (command === 'git' && args[0] === 'show' && args[1]?.includes('/specs/')) {
+        return ok(input.delta)
+      }
+      return ok()
+    })
+  }
+
+  it('classifies a merged change from its archive directory, not the active one', async () => {
+    const root = await tempRoot()
+    const gh = archivedReleaseStub({
+      proposal: '### New Capabilities\n\n- a new one\n',
+      delta: '## ADDED Requirements\n\n- the new requirement\n',
+    })
+    const tool = implementationTool(root, { git: gh, gh, openspec: gh })
+    const plan = (await tool.execute({ action: 'release' }, EXEC)) as {
+      action: string
+      bump?: string
+      version?: string
+    }
+    expect(plan).toMatchObject({ action: 'update', bump: 'minor', version: '1.3.0' })
+  })
+
+  it('stops for a removed requirement detected in the archived delta', async () => {
+    const root = await tempRoot()
+    const gh = archivedReleaseStub({
+      proposal: 'A fix.\n',
+      delta: '## REMOVED Requirements\n\n- the old requirement\n',
+    })
+    const tool = implementationTool(root, { git: gh, gh, openspec: gh })
+    const plan = (await tool.execute({ action: 'release' }, EXEC)) as {
+      action: string
+      major?: string
+    }
+    expect(plan.action).toBe('stop')
+    expect(plan.major).toContain('removed requirement')
   })
 })
 

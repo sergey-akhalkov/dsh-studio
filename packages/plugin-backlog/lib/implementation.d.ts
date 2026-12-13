@@ -1,7 +1,7 @@
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools';
 import { type CommandRunner } from './command.js';
 import { type BacklogConfig } from './config.js';
-import { type ArchiveRecord, type MonitorRecord } from './state.js';
+import { type ArchiveRecord, type MonitorRecord, type PresentationRecord } from './state.js';
 /**
  * The implementation job and the archive path it shares with the monitor. The
  * selection reads the fetched remote target branch's exact tree, composes the
@@ -86,6 +86,26 @@ export interface AutomationReceiptApi {
         readonly reason: string;
     }>;
 }
+/** One pull-request review as GitHub reports it. */
+export interface OwnerReview {
+    readonly id: number;
+    readonly login: string;
+    readonly state: string;
+    readonly commitId: string;
+    readonly submittedAt: string;
+}
+/**
+ * The standing owner APPROVED review on the presented head: the owner (never
+ * the app) approved the presented commit after its presentation. The monitor
+ * decision and the archive authority share this one filter; the archive stage
+ * additionally refuses a later changes-requested review.
+ */
+export declare function ownerApprovalOnHead(input: {
+    readonly reviews: readonly OwnerReview[];
+    readonly presentation: PresentationRecord | undefined;
+    readonly ownerLogin: string;
+    readonly appLogin: string;
+}): OwnerReview | undefined;
 /** One file of a change read from the target tree. */
 export interface TreeChange {
     readonly change: string;
