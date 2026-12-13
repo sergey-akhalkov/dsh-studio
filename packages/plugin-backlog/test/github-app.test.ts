@@ -8,6 +8,7 @@ import {
   appJwt,
   appLoginOf,
   appTokenEnv,
+  isAppLogin,
   type CredentialRecord,
   fetchGithubApi,
   mintInstallationToken,
@@ -290,5 +291,27 @@ describe('owner approval review', () => {
         presentation,
       })?.id,
     ).toBe(9)
+  })
+})
+
+describe('app identity recognition', () => {
+  const appLogin = 'dsh-agent[bot]'
+
+  it('accepts the API bot login and the CLI app login', () => {
+    expect(isAppLogin('dsh-agent[bot]', appLogin)).toBe(true)
+    expect(isAppLogin('app/dsh-agent', appLogin)).toBe(true)
+  })
+
+  it('never accepts a human login that equals the app slug alone', () => {
+    expect(isAppLogin('dsh-agent', appLogin)).toBe(false)
+    expect(isAppLogin('dsh-agent', appLogin, false)).toBe(false)
+  })
+
+  it('accepts the bare slug only when the caller confirmed a bot', () => {
+    expect(isAppLogin('dsh-agent', appLogin, true)).toBe(true)
+  })
+
+  it('rejects a login for an empty configured app', () => {
+    expect(isAppLogin('app/dsh-agent', '')).toBe(false)
   })
 })
