@@ -373,16 +373,24 @@ describe('section verdicts', () => {
     const runtime = `section:${sectionRecordId('Runtime')}`
     // The section grew after its review: the old verdict is not current.
     expect(
-      await sectionVerdicts(workspace, CHANGE, ['Runtime'], [
-        settledSection(runtime, 'PASS', { covered: [taskId('One')] }),
-      ]),
+      await sectionVerdicts(
+        workspace,
+        CHANGE,
+        ['Runtime'],
+        [settledSection(runtime, 'PASS', { covered: [taskId('One')] })],
+      ),
     ).toEqual({})
     expect(
-      await sectionVerdicts(workspace, CHANGE, ['Runtime'], [
-        settledSection(runtime, 'PASS', {
-          covered: [taskId('One'), taskId('Two')],
-        }),
-      ]),
+      await sectionVerdicts(
+        workspace,
+        CHANGE,
+        ['Runtime'],
+        [
+          settledSection(runtime, 'PASS', {
+            covered: [taskId('One'), taskId('Two')],
+          }),
+        ],
+      ),
     ).toEqual({ Runtime: 'PASS' })
   })
 })
