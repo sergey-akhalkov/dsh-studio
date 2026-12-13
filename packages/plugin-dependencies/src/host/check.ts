@@ -3,6 +3,13 @@
  * inside the request budget. A failed source makes the row it decides
  * `could-not-check`; a state decided by a local fact stands and its unavailable
  * upstream information is reported separately.
+ *
+ * The dashboard route calls `runCheck` with the installed bundle's inventory.
+ * `checkInventory` is the same check as a reusable contract for any checkout:
+ * it takes the checkout root and the inventory read from that root, so a
+ * fetched target tree is checked against its own pins and never the installed
+ * bundle's. Both entries write nothing, install nothing, and keep the request,
+ * redirect, and deadline bounds.
  */
 
 import type { Inventory, InventoryRow } from './inventory.js'
@@ -91,6 +98,14 @@ export interface CheckOptions {
   readonly runtimes: { readonly dsh?: string; readonly node: string }
   readonly presence: PresenceEnvironment
   readonly now?: () => Date
+}
+
+/** What a shared checkout check needs: its root, the inventory it carries, and the budget. */
+export interface InventoryCheckOptions extends Omit<CheckOptions, 'inventory'> {
+  /** Root of the checkout whose inventory is checked; named in the failure remedy. */
+  readonly root: string
+  /** The inventory read from that root, or undefined when the checkout has none. */
+  readonly inventory: Inventory | undefined
 }
 
 function sameMajorWindow(pinned: Version): NormalizedRange {
@@ -689,4 +704,26 @@ export async function runCheck(options: CheckOptions): Promise<CheckOutcome> {
         : row.presence === null || row.presence.state !== 'could-not-check',
     )
   return { checkedAt: now().toISOString(), rows, degraded, complete }
+}
+
+/** Repository path of the one inventory document a checkout carries. */
+const INVENTORY_DOCUMENT = 'packages/plugin-dependencies/dependencies.yml'
+
+/**
+ * The shared read-only check contract: evaluate one checkout's inventory and
+ * return the dashboard's per-row outcome. The caller reads the inventory from
+ * `root` (this package ships no YAML parser); passing none, or an empty
+ * document, fails the check with one remedy instead of reporting empty rows. No
+ * installed-bundle rows are ever a fallback.
+ * @param options - the checkout root, its inventory, and the check inputs.
+ * @returns the same outcome `runCheck` serves the dashboard.
+ */
+export async function checkInventory(options: InventoryCheckOptions): Promise<CheckOutcome> {
+  const { root, inventory } = options
+  if (inventory === undefined || inventory.rows.length === 0) {
+    throw new Error(
+      `The checkout "${root}" has no readable ${INVENTORY_DOCUMENT}; restore the document there and retry the check.`,
+    )
+  }
+  return runCheck({ ...options, inventory })
 }

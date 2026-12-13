@@ -3,11 +3,18 @@
  * inventory and the once-per-run update check. The page needs no session and no
  * workspace, and this module never writes a pin, installs a package, or runs a
  * process at render time.
+ *
+ * The check is also exposed as the shared `checkInventory` contract, which takes
+ * a checkout root and the inventory read from it, so another plugin can check a
+ * fetched target tree against its own pins instead of this bundle's.
  */
 import type { Context } from '@deepseek-ai/cordis';
 import { DEPENDENCIES_ROUTE, type DependenciesRouteOptions } from './routes.js';
 /** Cordis plugin name, equal to the package name. */
 export declare const name = "@dsh-studio/plugin-dependencies";
+export type { CheckOutcome, CheckRow, InventoryCheckOptions } from './check.js';
+/** The shared read-only check contract and its per-row outcome types. */
+export { checkInventory } from './check.js';
 /** The one read-only route the Client reads and refreshes. */
 export { DEPENDENCIES_ROUTE };
 /**
