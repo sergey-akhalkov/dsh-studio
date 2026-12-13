@@ -5,6 +5,7 @@ import type { GithubApi } from './github.js'
 import { appTokenEnv } from './github.js'
 import {
   type AutomationReceiptApi,
+  appPushUrl,
   commitArchive,
   prepareArchive,
   pushEnvironment,
@@ -66,6 +67,10 @@ export interface MonitorEntry {
     readonly headRefName: string
     readonly headRefOid: string
     readonly baseRefName: string
+    /** The account that authored the pull request: only the app's own is automation. */
+    readonly author: string
+    /** The owner of the head repository: a fork is not the target repository. */
+    readonly headRepositoryOwner: string
     readonly mergeable?: string | null
   }
   readonly reviews: readonly MonitorReview[]
@@ -105,6 +110,8 @@ export interface MonitorDecision {
 export interface MonitorSnapshot {
   readonly entries: readonly MonitorEntry[]
   readonly identity: { readonly ownerLogin: string; readonly appLogin: string }
+  /** The target repository (`owner/repo`); a pull request from another is never automated. */
+  readonly repository: string
   readonly now: number
   /** The inactivity window before one escalation. */
   readonly staleMs?: number
@@ -192,8 +199,9 @@ export function ignoredReviewLines(input: {
   return ignored
 }
 
-/** Whether every check is green; a queued or failed check is not. */
+/** Whether every expected check is green; an absent set is still waiting for its CI, never green. */
 export function monitorChecksGreen(checks: readonly MonitorCheck[]): boolean {
+  if (checks.length === 0) return false
   return checks.every(
     (check) =>
       check.status === 'completed' &&
@@ -232,6 +240,22 @@ function latestRemark(
   return newest
 }
 
+/** Why the monitor must not automate this pull request, or undefined when it may. */
+function foreignPullRequest(entry: MonitorEntry, input: MonitorSnapshot): string | undefined {
+  const app = input.identity.appLogin.trim()
+  if (app === '' || entry.pullRequest.author !== app) {
+    return `pull request #${String(entry.pullRequest.number)} is not authored by the automation app; it is never automated`
+  }
+  const repositoryOwner = input.repository.split('/')[0]?.toLowerCase() ?? ''
+  if (
+    repositoryOwner === '' ||
+    entry.pullRequest.headRepositoryOwner.toLowerCase() !== repositoryOwner
+  ) {
+    return `pull request #${String(entry.pullRequest.number)} comes from another repository than ${input.repository}; it is never automated`
+  }
+  return undefined
+}
+
 function decideEntry(entry: MonitorEntry, input: MonitorSnapshot): MonitorDecision {
   const kind = pullRequestKind(entry.pullRequest.headRefName)
   const head = entry.pullRequest.headRefOid
@@ -251,6 +275,17 @@ function decideEntry(entry: MonitorEntry, input: MonitorSnapshot): MonitorDecisi
       ignored,
     }
   }
+  const foreign = foreignPullRequest(entry, input)
+  if (foreign !== undefined) {
+    return {
+      number: entry.pullRequest.number,
+      kind: 'unknown',
+      head,
+      action: 'ignore',
+      reasons: [foreign],
+      ignored,
+    }
+  }
   const base = { number: entry.pullRequest.number, kind: kind.kind, change: kind.change, head }
   const green = monitorChecksGreen(entry.checks)
   const presentation = entry.presentation
@@ -263,6 +298,7 @@ function decideEntry(entry: MonitorEntry, input: MonitorSnapshot): MonitorDecisi
   const remark = latestRemark(entry, input.identity)
   const approvalAt = approval === undefined ? 0 : parseTime(approval.submittedAt)
   const remarkWins = remark !== undefined && remark.at > approvalAt
+  const archive = kind.kind === 'implementation' ? entry.monitor?.archive : undefined
 
   if (presentation === undefined || presentation.headSha !== head) {
     // A new head invalidates the previous approval; the monitor presents it.
@@ -277,16 +313,19 @@ function decideEntry(entry: MonitorEntry, input: MonitorSnapshot): MonitorDecisi
       ignored,
     }
   }
-  // A remark after the archive commit unarchives; before the archive it updates.
-  if (remarkWins) {
-    if (kind.kind === 'implementation' && entry.monitor?.archive !== undefined) {
-      return {
-        ...base,
-        action: 'unarchive',
-        reasons: [`${remark.reason} after the archive commit cancels the pending merge`],
-        ignored,
-      }
+  // An owner remark after the archive commit cancels the pending merge and
+  // restores the change, even when the same head was approved afterwards: the
+  // restore, the re-run reviews, and a new approval cycle come first.
+  if (archive !== undefined && remark !== undefined && remark.at > parseTime(archive.archivedAt)) {
+    return {
+      ...base,
+      action: 'unarchive',
+      reasons: [`${remark.reason} after the archive commit cancels the pending merge`],
+      ignored,
     }
+  }
+  // A remark after the approval but before the archive commit updates the branch.
+  if (remarkWins) {
     return {
       ...base,
       action: 'update',
@@ -343,7 +382,31 @@ function decideEntry(entry: MonitorEntry, input: MonitorSnapshot): MonitorDecisi
   }
   const processed = entry.monitor?.processedReviews?.includes(approval.id) === true
   if (kind.kind === 'proposal') {
-    if (!processed) {
+    // A proposal merges only while its receipt still verifies on the current
+    // commit: a signature written for another plan authorizes nothing.
+    if (entry.receipt !== 'match') {
+      if (!processed) {
+        return {
+          ...base,
+          action: 'approve',
+          reasons: [
+            entry.receipt === 'missing'
+              ? 'the owner approved the presented proposal head; the receipt signs the current plan'
+              : 'the receipt signs another plan; the owner approval re-signs the presented plan',
+          ],
+          ignored,
+        }
+      }
+      return {
+        ...base,
+        action: 'wait',
+        reasons: [
+          'the signed receipt does not verify for the current proposal head; the owner must approve the re-presented plan',
+        ],
+        ignored,
+      }
+    }
+    if (!processed || entry.approval?.commitSha !== head) {
       return {
         ...base,
         action: 'approve',
@@ -354,11 +417,10 @@ function decideEntry(entry: MonitorEntry, input: MonitorSnapshot): MonitorDecisi
     return {
       ...base,
       action: 'merge',
-      reasons: ['the approved proposal head has green checks'],
+      reasons: ['the approved proposal head has green checks and a current receipt'],
       ignored,
     }
   }
-  const archive = entry.monitor?.archive
   if (archive !== undefined) {
     if (archive.h2 !== head) {
       return {
@@ -618,6 +680,8 @@ interface OpenPullRequest {
   readonly headRefName: string
   readonly headRefOid: string
   readonly baseRefName: string
+  readonly author: string
+  readonly headRepositoryOwner: string
   readonly mergeable: string | null
 }
 
@@ -637,7 +701,7 @@ async function listOpenPullRequests(
       '--limit',
       '100',
       '--json',
-      'number,headRefName,headRefOid,baseRefName,mergeable',
+      'number,headRefName,headRefOid,baseRefName,author,headRepositoryOwner,mergeable',
     ],
     { cwd: root, env: appTokenEnv(token), ...(signal === undefined ? {} : { signal }) },
   )
@@ -649,11 +713,17 @@ async function listOpenPullRequests(
   const pullRequests: OpenPullRequest[] = []
   for (const entry of parsed) {
     if (!isRecord(entry)) continue
+    const author = isRecord(entry.author) ? entry.author.login : undefined
+    const headRepositoryOwner = isRecord(entry.headRepositoryOwner)
+      ? entry.headRepositoryOwner.login
+      : undefined
     if (
       typeof entry.number !== 'number' ||
       typeof entry.headRefName !== 'string' ||
       typeof entry.headRefOid !== 'string' ||
-      typeof entry.baseRefName !== 'string'
+      typeof entry.baseRefName !== 'string' ||
+      typeof author !== 'string' ||
+      typeof headRepositoryOwner !== 'string'
     ) {
       continue
     }
@@ -662,6 +732,8 @@ async function listOpenPullRequests(
       headRefName: entry.headRefName,
       headRefOid: entry.headRefOid,
       baseRefName: entry.baseRefName,
+      author,
+      headRepositoryOwner,
       mergeable: typeof entry.mergeable === 'string' ? entry.mergeable : null,
     })
   }
@@ -721,6 +793,8 @@ async function readEntry(
       headRefName: pullRequest.headRefName,
       headRefOid: pullRequest.headRefOid,
       baseRefName: pullRequest.baseRefName,
+      author: pullRequest.author,
+      headRepositoryOwner: pullRequest.headRepositoryOwner,
       mergeable: pullRequest.mergeable,
     },
     reviews,
@@ -759,6 +833,39 @@ async function readSnapshot(
     entries.push(await readEntry(deps, root, repository, token, pullRequest, signal))
   }
   return { identity, entries }
+}
+
+/**
+ * Read one pull request and the decision the current state supports. Every
+ * public write starts here: the head, the reviews, the remarks, the checks, the
+ * receipt, the author, and the head repository are read again, so a write can
+ * never act on a state the planner would refuse.
+ */
+async function readLive(
+  deps: MonitorToolDeps,
+  root: string,
+  repository: string,
+  token: string,
+  number: number,
+  now: number,
+  signal?: AbortSignal,
+): Promise<{
+  readonly identity: IdentityRecord
+  readonly entry: MonitorEntry
+  readonly decision: MonitorDecision
+}> {
+  const identity = await identityOf(root)
+  const pullRequests = await listOpenPullRequests(deps, root, token, signal)
+  const pullRequest = pullRequests.find((entry) => entry.number === number)
+  if (pullRequest === undefined) fail(`pull request #${String(number)} is not open`)
+  const entry = await readEntry(deps, root, repository, token, pullRequest, signal)
+  const decision = decideEntry(entry, {
+    entries: [entry],
+    identity: { ownerLogin: identity.ownerLogin, appLogin: identity.appLogin },
+    repository,
+    now,
+  })
+  return { identity, entry, decision }
 }
 
 // ---------------------------------------------------------------------------
@@ -829,11 +936,22 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
       const token = await deps.token(root, signal)
       const repository = await repositoryOf(deps, root, token, config, signal)
       if (action === 'scan') {
-        const { entries } = await readSnapshot(deps, root, token, repository, signal)
+        const { identity, entries } = await readSnapshot(deps, root, token, repository, signal)
         // Two consecutive red observations are the repeated-failure escalation.
         for (const entry of entries) {
           const state = entry.monitor ?? {}
-          if (!monitorChecksGreen(entry.checks) && state.escalatedAt === undefined) {
+          if (state.escalatedAt !== undefined) continue
+          if (
+            foreignPullRequest(entry, {
+              entries,
+              identity: { ownerLogin: identity.ownerLogin, appLogin: identity.appLogin },
+              repository,
+              now: now(),
+            }) !== undefined
+          ) {
+            continue
+          }
+          if (!monitorChecksGreen(entry.checks)) {
             await writeMonitorRecord(root, entry.pullRequest.number, {
               ...state,
               failures: (state.failures ?? 0) + 1,
@@ -847,22 +965,30 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
             ownerLogin: refreshed.identity.ownerLogin,
             appLogin: refreshed.identity.appLogin,
           },
+          repository,
           now: now(),
         })
         return { repository, decisions }
       }
       const number = pullRequestNumber(args)
-      const records = await readMonitorRecord(root, number)
+      // Every public write re-reads the authoritative state first: the head, the
+      // reviews, the remarks, the checks, the receipt, the author, and the head
+      // repository decided here, not at the earlier read.
+      const live = await readLive(deps, root, repository, token, number, now(), signal)
+      const refusal = (attempt: string): { readonly ok: false; readonly reason: string } => ({
+        ok: false,
+        reason: `the monitor plans "${live.decision.action}" for #${String(number)} (${live.decision.reasons.join('; ')}); nothing was ${attempt}`,
+      })
+      const records = live.entry.monitor
       if (action === 'present') {
-        const pullRequests = await listOpenPullRequests(deps, root, token, signal)
-        const pullRequest = pullRequests.find((entry) => entry.number === number)
-        if (pullRequest === undefined) fail(`pull request #${String(number)} is not open`)
+        if (live.decision.action !== 'present') return refusal('presented')
+        const head = live.entry.pullRequest.headRefOid
         const response = await deps.api.request<{ id?: unknown }>({
           method: 'POST',
           path: `/repos/${repository}/issues/${String(number)}/comments`,
           token,
           body: {
-            body: `The automation presented head ${pullRequest.headRefOid} for the owner's review. Approve this commit with the standard GitHub review.`,
+            body: `The automation presented head ${head} for the owner's review. Approve this commit with the standard GitHub review.`,
           },
           ...(signal === undefined ? {} : { signal }),
         })
@@ -872,7 +998,7 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
           )
         }
         const record: PresentationRecord = {
-          headSha: pullRequest.headRefOid,
+          headSha: head,
           presentedAt: new Date(now()).toISOString(),
           commentId: response.data.id,
         }
@@ -880,23 +1006,16 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
         return { presented: record }
       }
       if (action === 'approve') {
-        const pullRequests = await listOpenPullRequests(deps, root, token, signal)
-        const pullRequest = pullRequests.find((entry) => entry.number === number)
-        if (pullRequest === undefined) fail(`pull request #${String(number)} is not open`)
+        if (live.decision.action !== 'approve') return refusal('recorded')
+        const pullRequest = live.entry.pullRequest
         const split = pullRequestKind(pullRequest.headRefName)
         if (split === undefined)
           fail(`pull request #${String(number)} has an unknown automation branch prefix`)
-        const [reviews, checks, presentation] = await Promise.all([
-          readReviews(deps.api, repository, token, number, signal),
-          readChecks(deps.api, repository, token, pullRequest.headRefOid, signal),
-          readPresentation(root, number),
-        ])
-        const identity = await identityOf(root)
         const accepted = acceptedMonitorApproval({
-          reviews,
-          presentation,
-          ownerLogin: identity.ownerLogin,
-          appLogin: identity.appLogin,
+          reviews: live.entry.reviews,
+          presentation: live.entry.presentation,
+          ownerLogin: live.identity.ownerLogin,
+          appLogin: live.identity.appLogin,
         })
         if (accepted === undefined) {
           return {
@@ -908,16 +1027,15 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
         // The archive commit (H2) is approved as the merge permission only: the
         // receipt was checked before the archive and the plan no longer sits at
         // the active change directory, so H2 never re-signs a plan digest.
-        const archive = records?.archive
-        if (split.kind === 'implementation' && archive?.h2 === pullRequest.headRefOid) {
+        if (records?.archive?.h2 === pullRequest.headRefOid) {
           await writeApproval(root, number, {
             reviewId: accepted.id,
-            commitSha: pullRequest.headRefOid,
+            commitSha: accepted.commitId,
             approvedAt: accepted.submittedAt,
           })
           await writeMonitorRecord(root, number, {
             ...records,
-            processedReviews: [...new Set([...(records?.processedReviews ?? []), accepted.id])],
+            processedReviews: [...new Set([...(records.processedReviews ?? []), accepted.id])],
           })
           return { ok: true, reviewId: accepted.id }
         }
@@ -944,19 +1062,21 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
               workspace: root,
               change: split.change,
               presentation: {
-                headSha: pullRequest.headRefOid,
-                presentedAt: presentation?.presentedAt ?? '',
+                headSha: accepted.commitId,
+                presentedAt: live.entry.presentation?.presentedAt ?? '',
               },
-              reviews,
-              checks,
-              ownerLogin: identity.ownerLogin,
-              appLogin: identity.appLogin,
+              reviews: live.entry.reviews,
+              checks: live.entry.checks,
+              ownerLogin: live.identity.ownerLogin,
+              appLogin: live.identity.appLogin,
               ...(signal === undefined ? {} : { signal }),
             })
         if (!issued.ok) return issued
+        // The approval names the review's own commit, which the decision above
+        // proved is the current head; a later head is never covered by it.
         await writeApproval(root, number, {
           reviewId: accepted.id,
-          commitSha: pullRequest.headRefOid,
+          commitSha: accepted.commitId,
           approvedAt: accepted.submittedAt,
         })
         await writeMonitorRecord(root, number, {
@@ -966,6 +1086,7 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
         return { ok: true, digest: issued.digest, reviewId: accepted.id }
       }
       if (action === 'escalate') {
+        if (live.decision.action === 'ignore') return refusal('escalated')
         if (records?.escalatedAt !== undefined) {
           return { escalated: false, reason: 'this pull request was already escalated once' }
         }
@@ -989,56 +1110,28 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
         })
         return { escalated: true }
       }
-      const pullRequests = await listOpenPullRequests(deps, root, token, signal)
-      const pullRequest = pullRequests.find((entry) => entry.number === number)
-      if (pullRequest === undefined) fail(`pull request #${String(number)} is not open`)
-      const split = pullRequestKind(pullRequest.headRefName)
+      const pullRequest = live.entry.pullRequest
       if (action === 'merge') {
-        if (split === undefined) {
-          return { ok: false, reason: 'an unknown automation branch prefix never merges' }
-        }
-        const checks = await readChecks(deps.api, repository, token, pullRequest.headRefOid, signal)
-        if (!monitorChecksGreen(checks)) {
-          return {
-            ok: false,
-            reason: 'a pull-request check is red or still running; nothing was merged',
-          }
-        }
-        const approval = await readApproval(root, number)
-        const presentation = await readPresentation(root, number)
-        if (approval === undefined || approval.commitSha !== pullRequest.headRefOid) {
-          return { ok: false, reason: 'the owner has not approved this head; nothing was merged' }
-        }
-        if (presentation === undefined || presentation.headSha !== pullRequest.headRefOid) {
-          return {
-            ok: false,
-            reason: 'this head was not presented to the owner; nothing was merged',
-          }
-        }
-        if (split.kind === 'implementation') {
-          const archive = records?.archive
-          if (archive === undefined || archive.h2 !== pullRequest.headRefOid) {
-            return {
-              ok: false,
-              reason:
-                'the archive commit is missing or is not the approved head; the merge waits for its own approval',
-            }
-          }
-        }
-        const merged = await deps.gh.run('gh', ['pr', 'merge', String(number), '--merge'], {
-          cwd: root,
-          env: appTokenEnv(token),
-          ...(signal === undefined ? {} : { signal }),
-        })
+        // Only a current merge decision writes: an unprocessed remark, a
+        // dismissed review, a missing receipt, or an absent check set refuses
+        // here and never reaches `gh pr merge`.
+        if (live.decision.action !== 'merge') return refusal('merged')
+        const merged = await deps.gh.run(
+          'gh',
+          ['pr', 'merge', String(number), '--merge', '--match-head-commit', pullRequest.headRefOid],
+          {
+            cwd: root,
+            env: appTokenEnv(token),
+            ...(signal === undefined ? {} : { signal }),
+          },
+        )
         if (merged.exitCode !== 0) {
           fail(`pull request #${String(number)} could not be merged: ${firstLine(merged.stderr)}`)
         }
         return { ok: true, merged: number }
       }
       if (action === 'update') {
-        if (split === undefined) {
-          return { ok: false, reason: 'an unknown automation branch prefix is never updated' }
-        }
+        if (live.decision.action !== 'update') return refusal('updated')
         const runId = typeof args.runId === 'string' ? args.runId.trim() : ''
         const lock = await readCheckoutLock(root)
         if (runId === '' || lock === undefined || lock.runId !== runId || lock.expiresAt <= now()) {
@@ -1069,7 +1162,11 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
         }
         const pushed = await deps.git.run(
           'git',
-          ['push', 'origin', `refs/heads/${branch}:refs/heads/${branch}`],
+          [
+            'push',
+            await appPushUrl({ root, git: deps.git, ...(signal === undefined ? {} : { signal }) }),
+            `refs/heads/${branch}:refs/heads/${branch}`,
+          ],
           { cwd: root, env: pushEnvironment(token) },
         )
         if (pushed.exitCode !== 0) {
@@ -1082,12 +1179,15 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
         return {
           ok: true,
           head: head.stdout.trim(),
-          revalidate: { change: split.change, definition: 'integration-review' },
+          revalidate: { change: live.decision.change, definition: 'integration-review' },
         }
       }
       if (action === 'unarchive' || action === 'archive' || action === 'commit-archive') {
-        if (split === undefined) {
+        if (live.decision.kind === 'unknown' || live.decision.change === undefined) {
           return { ok: false, reason: 'an unknown automation branch prefix never archives' }
+        }
+        if (live.decision.action !== (action === 'unarchive' ? 'unarchive' : 'archive')) {
+          return refusal('archived')
         }
         const runId = typeof args.runId === 'string' ? args.runId.trim() : ''
         if (runId === '') {
@@ -1098,12 +1198,14 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
         }
         const io = {
           root,
-          change: split.change,
+          change: live.decision.change,
           pullRequest: number,
           git: deps.git,
+          gh: deps.gh,
           receipts: requireReceipts(deps),
           runId,
           token,
+          now: now(),
           ...(signal === undefined ? {} : { signal }),
         }
         if (action === 'unarchive') return unarchiveChange(io)

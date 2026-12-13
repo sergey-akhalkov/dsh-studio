@@ -46,8 +46,8 @@ const ARCHIVED_PROPOSAL = /^openspec\/changes\/archive\/([^/]+)\/proposal\.md$/u
 const CHANGE_NAME = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/u
 const FIXES_LINE = /^Fixes #(\d+)$/u
 const REFS_OR_FIXES = /\b(?:Refs|Fixes)\s+#(\d+)\b/giu
-/** A GitHub issue-closing keyword: the pull-request body must carry none of them. */
-const CLOSING_KEYWORD = /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\b/iu
+/** A GitHub issue-closing keyword: a pull-request body must carry none of them. */
+export const CLOSING_KEYWORD = /\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\b/iu
 /** The release closeout's comment marker and the archived change it names. */
 const CLOSEOUT_MARKER = /<!-- dsh-(?:studio|setup):closed-by=[^>]*-->/u
 const CLOSEOUT_CHANGE = /`(openspec\/changes\/archive\/[^`]+)`/u

@@ -32,6 +32,7 @@ import {
   retainSettledReview,
   reviewStartCommand,
   reviewSummary,
+  sectionVerdicts,
   settled,
   settledFromRecords,
   summaries,
@@ -305,6 +306,84 @@ describe('review summaries', () => {
     )
     expect(await reviewSummary(workspace, CHANGE)).toBeUndefined()
     expect(await summaries(workspace, [CHANGE])).toEqual({})
+  })
+})
+
+describe('section verdicts', () => {
+  function settledSection(
+    unitKey: string,
+    verdict: 'PASS' | 'FINDINGS' | 'ERROR',
+    options: { readonly settledAt?: string; readonly covered?: readonly string[] } = {},
+  ): ReviewSettledEntry {
+    return {
+      session: 'session-1',
+      runId: `run-${options.settledAt ?? 'first'}`,
+      change: CHANGE,
+      definition: 'task-review',
+      unit: 'tasks',
+      unitKey,
+      title: 'Task review',
+      state: 'settled',
+      attempt: 1,
+      since: '2026-11-30T09:00:00.000Z',
+      ...(options.covered === undefined ? {} : { covered: options.covered }),
+      verdict,
+      findings: verdict === 'PASS' ? 0 : 1,
+      classes: [],
+      settledAt: options.settledAt ?? '2026-11-30T09:01:00.000Z',
+    }
+  }
+
+  it('reports only a section that actually settled, with its current verdict', async () => {
+    const workspace = await tempWorkspace()
+    await writeTasks(workspace, '## Runtime\n\n- [x] 1.1 One\n\n## Tests\n\n- [x] 2.1 Two\n')
+    const runtime = `section:${sectionRecordId('Runtime')}`
+    const tests = `section:${sectionRecordId('Tests')}`
+    // Checked tasks and an empty settled tail report no verdict: coverage is not
+    // a review, so a lane whose unit never ran can never pass.
+    expect(await sectionVerdicts(workspace, CHANGE, ['Runtime', 'Tests'], [])).toEqual({})
+    const verdicts = await sectionVerdicts(
+      workspace,
+      CHANGE,
+      ['Runtime', 'Tests', 'Missing'],
+      [settledSection(runtime, 'FINDINGS', { covered: [taskId('One')] })],
+    )
+    expect(verdicts).toEqual({ Runtime: 'FINDINGS' })
+    // The tail is newest first: the first row for the unit is its current one.
+    expect(
+      await sectionVerdicts(
+        workspace,
+        CHANGE,
+        ['Runtime', 'Tests'],
+        [
+          settledSection(tests, 'PASS', {
+            settledAt: '2026-11-30T10:00:00.000Z',
+            covered: [taskId('Two')],
+          }),
+          settledSection(tests, 'FINDINGS', { covered: [taskId('Two')] }),
+          settledSection(runtime, 'ERROR', { covered: [taskId('One')] }),
+        ],
+      ),
+    ).toEqual({ Runtime: 'ERROR', Tests: 'PASS' })
+  })
+
+  it('reports no verdict for a settlement of another checked set', async () => {
+    const workspace = await tempWorkspace()
+    await writeTasks(workspace, '## Runtime\n\n- [x] 1.1 One\n- [x] 1.2 Two\n')
+    const runtime = `section:${sectionRecordId('Runtime')}`
+    // The section grew after its review: the old verdict is not current.
+    expect(
+      await sectionVerdicts(workspace, CHANGE, ['Runtime'], [
+        settledSection(runtime, 'PASS', { covered: [taskId('One')] }),
+      ]),
+    ).toEqual({})
+    expect(
+      await sectionVerdicts(workspace, CHANGE, ['Runtime'], [
+        settledSection(runtime, 'PASS', {
+          covered: [taskId('One'), taskId('Two')],
+        }),
+      ]),
+    ).toEqual({ Runtime: 'PASS' })
   })
 })
 

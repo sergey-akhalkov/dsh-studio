@@ -37,7 +37,7 @@ export declare function acceptedOwnerReview(input: {
     readonly ownerLogin: string;
     readonly appLogin: string;
 }): AutomationReview | undefined;
-/** Every reported check is green; an absent set is not a failure. */
+/** Every expected check is green; an absent set is still waiting for its CI, never green. */
 export declare function checksAreGreen(checks: readonly AutomationCheck[]): boolean;
 /**
  * The plan digest of one change in a commit's tree, computed by the same

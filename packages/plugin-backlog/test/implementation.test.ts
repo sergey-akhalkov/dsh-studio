@@ -7,16 +7,18 @@ import { parseBacklogConfig } from '../src/host/config.ts'
 import {
   type AutomationReceiptApi,
   advanceLanes,
+  buildImplementationTool,
   commitArchive,
   composeBatches,
   dispatchLanes,
   type ImplementationCandidate,
   laneReviewStarts,
-  laneReviewsFromSummary,
+  laneReviews,
   openImplementationPullRequest,
   planRelease,
   prepareArchive,
   pushEnvironment,
+  type ReviewStatusApi,
   selectEligibleChanges,
   unarchiveChange,
 } from '../src/host/implementation.ts'
@@ -116,6 +118,62 @@ async function acquireRunLock(root: string, runId: string): Promise<void> {
   expect(lock.acquired).toBe(true)
 }
 
+async function claimChange(root: string, change: string, sha: string): Promise<void> {
+  await writeClaimRecord(root, {
+    change,
+    ref: `refs/heads/automation/claim/${change}`,
+    sha,
+    runId: 'run-1',
+    acquiredAt: NOW,
+    expiresAt: NOW + 600_000,
+    refSha: sha,
+  })
+}
+
+/** The review-status seam: each lane's own worktree names its settled verdicts. */
+function laneStatusApi(
+  lanes: Readonly<Record<number, Readonly<Record<string, 'PASS' | 'FINDINGS' | 'ERROR'>>>>,
+): ReviewStatusApi {
+  return {
+    summaries: () => Promise.resolve({}),
+    sectionVerdicts: (workspace, _change, sections) => {
+      const lane = /-lane-[a-z0-9-]+-(\d+)$/u.exec(workspace)
+      const verdicts = lane?.[1] === undefined ? undefined : lanes[Number(lane[1])]
+      if (verdicts === undefined) return Promise.resolve({})
+      const found: Record<string, 'PASS' | 'FINDINGS' | 'ERROR'> = {}
+      for (const section of sections) {
+        const verdict = verdicts[section]
+        if (verdict !== undefined) found[section] = verdict
+      }
+      return Promise.resolve(found)
+    },
+  }
+}
+
+/** The implementation Host tool over one workspace and its command seams. */
+function implementationTool(
+  root: string,
+  stubs: { readonly git: Stub; readonly gh: Stub; readonly openspec: Stub },
+  reviews: ReviewStatusApi = { summaries: () => Promise.resolve({}) },
+  receipts: AutomationReceiptApi = receiptApi(),
+): ReturnType<typeof buildImplementationTool> {
+  return buildImplementationTool({
+    resolveRoot: () => root,
+    gh: stubs.gh,
+    git: stubs.git,
+    openspec: stubs.openspec,
+    token: () => Promise.resolve('token'),
+    reviews: () => reviews,
+    receipts: () => receipts,
+    readConfig: () => configAt(root),
+    now: () => NOW,
+  })
+}
+
+const EXEC = { agent: { session: { header: { cwd: '' } } } } as unknown as Parameters<
+  ReturnType<typeof buildImplementationTool>['execute']
+>[1]
+
 async function writePlan(
   root: string,
   change: string,
@@ -206,8 +264,10 @@ describe('eligible-change selection', () => {
       if (command === 'gh' && args[0] === 'pr' && args[1] === 'list') {
         return ok(JSON.stringify([{ number: 90, headRefName: 'automation/impl/open-pr' }]))
       }
-      if (command === 'openspec') {
-        return args[1] === 'bad-validate' ? failed('invalid spec') : ok()
+      // `openspec` runs through the platform invocation, so on Windows the
+      // command is `cmd.exe` carrying the validator's line.
+      if (command === 'openspec' || /cmd(?:\.exe)?$/iu.test(command)) {
+        return args.join(' ').includes('bad-validate') ? failed('invalid spec') : ok()
       }
       if (command === 'git' && args[0] === 'fetch') return ok()
       if (command === 'git' && args[0] === 'rev-parse') return ok(`${SHA}\n`)
@@ -292,6 +352,46 @@ describe('eligible-change selection', () => {
     expect(selection.skipped.find((entry) => entry.change === 'open-pr')?.detail).toBe('#90')
   })
 
+  it('selects from a target tree whose archive holds more files than the active bound', async () => {
+    const root = await tempRoot()
+    await acquireRunLock(root, 'run-1')
+    const files: Record<string, string> = {
+      'proposal.md': 'Fixes #1\n',
+      'design.md': '# Design\n',
+      'tasks.md': '- [ ] 1.1 Task\n',
+      '.openspec.yaml': 'schema: spec-driven\ncreated: 2025-12-01\n',
+      'specs/core/spec.md': '# Spec\n',
+    }
+    // 2,700 retired changes are the repository's own tree; the bound must count
+    // the active tree only, so one valid active change is still selected.
+    const archived = Array.from(
+      { length: 650 },
+      (_, index) => `openspec/changes/archive/2026-01-01-old-${String(index)}/proposal.md`,
+    )
+    const git = new Stub((command, args) => {
+      if (command === 'git' && args[0] === 'fetch') return ok()
+      if (command === 'git' && args[0] === 'rev-parse') return ok(`${SHA}\n`)
+      if (command === 'git' && args[0] === 'ls-tree') {
+        return ok(
+          [...archived, ...Object.keys(files).map((name) => `openspec/changes/good/${name}`)].join(
+            '\0',
+          ),
+        )
+      }
+      if (command === 'git' && args[0] === 'show') {
+        const name = /^openspec\/changes\/good\/(.+)$/u.exec(args[1]?.split(':')[1] ?? '')?.[1]
+        return ok(name === undefined ? '' : (files[name] ?? ''))
+      }
+      if (command === 'gh' && args[0] === 'pr' && args[1] === 'list') return ok('[]')
+      return ok()
+    })
+    const tool = implementationTool(root, { git, gh: git, openspec: git })
+    const selection = (await tool.execute({ action: 'select', runId: 'run-1' }, EXEC)) as {
+      candidates: Array<{ change: string }>
+    }
+    expect(selection.candidates.map((candidate) => candidate.change)).toEqual(['good'])
+  })
+
   it('refuses selection without the run checkout lock', async () => {
     const root = await tempRoot()
     const git = selectionStub()
@@ -363,6 +463,7 @@ describe('batch composition', () => {
 describe('lane dispatch and review waits', () => {
   it('creates one worktree per lane with one tagged worker and one review start each', async () => {
     const root = await tempRoot()
+    await claimChange(root, 'auth', SHA)
     const git = new Stub((command, args) => {
       if (command === 'git' && args[0] === 'rev-parse' && args[1] === '--verify') return failed()
       if (command === 'git' && args[0] === 'rev-parse') return ok(`${SHA}\n`)
@@ -372,6 +473,7 @@ describe('lane dispatch and review waits', () => {
       root,
       change: 'auth',
       git,
+      sha: SHA,
       lanes: ['Runtime', 'Tests'],
     })
     expect(lanes).toHaveLength(2)
@@ -381,13 +483,62 @@ describe('lane dispatch and review waits', () => {
       git.calls.filter((call) => call.args[0] === 'worktree' && call.args[1] === 'add'),
     ).toHaveLength(2)
     expect(lanes[0]?.branch).toBe('automation/impl/auth-lane-1')
+    // The branch is created at the verified target commit, never a re-read.
+    expect(
+      git.calls.some((call) => call.args.join(' ') === `branch automation/impl/auth ${SHA}`),
+    ).toBe(true)
     expect(laneReviewStarts('auth', ['Runtime', 'Tests'])).toEqual([
       { change: 'auth', definition: 'task-review', section: 'Runtime' },
       { change: 'auth', definition: 'task-review', section: 'Tests' },
     ])
   })
 
-  it('waits on pending lanes, passes on coverage, and stops on FINDINGS', () => {
+  it('refuses a dispatch whose target moved or whose claim names another commit', async () => {
+    const root = await tempRoot()
+    await claimChange(root, 'auth', SHA)
+    const moved = new Stub((command, args) => {
+      if (command === 'git' && args[0] === 'rev-parse') return ok(`${H2}\n`)
+      return ok()
+    })
+    await expect(
+      dispatchLanes({ root, change: 'auth', git: moved, sha: SHA, lanes: ['Runtime'] }),
+    ).rejects.toThrow('re-select before dispatch')
+    expect(moved.calls.some((call) => call.args[0] === 'branch')).toBe(false)
+
+    const unclaimedRoot = await tempRoot()
+    const atSha = new Stub((command, args) =>
+      command === 'git' && args[0] === 'rev-parse' ? ok(`${SHA}\n`) : ok(),
+    )
+    await expect(
+      dispatchLanes({
+        root: unclaimedRoot,
+        change: 'auth',
+        git: atSha,
+        sha: SHA,
+        lanes: ['Runtime'],
+      }),
+    ).rejects.toThrow('backlog_claim before dispatch')
+  })
+
+  it('reads each started lane verdict from its own worktree and never invents one', async () => {
+    const root = await tempRoot()
+    const gate = laneStatusApi({
+      1: { Runtime: 'PASS' },
+      2: { Tests: 'FINDINGS' },
+    })
+    expect(
+      await laneReviews({ root, change: 'auth', lanes: ['Runtime', 'Tests'], reviews: gate }),
+    ).toEqual([
+      { change: 'auth', unit: 'Runtime', verdict: 'PASS' },
+      { change: 'auth', unit: 'Tests', verdict: 'FINDINGS' },
+    ])
+    // A lane whose unit never settled is pending, never a pass.
+    expect(
+      await laneReviews({ root, change: 'auth', lanes: ['Runtime'], reviews: laneStatusApi({}) }),
+    ).toEqual([{ change: 'auth', unit: 'Runtime', verdict: 'PENDING' }])
+  })
+
+  it('waits on pending lanes and stops on FINDINGS or ERROR', () => {
     expect(
       advanceLanes([
         { change: 'auth', unit: 'Runtime', verdict: 'PASS' },
@@ -400,12 +551,13 @@ describe('lane dispatch and review waits', () => {
         { change: 'auth', unit: 'Tests', verdict: 'FINDINGS' },
       ]),
     ).toMatchObject({ done: false, stop: { unit: 'Tests', verdict: 'FINDINGS' } })
-    expect(advanceLanes([{ change: 'auth', unit: 'Runtime', verdict: 'PASS' }]).done).toBe(true)
     expect(
-      laneReviewsFromSummary('auth', ['Runtime'], {
-        tasks: { checked: 1, passed: 1, missing: [] },
-      }),
-    ).toEqual([{ change: 'auth', unit: 'Runtime', verdict: 'PASS' }])
+      advanceLanes([
+        { change: 'auth', unit: 'Runtime', verdict: 'PASS' },
+        { change: 'auth', unit: 'Tests', verdict: 'ERROR' },
+      ]),
+    ).toMatchObject({ done: false, stop: { unit: 'Tests', verdict: 'ERROR' } })
+    expect(advanceLanes([{ change: 'auth', unit: 'Runtime', verdict: 'PASS' }]).done).toBe(true)
   })
 })
 
@@ -430,12 +582,17 @@ async function implementationWorkspace(): Promise<string> {
   return root
 }
 
-function pullRequestStub(overrides: { readonly body?: string } = {}): Stub {
+function pullRequestStub(
+  overrides: { readonly body?: string; readonly remote?: string } = {},
+): Stub {
   return new Stub((command, args) => {
     if (command === 'git' && args[0] === 'rev-parse' && args[1] === '--abbrev-ref') {
       return ok('automation/impl/auth\n')
     }
     if (command === 'git' && args[0] === 'rev-parse') return ok(`${H2}\n`)
+    if (command === 'git' && args[0] === 'remote' && args[1] === 'get-url') {
+      return ok(overrides.remote ?? 'git@github.com:owner/repo.git\n')
+    }
     if (command === 'git' && args[0] === 'show') return ok('{"version":"6.1.0"}')
     if (command === 'git' && args[0] === 'status') return ok()
     if (command === 'gh' && args[0] === 'pr' && args[1] === 'list') return ok('[]')
@@ -478,10 +635,29 @@ describe('implementation pull request', () => {
     expect(create?.args.join(' ')).not.toContain('Fixes')
     expect(create?.env?.GH_TOKEN).toBe('token')
     const push = gh.calls.find((call) => call.args[0] === 'push')
+    // The SSH origin is normalised to the HTTPS URL the app token may push to.
+    expect(push?.args[1]).toBe('https://github.com/owner/repo.git')
     expect(push?.env?.GIT_CONFIG_VALUE_0).toContain('AUTHORIZATION: basic')
   })
 
-  it('refuses unchecked tasks, an archive, a Fixes body, and a version change', async () => {
+  it('refuses a non-GitHub origin instead of pushing with the machine credentials', async () => {
+    const root = await implementationWorkspace()
+    const gh = pullRequestStub({ remote: 'ssh://git@example.com/owner/repo.git\n' })
+    await expect(
+      openImplementationPullRequest({
+        root,
+        config: configAt(root),
+        change: 'auth',
+        git: gh,
+        gh,
+        token: 'token',
+        title: 'Implement auth',
+      }),
+    ).rejects.toThrow('set an origin the app token can push')
+    expect(gh.calls.some((call) => call.args[0] === 'push')).toBe(false)
+  })
+
+  it('refuses unchecked tasks, an archive, a closing-keyword body, and a version change', async () => {
     const root = await implementationWorkspace()
     await writeFile(
       join(root, 'openspec', 'changes', 'auth', 'tasks.md'),
@@ -518,20 +694,22 @@ describe('implementation pull request', () => {
       }),
     ).rejects.toThrow('archive')
 
-    const fixy = await implementationWorkspace()
-    const fixyStub = pullRequestStub()
-    await expect(
-      openImplementationPullRequest({
-        root: fixy,
-        config: configAt(fixy),
-        change: 'auth',
-        git: fixyStub,
-        gh: fixyStub,
-        token: 'token',
-        title: 'Implement auth',
-        body: 'Fixes #7',
-      }),
-    ).rejects.toThrow('Fixes')
+    for (const closing of ['Fixes #7', 'Closes #7', 'Resolves #7']) {
+      const fixy = await implementationWorkspace()
+      const fixyStub = pullRequestStub()
+      await expect(
+        openImplementationPullRequest({
+          root: fixy,
+          config: configAt(fixy),
+          change: 'auth',
+          git: fixyStub,
+          gh: fixyStub,
+          token: 'token',
+          title: 'Implement auth',
+          body: closing,
+        }),
+      ).rejects.toThrow('closing keyword')
+    }
 
     const versioned = await implementationWorkspace()
     await writeFile(join(versioned, 'package.json'), '{"version":"6.2.0"}\n', 'utf8')
@@ -558,8 +736,9 @@ describe('archive path', () => {
   async function archivedWorkspace(): Promise<{
     root: string
     git: Stub
+    gh: Stub
     receipts: AutomationReceiptApi
-    state: { phase: string }
+    state: { phase: string; heads: number; remoteHead: string }
   }> {
     const root = await tempRoot()
     await acquireRunLock(root, 'run-1')
@@ -574,15 +753,22 @@ describe('archive path', () => {
       commitSha: H1,
       approvedAt: '2026-01-01T01:00:00.000Z',
     })
-    const state = { phase: 'prepare' }
+    const state = { phase: 'prepare', heads: 0, remoteHead: H1 }
     const git = new Stub((command, args) => {
       if (command === 'git' && args[0] === 'rev-parse' && args[1] === '--abbrev-ref') {
         return ok('automation/impl/auth\n')
       }
       if (command === 'git' && args[0] === 'rev-parse') {
-        return ok(
-          state.phase === 'prepare' ? `${H1}\n` : state.phase === 'commit' ? `${H2}\n` : `${H3}\n`,
-        )
+        if (state.phase === 'prepare') return ok(`${H1}\n`)
+        if (state.phase === 'commit') {
+          // The first read is the pre-commit binding, the second the new head.
+          state.heads += 1
+          return ok(`${state.heads === 1 ? H1 : H2}\n`)
+        }
+        return ok(`${H3}\n`)
+      }
+      if (command === 'git' && args[0] === 'remote' && args[1] === 'get-url') {
+        return ok('https://github.com/owner/repo.git\n')
       }
       if (command === 'git' && args[0] === 'status') {
         return ok(
@@ -592,17 +778,30 @@ describe('archive path', () => {
       if (command === 'git' && args[0] === 'push') return ok()
       return ok()
     })
+    const gh = new Stub((command, args) => {
+      if (command === 'gh' && args[0] === 'pr' && args[1] === 'view') {
+        return ok(
+          JSON.stringify({
+            headRefName: 'automation/impl/auth',
+            headRefOid: state.remoteHead,
+            state: 'OPEN',
+          }),
+        )
+      }
+      return ok()
+    })
     state.phase = 'prepare'
-    return { root, git, receipts: receiptApi(), state }
+    return { root, git, gh, receipts: receiptApi(), state }
   }
 
   it('waits for its own H2 approval and keeps the archive commit as one push', async () => {
-    const { root, git, receipts, state } = await archivedWorkspace()
+    const { root, git, gh, receipts, state } = await archivedWorkspace()
     const prepared = await prepareArchive({
       root,
       change: 'auth',
       pullRequest: 5,
       git,
+      gh,
       receipts,
       runId: 'run-1',
       token: 'token',
@@ -628,6 +827,7 @@ describe('archive path', () => {
       change: 'auth',
       pullRequest: 5,
       git,
+      gh,
       receipts,
       runId: 'run-1',
       token: 'token',
@@ -639,16 +839,99 @@ describe('archive path', () => {
     const record = await readMonitorRecord(root, 5)
     expect(record?.archive).toMatchObject({ h1: H1, h2: H2, change: 'auth' })
     const push = git.calls.find((call) => call.args[0] === 'push')
+    expect(push?.args[1]).toBe('https://github.com/owner/repo.git')
     expect(push?.args.join(' ')).not.toContain('--force')
   })
 
+  it('refuses the archive commit without a confirmed H1 review', async () => {
+    const { root, git, gh, receipts, state } = await archivedWorkspace()
+    await rm(join(root, '.dsh', 'backlog', 'approvals'), { recursive: true, force: true })
+    await mkdir(join(root, 'openspec', 'changes', 'archive', '2026-01-01-auth'), {
+      recursive: true,
+    })
+    await writeFile(
+      join(root, 'openspec', 'changes', 'archive', '2026-01-01-auth', 'proposal.md'),
+      'Fixes #7\n',
+      'utf8',
+    )
+    state.phase = 'commit'
+    const committed = await commitArchive({
+      root,
+      change: 'auth',
+      pullRequest: 5,
+      git,
+      gh,
+      receipts,
+      runId: 'run-1',
+      token: 'token',
+      h1: H1,
+      now: NOW,
+    })
+    expect(committed.ok).toBe(false)
+    if (committed.ok === false) expect(committed.reason).toContain('owner has not approved')
+    expect(git.calls.some((call) => call.args[0] === 'commit')).toBe(false)
+    expect(git.calls.some((call) => call.args[0] === 'push')).toBe(false)
+  })
+
+  it('refuses the archive when the GitHub head already moved past the approved H1', async () => {
+    const { root, git, receipts } = await archivedWorkspace()
+    const moved = new Stub((command, args) =>
+      command === 'gh' && args[0] === 'pr' && args[1] === 'view'
+        ? ok(
+            JSON.stringify({
+              headRefName: 'automation/impl/auth',
+              headRefOid: H2,
+              state: 'OPEN',
+            }),
+          )
+        : ok(),
+    )
+    const prepared = await prepareArchive({
+      root,
+      change: 'auth',
+      pullRequest: 5,
+      git,
+      gh: moved,
+      receipts,
+      runId: 'run-1',
+      token: 'token',
+      now: NOW,
+    })
+    expect(prepared.ok).toBe(false)
+    if (prepared.ok === false) expect(prepared.reason).toContain('not the owner-approved head')
+    await mkdir(join(root, 'openspec', 'changes', 'archive', '2026-01-01-auth'), {
+      recursive: true,
+    })
+    await writeFile(
+      join(root, 'openspec', 'changes', 'archive', '2026-01-01-auth', 'proposal.md'),
+      'Fixes #7\n',
+      'utf8',
+    )
+    // The commit stage reads the same live head again: it pushes nothing.
+    const committed = await commitArchive({
+      root,
+      change: 'auth',
+      pullRequest: 5,
+      git,
+      gh: moved,
+      receipts,
+      runId: 'run-1',
+      token: 'token',
+      h1: H1,
+      now: NOW,
+    })
+    expect(committed.ok).toBe(false)
+    expect(git.calls.some((call) => call.args[0] === 'commit')).toBe(false)
+  })
+
   it('refuses the archive when the receipt no longer matches the re-planned branch', async () => {
-    const { root, git } = await archivedWorkspace()
+    const { root, git, gh } = await archivedWorkspace()
     const refused = await prepareArchive({
       root,
       change: 'auth',
       pullRequest: 5,
       git,
+      gh,
       receipts: receiptApi({
         verify: () =>
           Promise.resolve({
@@ -667,7 +950,7 @@ describe('archive path', () => {
   })
 
   it('restores the change on a late remark and records the new head', async () => {
-    const { root, git, receipts, state } = await archivedWorkspace()
+    const { root, git, gh, receipts, state } = await archivedWorkspace()
     state.phase = 'unarchive'
     const monitor = await readMonitorRecord(root, 5)
     expect(monitor).toBeUndefined()
@@ -695,6 +978,7 @@ describe('archive path', () => {
       change: 'auth',
       pullRequest: 5,
       git,
+      gh,
       receipts,
       runId: 'run-1',
       token: 'token',
@@ -703,6 +987,64 @@ describe('archive path', () => {
     expect(restored).toMatchObject({ ok: true, head: H3 })
     expect(git.calls.some((call) => call.args[0] === 'mv')).toBe(true)
     expect((await readMonitorRecord(root, 5))?.archive).toBeUndefined()
+  })
+})
+
+// ---------------------------------------------------------------------------
+// 8.5b Status through the tool
+// ---------------------------------------------------------------------------
+
+describe('lane status through the tool', () => {
+  async function statusTool(
+    lanes: Readonly<Record<number, Readonly<Record<string, 'PASS' | 'FINDINGS' | 'ERROR'>>>>,
+  ) {
+    const root = await tempRoot()
+    const git = new Stub(() => ok())
+    return implementationTool(root, { git, gh: git, openspec: git }, laneStatusApi(lanes))
+  }
+
+  async function status(tool: ReturnType<typeof buildImplementationTool>): Promise<{
+    reviews: Array<{ unit: string; verdict: string }>
+    advance: { done: boolean; stop?: { unit: string; verdict: string } }
+  }> {
+    return (await tool.execute(
+      { action: 'status', change: 'auth', lanes: ['Runtime', 'Tests'] },
+      EXEC,
+    )) as {
+      reviews: Array<{ unit: string; verdict: string }>
+      advance: { done: boolean; stop?: { unit: string; verdict: string } }
+    }
+  }
+
+  it('never passes sections that were not reviewed', async () => {
+    const tool = await statusTool({})
+    const result = await status(tool)
+    expect(result.reviews).toEqual([
+      { change: 'auth', unit: 'Runtime', verdict: 'PENDING' },
+      { change: 'auth', unit: 'Tests', verdict: 'PENDING' },
+    ])
+    expect(result.advance.done).toBe(false)
+  })
+
+  it('waits on partial coverage and stops on FINDINGS or ERROR', async () => {
+    const partial = await status(await statusTool({ 1: { Runtime: 'PASS' } }))
+    expect(partial.advance.done).toBe(false)
+    expect(partial.advance.stop).toBeUndefined()
+    const findings = await status(
+      await statusTool({ 1: { Runtime: 'PASS' }, 2: { Tests: 'FINDINGS' } }),
+    )
+    expect(findings.advance).toMatchObject({
+      done: false,
+      stop: { unit: 'Tests', verdict: 'FINDINGS' },
+    })
+    const error = await status(await statusTool({ 1: { Runtime: 'PASS' }, 2: { Tests: 'ERROR' } }))
+    expect(error.advance).toMatchObject({ done: false, stop: { unit: 'Tests', verdict: 'ERROR' } })
+  })
+
+  it('completes only when every started lane has a current PASS', async () => {
+    const all = await status(await statusTool({ 1: { Runtime: 'PASS' }, 2: { Tests: 'PASS' } }))
+    expect(all.advance.done).toBe(true)
+    expect(all.reviews.map((review) => review.verdict)).toEqual(['PASS', 'PASS'])
   })
 })
 

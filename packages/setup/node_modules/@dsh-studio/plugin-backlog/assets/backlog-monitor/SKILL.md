@@ -28,11 +28,16 @@ request with the ignored-review lines. Then run each planned action once.
 - Only an `APPROVED` review by the repository owner's account, on the presented head, submitted after
   the presentation comment counts. The app's own reviews and comments and a foreign account's review
   are ignored and reported.
-- A `CHANGES_REQUESTED` review and an owner comment are remarks: they never merge, they update the
-  branch or unarchive it.
+- A `CHANGES_REQUESTED` review, an owner comment, and a `DISMISSED` review are remarks or revoked
+  approvals: they never merge, they update the branch or unarchive it.
 - A review before the presentation and a review of an older head authorize nothing. A new head needs a
   new presentation, a new review, and a new approval.
 - A review is processed once. The monitor record holds the processed review ids.
+- The approval record names the review's own commit, which is the presented and current head. Every
+  write re-reads the head, the reviews, the remarks, the checks, and the receipt first: `present`,
+  `approve`, `merge`, `update`, `unarchive`, and `archive` run only while the current decision names
+  that same action. A write refused for a different planned action is not retried until the state
+  changes.
 - Before `approve`, hold the checkout lock with `backlog_lock` and check out the presented head branch
   so the Host reads the current whole-spec `PASS` and strict validation from the approved plan.
 
@@ -40,11 +45,13 @@ request with the ignored-review lines. Then run each planned action once.
 
 1. `action: "present"` posts the presentation comment and records the head and comment id.
 2. When the owner approves the presented head, `action: "approve"` re-reads the review and checks,
-   requires `openspec validate <name> --strict`, the current whole-spec `PASS`, and green checks, and
-   lets the workflows Host sign the standard adoption receipt for the approved commit tree's plan
-   digest. No prior receipt is required. The app's own and foreign reviews write nothing.
-3. `action: "merge"` merges only when the approval names the presented head and every check is green.
-   A red check, a later head, or an approval before the presentation merges nothing.
+   requires `openspec validate <name> --strict`, the current whole-spec `PASS`, and a complete green
+   check set, and lets the workflows Host sign the standard adoption receipt for the approved commit
+   tree's plan digest. No prior receipt is required, and an empty check-run set is still waiting. The
+   app's own and foreign reviews write nothing.
+3. `action: "merge"` merges only while the receipt still verifies on the current head and every
+   expected check is green. A red check, a later head, an approval before the presentation, a later
+   remark, or a replaced signature merges nothing.
 
 ## Implementation path
 
@@ -52,17 +59,21 @@ request with the ignored-review lines. Then run each planned action once.
    the archive. It never authorizes the H2 merge. When the receipt does not match the current
    whole-spec `PASS`, the monitor re-presents the plan B head; the owner approves it, `approve` signs
    the B receipt, and the archive resumes.
-2. The job's `archive-prepare` checks H1 and the archive-time receipt digest. The agent session then
-   runs the standard shell `openspec archive <name> --yes`; the workflows gate enforces the current
-   integration `PASS`, all required steps, and the digest comparison. A green integration `PASS` with
-   an open required step still refuses, and the branch and change directory stay unchanged. Report
-   the refusal; never work around it.
-3. `commit-archive` pushes the archive commit as H2 — one commit on the same branch. The merge waits
-   for the owner's `APPROVED` review on H2 and every check on H2 to pass. `action: "merge"` refuses an
-   implementation head that is not the recorded archive commit.
+2. `archive-prepare` checks H1 against the presented head, the local branch head, the live GitHub
+   pull-request head, and the archive-time receipt digest. The agent session then runs the standard
+   shell `openspec archive <name> --yes`; the workflows gate enforces the current integration `PASS`,
+   all required steps, and the digest comparison. A green integration `PASS` with an open required
+   step still refuses, and the branch and change directory stay unchanged. Report the refusal; never
+   work around it.
+3. `commit-archive` reads the same H1 binding again immediately before the commit and pushes the
+   archive commit as H2 — one commit on the same branch. A branch that moved, a dismissed review, or
+   a replaced receipt refuses the commit and pushes nothing. The merge waits for the owner's
+   `APPROVED` review on H2 and every check on H2 to pass. `action: "merge"` refuses an implementation
+   head that is not the recorded archive commit.
 4. A remark after the archive commit but before the merge: `action: "unarchive"` restores the change
    under `openspec/changes/<name>/`, pushes a new head, and requires a new approval; the old approval
-   applies to nothing.
+   applies to nothing. A remark the owner approved afterwards still restores first: the order is the
+   restore, the re-run reviews, and a new approval cycle.
 
 ## Remarks, conflicts, and escalation
 
@@ -79,4 +90,7 @@ request with the ignored-review lines. Then run each planned action once.
 - The monitor does not implement code, does not edit a plan, and does not write a review verdict.
 - The release pull request is planned and authored by the implementation job; this monitor does not
   merge it. The owner merges every release.
+- Only the automation app's own pull requests in the target repository are automated. A pull request
+  another account authored, or one whose head repository is a fork, is reported and never comments,
+  approves, updates, archives, or merges.
 - Unknown automation branch prefixes are reported and never merged.
