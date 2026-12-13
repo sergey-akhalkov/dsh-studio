@@ -405,14 +405,26 @@ async function runsDirectoryContained(workspace) {
         return error.code === 'ENOENT';
     }
 }
+/** A proof that keeps straddling a write is never reissued; the caller reads fully. */
+const PROOF_ATTEMPTS = 4;
 /**
  * The current run-store revision, from file metadata only. A warm cache compares
  * this string instead of reading every record: any in-place replacement moves a
  * file's change time, and any addition, deletion, or rename moves the listing.
  */
 export async function readRunStoreProof(workspace) {
-    const entries = await storedRuns(workspace);
-    return { revision: listingRevision(entries), complete: await runsDirectoryContained(workspace) };
+    for (let attempt = 0; attempt < PROOF_ATTEMPTS; attempt += 1) {
+        const before = await runsDirectoryProbe(workspace);
+        const entries = await storedRuns(workspace);
+        // A removal or rename while the entries were collected leaves a listing
+        // that spans two store states: it names a record that no longer exists, or
+        // misses one that does. Only a listing bounded by the same directory
+        // marker proves the current revision.
+        if (before !== (await runsDirectoryProbe(workspace)))
+            continue;
+        return { revision: listingRevision(entries), complete: await runsDirectoryContained(workspace) };
+    }
+    throw new Error('the run store kept moving while its revision was read');
 }
 /** The metadata identity a revision binds for one run file. */
 function runIdentity(value) {

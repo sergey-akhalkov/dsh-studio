@@ -61,12 +61,15 @@ The skill invokes the installed `openspec-explore` method for the investigation.
 performance protocol owns evidence collection, selection, and publication after exploration returns.
 
 The prompt carries the private registry marker and the main evidence root through shared discovery
-context. The scheduled delivery supplies a trustworthy occurrence time. Neither value is inferred from
-the model's description of its surroundings.
+context. The scheduled delivery exposes no per-delivery occurrence time, so the window instant comes
+from the job's rrule and the recorded windows, never from the model's description of its surroundings.
 
 The enabled job requires the performance skill, exploration method, evidence tool, publisher, and
 `performance-optimization` label. Pass the label as a draft label. Keep the existing `LabelMap` and
-the shared publisher's label selection unchanged.
+the shared publisher's label selection unchanged. Because the shared publisher drops a draft label that
+equals the configured approval label, an enabled job stops with the configuration as the remedy when the
+configured approval label equals `performance-optimization` case-insensitively, rather than publishing
+without its required label.
 
 A standalone plugin would duplicate scheduling, identity, checkout ownership, and publication.
 Extending refactoring would combine two different selection criteria and acceptance contracts.
@@ -152,8 +155,18 @@ Use the scheduled occurrence instant `T` in UTC.
 | `recent` | `[T - 7d, T)` | Independent repetitions and stability |
 | `historical` | `[T - 30d, T)` | Historical context and degradation |
 
-A late delivery and a retry retain the original `T`. An unavailable occurrence identity stops selection
-with a remedy instead of silently shifting the window.
+`T` is resolved in one deterministic order, never from the model's surroundings:
+
+1. A recorded window that is claimed, pending, or otherwise unfinished resumes that same instant.
+2. Otherwise the instant is the most recent recurrence not later than the run start and later than the
+   last completed window instant; more than one such instant means a missed period and stops the run
+   with a remedy.
+3. With an empty journal the instant is the most recent recurrence not later than the run start, and the
+   first run measures only that window without inventing earlier periods.
+4. A replay of a completed window publishes nothing and reports the stored outcome.
+
+A 03:00 occurrence delivered at 03:17 and retried at 09:00 both resolve to 03:00, because the interrupted
+claim is resumed by rule 1 before rule 2 is applied.
 
 Use explicit window boundaries with the existing trajectory reader. The dashboard's local-hour and
 local-day buckets remain unchanged.
@@ -216,9 +229,17 @@ A verified optimization requires positive supported recoverable impact, the appl
 thresholds, and a verification method. A missing required factor or an unsupported bound prevents the
 corresponding claim.
 
-Rank by conservative owner impact. For overlapping plausible ranges, compare engineering impact,
-evidence quality, persistence, growth, and optimization cost in that order. Resolve a remaining tie by
-stable candidate identity.
+Ordering is transitive and therefore reproducible. Form the contender band from every eligible candidate
+whose supported upper bound is at least the highest supported lower bound, then order that band
+lexicographically by conservative owner impact, engineering impact, evidence quality `Q`, persistence
+`S`, growth `G`, supported cost, and finally the stable candidate identity. A candidate outside the band
+cannot displace a band member, so no permutation of the input changes the winner; the previous
+pairwise "overlapping ranges" comparison did not hold that property.
+
+A value one side cannot supply sorts after a supplied value and never counts as a measured zero; the
+comparison then continues with the next criterion. Cost and ROI are computed only when every cost factor
+is available for that candidate, and an unavailable cost never ranks a candidate as cheapest, so a
+candidate with an unknown growth factor cannot outrank one whose growth is measured at one.
 
 `Cost = (E + 1) * (R + F + 1)`
 
@@ -355,6 +376,12 @@ sessions from measured work. Caller-provided exclusions can narrow the populatio
 Reuse the project's session query and available workflow data without advancing session-retrospective
 positions or changing the owner's checkout.
 
+A valid root identifies the project, not the caller. The evidence tool SHALL also require a caller bound
+to the scheduled job: the calling session's opening prompt carries the
+`[dsh-studio:backlog-task ...]` marker for the `performance-tuning` job of the bound registry and
+checkout. A session in the same checkout without that marker, and any call while the job is disabled,
+receives `ok: false` and reads nothing.
+
 ### D13. Bound experiments and preserve the owner gate
 
 Allow passive analysis, recomputation over existing evidence, and a bounded isolated reproduction.
@@ -401,6 +428,17 @@ performance-specific ranking logic.
 The full candidate register, evidence references, rejected candidates, coverage limitations, and
 publication diagnostics stay in the private run report.
 
+### D15. The window decision is a Host record, not a publication
+
+Add the `performance_window` Host tool with `claim`, `complete`, and `read`. The job claims the derived
+window before ranking and completes it once with `quiet`, `published`, or `pending` plus the private
+report reference. Completion is atomic and only the claim holder may complete it; `quiet` and
+`published` are terminal.
+
+`backlog_publish` requires a non-empty title and body and therefore cannot record a quiet window. Without
+this tool a replay would select a candidate for a window that already ended without publication, which
+the one-finding contract forbids.
+
 ## Public issue contract
 
 Use the following section order for both finding types.
@@ -436,6 +474,38 @@ raw logs, and private operational references out of public content.
   before retrying.
 - Concurrent backlog changes modify the registry requirement. Reconcile their accepted requirements
   before synchronization and preserve unrelated scenarios.
+
+## Risk posture
+
+The change adds no credential, no external account, and no public write surface: publication reuses the
+existing GitHub App installation token and the existing publisher. The new trust boundary is read access
+to the owner's project session population. It is granted only to the scheduled job, scoped to the bound
+main project and fixed windows, returns aggregates and counts, excludes research sessions, and never
+returns a transcript, message text, tool arguments, a credential, or an absolute path.
+
+Deployment model: one installation per machine, the automation checkout running the scheduled job, the
+main checkout read-only, and private window records in the automation checkout's git-ignored
+`.dsh/backlog/performance/`. No service, timer, dashboard, or second publisher is added, and the setup row
+plus the job ship disabled.
+
+Data-loss criteria: the only state this change writes is the window record. It is recreatable from the
+next window's observations and never holds the only copy of a published finding, and no repository file,
+profile, session store, or checkout is mutated.
+
+Disclosure criteria: public content is limited to aggregates, relative tracked paths, and reproducible
+conditions. The candidate register, factor evidence, rejected candidates, per-session references, and
+local environment facts stay private, and the existing publisher sanitizer is the last boundary before
+any GitHub write.
+
+Correctness criteria: an unavailable measurement stays `unknown`, an unsupported dependency produces no
+claimed saving, and an ungrounded candidate is excluded with a stated reason. The plan therefore cannot
+silently invent a benefit, and the owner approval boundary is unchanged.
+
+Review posture: this revision resolves the six P1 findings of the first whole-spec review. None of them
+changed the value model, the publication boundary, or the owner gate, so they are hardening rather than
+a P0. A P0 would require a reproduction of a rubric class: an automation write without the owner review,
+an approval label set by the automation, mutation of a profile or checkout, or an unbounded content
+dump.
 
 ## Validation
 

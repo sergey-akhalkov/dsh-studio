@@ -22,10 +22,12 @@ committed contracts. The serial integration tail owns shared Host registration a
 
 ## 2. Performance evidence and ranking — `packages/plugin-backlog/src/host/performance-evidence.ts`, `packages/plugin-backlog/src/host/performance-ranking.ts`, `packages/plugin-backlog/test/performance-evidence.test.ts`, `packages/plugin-backlog/test/performance-ranking.test.ts`
 
-- [ ] 2.1 Implement the bounded `performance_evidence` tool contract with project validation, trusted
-      scheduled occurrence bounds, the four window selectors, source coverage, exclusion inputs,
-      missing-source diagnostics, and one remedy on required-source failure. Test a late delivery,
-      unsupported window, missing root, failed required source, and absent optional source.
+- [ ] 2.1 Implement the bounded `performance_evidence` tool contract with project validation, the
+      caller's scheduled-job marker, the derived window instant (resume, next, first run, replay),
+      the four window selectors, source coverage, exclusion inputs, missing-source diagnostics, and one
+      remedy on required-source failure. Test a late delivery, a retry resolving to the same instant, a
+      resumed claimed window, an empty journal, an ambiguous missed period, an unbound caller, a disabled
+      job, an unsupported window, a missing root, a failed required source, and an absent optional source.
 - [ ] 2.2 Combine available session, workflow phase, review, build, test, CI, and interaction evidence
       through read-only adapters. Preserve source provenance and unknown values. Verify that publication
       time is distinguished from final review completion and that absent UI or CI evidence remains unknown.
@@ -40,17 +42,22 @@ committed contracts. The serial integration tail owns shared Host registration a
       thresholds, uncertainty calculation, source references, and baseline precedence. Test the 3/10/20
       sample boundaries, asymmetric samples, 80% coverage, 25% uncertainty, unsupported budgets, and
       missing factor evidence.
-- [ ] 2.6 Implement one comparison mode, conservative owner ordering, separate throughput ordering,
-      supported cost and ROI calculations, deterministic ties, and measurement-gap exposure ranking.
-      Verify that a missing direct measurement cannot promote a better-instrumented cheap candidate and
-      that unmeasured exposure is never presented as recoverable time.
+- [ ] 2.6 Implement the contender band, one comparison mode, conservative owner ordering, separate
+      throughput ordering, supported cost and ROI calculations, deterministic ties, and measurement-gap
+      exposure ranking. Verify that a missing direct measurement cannot promote a better-instrumented
+      cheap candidate, that unmeasured exposure is never presented as recoverable time, that an unknown
+      optional factor sorts after a measured value, and that every input permutation of the `[8, 12]`,
+      `[11, 15]`, `[14, 18]` ranges and of a growth-known versus growth-unknown pair selects the same
+      winner.
 
 ## 3. Window ownership, existing work, and publication — `packages/plugin-backlog/src/host/performance-window.ts`, `packages/plugin-backlog/src/host/performance-publication.ts`, `packages/plugin-backlog/test/performance-window.test.ts`, `packages/plugin-backlog/test/performance-publication.test.ts`
 
-- [ ] 3.1 Implement durable window ownership under `.dsh/backlog/performance/` using the existing lease
-      and atomic state mechanisms. Freeze the scheduled bounds, mode, candidate identity, title,
-      fingerprint, occurrence, logical run, intent, and outcome before the first public write.
-      Test competing owners, an expired lease, and a replay in a different Harness session.
+- [ ] 3.1 Implement the `performance_window` Host tool (`claim`, `complete`, `read`) with durable window
+      ownership under `.dsh/backlog/performance/` using the existing lease and atomic state mechanisms.
+      Freeze the derived bounds, mode, candidate identity, title, fingerprint, occurrence, logical run,
+      intent, and outcome before the first public write, and record `quiet`, `published`, or `pending`
+      without the publisher. Test competing owners, an expired lease, a quiet completion replay, and a
+      replay in a different Harness session.
 - [ ] 3.2 Reconcile findings with existing issues, active changes, related pull requests, and private
       records by component, interval, mechanism, and acceptance criteria. Test full coverage, a proven
       uncovered remainder, an equivalent foreign-authored issue, an uncertain association, and selection
@@ -92,10 +99,12 @@ committed contracts. The serial integration tail owns shared Host registration a
       `performance-tuning` discovery default with the daily 03:00 UTC rule and cap 1, the bundled skill,
       its publishable asset, and the read-only Host tool. Verify existing registry overrides, kind
       validation, label keys, discovery defaults, and catalog descriptions remain correct.
-- [ ] 5.2 Wire the main-project evidence context and trusted scheduled occurrence into the existing
+- [ ] 5.2 Wire the derived window instant and main-project evidence context into the existing
       fresh-session discovery delivery. Add conditional prerequisite checks for the label, skills, and
-      tools. Verify initial installation schedules nothing, bootstrap creates exactly one enabled task,
-      repeated bootstrap is idempotent, and sync updates or removes only the owned task.
+      tools, including the case-insensitive approval-label collision, and verify the derivation against
+      the real delivery contract rather than a stubbed field. Verify initial installation schedules
+      nothing, bootstrap creates exactly one enabled task, repeated bootstrap is idempotent, and sync
+      updates or removes only the owned task.
 - [ ] 5.3 Connect the performance window decision to the shared `backlog_publish` path without changing
       the common fingerprint, label map, new-issue cap semantics, monitor, or unrelated jobs. Verify an
       unsolicited second finding cannot bypass the window decision through the registered Host tool.

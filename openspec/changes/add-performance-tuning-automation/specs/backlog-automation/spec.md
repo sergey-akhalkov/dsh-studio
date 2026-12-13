@@ -28,8 +28,9 @@ effective independently of the configured new-issue cap.
 
 The performance discovery job SHALL pass `performance-optimization` as a draft label. The existing
 registry label map SHALL remain unchanged. An enabled performance job SHALL require that label and its
-investigation tools before publication. A missing prerequisite SHALL identify the remedy without
-preventing unrelated disabled jobs from remaining inactive.
+investigation tools before publication, and SHALL stop with the configuration as the remedy when the
+configured approval label equals the required label. A missing prerequisite SHALL identify the remedy
+without preventing unrelated disabled jobs from remaining inactive.
 
 The registry SHALL accept existing configurations containing proposal or implementation `cap` values
 without using those values to restrict the number of changes. Persistent issue tasks SHALL have separate

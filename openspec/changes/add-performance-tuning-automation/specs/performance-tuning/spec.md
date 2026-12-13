@@ -81,25 +81,54 @@ historical occurrence counts into it.
 - **WHEN** a build ran fifty times yesterday and twice today with the same duration
 - **THEN** today's ranking uses two occurrences and the historical comparison stays separate
 
-### Requirement: Unidentified occurrence stops selection
+### Requirement: Occurrence derivation
 
-The window SHALL be bounded by an identified scheduled occurrence; an unidentified occurrence SHALL stop
-the affected investigation with a remedy.
+The Host SHALL resolve the window instant in one order: resume an unfinished recorded window; otherwise
+the most recent recurrence not later than the run start and later than the last completed window;
+otherwise, with an empty journal, the most recent recurrence not later than the run start; and a replay
+of a completed window MUST publish nothing.
 
-#### Scenario: The occurrence identity is missing
+#### Scenario: A late delivery and its retry agree
 
-- **WHEN** a run cannot establish its scheduled instant
-- **THEN** it stops with one remedy and does not silently shift the window
+- **WHEN** a 03:00 recurrence is delivered at 03:17 and retried at 09:00 after an interruption
+- **THEN** both runs resolve `T` to 03:00 of that day
+
+#### Scenario: An interrupted window is resumed
+
+- **WHEN** the journal holds a claimed but unfinished window
+- **THEN** the retry resumes that instant before any later recurrence is considered
+
+#### Scenario: The first run starts with an empty journal
+
+- **WHEN** the job is enabled several days after its recurrence began and no window was ever recorded
+- **THEN** the run measures the most recent occurrence only and invents no earlier period
+
+#### Scenario: The occurrence is ambiguous
+
+- **WHEN** an interrupted period leaves two unmatched recurrence instants and no unfinished window
+- **THEN** the run stops with one remedy and does not silently shift the window
 
 ### Requirement: Project-scoped evidence collection
 
 The Host SHALL expose a read-only `performance_evidence` tool accepting `window`, `root`, and optional
-`exclude` session ids, with the selectors `current`, `previous`, `recent`, and `historical`.
+`exclude` session ids, with the selectors `current`, `previous`, `recent`, and `historical`. It SHALL also
+require a caller bound to the scheduled performance job and SHALL refuse an unbound caller.
 
 #### Scenario: The job starts in the automation checkout
 
 - **WHEN** the job requests evidence from the bound main project
 - **THEN** the measured population belongs to that project
+
+#### Scenario: An ordinary session asks with the right root
+
+- **WHEN** a session in the same checkout whose opening prompt carries no performance job marker calls
+  the tool
+- **THEN** the tool returns `ok: false` with a remedy and reads no session population
+
+#### Scenario: The job is disabled
+
+- **WHEN** the performance job is disabled and a call presents a valid root
+- **THEN** the tool refuses the call and reads nothing
 
 #### Scenario: An unrelated root is supplied
 
@@ -240,13 +269,16 @@ independently and MUST NOT combine them into a weighted score.
 
 ### Requirement: Impact units
 
-Owner impact SHALL be minutes per day over merged intervals, engineering impact SHALL be task-minutes per
-day summed across independent results, and resource impact SHALL preserve native measured units.
+Owner impact SHALL be recoverable minutes per day over merged intervals, engineering impact SHALL be
+recoverable task-minutes per day summed across independent results, and resource impact SHALL preserve
+native measured units. Observed duration without an applied optimization contributes no recoverable
+impact.
 
 #### Scenario: Two partially overlapping tasks
 
-- **WHEN** two twenty-minute tasks overlap by ten minutes with no optimization applied
-- **THEN** engineering impact is forty task-minutes and the measured owner window is thirty minutes
+- **WHEN** two twenty-minute tasks overlap by ten minutes and no optimization is applied
+- **THEN** the observed work is forty task-minutes, the merged owner window is thirty minutes, and both
+  recoverable impacts are zero
 
 ### Requirement: Ranking mode
 
@@ -353,9 +385,11 @@ execution.
 
 ### Requirement: Ranking order
 
-The job SHALL order publishable optimizations by conservative owner impact, then engineering impact,
-evidence quality, persistence, growth, and supported cost, retaining a separate engineering-impact
-ordering.
+The job SHALL form the contender band from every eligible candidate whose supported upper bound is at
+least the highest supported lower bound, and SHALL order that band lexicographically by conservative
+owner impact, engineering impact, `Q`, `S`, `G`, supported cost, and the stable candidate identity. A
+value one side cannot supply SHALL sort after a supplied value and MUST NOT count as zero, and cost SHALL
+rank only when every cost factor is available for that candidate.
 
 #### Scenario: The two rankings have different winners
 
@@ -366,6 +400,19 @@ ordering.
 
 - **WHEN** two candidates are indistinguishable on every criterion
 - **THEN** the stable candidate identity decides, and the same window produces the same winner twice
+
+#### Scenario: Input order changes
+
+- **WHEN** the same three eligible candidates are supplied in every possible order, including
+  overlapping ranges such as `[8, 12]`, `[11, 15]`, and `[14, 18]`
+- **THEN** every order selects the same winner
+
+#### Scenario: An optional factor is unknown
+
+- **WHEN** two candidates tie on every earlier criterion, one reports growth `1` and the other has no
+  history
+- **THEN** the measured growth ranks first, the unknown value is shown as unknown, and no permutation of
+  the two reverses the order
 
 ### Requirement: Uncertainty
 
@@ -540,6 +587,16 @@ selection.
 - **WHEN** a finding is published as one reopen with its occurrence comment
 - **THEN** the window allowance is spent
 
+### Requirement: Quiet window completion
+
+Completing a window SHALL be a Host operation that records `quiet`, `published`, or `pending` with the
+private report reference, atomically and only for the claim holder, and MUST NOT rely on the publisher.
+
+#### Scenario: A quiet window is replayed
+
+- **WHEN** a window completed as quiet is delivered again and a candidate now qualifies
+- **THEN** the stored quiet outcome prevents every GitHub write for that window
+
 ### Requirement: Public publication path
 
 Every public finding SHALL use the GitHub App through `backlog_publish` with the
@@ -554,6 +611,16 @@ Every public finding SHALL use the GitHub App through `backlog_publish` with the
 
 - **WHEN** a draft contains a secret, a machine path, a session identifier, or a session quote
 - **THEN** no issue or comment is sent and the failed rule is named privately
+
+### Requirement: Required label collision
+
+An enabled performance job SHALL refuse publication when the configured approval label equals the
+required performance label case-insensitively, and SHALL name the configuration as the remedy.
+
+#### Scenario: The approval label is configured as the performance label
+
+- **WHEN** `.dsh/backlog.json` sets the approval label to `performance-optimization`
+- **THEN** the run stops before any write and the remedy names that configuration
 
 ### Requirement: Public body contract
 

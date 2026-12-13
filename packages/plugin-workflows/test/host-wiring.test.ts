@@ -99,11 +99,20 @@ const runStoreFaults = vi.hoisted(() => ({
   stat: undefined as string | undefined,
   writeFile: undefined as string | undefined,
   recordWriteFile: undefined as string | undefined,
+  /** A read failure code injected for the run files the filter names. */
+  readFile: undefined as string | undefined,
+  readFileFor: undefined as ((path: string) => boolean) | undefined,
   pauseNextWrite: undefined as Promise<void> | undefined,
   pauseFor: undefined as ((path: string) => boolean) | undefined,
   pauseNextRead: undefined as Promise<void> | undefined,
   pauseReadFor: undefined as ((path: string) => boolean) | undefined,
   onReadPaused: undefined as (() => void) | undefined,
+  /** A pause armed on one run-file stat; the callback runs before it resolves. */
+  pauseNextStat: undefined as Promise<void> | undefined,
+  pauseStatFor: undefined as ((path: string) => boolean) | undefined,
+  onStatPaused: undefined as (() => void | Promise<void>) | undefined,
+  /** Run-file stats that resolved; a metadata-collection race counts them. */
+  runStatCount: 0,
   /** A test-only pause inside a record target's path resolution. */
   pauseNextTarget: undefined as Promise<void> | undefined,
   pauseTargetFor: undefined as ((path: string) => boolean) | undefined,
@@ -150,7 +159,26 @@ vi.mock('node:fs/promises', async (importOriginal) => {
   return {
     ...actual,
     readdir: fault(actual.readdir, () => runStoreFaults.readdir),
-    stat: fault(actual.stat, () => runStoreFaults.stat),
+    stat: (async (...args: Parameters<typeof actual.stat>) => {
+      if (runStoreFaults.stat !== undefined && inRunStore(args[0])) {
+        return reject(runStoreFaults.stat)
+      }
+      const target = String(args[0]).replaceAll('\\', '/')
+      if (
+        runStoreFaults.pauseNextStat !== undefined &&
+        (runStoreFaults.pauseStatFor === undefined || runStoreFaults.pauseStatFor(target))
+      ) {
+        const wait = runStoreFaults.pauseNextStat
+        runStoreFaults.pauseNextStat = undefined
+        await runStoreFaults.onStatPaused?.()
+        await wait
+      }
+      const info = await actual.stat(...args)
+      if (target.includes('/workflows/runs/') && target.endsWith('.json')) {
+        runStoreFaults.runStatCount += 1
+      }
+      return info
+    }) as typeof actual.stat,
     lstat: (async (...args: Parameters<typeof actual.lstat>) => {
       const target = String(args[0]).replaceAll('\\', '/')
       if (
@@ -166,6 +194,12 @@ vi.mock('node:fs/promises', async (importOriginal) => {
     }) as typeof actual.lstat,
     readFile: (async (...args: Parameters<typeof actual.readFile>) => {
       const target = String(args[0]).replaceAll('\\', '/')
+      if (
+        runStoreFaults.readFile !== undefined &&
+        (runStoreFaults.readFileFor === undefined || runStoreFaults.readFileFor(target))
+      ) {
+        return reject(runStoreFaults.readFile)
+      }
       if (
         runStoreFaults.pauseNextRead !== undefined &&
         (runStoreFaults.pauseReadFor === undefined || runStoreFaults.pauseReadFor(target))
@@ -239,11 +273,17 @@ afterEach(async () => {
   runStoreFaults.stat = undefined
   runStoreFaults.writeFile = undefined
   runStoreFaults.recordWriteFile = undefined
+  runStoreFaults.readFile = undefined
+  runStoreFaults.readFileFor = undefined
   runStoreFaults.pauseNextWrite = undefined
   runStoreFaults.pauseFor = undefined
   runStoreFaults.pauseNextRead = undefined
   runStoreFaults.pauseReadFor = undefined
   runStoreFaults.onReadPaused = undefined
+  runStoreFaults.pauseNextStat = undefined
+  runStoreFaults.pauseStatFor = undefined
+  runStoreFaults.onStatPaused = undefined
+  runStoreFaults.runStatCount = 0
   runStoreFaults.pauseNextTarget = undefined
   runStoreFaults.pauseTargetFor = undefined
   runStoreFaults.onTargetPaused = undefined
@@ -9003,6 +9043,15 @@ describe('intake runtime', () => {
       run = runs.settleStep(run, 'approval', 'done', { at: now + 2 })
       return runs.setRunStatus(run, 'completed', now + 3)
     }
+    const request = async (
+      command: string,
+      callId: string,
+    ): Promise<{ kind?: string; reason?: string } | undefined> =>
+      (await host.emit(
+        'tools/pre-execute',
+        { agent: host.agent, callId, name: 'pwsh', arguments: { command } },
+        async () => ({ kind: 'continue' }),
+      )) as { kind?: string; reason?: string } | undefined
     // The completed intake is the evidence that would allow the call; the
     // filler run keeps the read busy after the intake has already been read.
     const allowed = completedIntake('auth', 'run-cache-intake', 1_000)
@@ -9019,10 +9068,15 @@ describe('intake runtime', () => {
       new Date(1_700_000_001_000),
       new Date(1_700_000_001_000),
     )
-    // Hold the first read of the later file, then let another process delete
-    // the intake file. Entries are listed oldest first, so the intake has
-    // already been read when the deletion lands inside the listing's read.
+    // Seed this session's trigger identities first: seeding reads the whole
+    // history, so a read armed now would be consumed by it before the admission
+    // takes its own cache read. The seed publishes a verified snapshot; remove
+    // it so the admission below reads the run files instead of reusing it.
+    expect((await request('echo seed', 'call-seed'))?.kind).toBe('continue')
     await rm(runs.verifiedSnapshotPath(workspace), { force: true })
+    // Hold the admission's read of the later file, then let another process
+    // delete the intake file. Entries are listed oldest first, so the intake
+    // has already been read when the deletion lands inside the cache read.
     let fillerReads = 0
     let releaseRead: () => void = () => undefined
     const readGate = new Promise<void>((resolve) => {
@@ -9039,7 +9093,7 @@ describe('intake runtime', () => {
       fillerReads += 1
       return fillerReads === 1
     }
-    const closing = host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
+    const admission = request('openspec new change auth', 'call-after-delete')
     await pausedGate
     expect(fillerReads).toBe(1)
     execFileSync(
@@ -9051,23 +9105,143 @@ describe('intake runtime', () => {
       { stdio: 'ignore' },
     )
     releaseRead()
-    await closing
-    // The close must not have pinned the deleted record: the admission reads
-    // the fresh store and starts a new intake instead of trusting the cached
-    // completed one.
-    const decision = (await host.emit(
-      'tools/pre-execute',
-      {
-        agent: host.agent,
-        callId: 'call-after-delete',
-        name: 'pwsh',
-        arguments: { command: 'openspec new change auth' },
-      },
-      async () => ({ kind: 'continue' }),
-    )) as { kind?: string; reason?: string } | undefined
+    const decision = await admission
+    // The read that straddled the deletion must be discarded and read again:
+    // the admission starts a new intake over the fresh store instead of
+    // trusting the deleted completed one.
     expect(decision?.kind).toBe('deny')
     expect(decision?.reason).toContain('started')
     expect(decision?.reason).not.toContain('is completed')
+  })
+
+  it('never reuses a warm listing when a record is deleted during its revision proof', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await tempWorkspace()
+    const host = fakeHost(workspace)
+    apply(host.ctx as never)
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    const runs = await import('../src/host/runs.ts')
+    const { HostAuth } = await import('../src/host/host-auth.ts')
+    const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+    const completedIntake = (name: string, id: string, now: number) => {
+      let run = runs.createRun({
+        definition: 'change-intake',
+        trigger: 'tool.pre-execute',
+        session: 'session-0',
+        workspace,
+        context: { name },
+        steps: ['requirements', 'approval'],
+        id,
+        now,
+      })
+      run = runs.settleStep(run, 'requirements', 'done', { at: now + 1 })
+      run = runs.settleStep(run, 'approval', 'done', { at: now + 2 })
+      return runs.setRunStatus(run, 'completed', now + 3)
+    }
+    const request = async (
+      command: string,
+      callId: string,
+    ): Promise<{ kind?: string; reason?: string } | undefined> =>
+      (await host.emit(
+        'tools/pre-execute',
+        { agent: host.agent, callId, name: 'pwsh', arguments: { command } },
+        async () => ({ kind: 'continue' }),
+      )) as { kind?: string; reason?: string } | undefined
+    const intake = completedIntake('auth', 'run-cache-a-intake', 1_000)
+    await runs.writeRun(workspace, intake, auth)
+    await runs.writeRun(workspace, completedIntake('other', 'run-cache-z-filler', 2_000), auth)
+    // The intake's record is the completed evidence a warm listing can still
+    // carry after its file is gone.
+    expect((await request('openspec new change auth', 'call-warm'))?.kind).toBe('continue')
+    // Pause the later record's stat in the cache-hit revision proof. The intake
+    // was already collected when another process deletes it, so a proof that
+    // does not bracket the listing names both records while the store holds one.
+    runStoreFaults.runStatCount = 0
+    runStoreFaults.pauseNextStat = Promise.resolve()
+    runStoreFaults.pauseStatFor = (path) => path.endsWith('/runs/run-cache-z-filler.json')
+    let deleted: string | undefined
+    runStoreFaults.onStatPaused = async () => {
+      await waitFor(() => runStoreFaults.runStatCount >= 1)
+      deleted = runs.runPath(workspace, intake.id)
+      execFileSync(
+        process.execPath,
+        ['-e', `require('node:fs').unlinkSync(${JSON.stringify(deleted)})`],
+        { stdio: 'ignore' },
+      )
+    }
+    const decision = await request('openspec new change auth', 'call-after-delete')
+    // The metadata proof spanned two store states, so it proves no revision:
+    // the warm value is discarded and the fresh store denies the completed
+    // intake that no longer exists.
+    expect(deleted).toContain('run-cache-a-intake')
+    expect(decision?.kind).toBe('deny')
+    expect(decision?.reason).toContain('started')
+    expect(decision?.reason).not.toContain('is completed')
+  })
+
+  it('defers an intake admission on an incomplete history instead of starting a second run', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await tempWorkspace()
+    const host = fakeHost(workspace)
+    apply(host.ctx as never)
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    const runs = await import('../src/host/runs.ts')
+    const { HostAuth } = await import('../src/host/host-auth.ts')
+    const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+    const request = async (
+      command: string,
+      callId: string,
+    ): Promise<{ kind?: string; reason?: string } | undefined> =>
+      (await host.emit(
+        'tools/pre-execute',
+        { agent: host.agent, callId, name: 'pwsh', arguments: { command } },
+        async () => ({ kind: 'continue' }),
+      )) as { kind?: string; reason?: string } | undefined
+    const runFiles = async (): Promise<string[]> =>
+      (await readdir(runs.runsDirectory(workspace))).filter((name) => name.endsWith('.json')).sort()
+    // The interrupted intake for the requested change is resumable; its file
+    // is unreadable for the admission, like a transient EBUSY.
+    let resumable = runs.createRun({
+      definition: 'change-intake',
+      trigger: 'tool.pre-execute',
+      session: 'session-1',
+      workspace,
+      context: { name: 'auth' },
+      steps: ['requirements', 'approval'],
+      id: 'run-cache-intake',
+      now: 1_000,
+    })
+    resumable = runs.setRunStatus(resumable, 'interrupted', 1_100)
+    await runs.writeRun(workspace, resumable, auth)
+    let readable = runs.createRun({
+      definition: 'change-intake',
+      trigger: 'tool.pre-execute',
+      session: 'session-0',
+      workspace,
+      context: { name: 'other' },
+      steps: ['requirements', 'approval'],
+      id: 'run-cache-filler',
+      now: 2_000,
+    })
+    readable = runs.setRunStatus(readable, 'completed', 2_100)
+    await runs.writeRun(workspace, readable, auth)
+    runStoreFaults.readFile = 'EBUSY'
+    runStoreFaults.readFileFor = (path) => path.endsWith('/runs/run-cache-intake.json')
+    const decision = await request('openspec new change auth', 'call-busy')
+    // The partial listing never decides: the admission is deferred and no
+    // second run starts over the resumable one it could not read.
+    expect(decision?.kind).toBe('deny')
+    expect(decision?.reason).not.toContain('started')
+    expect(decision?.reason).toContain('could not be read completely')
+    expect(await runFiles()).toEqual(['run-cache-filler.json', 'run-cache-intake.json'])
+    // The next call retries the read and resumes the existing run instead.
+    runStoreFaults.readFile = undefined
+    runStoreFaults.readFileFor = undefined
+    const retried = await request('openspec new change auth', 'call-busy-retry')
+    expect(retried?.kind).toBe('deny')
+    expect(retried?.reason).toContain('resumed')
+    expect(retried?.reason).toContain(resumable.id)
+    expect(await runFiles()).toHaveLength(2)
   })
 
   it('never reuses a warm run listing after an equal-length in-place replacement', async () => {
