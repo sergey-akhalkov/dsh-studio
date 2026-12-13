@@ -263,3 +263,73 @@ be merged through the dependency pull request alone.
 
 - **WHEN** an update changes a documented requirement or system behavior
 - **THEN** it stops for the normal OpenSpec process instead of the automatic batch
+
+### Requirement: Upstream replacement review
+
+Before any row procedure, the job SHALL compare each selected target with shipped plugins. The dependency
+report SHALL record evidence and either `no-overlap` or one decision per finding. Covered behavior SHALL be
+retired through OpenSpec (`retire`). Keeping local code (`retain`) SHALL require a demonstrated gap.
+Missing, stale or incomplete assessments MUST block preparation, publication, merge and successful
+completion, even without a pull request.
+
+#### Scenario: Research precedes every row procedure
+
+- **WHEN** `check` selects a target
+- **THEN** `backlog-dependency-update` reviews upstream release notes, changelogs, documentation or source
+  changes from the current value through that target and compares them with the fetched setup's plugins,
+  adapters and local patches across supported configurations
+- **AND** before any procedure runs, the Host records the sources and comparison for the fetched SHA,
+  row id, current value and target in the dependency report
+
+#### Scenario: Research finds no overlap
+
+- **WHEN** the comparison finds no equivalent local capability
+- **THEN** the report explicitly records `no-overlap` for the row
+
+#### Scenario: Upstream covers a required capability
+
+- **WHEN** upstream can replace a local capability in all required workflows
+- **THEN** the report records `retire`, the plugin, replacement, rationale and a separate migration item
+- **AND** the affected update cannot close until the migration removes the duplicate and verifies the
+  replacement workflows through the normal OpenSpec process
+
+#### Scenario: A target replaces a plugin owned elsewhere
+
+- **WHEN** a selected DSH target supplies Computer Use for the required Nuphus workflows and
+  `remove-nuphus-mcp-plugin` already covers the migration
+- **THEN** the `dsh-engine` report records the evidence, `retire` for `@dsh-studio/plugin-nuphus-mcp`,
+  the replacement and the existing change
+- **AND** the routine batch neither applies the affected update nor removes the plugin
+
+#### Scenario: Upstream covers only part of a plugin
+
+- **WHEN** the target replaces one capability but lacks a required workflow for another
+- **THEN** the report records `retire` for the covered capability and `retain` only for the residual
+  behavior with the requirement and evidence of the gap
+
+#### Scenario: The local implementation is still required
+
+- **WHEN** the only overlap lacks a required workflow on a supported platform
+- **THEN** a `retain` decision identifies the plugin, missing workflow and supporting evidence
+- **AND** the row may proceed if it otherwise qualifies as routine
+
+#### Scenario: One finding has no justified decision
+
+- **WHEN** one of several findings has no decision or a `retain` decision without a demonstrated gap
+- **THEN** the Host names the row and finding, runs no row procedure and refuses to publish, merge or
+  mark the update complete even if all command checks pass
+
+#### Scenario: Evidence is unavailable or stale
+
+- **WHEN** research is inconclusive or the recorded SHA, row id, current value or target differs
+  from the selection
+- **THEN** the Host requires fresh evidence and never infers `no-overlap`
+- **AND** a machine-only run cannot install the target or report success
+
+#### Scenario: A routine batch has a separate retirement item
+
+- **WHEN** independent routine rows are ready and a fully assessed row requires retirement
+- **THEN** the job defers that update and dependent rows and lists each retirement separately in the
+  report and pull request with the affected plugin, replacement, next action and links to the OpenSpec
+  change and implementation pull request when available
+- **AND** merging the routine pull request does not complete the deferred update

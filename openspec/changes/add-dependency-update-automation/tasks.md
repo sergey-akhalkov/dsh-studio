@@ -39,6 +39,17 @@
       recorded and a documentation-only row is reported as an owner action instead of being guessed.
 - [ ] 3.6 Implement `prepare` to apply only a selected row's supported procedure and `open` to refuse an
       unsupported row, an already-open dependency pull request, or a failed gate; verify the refusal messages.
+- [ ] 3.7 Accept the skill's assessments in `prepare` and persist them in the dependency report before
+      any procedure. Test source references, compared capabilities, explicit `no-overlap` and decisions
+      per plugin and capability. Verify a missing source, one undecided finding or an unsupported `retain`
+      in the last row prevents all edits and machine commands and identifies the missing evidence.
+- [ ] 3.8 Route `retire` and dependent rows to the normal OpenSpec process. Test full and partial coverage,
+      a justified `retain` and reuse of `remove-nuphus-mcp-plugin` for a `dsh-engine` fixture. Verify the
+      report lists the migration and verification work, no duplicate change is created and only unrelated
+      routine procedures run.
+- [ ] 3.9 Bind assessments to the fetched SHA, row id, current value and target. Test restart with
+      matching and changed inputs. Verify stale evidence blocks successful completion even without a
+      pull request and a planned retirement stays pending until verified.
 
 ## 4. Publication gate and the aggregated pull request
 
@@ -63,7 +74,10 @@
 ## 6. Skill, registration, and documentation
 
 - [ ] 6.1 Add `packages/plugin-backlog/assets/backlog-dependency-update/SKILL.md` and register it in the
-      plugin's skill list; verify the skills test keeps the catalog text in sync.
+      plugin's skill list. Require research between `check` and `prepare`, source references,
+      `no-overlap` or a justified `retire` or `retain` decision for each finding, and a separate retirement
+      item. Verify the instructions, completion rule and catalog in
+      `packages/plugin-backlog/test/skills.test.ts`.
 - [ ] 6.2 Document the job, its label, schedule, procedures, merge rule, disabled default, and rollback in
       `docs/plugins.md`; verify `pnpm exec biome check` on the edited page.
 - [ ] 6.3 Run `pnpm gen` and `pnpm build` for the setup vendor and the new skill registration; verify

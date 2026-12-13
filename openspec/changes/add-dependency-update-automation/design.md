@@ -109,6 +109,41 @@ The `backlog-automation` delta in this change is MODIFIED and its target spec do
 archive wait for the parent. The new capability's requirements are self-contained so the implementation does
 not need the parent's sync to start.
 
+### D10. Compare upstream capabilities before running row procedures
+
+A second implementation adds another installation path, configuration, tests and failure modes. Both
+paths can drift as upstream changes. When the target covers our required workflows, retire the local
+implementation. Where a supported workflow still needs a local adapter, keep only the part that fills
+the demonstrated gap.
+
+After D4 selection, `backlog-dependency-update` reviews the changes from the current value through the
+target, including intermediate releases. It compares release notes, changelogs, documentation or source
+diffs with the fetched setup's plugins, skills, patches and tests. Check actual availability across
+supported versions, platforms and bundle selections. The row owner identifies where to edit a pin.
+A replacement can affect any plugin. D3 stays read-only and D2 keeps one procedure per row.
+
+`check` returns the selection. The skill supplies its comparisons to `prepare`. Before any edit or machine
+command the Host saves the report in D8 state and validates the whole selection under the existing lock.
+Each record binds the fetched SHA, row id, current value and target to the sources and comparison.
+Record `no-overlap` explicitly or list each upstream capability, local implementation, `retire` or `retain`
+decision and rationale. Retention needs evidence of the unmet requirement. An incomplete report stops
+the batch with the row and the missing evidence. Resume reuses only matching records.
+
+A `retire` decision moves the affected update and any rows that depend on the migration out of the
+routine batch. Record a separate prerequisite with the migration, acceptance check, next action and
+links to the matching OpenSpec change and implementation pull request as they become available. Reuse
+existing work. If the replacement requires the new pin, deliver the pin and migration together through
+that change. Verify the replacement workflow and removal of the duplicate before closing the update.
+For example, when DSH Computer Use covers the required desktop workflows, link `dsh-engine` to
+`remove-nuphus-mcp-plugin` for `@dsh-studio/plugin-nuphus-mcp`. The dependency job never uninstalls Nuphus.
+
+Only independent routine rows proceed. D5 summarizes decisions in `## Updated` or `## Machine actions`,
+lists deferred rows in `## Skipped` and gives each retirement its own blocking item in `## Risks`.
+If no routine rows remain, the report carries the same agenda without opening a pull request.
+`open` and the monitor recheck the assessment against the proposed updates before publication and merge.
+A changed comparison requires fresh research. Successful completion uses the same check even without a PR.
+Owner approval and green command checks cannot substitute for a decision.
+
 ## Risks / Trade-offs
 
 - One incompatible dependency blocks the aggregated batch → the run stops and names the row; isolating a
