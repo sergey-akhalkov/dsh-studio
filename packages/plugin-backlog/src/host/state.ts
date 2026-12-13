@@ -577,8 +577,10 @@ export interface ArchiveRecord {
   readonly pullRequest: number
   /** The owner-approved pre-archive head the archive commit was made on. */
   readonly h1: string
-  /** The archive commit the owner reviews before the merge. */
+  /** The archive commit the owner reviews before the merge; a base merge never rewrites it. */
   readonly h2: string
+  /** The branch head awaiting the owner's approval after a base merge; `h2` stays the archive commit. */
+  readonly branchHead?: string
   readonly archivedAt: string
 }
 

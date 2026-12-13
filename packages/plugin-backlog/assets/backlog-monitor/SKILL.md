@@ -21,8 +21,10 @@ GitHub review and green checks, never force-pushes, and never writes a review ve
   request; the owner's user account is the only approver.
 
 Start with `backlog_config` and `backlog_monitor` `action: "scan"`. The scan reads every open
-automation pull request, the reviews, comments, and checks, and reports one planned action per pull
-request with the ignored-review lines. Then run each planned action once.
+automation pull request and every page of its reviews, comments, and checks, and reports one planned
+action per pull request with the ignored-review lines. An incomplete read (a declared total larger
+than the pages read, or a failed page) refuses the decision instead of trusting the first page. Then
+run each planned action once.
 
 ## Review filter
 
@@ -30,9 +32,11 @@ request with the ignored-review lines. Then run each planned action once.
   the presentation comment counts. The app's own reviews and comments and a foreign account's review
   are ignored and reported. The app is recognised in both GitHub forms (`<slug>[bot]` and the CLI's
   `app/<slug>`); do not compare the login literally.
-- A `CHANGES_REQUESTED` review, an owner comment, and a `DISMISSED` review are remarks or revoked
-  approvals: they never merge, they update the branch or unarchive it. A remark already handled before
-  the approval or the archive commit never decides a later action again.
+- A `CHANGES_REQUESTED` review, a substantive `COMMENTED` review, an owner issue comment, an owner code
+  review comment, and a `DISMISSED` review are remarks or revoked approvals: they never merge, they
+  update the branch or unarchive it. A bare `COMMENTED` review with an empty body is not a remark; its
+  inline code review comments are. A remark already handled before the approval or the archive commit
+  never decides a later action again.
 - A review before the presentation and a review of an older head authorize nothing. A new head needs a
   new presentation, a new review, and a new approval.
 - A review is processed once. The monitor record holds the processed review ids and the processed-remark
@@ -77,7 +81,8 @@ request with the ignored-review lines. Then run each planned action once.
    `APPROVED` owner review on H1 — and pushes the archive commit as H2 — one commit on the same branch.
    A branch that moved, a dismissed review, or a replaced receipt refuses the commit and pushes
    nothing. The merge waits for the owner's `APPROVED` review on H2 and every check on H2 to pass.
-   `action: "merge"` refuses an implementation head that is not the recorded archive commit.
+   `action: "merge"` refuses a head that is neither the recorded archive commit nor the recorded head
+   awaiting that approval.
 4. A remark after the archive commit but before the merge: `action: "unarchive"` restores the change
    under `openspec/changes/<name>/`, pushes a new head, and requires a new approval; the old approval
    applies to nothing. A remark the owner approved afterwards still restores first: the order is the
@@ -93,7 +98,9 @@ request with the ignored-review lines. Then run each planned action once.
   content and is never ignored. An update that changes no head pushes nothing and re-runs nothing.
 - A conflicting branch takes the same base merge. If the merge conflicts, abort it, leave the branch
   unchanged, and escalate instead of forcing anything. An archived branch that gains a new head records
-  that head as the archive state and then needs its own approval.
+  it as the head awaiting the owner's approval beside the immutable archive commit, and then needs its
+  own approval. A later unarchive reverses only the archive commit's spec sync, never the base merge's
+  changes.
 - Escalate a stall (no owner activity inside the configured window) or a repeated check failure once
   per pull request. A second scan reports the same condition without a second escalation.
 

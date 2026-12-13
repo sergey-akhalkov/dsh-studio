@@ -33,8 +33,8 @@ import {
  * The one automation monitor. It reads every open automation pull request,
  * filters the owner's review (the app's own and foreign accounts never count),
  * presents the head, signs the owner approval's receipt through the workflows
- * Host, and merges only a proposal whose checks are green or an implementation
- * archive commit the owner approved. A remark updates the branch under the
+ * Host, and merges only a proposal whose checks are green or the archived
+ * implementation head the owner approved. A remark updates the branch under the
  * checkout lock, a conflict is resolved by a base merge with an ordinary push,
  * and a stall or a repeated failure escalates once.
  */
@@ -51,7 +51,7 @@ export interface MonitorCheck {
   readonly conclusion: string | null
 }
 
-/** One owner issue comment, the remark surface besides a review. */
+/** One owner comment, the remark surface besides a review: an issue or a code review comment. */
 export interface MonitorComment {
   readonly id: number
   readonly login: string
@@ -198,10 +198,11 @@ interface RemarkRead {
 }
 
 /**
- * The newest owner remark — a changes-requested review or an owner comment —
- * after the processing boundary. A remark the monitor already handed to the
- * update path, an approval, or the archive commit superseded never decides the
- * next action again.
+ * The newest owner remark — a changes-requested review, a substantive commented
+ * review, an owner comment, or an owner code review comment — after the
+ * processing boundary. A remark the monitor already handed to the update path,
+ * an approval, or the archive commit superseded never decides the next action
+ * again.
  */
 function latestRemark(
   entry: MonitorEntry,
@@ -223,9 +224,16 @@ function latestRemark(
   for (const review of entry.reviews) {
     if (review.login !== identity.ownerLogin || isAppLogin(review.login, identity.appLogin))
       continue
-    if (review.state !== 'CHANGES_REQUESTED') continue
-    // A changes-requested review on an earlier head still reworks the branch.
-    consider(parseTime(review.submittedAt), 'changes-requested review', 'review', review.body)
+    if (review.state === 'CHANGES_REQUESTED') {
+      // A changes-requested review on an earlier head still reworks the branch.
+      consider(parseTime(review.submittedAt), 'changes-requested review', 'review', review.body)
+      continue
+    }
+    // A substantive COMMENTED review asks for a fix without requesting changes;
+    // a bare COMMENTED carries its substance in the inline review comments.
+    if (review.state === 'COMMENTED' && (review.body ?? '').trim() !== '') {
+      consider(parseTime(review.submittedAt), 'commented review', 'review', review.body)
+    }
   }
   for (const comment of entry.comments) {
     if (comment.login !== identity.ownerLogin) continue
@@ -417,7 +425,11 @@ function decideEntry(entry: MonitorEntry, input: MonitorSnapshot): MonitorDecisi
     }
   }
   if (archive !== undefined) {
-    if (archive.h2 !== head) {
+    // `h2` stays the archive commit and never moves; a base merge records the
+    // new head awaiting the owner's approval beside it, so a later unarchive
+    // still reverses only the archive commit's own spec sync.
+    const awaiting = archive.branchHead ?? archive.h2
+    if (awaiting !== head) {
       return {
         ...base,
         action: 'update',
@@ -429,14 +441,14 @@ function decideEntry(entry: MonitorEntry, input: MonitorSnapshot): MonitorDecisi
       return {
         ...base,
         action: 'approve',
-        reasons: ['the owner approved the archive commit; record the H2 approval'],
+        reasons: ['the owner approved the head awaiting the merge; record its approval'],
         ignored,
       }
     }
     return {
       ...base,
       action: 'merge',
-      reasons: ['the owner approved the archive commit and its checks are green'],
+      reasons: ['the owner approved the head awaiting the merge and its checks are green'],
       ignored,
     }
   }
@@ -560,6 +572,62 @@ async function repositoryOf(
   return fail('the target repository could not be read; run backlog_admin preflight')
 }
 
+/** The GitHub list page size the monitor asks for; the API caps it at 100. */
+const PAGE_SIZE = 100
+/** shortcut: 100 pages per list, raise MAX_PAGES when a list legitimately exceeds 10k entries. */
+const MAX_PAGES = 100
+
+/**
+ * Read every page of one GitHub list. An array endpoint ends on its first short
+ * page; the check-run endpoint also declares `total_count`, so a set smaller
+ * than the declared total refuses. Nothing is decided from a truncated read: a
+ * check set or a review list missing its last page never looks green, approved,
+ * or free of a remark.
+ */
+async function readAllPages(input: {
+  readonly api: GithubApi
+  readonly token: string
+  readonly path: string
+  readonly what: string
+  readonly signal?: AbortSignal
+}): Promise<Record<string, unknown>[]> {
+  const items: Record<string, unknown>[] = []
+  let total: number | undefined
+  const separator = input.path.includes('?') ? '&' : '?'
+  for (let page = 1; ; page += 1) {
+    if (page > MAX_PAGES) {
+      fail(
+        `${input.what} names more than ${String(MAX_PAGES * PAGE_SIZE)} entries; nothing is decided from a read this large`,
+      )
+    }
+    const response = await input.api.request<unknown>({
+      method: 'GET',
+      path: `${input.path}${separator}per_page=${String(PAGE_SIZE)}&page=${String(page)}`,
+      token: input.token,
+      ...(input.signal === undefined ? {} : { signal: input.signal }),
+    })
+    if (response.status !== 200) {
+      fail(`${input.what} could not be read (HTTP ${String(response.status)})`)
+    }
+    const data = response.data
+    const pageItems = Array.isArray(data)
+      ? data
+      : isRecord(data) && Array.isArray(data.check_runs)
+        ? data.check_runs
+        : undefined
+    if (pageItems === undefined) fail(`${input.what} returned an unreadable page`)
+    if (isRecord(data) && typeof data.total_count === 'number') total = data.total_count
+    for (const entry of pageItems) if (isRecord(entry)) items.push(entry)
+    if (pageItems.length < PAGE_SIZE) break
+  }
+  if (total !== undefined && items.length < total) {
+    fail(
+      `${input.what} is incomplete: ${String(items.length)} of ${String(total)} were read, so nothing is decided from the truncated read`,
+    )
+  }
+  return items
+}
+
 /** Read the app token's reviews for one pull request. */
 async function readReviews(
   api: GithubApi,
@@ -568,20 +636,15 @@ async function readReviews(
   pullRequest: number,
   signal?: AbortSignal,
 ): Promise<MonitorReview[]> {
-  const response = await api.request<unknown>({
-    method: 'GET',
-    path: `/repos/${repository}/pulls/${String(pullRequest)}/reviews?per_page=100`,
+  const items = await readAllPages({
+    api,
     token,
+    path: `/repos/${repository}/pulls/${String(pullRequest)}/reviews`,
+    what: `the reviews of #${String(pullRequest)}`,
     ...(signal === undefined ? {} : { signal }),
   })
-  if (response.status !== 200 || !Array.isArray(response.data)) {
-    fail(
-      `the reviews of #${String(pullRequest)} could not be read (HTTP ${String(response.status)})`,
-    )
-  }
   const reviews: MonitorReview[] = []
-  for (const entry of response.data) {
-    if (!isRecord(entry)) continue
+  for (const entry of items) {
     const user = isRecord(entry.user) ? entry.user : {}
     if (
       (typeof entry.id !== 'number' && typeof entry.id !== 'string') ||
@@ -604,7 +667,7 @@ async function readReviews(
   return reviews
 }
 
-/** Read the issue comments of one pull request. */
+/** Read every owner-facing comment: the issue comments and the code review comments. */
 async function readComments(
   api: GithubApi,
   repository: string,
@@ -612,34 +675,41 @@ async function readComments(
   pullRequest: number,
   signal?: AbortSignal,
 ): Promise<MonitorComment[]> {
-  const response = await api.request<unknown>({
-    method: 'GET',
-    path: `/repos/${repository}/issues/${String(pullRequest)}/comments?per_page=100`,
-    token,
-    ...(signal === undefined ? {} : { signal }),
-  })
-  if (response.status !== 200 || !Array.isArray(response.data)) {
-    fail(
-      `the comments of #${String(pullRequest)} could not be read (HTTP ${String(response.status)})`,
-    )
-  }
+  const number = String(pullRequest)
+  const lists = [
+    {
+      path: `/repos/${repository}/issues/${number}/comments`,
+      what: `the comments of #${number}`,
+    },
+    {
+      path: `/repos/${repository}/pulls/${number}/comments`,
+      what: `the review comments of #${number}`,
+    },
+  ]
   const comments: MonitorComment[] = []
-  for (const entry of response.data) {
-    if (!isRecord(entry)) continue
-    const user = isRecord(entry.user) ? entry.user : {}
-    if (
-      typeof entry.id !== 'number' ||
-      typeof user.login !== 'string' ||
-      typeof entry.created_at !== 'string'
-    ) {
-      continue
-    }
-    comments.push({
-      id: entry.id,
-      login: user.login,
-      createdAt: entry.created_at,
-      ...(typeof entry.body === 'string' ? { body: entry.body } : {}),
+  for (const list of lists) {
+    const items = await readAllPages({
+      api,
+      token,
+      ...list,
+      ...(signal === undefined ? {} : { signal }),
     })
+    for (const entry of items) {
+      const user = isRecord(entry.user) ? entry.user : {}
+      if (
+        typeof entry.id !== 'number' ||
+        typeof user.login !== 'string' ||
+        typeof entry.created_at !== 'string'
+      ) {
+        continue
+      }
+      comments.push({
+        id: entry.id,
+        login: user.login,
+        createdAt: entry.created_at,
+        ...(typeof entry.body === 'string' ? { body: entry.body } : {}),
+      })
+    }
   }
   return comments
 }
@@ -652,22 +722,15 @@ async function readChecks(
   head: string,
   signal?: AbortSignal,
 ): Promise<MonitorCheck[]> {
-  const response = await api.request<unknown>({
-    method: 'GET',
-    path: `/repos/${repository}/commits/${head}/check-runs?per_page=100`,
+  const items = await readAllPages({
+    api,
     token,
+    path: `/repos/${repository}/commits/${head}/check-runs`,
+    what: `the checks on ${head.slice(0, 12)}`,
     ...(signal === undefined ? {} : { signal }),
   })
-  if (
-    response.status !== 200 ||
-    !isRecord(response.data) ||
-    !Array.isArray(response.data.check_runs)
-  ) {
-    fail(`the checks on ${head.slice(0, 12)} could not be read (HTTP ${String(response.status)})`)
-  }
   const checks: MonitorCheck[] = []
-  for (const entry of response.data.check_runs) {
-    if (!isRecord(entry)) continue
+  for (const entry of items) {
     if (typeof entry.name !== 'string' || typeof entry.status !== 'string') continue
     checks.push({
       name: entry.name,
@@ -1028,10 +1091,15 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
               'no APPROVED review by the repository owner on the presented head after its presentation; nothing was recorded',
           }
         }
-        // The archive commit (H2) is approved as the merge permission only: the
-        // receipt was checked before the archive and the plan no longer sits at
-        // the active change directory, so H2 never re-signs a plan digest.
-        if (records?.archive?.h2 === pullRequest.headRefOid) {
+        // The archive commit (H2) or the recorded head awaiting its merge is
+        // approved as the merge permission only: the receipt was checked before
+        // the archive and the plan no longer sits at the active change directory,
+        // so an archived head never re-signs a plan digest.
+        const archiveRecord = records?.archive
+        if (
+          archiveRecord !== undefined &&
+          pullRequest.headRefOid === (archiveRecord.branchHead ?? archiveRecord.h2)
+        ) {
           await writeApproval(root, number, {
             reviewId: accepted.id,
             commitSha: accepted.commitId,
@@ -1039,7 +1107,7 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
           })
           await writeMonitorRecord(root, number, {
             ...records,
-            processedReviews: [...new Set([...(records.processedReviews ?? []), accepted.id])],
+            processedReviews: [...new Set([...(records?.processedReviews ?? []), accepted.id])],
             remarksProcessedAt: accepted.submittedAt,
           })
           return { ok: true, reviewId: accepted.id }
@@ -1241,11 +1309,14 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
             reason: `the updated branch could not be pushed: ${firstLine(pushed.stderr)}`,
           }
         }
-        // An archived branch keeps its archive state on the new head; the owner
-        // then approves that head, so the update never loops on a stale h2.
+        // The archive commit stays the recorded H2: the new head awaiting the
+        // owner's approval is kept beside it, so a later unarchive reverses only
+        // the archive commit's own spec sync and not the base merge's changes.
         await writeMonitorRecord(root, number, {
           ...records,
-          ...(records?.archive === undefined ? {} : { archive: { ...records.archive, h2: head } }),
+          ...(records?.archive === undefined
+            ? {}
+            : { archive: { ...records.archive, branchHead: head } }),
           remarksProcessedAt: new Date(now()).toISOString(),
         })
         return {

@@ -8,8 +8,8 @@ import { type ApprovalRecord, type MonitorRecord, type PresentationRecord } from
  * The one automation monitor. It reads every open automation pull request,
  * filters the owner's review (the app's own and foreign accounts never count),
  * presents the head, signs the owner approval's receipt through the workflows
- * Host, and merges only a proposal whose checks are green or an implementation
- * archive commit the owner approved. A remark updates the branch under the
+ * Host, and merges only a proposal whose checks are green or the archived
+ * implementation head the owner approved. A remark updates the branch under the
  * checkout lock, a conflict is resolved by a base merge with an ordinary push,
  * and a stall or a repeated failure escalates once.
  */
@@ -23,7 +23,7 @@ export interface MonitorCheck {
     readonly status: string;
     readonly conclusion: string | null;
 }
-/** One owner issue comment, the remark surface besides a review. */
+/** One owner comment, the remark surface besides a review: an issue or a code review comment. */
 export interface MonitorComment {
     readonly id: number;
     readonly login: string;
