@@ -1586,3 +1586,14 @@ read-only diagnostics projection, and restart recovery) and the DSH-side half of
 `improve-session-responsiveness` (workspace composer before connect, chat phase status, Stop
 acknowledgement). DSH 0.3.0 stays outside the supported range; the client incompatibilities reported
 against it are tracked in issue #56.
+
+In the release-hold window that followed, three changes moved without touching the published version:
+`add-dependency-update-automation` section 1 landed as `ccd14cb67` with a `checkInventory` export,
+five tests and a green typecheck; `ship-review-dispatch-guidance` reached 10 of 12 after the strict
+validation and the generation drift were verified and committed as `e80722bcf`; and the packaged
+setup was confirmed to carry both review-dispatch tactics in the always-on contract, before any skill
+loads. The issue publisher's public-text filter was found to pass Unicode absolute paths and quoted
+session text, and was filed as issue 58 rather than patched, because the publisher and its state file
+are leased to another session. Two task-review rounds returned P0 in every automation section they
+covered — 2, 3, 4, 5 and 8 — which is the state-reconstruction-by-inference class already recorded in
+issue 55, not a set of unrelated bugs.
