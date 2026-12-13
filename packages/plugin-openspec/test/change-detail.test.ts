@@ -1,5 +1,13 @@
 import { EventEmitter } from 'node:events'
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import {
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -51,7 +59,9 @@ class FakeChild extends EventEmitter {
 const temporary: string[] = []
 
 function temporaryDirectory(prefix: string): string {
-  const directory = mkdtempSync(join(tmpdir(), prefix))
+  // The plugin canonicalizes the workspace, so expectations must name the same
+  // spelling: a 8.3 or junction temp path would otherwise mismatch the report.
+  const directory = realpathSync.native(mkdtempSync(join(tmpdir(), prefix)))
   temporary.push(directory)
   return directory
 }

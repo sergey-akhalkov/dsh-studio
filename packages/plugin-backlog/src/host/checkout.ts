@@ -1,6 +1,6 @@
-import { existsSync, type Stats } from 'node:fs'
+import { existsSync, realpathSync, type Stats } from 'node:fs'
 import { mkdir, stat } from 'node:fs/promises'
-import { dirname, join, resolve, sep } from 'node:path'
+import { basename, dirname, join, resolve, sep } from 'node:path'
 import type { CommandRunner } from './command.js'
 
 /**
@@ -24,17 +24,42 @@ export interface ProvisionResult {
   readonly created: boolean
 }
 
+/**
+ * A path in its canonical spelling when it exists, else the lexical one. Git
+ * reports the long name of a 8.3 or junction temp path, so comparing spellings
+ * would refuse a checkout that is exactly where it was asked to be. A path that
+ * does not exist yet keeps its own name under the canonical spelling of its
+ * nearest existing parent, so both sides of a comparison share one form.
+ */
+function canonicalPath(path: string): string {
+  const absolute = resolve(path)
+  let current = absolute
+  const missing: string[] = []
+  for (;;) {
+    try {
+      return join(realpathSync.native(current), ...missing.reverse())
+    } catch {
+      const parent = dirname(current)
+      if (parent === current) return absolute
+      missing.push(basename(current))
+      current = parent
+    }
+  }
+}
+
 /** Compare two paths the way the platform does. */
 export function samePath(left: string, right: string): boolean {
-  const a = resolve(left)
-  const b = resolve(right)
+  const a = canonicalPath(left)
+  const b = canonicalPath(right)
   return process.platform === 'win32' ? a.toLowerCase() === b.toLowerCase() : a === b
 }
 
 /** Whether `child` is `parent` or inside it. */
 function inside(parent: string, child: string): boolean {
-  const root = process.platform === 'win32' ? resolve(parent).toLowerCase() : resolve(parent)
-  const path = process.platform === 'win32' ? resolve(child).toLowerCase() : resolve(child)
+  const rootPath = canonicalPath(parent)
+  const childPath = canonicalPath(child)
+  const root = process.platform === 'win32' ? rootPath.toLowerCase() : rootPath
+  const path = process.platform === 'win32' ? childPath.toLowerCase() : childPath
   return path === root || path.startsWith(root.endsWith(sep) ? root : `${root}${sep}`)
 }
 
