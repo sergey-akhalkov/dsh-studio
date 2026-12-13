@@ -818,7 +818,7 @@ async function confirmArchiveHead(input) {
                 continue;
             const author = isRecord(entry.author) ? entry.author.login : undefined;
             const commit = isRecord(entry.commit) ? entry.commit.oid : undefined;
-            if (typeof entry.id !== 'number' ||
+            if ((typeof entry.id !== 'number' && typeof entry.id !== 'string') ||
                 typeof author !== 'string' ||
                 typeof entry.state !== 'string' ||
                 typeof commit !== 'string' ||

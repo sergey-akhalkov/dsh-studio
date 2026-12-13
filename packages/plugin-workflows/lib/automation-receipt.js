@@ -41,8 +41,10 @@ export function acceptedOwnerReview(input) {
         const submittedAt = Date.parse(review.submittedAt);
         if (Number.isNaN(submittedAt) || submittedAt < presentedAt)
             continue;
-        if (accepted === undefined || review.id > accepted.id)
+        // Recency comes from the submission time: a string review id has no order.
+        if (accepted === undefined || submittedAt > Date.parse(accepted.submittedAt)) {
             accepted = review;
+        }
     }
     return accepted;
 }

@@ -506,6 +506,11 @@ describe('owner review filter and checks', () => {
     const older = review({ id: 1, submittedAt: LATER })
     const newer = review({ id: 2, submittedAt: '2026-01-01T00:20:00.000Z' })
     expect(acceptedOwnerReview({ ...base, reviews: [older, newer] })).toMatchObject({ id: 2 })
+    // A string id from the GitHub CLI orders by submission time like any other.
+    const stringId = review({ id: 'PRR_example', submittedAt: '2026-01-01T00:30:00.000Z' })
+    expect(acceptedOwnerReview({ ...base, reviews: [older, newer, stringId] })).toMatchObject({
+      id: 'PRR_example',
+    })
   })
 
   it('treats a completed green set as green, and no result as waiting', () => {

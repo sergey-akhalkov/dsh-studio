@@ -20,9 +20,9 @@ import { containsHarnessState } from './review-snapshot.js'
  * compares the signed digest with the current `PASS`.
  */
 
-/** One pull-request review as GitHub reports it. */
+/** One pull-request review as GitHub reports it: the CLI may report a string id. */
 export interface AutomationReview {
-  readonly id: number
+  readonly id: number | string
   readonly login: string
   readonly state: string
   readonly commitId: string
@@ -77,7 +77,10 @@ export function acceptedOwnerReview(input: {
     if (review.commitId !== input.presentation.headSha) continue
     const submittedAt = Date.parse(review.submittedAt)
     if (Number.isNaN(submittedAt) || submittedAt < presentedAt) continue
-    if (accepted === undefined || review.id > accepted.id) accepted = review
+    // Recency comes from the submission time: a string review id has no order.
+    if (accepted === undefined || submittedAt > Date.parse(accepted.submittedAt)) {
+      accepted = review
+    }
   }
   return accepted
 }

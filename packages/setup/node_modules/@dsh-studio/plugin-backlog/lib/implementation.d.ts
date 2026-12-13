@@ -63,7 +63,7 @@ export interface AutomationReceiptApi {
             readonly presentedAt: string;
         };
         readonly reviews: readonly {
-            readonly id: number;
+            readonly id: number | string;
             readonly login: string;
             readonly state: string;
             readonly commitId: string;
@@ -86,9 +86,9 @@ export interface AutomationReceiptApi {
         readonly reason: string;
     }>;
 }
-/** One pull-request review as GitHub reports it. */
+/** One pull-request review as GitHub reports it: the CLI may report a string id. */
 export interface OwnerReview {
-    readonly id: number;
+    readonly id: number | string;
     readonly login: string;
     readonly state: string;
     readonly commitId: string;

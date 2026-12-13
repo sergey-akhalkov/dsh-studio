@@ -93,7 +93,7 @@ export interface AutomationReceiptApi {
     readonly change: string
     readonly presentation: { readonly headSha: string; readonly presentedAt: string }
     readonly reviews: readonly {
-      readonly id: number
+      readonly id: number | string
       readonly login: string
       readonly state: string
       readonly commitId: string
@@ -137,9 +137,9 @@ function repositoryPath(path: string): string {
   return `openspec/changes/${path}`
 }
 
-/** One pull-request review as GitHub reports it. */
+/** One pull-request review as GitHub reports it: the CLI may report a string id. */
 export interface OwnerReview {
-  readonly id: number
+  readonly id: number | string
   readonly login: string
   readonly state: string
   readonly commitId: string
@@ -1184,7 +1184,7 @@ async function confirmArchiveHead(
       const author = isRecord(entry.author) ? entry.author.login : undefined
       const commit = isRecord(entry.commit) ? entry.commit.oid : undefined
       if (
-        typeof entry.id !== 'number' ||
+        (typeof entry.id !== 'number' && typeof entry.id !== 'string') ||
         typeof author !== 'string' ||
         typeof entry.state !== 'string' ||
         typeof commit !== 'string' ||
