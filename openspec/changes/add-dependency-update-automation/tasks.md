@@ -2,12 +2,12 @@
 
 ## 1. Shared read-only checker — `packages/plugin-dependencies/`
 
-- [ ] 1.1 Extract the bounded inventory check into a reusable export that takes a checkout root and an
+- [x] 1.1 Extract the bounded inventory check into a reusable export that takes a checkout root and an
       inventory and returns the existing per-row outcome; verify the dashboard route and its installed
       inventory read are unchanged with the existing route tests.
-- [ ] 1.2 Add tests for a target-checkout inventory, a missing inventory, one failed source, the request and
+- [x] 1.2 Add tests for a target-checkout inventory, a missing inventory, one failed source, the request and
       deadline bounds, and the redirect refusal; verify the new suite and the existing check suite pass.
-- [ ] 1.3 Document the shared check contract in the plugin README or the package doc block; verify
+- [x] 1.3 Document the shared check contract in the plugin README or the package doc block; verify
       `pnpm exec biome check` on the edited files.
 
 ## 2. Registry, label, preflight, and schedule — `packages/plugin-backlog/src/host/`
