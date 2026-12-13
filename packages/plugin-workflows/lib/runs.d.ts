@@ -174,6 +174,8 @@ export interface StoredRunEntry {
     readonly id: string;
     readonly size: number;
     readonly mtimeMs: number;
+    /** SHA-256 of the file's bytes; present when their content was bound. */
+    readonly contentDigest?: string;
 }
 /**
  * Every run file on disk, oldest first, as retention sees it. Only `ENOENT`
@@ -182,9 +184,12 @@ export interface StoredRunEntry {
  */
 export declare function storedRuns(workspace: string): Promise<StoredRunEntry[]>;
 /**
- * The store revision of one listing: a digest over every run file's identity.
- * It is only a *change detector*; the verified runs bound to it are what the
- * host key signs, so a listing alone can never authorize anything.
+ * The store revision of one listing: a digest over every run file's identity
+ * and, once read, its content. A filename, size, or modification time alone
+ * cannot authenticate a revision: a replacement can keep both and still carry
+ * different bytes, so the content digest is what makes reuse safe. The verified
+ * runs bound to it are what the host key signs, so a listing alone can never
+ * authorize anything.
  */
 export declare function listingRevision(entries: readonly StoredRunEntry[]): string;
 /**

@@ -3497,19 +3497,27 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
     auth: HostAuth,
   ): Promise<Awaited<ReturnType<typeof stableRuns>>> => {
     const key = workspaceStoreKey(workspace)
-    const probe = await runsDirectoryProbe(workspace)
     const cached = stableSnapshots.get(key)
     if (cached !== undefined && cached.revision === runStoreRevision(workspace)) {
-      if (cached.probe === probe) return cached.value
+      if (cached.probe === (await runsDirectoryProbe(workspace))) return cached.value
       stableSnapshots.delete(key)
     }
-    const revision = runStoreRevision(workspace)
-    const value = await stableRuns(workspace, auth)
-    // A store write during the read makes this pairing stale: never memoize it.
-    if (value.stable && runStoreRevision(workspace) === revision) {
-      stableSnapshots.set(key, { revision, probe: await runsDirectoryProbe(workspace), value })
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      const revision = runStoreRevision(workspace)
+      const probe = await runsDirectoryProbe(workspace)
+      const value = await stableRuns(workspace, auth)
+      // A write by another process moves the directory probe. A read that
+      // straddles such a change may mix two store states, so it is neither
+      // returned nor stored under the newer marker: discard it and read again.
+      if (probe !== (await runsDirectoryProbe(workspace))) continue
+      if (value.stable && runStoreRevision(workspace) === revision) {
+        stableSnapshots.set(key, { revision, probe, value })
+      }
+      return value
     }
-    return value
+    // The store kept moving across every attempt: report the read as unstable
+    // so no caller gates on evidence a concurrent change may have superseded.
+    return { ...(await stableRuns(workspace, auth)), stable: false }
   }
   /** The last turn whose user message was classified, one classification per turn. */
   const intentTurns = new Map<string, number>()

@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { mkdirSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
-import { mkdir, readdir, readFile, realpath, rename, stat, unlink, writeFile, } from 'node:fs/promises';
+import { lstat, mkdir, readdir, readFile, realpath, rename, stat, unlink, writeFile, } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { isInside } from './fs-change.js';
@@ -361,13 +361,87 @@ export async function storedRuns(workspace) {
     return entries.sort((left, right) => left.mtimeMs - right.mtimeMs || left.id.localeCompare(right.id));
 }
 /**
- * The store revision of one listing: a digest over every run file's identity.
- * It is only a *change detector*; the verified runs bound to it are what the
- * host key signs, so a listing alone can never authorize anything.
+ * The store revision of one listing: a digest over every run file's identity
+ * and, once read, its content. A filename, size, or modification time alone
+ * cannot authenticate a revision: a replacement can keep both and still carry
+ * different bytes, so the content digest is what makes reuse safe. The verified
+ * runs bound to it are what the host key signs, so a listing alone can never
+ * authorize anything.
  */
 export function listingRevision(entries) {
-    const text = entries.map((entry) => `${entry.id}:${entry.size}:${entry.mtimeMs}`).join('\n');
+    const text = entries
+        .map((entry) => `${entry.id}:${entry.size}:${entry.mtimeMs}:${entry.contentDigest ?? ''}`)
+        .join('\n');
     return createHash('sha256').update(text).digest('hex');
+}
+/** Whether the run directory still resolves inside the workspace. */
+async function runsDirectoryContained(workspace) {
+    try {
+        return isInside(await realpath(workspace), await realpath(runsDirectory(workspace)));
+    }
+    catch (error) {
+        // A store that does not exist yet lists as empty; any other failure cannot
+        // establish where it lives, so nothing written under it is bound.
+        return error.code === 'ENOENT';
+    }
+}
+/**
+ * Hash one run file for revision binding. This never decides whether a run is
+ * authentic: it only binds the revision to the bytes on disk, so a signed
+ * replacement of the same size with a restored mtime still changes it.
+ */
+async function readStoredContent(workspace, id, contained) {
+    // A store that escapes the workspace is not ours; bind nothing there.
+    if (!contained)
+        return { complete: true };
+    const target = runPath(workspace, id);
+    try {
+        // A link has no content of its own, so it is left unbound; anything else
+        // is read so a broken path still marks the listing incomplete.
+        if ((await lstat(target)).isSymbolicLink())
+            return { complete: true };
+        return {
+            digest: createHash('sha256')
+                .update(await readFile(target))
+                .digest('hex'),
+            complete: true,
+        };
+    }
+    catch (error) {
+        // Only a missing file means absent history; anything else leaves the
+        // listing incomplete, and an incomplete listing must never gate a close.
+        return { complete: error.code === 'ENOENT' };
+    }
+}
+/**
+ * The run files read at once for the revision. Each read has its own event-loop
+ * round trip, so overlapping a few keeps the revision pass cheap next to the
+ * full verification it replaces.
+ */
+const DIGEST_CONCURRENCY = 8;
+/**
+ * Bind one content digest per run file into the listing revision. A file that
+ * cannot be read leaves the revision unproven, so no snapshot is reused for it.
+ */
+async function bindRunDigests(workspace, entries, contained) {
+    const digests = new Map();
+    let complete = contained;
+    let next = 0;
+    const worker = async () => {
+        for (;;) {
+            const entry = entries[next];
+            if (entry === undefined)
+                return;
+            next += 1;
+            const content = await readStoredContent(workspace, entry.id, contained);
+            if (!content.complete)
+                complete = false;
+            if (content.digest !== undefined)
+                digests.set(entry.id, content.digest);
+        }
+    };
+    await Promise.all(Array.from({ length: Math.min(DIGEST_CONCURRENCY, entries.length) }, worker));
+    return { digests, complete };
 }
 /**
  * A cheap cross-process change probe for the run store: its own directory's
@@ -489,11 +563,17 @@ export async function listRuns(workspace) {
 /** Every run that authenticates against the host key, with its read completeness. */
 export async function listAuthenticatedRunsReporting(workspace, auth, options = {}) {
     const entries = await storedRuns(workspace);
-    const revision = listingRevision(entries);
-    // Reuse what another process verified at this exact revision: the snapshot is
-    // signed by the current signing authority, so a forged or foreign one is a
-    // miss and the history is read again.
-    const snapshot = await readVerifiedSnapshot(workspace, auth, revision);
+    // Bind the revision to the bytes, not only to a file's identity: another
+    // process can replace a signed completed run with a different signed run of
+    // the same size and a restored mtime, and only the content digest shows it.
+    const contained = await runsDirectoryContained(workspace);
+    const { digests, complete: digestBound } = await bindRunDigests(workspace, entries, contained);
+    const revision = listingRevision(entries.map((entry) => ({ ...entry, contentDigest: digests.get(entry.id) })));
+    // Reuse what another process verified at this exact content revision: the
+    // snapshot is signed by the current signing authority, so a forged or foreign
+    // one is a miss and the history is read again. An unbindable file always
+    // misses instead of matching a revision it does not prove.
+    const snapshot = digestBound ? await readVerifiedSnapshot(workspace, auth, revision) : undefined;
     if (snapshot?.complete === true) {
         return { runs: [...snapshot.runs], complete: true };
     }
