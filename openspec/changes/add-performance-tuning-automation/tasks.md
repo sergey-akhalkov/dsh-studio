@@ -50,7 +50,7 @@ committed contracts. The serial integration tail owns shared Host registration a
       `[11, 15]`, `[14, 18]` ranges and of a growth-known versus growth-unknown pair selects the same
       winner.
 
-## 3. Window ownership, existing work, and publication — `packages/plugin-backlog/src/host/performance-window.ts`, `packages/plugin-backlog/src/host/performance-publication.ts`, `packages/plugin-backlog/test/performance-window.test.ts`, `packages/plugin-backlog/test/performance-publication.test.ts`
+## 3. Window ownership, existing work, and publication — `packages/plugin-backlog/src/host/performance-window.ts`, `packages/plugin-backlog/src/host/performance-publication.ts`, `packages/plugin-backlog/src/host/publisher.ts`, `packages/plugin-backlog/test/performance-window.test.ts`, `packages/plugin-backlog/test/performance-publication.test.ts`, `packages/plugin-backlog/test/publisher.test.ts`
 
 - [ ] 3.1 Implement the `performance_window` Host tool (`claim`, `complete`, `read`) with durable window
       ownership under `.dsh/backlog/performance/` using the existing lease and atomic state mechanisms.
@@ -75,6 +75,11 @@ committed contracts. The serial integration tail owns shared Host registration a
 - [ ] 3.6 Implement private follow-up verification against comparable observations and recorded acceptance
       criteria. Verify measured improvement, a missed target, pending verification after an inactive
       window, and supported regression without automatic issue closure or owner approval.
+- [ ] 3.7 Keep the unfinished-create record on an indeterminate publisher result and let the existing
+      reconciliation confirm it on retry: an accepted-but-unanswered create counts once and adds no second
+      comment, while a failure that proves the request was never sent clears the record. Verify the
+      lost-answer case, the never-sent case, one counter increment, one comment, and unchanged
+      fingerprint, label, cap, and read-back behavior.
 
 ## 4. Investigation skill and operating guide — `packages/plugin-backlog/assets/backlog-performance-tuning/`, `packages/plugin-backlog/assets/backlog/SKILL.md`, `docs/plugins.md`
 

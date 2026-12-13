@@ -187,3 +187,46 @@ gates SHALL remain in effect for the fix phase.
 - **WHEN** performance discovery runs alongside other discovery jobs and persistent issue sessions
 - **THEN** their ownership records, publication allowances, review authority, and scheduling behavior
   remain independent
+
+### Requirement: Issue publication and deduplication
+
+The Host publisher SHALL create or update issues with the configured labels, a hidden stable marker, and a
+stable fingerprint, authored by the app. Before a create it SHALL read open and closed issues with the
+label, and on a match SHALL add one comment instead of creating a duplicate. It SHALL keep a deterministic
+cap per job, MUST NOT edit issue bodies or delete issues, and SHALL reject secrets, machine paths, session
+quotes, and session identifiers in public content.
+
+The publisher SHALL record an unfinished create before the external write and SHALL keep that record when
+the outcome is indeterminate, so a retry reconciles the accepted create instead of duplicating a comment.
+Only a failure that proves the request was never sent SHALL clear the record, and a complete labelled
+list that proves the issue absent SHALL clear it as well.
+
+#### Scenario: A new finding creates one issue
+
+- **WHEN** no issue carries the finding fingerprint
+- **THEN** the publisher creates one app-authored issue with the configured label and marker
+
+#### Scenario: A repeat updates the canonical issue
+
+- **WHEN** an open issue carries the same fingerprint
+- **THEN** the publisher adds one comment and creates no second issue
+
+#### Scenario: A closed recurrence reopens
+
+- **WHEN** the canonical issue is closed and the finding recurs
+- **THEN** the publisher reopens it with one comment
+
+#### Scenario: Private content blocks publication
+
+- **WHEN** a draft contains a session identifier or an absolute machine path
+- **THEN** no issue or comment is sent and the private report names the failed rule
+
+#### Scenario: A lost answer is reconciled
+
+- **WHEN** GitHub accepted the create and the command reported a non-zero exit
+- **THEN** the retry confirms the existing issue, counts the create once, and adds no comment
+
+#### Scenario: A create never reached the server
+
+- **WHEN** a failure proves the create request was never sent
+- **THEN** the next attempt creates normally and no stale record blocks it

@@ -439,6 +439,22 @@ report reference. Completion is atomic and only the claim holder may complete it
 this tool a replay would select a candidate for a window that already ended without publication, which
 the one-finding contract forbids.
 
+### D16. Publication record durability belongs to this change
+
+The shared publisher writes an unfinished-create note before the external write, but a non-zero `gh`
+exit drops that note on the assumption that no issue can exist. The assumption fails when the server
+accepted the request and the answer was lost: the retry finds the issue by marker and author, sees no
+recorded occurrence, and adds a second comment.
+
+The fix keeps the note on an indeterminate result and lets the existing reconciliation decide: a later
+complete labelled list with `confirmCreate` establishes whether the create landed, and
+`withoutAbsentPending` clears a note whose issue is absent. Only a failure that proves the request never
+reached GitHub may clear it.
+
+The change owns `publisher.ts` and its tests because its own one-finding contract depends on that path.
+The fix MUST NOT change the fingerprint, label, cap, or read-back contracts, and it is covered by the
+existing publisher suite plus the lost-answer case.
+
 ## Public issue contract
 
 Use the following section order for both finding types.
@@ -472,6 +488,9 @@ raw logs, and private operational references out of public content.
   specific blocked decision.
 - A repeated delivery can reach GitHub after an interrupted write. Freeze one intent and reconcile it
   before retrying.
+- The publisher fix touches code shared by every backlog job. Reconcile the record on retry without
+  changing the fingerprint, label, cap, or read-back contracts, and keep the new case in the publisher
+  suite.
 - Concurrent backlog changes modify the registry requirement. Reconcile their accepted requirements
   before synchronization and preserve unrelated scenarios.
 
