@@ -40,7 +40,7 @@
  * owner's stored login. A direct CLI run inherits its caller's environment.
  */
 import { spawnSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync, } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -257,7 +257,9 @@ export function retroJobCap(root) {
  */
 function persistPlan(file, text) {
     mkdirSync(dirname(file), { recursive: true });
-    const temporary = `${file}.${String(process.pid)}.tmp`;
+    // A per-call temp name: two publishers of one process must never share an
+    // intermediate file, or one call's plan can be committed for another.
+    const temporary = `${file}.${String(process.pid)}.${randomUUID()}.tmp`;
     writeFileSync(temporary, text, 'utf8');
     renameSync(temporary, file);
     return file;
@@ -1372,13 +1374,10 @@ export function publishPlan(options) {
         if (plan.window.to !== window.to || plan.window.from !== window.from) {
             throw new RetroError(`the plan window (${plan.window.from ?? 'start'}..${plan.window.to}) does not match the pending window (${window.id}); rerun preflight and rebuild the plan`);
         }
-        // A validated plan becomes the saved recovery plan only here, under the
-        // lock and after the window check; a rejected retry leaves the previous
-        // plan untouched.
+        // The saved recovery plan is replaced only after the local validation
+        // below; a rejected retry leaves the previous plan untouched.
         const savedPlan = defaultPlanFile(options.root);
-        const consumedPlan = resolve(options.planFile) === resolve(savedPlan)
-            ? savedPlan
-            : persistPlan(savedPlan, planText);
+        const consumedPlan = savedPlan;
         const cap = retroJobCap(options.root);
         const storedPositions = readStoredPositions(options.root, window, options.readPositionsFile);
         const inventory = readInventory(options.command, repository).issues;
@@ -1401,6 +1400,33 @@ export function publishPlan(options) {
             withheld: [],
             touched: new Set(),
         };
+        // Validate everything this plan will publish before the new plan replaces
+        // the recovery plan: a rejected retry must still find the previous plan.
+        // A create needs the five sections; a recurrence or tracked change only
+        // needs its comment accepted.
+        for (const candidate of plan.candidates) {
+            const context = { tracked, repository: state.repository };
+            const creates = candidate.title !== undefined &&
+                candidate.body !== undefined &&
+                candidate.match === undefined &&
+                candidate.owningChange === undefined;
+            if (creates && candidate.title !== undefined && candidate.body !== undefined) {
+                requirePublicationSections(candidate.body);
+                requirePublicContent(candidate.title, context, 'the candidate title');
+                requirePublicContent(withMarkers(candidate.body, candidate.key, window.id), context, 'the candidate body');
+            }
+            if (candidate.comment !== undefined) {
+                // The outgoing comment carries the owner prefix the publishing path
+                // adds, so the check runs on the exact body that would be sent.
+                const owner = candidate.owningChange === undefined
+                    ? undefined
+                    : changes.find((change) => change.name === candidate.owningChange);
+                const prefix = owner === undefined ? '' : `tracked in ${owner.name}\n\n`;
+                requirePublicContent(withMarkers(`${prefix}${candidate.comment}`, candidate.key, window.id), context, 'the candidate comment');
+            }
+        }
+        if (resolve(options.planFile) !== resolve(savedPlan))
+            persistPlan(savedPlan, planText);
         // Issues this pending window already created count against the cap even
         // when the create response was lost. Only the issue body can prove a create;
         // a recurrence comment carries the same window marker but is not a create.
@@ -1521,11 +1547,13 @@ export function publishPlan(options) {
             createIssue(options.command, state, candidate);
         }
         applyQuietWindows(options.command, state);
-        // Commit only after every public read-back succeeded.
+        // Commit only after every public read-back succeeded. The saved positions
+        // come only from the Host-written positions file of this very window: the
+        // model's plan cannot lower or raise a position.
         const next = {
             ...progress,
             lastCutoff: window.to,
-            processed: { ...progress.processed, ...(plan.processed ?? {}), ...storedPositions.processed },
+            processed: { ...progress.processed, ...storedPositions.processed },
             quiet: { ...progress.quiet },
             recentWindows: [
                 ...progress.recentWindows,

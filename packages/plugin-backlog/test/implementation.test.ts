@@ -12,6 +12,7 @@ import { parseBacklogConfig } from '../src/host/config.ts'
 import {
   type AutomationReceiptApi,
   advanceLanes,
+  archivedChangeName,
   buildImplementationTool,
   commitArchive,
   composeBatches,
@@ -19,6 +20,7 @@ import {
   type ImplementationCandidate,
   laneReviewStarts,
   laneReviews,
+  nextVersion,
   openImplementationPullRequest,
   planRelease,
   prepareArchive,
@@ -1582,5 +1584,29 @@ it('clears a claim record between runs', async () => {
     readFile(join(root, '.dsh', 'backlog', 'claims', 'auth.json'), 'utf8'),
   ).rejects.toMatchObject({
     code: 'ENOENT',
+  })
+})
+
+describe('release version planning', () => {
+  it('accepts a prerelease root version and defines the next release', () => {
+    expect(nextVersion('7.0.0-rc.1', 'patch')).toBe('7.0.0')
+    expect(nextVersion('7.0.0-rc.1', 'minor')).toBe('7.1.0')
+    expect(nextVersion('7.0.0', 'patch')).toBe('7.0.1')
+    expect(nextVersion('7.0.0', 'minor')).toBe('7.1.0')
+  })
+})
+
+describe('release version planning metadata', () => {
+  it('treats build metadata as stable and keeps the patch increment', () => {
+    expect(nextVersion('1.2.3+build.4', 'patch')).toBe('1.2.4')
+    expect(nextVersion('7.0.0-rc1', 'patch')).toBe('7.0.0')
+  })
+})
+
+describe('archived change names', () => {
+  it('strips exactly the date prefix and compares the full name', () => {
+    expect(archivedChangeName('2026-07-01-auth')).toBe('auth')
+    expect(archivedChangeName('2026-07-03-add-auth')).toBe('add-auth')
+    expect(archivedChangeName('auth')).toBe('auth')
   })
 })

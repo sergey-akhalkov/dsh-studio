@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join } from 'node:path';
@@ -325,12 +325,14 @@ export function buildPublishTool(deps) {
                 if (Buffer.byteLength(plan, 'utf8') > MAX_PLAN_BYTES) {
                     throw new Error(`session-retro: the plan exceeds ${String(MAX_PLAN_BYTES)} bytes; split the window instead`);
                 }
-                // Stage the submission beside the saved plan. The publisher validates
-                // the plan and its window under the lock and only then replaces
-                // `.dsh/session-retro/plan.json`, so a rejected retry keeps the plan a
-                // recovery needs.
+                // Stage the submission beside the saved plan under a per-call name: two
+                // concurrent publishes must never share an incoming file, or one call's
+                // plan can be validated and committed for the other. The publisher
+                // validates the plan and its window under the lock and only then
+                // replaces `.dsh/session-retro/plan.json`, so a rejected retry keeps the
+                // plan a recovery needs.
                 const file = defaultPlanFile(root);
-                const incoming = `${file}.${String(process.pid)}.incoming`;
+                const incoming = `${file}.${String(process.pid)}.${randomUUID()}.incoming`;
                 mkdirSync(dirname(file), { recursive: true });
                 writeFileSync(incoming, plan.endsWith('\n') ? plan : `${plan}\n`, 'utf8');
                 argv.push('--plan', incoming);

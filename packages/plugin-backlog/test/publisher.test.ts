@@ -1045,6 +1045,85 @@ describe('issue publisher', () => {
     expect(callsOf(github, 'issue', 'create')).toHaveLength(1)
   })
 
+  it('keeps another finding’s unfinished create and counts it against the cap', async () => {
+    const root = await tempRoot()
+    await writeIdentity(root, IDENTITY)
+    const github = new FakeGithub()
+    const config = parseBacklogConfig(
+      JSON.stringify({ jobs: [{ id: 'exploratory', cap: 2 }] }),
+      root,
+    )
+    const first = {
+      title: 'First finding',
+      body: 'The first finding in this run.',
+      labels: ['priority:P2'],
+      occurrence: 'window-1',
+      runId: 'run-1',
+      cap: 2,
+    }
+    const second = {
+      ...first,
+      title: 'Second finding',
+      body: 'The second finding in this run.',
+    }
+    const firstFingerprint = fingerprintOf('exploratory', first.title)
+    // The first create lands, then its read-back fails: its note must survive
+    // the publication of the second finding.
+    github.failViews = 1
+    await expect(publishDraft(input(root, github, config, first))).rejects.toThrow(
+      /transient read failure/u,
+    )
+    const created = await publishDraft(input(root, github, config, second))
+    expect(created.action).toBe('created')
+    let record = await readPublication(root, 'exploratory')
+    expect(record?.pending?.[firstFingerprint]).toMatchObject({
+      runId: 'run-1',
+      occurrence: 'window-1',
+      label: 'exploratory testing',
+    })
+    expect(record?.runs['run-1']).toBe(1)
+    // The retry finds the first issue, confirms it, and counts it exactly once.
+    const retry = await publishDraft(input(root, github, config, first))
+    expect(retry).toMatchObject({ action: 'created', issue: 1 })
+    record = await readPublication(root, 'exploratory')
+    expect(record?.runs['run-1']).toBe(2)
+    expect(record?.pending).toBeUndefined()
+    expect(callsOf(github, 'issue', 'create')).toHaveLength(2)
+  })
+
+  it('blocks a duplicate create when the primary label changed after a read error', async () => {
+    const root = await tempRoot()
+    await writeIdentity(root, IDENTITY)
+    const github = new FakeGithub()
+    const configP2 = parseBacklogConfig(
+      JSON.stringify({ labels: { exploratory: 'priority:P2' }, jobs: [{ id: 'exploratory', cap: 2 }] }),
+      root,
+    )
+    const configP1 = parseBacklogConfig(
+      JSON.stringify({ labels: { exploratory: 'priority:P1' }, jobs: [{ id: 'exploratory', cap: 2 }] }),
+      root,
+    )
+    const call = {
+      title: 'Slow checkout',
+      body: 'The checkout takes 40 seconds on a warm cache.',
+      labels: [],
+      occurrence: 'window-1',
+      runId: 'run-1',
+      cap: 2,
+    }
+    // The create lands under `priority:P2`, then its read-back fails.
+    github.failViews = 1
+    await expect(publishDraft(input(root, github, configP2, call))).rejects.toThrow(
+      /transient read failure/u,
+    )
+    // The configured label changed, so the `priority:P1` list cannot prove the
+    // unfinished `priority:P2` create absent: a second create must be refused.
+    await expect(
+      publishDraft(input(root, github, configP1, { ...call, runId: 'run-2' })),
+    ).rejects.toThrow(/unfinished create/u)
+    expect(callsOf(github, 'issue', 'create')).toHaveLength(1)
+  })
+
   it('confirms a create the owner closed before its read-back, then reopens for a new event', async () => {
     const { root, github, config } = await setup()
     const tool = publishTool(root, github, config)

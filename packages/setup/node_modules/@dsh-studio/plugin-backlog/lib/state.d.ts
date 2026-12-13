@@ -249,6 +249,12 @@ export interface PendingPublication {
     readonly runId: string;
     readonly occurrence: string;
     readonly startedAt: string;
+    /**
+     * The primary label the create used. A retry searches that label, so a note
+     * whose label differs from the current one is never mistaken for proof of
+     * absence. Absent on a record written before the field existed.
+     */
+    readonly label?: string;
 }
 export interface PublicationFinding {
     readonly issue: number;

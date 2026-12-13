@@ -265,6 +265,12 @@ export declare function appPushUrl(input: {
     readonly git: CommandRunner;
     readonly signal?: AbortSignal;
 }): Promise<string>;
+/**
+ * The change name an archive directory carries: the creation date prefix is
+ * removed exactly once, and the rest must match the change name in full, so
+ * `2026-07-03-add-auth` is never the archive of `auth`.
+ */
+export declare function archivedChangeName(directory: string): string;
 export interface ImplementationPullRequestInput {
     readonly root: string;
     readonly config: BacklogConfig;
@@ -352,6 +358,7 @@ export interface ReleasePlan {
     readonly version?: string;
     readonly major?: string;
 }
+export declare function nextVersion(current: string, bump: ReleaseBump): string;
 export interface ReleaseInput {
     readonly root: string;
     readonly git: CommandRunner;

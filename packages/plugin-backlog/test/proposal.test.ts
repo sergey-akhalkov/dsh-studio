@@ -1237,9 +1237,15 @@ function capRunner(state: CapState, options: CapOptions = {}): Stub {
     if (command === 'gh' && args[0] === 'issue' && args[1] === 'view') return approvedView()
     if (command === 'gh' && args[0] === 'pr' && args[1] === 'list') {
       if (options.hideCreated?.() === true) return ok('[]')
+      // `gh pr list --head <branch>` filters by head, as the real CLI does; the
+      // unfiltered form lists every open proposal for the live-owner gate.
+      const headIndex = args.indexOf('--head')
+      const head = headIndex >= 0 ? args[headIndex + 1] : undefined
+      const listed =
+        head === undefined ? state.created : state.created.filter((made) => made.head === head)
       return ok(
         JSON.stringify(
-          state.created.map((made) => ({
+          listed.map((made) => ({
             number: made.number,
             headRefName: made.head,
             body: made.body,
@@ -1475,18 +1481,12 @@ describe('proposal run authority', () => {
       published: 1,
     })
 
-    // The same run may not open a second pull request for the same issue on
-    // another branch. The owner closed the first pull request, so the live
-    // proposal gate no longer excludes the issue and the run journal must.
+    // The run already published its only selected issue: a second change of the
+    // same run is refused before it can reuse the issue on another branch.
     hideCreated = true
-    await tool.execute({ action: 'prepare', name: 'add-b', runId: 'run-1' }, exec)
-    await writePlan(directory, 'add-b', 'Fixes #7\n')
     await expect(
-      tool.execute(
-        { action: 'open', name: 'add-b', runId: 'run-1', title: 'B', issues: [7] },
-        exec,
-      ),
-    ).rejects.toThrow(/already opened a proposal pull request for issue #7/u)
+      tool.execute({ action: 'prepare', name: 'add-b', runId: 'run-1' }, exec),
+    ).rejects.toThrow(/already published a proposal pull request for every selected issue/u)
     expect(state.created).toHaveLength(1)
     hideCreated = false
 
@@ -1510,6 +1510,43 @@ describe('proposal run authority', () => {
       ),
     ).rejects.toThrow(/issue #8 was not selected by run "run-1"/u)
     await locks.execute({ action: 'release', job: 'proposal', runId: 'run-1' }, exec)
+  })
+
+  it('prepares and opens a second independent change of the same run', async () => {
+    const directory = await tempRoot()
+    await writeIdentity(directory, {
+      appLogin: 'dsh-agent[bot]',
+      ownerLogin: 'owner',
+      monitorLogin: 'dsh-agent[bot]',
+    })
+    const state: CapState = { branch: 'main', created: [] }
+    const stub = capRunner(state)
+    const config = parseBacklogConfig(
+      JSON.stringify({ jobs: [{ id: 'proposal', cap: 2 }] }),
+      directory,
+    )
+    const locks = lockTool(directory, stub)
+    await locks.execute(
+      { action: 'acquire', job: 'proposal', runId: 'run-1', waitSeconds: 0 },
+      exec,
+    )
+    const tool = proposalTool(directory, stub, { config, reviews: passEveryReview() })
+    await tool.execute({ action: 'select', runId: 'run-1' }, exec)
+    await tool.execute({ action: 'prepare', name: 'add-a', runId: 'run-1' }, exec)
+    await writePlan(directory, 'add-a', 'Fixes #7\n')
+    await tool.execute(
+      { action: 'open', name: 'add-a', runId: 'run-1', title: 'A', issues: [7] },
+      exec,
+    )
+    // The first change owns issue #7; the second owns only the remaining #8.
+    await tool.execute({ action: 'prepare', name: 'add-b', runId: 'run-1' }, exec)
+    await writePlan(directory, 'add-b', 'Fixes #8\n')
+    await tool.execute(
+      { action: 'open', name: 'add-b', runId: 'run-1', title: 'B', issues: [8] },
+      exec,
+    )
+    expect(state.created).toHaveLength(2)
+    expect(await readProposalRun(directory, 'run-1')).toMatchObject({ used: [7, 8], published: 2 })
   })
 
   it('refuses a proposal run from the main checkout', async () => {
@@ -1715,7 +1752,8 @@ describe('proposal run authority', () => {
       monitorLogin: 'dsh-agent[bot]',
     })
     const state: CapState = { branch: 'main', created: [] }
-    const stub = capRunner(state, { createFails: () => true })
+    let createFails = true
+    const stub = capRunner(state, { createFails: () => createFails })
     const config = parseBacklogConfig(
       JSON.stringify({ jobs: [{ id: 'proposal', cap: 1 }] }),
       directory,
@@ -1732,10 +1770,22 @@ describe('proposal run authority', () => {
       ),
     ).rejects.toThrow(/pull request could not be created: create failed/u)
     expect(state.created).toHaveLength(0)
-    expect(await readProposalRun(directory, 'run-1')).toEqual({
+    // A non-zero create result may still follow a real create, so the intent is
+    // kept and nothing is spent until the retry resolves it.
+    expect(await readProposalRun(directory, 'run-1')).toMatchObject({
       runId: 'run-1',
       used: [],
       published: 0,
+      pending: { change: 'add-a', branch: 'automation/change/add-a', issues: [7] },
     })
+    // The retry proves no pull request exists, clears the intent, and opens one.
+    createFails = false
+    await tool.execute(
+      { action: 'open', name: 'add-a', runId: 'run-1', title: 'A', issues: [7] },
+      exec,
+    )
+    expect(state.created).toHaveLength(1)
+    expect(await readProposalRun(directory, 'run-1')).toMatchObject({ used: [7], published: 1 })
+    expect((await readProposalRun(directory, 'run-1'))?.pending).toBeUndefined()
   })
 })

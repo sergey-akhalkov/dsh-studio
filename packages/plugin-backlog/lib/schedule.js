@@ -84,14 +84,23 @@ function isActiveTask(task) {
 }
 /**
  * The owner's old weekly session-retro task: an active schedule this registry
- * does not manage whose title or prompt names the method. The daily retro job
- * waits until the owner disables it, because both tasks would share one
- * publisher window.
+ * does not manage whose title or prompt names the method and whose cadence is
+ * weekly. The daily retro job waits until the owner disables it, because both
+ * tasks would share one publisher window. A daily schedule that merely mentions
+ * the method is not the old task and must not block the new cadence.
  */
 function isOldRetroTask(task, managed) {
     if (!isActiveTask(task) || managed(task))
         return false;
-    return /session-retro/iu.test(`${task.title}\n${task.prompt ?? ''}`);
+    const text = `${task.title}\n${task.prompt ?? ''}`;
+    if (!/session-retro/iu.test(text))
+        return false;
+    // A weekly cadence can be FREQ=WEEKLY or its equivalent FREQ=DAILY;INTERVAL=7;
+    // the owner's old task used either shape.
+    const rrule = task.rrule ?? '';
+    return (/FREQ=WEEKLY/iu.test(rrule) ||
+        /FREQ=DAILY;INTERVAL=7\b/iu.test(rrule) ||
+        /\bweekly\b/iu.test(text));
 }
 /**
  * Apply the registry to the schedule. A task of a job that is disabled or was

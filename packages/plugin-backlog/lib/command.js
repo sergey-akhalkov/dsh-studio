@@ -45,6 +45,7 @@ export const defaultCommandRunner = {
                     exitCode: code,
                     stdout: typeof stdout === 'string' ? stdout : '',
                     stderr: typeof stderr === 'string' ? stderr : '',
+                    ...(error !== null && error.killed === true ? { timedOut: true } : {}),
                 });
             });
         });

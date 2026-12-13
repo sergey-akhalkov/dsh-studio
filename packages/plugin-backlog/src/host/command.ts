@@ -11,6 +11,8 @@ export interface CommandResult {
   readonly exitCode: number
   readonly stdout: string
   readonly stderr: string
+  /** The runner killed the process at its time bound, so its outcome is unknown. */
+  readonly timedOut?: boolean
 }
 
 /** Run one program with fixed arguments and no shell. */
@@ -83,6 +85,7 @@ export const defaultCommandRunner: CommandRunner = {
             exitCode: code,
             stdout: typeof stdout === 'string' ? stdout : '',
             stderr: typeof stderr === 'string' ? stderr : '',
+            ...(error !== null && error.killed === true ? { timedOut: true } : {}),
           })
         },
       )

@@ -851,6 +851,15 @@ async function changeNames(directory: string): Promise<string[]> {
   return entries.filter((entry) => entry.isDirectory()).map((entry) => entry.name)
 }
 
+/**
+ * The change name an archive directory carries: the creation date prefix is
+ * removed exactly once, and the rest must match the change name in full, so
+ * `2026-07-03-add-auth` is never the archive of `auth`.
+ */
+export function archivedChangeName(directory: string): string {
+  return directory.replace(/^\d{4}-\d{2}-\d{2}-/u, '')
+}
+
 async function fileNames(directory: string): Promise<string[]> {
   const entries = await readdir(directory, { withFileTypes: true }).catch(() => [])
   return entries.filter((entry) => entry.isFile()).map((entry) => entry.name)
@@ -925,7 +934,7 @@ export async function openImplementationPullRequest(
     fail('the implementation pull request carries no committed task-review records')
   }
   const archived = (await changeNames(join(input.root, 'openspec', 'changes', 'archive'))).filter(
-    (name) => name === change || name.endsWith(`-${change}`),
+    (name) => archivedChangeName(name) === change,
   )
   if (archived.length > 0) {
     fail('the implementation pull request already carries the archive; it opens before the archive')
@@ -1313,7 +1322,7 @@ export async function commitArchive(input: ArchiveCommitInput): Promise<{
     }
   }
   const archived = (await changeNames(join(input.root, 'openspec', 'changes', 'archive'))).filter(
-    (name) => name.endsWith(`-${input.change}`),
+    (name) => archivedChangeName(name) === input.change,
   )
   if (archived.length !== 1) {
     return {
@@ -1407,7 +1416,7 @@ export async function unarchiveChange(
     return { ok: false, reason: `the checkout is not on ${branch}; nothing was restored` }
   }
   const archived = (await changeNames(join(input.root, 'openspec', 'changes', 'archive'))).filter(
-    (name) => name.endsWith(`-${input.change}`),
+    (name) => archivedChangeName(name) === input.change,
   )
   if (archived.length !== 1 || archived[0] === undefined) {
     return {
@@ -1508,15 +1517,22 @@ interface MergedPullRequest {
   readonly title: string
 }
 
-function nextVersion(current: string, bump: ReleaseBump): string {
-  const match = /^(\d+)\.(\d+)\.(\d+)$/u.exec(current.trim())
-  if (match === null) fail(`the root version "${current}" is not X.Y.Z`)
+export function nextVersion(current: string, bump: ReleaseBump): string {
+  const text = current.trim()
+  // The repository releases SemVer, including a prerelease suffix such as
+  // `7.0.0-rc.1` (scripts/release-prepare.ts accepts the same shape). Build
+  // metadata (`+build.4`) is not a prerelease: a patch batch still increments.
+  const match = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/u.exec(text)
+  if (match === null) fail(`the root version "${current}" is not a semver version`)
   const major = Number(match[1])
   const minor = Number(match[2])
   const patch = Number(match[3])
-  return bump === 'minor'
-    ? `${String(major)}.${String(minor + 1)}.0`
-    : `${String(major)}.${String(minor)}.${String(patch + 1)}`
+  const stable = `${String(major)}.${String(minor)}.${String(patch)}`
+  const prerelease = match[4] !== undefined
+  if (bump === 'minor') return `${String(major)}.${String(minor + 1)}.0`
+  // A prerelease releases its own core version on a patch batch; a stable
+  // version increments the patch.
+  return prerelease ? stable : `${String(major)}.${String(minor)}.${String(patch + 1)}`
 }
 
 /** Whether a merged change adds a capability or removes one, from its proposal. */
@@ -1576,7 +1592,14 @@ async function changeArtifacts(
       .map((line) => line.trim())
       .filter((line) => line.endsWith('/spec.md'))) {
       const shown = await input.git.run('git', ['show', `origin/${TARGET_BRANCH}:${path}`], options)
-      if (shown.exitCode === 0) texts.push(shown.stdout)
+      if (shown.exitCode !== 0) {
+        // A listed delta that cannot be read must not be classified as absent:
+        // a removal hidden here would silently become a patch release.
+        fail(
+          `the delta spec ${path} of ${directory} could not be read from ${TARGET_BRANCH}; the release class cannot be decided`,
+        )
+      }
+      texts.push(shown.stdout)
     }
   }
   return texts.length === 0 ? undefined : texts.join('\n')
@@ -1599,7 +1622,7 @@ async function archivedDirectory(
     const match = /^openspec\/changes\/archive\/([^/]+)\//u.exec(path)
     const name = match?.[1]
     if (name === undefined) continue
-    if (name === change || name.endsWith(`-${change}`)) {
+    if (archivedChangeName(name) === change) {
       matches.add(`openspec/changes/archive/${name}`)
     }
   }
@@ -1768,6 +1791,18 @@ export async function openReleasePullRequest(
 ): Promise<{ readonly ok: boolean; readonly reason?: string; readonly number?: number }> {
   if (!/^\d+\.\d+\.\d+$/u.test(input.version)) {
     return { ok: false, reason: `"${input.version}" is not an X.Y.Z version` }
+  }
+  // Publish only a decision that is still current: a merge landing after the
+  // caller's plan can turn open into stop (a removed requirement) or none.
+  const plan = await planRelease(input)
+  if (plan.action !== 'open' || plan.version !== input.version) {
+    return {
+      ok: false,
+      reason:
+        plan.action === 'open'
+          ? `the current release plan is "${plan.action}" ${plan.version ?? ''}; the prepared version is ${input.version}, so nothing was published`
+          : `the current release plan is "${plan.action}"${plan.reason === '' ? '' : ` (${plan.reason})`}; no release pull request was published`,
+    }
   }
   const status = await input.git.run('git', ['status', '--porcelain'], { cwd: input.root })
   if (status.stdout.trim() !== '') {

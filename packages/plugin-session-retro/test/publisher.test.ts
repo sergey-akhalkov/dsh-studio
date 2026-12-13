@@ -2263,6 +2263,33 @@ describe('session-retro evidence positions sidecar', () => {
       'Fresh evidence in the next window.',
     )
   })
+
+  it('ignores the plan’s processed positions and keeps the Host store authoritative', async () => {
+    const root = await tempRepo()
+    const fake = new FakeGitHub()
+    const window = firstWindow()
+    const cutoff = Date.parse(window.to)
+    const events = [
+      ownerText('Old repeat evidence.', cutoff - 2 * HOUR),
+      turnEndEvent(cutoff - HOUR),
+    ]
+    const tool = buildEvidenceTool(() => completedSessionsQuery(root, [{ id: 's', events }]))
+    const exec = { agent: { session: { header: { cwd: root } } } } as never
+    await tool.execute({ until: window.to }, exec)
+    saveProgress(progressFile(root), {
+      version: 1,
+      processed: {},
+      quiet: {},
+      recentWindows: [],
+      pending: window,
+    })
+    // The plan claims the session was never processed; the Host-written
+    // position for this window says 2 and must win over the model's value.
+    const planFile = await writePlan(root, planFor(window, [], { processed: { s: 0 } }))
+    const { error } = runPublish(fake, root, planFile)
+    expect(error).toBeUndefined()
+    expect(loadProgress(progressFile(root)).processed).toEqual({ s: 2 })
+  })
 })
 
 describe('session_retro_publish tool', () => {

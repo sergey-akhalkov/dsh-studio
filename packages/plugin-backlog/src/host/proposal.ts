@@ -619,8 +619,19 @@ export async function prepareChange(input: PrepareInput): Promise<PreparedChange
     )
   }
   // The gate runs again immediately before the branch switch: the selection
-  // this run could write while approved may have been revoked by now.
-  await requireRunAuthority(run, selection.candidates)
+  // this run could write while approved may have been revoked by now. Issues
+  // this run already published belong to their existing pull request, so they
+  // are excluded: a second change of the same run only owns the issues that
+  // remain, and a run with nothing left selects again.
+  const usage = await readProposalRun(input.root, input.runId)
+  const used = new Set(usage?.used ?? [])
+  const remaining = selection.candidates.filter((issue) => !used.has(issue))
+  if (remaining.length === 0) {
+    fail(
+      `run "${input.runId}" already published a proposal pull request for every selected issue; select again before preparing another change`,
+    )
+  }
+  await requireRunAuthority(run, remaining)
   const switched = await input.git.run(
     'git',
     ['switch', '-c', branch, `origin/${TARGET_BRANCH}`],
@@ -845,6 +856,10 @@ async function requireRunAuthority(
   await requireProposalLock(run.root, run.runId, run.now())
   await requireCurrentApproval(run, issues)
   if (issues.length > 0) await requireUnownedIssues(run, issues)
+  // The approval and ownership checks are GitHub reads; the lock can expire
+  // while they run, so it is checked again immediately before the caller's
+  // branch switch, push, or create.
+  await requireProposalLock(run.root, run.runId, run.now())
 }
 
 /** Stop unless the issues are exactly the candidates the run's selection recorded. */
@@ -1289,9 +1304,10 @@ export async function openProposal(input: OpenProposalInput): Promise<OpenedProp
     },
   )
   if (created.exitCode !== 0) {
-    // The CLI reported no successful create, so no pull request exists from this
-    // attempt: drop the intent, spend nothing, and let a retry create normally.
-    await writeProposalRun(input.root, { runId, used: usedBefore, published: publishedBefore })
+    // shortcut: a non-zero exit can follow a real create (a lost response, a
+    // network error); the intent stays and the retry resolves it from the
+    // tracker instead of opening a second pull request. Upgrade when the
+    // runner reports a transport failure distinctly.
     fail(`the proposal pull request could not be created: ${firstLine(created.stderr)}`)
   }
   const counted: ProposalRunRecord = {

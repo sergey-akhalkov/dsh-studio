@@ -569,6 +569,14 @@ async function changeNames(directory) {
     const entries = await readdir(directory, { withFileTypes: true }).catch(() => []);
     return entries.filter((entry) => entry.isDirectory()).map((entry) => entry.name);
 }
+/**
+ * The change name an archive directory carries: the creation date prefix is
+ * removed exactly once, and the rest must match the change name in full, so
+ * `2026-07-03-add-auth` is never the archive of `auth`.
+ */
+export function archivedChangeName(directory) {
+    return directory.replace(/^\d{4}-\d{2}-\d{2}-/u, '');
+}
 async function fileNames(directory) {
     const entries = await readdir(directory, { withFileTypes: true }).catch(() => []);
     return entries.filter((entry) => entry.isFile()).map((entry) => entry.name);
@@ -614,7 +622,7 @@ export async function openImplementationPullRequest(input) {
     if (reviews.length === 0) {
         fail('the implementation pull request carries no committed task-review records');
     }
-    const archived = (await changeNames(join(input.root, 'openspec', 'changes', 'archive'))).filter((name) => name === change || name.endsWith(`-${change}`));
+    const archived = (await changeNames(join(input.root, 'openspec', 'changes', 'archive'))).filter((name) => archivedChangeName(name) === change);
     if (archived.length > 0) {
         fail('the implementation pull request already carries the archive; it opens before the archive');
     }
@@ -924,7 +932,7 @@ export async function commitArchive(input) {
             reason: `openspec/changes/${input.change}/ still exists; the archive command did not move it, so nothing was committed`,
         };
     }
-    const archived = (await changeNames(join(input.root, 'openspec', 'changes', 'archive'))).filter((name) => name.endsWith(`-${input.change}`));
+    const archived = (await changeNames(join(input.root, 'openspec', 'changes', 'archive'))).filter((name) => archivedChangeName(name) === input.change);
     if (archived.length !== 1) {
         return {
             ok: false,
@@ -1004,7 +1012,7 @@ export async function unarchiveChange(input) {
     if (current.exitCode !== 0 || current.stdout.trim() !== branch) {
         return { ok: false, reason: `the checkout is not on ${branch}; nothing was restored` };
     }
-    const archived = (await changeNames(join(input.root, 'openspec', 'changes', 'archive'))).filter((name) => name.endsWith(`-${input.change}`));
+    const archived = (await changeNames(join(input.root, 'openspec', 'changes', 'archive'))).filter((name) => archivedChangeName(name) === input.change);
     if (archived.length !== 1 || archived[0] === undefined) {
         return {
             ok: false,
@@ -1062,16 +1070,24 @@ export async function unarchiveChange(input) {
     });
     return { ok: true, head: restored };
 }
-function nextVersion(current, bump) {
-    const match = /^(\d+)\.(\d+)\.(\d+)$/u.exec(current.trim());
+export function nextVersion(current, bump) {
+    const text = current.trim();
+    // The repository releases SemVer, including a prerelease suffix such as
+    // `7.0.0-rc.1` (scripts/release-prepare.ts accepts the same shape). Build
+    // metadata (`+build.4`) is not a prerelease: a patch batch still increments.
+    const match = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/u.exec(text);
     if (match === null)
-        fail(`the root version "${current}" is not X.Y.Z`);
+        fail(`the root version "${current}" is not a semver version`);
     const major = Number(match[1]);
     const minor = Number(match[2]);
     const patch = Number(match[3]);
-    return bump === 'minor'
-        ? `${String(major)}.${String(minor + 1)}.0`
-        : `${String(major)}.${String(minor)}.${String(patch + 1)}`;
+    const stable = `${String(major)}.${String(minor)}.${String(patch)}`;
+    const prerelease = match[4] !== undefined;
+    if (bump === 'minor')
+        return `${String(major)}.${String(minor + 1)}.0`;
+    // A prerelease releases its own core version on a patch batch; a stable
+    // version increments the patch.
+    return prerelease ? stable : `${String(major)}.${String(minor)}.${String(patch + 1)}`;
 }
 /** Whether a merged change adds a capability or removes one, from its proposal. */
 function sectionBody(text, heading) {
@@ -1134,7 +1150,7 @@ async function archivedDirectory(input, change, options) {
         const name = match?.[1];
         if (name === undefined)
             continue;
-        if (name === change || name.endsWith(`-${change}`)) {
+        if (archivedChangeName(name) === change) {
             matches.add(`openspec/changes/archive/${name}`);
         }
     }

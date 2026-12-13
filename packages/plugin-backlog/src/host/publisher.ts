@@ -73,12 +73,15 @@ const SESSION_UUID = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]
 const SESSION_KEYED =
   /\b(?:session|ses)[-_.\s]*(?:id|token|key)\b["']?\s*[:=]?\s*["']?[A-Za-z0-9][A-Za-z0-9._-]{5,}/iu
 // A separator-tagged id: `ses-4f1c2f5e`, `session:abcdef12`, `Session: 4f1c2f5e3a22`.
-// The separator is `-`, `_`, `.`, `:`, or `=` with optional spaces around it,
-// and a quoted JSON key (`"session": "4f1c2f5e3a22"`) is covered too.
-const SESSION_SEPARATED = /\b(?:session|ses)["']?\s*[-_.:=]\s*["']?[A-Za-z0-9][A-Za-z0-9_-]{7,}\b/iu
-// A bare space before a hex id: `session 4f1c2f5e3a22` (the pre-split shape).
-// A word is never taken for an id, so the accepted near-misses stay accepted.
-const SESSION_SPACED = /\b(?:session|ses)\s+[0-9a-f]{8,}\b/iu
+// The separator is `-`, `_`, `:`, or `=` with optional spaces around it, or a
+// bare `.` with no space after it, so a sentence boundary (`session. Restarting`)
+// is never read as an id; a quoted JSON key (`"session": "4f1c2f5e3a22"`) is covered.
+const SESSION_SEPARATED =
+  /\b(?:session|ses)["']?(?:\s*[-_:=]\s*|\.)["']?[A-Za-z0-9][A-Za-z0-9_-]{7,}\b/iu
+// A bare or dot-separated space before a hex id: `session 4f1c2f5e3a22` and
+// `ses. 4f1c2f5e3a22` (the pre-split shape). A word is never taken for an id,
+// so a sentence boundary such as `session. Restarting` stays accepted.
+const SESSION_SPACED = /\b(?:session|ses)\.?\s+[0-9a-f]{8,}\b/iu
 
 const QUOTED_SESSION_LINE = /^\s*>\s*(?:user|assistant|system|tool)\s*:/imu
 // A quoted session line in the reviewer's form: `> User said: "..."`.
@@ -235,6 +238,9 @@ export const SANITIZER_RULES: readonly SanitizerRuleSpec[] = [
       // The bare-space shapes the keyed split lost: a space and a tab.
       ['session ', '4f1c2f5e3a22'].join(''),
       ['session\t', '4f1c2f5e3a22'].join(''),
+      // A sentence period followed by a space and a hex id is still an id:
+      // only a word after the period is a sentence boundary.
+      ['ses. ', '4f1c2f5e3a22'].join(''),
     ],
     accepted: [
       'The session ended with no errors.',
@@ -244,6 +250,7 @@ export const SANITIZER_RULES: readonly SanitizerRuleSpec[] = [
       'Session: a short recap.',
       'The session id is documented in the guide.',
       'The session key is stored in the profile.',
+      'Close the session. Restarting the app takes 40 seconds.',
     ],
   },
   {
@@ -601,8 +608,8 @@ interface IssueList {
   readonly complete: boolean
 }
 
-/** Read every labelled issue, growing the `gh` limit so a page boundary cannot hide a match. */
-async function listIssues(input: PublishInput, label: string): Promise<IssueList> {
+/** Read every labelled issue (or every issue when no label is given), growing the `gh` limit. */
+async function listIssues(input: PublishInput, label?: string): Promise<IssueList> {
   let issues: GithubIssue[] = []
   let limit = LIST_PAGE
   for (;;) {
@@ -611,8 +618,7 @@ async function listIssues(input: PublishInput, label: string): Promise<IssueList
       [
         'issue',
         'list',
-        '--label',
-        label,
+        ...(label === undefined ? [] : ['--label', label]),
         '--state',
         'all',
         '--limit',
@@ -751,15 +757,50 @@ function withoutAbsentPending(
   job: string,
   issues: readonly GithubIssue[],
   identity: IdentityRecord,
+  primaryLabel: string,
 ): PublicationRecord {
   if (record.pending === undefined) return record
   const retained = Object.entries(record.pending).filter(
-    ([fingerprint]) => matchingIssues(issues, job, fingerprint, identity).length > 0,
+    ([fingerprint, entry]) =>
+      // A note written under another label proves nothing about this label's
+      // list. A note written before the label field existed cannot name its
+      // label at all, so it is kept until a marker search reconciles it: a
+      // duplicate create is worse than a blocked finding.
+      entry.label === undefined ||
+      entry.label !== primaryLabel ||
+      matchingIssues(issues, job, fingerprint, identity).length > 0,
   )
   if (retained.length === Object.keys(record.pending).length) return record
   return retained.length === 0
     ? { findings: record.findings, runs: record.runs }
     : { findings: record.findings, runs: record.runs, pending: Object.fromEntries(retained) }
+}
+
+/**
+ * Drop the unlabeled unfinished-create notes that a complete marker search
+ * proves absent. A note written before the label field existed cannot be
+ * reconciled against a labelled list, and a create interrupted before its
+ * external write would otherwise block the finding forever.
+ */
+function withoutAbsentMarker(
+  record: PublicationRecord,
+  job: string,
+  issues: readonly GithubIssue[],
+  identity: IdentityRecord,
+  unlabeled: readonly (readonly [string, PendingPublication])[],
+): PublicationRecord {
+  const absent = new Set(
+    unlabeled
+      .filter(([fingerprint]) => matchingIssues(issues, job, fingerprint, identity).length === 0)
+      .map(([fingerprint]) => fingerprint),
+  )
+  if (absent.size === 0) return record
+  const kept = Object.entries(record.pending ?? {}).filter(
+    ([fingerprint]) => !absent.has(fingerprint),
+  )
+  return kept.length === 0
+    ? { findings: record.findings, runs: record.runs }
+    : { findings: record.findings, runs: record.runs, pending: Object.fromEntries(kept) }
 }
 
 /** The record after one confirmed event, with every earlier event kept. */
@@ -809,17 +850,28 @@ async function createDraft(context: PublicationContext): Promise<PublishResult> 
   const { input, jobId, title, fingerprint, marker, labels, cap, runId, occurrence, now, record } =
     context
   const used = record.runs[runId] ?? 0
-  if (used >= cap) return { action: 'capped', fingerprint }
+  // An unfinished create of this very run already occupies a slot: counting it
+  // keeps a later finding of the same run from exceeding the cap while its
+  // predecessor is still being confirmed.
+  const inflight = Object.values(record.pending ?? {}).filter(
+    (entry) => entry.runId === runId,
+  ).length
+  if (used + inflight >= cap) return { action: 'capped', fingerprint }
   const body = `${input.body}\n\n${marker}`
   // The final public content is checked as it will be sent, not just its parts.
   const rejection = sanitizePublicContent(`${title}\n${body}`)
   if (!rejection.ok) throw new PublicationRejectedError(rejection.rule)
   // Persist the unfinished create before the external write: a read-back
-  // failure then reconciles on retry and counts the create exactly once.
+  // failure then reconciles on retry and counts the create exactly once. Every
+  // other unfinished create is kept: one finding's retry must never erase
+  // another finding's recovery note.
   await writePublication(input.root, jobId, {
     findings: record.findings,
     runs: record.runs,
-    pending: { [fingerprint]: { runId, occurrence, startedAt: now } },
+    pending: {
+      ...(record.pending ?? {}),
+      [fingerprint]: { runId, occurrence, startedAt: now, label: labels[0] },
+    },
   })
   const created = await ghResult(
     input.gh,
@@ -837,26 +889,32 @@ async function createDraft(context: PublicationContext): Promise<PublishResult> 
     input.signal,
   )
   if (created.exitCode !== 0) {
-    // The CLI reported no successful create, so no public issue can exist from
-    // this attempt: drop the note and let a retry create normally.
-    await writePublication(input.root, jobId, withoutPending(record, fingerprint))
+    // shortcut: a non-zero exit can follow a real create (a lost response, a
+    // network error); the pending note stays and the next run proves absence
+    // under its label before creating again. Upgrade when the runner reports a
+    // transport failure distinctly. The create failure still throws below, so
+    // this attempt publishes nothing.
     ensureSuccess(created, 'creating the issue')
   }
   const number = issueNumberOf(created.stdout)
   const readBack = await readBackIssue(input, number, { expectState: 'OPEN' })
   assertCreateReadBack(readBack, context.identity, number, title, marker, labels)
-  const next: PublicationRecord = {
-    findings: {
-      ...record.findings,
-      [fingerprint]: {
-        issue: number,
-        lastOccurrence: occurrence,
-        updatedAt: now,
-        occurrences: [occurrence],
+  const next = withoutPending(
+    {
+      findings: {
+        ...record.findings,
+        [fingerprint]: {
+          issue: number,
+          lastOccurrence: occurrence,
+          updatedAt: now,
+          occurrences: [occurrence],
+        },
       },
+      runs: { ...record.runs, [runId]: used + 1 },
+      ...(record.pending === undefined ? {} : { pending: record.pending }),
     },
-    runs: { ...record.runs, [runId]: used + 1 },
-  }
+    fingerprint,
+  )
   await writePublication(input.root, jobId, next)
   return { action: 'created', issue: number, fingerprint }
 }
@@ -1065,8 +1123,31 @@ export async function publishDraft(input: PublishInput): Promise<PublishResult> 
       // proves an outstanding unfinished create absent; only then is a new
       // create safe and the stale note recoverable.
       if (listed.complete) {
-        record = withoutAbsentPending(record, job.id, listed.issues, identity)
+        record = withoutAbsentPending(record, job.id, listed.issues, identity, primaryLabel)
       }
+      // A note written before the label field existed cannot be proven absent
+      // by a labelled list: search every issue by marker before blocking it.
+      const unlabeled = Object.entries(record.pending ?? {}).filter(
+        ([, entry]) => entry.label === undefined,
+      )
+      if (unlabeled.length > 0) {
+        const all = await listIssues(input)
+        if (!all.complete) {
+          throw new Error(
+            `backlog publish: the issue search reached its ${String(LIST_MAX)}-issue bound without proving an old unfinished create absent; nothing was sent`,
+          )
+        }
+        record = withoutAbsentMarker(record, job.id, all.issues, identity, unlabeled)
+      }
+    }
+    const unfinished = record.pending?.[fingerprint]
+    if (canonical === undefined && unfinished !== undefined) {
+      // An unfinished create of this finding survived reconciliation: its
+      // absence is not proven under the label it was written with, so a second
+      // create could duplicate it. Stop with the label as the remedy.
+      throw new Error(
+        `backlog publish: an unfinished create for this finding used the label "${unfinished.label ?? primaryLabel}" and its absence is not proven; search that label and reconcile the note before publishing again, nothing was sent`,
+      )
     }
     const context: PublicationContext = {
       input,
