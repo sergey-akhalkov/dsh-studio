@@ -1,6 +1,6 @@
 {
   "name": "@dsh-studio/plugin-backlog",
-  "version": "7.0.0-rc.1",
+  "version": "7.0.0",
   "description": "Backlog automation: a machine-local job registry, GitHub App identity, one dedicated checkout and lock, an issue publisher, bootstrap/sync tasks, a preflight, a claim, and a read-only owner board",
   "license": "MIT",
   "icon": "./icon.svg",

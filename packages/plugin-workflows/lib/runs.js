@@ -23,6 +23,8 @@ export const RUN_STATUSES = [
     'interrupted',
 ];
 export const STEP_STATES = ['open', 'done', 'blocked', 'failed', 'cancelled'];
+/** The review input modes; preparation records the one it selected. */
+export const REVIEW_MODES = ['snapshot', 'live'];
 /**
  * The producer-owned failure vocabulary. The editor renders the stored value
  * verbatim and never derives a class from a message; executors and gates embed

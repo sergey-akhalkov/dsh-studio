@@ -1,3 +1,4 @@
+import { type ReviewMode } from './runs.js';
 /**
  * Read-only run projection over the process records the setup already writes:
  * work checkpoints, native review records, and portable
@@ -23,6 +24,8 @@ export interface RunStep {
     };
     /** The producer-owned class of a blocked or failed step. */
     readonly failureClass?: string;
+    /** The review input mode the attempt selected, when the run recorded it. */
+    readonly reviewMode?: ReviewMode;
     /** A bounded snapshot-fallback cause carried with the step. */
     readonly fallbackReason?: string;
     /** The transport attempts a review step used, for a retrying review. */
