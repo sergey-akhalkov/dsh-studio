@@ -5307,7 +5307,9 @@ export function apply(ctx, config = {}) {
                 const { fallbackReason: _staleReason, reviewMode: _staleMode, ...rest } = step;
                 return {
                     ...rest,
-                    attempts,
+                    // An absent count is omitted, never written: a signed payload cannot
+                    // carry an explicitly undefined field.
+                    ...(attempts === undefined ? {} : { attempts }),
                     ...(failureClass === undefined ? {} : { failureClass }),
                     ...(reviewMode === undefined ? {} : { reviewMode }),
                     ...(fallbackReason === undefined ? {} : { fallbackReason }),
