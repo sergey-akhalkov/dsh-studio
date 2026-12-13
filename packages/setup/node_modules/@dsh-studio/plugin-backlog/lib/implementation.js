@@ -1133,8 +1133,12 @@ async function changeArtifacts(input, directory, options) {
             .map((line) => line.trim())
             .filter((line) => line.endsWith('/spec.md'))) {
             const shown = await input.git.run('git', ['show', `origin/${TARGET_BRANCH}:${path}`], options);
-            if (shown.exitCode === 0)
-                texts.push(shown.stdout);
+            if (shown.exitCode !== 0) {
+                // A listed delta that cannot be read must not be classified as absent:
+                // a removal hidden here would silently become a patch release.
+                fail(`the delta spec ${path} of ${directory} could not be read from ${TARGET_BRANCH}; the release class cannot be decided`);
+            }
+            texts.push(shown.stdout);
         }
     }
     return texts.length === 0 ? undefined : texts.join('\n');
@@ -1286,6 +1290,17 @@ export async function planRelease(input) {
 export async function openReleasePullRequest(input) {
     if (!/^\d+\.\d+\.\d+$/u.test(input.version)) {
         return { ok: false, reason: `"${input.version}" is not an X.Y.Z version` };
+    }
+    // Publish only a decision that is still current: a merge landing after the
+    // caller's plan can turn open into stop (a removed requirement) or none.
+    const plan = await planRelease(input);
+    if (plan.action !== 'open' || plan.version !== input.version) {
+        return {
+            ok: false,
+            reason: plan.action === 'open'
+                ? `the current release plan is "${plan.action}" ${plan.version ?? ''}; the prepared version is ${input.version}, so nothing was published`
+                : `the current release plan is "${plan.action}"${plan.reason === '' ? '' : ` (${plan.reason})`}; no release pull request was published`,
+        };
     }
     const status = await input.git.run('git', ['status', '--porcelain'], { cwd: input.root });
     if (status.stdout.trim() !== '') {
