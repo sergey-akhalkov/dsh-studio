@@ -1552,4 +1552,16 @@ Next for that unit: land those two together in one lane, because fixing only the
 warm in-process cache unsound, and fixing only the local cache leaves the cross-process snapshot
 unproven. The acceptance test is one process that replaces a signed record with an equal-length signed
 record while the cache is warm, plus a second process that must not re-read the history to prove the
-revision it trusts.
+revision it trusts. That pair landed afterwards as `bb0640d25`.
+
+The active-change scope was corrected in the same session: the plan carries ten changes and 322 tasks
+with 79 ticked, not the six changes and 140 tasks the earlier continuation goal named. Four changes
+were never in that goal — `add-performance-tuning-automation` (0/30),
+`add-dependency-update-automation` (0/24), `add-daily-backlog-release` (0/66) and
+`reduce-review-start-latency` (0/45). The goal now covers every active change and ends with a 7.0.0
+release on a green gate; the owner archives the changes by hand.
+
+The full gate does not converge on a machine that also carries the agent work: `review-host` needs
+735 s and fails two cases, `plugin-worktrees/git.test.ts` needs 815 s, and the parity case reaches
+241 s against a 240 s limit, while each of the three passes alone. The gate therefore runs once on a
+quiet machine before the release instead of in a loop.
