@@ -1537,3 +1537,13 @@ directory moves during a read; the hit costs 339 ms against 1 635 ms for full ve
 `pnpm check` ran for the first time this session: typecheck, lint and build pass, and 891 of 892 test
 files pass, the single failure being the documented load timeout in the parity suite, which passes in
 41 seconds in isolation.
+
+Follow-up on the run cache (same session, after `0b2173ae2`): the responsiveness section 3 review found the
+hardening incomplete. Two P0 remain — the published snapshot can carry a revision computed from a
+different read than the one whose signatures were verified, so a record that moved from running to
+completed between the two reads is served as completed; and the warm in-process cache still returns a
+cached listing without proving the content of the existing files, so an equal-length replacement is
+missed until the process restarts. A P1 accompanies them: confirming the revision now reads the whole
+history on a cache hit (1,553 file reads in a second process), which erodes the win the cache exists
+for. The fixes are recorded with reproductions in the review record for that unit; the direction is one
+set of bytes hashed and verified together, and a revision proof that does not re-read the history.
