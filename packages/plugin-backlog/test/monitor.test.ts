@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -467,15 +468,26 @@ async function harness(
     readonly checks?: unknown
     readonly reviews?: unknown
     readonly comments?: unknown
+    /** The owner's inline code review comments on the pull request. */
+    readonly reviewComments?: unknown
     readonly headRefName?: string
     readonly headRefOid?: string
     /** A head the test can move, for a branch the automation pushed again. */
     readonly headHolder?: { value: string }
+    /** A clock the test can move, for a remark that arrives after an update. */
+    readonly nowHolder?: { value: number }
     readonly author?: string
     readonly headRepositoryOwner?: string
     readonly mergeable?: string
+    /** A mergeable flag the test can move, for a branch a base merge repaired. */
+    readonly mergeableHolder?: { value: string }
     /** Whether the workflows receipt check accepts the current head. */
     readonly receiptVerified?: boolean
+    /** A page-aware read override; the rest of the GitHub reads keep their defaults. */
+    readonly apiHandler?: (
+      method: string,
+      path: string,
+    ) => { readonly status: number; readonly data: unknown } | undefined
   } = {},
 ): Promise<Harness> {
   const root = await tempRoot()
@@ -485,6 +497,8 @@ async function harness(
     monitorLogin: IDENTITY.appLogin,
   })
   const api = new Api((method, path) => {
+    const override = options.apiHandler?.(method, path)
+    if (override !== undefined) return override
     if (method === 'GET' && path.includes('/reviews')) {
       return {
         status: 200,
@@ -501,6 +515,9 @@ async function harness(
     }
     if (method === 'GET' && path.includes('/issues/') && path.includes('/comments')) {
       return { status: 200, data: options.comments ?? [] }
+    }
+    if (method === 'GET' && path.includes('/pulls/') && path.includes('/comments')) {
+      return { status: 200, data: options.reviewComments ?? [] }
     }
     if (method === 'GET' && path.includes('/check-runs')) {
       return { status: 200, data: { check_runs: options.checks ?? greenChecks() } }
@@ -521,7 +538,7 @@ async function harness(
             baseRefName: 'main',
             author: { login: options.author ?? IDENTITY.appLogin },
             headRepositoryOwner: { login: options.headRepositoryOwner ?? 'owner' },
-            mergeable: options.mergeable ?? 'MERGEABLE',
+            mergeable: options.mergeableHolder?.value ?? options.mergeable ?? 'MERGEABLE',
           },
         ]),
       )
@@ -568,7 +585,7 @@ async function harness(
     receipts: () => receipts,
     reviews: () => reviews,
     readConfig: () => config,
-    now: () => NOW,
+    now: () => options.nowHolder?.value ?? NOW,
   })
   return { root, api, gh, git, receipts, reviews, tool }
 }
@@ -576,6 +593,12 @@ async function harness(
 const EXEC = { agent: { session: { header: { cwd: '' } } } } as unknown as Parameters<
   ReturnType<typeof buildMonitorTool>['execute']
 >[1]
+
+/** The `page` query the monitor asked for; every GitHub list is paged. */
+function pageOf(path: string): number {
+  const match = /[?&]page=(\d+)/u.exec(path)
+  return match?.[1] === undefined ? 1 : Number(match[1])
+}
 
 describe('monitor write actions', () => {
   it('presents the head and records the comment id', async () => {
@@ -917,12 +940,352 @@ describe('monitor write actions', () => {
         (call) => call.args[0] === 'fetch' && call.args.some((arg) => arg.startsWith('main:')),
       ),
     ).toBe(true)
-    // The archived branch carries the new head, so the next decision is the
-    // owner's H2 approval instead of another update.
-    expect((await readMonitorRecord(conflictHarness.root, 5))?.archive?.h2).toBe(NEXT)
+    // The archive commit stays the recorded H2; the new head awaiting the
+    // owner's approval is recorded beside it, so a later unarchive still
+    // reverses only the archive commit's own spec sync.
+    const record = (await readMonitorRecord(conflictHarness.root, 5))?.archive
+    expect(record?.h2).toBe('c'.repeat(40))
+    expect(record?.branchHead).toBe(NEXT)
     const push = updatedGit.calls.find((call) => call.args[0] === 'push')
     expect(push?.args[1]).toBe('https://github.com/owner/repo.git')
     expect(push?.args.join(' ')).not.toContain('--force')
+  })
+
+  it('reads every check page and refuses the merge for a failure on page two', async () => {
+    const firstPage = Array.from({ length: 100 }, (_, index) => ({
+      name: `check-${String(index)}`,
+      status: 'completed',
+      conclusion: 'success',
+    }))
+    const { root, gh, tool } = await harness({
+      headRefName: 'automation/change/auth',
+      apiHandler: (method, path) => {
+        if (method !== 'GET' || !path.includes('/check-runs')) return undefined
+        return {
+          status: 200,
+          data: {
+            total_count: 101,
+            check_runs:
+              pageOf(path) === 1
+                ? firstPage
+                : [{ name: 'late', status: 'completed', conclusion: 'failure' }],
+          },
+        }
+      },
+    })
+    await writePresentation(root, 5, { headSha: HEAD, presentedAt: PRESENTED_AT, commentId: 1 })
+    await writeApproval(root, 5, { reviewId: 5, commitSha: HEAD, approvedAt: APPROVED_AT })
+    await writeMonitorRecord(root, 5, { processedReviews: [5] })
+    const merged = (await tool.execute({ action: 'merge', pullRequest: 5 }, EXEC)) as {
+      ok: boolean
+      reason?: string
+    }
+    // The first page holds a hundred successes; the failing check on page two
+    // still blocks the merge and `gh pr merge` never runs.
+    expect(merged.ok).toBe(false)
+    expect(merged.reason).toContain('a pull-request check is red')
+    expect(gh.calls.some((call) => call.args[1] === 'merge')).toBe(false)
+  })
+
+  it('reads every review page and unarchives for the owner CHANGES_REQUESTED on page two', async () => {
+    const others = Array.from({ length: 99 }, (_, index) => ({
+      id: 1000 + index,
+      user: { login: 'someone' },
+      state: 'APPROVED',
+      commit_id: HEAD,
+      submitted_at: APPROVED_AT,
+    }))
+    const reviews = [
+      {
+        id: 5,
+        user: { login: 'owner' },
+        state: 'APPROVED',
+        commit_id: HEAD,
+        submitted_at: APPROVED_AT,
+      },
+      ...others,
+      {
+        id: 101,
+        user: { login: 'owner' },
+        state: 'CHANGES_REQUESTED',
+        commit_id: HEAD,
+        submitted_at: '2026-01-01T02:00:00.000Z',
+        body: 'fix the handler before you merge',
+      },
+    ]
+    const { root, gh, tool } = await harness({
+      apiHandler: (method, path) => {
+        if (method !== 'GET' || !path.includes('/reviews')) return undefined
+        const page = pageOf(path)
+        return { status: 200, data: reviews.slice((page - 1) * 100, page * 100) }
+      },
+    })
+    await writePresentation(root, 5, { headSha: HEAD, presentedAt: PRESENTED_AT, commentId: 1 })
+    await writeApproval(root, 5, { reviewId: 5, commitSha: HEAD, approvedAt: APPROVED_AT })
+    await writeMonitorRecord(root, 5, {
+      processedReviews: [5],
+      archive: {
+        change: 'auth',
+        pullRequest: 5,
+        h1: HEAD,
+        h2: HEAD,
+        archivedAt: '2026-01-01T00:30:00.000Z',
+      },
+    })
+    const scanned = (await tool.execute({ action: 'scan' }, EXEC)) as {
+      decisions: Array<{ action: string }>
+    }
+    // The first page holds the H2 approval; the 101st review is the owner's
+    // changes-requested remark on page two, so the pending merge is cancelled.
+    expect(scanned.decisions[0]?.action).toBe('unarchive')
+    expect(await tool.execute({ action: 'merge', pullRequest: 5 }, EXEC)).toMatchObject({
+      ok: false,
+    })
+    expect(gh.calls.some((call) => call.args[1] === 'merge')).toBe(false)
+  })
+
+  it('cancels the H2 merge for a substantive COMMENTED owner review or an inline comment', async () => {
+    const archive = {
+      change: 'auth',
+      pullRequest: 5,
+      h1: HEAD,
+      h2: HEAD,
+      archivedAt: '2026-01-01T00:30:00.000Z',
+    }
+    const approved = {
+      id: 5,
+      user: { login: 'owner' },
+      state: 'APPROVED',
+      commit_id: HEAD,
+      submitted_at: APPROVED_AT,
+    }
+    const commented = (body: string) => ({
+      id: 6,
+      user: { login: 'owner' },
+      state: 'COMMENTED',
+      commit_id: HEAD,
+      submitted_at: '2026-01-01T02:00:00.000Z',
+      body,
+    })
+    const scenario = async (options: {
+      readonly reviews?: unknown
+      readonly reviewComments?: unknown
+    }) => {
+      const current = await harness(options)
+      await writePresentation(current.root, 5, {
+        headSha: HEAD,
+        presentedAt: PRESENTED_AT,
+        commentId: 1,
+      })
+      await writeApproval(current.root, 5, {
+        reviewId: 5,
+        commitSha: HEAD,
+        approvedAt: APPROVED_AT,
+      })
+      await writeMonitorRecord(current.root, 5, { processedReviews: [5], archive })
+      const scanned = (await current.tool.execute({ action: 'scan' }, EXEC)) as {
+        decisions: Array<{ action: string }>
+      }
+      return { current, scanned }
+    }
+    const remark = await scenario({
+      reviews: [approved, commented('rename the field before the merge')],
+    })
+    expect(remark.scanned.decisions[0]?.action).toBe('unarchive')
+    expect(
+      await remark.current.tool.execute({ action: 'merge', pullRequest: 5 }, EXEC),
+    ).toMatchObject({ ok: false })
+    expect(remark.current.gh.calls.some((call) => call.args[1] === 'merge')).toBe(false)
+
+    // A bare COMMENTED review carries its substance in the inline comments, so
+    // the owner's code review comment is the remark that cancels the merge.
+    const inline = await scenario({
+      reviews: [approved, commented('')],
+      reviewComments: [
+        {
+          id: 9,
+          user: { login: 'owner' },
+          created_at: '2026-01-01T02:00:00.000Z',
+          body: 'this must not merge yet',
+        },
+      ],
+    })
+    expect(inline.scanned.decisions[0]?.action).toBe('unarchive')
+    expect(
+      await inline.current.tool.execute({ action: 'merge', pullRequest: 5 }, EXEC),
+    ).toMatchObject({ ok: false })
+    expect(inline.current.gh.calls.some((call) => call.args[1] === 'merge')).toBe(false)
+
+    // An empty COMMENTED review with no inline comment is not a remark.
+    const bare = await scenario({ reviews: [approved, commented('   ')] })
+    expect(bare.scanned.decisions[0]?.action).toBe('merge')
+  })
+
+  it('keeps the archive commit immutable through a base merge and unarchives only its spec sync', async () => {
+    const H1 = HEAD
+    const H2 = NEXT
+    const H3 = 'c'.repeat(40)
+    const H4 = 'd'.repeat(40)
+    // An in-memory git model: H2 is the archive commit's spec sync, and H3 is a
+    // base merge that brings an independent `other` spec change from main.
+    const patches = new Map([
+      [
+        `${H1} ${H2}`,
+        'diff --git a/openspec/specs/auth/spec.md b/openspec/specs/auth/spec.md\n--- a/openspec/specs/auth/spec.md\n+++ b/openspec/specs/auth/spec.md\n@@ -1 +1 @@\n-auth before\n+auth archived\n',
+      ],
+      [
+        `${H1} ${H3}`,
+        'diff --git a/openspec/specs/auth/spec.md b/openspec/specs/auth/spec.md\n--- a/openspec/specs/auth/spec.md\n+++ b/openspec/specs/auth/spec.md\n@@ -1 +1 @@\n-auth before\n+auth archived\ndiff --git a/openspec/specs/other/spec.md b/openspec/specs/other/spec.md\n--- a/openspec/specs/other/spec.md\n+++ b/openspec/specs/other/spec.md\n@@ -1 +1 @@\n-other from main\n+other from the base merge\n',
+      ],
+    ])
+    const applied: string[] = []
+    let head = H2
+    const git = new Stub((command, args) => {
+      if (command !== 'git') return ok()
+      if (args[0] === 'rev-parse' && args[1] === '--abbrev-ref') return ok('automation/impl/auth\n')
+      if (args[0] === 'rev-parse') return ok(`${head}\n`)
+      if (args[0] === 'remote' && args[1] === 'get-url') {
+        return ok('https://github.com/owner/repo.git\n')
+      }
+      if (args[0] === 'diff') {
+        const patch = patches.get(`${args[1]} ${args[2]}`)
+        return patch === undefined
+          ? { exitCode: 1, stdout: '', stderr: 'unexpected diff range' }
+          : ok(patch)
+      }
+      if (args[0] === 'apply') {
+        applied.push(readFileSync(args[args.length - 1] ?? '', 'utf8'))
+        return ok()
+      }
+      if (args[0] === 'merge') {
+        head = H3
+        return ok()
+      }
+      if (args[0] === 'commit') {
+        head = H4
+        return ok()
+      }
+      return ok()
+    })
+    const headHolder = { value: H2 }
+    const nowHolder = { value: NOW }
+    const mergeableHolder = { value: 'CONFLICTING' }
+    const reviews: unknown[] = [
+      {
+        id: 5,
+        user: { login: 'owner' },
+        state: 'APPROVED',
+        commit_id: H2,
+        submitted_at: '2026-01-01T00:20:00.000Z',
+      },
+    ]
+    const current = await harness({
+      headHolder,
+      nowHolder,
+      reviews,
+      mergeableHolder,
+    })
+    await writePresentation(current.root, 5, {
+      headSha: H2,
+      presentedAt: '2026-01-01T00:15:00.000Z',
+      commentId: 1,
+    })
+    await writeMonitorRecord(current.root, 5, {
+      archive: {
+        change: 'auth',
+        pullRequest: 5,
+        h1: H1,
+        h2: H2,
+        archivedAt: '2026-01-01T00:30:00.000Z',
+      },
+    })
+    const { acquireCheckoutLock } = await import('../src/host/state.ts')
+    const lockGit = new Stub((command, args) =>
+      command === 'git' && args[0] === 'rev-parse' ? ok('automation/impl/auth\n') : ok(),
+    )
+    await acquireCheckoutLock({
+      root: current.root,
+      job: 'monitor',
+      runId: 'run-1',
+      git: lockGit,
+      ttlMs: 24 * 60 * 60 * 1000,
+      waitMs: 0,
+      now: () => NOW,
+    })
+    const tool = buildMonitorTool({
+      resolveRoot: () => current.root,
+      gh: current.gh,
+      git,
+      token: () => Promise.resolve('app-token'),
+      api: current.api,
+      receipts: () => current.receipts,
+      reviews: () => current.reviews,
+      readConfig: () => ({
+        ...parseBacklogConfig(undefined, current.root),
+        repository: 'owner/repo',
+      }),
+      now: () => nowHolder.value,
+    })
+    // The base merge resolves the conflict and pushes H3.
+    const updated = (await tool.execute(
+      { action: 'update', pullRequest: 5, runId: 'run-1' },
+      EXEC,
+    )) as { ok: boolean; head: string }
+    expect(updated).toMatchObject({ ok: true, head: H3 })
+    const archived = (await readMonitorRecord(current.root, 5))?.archive
+    expect(archived?.h2).toBe(H2)
+    expect(archived?.branchHead).toBe(H3)
+
+    // The owner approves H3: the archived head is a merge permission only, so
+    // no receipt is signed again.
+    headHolder.value = H3
+    mergeableHolder.value = 'MERGEABLE'
+    nowHolder.value = Date.parse('2026-01-01T13:00:00.000Z')
+    await writePresentation(current.root, 5, {
+      headSha: H3,
+      presentedAt: '2026-01-01T12:10:00.000Z',
+      commentId: 2,
+    })
+    reviews.push({
+      id: 6,
+      user: { login: 'owner' },
+      state: 'APPROVED',
+      commit_id: H3,
+      submitted_at: '2026-01-01T12:20:00.000Z',
+    })
+    const approvedH3 = (await tool.execute({ action: 'approve', pullRequest: 5 }, EXEC)) as {
+      ok: boolean
+    }
+    expect(approvedH3).toMatchObject({ ok: true })
+    expect(current.receipts.issued).toHaveLength(0)
+
+    // A later remark cancels the merge and restores the change; the reverse
+    // patch names only the archive commit's own `auth` spec change.
+    reviews.push({
+      id: 7,
+      user: { login: 'owner' },
+      state: 'CHANGES_REQUESTED',
+      commit_id: H3,
+      submitted_at: '2026-01-01T12:45:00.000Z',
+      body: 'one more fix before the merge',
+    })
+    await mkdir(join(current.root, 'openspec', 'changes', 'archive', '2026-01-01-auth'), {
+      recursive: true,
+    })
+    await writeFile(
+      join(current.root, 'openspec', 'changes', 'archive', '2026-01-01-auth', 'proposal.md'),
+      'Fixes #7\n',
+      'utf8',
+    )
+    const restored = (await tool.execute(
+      { action: 'unarchive', pullRequest: 5, runId: 'run-1' },
+      EXEC,
+    )) as { ok: boolean; head?: string }
+    expect(restored).toMatchObject({ ok: true, head: H4 })
+    expect(applied).toHaveLength(1)
+    expect(applied[0]).toContain('openspec/specs/auth/spec.md')
+    expect(applied[0]).not.toContain('openspec/specs/other/spec.md')
+    expect((await readMonitorRecord(current.root, 5))?.archive).toBeUndefined()
   })
 
   it('escalates once and posts no second comment', async () => {

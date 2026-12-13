@@ -21,10 +21,14 @@ A concurrent merge changed 37 reviewed files during one live-fallback review and
 The following existing paths constrain the design.
 
 - `packages/plugin-workflows/src/host/tools.ts:459-464` reads the run store before testing whether the definition is exempt from the generic run limit.
+- `packages/plugin-workflows/src/host/index.ts:8443-8458` performs another authenticated run-store listing inside `startRunForUnlocked` solely for the generic limit check. A fresh explicit review start reaches this operation under workspace admission near lines 12963-12972.
 - `packages/plugin-workflows/src/host/index.ts:5938` defines workspace admission. Its callers include the tool, trigger, intent, adoption, pre-execute, and close paths. The explicit tool start refreshes selection and resolves live coverage under admission near line 12845.
 - `packages/plugin-workflows/src/host/review-snapshot.ts` builds the temporary index, snapshot commit, detached checkout, thread context, frozen artifacts, and digest. Several operations share a failure handler.
 - `packages/plugin-workflows/src/host/index.ts:7978-7981` and `8072-8075` capture snapshot failures for whole and task scope. An exception currently becomes `the snapshot could not be built`.
 - `packages/plugin-workflows/src/host/runs.ts:76` already carries `fallbackReason`. `settleStep` at lines 798-824 updates `step.at` whenever the state changes.
+- `packages/plugin-workflows/src/host/review.ts:2987-3005` and `3040` can return an already resolved `started` promise without confirmed provider activation. `review-scheduler.ts:1327-1334` uses that promise to finish the startup wait.
+- `packages/plugin-workflows/src/host/tools.ts:485-488` reads a run for `status` through a Host operation that currently calls `recoverIfNeeded` in `index.ts:12722-12724`. A failed recovery write leaves recovery eligible for another attempt.
+- `packages/plugin-workflows/src/host/api.ts:363` obtains session runs through `projection.ts`. The current engine-run projection and the durable history metadata reader in `review-status.ts:1185-1238` parse run JSON without verifying its HMAC.
 - `packages/plugin-workflows/assets/definitions/task-review.json` declares the `review` executor followed by the `main` step `complete-review`, whose evidence source is `task-review-coverage`.
 - `packages/plugin-workflows/src/host/review.ts` publishes portable approvals before the local task verdict. `review-scheduler.ts` coordinates publication, cancellation, rollback, and attempt settlement.
 - `packages/plugin-workflows/src/host/evidence.ts` and `parity.ts` implement completion evidence and portable coverage. Completion coverage is deferred while unchecked tasks remain.
@@ -75,7 +79,16 @@ For a task review awaiting deterministic coverage, `settledAt` represents comple
 
 Capture the request timestamp at the originating entry point and carry it into the winning run. The tool already passes a request time into its Host start operation, which currently receives it as `_at`. Bind automatic and resumed starts to their actual request boundaries too. A caller joining a live run must preserve the winner's timestamps.
 
-Use the existing provider-start confirmation in `review-scheduler.ts` and `review.ts` for `activationAt`. Entering the scheduler, constructing a request, or beginning an asynchronous provider call does not prove activation.
+Separate the scheduler's technical startup wait from evidence of actual provider activation. Preserve the existing `started` promise for startup deadlines, failure classification, and retry behavior. Its resolution alone cannot populate `activationAt`.
+
+Carry an optional, attempt-specific activation confirmation from the runner through `review.ts` and `review-scheduler.ts`. Capture the timestamp at the confirmed provider activation boundary and persist it only for the corresponding attempt.
+
+- In `subagent-adapter.ts`, use the successful publication of the native provider activation as the source of confirmation. A continuation must supply actual confirmation for its own attempt before it can contribute an activation timestamp.
+- In the Host runner wrapper in `index.ts`, preserve the distinction between an actual runner confirmation and the resolved fallback used when no current runner or `awaitStart` implementation exists.
+- In `beginReviewAttempt` in `review.ts`, preparation failure, cancellation before dispatch, and a runner without `awaitStart` must leave activation unavailable even when the technical startup wait resolves successfully.
+- In `review-scheduler.ts`, retain the existing retry, timeout, cancellation, and teardown decisions. Consume the separate confirmed activation fact only for the attempt that owns it. A rejected or superseded attempt cannot supply activation evidence to its successor.
+
+Entering the scheduler, constructing a request, beginning an asynchronous provider call, or receiving a completed verdict cannot establish an otherwise unobserved activation.
 
 Persist phase facts with the existing authenticated run updates and lifecycle guards in `index.ts`. Merge by run, review step, and attempt identity so a stale write cannot remove a newer fact or attach one attempt's activation to another attempt's verdict. Carry forward cycle-level request and admission facts across retries. A replacement attempt must use its own preparation and activation facts. Repeated settlement and recovery must preserve established event times.
 
@@ -86,6 +99,7 @@ Use fixed optional fields, finite timestamp values, and allowlisted literals. Ex
 - Deriving every duration from `step.at` and run creation would mix repeated state updates, recovery, and waiting.
 - A separate telemetry store would duplicate persistence, retention, privacy, and recovery responsibilities.
 - Treating provider dispatch as confirmed activation would make failed starts look like reviewer execution.
+- Stamping every successful resolution of `started` would fabricate activation after preparation failure, pre-dispatch cancellation, and execution by a runner without activation reporting.
 
 ### D2. Derive durations at the read boundary
 
@@ -106,7 +120,32 @@ Calculate only intervals whose endpoints are present, valid, and ordered. A miss
 
 Preserve the current `workflows status` prefix, next step, liveness, attempts, and failure class. Append bounded diagnostic values. Preserve the existing review feed's `live`, `due`, and `settled` arrays, session scoping, history bound, and row identity.
 
-A live or retained entry may read the authenticated run's matching step when available. Resolve by the run and review unit so two review steps of one run cannot exchange measurements. If the run has been pruned or cannot be authenticated, retain the existing safe record projection and report the unavailable measurements as unknown.
+**Observational status reads**
+
+Provide a read-only authenticated run lookup for the `status` action in `tools.ts` and its Host wiring in `index.ts`. Use `readAuthenticatedRun` with the Host's existing authentication authority and resolved workspace. The lookup must return the last authenticated durable state without calling `recoverIfNeeded`, `recoverRuns`, or any advancement or persistence operation.
+
+Keep recovery available to the existing lifecycle and state-changing operations. Preserve their current authentication and ownership checks. A failed startup recovery write must remain eligible for retry by the next appropriate engine event after a status read.
+
+Ensure that the Host's pre-execute and tool-result handling for an identified `workflows` `status` request cannot initiate a recovery retry, interrupted-review adoption, or coverage advancement on behalf of that read. Preserve ordinary observation and journaling, the existing authorization guards, and independent recovery triggered by other eligible events.
+
+Exercise this boundary through the registered Host tool with a failed recovery write and current coverage. Verify that the status response reflects the still-pending signed run, the durable bytes and pending step remain unchanged, and the next eligible recovery event can still reconcile it.
+
+**Authenticated API projections**
+
+Pass a Host-owned, read-only authenticated run lookup through `WorkflowApiServices` and the route registration in `index.ts`. Bind it to the Host's authentication authority and the workspace resolved from the requesting live session. Keep the key and authentication object inside the Host.
+
+Use that lookup throughout the two existing projection paths.
+
+1. For `GET /api/workflows/runs`, pass the lookup from `api.ts` through `sessionRuns`, `workspaceRuns`, and `engineRuns` in `projection.ts`. Obtain the review-cycle diagnostics from the authenticated run matching the requested run and step.
+2. For `GET /api/workflows/reviews/live`, carry the same authenticated lookup through the review-feed service into the live and retained projections in `review-status.ts`. Use the verified run for review-cycle metadata associated with durable review records in `settledFromRecords`. Apply the same rule to the in-memory settlement tail and the merged feed.
+
+Resolve diagnostics by workspace, run, review unit, and executing step. Preserve session attribution and the existing distinction between the workspace and bounded session-list request forms. Two review steps of one run cannot exchange measurements.
+
+The existing JSON readers in `projection.ts` and `review-status.ts` do not establish authorization to project the new fields. Use the authenticated reader's returned object for diagnostic values. Never combine a successful signature check with measurements from a separate unverified JSON read.
+
+When authentication is unavailable, the file has been modified after signing, the run is missing or pruned, or the identity does not match, omit the unverified diagnostic fields and report unavailable intervals as unknown. Preserve independently valid review history and existing safe legacy projections. Existing free-form fallback text must not bypass authentication or the fixed category vocabulary.
+
+Keep the bounded durable history cache for the existing review records. Resolve the diagnostic enrichment against authenticated current run state at the read boundary, including on a warm history-cache hit. A cached or in-flight history read must not introduce measurements from a modified run file.
 
 Use the existing refresh path. Reading these values must never initiate advancement, refresh approval evidence as a side effect, or start a reviewer.
 
@@ -115,12 +154,24 @@ Use the existing refresh path. Reading these values must never initiate advancem
 - Persisting derived durations would introduce a second representation that could disagree with the timestamps.
 - Showing only total elapsed time would conceal the distinction between startup, execution, and completion.
 - A new dashboard or polling loop would add operating cost and duplicate the existing Workflows surface.
+- Reusing the recovery-capable run lookup for `status` would let a read retry a failed recovery write and settle a pending step.
+- Extending the existing raw JSON projections directly would allow modified run files to supply invented timings or fallback categories.
+- Passing the Host key into projection or client data would expand the trust boundary unnecessarily.
 
-### D3. Remove the redundant limit read and shorten measured admission work
+### D3. Remove the redundant limit reads and shorten measured admission work
 
 In `tools.ts`, perform `host.listRuns()` and the generic live-slot count only inside the non-review branch. Preserve permission checks, confirmation for high-risk definitions, selector validation, the single-start response shape, and the existing `all: true` branch.
 
-This removes the read performed solely for a limit that review definitions do not use. Authenticated reads required for recovery, live coverage, resume selection, and deduplication remain necessary.
+Apply the same exemption inside `startRunForUnlocked` in `index.ts:8443-8458`. Evaluate `isReviewDefinition(definition)` before calling `listAuthenticatedRuns()` for `atRunLimit()`. A review definition skips that listing and generic capacity calculation. A non-review definition keeps the authoritative Host limit check, including the existing reserved-start accounting.
+
+Both checks matter. The explicit fresh review start reaches `startRunForUnlocked` through the creation callback near `index.ts:12963-12972` while workspace admission is held. Removing only the tool-level listing would leave a redundant whole-store read in the serialized operation.
+
+Authenticated reads required for recovery, live coverage, resume selection, and deduplication remain necessary. The optimization must preserve those reads and their validation.
+
+Cover both boundaries with separate regression assertions.
+
+- At the tool boundary, observe `host.listRuns()` for review and non-review requests.
+- At the registered Host boundary, exercise a fresh explicit review start through the real admission and creation path. Use test-only observation of the authenticated listings to distinguish the generic capacity reads from the reads required by live coverage, recovery, and resume selection. Verify zero listings attributable to the generic limit in both the tool preflight and the internal creation operation. Verify that required coverage reads still occur and that the non-review Host limit remains enforced.
 
 Measure the real request-to-admission interval through the Host path in `index.ts`. Inspect the shared admission callers at lines 3664, 4872, 6966, 8531, 9589, 9604, 11287, and 12845. Use the existing preparation and revision-check pattern from pre-execute admission where the measurements identify a reusable expensive read.
 
@@ -142,6 +193,7 @@ Two concurrent starts for the same unit must return the winning live run id and 
 
 - Removing the workspace lock would permit duplicate reviewers and stale coverage decisions.
 - Moving every read outside the lock would allow a concurrent write to invalidate the selection before reservation.
+- Removing only the tool preflight would leave the generic limit listing inside the actual Host reservation.
 - Increasing the reviewer timeout, changing the model, or adding another pool would leave the measured pre-run delay untouched.
 - Enabling automatic review starts would change the shipped behavior on every machine.
 
@@ -168,7 +220,23 @@ A later cleanup failure must not overwrite the original category. A cancellation
 
 Replace the free-form fallback propagation in both preparation branches of `index.ts`. Store the selected mode and category on the executing review step before provider activation, and preserve them through later run writes. Render human-readable explanations from fixed category mappings. For `scratch-ignore`, retain actionable guidance to make `.dsh/` Git-ignored without recording a machine path or raw Git output.
 
-Measure natural failures using the categories, reproduce the most frequent failing stage on a representative isolated workspace, and correct its cause in the shared builder. Record the observed distribution and compare an equivalent replay before and after the correction. The historical 58% fallback rate alone does not establish which stage failed.
+**Distinguish required protective fallback from builder defects**
+
+Measure natural failures using the categories and record the representative isolated workload, total starts, successful snapshots, and counts per category. Establish the cause of each reproduced failure before selecting a correction. The historical 58% fallback rate alone does not establish which stage failed or whether a builder defect exists.
+
+Classify the observed causes for the measurement report.
+
+- **Required protective fallback.** The current repository or change state prevents a safe snapshot under the accepted input contract. Unresolved real-index conflicts require guarded live review under `Task review snapshot` in `openspec/specs/workflows/spec.md`. An unusable repository root, an unsafe change path, unavailable ignored scratch space, or an unprovable checkout ownership or thread baseline must retain its existing protective behavior while the condition persists.
+- **Confirmed builder defect.** A repeatable fixture satisfies the snapshot safety and input requirements, yet the shared builder fails because of an implementation defect. A category identifies the failing stage. It does not by itself establish the cause.
+- **Unconfirmed failure.** The observed failure cannot be reproduced or the available evidence cannot establish a builder defect. Record its frequency, observed category, and reproduction conditions without weakening any guard.
+
+Keep these distinctions in the measurement report and test fixtures. The persisted `fallbackReason` remains one of the ten fixed literals.
+
+If the workload identifies one or more reproducible builder defects, select the most frequent confirmed defect, capture its failing regression fixture, and correct it in the shared builder. Repeat an equivalent workload and verify that the safe fixture now receives a frozen snapshot and the defect-specific fallback count decreases.
+
+If the most frequent category contains required protective refusals, retain those refusals and select the most frequent confirmed defect from the remaining evidence. If no reproducible builder defect exists, record the measured distribution and that result. Complete the classification and protective-fallback regressions without a speculative builder correction or an unsupported reduction claim.
+
+A fixture with unresolved index entries must continue to produce `live` and `unmerged-index` under the mutation guard, regardless of how frequently that condition occurs.
 
 Preserve existing frozen-input membership, digest binding, snapshot leases, cleanup ordering, thread isolation, and real-index protection. A live review continues to use the existing mutation guard, including change-and-restore detection. `reviewed-inputs-changed` remains a permanent failure with no published `PASS` or new portable approval.
 
@@ -178,6 +246,7 @@ Preserve existing frozen-input membership, digest binding, snapshot leases, clea
 - Storing raw errors would expose unbounded content and machine-specific details.
 - Forcing live review or relaxing the mutation guard would increase the risk of accepting work the reviewer never saw.
 - Guessing the dominant Git failure before collecting stage evidence could change a healthy path while leaving the actual problem intact.
+- Requiring the most frequent category to become a successful snapshot could contradict mandatory safety refusals, including the unmerged-index rule.
 
 ### D5. Advance deterministic completion after verified publication
 
@@ -234,6 +303,8 @@ A record naming the run as publisher prevents verdict-less resume even if the ru
 
 Keep existing selection, session ownership, explicit retry, store identity, and autostart rules. The recovery path writes no synthetic review record and cannot satisfy an intake's human approval.
 
+Recovery retries remain attached to eligible engine events. The observational status and diagnostic projection paths described in D2 must neither initiate nor consume a pending recovery retry.
+
 **Alternatives considered**
 
 - Restarting every interrupted run would repeat paid reviewer work after a successful publication.
@@ -248,9 +319,9 @@ Use an isolated `DSH_HOME`, temporary Git workspace, and fake change for accepta
 
 Measure the following cases.
 
-1. A single exempt review start and a non-review start against equivalent run histories.
+1. A single exempt review start and a non-review start against equivalent run histories, distinguishing generic limit listings at both start boundaries from required authenticated coverage reads.
 2. Competing starts for the same unit and independent starts for different units.
-3. Successful snapshots and representative natural fallback failures.
+3. Successful snapshots and representative natural fallback failures, reporting required protective refusals separately from confirmed builder defects and unconfirmed failures.
 4. Publication of the final required portable approval, including an approval supplied by another lane or session.
 5. Host recovery with current, incomplete, stale, and absent evidence.
 
@@ -258,7 +329,9 @@ For completion latency, collect at least 20 eligible successful coverage transit
 
 Use the nearest-rank P95 of the ordered samples. The acceptance limit is P95 ≤ 5,000 ms. A missing settlement is an acceptance failure. Exclude deliberately invalid evidence and cancelled runs from the successful latency distribution and verify their refusal behavior separately.
 
-Use the existing Workflows surface to confirm that its diagnostic values agree with the authenticated run and `workflows status`. No new monitoring infrastructure is required.
+Use the existing Workflows surface to confirm that its diagnostic values agree with the authenticated run and `workflows status`. Exercise the registered run-detail and review-history routes with a valid signed fixture and the same file modified after signing. Verify that the modified file supplies no diagnostic values, including after warming the history cache.
+
+No new monitoring infrastructure is required.
 
 **Alternatives considered**
 
@@ -269,9 +342,14 @@ Use the existing Workflows surface to confirm that its diagnostic values agree w
 ## Risks / Trade-offs
 
 - **A stale prepared read admits duplicate work** → Retain authoritative selection, coverage, revision validation, and atomic reservation inside workspace admission. Exercise concurrent starts with a controlled interleaving.
+- **A redundant limit read survives inside admission** → Observe the authenticated store listings on the real fresh-run creation path as well as the tool preflight.
 - **Diagnostic writes overwrite lifecycle evidence** → Merge facts at the executing review step through authenticated persistence and reject stale run generations.
+- **A resolved startup wait creates a false activation** → Require attempt-specific provider confirmation and test preparation failure, pre-dispatch cancellation, and runners without activation reporting.
 - **Missing provider events appear as instantaneous execution** → Require both measured endpoints and render unknown when either is unavailable.
+- **A status read retries recovery** → Use a dedicated authenticated read path and verify unchanged durable state after a failed recovery write.
+- **Modified run JSON supplies false measurements** → Pass the Host-authenticated lookup through both API projection paths and test signed, modified, and cached responses.
 - **Snapshot diagnostics leak repository details** → Store only the fixed category and render fixed explanatory text.
+- **A frequent protective refusal is mistaken for a defect** → Classify reproduced causes independently of frequency and retain mandatory guarded fallback fixtures.
 - **A snapshot fix changes reviewed inputs** → Compare frozen membership, digests, real-index state, thread isolation, and mutation-guard behavior against existing fixtures.
 - **An approval watcher observes partial publication** → Recheck authoritative evidence after the publication transaction and preserve rollback and fencing.
 - **Automatic advancement races a model write or Stop** → Re-read under the existing run lock and preserve lifecycle, cancellation, and revision checks through persistence.
@@ -281,16 +359,16 @@ Use the existing Workflows surface to confirm that its diagnostic values agree w
 
 ## Risk posture
 
-- **Deployment model**: one DSH Host process per workspace; the change ships through the ordinary setup release and applies to a profile on restart. The engine runs locally, and the change adds no service, network endpoint, account, or daemon.
-- **Threat model**: model-mediated writes to runs, approvals, receipts, and definitions are untrusted; the host key signs the engine's own writes, and a forged or modified run is refused after reload. A same-user shell remains outside the boundary. The completion path reads portable approvals and must never accept a record the approval boundary would reject.
-- **Data loss here**: a lost or overwritten run, local record, portable approval, receipt, or checkpoint; a verdict discarded or attributed to another review unit; a completion or archive released without its required approvals.
-- **Security exposure here**: writing a `PASS` the independent reviewer did not produce; settling an approval from stale or mismatched evidence; advancing a step after a user Stop; leaking prompt content, finding text, machine paths, or secrets into diagnostics or the read-only surface.
-- **P1 defect budget**: the change intends to fix the measured review-cycle latency (P50 51.8 minutes end to end, 58% snapshot fallback) without changing the verdict, approval, or gate contracts. P1 findings about diagnostic completeness belong to this change; round-policy and reviewer-model changes stay out.
+- **Deployment model** — One DSH Host process per workspace. The change ships through the ordinary setup release and applies to a profile on restart. The engine runs locally, and the change adds no service, network endpoint, account, or daemon.
+- **Threat model** — Model-mediated writes to runs, approvals, receipts, and definitions are untrusted. The host key signs the engine's own writes, and a forged or modified run is refused after reload. A same-user shell remains outside the boundary. The completion path reads portable approvals and must never accept a record the approval boundary would reject.
+- **Data loss here** — A lost or overwritten run, local record, portable approval, receipt, or checkpoint. A verdict discarded or attributed to another review unit. A completion or archive released without its required approvals.
+- **Security exposure here** — Writing a `PASS` the independent reviewer did not produce, settling an approval from stale or mismatched evidence, advancing a step after a user Stop, or leaking prompt content, finding text, machine paths, or secrets into diagnostics or the read-only surface.
+- **P1 defect budget** — The change intends to fix the measured review-cycle latency (P50 51.8 minutes end to end, 58% snapshot fallback) without changing the verdict, approval, or gate contracts. P1 findings about diagnostic completeness belong to this change. Round-policy and reviewer-model changes stay out.
 
 ## Migration Plan
 
 1. Introduce the optional review-step contract and its backward-compatible readers. Existing authenticated runs remain readable without backfilling timestamps.
-2. Add measurement and fallback classification before making the measured admission and snapshot corrections.
+2. Add measurement and fallback classification before making the measured admission and any evidence-supported snapshot corrections.
 3. Integrate deterministic coverage advancement and restart reconciliation using the existing evidence contracts.
 4. Run each lane's focused tests and update its documentation. Keep generated output untouched by hand.
 5. After live reviews settle, regenerate the affected output through `pnpm build` and `pnpm gen` as required, commit it, and pin the integration revision.

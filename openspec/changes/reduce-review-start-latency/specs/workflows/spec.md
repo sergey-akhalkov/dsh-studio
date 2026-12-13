@@ -4,7 +4,7 @@
 
 ### Requirement: Review cycle timestamps
 
-Each review step SHALL retain a bounded optional `phases` object containing only the observed timestamps `requestedAt`, `admittedAt`, `snapshotPreparedAt`, `activationAt`, `verdictAt`, `coverageAt`, and `settledAt`. An absent event MUST remain unknown. The timestamps MUST NOT grant approval or change the meaning of existing step fields.
+Each review step SHALL retain a bounded optional `phases` object containing only the observed timestamps `requestedAt`, `admittedAt`, `snapshotPreparedAt`, `activationAt`, `verdictAt`, `coverageAt`, and `settledAt`. Only confirmed provider activation SHALL supply `activationAt`. An absent event MUST remain unknown. The timestamps MUST NOT grant approval or change the meaning of existing step fields.
 
 #### Scenario: Completed task review records its cycle
 
@@ -20,6 +20,16 @@ Each review step SHALL retain a bounded optional `phases` object containing only
 
 - **WHEN** a provider supplies no confirmed activation event
 - **THEN** `activationAt` is absent and no dispatch, admission, or verdict timestamp substitutes for it
+
+#### Scenario: Preparation fails before activation
+
+- **WHEN** preparation fails or the attempt is cancelled before dispatch and the engine finishes waiting for startup
+- **THEN** the attempt has no `activationAt` and the activation-dependent durations remain unknown
+
+#### Scenario: Startup completes without provider confirmation
+
+- **WHEN** the reviewer can return a result but supplies no confirmation of activation for this attempt
+- **THEN** completing the startup wait or receiving a verdict supplies no `activationAt`, even if an earlier attempt confirmed activation
 
 #### Scenario: A retry uses its own activation
 
@@ -43,7 +53,7 @@ Each review step SHALL retain a bounded optional `phases` object containing only
 
 ### Requirement: Review phase durations in status
 
-`workflows status` SHALL report measured review-cycle durations from the recorded phase boundaries for starting, live, and settled reviews. An interval whose endpoints are missing, invalid, or out of order MUST be reported as unknown. The existing run identity, next step, liveness, attempts, and failure information MUST remain available.
+`workflows status` SHALL report measured review-cycle durations from the recorded phase boundaries for starting, live, and settled reviews. An interval whose endpoints are missing, invalid, or out of order MUST be reported as unknown. Status MUST read authenticated state without initiating or retrying recovery. The existing run identity, next step, liveness, attempts, and failure information MUST remain available.
 
 #### Scenario: Completed cycle exposes measured intervals
 
@@ -70,14 +80,26 @@ Each review step SHALL retain a bounded optional `phases` object containing only
 - **WHEN** a caller requests the phase durations of a review
 - **THEN** the read starts no reviewer, advances no step, and changes no approval or gate decision
 
+#### Scenario: Status does not retry failed recovery
+
+- **WHEN** a Host recovery write failed with valid coverage available and a caller requests `workflows status` for the still-pending run
+- **THEN** status reads the last authenticated state without starting or retrying recovery, advancing any step, writing the run, or activating a reviewer
+- **AND** the outstanding retry remains available to the next eligible engine event
+
 ### Requirement: Single review start limit exemption
 
-A single `workflows start` for a definition with the review gate SHALL skip enumeration of the run store for the generic open-run limit. A non-review start SHALL retain the existing limit check. Review admission MUST continue to verify the selected unit, current live coverage, and authorization.
+A single `workflows start` for a definition with the review gate SHALL skip enumeration of the run store for the generic open-run limit both during tool preflight and inside the Host start operation. A non-review start SHALL retain the existing limit check. Review admission MUST continue to verify the selected unit, current live coverage, and authorization.
 
 #### Scenario: Exempt start avoids the generic listing
 
 - **WHEN** a caller starts one permitted review definition
 - **THEN** the start performs no whole-store read solely to count generic open-run slots and proceeds through review admission
+
+#### Scenario: Fresh review creation skips the internal limit listing
+
+- **WHEN** a single review start reaches the Host reservation for a fresh run after authenticated coverage and resume checks
+- **THEN** the Host creates the run without another enumeration for the generic limit, even when every generic slot is occupied
+- **AND** the required authenticated reads for live coverage, deduplication, and recovery remain effective
 
 #### Scenario: Non-review limit remains enforced
 
@@ -263,6 +285,11 @@ Before reviewer activation, the review step SHALL record `reviewMode` as `snapsh
 - **WHEN** a review cannot build its snapshot because the repository or change path cannot be resolved, the change lies outside the repository, or the index has unmerged entries
 - **THEN** the run detail names that cause in a bounded form and still reports the live-worktree review, including after settlement
 - **AND** the corresponding category is `repo-root`, `change-outside-root`, or `unmerged-index`
+
+#### Scenario: Unmerged entries require guarded fallback
+
+- **WHEN** the real Git index contains unresolved conflicts at snapshot preparation
+- **THEN** the review uses guarded live inputs and reports exactly `unmerged-index`, leaves the real index unchanged, and does not manufacture a frozen snapshot
 
 #### Scenario: Snapshot preparation succeeds
 

@@ -4,7 +4,7 @@
 
 ### Requirement: Read-only review cycle projection
 
-The existing Workflows read surface SHALL project each review step's measured phase durations, selected `reviewMode`, and applicable `fallbackReason` from its authenticated run when available. It MUST preserve the review unit's identity and report unavailable measurements as unknown without changing review state.
+The existing Workflows read surface SHALL project each review step's measured phase durations, selected `reviewMode`, and applicable `fallbackReason` from its authenticated run when available. Unverified run data MUST supply no review-cycle diagnostics. The projection MUST preserve the review unit's identity and report unavailable measurements as unknown without changing review state.
 
 #### Scenario: Starting review exposes its input mode
 
@@ -30,6 +30,17 @@ The existing Workflows read surface SHALL project each review step's measured ph
 
 - **WHEN** a retained review record has no accessible authenticated run with phase information
 - **THEN** the existing review history remains readable without fabricated measurements, mode, or fallback category
+
+#### Scenario: Authenticated run supplies detail and history
+
+- **WHEN** the run detail and review history routes read a signed run for the matching workspace, session, and review unit
+- **THEN** both expose the same verified mode, applicable category, and measured durations for that step
+
+#### Scenario: A run modified after signing cannot supply measurements
+
+- **WHEN** a run file's timestamps, mode, or fallback category change after signing and the owner refreshes run detail or review history
+- **THEN** neither response exposes diagnostic values from the modified file, even with a warm history cache
+- **AND** independently valid review history remains readable with unavailable intervals reported as unknown
 
 #### Scenario: Multiple review steps retain separate data
 
