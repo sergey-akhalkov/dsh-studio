@@ -4871,6 +4871,10 @@ describe('cached inventory and focused reads', { timeout: 240_000 }, () => {
     const neighborLane = join(container, 'neighbor-lane')
     const { commonDir } = await resolveRepositoryIdentity(root)
     const host = hostFor({ root }, CONFIG, {
+      // The lane walk is held on purpose while the neighbor is measured. A
+      // frozen clock keeps that hold out of the product's 5 s scan budget; a
+      // real hang still shows up as the test's own timeout.
+      now: () => 1_000,
       readRepository: async (workspace, depth, seen, previousPaths) =>
         readRepository(workspace, {
           readDepth: depth,
