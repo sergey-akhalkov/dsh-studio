@@ -13,7 +13,7 @@ import {
 } from './fixture.ts'
 
 const NOW = new Date('2026-11-28T12:00:00.000Z')
-const TARGET_ROOT = 'D:/automation/checkout'
+const TARGET_ROOT = '/checkout/automation'
 const RUNNERS = { dsh: '0.2.2-rc.2', node: '24.18.0' }
 const GITHUB_RELEASES = 'https://api.github.com/repos/o/r/releases?per_page=100'
 
