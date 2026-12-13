@@ -2,346 +2,948 @@
 
 ## Context
 
-See `proposal.md` for motivation. The current state that shapes the approach:
+The initial implementation of `add-backlog-automation` has completed 41 of its 48 tasks. It already provides
+the job registry, GitHub App authentication, automation checkout, checkout lock, publisher, proposal and
+implementation jobs, monitor, owner board, and the `workflows` receipt integration. The remaining work includes
+documentation and integrated acceptance.
 
-- `openspec/changes/add-autobatch/` designs the downstream implementation of merged changes. It is not
-  implemented; this design folds its requirements into the implementation job of the new registry.
-- `plugin-worktrees` already runs a safe daily sweep: a local-clock schedule (`sweepAt`, default 04:00), a
-  startup catch-up, `staleDays`, `minIdleMinutes`, `autoRemove: managed`, a report, and no force removal.
-- `plugin-session-retro` already runs in a fresh session, builds a bounded evidence digest, and publishes at
-  most three issues with `retro`, `retro:repeat`, and `retro:hot`; its publisher is a repository script, its
-  progress lives in the main checkout's `.dsh/session-retro`, and its skill hardcodes
-  `sergey-akhalkov/dsh-studio`.
-- `plugin-issue-triage` is explicitly interactive, writes drafts only, and never creates a change.
-- `plugin-exploratory-testing` and `plugin-refactoring` are opt-in methods with user gates; they file no issues
-  and end in a change.
-- The intake gate refuses `openspec new change` until an authenticated intake run completes, and the archive
-  gate requires a host-signed adoption receipt plus a current whole-spec `PASS`. The installed gate selects a
-  receipt by change name and checks the current `PASS` separately, so a receipt for one plan can coexist with a
-  `PASS` for another plan of the same name; the gate itself must compare the plan digests.
-- The owner and the automation must have distinct GitHub identities. A GitHub App authors the automation
-  writes while the owner's account submits the standard review; the app cannot approve its own pull request.
-- A Harness schedule task supports one rrule, `target: new`, and captures the creating session's checkout and
-  preset; the setup precedents create no tasks at install.
-- The previous plan revisions received `FINDINGS` from the spec review. This revision adds the GitHub App
-  identity and the owner review approval, the archive-gate digest comparison, the implementation presented
-  head, the shared checkout lock for the implementation, the active-change `Fixes` exclusion, the retro
-  migration and publisher progress, the Create Reference claim, and the corrected acceptance.
+This revision extends that implementation with an issue-driven OpenSpec lifecycle. The owner chooses when to
+explore, propose, and implement an issue through GitHub labels. The existing nightly jobs continue alongside
+that lifecycle. Both entry paths share the same scheduling machine, checkout, review evidence, claims, pull
+requests, monitor, and board.
+
+The following constraints shape the revision.
+
+- A Harness registry job currently starts a fresh session with `target: new`. The runtime also supports
+  `new_once`, which opens a session on the first delivery and reuses it on subsequent deliveries. The Host
+  can queue a prompt into an existing session.
+- The repository is public. The owner accepts storing a `sessionId` in an issue description. Session content,
+  credentials, machine paths, and other private operational state remain private.
+- The nine OpenSpec workflow labels already exist in this repository. The nightly proposal job retains its
+  separate `approved for work` selection label.
+- The existing monitor requires approval of both the implementation head H1 and the archive commit H2. The
+  owner now requires one approval of H1, followed by an archive-only commit on the same pull request and an
+  automatic merge after green checks.
+- [Issue #55](https://github.com/sergey-akhalkov/dsh-studio/issues/55) tracks defects in approval freshness,
+  section review coverage, major release classification, and recognition of the installed app's pull requests.
+  Their fixes and regression coverage belong to this change. The `dsh-studio-backlog` row stays disabled until
+  #55 is closed.
+- `workflows` owns the review verdicts, authenticated adoption receipts, and archive gate. The backlog plugin
+  starts reviews and consumes their evidence.
+- `plugin-session-retro` already supplies the retrospective method and its checked publisher.
+  `plugin-worktrees` already supplies safe worktree cleanup.
+- `add-autobatch` has been retired under `openspec/changes/archive/2026-12-12-add-autobatch/` without syncing
+  its deltas. This change owns its downstream implementation and release responsibilities.
 
 ## Goals / Non-Goals
 
-**Goals:** one configurable job registry; a GitHub App identity for every automation write; the owner's
-standard GitHub review as the approval; one dedicated automation checkout with a shared checkout lock; one
-proposal pull request per change; a host-signed receipt whose digest the archive gate checks; one implementation
-pull request per change with explicit reviews, an archive commit, and a green merge; a batched release pull
-request; one monitor and one board for both pull-request types; deterministic issue publication; read-only
-discovery jobs; a portable retro publisher and a defined retro migration; reuse of the existing worktree
-behavior.
+**Goals**
 
-**Non-Goals:** a second automation package or a second board/monitor; the owner's credentials for automation
-writes; a native approval on the app's own pull request; a OneDev adapter in this change; changing the
-interactive methods' user gates; changing `plugin-worktrees` code; a release workflow change; any review
-verdict written by the automation; more than one scheduling machine per repository.
+- Give the owner direct control over OpenSpec stages through GitHub issue labels, with entry at any stage.
+- Preserve exactly one persistent DSH conversation per participating issue across exploration, proposal,
+  implementation, and pull-request discussion.
+- Process independent issues in parallel, allow related issues to share a change, and remove per-run limits
+  on the number of changes.
+- Keep the existing nightly proposal, discovery, retrospective, and implementation jobs operational alongside
+  the label-driven flow.
+- Publish one review-ready proposal pull request and one implementation pull request per change when both
+  stages are requested.
+- Require one owner approval of the implementation, then archive and merge the exact authorized result.
+- Make interrupted runs recoverable without duplicate sessions, publications, changes, or pull requests.
+- Resolve the defects in #55 and retain the existing checkout isolation, release, discovery, and retrospective
+  safety properties.
+
+**Non-Goals**
+
+- A webhook receiver, continuously running external service, or additional scheduling machine.
+- A separate plugin, registry, monitor, or board for the label-driven flow.
+- Automation writes using the owner's GitHub credentials or approval by the automation itself.
+- Changes to the interactive discovery methods' user gates, `plugin-worktrees` cleanup behavior, or the
+  release workflow.
+- Automatic merging of release pull requests, automatic selection of a major version, or issue closure before
+  release closeout.
+- A OneDev adapter in this change or review verdicts produced by backlog automation.
 
 ## Decisions
 
-### D1. One Harness task per job, created from one registry
+### D1. Keep one Harness task per enabled registry job
 
-Each enabled job becomes one Harness task with `target: new` and an rrule derived from `.dsh/backlog.json`; the
-monitor is one registry entry of kind `monitor` and gets exactly one task when enabled. A bootstrap command
-creates or updates the tasks, and a sync command applies a cadence edit and removes or disables the task of a
-disabled job. Alternatives: one dispatcher task (rejected: it wakes at the smallest cadence and serializes the
-jobs), a plugin timer (rejected: a timer cannot start an agent turn).
+The machine-local `.dsh/backlog.json` registry remains the source of job configuration. Bootstrap creates one
+Harness task per enabled registry entry, including exactly one monitor task when enabled. Every registry task
+retains `target: new`, its configured recurrence rule, and the automation checkout as its working directory.
 
-### D2. One plugin owns the whole loop
+Sync updates owned tasks in place and removes or disables tasks for disabled or removed jobs. The existing
+registry ownership markers distinguish these tasks from unrelated schedules and from the issue tasks in D2.
 
-`@dsh-studio/plugin-backlog` ships the Host state and board, the issue publisher, the job skills, the
-bootstrap, and the monitor; its row ships disabled. It owns the proposal and implementation pull-request
-protocols. Alternatives: a repository script (rejected: not portable), keeping `add-autobatch` as a second
-automation (rejected: two configurations, boards, and monitors; the owner asked for one universal solution).
+Installation and row activation create no schedules. Bootstrap remains an explicit owner action.
 
-### D3. One dedicated automation checkout, one lock, and the owner's state
+A single dispatcher task would wake at the shortest configured interval and couple otherwise independent
+jobs. A plugin timer cannot initiate the required agent turns. Separate registry tasks preserve the existing
+scheduling behavior and failure isolation.
 
-The proposal, implementation, and monitor sessions run in one clean automation checkout separate from the main
-working checkout; the bootstrap creates or reuses it and creates the tasks from it. Its `.dsh` holds the
-whole-spec `PASS` records, the signed receipts, and the backlog state, so the implementation job reads the same
-records the proposal job wrote. The main checkout stays untouched and is never a linked worktree, so the
-worktree sweep never removes the automation checkout. The first install has no checkout: the bootstrap creates
-it and switches the creating session to it only to create the tasks, then returns. The retro job reads
-completed sessions and owner records from the main checkout and keeps the publisher progress in the main
-checkout's `.dsh/session-retro`; only the backlog state lives in the automation checkout. One checkout lock
-serializes the HEAD and index operations of the proposal, implementation, and monitor sessions; a waiting job
-checks the expected branch after it acquires the lock, and the lane worktrees stay independent. Alternatives: a
-proposal worktree (rejected: the `PASS` and receipt are workspace-local), the main checkout (rejected:
-concurrent sessions and an untouchable working tree), a host re-verification in the target workspace (possible
-but more moving parts).
+### D2. Give each participating issue one persistent `new_once` task
 
-### D4. Jobs are a registry, not hardcoded branches
+The Host maintains a binding between the repository identity, issue number, Harness task id, and DSH session id.
+The binding is unique in both directions. An issue has one conversation, and an issue conversation belongs to
+one issue.
 
-The configuration defines each job by kind (`proposal`, `discovery`, `implementation`, `monitor`), enabled
-flag, cadence, and caps. The scheduler, publisher, monitor, receipt, and board are shared. Adding a job is one
-configuration entry and one skill. The worktree cleanup stays outside the registry because `plugin-worktrees`
-owns its Host timer and safe-removal policy. Alternatives: one skill with a hardcoded `if` per job (rejected:
-each job would touch the shared code), one plugin per job (rejected: the same scheduling, publisher, and
-monitor would be copied).
+On the first accepted request for an issue, the Host reserves the binding and creates a dedicated task with
+`target: new_once` in the automation checkout. The first delivery establishes the session. The Host records the
+resulting session id before accepting further stage deliveries.
 
-### D5. The approval label is the selection gate
+The monitor and nightly jobs deliver subsequent work to that same session. Once the binding exists, the Host
+can queue a prompt through the existing session controller with a stable request id. The issue task provides
+the persistent session identity, while the monitor owns GitHub polling. An idle issue does not need its own
+independent GitHub polling loop.
 
-The triage job selects only open issues carrying `approved for work`; it never sets the label, never drafts an
-unapproved issue, and refuses an issue owned by an open proposal, an active change's `Fixes #<n>` on the target
-branch, or an archived change whose release has not closed it. The existing triage verdict vocabulary still
-closes duplicates and fixed issues with evidence. Alternatives: draft the top three valid issues without a
-label (rejected: the owner asked for an explicit gate), a separate approval command (rejected: the label is the
-owner's existing workflow).
+The Host serializes deliveries within an issue and permits independent issue sessions to run concurrently.
+Every delivery identifies its stage and the GitHub event or revision that prompted it. A retry reconciles the
+existing task, session, and delivery record before creating or delivering anything.
 
-### D6. Change artifacts are written directly on the proposal branch
+A missing, archived, or inconsistent bound session stops automatic delivery for that issue and appears on the
+board with a recovery action. A restart never silently creates a second conversation. Completed issues retain
+their binding and can resume in the same session if reopened.
 
-The job writes `openspec/changes/<name>/` on `automation/change/<name>` in the automation checkout without
-calling `openspec new change`, because that call starts the interactive intake run and waits for an owner
-answer. The proposal pull request carries the plan; the owner's review and approval are the approval, and the
-host receipt makes the change archivable later. The plan passes `openspec validate <name> --strict` and the
-whole-spec review `PASS` before the pull request opens; both records stay in the automation checkout. The
-`proposal.md` carries one `Fixes #<n>` line per resolved issue, and `.openspec.yaml` carries the plan's created
-date so the batch queue can order it. Alternatives: wait for an interactive intake (rejected: not unattended),
-drafts only (rejected by the owner: the pull request must carry a change).
+Registry sessions, tagged lane workers, and review workers remain execution contexts for their respective
+jobs. They do not replace the issue conversation or receive the owner's pull-request discussion as a new
+conversation.
 
-### D7. One proposal pull request per change, plan only
+A fresh session per stage would lose the exploration and review context. A single shared session for all
+issues would mix unrelated decisions and serialize independent work. A dedicated `new_once` task preserves
+both continuity and isolation.
 
-The branch is `automation/change/<name>`, the pull request label is `automation`, and the body names each
-resolved issue with `Refs #<n>`. The app authors the pull request. The pull request carries the proposal,
-design, delta specs, tasks, and `.openspec.yaml`, but no implementation code, no archive, and no version
-change. Alternatives: `Fixes` in the pull-request body (rejected: GitHub would close the issue at merge), a
-batch pull request (rejected: one change per pull request).
+### D3. Store the issue session id as bounded public routing metadata
 
-### D8. GitHub App identity for every automation write
+The Host may maintain a dedicated machine-readable marker containing the issue's `sessionId` in the GitHub
+issue description. It preserves the owner's text and unrelated markers, reads the latest description before
+an update, and verifies the resulting description after publication.
 
-A GitHub App (for example `dsh-agent`) is installed on the repository with contents, issues, and pull-request
-write access plus metadata and checks read. The app authors the issues, pull requests, comments, labels, and
-branches; the owner's user account remains the reviewer and approver. The app's private key stays outside the
-repository in a profile secret and the installation token is minted for each run, so no long-lived app token
-lives in the checkout. The automation never uses the owner's credentials for its writes and cannot approve its
-own pull request. The owner approving the app-authored PR with the standard GitHub review is therefore a
-distinct-account action, which removes the shared-account weakness. Alternatives: the shared owner account
-(rejected: the spec review's P0), a bot user account (equivalent to the app but with broader credentials), a
-host-only confirmation (the owner's fallback if the app is not installed).
+The exception to the public-content sanitizer applies only to this Host-generated marker. Ordinary issue
+drafts, reports, pull-request descriptions, comments, and review replies continue to reject session
+identifiers, session transcripts, credentials, and machine paths.
 
-### D9. The owner approval is the standard review, bound to the presented head
+The local binding remains authoritative. An id read from GitHub is a routing hint that must agree with the
+Host's task ownership, repository, issue, session, and automation checkout. A copied, malformed, conflicting,
+or unverifiable marker cannot redirect a delivery or authorize an action. Conflicts are reported privately
+for recovery.
 
-The monitor records the head SHA it presented, the comment id that presented it, and every review and comment
-the app posts. It accepts only an APPROVED review by the repository owner's account whose commit id equals the
-presented head and whose submission follows the presentation comment; a review from the app or another account
-is ignored, a changes-requested review is a remark, and a new head invalidates the approval. For a proposal the
-monitor verifies the current whole-spec `PASS` computed from the approved review's commit tree and green
-checks, signs the standard adoption receipt for that `PASS` digest (no prior receipt is required), and merges
-with the app's token; the automation exposes a read-only receipt check the implementation job uses. A later
-head, a red check, or an approval before the presentation merges nothing. The implementation job consumes the
-receipt only while its digest equals the current `PASS`; a local working-copy `PASS` for another plan does not
-sign. Alternatives: the `/approve` comment (rejected by the spec review
-as not proving a human), a bot account (a broader credential), the host question (the owner's fallback).
+The Host reconciles the marker with its saved binding after interrupted writes. It does not replace an
+existing valid binding merely because someone edited the issue description.
 
-### D10. One monitor handles both pull-request types
+Keeping the id exclusively in local state would make the issue-to-session relationship harder to recover and
+inspect. Trusting the public description alone would allow an issue edit to redirect the conversation. The
+paired records preserve the owner's requested convenience while keeping routing authority local.
 
-The monitor processes every open automation pull request: a proposal approval follows D9; an implementation
-approval requires the owner's APPROVED review on the implementation head the job presented, then the
-integration review, the archive, and the merge. The PR type comes from the branch prefix
-(`automation/change/` or `automation/impl/`); an unknown prefix is reported, never merged. A conflict is
-resolved by merging the base into the branch with a merge commit and a normal push. A remark after the archive
-commit cancels the pending merge, restores the change, re-runs the affected reviews, and requires a new
-approval. Alternatives: two monitors (rejected: duplicated watermark, remarks, escalation), the implementation
-tick owning approvals (rejected: an approval could wait for the next batch).
+### D4. Keep one plugin responsible for both entry paths
 
-### D11. Issue publication is deterministic and Host-owned
+`@dsh-studio/plugin-backlog` owns the registry, bootstrap, Host state, issue bindings, publisher, job skills,
+stage dispatch, pull-request protocols, monitor, and read-only owner board. Its setup row ships disabled.
 
-The job proposes content; the Host publisher creates or updates app-authored issues with the configured
-labels, a hidden stable marker, and a stable fingerprint. It reads open and closed issues with the label before
-a create, adds one comment on a match, reopens a closed recurrence, keeps a per-job cap, never edits a body,
-never deletes, never sets the approval label, and rejects secrets, machine paths, session quotes, and session
-identifiers. Alternatives: the model calls `gh` directly (rejected: no read-back, marker, sanitizer), the retro
-publisher reused for every job (its rules are retro-specific).
+The plugin reuses the installed OpenSpec methods for exploration, proposal, and application. The backlog
+skills supply the unattended GitHub protocol, scheduling context, and publication boundaries around those
+methods.
 
-### D12. Discovery jobs stay read-only
+`plugin-workflows` owns the review and adoption evidence. `plugin-session-retro` owns the retrospective
+publisher. `plugin-worktrees` owns cleanup.
 
-The exploratory job runs the method's read-only scan and a bounded exploration, records evidence and a P0-P3
-severity, and files issues labeled `exploratory testing` with a `priority:` label. The refactoring job runs the
-read-only audit, ranks candidates, and files issues labeled `refactoring` with evidence, risk, and the proposed
-class. Neither writes code or a change; the methods' user gates stay for the fix phase. Alternatives: the full
-cycle changes at night (rejected: the user gates and the intake gate need the owner), a scan-only report
-(rejected: the owner wants issues).
+A separate label automation package would need to coordinate its own scheduler, claims, board, and GitHub
+writes with the existing nightly package. Extending the current plugin gives both paths the same decisions
+about ownership and recovery.
 
-### D13. Retrospective: bundled publisher, defined migration, existing window
+### D5. Use one dedicated automation checkout and serialize its shared Git operations
 
-The retro job runs the existing `session-retro` skill on the configured cadence. The window stays the existing
-one, from the previous successful cutoff to run time minus 24 hours; the first run covers retained history and
-a retry reuses the pending window. The checked publisher ships with the skill in the `plugin-session-retro`
-bundle and is invoked from the bundle, not from a repository-local `scripts/` file. The job reads evidence and
-owner records from the main checkout and keeps the publisher progress in the main checkout's
-`.dsh/session-retro`, so the existing cutoff, positions, and pending window survive. Before the first daily run
-the owner disables the old weekly task; a completed window and a pending retry both resume without reopening
-the history. The target repository comes from `gh repo view`; an enabled retro job preflights the
-`session-retro` row, skill, and Host tool. Alternatives: keep the repository script (rejected: a foreign
-checkout fails before preflight), a new retro implementation (rejected: the existing publisher is tested), a
-fresh state (rejected: it reopens processed history).
+Bootstrap creates or reuses a clean, independent automation clone, defaulting to a sibling of the main
+checkout. It copies the machine-local registry into that clone and creates the scheduled tasks with the
+automation checkout as their working directory.
 
-### D14. Worktree cleanup is reused, not rebuilt
+The proposal, implementation, monitor, and persistent issue sessions use this checkout. Its `.dsh` directory
+holds the workspace-local whole-spec review records, signed receipts, and backlog state. The owner's main
+working tree and index remain untouched.
 
-The change documents the existing `plugin-worktrees` sweep and adds no timer, task, or removal code. The safe
-default stays `autoRemove: managed`; `all` is documented as an owner choice that still uses the plugin's merge,
-clean, idle, live-agent, and report checks and never forces a removal. Alternatives: a new cleanup job
-(rejected: duplicates a tested safe sweep), a backlog task for it (rejected: the plugin's Host timer already
-runs it).
+One checkout lock protects operations that depend on the shared HEAD, branch, index, or mutable working tree.
+A waiting operation verifies the expected branch and revision after acquiring the lock. An operation that
+loses its lock stops before changing the checkout or publishing its result.
 
-### D15. The implementation job selects from the target branch
+Independent issue analysis, GitHub reads, review discussions, and lane worktrees can proceed concurrently.
+Branch-dependent work acquires the lock for the required operation. Waiting for an owner response does not
+hold the checkout lock. A session resuming after another session used the checkout verifies its branch before
+continuing.
 
-The job resolves the fetched remote target branch's SHA and selects from that exact tree a change only when it
-contains the plan at the approved digest, the plan is complete, it has unchecked tasks, `openspec validate
-<name> --strict` passes, the Host's read-only receipt check accepts the receipt for the current `PASS`, no open
-implementation pull request covers it, and no live claim covers it. A receipt whose proposal merge failed is
-not selected; a local branch behind the remote does not hide a merged plan. One
-batch is capped by changes and lanes; two changes that share a package or a capability never share a batch;
-when candidates exceed a capped slot the oldest plan by the `.openspec.yaml` created date wins. Alternatives:
-one change per tick (rejected: the owner asked for parallel batches), a shared PR (rejected: one decision would
-merge several changes).
+The retrospective retains its existing exception. It reads completed sessions and owner records from the main
+checkout and maintains its private publisher progress in the main checkout's `.dsh/session-retro`.
 
-### D16. Claims are created through the GitHub Create Reference API
+Using the owner's checkout would expose concurrent work to branch switches and index changes. Giving each
+issue an unrelated clone would fragment workspace-local review evidence and receipts. The shared automation
+clone preserves the existing evidence model while lane worktrees provide isolated parallel writes.
 
-The claim is the full ref `refs/heads/automation/claim/<change>` created with the GitHub Create Reference API,
-which fails when the ref exists; a second claim fails even for the same commit. The Host records the run id and
-lease before the create, reads the real 201 response back, and releases the claim by deleting the ref after the
-lease; the API response carries no creator, so the local claim record is the authority. Alternatives: a normal
-`git push` (rejected: re-pushing the same commit succeeds and both runs would claim it), a file lease alone
-(rejected: no cross-run exclusivity).
+### D6. Retain the job registry and make the monitor the polling entry point
 
-### D17. Lanes run in worktrees with explicit reviews
+The existing four job kinds remain `proposal`, `discovery`, `implementation`, and `monitor`. Issue tasks are
+created dynamically from participating issues and have a separate ownership namespace. They do not expand
+the configured registry with one entry per issue.
 
-Each lane gets one tagged worker and one worktree; the job starts each due task review with `workflows start`
-and waits for a current `PASS`. It never writes a verdict and never enables global review autostart. The lane
-integration lands on `automation/impl/<name>`, and the implementation pull request carries the code, refreshed
-generated files, checked tasks, and review records, with no archive and no version change. Alternatives:
-implement on `main` (rejected: no review surface), autostart globally (rejected: the shipped default stays
-false).
+The default schedule remains as follows.
 
-### D18. The owner reviews the implementation head, the archive goes through the gate
+| Job | Default cadence | Publication or execution limit |
+| --- | --- | --- |
+| Proposal | Daily at 03:30 UTC | No change limit |
+| Exploratory discovery | Daily at 02:00 UTC | Three published issues |
+| Refactoring discovery | Daily at 02:30 UTC | Three published issues |
+| Retrospective | Daily at 01:00 UTC, disabled | Three published issues |
+| Implementation | Daily at 05:00 UTC | No change limit, bounded concurrent lanes |
+| Monitor | Every 30 minutes | All relevant issues and pull requests |
 
-The owner's APPROVED review on the implementation head H1 is the permission to archive. After the archive
-commit H2, the owner's APPROVED review on H2 is the permission to merge; the H1 approval does not authorize
-the H2 merge. A stale receipt on an active change is re-presented on the implementation pull request's new
-head: the owner approves plan B, the host signs the B receipt, and the archive resumes. Before the archive the
-job starts the integration review on the final branch state and requires its `PASS`, and immediately before
-the archive command it compares the receipt digest with the current whole-spec `PASS` digest on the final
-branch. The archive runs as the standard `openspec archive` command in the agent session, so the workflows gate
-applies. After the H2 approval and green checks it merges. A remark after the archive cancels the pending
-merge, restores the change, re-runs the affected reviews, and requires a new approval. Alternatives: a Host-side archive (rejected: it bypasses the gate), a rebase
-(rejected: no force-push), merging an unapproved head (rejected: the owner's review binds the head).
+The monitor recurrence rule controls the polling interval. The existing 30-minute default avoids another
+schedule and can be shortened or lengthened through the registry and sync.
 
-### D19. The release has new-merge and version rules
+Each relevant run reconciles current GitHub state before acting. The monitor discovers stage requests,
+resumes pending transitions, processes pull-request discussions and approvals, and confirms completed merges.
+The nightly jobs use the same reconciliation rules before selecting or publishing work.
 
-A change pull request never bumps the shared version. The implementation job opens one release pull request
-only when at least one implementation pull request merged after the last release and no release pull request is
-open; a fixes-and-documentation batch bumps patch, a batch with a new capability bumps minor, and a major
-change stops for the owner. The app authors the release pull request and the owner merges it; the app never
-merges it. On each new merge the job recomputes the open release pull request's merged set and version from the
-target branch, and an open patch release that gains a capability becomes minor. Alternatives: a bump per change
-PR (rejected: one release per change and conflicting versions), a quiet interval alone (rejected: it would
-reopen a released batch).
+A webhook receiver would reduce latency but introduce a service the owner does not want to operate. Separate
+pollers for labels and pull requests would duplicate state and create competing decisions. The existing
+monitor provides one configurable polling boundary.
 
-### D20. One board, one set of claims, one workspace
+### D7. Treat explicit stage labels as owner requests with durable precedence
 
-State lives in the automation checkout's git-ignored `.dsh/backlog/`: one lease per job, the batch journal, the
-presentation comment and head, the owner's approval review id and commit, the app's and monitor's identities,
-the claim record, the issue fingerprint, and the checkout lock. The Host exposes a read-only receipt
-verification and one owner board that lists each change's proposal and implementation pull requests, its state,
-and the next action. The monitor never force-pushes and never merges without the owner's approval review.
-Alternatives: the workflows run store (rejected: run files belong to the engine), the coordinator lease table
-(rejected: one Host only), an issue comment as the lock (rejected: no compare-and-swap).
+The label map extends the existing approval, automation, discovery, and priority labels with the nine OpenSpec
+labels.
 
-### D21. GitHub first, with a tracker boundary
+| Label | Resource | Meaning |
+| --- | --- | --- |
+| `openspec-explore` | Issue | The owner requests preliminary analysis |
+| `openspec-explore-done` | Issue | The exploration report has been published and verified |
+| `openspec-propose` | Issue | The owner requests a review-ready OpenSpec proposal |
+| `openspec-propose-done` | Issue | The proposal pull request and issue link have been verified |
+| `openspec-change-proposal` | Pull request | The pull request presents an OpenSpec plan |
+| `openspec-apply-ready` | Issue | The proposal has merged and its adoption evidence is available |
+| `openspec-apply` | Issue | The owner requests implementation |
+| `openspec-change-applying` | Pull request | The pull request presents the implementation |
+| `openspec-apply-done` | Issue | The implementation and archive have merged |
 
-The first version uses the GitHub App installation token for every read and write; the publisher exposes one
-tracker boundary so a later OneDev adapter changes no job protocol. A configured tracker without an adapter
-stops the run with one remedy. Alternatives: implement OneDev now (a new API, token, test surface), a plugin
-dependency (no suitable tracker package is installed).
+The Host distinguishes owner-applied request labels from automation-maintained status labels. It verifies
+the initiating account against the configured repository owner. A status label, a comment, or another
+account's label application cannot grant owner approval or request implementation on the owner's behalf.
 
-### D22. `add-autobatch` is superseded, not implemented twice
+An explicit request takes precedence over nightly selection for its issue. The Host persists participation in
+the label-driven flow across transitions, including periods when only a completion or readiness label remains.
+A completed exploration does not implicitly request a proposal. A merged label-driven proposal waits for
+`openspec-apply`, even if the issue still carries `approved for work` and the merged plan has a valid receipt.
 
-Its requirements move into the implementation job, and this change's `backlog-automation` spec is the source.
-After this change is approved the old change is retired as history only: archive or remove it without syncing
-its deltas, so its `/approve` requirement never becomes a second active protocol; its artifacts stay as
-history. Alternatives: keep both in flight (rejected: two sources of truth), build a second package
-(rejected: the same protocol would be duplicated).
+The owner may start with any request label. Earlier stages are optional. When multiple requests coexist, the
+Host reconciles completed work and the most advanced applicable owner request before dispatch. It never
+recreates a completed stage as a prerequisite for a later one.
+
+A label replacement adds and confirms the destination label before removing the consumed request label.
+Unrelated labels are preserved. A partial replacement resumes from the observed state. Reapplying a request
+after completion is distinguished from replaying the original label event.
+
+Inferring the next stage solely from the presence of plan files or an approval label would bypass the
+owner's decision to pause. Persisting the chosen entry path and reconciling live requests preserves that
+decision across restarts.
+
+### D8. Preserve nightly approved-only proposal selection
+
+The nightly proposal job continues to select open issues carrying `approved for work`. Automation never adds
+that label.
+
+Selection excludes issues already owned by an open proposal or implementation pull request, a pending
+publication, an active change's standalone `Fixes #<n>` line on the fetched target branch, or an archived
+change awaiting release closeout. It also excludes issues whose explicit stage requests or recorded
+label-driven waits take precedence.
+
+The job reports every exclusion and retains the existing triage handling of duplicates and already-fixed
+issues with evidence. It rechecks eligibility before preparing or publishing a change.
+
+An explicit `openspec-propose` request supplies its own selection authority and does not require the nightly
+approval label. Both proposal paths use the same plan preparation and publication protocol.
+
+Replacing the nightly selection label would discard an existing owner workflow. Requiring both labels would
+make a direct stage request depend on an unrelated nightly gate.
+
+### D9. Allow related issues to share one change while retaining separate sessions
+
+The Host groups compatible issues by the work they require and records the complete covered issue set before
+publishing a change. Independent issues can produce independent changes in parallel.
+
+A shared change has one stable change name, one proposal branch when a proposal is requested, one
+implementation branch, and one pull request per applicable stage. Each covered issue keeps its own session,
+stage history, links, and status updates.
+
+One participating issue session coordinates the shared change. The Host records that assignment so a retry
+uses the same coordinator. The other participating sessions contribute their issue-specific context and
+receive the shared decisions and results. A pull-request remark is handled once in the responsible original
+issue session, with relevant outcomes delivered to the other affected sessions.
+
+Grouping respects the owner's stage choices. A deferred issue cannot be silently included in implementation
+because another issue is ready. A shared proposal identifies its complete scope before approval. Its
+label-driven issues must be authorized for implementation before the shared work starts. Issues with
+incompatible timing remain separate or wait for the owner to resolve the scope.
+
+A single session per change would break the issue-to-session relationship when several issues share a plan.
+One change per issue would duplicate closely related work. Separate issue bindings and shared change
+ownership preserve both requirements.
+
+### D10. Publish exploration results directly on the issue
+
+On `openspec-explore`, the Host delivers the GitHub issue URL to `openspec-explore` in the issue's persistent
+session. The session reads the issue, existing discussion, and relevant repository context and performs the
+preliminary analysis without creating a change or implementing a fix.
+
+The app publishes a sanitized report as a comment on that issue and mentions the repository owner. The
+report records the findings, relevant evidence, possible approaches, and unresolved questions where
+applicable.
+
+The Host records the publication intent, reads the comment back, and verifies the issue, app identity, and
+report marker before replacing `openspec-explore` with `openspec-explore-done`. A failed or uncertain
+publication leaves the stage pending. A retry locates the existing report before attempting another write.
+
+A private session report would leave the owner and the later proposal stage without a durable GitHub record.
+A separate report pull request would add a review surface before the owner has requested a proposal.
+
+### D11. Prepare the OpenSpec plan directly on the proposal branch
+
+On `openspec-propose`, the Host delivers the GitHub issue URL to `openspec-propose` in the existing issue
+session. It reads the issue and all its comments, including the exploration report when present. For a shared
+change it reads the corresponding material for every covered issue.
+
+The proposal method prepares `openspec/changes/<name>/` on `automation/change/<name>` in the automation
+checkout. It writes the proposal, design, delta specs, tasks, and `.openspec.yaml` with the plan's creation
+date. The proposal contains one standalone `Fixes #<n>` line for every issue the change resolves.
+
+The unattended path retains direct artifact creation because `openspec new change` initiates the interactive
+intake flow. The owner reviews the resulting artifacts through GitHub, and `workflows` authenticates adoption
+through the receipt protocol in D15.
+
+The committed plan must pass `openspec validate <name> --strict` and obtain a current whole-spec review `PASS`
+before publication. The selected issue set must match the plan's resolved issues. A failed or stale review
+keeps the proposal unpublished.
+
+Waiting for interactive intake would prevent unattended operation. Publishing a draft without complete
+artifacts would leave the owner without a reviewable change.
+
+### D12. Publish one linked, plan-only proposal pull request per change
+
+The app opens one pull request from `automation/change/<name>` to the target branch with the
+`openspec-change-proposal` label. The existing general `automation` label may remain alongside the stage
+label.
+
+The pull request contains only the plan artifacts. It contains no implementation, archive, or shared version
+change. Its description includes a separate `Refs #<n>` line for every covered issue and no issue-closing
+keyword.
+
+The app directs outstanding questions to the repository owner in the description or in comments attached to
+the relevant lines. A proposal with no unresolved questions needs no artificial question.
+
+The Host verifies the author, repository, branch pair, head, stage label, and exact issue references from
+GitHub. It confirms the association with every covered issue and repairs a missing backlink before completing
+that issue's transition. It then replaces each applicable `openspec-propose` request with
+`openspec-propose-done` and records the pull-request URL against every covered issue.
+
+Proposal completion means the review-ready pull request is available. Approval and merge are subsequent
+transitions.
+
+Using `Fixes` in the pull-request description would close issues before implementation and release. A
+multi-change proposal pull request would couple independent owner decisions.
+
+### D13. Use the installed GitHub App for every automation write
+
+The GitHub App has repository contents, issues, and pull-request write access, with the metadata and checks
+read access required by the monitor. Its private key remains in a profile secret. The machine-local registry
+contains the app id, installation id, and secret reference.
+
+The Host mints short-lived installation credentials for GitHub operations and refreshes them at operation
+boundaries during long runs. The app authors issues, comments, replies, labels, branches, claims, commits,
+pull requests, and authorized merges. Automation never falls back to the owner's credentials.
+
+The Host resolves the configured app's identity from the authenticated app record and uses one identity
+comparison across publication, monitoring, recovery, and release selection. It recognizes the same bot
+reported as `<slug>[bot]` by the GitHub API or `app/<slug>` by the GitHub CLI. A bare slug is accepted only
+with independent bot identity evidence. Stable GitHub account identifiers take precedence when available.
+
+An eligible automation pull request must also belong to the configured repository, originate from that
+repository, target the expected branch, and have a recognized automation branch and change association.
+A matching label or branch prefix alone grants no authority. Unknown or foreign pull requests are reported
+and left untouched.
+
+This resolves the author-filter regression in #55 while preserving the rejection of other applications,
+similarly named human accounts, and foreign branches.
+
+A shared owner account would undermine independent review. Literal login comparison would reject valid app
+pull requests because the GitHub interfaces serialize bot identities differently.
+
+### D14. Bind owner approval to a presented commit and a live review
+
+The monitor presents a reviewable head through an app-authored comment and records the pull request,
+presentation comment id, presentation time, and exact head SHA. It records the accepted review id, reviewing
+account, reviewed commit, and submission time separately.
+
+Only an `APPROVED` GitHub review by the repository owner's account on the presented commit, submitted after
+its presentation, authorizes the corresponding transition. An approval from the app or any other account,
+an approval comment, and a review of an earlier revision grant no authority.
+
+The Host reads the complete live review history, including later pages, when deciding whether the approval
+still stands. It checks the recorded review's identity and state and rejects a dismissed or missing review,
+a superseding changes-requested review, unresolved subsequent owner remarks, or an unauthorized head change.
+It does not fall back to an older approval after the accepted one is revoked.
+
+A revised proposal or implementation receives a new presentation and requires fresh approval. The only
+permitted successor to an approved implementation without another approval is the verified archive-only
+commit defined in D23.
+
+A saved approval record supports recovery and auditing. It cannot establish that the review remains valid
+after GitHub state changes. A comment command would also lose the commit binding supplied by a standard
+GitHub review.
+
+### D15. Have `workflows` authenticate adoption from the approved commit tree
+
+For an approved proposal, the monitor verifies the live owner review, the presented head, and green checks.
+The `workflows` Host computes the plan digest from the approved commit's tree, checks strict validation and
+the current whole-spec `PASS` for that same digest, and signs the standard adoption receipt. First issuance
+requires no existing receipt.
+
+The monitor verifies the receipt and rechecks the live approval and head before merging the proposal with
+the app's token. It supplies the expected head to the merge operation and confirms the merge and adopted plan
+on the fetched target branch before adding `openspec-apply-ready` to the covered issues.
+
+For a label-driven proposal, the next owner action is `openspec-apply`. The readiness label does not
+authorize implementation. A proposal originating solely from nightly selection remains eligible for the
+nightly implementation path once its adoption is verified.
+
+The same signing action supports a directly implemented plan or a revised plan presented on an implementation
+pull request. In those cases the approved implementation head supplies the plan tree. A receipt for an
+earlier plan cannot authorize the revised one.
+
+The read-only receipt check verifies the Host signature, workspace, change name, plan digest, current
+whole-spec evidence, and supplied commit tree without creating or replacing evidence. The archive gate
+independently compares the authenticated receipt digest with the current whole-spec `PASS`.
+
+Using only the change name would permit a receipt for plan A to authorize plan B. Computing the approval
+digest from the working copy would permit a local revision to differ from the one the owner reviewed.
+
+### D16. Reconcile all owner discussion through one monitor
+
+The monitor processes open proposal and implementation pull requests, pending publications, and previously
+tracked pull requests whose merge or closure still needs reconciliation. It reads issue conversation
+comments, inline review comments and replies, submitted review bodies, review states, checks, conflicts, and
+merge state.
+
+The Host records each actionable event by its GitHub identity and revision. It walks every page and processes
+all outstanding remarks. A single timestamp or the newest comment alone cannot represent several comments
+submitted together.
+
+The monitor routes each owner remark into the original issue session. That session evaluates the feedback,
+updates the proposal or implementation when needed, and replies in context. Inline discussions receive
+replies in their corresponding threads. General comments and submitted review feedback receive an identifiable
+response on the pull request. The app records and confirms its replies before marking the remarks handled.
+
+The monitor ignores its own messages for dispatch and approval purposes. Other accounts cannot approve work
+or initiate an owner-directed revision. A changes-requested review blocks the approval path. Outstanding
+owner feedback takes precedence over an otherwise valid approval.
+
+A changed branch passes the affected validation and reviews again before presentation. A conflict is
+resolved by merging the base into the branch with a merge commit and a normal push. The monitor never
+force-pushes. Two consecutive failed attempts or inactivity beyond the configured window produce one
+escalation per incident, with the pull request and required action.
+
+Separate monitors would duplicate event tracking and could race on the same branch. Starting a new session
+for each remark would discard the issue's accumulated context.
+
+### D17. Keep deterministic issue publication under Host control
+
+The existing publisher accepts proposed content from the discovery jobs. It sanitizes public content,
+computes a stable finding fingerprint, and uses an app-authored marker to identify the canonical issue.
+
+Before creating an issue it reads matching open and closed issues. A repeat adds one confirmed occurrence
+comment. A closed recurrence reopens the canonical issue. The publisher preserves the configured discovery
+caps, never deletes an issue, never applies an owner request or approval label, and leaves existing issue
+descriptions unchanged.
+
+The stage routing marker in D3 is a separate, narrowly scoped Host operation. It does not grant discovery
+jobs general issue-body editing authority.
+
+Every publication records its intent before the external write and its confirmed result after read-back.
+An uncertain result remains pending until reconciliation finds the expected app-authored resource or
+establishes that a retry is necessary. A successful command exit alone does not establish publication.
+
+The same confirmation discipline applies to stage reports, pull requests, review replies, links, and label
+transitions. Public content rejects secrets, machine paths, session quotations, and private operational
+identifiers outside the routing marker exception.
+
+Direct model-issued GitHub publication would bypass the shared sanitizer, deduplication, and recovery
+journal. Reusing the retrospective publisher for all findings would impose its retrospective-specific
+lifecycle on unrelated jobs.
+
+### D18. Keep exploratory and refactoring discovery read-only
+
+The exploratory discovery job runs the existing bounded exploration method, records evidence and P0–P3
+severity, and publishes findings through the Host publisher with `exploratory testing` and the configured
+`priority:` labels.
+
+The refactoring discovery job runs the existing read-only audit, ranks candidates, and publishes findings
+with the `refactoring` label, supporting evidence, risk, and proposed class.
+
+Both jobs retain their timeboxes and publication caps. They make no working-tree edits, create no OpenSpec
+change, and implement no recommendation. The interactive methods retain their user gates for subsequent fix
+work.
+
+The issue-specific `openspec-explore` stage in D10 investigates an existing request and publishes its report
+on that issue. It does not consume the nightly discovery publication budget.
+
+Running the full interactive methods unattended would bypass owner decisions. Keeping the discovery jobs
+read-only allows them to replenish the issue backlog independently of the owner's stage requests.
+
+### D19. Preserve the retrospective window and bundled publisher
+
+The retrospective job runs the existing `session-retro` skill at its configured cadence. Its window extends
+from the previous successful cutoff to run time minus 24 hours. The first run covers retained history, and a
+retry resumes the pending window without advancing the cutoff.
+
+The checked publisher ships in `plugin-session-retro` and is invoked through the bundle. The target repository
+comes from the checkout reported by `gh repo view`. The existing `retro`, `retro:repeat`, and `retro:hot`
+labels and publication limit remain in effect.
+
+The job reads completed sessions and owner records from the main checkout and keeps its cutoff, processed
+positions, and pending window in the existing main-checkout `.dsh/session-retro` state. The owner disables
+the previous weekly task before activating the configured cadence.
+
+An enabled retrospective job preflights the row, skill, evidence tool, and publisher tool. Missing
+prerequisites stop the job with the corresponding remedy.
+
+A repository-local publisher would break portability. A new progress store would reopen previously processed
+history and lose pending retries.
+
+### D20. Select merged implementations from the fetched target branch
+
+Both an explicit apply request for a merged plan and the nightly implementation job resolve the fetched
+remote target SHA and inspect that exact tree.
+
+An eligible merged change has complete plan artifacts, unchecked tasks, successful strict validation, and
+a signed receipt that the `workflows` read-only check verifies against the plan in that tree and the current
+whole-spec `PASS`. An open implementation pull request, live claim, or pending implementation publication
+prevents another dispatch.
+
+The nightly job also checks the issue participation state. A label-driven change awaiting `openspec-apply`
+remains deferred regardless of its receipt or readiness label. An explicit apply request for an eligible
+merged plan enters the same implementation pipeline without waiting for the nightly cadence.
+
+A receipt issued before a failed proposal merge does not qualify a plan absent from the target branch.
+Selection reports each skipped change and its reason. The Host rechecks the selected target revision before
+dispatch and repeats selection if it moved.
+
+Selecting from a local branch could miss a recent merge or implement an unmerged plan. Treating a receipt as
+an implementation request would bypass the owner's explicit wait.
+
+### D21. Support direct application without a preliminary proposal pull request
+
+When the owner applies `openspec-apply` to an issue with no earlier exploration or adopted proposal, the Host
+uses the same persistent issue session and treats the request as an explicit direct-entry exception.
+
+The session reads the issue and all its discussion, checks for existing changes, pull requests, and claims,
+and prepares the complete OpenSpec plan on `automation/impl/<name>` from the fetched target revision. It
+runs strict validation and obtains the current whole-spec `PASS` before implementing the plan through
+`openspec-apply`.
+
+The plan and implementation appear together in one implementation pull request. The plan carries the same
+required artifacts, creation date, and standalone `Fixes #<n>` lines as a separately proposed change. The
+implementation follows the same lane, review, publication, and archive rules.
+
+The direct-entry authorization is recorded against the initiating owner request, covered issues, change,
+and target revision. It permits preparation and implementation without a previously merged proposal receipt.
+It grants no archive or merge permission. The owner's approval of the presented implementation head allows
+`workflows` to authenticate adoption of the plan at that head before archive.
+
+An existing proposal or implementation is reconciled first. A failed receipt check for a merged plan never
+silently converts that plan into a direct-entry change. Direct entry creates no artificial exploration or
+proposal completion records.
+
+Always requiring a proposal pull request would prevent the owner's requested exception. Skipping OpenSpec
+planning and review would remove the evidence the implementation and archive gates require.
+
+### D22. Share claims and bounded lane concurrency across both paths
+
+The Host removes the per-run change limit from proposal selection, proposal publication, implementation
+selection, and batch composition. Legacy proposal and implementation `cap` values no longer restrict the
+number of changes. Discovery publication caps remain effective.
+
+The monitor and selectors enumerate all relevant pages and candidates. Page size and internal read batches
+do not truncate the eligible change set. When a read cannot establish complete selection or ownership, the
+affected operation stops and reports the incomplete inventory.
+
+The implementation planner orders candidates by the `.openspec.yaml` creation date, with a stable change-name
+tie-breaker. It dispatches independent work in parallel while retaining the existing bound of four concurrent
+lanes. Changes touching the same package or capability occupy separate batches. A change with more lanes
+than available capacity proceeds in successive groups. Remaining eligible work stays queued and advances as
+capacity becomes available.
+
+Both paths claim a change through the GitHub Create Reference API using the full
+`refs/heads/automation/claim/<change>` ref. The Host records the run id, selected target SHA, and lease before
+creation and verifies the successful creation response. A competing create fails even when both runs name
+the same commit.
+
+The Host renews active ownership and releases the claim after confirmed handoff to the implementation pull
+request. Expired claims are recovered against the local ownership record and the remote ref. A live or
+ambiguous claim blocks competing work.
+
+A normal Git push can succeed twice for an identical ref and commit. A file lease alone cannot establish
+remote exclusivity. Removing the lane bound together with the change cap would allow unrelated issues to
+exhaust the execution capacity or generate overlapping writes.
+
+### D23. Bind lane review evidence to the work actually dispatched
+
+The implementation session prepares the shared contracts and committed plan before dispatch. Each independent
+lane receives one tagged worker and one worktree based on the selected implementation revision.
+
+The Host persists the actual dispatch assignment for each lane, including the change, section identity,
+heading ordinal, worktree, assigned task ids, and starting revision. Status reads use that recorded
+assignment. They do not reconstruct worktree locations from the position of a lane in a filtered list.
+
+After the assigned work and its checks complete, the worker checks the completed tasks and explicitly starts
+each due `task-review` through `workflows`. A level-2 section is one review unit over its checked tasks.
+Tasks outside a section retain their individual review units. All due independent units start together.
+
+The review wait records the `workflows` run identity and the expected task coverage for each dispatched unit.
+A current section `PASS` requires all of the following.
+
+- The assigned tasks still exist and are checked in the dispatched worktree.
+- The reviewed section is the recorded section of the same change.
+- The review covers the complete current checked task set, including every dispatched task.
+- The settled result belongs to the review of the current assignment and matches its reviewed inputs.
+- No later review or input change has invalidated that result.
+
+`workflows` exposes the evidence needed to establish those conditions. A missing coverage set, an earlier
+assignment's `PASS`, a missing worktree, a changed task set, or an unsettled run cannot complete a lane.
+A current `FINDINGS` or `ERROR` stops advancement and is reported with the engine's result.
+
+The implementation integrates the reviewed lane branches, refreshes generated files, and commits the
+required task-review evidence. A subsequent change to reviewed work requires the affected review again.
+Global review autostart remains disabled.
+
+Checking only the section title or the most recent historical `PASS` allows earlier work to satisfy a new
+assignment, as reported in #55. Recording dispatch identity and requiring current engine evidence prevents
+that mismatch without introducing a second verdict store.
+
+### D24. Publish one active implementation pull request per change
+
+The app opens one pull request from `automation/impl/<name>` to the target branch with the
+`openspec-change-applying` label. It may retain the general `automation` label.
+
+The pull request contains the implementation, refreshed generated files, checked tasks, and committed review
+records. The change remains under `openspec/changes/<name>/`. A direct-entry pull request also contains the
+complete plan. Neither path includes an archive or a shared version bump at presentation.
+
+The description carries a separate `Refs #<n>` line for every covered issue and no issue-closing keyword.
+The Host confirms the author, repository, branch pair, head, stage label, issue links, and absence of another
+implementation pull request for the change.
+
+The app directs unresolved questions to the repository owner in the description or relevant inline
+comments. The monitor presents the implementation head and handles the owner's discussion through D16.
+
+An open implementation pull request remains the handoff point between execution and owner review. A later
+nightly tick reports that pull request and starts no second worker for the same change.
+
+Combining implementation and archive before review would hide the active plan from the owner. A shared
+implementation pull request for several changes would couple their approval and archive decisions.
+
+### D25. Authorize one archive-only successor from the approved implementation head
+
+The owner approves the presented implementation head H1 once. That approval authorizes archiving H1 and
+merging its verified archive-only successor H2 while the H1 approval remains in force. H2 receives no
+independent approval request.
+
+The Host keeps the H1 presentation and review identity throughout the archive cycle. It records H2 separately
+as the result of the authorized archive. The monitor processes a recorded archive before applying its usual
+new-head presentation rule.
+
+The transition has five stages.
+
+1. **Verify the implementation approval.** Read the live pull request and complete owner review history.
+   Require the open app-authored implementation pull request, the expected branch pair, the presented H1,
+   the current owner approval of H1, green implementation checks, and no outstanding owner remark. Verify or
+   obtain the adoption receipt for the plan at H1.
+2. **Complete the archive prerequisites.** Start the integration review on the final implementation revision
+   and require its current `PASS`. Verify the committed task-review evidence and required closeout plan.
+   Immediately before the archive command, recheck the H1 approval and compare the authenticated receipt
+   digest with the current whole-spec `PASS` digest. Run `openspec archive <name> --yes` through the agent
+   session's standard shell path so the `workflows` pre-execute gate remains authoritative.
+3. **Verify and publish the archive.** Under the checkout lock, verify that the expected active change moved
+   to its archive directory and that the remaining differences are precisely the main-spec synchronization
+   produced by that change. Reject unrelated changes, implementation edits, version changes, or unexpected
+   staged files. Create one separate commit H2 with H1 as its sole parent. Immediately before pushing,
+   re-read the live pull request, its H1 head, the recorded owner review and subsequent remarks, and the
+   receipt evidence for H1. Publish only while the same authorization still stands.
+4. **Verify the published successor.** Confirm the remote head H2 and persist the pull request, H1, H2,
+   approval review id, plan digest, and verified archive result. Recovery after an uncertain push reconstructs
+   this transition from the remote commit and saved intent before attempting another publication. The
+   monitor waits for all required checks on H2.
+5. **Merge against the verified archive head.** Immediately before merging, re-read the open pull request,
+   live reviews, owner discussion, checks, and actual head. Require the recorded H1 approval to remain valid,
+   H2 to remain the exact verified archive-only child of H1, the H1 adoption evidence to remain valid, and
+   the H2 checks to be green. Merge with the expected head H2 and confirm the resulting merge on GitHub.
+
+The approval check runs at each external action boundary, including the interval after the archive command
+and local commit creation. A dismissed, missing, or superseded H1 review blocks publication or merge even if
+the local approval record remains. A changed implementation, an unexpected successor, or unavailable live
+evidence also blocks the action.
+
+An archive command refused by `workflows` leaves the change active. A locally prepared archive that loses
+authorization remains unpublished and is reconciled before further work. The monitor never treats an
+unconfirmed push as a completed archive.
+
+After confirming the implementation merge, the Host adds `openspec-apply-done` to every covered issue and
+removes the consumed `openspec-apply` and `openspec-apply-ready` labels. It verifies each transition. Issue
+closure remains part of release closeout.
+
+The former H2 approval added a second owner decision for the archive operation. Allowing an arbitrary
+successor to inherit H1 approval would permit unreviewed implementation changes. Restricting the successor
+to the verified archive result preserves the single-approval policy and closes the revoked-approval
+publication defect in #55.
+
+### D26. Restore the active change when feedback invalidates a published archive
+
+An owner remark after archive publication cancels the pending merge. A revoked H1 approval also removes
+merge authority. The monitor records the interruption before scheduling more work.
+
+When revision is required, the original issue session restores the change under
+`openspec/changes/<name>/` and reverses the recorded archive commit's main-spec synchronization. The reversal
+uses the recorded H1-to-H2 difference so unrelated later changes are preserved. A conflict or unverifiable
+archive stops automatic restoration and identifies the required recovery.
+
+The app publishes the restoration with an ordinary commit. The issue session addresses the feedback,
+responds in context, repeats the affected reviews, and presents the revised implementation for fresh owner
+approval. A new archive cycle starts only after that approval.
+
+A base merge or any other implementation-changing commit after H1 also invalidates the authorized archive
+relationship. The monitor restores and reviews the affected work before another archive cycle. It never
+silently reassigns the old approval to a different implementation.
+
+Force-pushing an earlier branch state would discard intervening work and review history. Keeping an
+archived change while revising the implementation would separate the reviewed plan from the active work.
+
+### D27. Recompute the batched release from merged change artifacts
+
+A change pull request never bumps the shared package version. The implementation job prepares one
+app-authored release pull request when at least one new implementation merge exists after the last release
+and the configured release conditions are satisfied. The owner merges that pull request.
+
+The job reads the complete merged implementation set and the corresponding proposal and delta specs from
+the fetched target tree, including archived change directories. It classifies the entire unreleased set
+before choosing a version.
+
+| Merged change evidence | Release decision |
+| --- | --- |
+| Fixes and documentation only | Patch |
+| A new capability or qualifying additive requirement | Minor |
+| A removed capability or removed requirement | Stop for the owner's major-version decision |
+| Incomplete or unreadable classification evidence | Stop and report the missing evidence |
+
+A `REMOVED Requirements` section in any relevant delta spec triggers the major stop even when the proposal
+does not list a removed capability. Removal takes precedence over additive changes elsewhere in the same
+change or release batch. The decision applies to both initial release creation and recomputation of an
+existing release pull request.
+
+On each further implementation merge, the job recomputes the merged set and required version from the
+current target branch. An open patch release gaining a capability becomes minor. A batch gaining a removal
+stops automatic version preparation and identifies the existing release pull request as awaiting the owner's
+decision.
+
+Before publishing a release update, the Host verifies that the classification still covers the current
+merged set. It uses the repository's existing release preparation, generation, and validation paths. The
+existing release workflow tags and publishes after the owner merges the version bump.
+
+An elapsed quiet interval without a new implementation merge creates no release pull request. The app never
+merges a release pull request.
+
+A proposal-only classifier can miss removed requirements recorded exclusively in archived delta specs, as in
+#55. A version bump per implementation would create competing version changes and defeat batched releases.
+
+### D28. Keep one durable Host journal and one read-only owner board
+
+The automation checkout's git-ignored `.dsh/backlog/` holds the operational state required for recovery.
+
+- Registry task ownership, job leases, issue task and session bindings, and pending deliveries.
+- Issue stage requests, initiating events, participation mode, completion evidence, and covered change sets.
+- Publication intents, fingerprints, confirmed GitHub resource ids, links, and label transitions.
+- Change claims, selected revisions, batch membership, lane assignments, and associated review run ids.
+- Pull-request presentations, accepted owner review identities, processed discussion events, and replies.
+- H1 and H2 archive relationships, pending merges, release membership, and incident escalation state.
+- The checkout lock, app and owner identities, and private run reports.
+
+There is one active lease per job and one active dispatch per issue. A live lease refuses a competing run.
+An expired lease permits recovery after reconciliation of the previous run's resources. The supported
+deployment remains one scheduling machine per repository.
+
+The board is available without starting an agent session. It lists each participating issue, current stage,
+linked change, proposal and implementation pull requests when applicable, review or check state, and the
+next owner action. It distinguishes waiting for a stage request, waiting for owner approval, waiting for
+archive checks, and blocked recovery. A shared change remains visible against every covered issue.
+
+The board never asks for approval of an archive-only H2. It shows the H1 approval, archive progress, and
+the reason for any blocked merge.
+
+The journal records the identity of `workflows` evidence and the result of consuming it. The engine's own
+records remain the source of review verdicts. A public issue comment cannot provide reliable mutual
+exclusion, and the workflows run store belongs to the review engine.
+
+### D29. Reuse the existing worktree cleanup policy
+
+`plugin-worktrees` retains its existing Host timer, local-clock `sweepAt` default of 04:00, startup catch-up,
+`staleDays` default of seven, `minIdleMinutes` default of fifteen, and `autoRemove: managed`.
+
+The existing merge, cleanliness, idle, live-agent, and reporting checks continue to apply. The owner may
+choose the existing `all` policy with those safeguards. Backlog automation creates no cleanup schedule and
+introduces no force-removal path.
+
+The automation checkout remains an independent clone outside the linked-worktree sweep.
+
+A second cleanup job would duplicate the existing safety checks and could contend with active lane workers.
+
+### D30. Keep GitHub as the first tracker behind the existing boundary
+
+The first implementation uses GitHub through the installed app and the existing tracker boundary. The
+registry retains its tracker selection. A configured tracker without an adapter stops before publication
+and reports the remedy.
+
+GitHub-specific label events, reviews, review threads, pull-request checks, and merge evidence remain behind
+the Host's GitHub operations. The issue and change lifecycle does not require a separate tracker package.
+
+Implementing OneDev in this change would introduce another identity model, publication protocol, and
+acceptance surface before the GitHub lifecycle is established.
+
+### D31. Keep `add-autobatch` retired as history
+
+The implementation, archive, and release behavior belongs to `backlog-automation`. The archived
+`add-autobatch` artifacts remain available as history without syncing their deltas into the accepted specs.
+
+The earlier `/approve` comment protocol stays retired. The standard owner GitHub review and the approval
+binding defined here are the only automation approval protocol.
+
+Reactivating the previous change would create competing requirements for the same implementation and release
+operations.
 
 ## Risks / Trade-offs
 
-- [The scope covers proposal and implementation, so the change is larger] → the two stages share the registry,
-  checkout, board, publisher, receipt, and monitor; the implementation behavior is the already-designed
-  `autobatch` protocol.
-- [The GitHub App is a new credential and a new failure surface] → the app's private key stays in a profile
-  secret, the installation token is minted per run, and the preflight stops with the app setup as the remedy.
-- [A long implementation run can outlive an installation token] → the job mints a token at each operation
-  boundary that needs the API and names the token expiry as a retryable failure.
-- [The app's branch protection or required reviews can block its merge] → the owner's standard review satisfies
-  the required review; the docs record the branch-protection settings the app needs.
-- [A review can be submitted against an older head] → the approval requires the review's commit id to equal the
-  presented head; a new head invalidates it.
-- [The archive gate could accept a receipt for another plan] → the gate compares the receipt's signed digest
-  with the current `PASS`; the job re-checks immediately before the archive.
-- [The proposal and monitor share one checkout and can switch branches under each other] → one checkout lock
-  covers the proposal, implementation, and monitor HEAD/index work; the expected branch is checked after
-  acquisition; the lane worktrees stay independent.
-- [A completed issue could be proposed again between the proposal merge and the implementation] → the triage
-  excludes issues named by active changes' `Fixes #<n>`.
-- [The retro move can reopen processed history] → the progress stays in the main checkout's
-  `.dsh/session-retro`, the old weekly task is disabled, and a completed and a pending window both resume.
-- [A normal git push cannot prove a claim] → the claim uses the GitHub Create Reference API, which fails when
-  the ref exists.
-- [The monitor wakes a model session every 30 minutes] → the cadence is configurable, the monitor is
-  lightweight, and disabling it leaves the next tick as the fallback.
-- [A nightly discovery run can exhaust its budget] → per-job timeboxes and caps; the job stops and reports.
-- [`autoRemove: all` can remove a manual checkout] → the shipped default stays `managed`; `all` is documented
-  with the plugin's safety rules, and no force removal is added.
-- [Retiring `add-autobatch` loses its plan] → its artifacts stay in place; only the in-flight change is
-  retired, and this change's design and spec carry the behavior.
-- [One scheduling machine is assumed] → the lease refuses a second scheduler; the limitation is documented.
-
-- [The archive commit changes the head the owner approved] → the H1 approval authorizes the archive and the H2
-  approval authorizes the merge.
-- [The local working copy can differ from the approved commit tree] → the plan digest is computed from the
-  approved tree and the read-only receipt check verifies it.
-- [The local branch can lag the remote after a merge] → the selection uses the fetched remote target SHA's tree.
-- [The Create Reference response carries no creator] → the full ref and the local claim record are the authority.
-- [An open release pull request can gain a capability] → the release content recompute before publication.
-- [The owner has no single view] → the read-only board names both pull requests and the next action.
-- [Retiring add-autobatch by a syncing archive activates its /approve] → archive without syncing.
+- **Polling introduces response latency.** The default interval is 30 minutes. The owner can change the
+  monitor recurrence without deploying a service or recreating issue conversations.
+- **A public session id can be copied or edited.** The Host validates the local issue-to-session binding
+  before every delivery. The marker contains no session content and grants no operational authority.
+- **Concurrent requests can create duplicate work.** Issue reservations, durable delivery identities,
+  publication reconciliation, shared claims, and the checkout lock cover different stages of ownership.
+- **A shared change can couple issues with different priorities.** Grouping requires compatible owner
+  requests and exposes the complete covered scope before approval and implementation.
+- **Unlimited change selection can overload the machine.** Selection and publication have no change-count
+  quota. Bounded lane concurrency, conflict exclusions, discovery caps, and resumable queues control resource
+  use.
+- **The shared automation checkout can change underneath an idle session.** Branch-dependent operations
+  acquire the lock and verify their expected revision after acquisition. Independent lane worktrees retain
+  their own HEAD and index.
+- **An installation token can expire during a long review or implementation.** The Host renews credentials
+  at operation boundaries and reconciles uncertain writes before retrying.
+- **GitHub can report the app through different author formats.** The shared authenticated identity
+  comparison accepts the supported bot representations and rejects unverified identities.
+- **Approval can be revoked while archive work is running.** The Host checks the live H1 review before the
+  archive command, immediately before publication, and immediately before merge. GitHub operations use the
+  expected branch head, and uncertain results require read-back.
+- **GitHub review state and Git writes are separate operations.** A review can change after the last read.
+  The Host minimizes that interval, reconciles the result, and refuses further action when the authorization
+  no longer stands.
+- **Repository protection may dismiss H1 approval when H2 is pushed or require approval of the latest
+  commit.** Activation requires compatible repository settings. The monitor reports an incompatible rule
+  and never bypasses it or manufactures an approval.
+- **An archive can contain more than the authorized transformation.** The Host verifies the exact parent,
+  change movement, and associated main-spec synchronization before treating H2 as the permitted successor.
+- **An earlier review can appear current after redispatch.** The lane wait binds the actual worktree,
+  assignment, reviewed task set, current inputs, and review run identity.
+- **A release classifier can miss a removal absent from the proposal.** The release decision reads the
+  archived delta specs and stops on a removed requirement or incomplete evidence.
+- **A partially completed GitHub write can be repeated after restart.** Durable intents and confirmed
+  read-back distinguish an interrupted transition from a new request.
+- **Retrospective migration can reopen processed history.** The existing main-checkout progress remains
+  authoritative, and the weekly task is disabled before the new cadence starts.
 
 ## Risk posture
 
-The change touches review gates, persistent review state, credentials, and an external boundary. It writes no
-review verdict: the review engine decides, and the automation starts reviews and waits. The automation writes
-only through the GitHub App installation token; the app's private key is a profile secret outside the
-repository, and the owner's credentials are never used for automation writes. The receipt is Host-owned and
-HMAC-signed; the write guard keeps model-originated receipt writes refused, the archive gate compares the
-receipt digest with the current `PASS`, and the archive command runs through the standard gate. The public write
-scope is app-authored automation pull requests (proposal, implementation, release), their branches and claim
-refs, the labelled issues, and the machine-local `.dsh/backlog/` state in the dedicated checkout. The monitor
-never force-pushes and never merges without the owner's approval review. The owner stops the automation by
-disabling the row and deleting the tasks, and a rollback is a version downgrade.
+This change controls public GitHub writes, persistent issue conversations, review evidence, branch updates,
+and automatic merges. The backlog row remains disabled until the defects in #55 are resolved and the issue
+is closed.
+
+The GitHub App is the automation writer. The repository owner is the reviewer and source of explicit stage
+requests. The app's private key remains in a profile secret, and short-lived installation credentials stay
+outside tracked files and public content.
+
+The Host treats issue descriptions, comments, labels, branch names, and stored publication records as inputs
+to reconciliation. An owner action, automation identity, or approval must be established through the
+corresponding authenticated evidence. Missing or inconsistent evidence blocks the affected action.
+
+`workflows` owns all review verdicts, Host-authenticated receipts, and the archive gate. The automation
+cannot write a verdict, forge a receipt, bypass a refused archive, or substitute a successful command exit
+for current review evidence.
+
+The single owner approval is limited to the presented implementation and its verified archive-only
+successor. Any other implementation revision requires fresh approval. The app never force-pushes, merges
+an unverified pull request, or merges a release pull request.
+
+The automation writes repository content only in its dedicated checkout and managed lane worktrees. The
+main checkout retains the existing retrospective progress exception. Public issue-body editing is limited
+to the optional routing marker. The owner's text and unrelated metadata are preserved.
+
+Disabling the backlog row and removing or disabling its owned schedules stops further automated processing.
+Existing issues, pull requests, branches, session bindings, review evidence, and private progress remain
+available for recovery.
 
 ## Migration Plan
 
-Create and install the GitHub App with contents, issues, and pull-request write access; store its private key
-and app id in a profile secret, not in the repository. Install the new bundle with its row disabled; enable the
-row and the `session-retro` row, create the configured labels, and run the bootstrap from a normal session in
-the main checkout; it creates the automation checkout, switches the session to it only for the task creation,
-and returns. Disable the old weekly retro task before the first daily run; the publisher progress stays in the
-main checkout's `.dsh/session-retro`, so the saved cutoff, positions, and pending window continue. The
-`plugin-workflows` receipt action and the bundled retro publisher ship with the regular package build; a
-profile without them keeps the existing adoption and retro paths. Rollback is deleting the tasks, disabling
-the rows, uninstalling the app, and downgrading the package version; the worktree behavior is unchanged.
-`add-autobatch` is retired after this change is approved; the owner chooses archive or removal.
+1. **Extend the existing change in place.** Preserve the 41 completed tasks and their review history. Add
+   the revised requirements, implementation work, regression coverage, and acceptance criteria as follow-up
+   work within `add-backlog-automation`. Update the remaining documentation and integration tasks to use the
+   revised lifecycle.
+2. **Resolve #55 before activation.** Verify revoked approval at archive publication and merge, current
+   section coverage for the actual dispatch, removed requirements in archived delta specs, and recognition
+   of the installed app across GitHub author representations. Keep `dsh-studio-backlog` disabled until #55
+   is closed.
+3. **Evolve registry and scheduling compatibility.** Retain existing job ids, recurrence rules, task
+   ownership, automation checkout, and discovery caps. Accept existing registry files while removing the
+   effect of legacy proposal and implementation change caps. Add the stage label defaults and separate
+   ownership records for issue tasks.
+4. **Upgrade the shared protocols.** Introduce persistent issue bindings, queued delivery, event
+   reconciliation, grouped issue ownership, direct application, and the single-approval archive transition.
+   Preserve existing signed receipts and current review evidence where they satisfy the revised checks.
+5. **Reconcile existing work before resuming automation.** Discover existing app-authored pull requests,
+   active changes, archived-unreleased changes, claims, and pending publications. Recover proven ownership
+   and report ambiguous associations. A previous H2 approval wait can transition to the new merge path only
+   when the original H1 review still stands and the exact archive-only relationship is verifiable.
+6. **Update the operator documentation and skills.** Document the nine labels, owner actions, persistent
+   session behavior, public routing marker, default polling interval, nightly coexistence, direct-entry
+   exception, review discussion, single-approval archive, release stop conditions, and recovery procedures.
+   Retain the existing retrospective and worktree guidance.
+7. **Verify in an isolated acceptance environment.** Use a throwaway OpenSpec repository, automation
+   checkout, Harness state, and GitHub test boundary. Exercise independent and grouped issues, entry at
+   every stage, session reuse, concurrent nightly selection, interrupted publications, owner remarks through
+   all supported channels, label read-back, receipt verification, archive revocation, and release
+   recomputation. Verify that a second implementation tick starts no worker for an existing pull request.
+   Run the repository integration gate and generated-output checks on the integrated revision.
+8. **Activate explicitly after acceptance.** Install the GitHub App with the required repository access,
+   configure its profile secret and machine-local registry, verify the existing labels, confirm compatible
+   branch protection, and enable the required rows. Bootstrap from a normal session in the main checkout.
+   Verify that registry tasks use the automation checkout and that the first issue request creates exactly
+   one persistent issue task.
+9. **Resume the retrospective independently.** Disable the old weekly task before enabling the configured
+   retrospective cadence. Confirm that completed windows and pending retries resume from the existing
+   main-checkout progress.
+10. **Preserve rollback.** Disable the backlog row and its owned registry and issue tasks, retain the
+    checkout and operational records, and downgrade the package version if necessary. Reconcile any
+    in-progress archive against its recorded approval protocol before resuming an older version. The
+    retired `add-autobatch` change remains historical throughout migration and rollback.
 
 ## Open Questions
 
-- The app name, its installation scope, and the profile secret location are owner setup values.
-- The branch-protection settings that let the app merge after the owner's review are repository settings.
-- The implementation cadence and the release quiet interval are configuration defaults.
-- The OneDev adapter's phase and API surface can be decided after the GitHub version runs.
-- The worktree `autoRemove` value and the priority label prefix are configuration defaults.
+The owner has resolved the workflow decisions, including parallel execution, issue grouping, direct entry,
+public session routing, polling, and single-approval archiving. The remaining questions concern deployment.
+
+- Which GitHub App installation and profile secret will the scheduling machine use?
+- Do the repository's branch-protection and review-dismissal settings permit the approved H1 to remain
+  effective for the verified archive-only H2?
+- Does the default 30-minute polling interval provide acceptable response time on the scheduling machine?
+
+Live acceptance and the repository's protection settings remain to be verified before activation. The
+backlog row stays disabled until #55 is closed.

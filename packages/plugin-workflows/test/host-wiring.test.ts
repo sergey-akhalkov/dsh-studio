@@ -9019,10 +9019,10 @@ describe('intake runtime', () => {
       new Date(1_700_000_001_000),
       new Date(1_700_000_001_000),
     )
-    // Hold the close's read on the later file, then let another process delete
-    // the intake file. The first read of the pair seeds trigger identities; the
-    // second is the close's cache read, so the intake is already read when the
-    // deletion lands and the directory marker moves through that read.
+    // Hold the first read of the later file, then let another process delete
+    // the intake file. Entries are listed oldest first, so the intake has
+    // already been read when the deletion lands inside the listing's read.
+    await rm(runs.verifiedSnapshotPath(workspace), { force: true })
     let fillerReads = 0
     let releaseRead: () => void = () => undefined
     const readGate = new Promise<void>((resolve) => {
@@ -9037,11 +9037,11 @@ describe('intake runtime', () => {
     runStoreFaults.pauseReadFor = (path) => {
       if (!path.endsWith('/runs/run-cache-filler.json')) return false
       fillerReads += 1
-      return fillerReads === 2
+      return fillerReads === 1
     }
     const closing = host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
     await pausedGate
-    expect(fillerReads).toBe(2)
+    expect(fillerReads).toBe(1)
     execFileSync(
       process.execPath,
       [
@@ -9068,6 +9068,82 @@ describe('intake runtime', () => {
     expect(decision?.kind).toBe('deny')
     expect(decision?.reason).toContain('started')
     expect(decision?.reason).not.toContain('is completed')
+  })
+
+  it('never reuses a warm run listing after an equal-length in-place replacement', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await tempWorkspace()
+    const host = fakeHost(workspace)
+    apply(host.ctx as never)
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    const runs = await import('../src/host/runs.ts')
+    const { HostAuth } = await import('../src/host/host-auth.ts')
+    const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+    const completedIntake = (name: string, id: string, now: number) => {
+      let run = runs.createRun({
+        definition: 'change-intake',
+        trigger: 'tool.pre-execute',
+        session: 'session-0',
+        workspace,
+        context: { name },
+        steps: ['requirements', 'approval'],
+        id,
+        now,
+      })
+      run = runs.settleStep(run, 'requirements', 'done', { at: now + 1 })
+      run = runs.settleStep(run, 'approval', 'done', { at: now + 2 })
+      return runs.setRunStatus(run, 'completed', now + 3)
+    }
+    const id = 'run-cache-warm'
+    const allowed = completedIntake('one', id, 1_000)
+    await runs.writeRun(workspace, allowed, auth)
+    const target = runs.runPath(workspace, id)
+    const oneBytes = await readFile(target)
+    const oneInfo = await stat(target)
+    // The replacement is signed by the host key and has exactly the same byte
+    // length: only the context name differs. It is written in place later.
+    await runs.writeRun(workspace, completedIntake('two', id, 1_000), auth)
+    const twoBytes = await readFile(target)
+    expect(twoBytes.length).toBe(oneBytes.length)
+    await writeFile(target, oneBytes)
+    await utimes(target, new Date(oneInfo.mtimeMs), new Date(oneInfo.mtimeMs))
+    // A close authenticates the completed `one` intake and warms the host's
+    // in-process snapshot before the first call.
+    await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
+    let calls = 0
+    const request = async (
+      name: string,
+    ): Promise<{ kind?: string; reason?: string } | undefined> => {
+      calls += 1
+      return (await host.emit(
+        'tools/pre-execute',
+        {
+          agent: host.agent,
+          callId: `call-warm-${String(calls)}`,
+          name: 'pwsh',
+          arguments: { command: `openspec new change ${name}` },
+        },
+        async () => ({ kind: 'continue' }),
+      )) as { kind?: string; reason?: string } | undefined
+    }
+    // The first preparation authenticates the completed `one` intake and warms
+    // the host's in-process snapshot; an authorized call runs with no denial.
+    const first = await request('one')
+    expect(first?.kind).toBe('continue')
+    // Another process replaces the record in place: the directory entry, the
+    // file name, its size, and its mtime all stay the same.
+    const before = await stat(target)
+    await writeFile(target, twoBytes)
+    await utimes(target, new Date(before.mtimeMs), new Date(before.mtimeMs))
+    const after = await stat(target)
+    expect(after.size).toBe(before.size)
+    expect(after.mtimeMs).toBe(before.mtimeMs)
+    // The warm snapshot is no longer the store's revision: the gate must read
+    // the replacement and refuse, not serve the cached completed `one` run.
+    const second = await request('one')
+    expect(second?.kind).toBe('deny')
+    expect(second?.reason).toContain('started')
+    expect(second?.reason).not.toContain('is completed')
   })
 })
 

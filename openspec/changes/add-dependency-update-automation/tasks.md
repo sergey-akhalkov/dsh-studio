@@ -1,0 +1,83 @@
+# Tasks
+
+## 1. Shared read-only checker — `packages/plugin-dependencies/`
+
+- [ ] 1.1 Extract the bounded inventory check into a reusable export that takes a checkout root and an
+      inventory and returns the existing per-row outcome; verify the dashboard route and its installed
+      inventory read are unchanged with the existing route tests.
+- [ ] 1.2 Add tests for a target-checkout inventory, a missing inventory, one failed source, the request and
+      deadline bounds, and the redirect refusal; verify the new suite and the existing check suite pass.
+- [ ] 1.3 Document the shared check contract in the plugin README or the package doc block; verify
+      `pnpm exec biome check` on the edited files.
+
+## 2. Registry, label, preflight, and schedule — `packages/plugin-backlog/src/host/`
+
+- [ ] 2.1 Add `dependency-update` to the accepted job kinds and the default job (`skill:
+      backlog-dependency-update`, disabled, cap 1, `DTSTART:20260101T000000Z` + `RRULE:FREQ=DAILY`); verify
+      the registry tests cover the new default, an override, and the unknown-kind message.
+- [ ] 2.2 Add the `labels.dependencies` key with the `dependencies-updates` default and the conditional
+      preflight check (label, inventory, app); verify a missing label stops with the exact remedy and writes
+      nothing.
+- [ ] 2.3 Verify the bootstrap creates exactly one `Backlog: dependency-update` task when enabled and the
+      sync edits or removes it; extend the existing schedule tests and keep the other jobs unchanged.
+
+## 3. Dependency Host tool and procedures — `packages/plugin-backlog/src/host/`
+
+- [ ] 3.1 Add the `backlog_dependency` tool with `check`, `prepare`, and `open` actions under the existing
+      lease and checkout lock; verify a locked checkout waits, the expected branch is checked after
+      acquisition, and a second scheduler is refused.
+- [ ] 3.2 Implement the `check` action over the target checkout inventory and record the selected and skipped
+      rows; verify every row gets a state, one failed source leaves the others, and no stale result is used.
+- [ ] 3.3 Implement the procedure table for the repository pin rows (`hindsight-package`, `fflate`,
+      `mcp-client`, `yaml`, `schemastery`, `openai-codex`, `serena-agent`, `pnpm`) and verify each edit touches
+      only the owning document, the inventory, and the lockfile.
+- [ ] 3.4 Implement the script, commit, and fork procedures (`openspec-assets`, `ponytail-assets`,
+      `answer-page-assets`, `huashu-design`, `codex-fork`) and verify the documented command runs, the fork
+      tests run, and a missing script or a conflict fails the row with one remedy.
+- [ ] 3.5 Implement the installer, engine, and machine procedures (`hindsight-embed`, `dsh-engine`, `node`,
+      `uv`, `nuphus-mcp`, `rtk`, `python`, `playwright`, `ffmpeg`); verify an exact idempotent command is
+      recorded and a documentation-only row is reported as an owner action instead of being guessed.
+- [ ] 3.6 Implement `prepare` to apply only a selected row's supported procedure and `open` to refuse an
+      unsupported row, an already-open dependency pull request, or a failed gate; verify the refusal messages.
+
+## 4. Publication gate and the aggregated pull request
+
+- [ ] 4.1 Implement the ordered gate (`pnpm gen`, `pnpm check`, `pnpm gen:check`, `pnpm validate:repo`,
+      `pnpm validate:composition`, `pnpm validate:installer`, per-row verify) and verify a non-zero exit
+      opens no pull request and names the command.
+- [ ] 4.2 Implement the branch, title, labels, body sections, app author, read-back, no-version-bump, and
+      one-open-pull-request rule; verify with the existing stubbed `gh` fixtures.
+
+## 5. Monitor, board, and release boundary
+
+- [ ] 5.1 Add `automation/dependencies/` to `pullRequestKind` and the monitor's presentation/approval path;
+      verify the owner APPROVED review on the presented head merges on green, a new head invalidates it, and
+      app/foreign reviews merge nothing.
+- [ ] 5.2 Implement the dependency remark, base-merge conflict, stall, and repeated-failure paths; verify a
+      force-push is never attempted.
+- [ ] 5.3 Add the dependency row to the owner board and verify it lists the open pull request, its state, and
+      the next owner action without a change.
+- [ ] 5.4 Verify the release planner ignores a merged dependency pull request and still selects only
+      `automation/impl/` merges.
+
+## 6. Skill, registration, and documentation
+
+- [ ] 6.1 Add `packages/plugin-backlog/assets/backlog-dependency-update/SKILL.md` and register it in the
+      plugin's skill list; verify the skills test keeps the catalog text in sync.
+- [ ] 6.2 Document the job, its label, schedule, procedures, merge rule, disabled default, and rollback in
+      `docs/plugins.md`; verify `pnpm exec biome check` on the edited page.
+- [ ] 6.3 Run `pnpm gen` and `pnpm build` for the setup vendor and the new skill registration; verify
+      `pnpm gen:check` and `git diff --exit-code` are clean after the build.
+
+## 7. Integration
+
+- [ ] 7.1 Run `pnpm check` and `pnpm validate:repo` against the implemented change; verify every suite passes.
+- [ ] 7.2 Run `pnpm validate:composition`, `pnpm validate:installer`, and `pnpm workflows:parity --check`;
+      verify each exits zero.
+- [ ] 7.3 Verify the parent `add-backlog-automation` archive and the `backlog-automation` main spec exist,
+      then sync this change's `backlog-automation` delta without forcing it earlier.
+
+## Workflow follow-up
+
+- Archive this change after the parent change is archived and every checked task holds a current review PASS.
+- Run `pnpm reviews:check --change add-dependency-update-automation` before archiving.
