@@ -79,8 +79,13 @@ export function ownerApprovalOnHead(input) {
             continue;
         if (reviewTime(review.submittedAt) < presentedAt)
             continue;
-        if (accepted === undefined || review.id > accepted.id)
+        // Recency comes from the submission time, never from the review id: the
+        // REST API numbers reviews while the GitHub CLI reports a string id, and a
+        // string comparison would silently pick the wrong approval.
+        if (accepted === undefined ||
+            reviewTime(review.submittedAt) > reviewTime(accepted.submittedAt)) {
             accepted = review;
+        }
     }
     if (accepted === undefined)
         return undefined;
