@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { dirname, isAbsolute, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -179,12 +179,28 @@ function storePositions(
 ): void {
   const relative = positionsFile(window)
   const file = join(root, relative)
+  const merged: Record<string, number> = { ...processed }
+  // A re-collection of the same pending window must not lower a position its
+  // earlier collection recorded: the next digest would repeat events already
+  // published. Merge by the maximum seq of each session.
+  try {
+    const existing = JSON.parse(readFileSync(file, 'utf8')) as unknown
+    if (isRecord(existing) && isRecord(existing.processed)) {
+      for (const [session, seq] of Object.entries(existing.processed)) {
+        if (typeof seq !== 'number' || !Number.isSafeInteger(seq) || seq < 0) continue
+        const current = merged[session]
+        merged[session] = current === undefined ? seq : Math.max(current, seq)
+      }
+    }
+  } catch {
+    // No readable positions file for this window: this is its first collection.
+  }
   try {
     mkdirSync(dirname(file), { recursive: true })
     const temporary = `${file}.${String(process.pid)}.tmp`
     writeFileSync(
       temporary,
-      `${JSON.stringify({ from: window.from, to: window.to, processed }, null, 2)}\n`,
+      `${JSON.stringify({ from: window.from, to: window.to, processed: merged }, null, 2)}\n`,
       'utf8',
     )
     renameSync(temporary, file)
