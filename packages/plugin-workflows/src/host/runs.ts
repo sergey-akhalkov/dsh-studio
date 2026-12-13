@@ -41,6 +41,10 @@ export type RunStatus = (typeof RUN_STATUSES)[number]
 export const STEP_STATES = ['open', 'done', 'blocked', 'failed', 'cancelled'] as const
 export type StepState = (typeof STEP_STATES)[number]
 
+/** The review input modes; preparation records the one it selected. */
+export const REVIEW_MODES = ['snapshot', 'live'] as const
+export type ReviewMode = (typeof REVIEW_MODES)[number]
+
 /** What satisfied one step. */
 export interface RunEvidence {
   readonly kind: string
@@ -72,7 +76,13 @@ export interface RunStep {
   readonly lastTurn?: number
   readonly evidence?: RunEvidence
   readonly reason?: string
-  /** A bounded snapshot-fallback cause kept across settlement. */
+  /** The review input mode the attempt's preparation selected; absent until then. */
+  readonly reviewMode?: ReviewMode
+  /**
+   * A bounded snapshot-fallback cause kept across settlement: one of
+   * `SNAPSHOT_FALLBACK_CATEGORIES` for new writes, while an older signed run
+   * may still carry its legacy free-form text.
+   */
   readonly fallbackReason?: string
   /** The producer-owned failure class of a blocked or failed step. */
   readonly failureClass?: string

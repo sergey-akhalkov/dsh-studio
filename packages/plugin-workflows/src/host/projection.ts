@@ -3,7 +3,7 @@ import { readdir, readFile, realpath, stat } from 'node:fs/promises'
 import { join } from 'node:path'
 import { isInside } from './fs-change.js'
 import { redactPayload, redactText } from './redact.js'
-import { definitionRefOf } from './runs.js'
+import { definitionRefOf, type ReviewMode } from './runs.js'
 
 /**
  * Read-only run projection over the process records the setup already writes:
@@ -55,6 +55,8 @@ export interface RunStep {
   readonly evidenceRef?: { readonly kind: string; readonly ref?: string; readonly at?: number }
   /** The producer-owned class of a blocked or failed step. */
   readonly failureClass?: string
+  /** The review input mode the attempt selected, when the run recorded it. */
+  readonly reviewMode?: ReviewMode
   /** A bounded snapshot-fallback cause carried with the step. */
   readonly fallbackReason?: string
   /** The transport attempts a review step used, for a retrying review. */
@@ -862,6 +864,9 @@ export async function engineRuns(workspace: string): Promise<RunView[]> {
         ...(typeof entry.reason === 'string' ? { reason: safeError(entry.reason) } : {}),
         ...(typeof entry.failureClass === 'string'
           ? { failureClass: safeText(entry.failureClass) }
+          : {}),
+        ...(entry.reviewMode === 'snapshot' || entry.reviewMode === 'live'
+          ? { reviewMode: entry.reviewMode }
           : {}),
         ...(typeof entry.fallbackReason === 'string'
           ? { fallbackReason: safeText(entry.fallbackReason) }

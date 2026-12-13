@@ -24,6 +24,7 @@ import {
   readReviewThreadSequence,
   reviewedInputs,
   reviewSnapshotName,
+  type SnapshotFallbackCategory,
   signatureHash,
   startSnapshotLease,
   stopSnapshotLease,
@@ -82,6 +83,43 @@ function git(cwd: string, args: string[]): string {
 
 function change(name: string, dir: string): { name: string; dir: string } {
   return { name, dir }
+}
+
+/** The fixture's overrides once it has prepared the repository and change. */
+interface PreparationFailureOptions {
+  readonly cwd?: string
+  readonly changeDir?: string
+  readonly runGit?: GitRunner
+  readonly afterCopy?: () => Promise<void>
+  readonly key?: string
+}
+
+/**
+ * Run one preparation that must fail and collect every reported category, so a
+ * fixture asserts the exact single decisive stage.
+ */
+async function failedPreparation(
+  setup: (dir: string, changeDir: string) => Promise<PreparationFailureOptions> = async () => ({}),
+): Promise<SnapshotFallbackCategory[]> {
+  const dir = await repository()
+  const defaultChange = join(dir, 'openspec', 'changes', 'change-a')
+  await mkdir(defaultChange, { recursive: true })
+  await writeFile(join(defaultChange, 'tasks.md'), '- [x] 1.1 Task\n')
+  const options = await setup(dir, defaultChange)
+  const categories: SnapshotFallbackCategory[] = []
+  const snapshot = await createReviewSnapshot(
+    options.cwd ?? dir,
+    change('change-a', options.changeDir ?? defaultChange),
+    options.key ?? 'run-classify',
+    options.runGit ?? defaultGit,
+    new AbortController().signal,
+    options.afterCopy,
+    (category) => {
+      categories.push(category)
+    },
+  )
+  expect(snapshot).toBeUndefined()
+  return categories
 }
 
 async function lifecycleFixture(runId: string): Promise<{
@@ -329,7 +367,7 @@ describe('review snapshot', () => {
     const outside = await mkdtemp(join(tmpdir(), 'workflows-outside-'))
     cleanups.push(() => rm(outside, { recursive: true, force: true }))
     await writeFile(join(outside, 'tasks.md'), '- [x] 1.1 Task\n')
-    let reason: string | undefined
+    let reason: SnapshotFallbackCategory | undefined
     const snapshot = await createReviewSnapshot(
       dir,
       change('change-a', outside),
@@ -342,7 +380,7 @@ describe('review snapshot', () => {
       },
     )
     expect(snapshot).toBeUndefined()
-    expect(reason).toContain('outside the repository')
+    expect(reason).toBe('change-outside-root')
   })
 
   it('reports a snapshot build failure once', async () => {
@@ -351,8 +389,7 @@ describe('review snapshot', () => {
     const changeDir = join(dir, 'openspec', 'changes', 'change-a')
     await mkdir(changeDir, { recursive: true })
     await writeFile(join(changeDir, 'tasks.md'), '- [x] 1.1 Task\n')
-    let reason: string | undefined
-    let calls = 0
+    const categories: SnapshotFallbackCategory[] = []
     const failingGit: typeof defaultGit = async (args, cwd, signal, env, stdin) => {
       if (args[0] === 'write-tree') throw new Error('injected write-tree failure')
       return defaultGit(args, cwd, signal, env, stdin)
@@ -365,13 +402,11 @@ describe('review snapshot', () => {
       new AbortController().signal,
       undefined,
       (value) => {
-        calls += 1
-        reason = value
+        categories.push(value)
       },
     )
     expect(snapshot).toBeUndefined()
-    expect(calls).toBe(1)
-    expect(reason).toContain('could not be built')
+    expect(categories).toEqual(['tree'])
   })
 
   it('resolves the repository through a linked checkout path', async () => {
@@ -441,14 +476,100 @@ describe('review snapshot', () => {
     const changeDir = join(dir, 'openspec', 'changes', 'change-a')
     await mkdir(changeDir, { recursive: true })
     await writeFile(join(changeDir, 'tasks.md'), '- [x] 1.1 Task\n')
+    const categories: SnapshotFallbackCategory[] = []
     const snapshot = await createReviewSnapshot(
       dir,
       change('change-a', changeDir),
       'run-e',
       defaultGit,
       new AbortController().signal,
+      undefined,
+      (value) => {
+        categories.push(value)
+      },
     )
     expect(snapshot).toBeUndefined()
+    expect(categories).toEqual(['unmerged-index'])
+  })
+})
+
+describe('snapshot fallback classification', () => {
+  it('classifies an unresolvable repository or change path as repo-root', async () => {
+    const categories = await failedPreparation(async (dir) => ({
+      // A missing change directory cannot be resolved canonically.
+      changeDir: join(dir, 'openspec', 'changes', 'missing-change'),
+    }))
+    expect(categories).toEqual(['repo-root'])
+  })
+
+  it('classifies a change outside the repository as change-outside-root', async () => {
+    const outside = await mkdtemp(join(tmpdir(), 'workflows-classify-outside-'))
+    cleanups.push(() => rm(outside, { recursive: true, force: true }))
+    await mkdir(join(outside, 'change-a'), { recursive: true })
+    const categories = await failedPreparation(async () => ({
+      changeDir: join(outside, 'change-a'),
+    }))
+    expect(categories).toEqual(['change-outside-root'])
+  })
+
+  it('classifies an unusable scratch directory as scratch-ignore', async () => {
+    const categories = await failedPreparation(async (dir) => {
+      // A regular file at `.dsh` makes the scratch directory uncreatable.
+      await writeFile(join(dir, '.dsh'), 'not a directory\n')
+      return {}
+    })
+    expect(categories).toEqual(['scratch-ignore'])
+  })
+
+  it('classifies a failed snapshot commit as commit', async () => {
+    const categories = await failedPreparation(async () => ({
+      runGit: (args, cwd, signal, env, stdin) =>
+        args.includes('commit-tree')
+          ? Promise.reject(new Error('injected commit-tree failure'))
+          : defaultGit(args, cwd, signal, env, stdin),
+    }))
+    expect(categories).toEqual(['commit'])
+  })
+
+  it('classifies a failed worktree checkout as worktree', async () => {
+    const categories = await failedPreparation(async () => ({
+      runGit: (args, cwd, signal, env, stdin) =>
+        args[0] === 'worktree' && args[1] === 'add'
+          ? Promise.reject(new Error('injected worktree add failure'))
+          : defaultGit(args, cwd, signal, env, stdin),
+    }))
+    expect(categories).toEqual(['worktree'])
+  })
+
+  it('classifies a failed frozen-artifact copy as artifact-copy', async () => {
+    const categories = await failedPreparation(async () => ({
+      afterCopy: async () => {
+        throw new Error('injected copy failure')
+      },
+    }))
+    expect(categories).toEqual(['artifact-copy'])
+  })
+
+  it('classifies a failed frozen-artifact digest as digest', async () => {
+    const categories = await failedPreparation(async (dir) => ({
+      afterCopy: async () => {
+        // Removing the frozen copy leaves the digest nothing to read.
+        await rm(join(dir, SNAPSHOTS, 'run-classify', 'openspec', 'changes', 'change-a'), {
+          recursive: true,
+          force: true,
+        })
+      },
+    }))
+    expect(categories).toEqual(['digest'])
+  })
+
+  it('classifies an unprovable thread baseline as thread-context', async () => {
+    const categories = await failedPreparation(async (dir) => {
+      // A directory at the durable map path makes its read fail.
+      await mkdir(join(dir, '.dsh', 'workflows', 'review-threads.json'), { recursive: true })
+      return {}
+    })
+    expect(categories).toEqual(['thread-context'])
   })
 })
 
@@ -1008,7 +1129,7 @@ describe('snapshot lifecycle', () => {
       },
     )
     expect(rebuilt).toBeUndefined()
-    expect(reasons.join(' ')).toContain('rebuild was deferred')
+    expect(reasons.join(' ')).toBe('worktree')
     expect(await readdir(snapshot.worktree).catch(() => undefined)).toBeDefined()
   })
 
@@ -1044,7 +1165,7 @@ describe('snapshot lifecycle', () => {
       },
     )
     expect(rebuilt).toBeUndefined()
-    expect(reasons.join(' ')).toContain('rebuild was deferred')
+    expect(reasons.join(' ')).toBe('worktree')
     expect(await readdir(snapshot.worktree).catch(() => undefined)).toBeDefined()
     const checkout = JSON.parse(
       await readFile(join(delegation, 'codex-review-threads.json'), 'utf8'),
@@ -1074,7 +1195,7 @@ describe('snapshot lifecycle', () => {
       },
     )
     expect(snapshot).toBeUndefined()
-    expect(reasons.join(' ')).toContain('durable review-thread map could not be read')
+    expect(reasons.join(' ')).toBe('thread-context')
     // No unproven baseline was written: no lease was created for this unit.
     await expect(
       readFile(`${join(dir, SNAPSHOTS, 'run-baseline-unreadable')}.lease`),
