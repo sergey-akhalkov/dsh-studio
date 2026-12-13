@@ -276,6 +276,20 @@ describe('automation receipt issuance', () => {
     expect(await receiptsState(workspace)).toEqual({})
   })
 
+  it('signs nothing before any check result arrives, then signs the green set', async () => {
+    const workspace = await tempWorkspace()
+    const digest = await writeChange(workspace)
+    // The API reports an empty check-run set: nothing has run yet, so the
+    // approval is not yet mergeable and no receipt may be signed.
+    const empty = await issue(workspace, { checks: [] })
+    expect(empty.result.ok).toBe(false)
+    if (!empty.result.ok) expect(empty.result.reason).toContain('no pull-request check result')
+    expect(await receiptsState(workspace)).toEqual({})
+    // The CI arrives green: the same approval now signs the current plan.
+    const later = await issue(workspace)
+    expect(later.result).toEqual({ ok: true, digest, kind: 'adoption' })
+  })
+
   it('signs nothing when strict validation fails or the tree is unreadable', async () => {
     const workspace = await tempWorkspace()
     await writeChange(workspace)
@@ -494,8 +508,8 @@ describe('owner review filter and checks', () => {
     expect(acceptedOwnerReview({ ...base, reviews: [older, newer] })).toMatchObject({ id: 2 })
   })
 
-  it('treats a completed green set as green and a pending check as not green', () => {
-    expect(checksAreGreen([])).toBe(true)
+  it('treats a completed green set as green, and no result as waiting', () => {
+    expect(checksAreGreen([])).toBe(false)
     expect(checksAreGreen([ownerCheck()])).toBe(true)
     expect(checksAreGreen([{ name: 'ci', status: 'completed', conclusion: 'skipped' }])).toBe(true)
     expect(checksAreGreen([{ name: 'ci', status: 'queued', conclusion: null }])).toBe(false)

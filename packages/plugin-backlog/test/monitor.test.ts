@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -102,6 +102,7 @@ class Api implements GithubApi {
 }
 
 const IDENTITY = { appLogin: 'dsh-agent[bot]', ownerLogin: 'owner' }
+const REPOSITORY = 'owner/repo'
 
 function greenChecks() {
   return [{ name: 'ci', status: 'completed', conclusion: 'success' as const }]
@@ -114,6 +115,8 @@ function entry(overrides: Partial<MonitorEntry> = {}): MonitorEntry {
       headRefName: 'automation/change/auth',
       headRefOid: HEAD,
       baseRefName: 'main',
+      author: IDENTITY.appLogin,
+      headRepositoryOwner: 'owner',
       mergeable: 'MERGEABLE',
     },
     reviews: [
@@ -141,6 +144,7 @@ function plan(
   return planMonitor({
     entries: [entry(overrides)],
     identity: IDENTITY,
+    repository: REPOSITORY,
     now: extra.created ?? NOW,
     escalationShown: extra.escalated === true ? new Set([5]) : undefined,
   })[0]
@@ -319,7 +323,7 @@ describe('monitor decisions', () => {
       pullRequest: 5,
       h1: HEAD,
       h2: HEAD,
-      archivedAt: new Date(NOW).toISOString(),
+      archivedAt: '2026-01-01T01:30:00.000Z',
     }
     const late = plan({
       pullRequest: { ...entry().pullRequest, headRefName: 'automation/impl/auth' },
@@ -357,6 +361,7 @@ describe('monitor decisions', () => {
 
   it('maps checks and coverage without a verdict of its own', () => {
     expect(monitorChecksGreen(greenChecks())).toBe(true)
+    expect(monitorChecksGreen([])).toBe(false)
     expect(monitorChecksGreen([{ name: 'ci', status: 'in_progress', conclusion: null }])).toBe(
       false,
     )
@@ -381,7 +386,14 @@ async function harness(
   options: {
     readonly checks?: unknown
     readonly reviews?: unknown
+    readonly comments?: unknown
     readonly headRefName?: string
+    readonly headRefOid?: string
+    /** A head the test can move, for a branch the automation pushed again. */
+    readonly headHolder?: { value: string }
+    readonly author?: string
+    readonly headRepositoryOwner?: string
+    readonly mergeable?: string
     /** Whether the workflows receipt check accepts the current head. */
     readonly receiptVerified?: boolean
   } = {},
@@ -408,7 +420,7 @@ async function harness(
       }
     }
     if (method === 'GET' && path.includes('/issues/') && path.includes('/comments')) {
-      return { status: 200, data: [] }
+      return { status: 200, data: options.comments ?? [] }
     }
     if (method === 'GET' && path.includes('/check-runs')) {
       return { status: 200, data: { check_runs: options.checks ?? greenChecks() } }
@@ -425,31 +437,40 @@ async function harness(
           {
             number: 5,
             headRefName: options.headRefName ?? 'automation/impl/auth',
-            headRefOid: HEAD,
+            headRefOid: options.headHolder?.value ?? options.headRefOid ?? HEAD,
             baseRefName: 'main',
-            mergeable: 'MERGEABLE',
+            author: { login: options.author ?? IDENTITY.appLogin },
+            headRepositoryOwner: { login: options.headRepositoryOwner ?? 'owner' },
+            mergeable: options.mergeable ?? 'MERGEABLE',
           },
         ]),
       )
     }
     return ok()
   })
-  const git = new Stub(() => ok())
+  const git = new Stub((command, args) =>
+    command === 'git' && args[0] === 'remote' && args[1] === 'get-url'
+      ? ok('https://github.com/owner/repo.git\n')
+      : ok(),
+  )
   const issued: unknown[] = []
+  // A signature the Host signs then verifies, as the real service does.
+  const receiptState = { verified: options.receiptVerified !== false }
   const receipts = {
     issued,
     verify: () =>
       Promise.resolve(
-        options.receiptVerified === false
-          ? {
+        receiptState.verified
+          ? { ok: true as const, digest: 'a'.repeat(64), kind: 'adoption' }
+          : {
               ok: false as const,
               reason: 'the signed receipt digest differs from the current whole-spec PASS digest',
-            }
-          : { ok: true as const, digest: 'a'.repeat(64), kind: 'adoption' },
+            },
       ),
     planDigest: () => Promise.resolve('a'.repeat(64)),
     issue: (input: unknown) => {
       issued.push(input)
+      receiptState.verified = true
       return Promise.resolve({ ok: true as const, digest: 'a'.repeat(64), kind: 'adoption' })
     },
   }
@@ -548,6 +569,7 @@ describe('monitor write actions', () => {
     await writePresentation(root, 5, { headSha: HEAD, presentedAt: PRESENTED_AT, commentId: 1 })
     await writeApproval(root, 5, { reviewId: 5, commitSha: HEAD, approvedAt: APPROVED_AT })
     await writeMonitorRecord(root, 5, {
+      processedReviews: [5],
       archive: {
         change: 'auth',
         pullRequest: 5,
@@ -560,7 +582,10 @@ describe('monitor write actions', () => {
       ok: boolean
     }
     expect(merged.ok).toBe(true)
-    expect(gh.calls.some((call) => call.args[1] === 'merge')).toBe(true)
+    const call = gh.calls.find((entry) => entry.args[1] === 'merge')
+    expect(call?.args).toContain('--match-head-commit')
+    expect(call?.args).toContain(HEAD)
+    expect(call?.args).toContain('--merge')
   })
 
   it('records the H2 approval without signing a second receipt', async () => {
@@ -585,12 +610,19 @@ describe('monitor write actions', () => {
   })
 
   it('updates a conflicting branch with a base merge and never a force-push', async () => {
-    const conflictHarness = await harness()
-    const conflictGit = new Stub((command, args) =>
+    const conflictHarness = await harness({ mergeable: 'CONFLICTING' })
+    await writePresentation(conflictHarness.root, 5, {
+      headSha: HEAD,
+      presentedAt: PRESENTED_AT,
+      commentId: 1,
+    })
+    const gitResponses = (command: string, args: readonly string[]) =>
       command === 'git' && args[0] === 'merge'
         ? { exitCode: 1, stdout: '', stderr: 'conflict' }
-        : ok(),
-    )
+        : command === 'git' && args[0] === 'remote' && args[1] === 'get-url'
+          ? ok('https://github.com/owner/repo.git\n')
+          : ok()
+    const conflictGit = new Stub(gitResponses)
     const conflictTool = buildMonitorTool({
       resolveRoot: () => conflictHarness.root,
       gh: conflictHarness.gh,
@@ -630,7 +662,11 @@ describe('monitor write actions', () => {
     expect(conflictGit.calls.some((call) => call.args[0] === 'push')).toBe(false)
 
     const updatedGit = new Stub((command, args) =>
-      command === 'git' && args[0] === 'rev-parse' ? ok(`${NEXT}\n`) : ok(),
+      command === 'git' && args[0] === 'rev-parse'
+        ? ok(`${NEXT}\n`)
+        : command === 'git' && args[0] === 'remote' && args[1] === 'get-url'
+          ? ok('https://github.com/owner/repo.git\n')
+          : ok(),
     )
     const updatedTool = buildMonitorTool({
       resolveRoot: () => conflictHarness.root,
@@ -652,6 +688,7 @@ describe('monitor write actions', () => {
     )) as { ok: boolean; head: string }
     expect(updated).toMatchObject({ ok: true, head: NEXT })
     const push = updatedGit.calls.find((call) => call.args[0] === 'push')
+    expect(push?.args[1]).toBe('https://github.com/owner/repo.git')
     expect(push?.args.join(' ')).not.toContain('--force')
   })
 
@@ -703,5 +740,350 @@ describe('monitor write actions', () => {
         receipt: 'match',
       })?.action,
     ).toBe('archive')
+  })
+
+  it('records the review commit, never a later head, and refuses the H1 approval for H2', async () => {
+    const reviews: unknown[] = [
+      {
+        id: 5,
+        user: { login: 'owner' },
+        state: 'APPROVED',
+        commit_id: HEAD,
+        submitted_at: APPROVED_AT,
+      },
+    ]
+    const { root, gh, tool } = await harness({
+      headRefName: 'automation/change/auth',
+      headRefOid: NEXT,
+      reviews,
+    })
+    // H1 was presented and approved; the head is already H2.
+    await writePresentation(root, 5, { headSha: HEAD, presentedAt: PRESENTED_AT, commentId: 1 })
+    const early = (await tool.execute({ action: 'approve', pullRequest: 5 }, EXEC)) as {
+      ok: boolean
+      reason?: string
+    }
+    expect(early.ok).toBe(false)
+    expect(early.reason).toContain('present')
+    expect(await readApproval(root, 5)).toBeUndefined()
+    const merged = (await tool.execute({ action: 'merge', pullRequest: 5 }, EXEC)) as {
+      ok: boolean
+    }
+    expect(merged.ok).toBe(false)
+    expect(gh.calls.some((call) => call.args[1] === 'merge')).toBe(false)
+
+    // H2 is presented and then approved by its own review: the merge proceeds.
+    const presented = (await tool.execute({ action: 'present', pullRequest: 5 }, EXEC)) as {
+      presented: { headSha: string; presentedAt: string }
+    }
+    expect(presented.presented.headSha).toBe(NEXT)
+    reviews.splice(0, reviews.length, {
+      id: 6,
+      user: { login: 'owner' },
+      state: 'APPROVED',
+      commit_id: NEXT,
+      submitted_at: new Date(Date.parse(presented.presented.presentedAt) + 60_000).toISOString(),
+    })
+    const approved = (await tool.execute({ action: 'approve', pullRequest: 5 }, EXEC)) as {
+      ok: boolean
+    }
+    expect(approved.ok).toBe(true)
+    expect(await readApproval(root, 5)).toMatchObject({ reviewId: 6, commitSha: NEXT })
+    const after = (await tool.execute({ action: 'merge', pullRequest: 5 }, EXEC)) as {
+      ok: boolean
+    }
+    expect(after.ok).toBe(true)
+    expect(gh.calls.some((call) => call.args[1] === 'merge')).toBe(true)
+  })
+
+  it('refuses a merge under a later owner remark or a dismissed approval', async () => {
+    const archive = {
+      change: 'auth',
+      pullRequest: 5,
+      h1: HEAD,
+      h2: HEAD,
+      archivedAt: '2026-01-01T00:30:00.000Z',
+    }
+    const comments: unknown[] = []
+    const remark = await harness({ comments })
+    await writePresentation(remark.root, 5, {
+      headSha: HEAD,
+      presentedAt: PRESENTED_AT,
+      commentId: 1,
+    })
+    await writeApproval(remark.root, 5, {
+      reviewId: 5,
+      commitSha: HEAD,
+      approvedAt: APPROVED_AT,
+    })
+    await writeMonitorRecord(remark.root, 5, { processedReviews: [5], archive })
+    // No remark yet: the merge is allowed and passes the expected head.
+    const scan = (await remark.tool.execute({ action: 'scan' }, EXEC)) as {
+      decisions: Array<{ action: string }>
+    }
+    expect(scan.decisions[0]?.action).toBe('merge')
+    expect(await remark.tool.execute({ action: 'merge', pullRequest: 5 }, EXEC)).toMatchObject({
+      ok: true,
+    })
+    // The owner's later comment arrives after the archive commit: the planner
+    // now says unarchive, and the merge never reaches `gh pr merge` again.
+    comments.push({ id: 9, user: { login: 'owner' }, created_at: '2026-01-01T02:00:00.000Z' })
+    const late = (await remark.tool.execute({ action: 'scan' }, EXEC)) as {
+      decisions: Array<{ action: string }>
+    }
+    expect(late.decisions[0]?.action).toBe('unarchive')
+    const refused = (await remark.tool.execute({ action: 'merge', pullRequest: 5 }, EXEC)) as {
+      ok: boolean
+    }
+    expect(refused.ok).toBe(false)
+    expect(remark.gh.calls.filter((call) => call.args[1] === 'merge')).toHaveLength(1)
+
+    // A dismissed review leaves only the stored approval record, which the merge
+    // must not treat as the current permission.
+    const dismissed = await harness({
+      reviews: [
+        {
+          id: 5,
+          user: { login: 'owner' },
+          state: 'DISMISSED',
+          commit_id: HEAD,
+          submitted_at: APPROVED_AT,
+        },
+      ],
+    })
+    await writePresentation(dismissed.root, 5, {
+      headSha: HEAD,
+      presentedAt: PRESENTED_AT,
+      commentId: 1,
+    })
+    await writeApproval(dismissed.root, 5, {
+      reviewId: 5,
+      commitSha: HEAD,
+      approvedAt: APPROVED_AT,
+    })
+    await writeMonitorRecord(dismissed.root, 5, {
+      processedReviews: [5],
+      archive: { ...archive, h1: HEAD, h2: HEAD },
+    })
+    const dismissedScan = (await dismissed.tool.execute({ action: 'scan' }, EXEC)) as {
+      decisions: Array<{ action: string }>
+    }
+    expect(dismissedScan.decisions[0]?.action).not.toBe('merge')
+    expect(await dismissed.tool.execute({ action: 'merge', pullRequest: 5 }, EXEC)).toMatchObject({
+      ok: false,
+    })
+    expect(dismissed.gh.calls.some((call) => call.args[1] === 'merge')).toBe(false)
+  })
+
+  it('signs and merges nothing before the check set arrives, then does once it is green', async () => {
+    const checks: unknown[] = []
+    const { root, gh, receipts, tool } = await harness({
+      headRefName: 'automation/change/auth',
+      checks,
+      receiptVerified: false,
+    })
+    await writePresentation(root, 5, { headSha: HEAD, presentedAt: PRESENTED_AT, commentId: 1 })
+    const empty = (await tool.execute({ action: 'approve', pullRequest: 5 }, EXEC)) as {
+      ok: boolean
+    }
+    expect(empty.ok).toBe(false)
+    expect(receipts.issued).toHaveLength(0)
+    expect(await readApproval(root, 5)).toBeUndefined()
+    expect(await tool.execute({ action: 'merge', pullRequest: 5 }, EXEC)).toMatchObject({
+      ok: false,
+    })
+    // A check run arrives green: the same approval now signs and merges.
+    checks.push(...greenChecks())
+    const signed = (await tool.execute({ action: 'approve', pullRequest: 5 }, EXEC)) as {
+      ok: boolean
+    }
+    expect(signed.ok).toBe(true)
+    expect(receipts.issued).toHaveLength(1)
+    expect(await tool.execute({ action: 'merge', pullRequest: 5 }, EXEC)).toMatchObject({
+      ok: true,
+    })
+    expect(gh.calls.some((call) => call.args[1] === 'merge')).toBe(true)
+  })
+
+  it('never automates a pull request by another author or from another repository', async () => {
+    const foreignAuthor = await harness({ author: 'dev' })
+    await writePresentation(foreignAuthor.root, 5, {
+      headSha: HEAD,
+      presentedAt: PRESENTED_AT,
+      commentId: 1,
+    })
+    await writeApproval(foreignAuthor.root, 5, {
+      reviewId: 5,
+      commitSha: HEAD,
+      approvedAt: APPROVED_AT,
+    })
+    const scanned = (await foreignAuthor.tool.execute({ action: 'scan' }, EXEC)) as {
+      decisions: Array<{ action: string }>
+    }
+    expect(scanned.decisions[0]?.action).toBe('ignore')
+    const posts = foreignAuthor.api.calls.filter((call) => call.method === 'POST')
+    expect(posts).toHaveLength(0)
+    expect(
+      await foreignAuthor.tool.execute({ action: 'present', pullRequest: 5 }, EXEC),
+    ).toMatchObject({ ok: false })
+    expect(
+      await foreignAuthor.tool.execute({ action: 'approve', pullRequest: 5 }, EXEC),
+    ).toMatchObject({ ok: false })
+    expect(
+      await foreignAuthor.tool.execute({ action: 'merge', pullRequest: 5 }, EXEC),
+    ).toMatchObject({ ok: false })
+    expect(foreignAuthor.gh.calls.some((call) => call.args[1] === 'merge')).toBe(false)
+    expect(foreignAuthor.api.calls.filter((call) => call.method === 'POST')).toHaveLength(0)
+
+    const fork = await harness({ headRepositoryOwner: 'someone-else' })
+    const forkScan = (await fork.tool.execute({ action: 'scan' }, EXEC)) as {
+      decisions: Array<{ action: string }>
+    }
+    expect(forkScan.decisions[0]?.action).toBe('ignore')
+  })
+
+  it('does not merge a proposal whose receipt was replaced after the approval', async () => {
+    const { root, gh, tool } = await harness({ receiptVerified: false })
+    await writePresentation(root, 5, {
+      headSha: HEAD,
+      presentedAt: PRESENTED_AT,
+      commentId: 1,
+    })
+    await writeApproval(root, 5, {
+      reviewId: 5,
+      commitSha: HEAD,
+      approvedAt: APPROVED_AT,
+    })
+    await writeMonitorRecord(root, 5, { processedReviews: [5] })
+    // The Host's verify now refuses: the stored signature is not the current plan.
+    const scanned = (await tool.execute({ action: 'scan' }, EXEC)) as {
+      decisions: Array<{ action: string }>
+    }
+    expect(scanned.decisions[0]?.action).toBe('wait')
+    expect(await tool.execute({ action: 'merge', pullRequest: 5 }, EXEC)).toMatchObject({
+      ok: false,
+    })
+    expect(gh.calls.some((call) => call.args[1] === 'merge')).toBe(false)
+  })
+
+  it('unarchives a late remark over a later approval and requires a new cycle', async () => {
+    const reviews: unknown[] = [
+      {
+        id: 5,
+        user: { login: 'owner' },
+        state: 'APPROVED',
+        commit_id: HEAD,
+        submitted_at: APPROVED_AT,
+      },
+      {
+        id: 6,
+        user: { login: 'owner' },
+        state: 'CHANGES_REQUESTED',
+        commit_id: HEAD,
+        submitted_at: '2026-01-01T02:30:00.000Z',
+      },
+      {
+        id: 7,
+        user: { login: 'owner' },
+        state: 'APPROVED',
+        commit_id: HEAD,
+        submitted_at: '2026-01-01T03:00:00.000Z',
+      },
+    ]
+    const headHolder = { value: HEAD }
+    const {
+      root,
+      gh,
+      api,
+      receipts,
+      reviews: reviewStatus,
+      tool,
+    } = await harness({
+      reviews,
+      headHolder,
+    })
+    await writePresentation(root, 5, {
+      headSha: HEAD,
+      presentedAt: PRESENTED_AT,
+      commentId: 1,
+    })
+    await writeApproval(root, 5, {
+      reviewId: 7,
+      commitSha: HEAD,
+      approvedAt: '2026-01-01T03:00:00.000Z',
+    })
+    await writeMonitorRecord(root, 5, {
+      processedReviews: [5, 7],
+      archive: {
+        change: 'auth',
+        pullRequest: 5,
+        h1: HEAD,
+        h2: HEAD,
+        archivedAt: '2026-01-01T02:00:00.000Z',
+      },
+    })
+    // The later approval does not hide the remark that followed the archive.
+    const scanned = (await tool.execute({ action: 'scan' }, EXEC)) as {
+      decisions: Array<{ action: string }>
+    }
+    expect(scanned.decisions[0]?.action).toBe('unarchive')
+    expect(await tool.execute({ action: 'merge', pullRequest: 5 }, EXEC)).toMatchObject({
+      ok: false,
+    })
+    expect(gh.calls.some((call) => call.args[1] === 'merge')).toBe(false)
+
+    // The restore step restores the change and pushes a new head; the next poll
+    // sees an unapproved head and presents it instead of merging the old one.
+    await mkdir(join(root, 'openspec', 'changes', 'archive', '2026-01-01-auth'), {
+      recursive: true,
+    })
+    await writeFile(
+      join(root, 'openspec', 'changes', 'archive', '2026-01-01-auth', 'proposal.md'),
+      'Fixes #7\n',
+      'utf8',
+    )
+    const { acquireCheckoutLock } = await import('../src/host/state.ts')
+    const lockGit = new Stub((command, args) =>
+      command === 'git' && args[0] === 'rev-parse' ? ok('automation/impl/auth\n') : ok(),
+    )
+    await acquireCheckoutLock({
+      root,
+      job: 'monitor',
+      runId: 'run-1',
+      git: lockGit,
+      ttlMs: 600_000,
+      waitMs: 0,
+      now: () => NOW,
+    })
+    const restoreGit = new Stub((command, args) =>
+      command === 'git' && args[0] === 'rev-parse' && args[1] === '--abbrev-ref'
+        ? ok('automation/impl/auth\n')
+        : command === 'git' && args[0] === 'rev-parse'
+          ? ok(`${NEXT}\n`)
+          : command === 'git' && args[0] === 'remote' && args[1] === 'get-url'
+            ? ok('https://github.com/owner/repo.git\n')
+            : ok(),
+    )
+    const restoreTool = buildMonitorTool({
+      resolveRoot: () => root,
+      gh,
+      git: restoreGit,
+      token: () => Promise.resolve('app-token'),
+      api,
+      receipts: () => receipts,
+      reviews: () => reviewStatus,
+      readConfig: () => ({ ...parseBacklogConfig(undefined, root), repository: 'owner/repo' }),
+      now: () => NOW,
+    })
+    expect(
+      await restoreTool.execute({ action: 'unarchive', pullRequest: 5, runId: 'run-1' }, EXEC),
+    ).toMatchObject({ ok: true, head: NEXT })
+    expect(restoreGit.calls.some((call) => call.args[0] === 'mv')).toBe(true)
+    headHolder.value = NEXT
+    const after = (await restoreTool.execute({ action: 'scan' }, EXEC)) as {
+      decisions: Array<{ action: string }>
+    }
+    expect(after.decisions[0]?.action).toBe('present')
+    expect(await readMonitorRecord(root, 5).then((record) => record?.archive)).toBeUndefined()
   })
 })

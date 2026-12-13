@@ -234,6 +234,12 @@ export interface WorkflowsReviewStatusService {
      * The automation monitor reads this before the archive; it writes nothing.
      */
     integrationPass(workspace: string, change: string): Promise<boolean>;
+    /**
+     * The current `task-review` verdict of each requested tasks.md section, read
+     * from one workspace's settled records. The automation's lane wait reads it in
+     * each lane worktree, so only a unit that actually settled has a verdict.
+     */
+    sectionVerdicts(workspace: string, change: string, sections: readonly string[]): Promise<Record<string, 'PASS' | 'FINDINGS' | 'ERROR'>>;
 }
 /** The documented bound on retained settlements in the review feed. */
 export declare const MAX_RETAINED_REVIEWS = 200;
@@ -269,6 +275,14 @@ export declare function reviewSummary(workspace: string, change: string,
 digestOf?: (workspace: string, change: string) => Promise<string | undefined>, options?: ReviewSummaryOptions): Promise<ChangeReviewSummary | undefined>;
 /** Per-change summaries; an unknown or unreadable row is omitted, never thrown. */
 export declare function summaries(workspace: string, changes: readonly string[], options?: ReviewSummaryOptions): Promise<Record<string, ChangeReviewSummary>>;
+/**
+ * The current task-review verdict of every requested section that has one. The
+ * section resolves through the same parser an explicit start uses, and the
+ * settled tail is newest first, so the first row for the unit is its current
+ * verdict; a settlement of another checked set, or one that never settled, has
+ * no current verdict at all.
+ */
+export declare function sectionVerdicts(workspace: string, change: string, sections: readonly string[], settled: readonly ReviewSettledEntry[]): Promise<Record<string, 'PASS' | 'FINDINGS' | 'ERROR'>>;
 /**
  * The bounded label the live route may return. User text never carries a machine
  * path off the host: the requesting workspace is the path the route knows, and a

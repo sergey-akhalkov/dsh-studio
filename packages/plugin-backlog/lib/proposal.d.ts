@@ -13,6 +13,8 @@ import { type IdentityRecord } from './state.js';
  * repository needs another base branch.
  */
 export declare const TARGET_BRANCH = "main";
+/** A GitHub issue-closing keyword: a pull-request body must carry none of them. */
+export declare const CLOSING_KEYWORD: RegExp;
 /** One GitHub issue as the selection reads it. */
 export interface ProposalIssue {
     readonly number: number;

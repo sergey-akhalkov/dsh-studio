@@ -82,8 +82,9 @@ export function acceptedOwnerReview(input: {
   return accepted
 }
 
-/** Every reported check is green; an absent set is not a failure. */
+/** Every expected check is green; an absent set is still waiting for its CI, never green. */
 export function checksAreGreen(checks: readonly AutomationCheck[]): boolean {
+  if (checks.length === 0) return false
   return checks.every(
     (check) =>
       check.status === 'completed' &&
@@ -346,7 +347,10 @@ export async function issueAutomationReceipt(
       .join(', ')
     return {
       ok: false,
-      reason: `pull-request checks are not green${failed === '' ? '' : `: ${failed}`}; no receipt was signed`,
+      reason:
+        input.checks.length === 0
+          ? 'no pull-request check result has arrived on the approved head yet; no receipt was signed'
+          : `pull-request checks are not green${failed === '' ? '' : `: ${failed}`}; no receipt was signed`,
     }
   }
   const digest = await planDigestAtCommit({

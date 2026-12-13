@@ -31,7 +31,7 @@ import { localRecordError } from './projection.js'
 import { concentratedFindingClasses, sanitizeReviewText, workspacePattern } from './review.js'
 import { reviewInputTree } from './review-snapshot.js'
 import { RUN_ID, type WorkflowRun } from './runs.js'
-import { numberedTasks, sectionRecordId, taskOf } from './tasks.js'
+import { numberedTasks, resolveTaskSection, sectionRecordId, taskOf } from './tasks.js'
 import type { ReviewLiveness } from './tools.js'
 
 /**
@@ -414,6 +414,16 @@ export interface WorkflowsReviewStatusService {
    * The automation monitor reads this before the archive; it writes nothing.
    */
   integrationPass(workspace: string, change: string): Promise<boolean>
+  /**
+   * The current `task-review` verdict of each requested tasks.md section, read
+   * from one workspace's settled records. The automation's lane wait reads it in
+   * each lane worktree, so only a unit that actually settled has a verdict.
+   */
+  sectionVerdicts(
+    workspace: string,
+    change: string,
+    sections: readonly string[],
+  ): Promise<Record<string, 'PASS' | 'FINDINGS' | 'ERROR'>>
 }
 
 /** Most missing checked tasks one summary names; the card's tooltip stays bounded. */
@@ -740,6 +750,49 @@ export async function summaries(
     }
   }
   return result
+}
+
+/**
+ * The current task-review verdict of every requested section that has one. The
+ * section resolves through the same parser an explicit start uses, and the
+ * settled tail is newest first, so the first row for the unit is its current
+ * verdict; a settlement of another checked set, or one that never settled, has
+ * no current verdict at all.
+ */
+export async function sectionVerdicts(
+  workspace: string,
+  change: string,
+  sections: readonly string[],
+  settled: readonly ReviewSettledEntry[],
+): Promise<Record<string, 'PASS' | 'FINDINGS' | 'ERROR'>> {
+  const verdicts: Record<string, 'PASS' | 'FINDINGS' | 'ERROR'> = {}
+  if (!CHANGE_NAME.test(change)) return verdicts
+  let markdown: string
+  try {
+    markdown = await readFile(join(workspace, 'openspec', 'changes', change, 'tasks.md'), 'utf8')
+  } catch {
+    return verdicts
+  }
+  for (const title of sections) {
+    let section: ReturnType<typeof resolveTaskSection>
+    try {
+      section = resolveTaskSection(markdown, title, change)
+    } catch {
+      continue
+    }
+    const unitKey = `section:${sectionRecordId(section.key)}`
+    // A reviewed set is current only while the section still holds exactly that
+    // checked set: the engine re-reviews a grown or shrunk section.
+    const current = new Set(section.covered.map((task) => task.id))
+    const entry = settled.find((row) => {
+      if (row.change !== change || row.unit !== 'tasks' || row.unitKey !== unitKey) return false
+      if (row.covered === undefined) return true
+      const reviewed = new Set(row.covered)
+      return reviewed.size === current.size && [...current].every((id) => reviewed.has(id))
+    })
+    if (entry !== undefined) verdicts[title] = entry.verdict
+  }
+  return verdicts
 }
 
 /** The unit one review step produces; a custom whole-scope phase reads as spec. */

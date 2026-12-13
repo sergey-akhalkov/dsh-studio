@@ -246,6 +246,7 @@ import {
   retainSettledReview,
   reviewStartCommand,
   live as reviewStatusLive,
+  sectionVerdicts as reviewStatusSectionVerdicts,
   settled as reviewStatusSettled,
   summaries as reviewStatusSummaries,
   settledFromRecords,
@@ -1901,6 +1902,20 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
       integrationPass: async (workspace, change) =>
         (await integrationArchiveRefusal(workspace, change, await definitionsFor(workspace))) ===
         undefined,
+      // The automation lane wait reads the settled verdicts of the lane's own
+      // worktree: a unit that never settled reports no verdict, never a pass.
+      sectionVerdicts: async (workspace, change, sections) => {
+        const definitions = await definitionsFor(workspace)
+        return reviewStatusSectionVerdicts(
+          workspace,
+          change,
+          sections,
+          mergeSettledReviews(
+            settledReviewsByWorkspace.get(workspace) ?? [],
+            await durableReviewsFor(workspace, definitions),
+          ),
+        )
+      },
     }
     ctx.provide('workflowsReviewStatus', reviewStatusService)
   } catch (error) {

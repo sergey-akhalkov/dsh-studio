@@ -45,22 +45,25 @@ stop and name the `dsh-studio-workflows` row as the remedy.
 4. Claim each change of the batch with `backlog_claim` (`action: "create"`, the full 40-character
    target SHA, the run id). A live claim refuses the change; never replace it. Release the claim with
    `action: "release"` only after the implementation pull request is open.
-5. For each change: `action: "dispatch"` creates `automation/impl/<name>` and one worktree per lane.
-   Start exactly one tagged worker per lane from the returned list: name it `lane-<change>-<n>` and
-   put `lane-tag: <change>#<n>` in its description. The worker works only in its returned worktree.
-   Start each due task review explicitly with `workflows` `action: "start"`, `definitionId` as returned
-   (`task-review`), and `change` plus `section`. Never enable review autostart and never write a verdict.
-6. `action: "status"` maps the review coverage to the lane wait. Only a current `PASS` completes a
-   lane; a `FINDINGS` or `ERROR` stops the run and is reported as the engine's verdict. Do not
-   implement around a failed lane.
+5. For each change: `action: "dispatch"` creates `automation/impl/<name>` at the target SHA the
+   selection verified. Pass that `sha` with the change and its lanes: a target branch that moved since
+   the selection, or a claim that names another commit, refuses the dispatch and the change is
+   re-selected. One worktree per lane. Start exactly one tagged worker per lane from the returned list:
+   name it `lane-<change>-<n>` and put `lane-tag: <change>#<n>` in its description; the worker works
+   only in its returned worktree. From that worker's session in its own worktree, start each due task
+   review with `workflows` `action: "start"`, `definitionId` as returned (`task-review`), and `change`
+   plus `section`. Never enable review autostart and never write a verdict.6. `action: "status"` reads the current `task-review` verdict of each started lane from that lane's own
+   worktree and maps it to the lane wait. Only a current `PASS` completes a lane; a `FINDINGS` or
+   `ERROR` stops the run and is reported as the engine's verdict; a lane whose review never settled,
+   and a lane whose worktree was never created, stays pending. Do not implement around a failed lane.
 7. Integrate the lane branches onto `automation/impl/<name>` with ordinary commits, run the
    repository's build and generation for every changed package, tick each task only after its review
    `PASS`, and commit the review records under `openspec/changes/<name>/reviews/`.
 8. `action: "open"` verifies the committed branch and opens the one app-authored implementation pull
    request: the code, the refreshed generated files, the checked tasks, and the review records; the
    change stays under `openspec/changes/<name>/` and the shared version does not move. The body uses
-   `Refs #<n>` only. The monitor presents the head; the owner approves it with the standard GitHub
-   review.
+   `Refs #<n>` only and never a GitHub issue-closing keyword (`Fixes`, `Closes`, `Resolves`). The
+   monitor presents the head; the owner approves it with the standard GitHub review.
 
 ## Archive path
 
@@ -68,15 +71,18 @@ The owner's `APPROVED` review on the implementation head H1 is the permission to
 authorizes the archive commit's merge.
 
 1. The monitor presents the implementation head. Once the owner approves it, `action:
-   "archive-prepare"` checks the H1 approval against the presented head, checks the receipt digest
-   against the current whole-spec `PASS`, and checks out the implementation branch.
+   "archive-prepare"` checks the H1 approval against the presented head, the local branch head, the
+   live GitHub pull-request head, and the receipt digest against the current whole-spec `PASS`, then
+   checks out the implementation branch.
 2. Run `openspec archive <name> --yes` from this session's shell. The workflows pre-execute gate is the
    authority: a missing current integration `PASS`, an open required step, or a receipt for another
    plan refuses the command and nothing moves. Never work around a refusal.
-3. `action: "archive-commit"` verifies the change moved under `openspec/changes/archive/`, commits the
-   archive and the synced specs as one commit, and pushes it as H2. The monitor presents H2; the owner
-   approves H2 with a new standard review. A green check set and the H2 approval are the merge
-   permission; the monitor merges, not this job.
+3. `action: "archive-commit"` reads the same H1 binding again immediately before the commit, verifies
+   the change moved under `openspec/changes/archive/`, commits the archive and the synced specs as one
+   commit, and pushes it as H2. A moved branch, a dismissed review, or a replaced receipt refuses the
+   commit and pushes nothing. The monitor presents H2; the owner approves H2 with a new standard
+   review. A green check set and the H2 approval are the merge permission; the monitor merges, not
+   this job.
 
 A remark after the archive commit cancels the pending merge: the monitor's `unarchive` step restores
 the change under `openspec/changes/<name>/`, the affected reviews re-run, and a new approval is

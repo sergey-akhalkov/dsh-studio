@@ -40,6 +40,10 @@ export interface MonitorEntry {
         readonly headRefName: string;
         readonly headRefOid: string;
         readonly baseRefName: string;
+        /** The account that authored the pull request: only the app's own is automation. */
+        readonly author: string;
+        /** The owner of the head repository: a fork is not the target repository. */
+        readonly headRepositoryOwner: string;
         readonly mergeable?: string | null;
     };
     readonly reviews: readonly MonitorReview[];
@@ -70,6 +74,8 @@ export interface MonitorSnapshot {
         readonly ownerLogin: string;
         readonly appLogin: string;
     };
+    /** The target repository (`owner/repo`); a pull request from another is never automated. */
+    readonly repository: string;
     readonly now: number;
     /** The inactivity window before one escalation. */
     readonly staleMs?: number;
@@ -95,7 +101,7 @@ export declare function ignoredReviewLines(input: {
     readonly ownerLogin: string;
     readonly appLogin: string;
 }): string[];
-/** Whether every check is green; a queued or failed check is not. */
+/** Whether every expected check is green; an absent set is still waiting for its CI, never green. */
 export declare function monitorChecksGreen(checks: readonly MonitorCheck[]): boolean;
 /** Plan the monitor decisions; pure over the read snapshot, so it can be tested. */
 export declare function planMonitor(input: MonitorSnapshot): MonitorDecision[];

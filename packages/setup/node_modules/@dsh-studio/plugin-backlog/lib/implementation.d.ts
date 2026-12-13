@@ -1,5 +1,5 @@
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools';
-import type { CommandRunner } from './command.js';
+import { type CommandRunner } from './command.js';
 import { type BacklogConfig } from './config.js';
 import { type ArchiveRecord, type MonitorRecord } from './state.js';
 /**
@@ -26,6 +26,11 @@ export interface ReviewStatusApi {
     summaries(workspace: string, changes: readonly string[]): Promise<Readonly<Record<string, unknown>>>;
     /** The current integration-review PASS the archive needs; read-only. */
     integrationPass?(workspace: string, change: string): Promise<boolean>;
+    /**
+     * The current task-review verdict of the requested tasks.md sections in one
+     * workspace. A unit that never settled has no entry.
+     */
+    sectionVerdicts?(workspace: string, change: string, sections: readonly string[]): Promise<Readonly<Record<string, 'PASS' | 'FINDINGS' | 'ERROR'>>>;
 }
 /** The read-only receipt check and the signing action the workflows Host provides. */
 export interface AutomationReceiptApi {
@@ -178,6 +183,8 @@ export interface DispatchInput {
     readonly root: string;
     readonly change: string;
     readonly git: CommandRunner;
+    /** The target commit the selection verified: the branch base and the claim must both name it. */
+    readonly sha: string;
     /** The lane titles the tasks.md sections name; one lane each. */
     readonly lanes: readonly string[];
     readonly signal?: AbortSignal;
@@ -214,10 +221,30 @@ export interface LaneAdvance {
  * the wait. The job never writes a verdict.
  */
 export declare function advanceLanes(reviews: readonly LaneReview[]): LaneAdvance;
-/** Map the workflows task coverage to one verdict per due lane. */
-export declare function laneReviewsFromSummary(change: string, lanes: readonly string[], summary: unknown): LaneReview[];
+/**
+ * The verdict of each lane that was actually started, read from that lane's own
+ * worktree: only a settled task review has a verdict, and a lane whose unit never
+ * settled stays pending. A lane whose worktree the dispatch never created never
+ * settles either, so it can never complete the wait.
+ */
+export declare function laneReviews(input: {
+    readonly root: string;
+    readonly change: string;
+    readonly lanes: readonly string[];
+    readonly reviews: ReviewStatusApi;
+}): Promise<LaneReview[]>;
 /** The `git push` environment the app installation token travels in, never an argument. */
 export declare function pushEnvironment(token: string, base?: NodeJS.ProcessEnv): NodeJS.ProcessEnv;
+/**
+ * The HTTPS GitHub URL every app push uses: the installation token only rides an
+ * `https://github.com/` header, so an SSH or foreign origin is never pushed with
+ * the machine's own credentials.
+ */
+export declare function appPushUrl(input: {
+    readonly root: string;
+    readonly git: CommandRunner;
+    readonly signal?: AbortSignal;
+}): Promise<string>;
 export interface ImplementationPullRequestInput {
     readonly root: string;
     readonly config: BacklogConfig;
@@ -248,6 +275,8 @@ export interface ArchiveIo {
     readonly change: string;
     readonly pullRequest: number;
     readonly git: CommandRunner;
+    /** The GitHub seam: the archive stages read the pull request's live head. */
+    readonly gh: CommandRunner;
     readonly receipts: AutomationReceiptApi;
     readonly runId: string;
     /** The app installation token for the ordinary push. */
@@ -256,9 +285,10 @@ export interface ArchiveIo {
     readonly signal?: AbortSignal;
 }
 /**
- * Verify the H1 approval, the archive-time receipt digest, and the branch head,
- * then leave the standard archive command to the agent session so the workflows
- * pre-execute gate applies. Nothing is committed here.
+ * Verify the H1 approval, the live GitHub head, the local head, and the
+ * archive-time receipt digest, then leave the standard archive command to the
+ * agent session so the workflows pre-execute gate applies. Nothing is committed
+ * here.
  */
 export declare function prepareArchive(input: ArchiveIo): Promise<{
     readonly ok: boolean;

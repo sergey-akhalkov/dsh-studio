@@ -11,7 +11,7 @@ import { localRecordError } from './projection.js';
 import { concentratedFindingClasses, sanitizeReviewText, workspacePattern } from './review.js';
 import { reviewInputTree } from './review-snapshot.js';
 import { RUN_ID } from './runs.js';
-import { numberedTasks, sectionRecordId, taskOf } from './tasks.js';
+import { numberedTasks, resolveTaskSection, sectionRecordId, taskOf } from './tasks.js';
 /**
  * The explicit start one due unit names, in the close gate's `reviewUnitText`
  * action format so the panel and the refusal steer agree. `selector` is a
@@ -416,6 +416,49 @@ export async function summaries(workspace, changes, options = {}) {
         }
     }
     return result;
+}
+/**
+ * The current task-review verdict of every requested section that has one. The
+ * section resolves through the same parser an explicit start uses, and the
+ * settled tail is newest first, so the first row for the unit is its current
+ * verdict; a settlement of another checked set, or one that never settled, has
+ * no current verdict at all.
+ */
+export async function sectionVerdicts(workspace, change, sections, settled) {
+    const verdicts = {};
+    if (!CHANGE_NAME.test(change))
+        return verdicts;
+    let markdown;
+    try {
+        markdown = await readFile(join(workspace, 'openspec', 'changes', change, 'tasks.md'), 'utf8');
+    }
+    catch {
+        return verdicts;
+    }
+    for (const title of sections) {
+        let section;
+        try {
+            section = resolveTaskSection(markdown, title, change);
+        }
+        catch {
+            continue;
+        }
+        const unitKey = `section:${sectionRecordId(section.key)}`;
+        // A reviewed set is current only while the section still holds exactly that
+        // checked set: the engine re-reviews a grown or shrunk section.
+        const current = new Set(section.covered.map((task) => task.id));
+        const entry = settled.find((row) => {
+            if (row.change !== change || row.unit !== 'tasks' || row.unitKey !== unitKey)
+                return false;
+            if (row.covered === undefined)
+                return true;
+            const reviewed = new Set(row.covered);
+            return reviewed.size === current.size && [...current].every((id) => reviewed.has(id));
+        });
+        if (entry !== undefined)
+            verdicts[title] = entry.verdict;
+    }
+    return verdicts;
 }
 /** The unit one review step produces; a custom whole-scope phase reads as spec. */
 function unitOf(step) {
