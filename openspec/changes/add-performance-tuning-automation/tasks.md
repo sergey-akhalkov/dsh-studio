@@ -1,0 +1,131 @@
+# Tasks
+
+Before dispatch, freeze and commit the shared evidence types, window identity, candidate vocabulary,
+publication decision contract, and synthetic fixture shapes together with the change artifacts. Keep
+the shared contracts in `packages/plugin-backlog/src/host/performance-contract.ts` and the shared
+fixtures in `packages/plugin-backlog/test/fixtures/performance/`. Independent lanes consume these
+committed contracts. The serial integration tail owns shared Host registration and generated output.
+
+## 1. Project-scoped evidence source — `packages/plugin-observability/src/host/`, `packages/plugin-observability/test/`
+
+- [ ] 1.1 Expose the existing trajectory reader and episode calculations through an internal read-only
+      integration boundary for a validated project population and explicit time bounds. Verify the public
+      report route, dashboard ranges, configuration, and persistence behavior remain unchanged.
+- [ ] 1.2 Reuse inherited-event exclusion, descendant joins, interval clipping, merged overlap duration,
+      distributions, and coverage calculations. Add fixtures for nested tools, parallel children, an
+      interval crossing midnight, an unlinked child, and an empty sample.
+- [ ] 1.3 Exclude research sessions and their descendants while preserving unrelated project sessions.
+      Verify that an unrelated root and an unresolved scope cannot broaden collection to every workspace.
+- [ ] 1.4 Verify current and previous equal windows, incomplete seven-day and thirty-day history,
+      unavailable percentiles, and bounded omissions. Run the affected observability reader, episode,
+      metric, process, and report suites and confirm that collection writes no files.
+
+## 2. Performance evidence and ranking — `packages/plugin-backlog/src/host/performance-evidence.ts`, `packages/plugin-backlog/src/host/performance-ranking.ts`, `packages/plugin-backlog/test/performance-evidence.test.ts`, `packages/plugin-backlog/test/performance-ranking.test.ts`
+
+- [ ] 2.1 Implement the bounded `performance_evidence` tool contract with project validation, trusted
+      scheduled occurrence bounds, the four window selectors, source coverage, exclusion inputs,
+      missing-source diagnostics, and one remedy on required-source failure. Test a late delivery,
+      unsupported window, missing root, failed required source, and absent optional source.
+- [ ] 2.2 Combine available session, workflow phase, review, build, test, CI, and interaction evidence
+      through read-only adapters. Preserve source provenance and unknown values. Verify that publication
+      time is distinguished from final review completion and that absent UI or CI evidence remains unknown.
+- [ ] 2.3 Implement independent task identification, supported dependency reconstruction, attainable
+      baseline selection, and counterfactual critical-path calculations. Test a 12-minute review reduced
+      to six minutes alongside ten-minute tests, a non-critical build, a dependent start, and an
+      unsupported dependency assumption.
+- [ ] 2.4 Compute confirmed and estimated owner savings, engineering task-minutes, and native resource
+      impacts separately. Test ten overlapping tasks with ten minutes of owner savings and 100 task-minutes
+      of engineering savings, partial overlaps, owner-decision waits, and increased resource use.
+- [ ] 2.5 Implement the evidence register, shared-cause grouping, independent sample counts, initial
+      thresholds, uncertainty calculation, source references, and baseline precedence. Test the 3/10/20
+      sample boundaries, asymmetric samples, 80% coverage, 25% uncertainty, unsupported budgets, and
+      missing factor evidence.
+- [ ] 2.6 Implement one comparison mode, conservative owner ordering, separate throughput ordering,
+      supported cost and ROI calculations, deterministic ties, and measurement-gap exposure ranking.
+      Verify that a missing direct measurement cannot promote a better-instrumented cheap candidate and
+      that unmeasured exposure is never presented as recoverable time.
+
+## 3. Window ownership, existing work, and publication — `packages/plugin-backlog/src/host/performance-window.ts`, `packages/plugin-backlog/src/host/performance-publication.ts`, `packages/plugin-backlog/test/performance-window.test.ts`, `packages/plugin-backlog/test/performance-publication.test.ts`
+
+- [ ] 3.1 Implement durable window ownership under `.dsh/backlog/performance/` using the existing lease
+      and atomic state mechanisms. Freeze the scheduled bounds, mode, candidate identity, title,
+      fingerprint, occurrence, logical run, intent, and outcome before the first public write.
+      Test competing owners, an expired lease, and a replay in a different Harness session.
+- [ ] 3.2 Reconcile findings with existing issues, active changes, related pull requests, and private
+      records by component, interval, mechanism, and acceptance criteria. Test full coverage, a proven
+      uncovered remainder, an equivalent foreign-authored issue, an uncertain association, and selection
+      of the next eligible finding without changing its actual rank.
+- [ ] 3.3 Implement the optimization-first decision, the actionable measurement-gap fallback, and the
+      quiet outcome. Verify that bare missing telemetry, unsupported causes, and failed evidence gates
+      cannot generate an optimization or an unearned measurement issue.
+- [ ] 3.4 Preserve canonical titles and use the existing publisher fingerprint and draft-label contracts.
+      Test changing dates, counts, ranks, and versions, distinct measurement and optimization identities,
+      recurrence comments, closed recurrence, preserved issue descriptions, and links to prior measurement
+      work.
+- [ ] 3.5 Enforce the frozen decision across creates, comments, reopens, and retries. With stubbed GitHub
+      responses, verify one public finding per window, sanitizer rejection, a failed read-back, recovery
+      after a successful external write, and refusal to switch candidates after an uncertain result.
+- [ ] 3.6 Implement private follow-up verification against comparable observations and recorded acceptance
+      criteria. Verify measured improvement, a missed target, pending verification after an inactive
+      window, and supported regression without automatic issue closure or owner approval.
+
+## 4. Investigation skill and operating guide — `packages/plugin-backlog/assets/backlog-performance-tuning/`, `packages/plugin-backlog/assets/backlog/SKILL.md`, `docs/plugins.md`
+
+- [ ] 4.1 Author `backlog-performance-tuning/SKILL.md` with the investigation order, installed
+      `openspec-explore` handoff, bounded evidence use, alternative-cause checks, candidate register,
+      owner gate, publication selection, and private report. Verify the skill never delegates a public
+      write to the exploration method.
+- [ ] 4.2 Define the passive, re-analysis, and isolated reproduction boundaries. Cover the 30-minute
+      investigation budget, one experiment, three repetitions, five-minute experiment budget, live-review
+      protection, throwaway environment, and prohibited interventions.
+- [ ] 4.3 Document both stable title forms, the ordered public body sections, recurrence metrics,
+      anonymized comparison, missing measurement contract, and confidentiality rules. Verify examples
+      contain no machine paths, session content, private identifiers, or approval labels.
+- [ ] 4.4 Update the backlog skill and `docs/plugins.md` with the disabled default, label prerequisite,
+      bootstrap and sync behavior, measurement modes, initial calibration policy, source limitations,
+      private state, retry behavior, and rollback. Run `pnpm exec biome check --write` on the edited
+      Markdown files and verify the resulting changes.
+
+## 5. Serial integration, delivery, and acceptance — `packages/plugin-backlog/src/host/config.ts`, `packages/plugin-backlog/src/host/index.ts`, `packages/plugin-backlog/src/host/preflight.ts`, `packages/plugin-backlog/src/host/schedule.ts`, `packages/plugin-backlog/src/host/tools.ts`, `packages/plugin-backlog/package.json`, `packages/plugin-backlog/test/config.test.ts`, `packages/plugin-backlog/test/plugin.test.ts`, `packages/plugin-backlog/test/preflight.test.ts`, `packages/plugin-backlog/test/schedule.test.ts`, `packages/plugin-backlog/test/skills.test.ts`, `packages/plugin-backlog/test/discovery.test.ts`, `packages/plugin-backlog/test/tools.test.ts`, `packages/plugin-backlog/lib/`, `packages/plugin-observability/lib/`, `packages/setup/`, `resource:setup-generation`
+
+- [ ] 5.1 Integrate the committed contracts and independently checked lanes. Register the disabled
+      `performance-tuning` discovery default with the daily 03:00 UTC rule and cap 1, the bundled skill,
+      its publishable asset, and the read-only Host tool. Verify existing registry overrides, kind
+      validation, label keys, discovery defaults, and catalog descriptions remain correct.
+- [ ] 5.2 Wire the main-project evidence context and trusted scheduled occurrence into the existing
+      fresh-session discovery delivery. Add conditional prerequisite checks for the label, skills, and
+      tools. Verify initial installation schedules nothing, bootstrap creates exactly one enabled task,
+      repeated bootstrap is idempotent, and sync updates or removes only the owned task.
+- [ ] 5.3 Connect the performance window decision to the shared `backlog_publish` path without changing
+      the common fingerprint, label map, new-issue cap semantics, monitor, or unrelated jobs. Verify an
+      unsolicited second finding cannot bypass the window decision through the registered Host tool.
+- [ ] 5.4 Run an isolated end-to-end acceptance in a throwaway `DSH_HOME` with a fake project, independent
+      automation checkout, synthetic session and workflow history, and stubbed schedule and GitHub
+      services. Verify all selection modes, both issue types, quiet completion, recurrence, interruption,
+      fresh-session replay, research exclusion, private state placement, and unchanged working trees
+      and indexes. Confirm that no production service or owner profile is modified.
+- [ ] 5.5 Calibrate the initial thresholds and investigation budget against representative independent
+      workload samples. Record sample availability, uncertainty, coverage, unsupported source areas,
+      and the cost of the investigation. Retain the documented initial values where evidence does not
+      justify a change.
+- [ ] 5.6 Run `pnpm design:mockups:check add-performance-tuning-automation` and
+      `openspec validate add-performance-tuning-automation --strict`. Verify the interface requires no
+      mockup and the complete delta scenarios pass validation.
+- [ ] 5.7 Regenerate and build the shipped output with the repository commands when no live review is
+      running. Commit the generated plugin and setup artifacts with their sources. Run `pnpm gen:check`,
+      `pnpm validate:repo`, `pnpm validate:composition`, `pnpm validate:installer`, and
+      `pnpm workflows:parity --check`. Verify the rebuilt committed output has no drift.
+- [ ] 5.8 Run the full `pnpm check` once for the pinned integration batch with the configured worker pool.
+      Verify the affected suites and full gate pass, the parent backlog behavior remains intact, and no
+      new install-time script or release request is introduced.
+- [ ] 5.9 Confirm that `add-backlog-automation` has supplied the main `backlog-automation` capability
+      before synchronization. Reconcile overlapping accepted registry changes, preserve unrelated
+      requirements and scenarios, and verify both capability deltas against the resulting main specs.
+
+## Workflow follow-up
+
+- Keep every checked task covered by its current committed task-review PASS and obtain the required
+  integration review.
+- Run `pnpm reviews:check --change add-performance-tuning-automation` before archiving.
+- Sync the deltas only after their parent requirements exist and archive through the existing
+  workflow-owned approval boundary.

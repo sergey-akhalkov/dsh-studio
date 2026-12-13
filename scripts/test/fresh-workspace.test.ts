@@ -87,8 +87,9 @@ describe('fresh-workspace migration', () => {
     expect(patch).toContain('automation: false')
     expect(patch).toContain('periodic: true')
     expect(patch).not.toContain('- id: dsh-studio-verification-gate')
-    // The telegram bridge and the opt-in session-retro row ship disabled.
-    expect(patch.match(/disabled: true/gu)?.length).toBe(2)
+    // The telegram bridge, the opt-in session-retro row, and the backlog
+    // automation row ship disabled.
+    expect(patch.match(/disabled: true/gu)?.length).toBe(3)
     expect(patch).toContain('verify:')
     expect(patch).toContain('maxBlocks: 8')
     expect(patch).toContain('bottleneckAge: 2')

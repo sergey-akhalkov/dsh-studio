@@ -1,0 +1,465 @@
+# Design
+
+## Context
+
+The backlog automation already owns the machine-local job registry, bootstrap, sync, scheduled sessions,
+dedicated automation checkout, GitHub App identity, job leases, publication records, and owner board.
+
+The existing discovery methods investigate one bounded area and publish evidence without implementing a
+fix. The refactoring and exploratory-testing methods require evidence for ranking factors and retain
+rejected candidates. Performance tuning adopts that discipline and expresses the value of an optimization
+in recoverable time.
+
+The observability plugin derives episodes, merged intervals, distributions, parallel width, worker
+activity, failure groups, and coverage from existing session trajectories. Workflows records paired
+pre-step phases and review evidence. Test runtime measurements and some build and CI timings are
+available when their producers have recorded them. UI rendering, actual owner attention, and complete
+cross-session dependencies are only partially observable.
+
+The performance job must distinguish those limitations from measured zero values.
+
+## Goals / Non-Goals
+
+**Goals**
+
+- Find the most expensive defensible bottleneck across the engineering cycle each day.
+- Compare candidates using recoverable owner waiting time and retain a separate throughput ranking.
+- Produce one actionable public finding at most per observation window.
+- Turn a demonstrated measurement limitation into a bounded measurement request when it prevents a
+  performance decision.
+- Detect recurrence and verify the effect of completed work.
+- Preserve the existing owner approval and backlog publication boundaries.
+
+**Non-goals**
+
+- Implementing fixes, editing production files, creating OpenSpec changes, or granting approval.
+- Scheduling a second automation system or creating an independent GitHub publisher.
+- Instrumenting every component before the first useful investigation.
+- Adding a performance dashboard, continuous profiler, mandatory benchmark, or persisted metrics log.
+- Inferring human attention, causation, or compute consumption from elapsed time alone.
+
+## Decisions
+
+### D1. Add one backlog discovery job
+
+Register the following default in `DEFAULT_JOBS`.
+
+| Field | Value |
+| --- | --- |
+| `id` | `performance-tuning` |
+| `kind` | `discovery` |
+| `skill` | `backlog-performance-tuning` |
+| `enabled` | `false` |
+| `rrule` | `DTSTART:20260101T030000Z\nRRULE:FREQ=DAILY` |
+| `cap` | `1` |
+
+The existing registry applies machine-local overrides by id. Bootstrap creates
+`Backlog: performance-tuning` with `target: new` and the automation checkout as `create.cwd`.
+Sync retains its existing ownership and removal rules.
+
+The skill invokes the installed `openspec-explore` method for the investigation. The surrounding
+performance protocol owns evidence collection, selection, and publication after exploration returns.
+
+The prompt carries the private registry marker and the main evidence root through shared discovery
+context. The scheduled delivery supplies a trustworthy occurrence time. Neither value is inferred from
+the model's description of its surroundings.
+
+The enabled job requires the performance skill, exploration method, evidence tool, publisher, and
+`performance-optimization` label. Pass the label as a draft label. Keep the existing `LabelMap` and
+the shared publisher's label selection unchanged.
+
+A standalone plugin would duplicate scheduling, identity, checkout ownership, and publication.
+Extending refactoring would combine two different selection criteria and acceptance contracts.
+
+### D2. Measure recoverable critical-path time
+
+A task is an independently identifiable engineering result. Operations, tool calls, worker sessions,
+and nested steps belong to the result they help produce.
+
+For each candidate, reconstruct the supported dependencies of the affected task. Replace only the
+candidate's demonstrated avoidable work with an attainable baseline and recompute dependent operation
+boundaries.
+
+`RecoverableTime = max(0, criticalPath(observed) - criticalPath(candidateFixed))`
+
+For example, a 12-minute review and a 10-minute test run execute in parallel. Reducing the review to
+six minutes returns two minutes to the result.
+
+Merge overlapping intervals before measuring owner wait. Preserve necessary work, independent parallel
+operations, queue dependencies, and required verification. Exclude waits for the owner's own decision.
+
+When the dependency structure supports only a lower bound, report that bound and its assumptions.
+When no defensible effect can be established, the effect remains `unknown`.
+
+Group symptoms that share a demonstrated underlying mechanism. Evaluate each candidate against the same
+observed state. Never add independent candidate estimates into a promised total when their effects overlap.
+
+### D3. Maintain three independent impacts
+
+| Metric | Unit | Calculation |
+| --- | --- | --- |
+| `OwnerImpact` | minutes per day | Reduction in the union of applicable owner-wait intervals |
+| `EngineeringImpact` | task-minutes per day | Sum of recoverable time across independent affected tasks |
+| `ResourceImpact` | native measured units | Observed consumption minus supported optimized consumption |
+
+For a window of `D` days, calculate owner impact as the difference between the durations of the observed
+and optimized interval unions divided by `D`.
+
+Calculate engineering impact as the sum of task-level recoverable time divided by `D`. Count nested
+operations once within their owning task.
+
+Preserve CPU time, runner-minutes, tokens, and other supported resource units independently. Preserve a
+measured resource increase as a negative saving.
+
+The primary ranking uses owner impact. A second ordering of the same register uses engineering impact.
+Resource consumption provides context and regression guardrails.
+
+A blended score would introduce an arbitrary exchange rate between human waiting, task duration, and
+compute resources.
+
+### D4. Select one owner-wait mode for the whole ranking
+
+Keep two owner measurements.
+
+- `OwnerConfirmed` uses intervals with direct evidence that the owner was blocked by the result.
+- `OwnerEstimated` uses the supported reduction in time to an independently identified required result.
+
+The selection mode applies to the complete comparison.
+
+| Mode | Selection rule |
+| --- | --- |
+| `confirmed` | Comparable direct blocking evidence covers the material contenders. |
+| `estimated` | Direct evidence is insufficient, but comparable time-to-result estimates are supported. |
+| `insufficient` | Neither basis supports a defensible ranking. |
+
+A material contender is a measured candidate whose supported range could affect the winner. Missing
+owner evidence for such a candidate prevents a confirmed comparison.
+
+Keep confirmed values visible in estimated mode. Exclude ungrounded candidates from the comparison with
+an explicit reason. State the unmeasured surface and qualify the winner accordingly.
+
+Session activity, an open episode, a parent waiting for a worker, and the absence of another user message
+do not establish human blocking. Background work contributes to engineering impact when measurable.
+
+### D5. Anchor observation windows to scheduled delivery
+
+Use the scheduled occurrence instant `T` in UTC.
+
+| Selector | Half-open window | Purpose |
+| --- | --- | --- |
+| `current` | `[T - 24h, T)` | Current exposure and winner |
+| `previous` | `[T - 48h, T - 24h)` | Previous equal-window comparison |
+| `recent` | `[T - 7d, T)` | Independent repetitions and stability |
+| `historical` | `[T - 30d, T)` | Historical context and degradation |
+
+A late delivery and a retry retain the original `T`. An unavailable occurrence identity stops selection
+with a remedy instead of silently shifting the window.
+
+Use explicit window boundaries with the existing trajectory reader. The dashboard's local-hour and
+local-day buckets remain unchanged.
+
+Clip intervals at boundaries and count each event once. Derive longer-window context from comparable
+observations. The daily ranking uses the current window's actual exposure and frequency.
+
+Separate growth in occurrence count from growth in per-occurrence latency. A first run can publish with
+sufficient current evidence even when longer history is unavailable.
+
+### D6. Gate evidence before ranking
+
+Each candidate records its stable identity, component, loss class, affected surface, occurrences,
+independent samples, affected tasks, distributions, measured excess, coverage, baseline, impact range,
+source limitations, and evidence references.
+
+Use the following evidence levels.
+
+| Level | Meaning |
+| --- | --- |
+| `signal` | An anomaly worth investigating, retained privately. |
+| `measured` | Repeatable observations and a comparable baseline support ranking. |
+| `verified` | Evidence establishes the mechanism, a reachable saving, and a verification path. |
+
+Use seven evidence-referenced factors on a 0-3 scale.
+
+| Factor | Meaning | 0 | 3 |
+| --- | --- | --- | --- |
+| `Q` | Measurement quality | Unsupported | Controlled, reproducible measurement |
+| `A` | Cause confidence | Unknown mechanism | Isolated mechanism |
+| `S` | Persistence | Isolated event | Consistent recurrence |
+| `G` | Growth | No supported growth | Reproduced degradation with load |
+| `E` | Effort | Small local change | Broad architectural change |
+| `R` | Regression risk | Isolated behavior | Critical cross-component contracts |
+| `F` | Verification difficulty | Ready measurement | Difficult verification environment |
+
+Intermediate scores cite the evidence supporting their position between the anchors. An unavailable
+factor remains `unknown`. A calculation requiring that factor is unavailable until evidence exists.
+
+Initial calibration values are as follows.
+
+| Criterion | Starting value |
+| --- | ---: |
+| Current affected observation | 1 |
+| Independent direct observations within seven days | 3 |
+| Comparative observations on each side | 10 |
+| Statistical hypothesis observations on each side | 20 |
+| Applicable measurement coverage | 80% |
+| Maximum relative uncertainty | 25% |
+| Minimum `Q` and `A` for optimization publication | 2 each |
+
+Apply the sample requirement appropriate to the claim. Repeated operations inside a single independent
+run contribute to exposure while providing one independent run sample.
+
+For supported lower and upper impact bounds `L` and `U`, use
+`EstimatedImpact = (U + L) / 2` and `Uncertainty = (U - L) / (U + L)` when the denominator is positive.
+This is sensitivity to the supported assumptions. It makes no statistical confidence claim.
+
+A verified optimization requires positive supported recoverable impact, the applicable evidence
+thresholds, and a verification method. A missing required factor or an unsupported bound prevents the
+corresponding claim.
+
+Rank by conservative owner impact. For overlapping plausible ranges, compare engineering impact,
+evidence quality, persistence, growth, and optimization cost in that order. Resolve a remaining tie by
+stable candidate identity.
+
+`Cost = (E + 1) * (R + F + 1)`
+
+`OwnerROI = OwnerImpact / Cost`
+
+`EngineeringROI = EngineeringImpact / Cost`
+
+ROI is supporting evidence for comparable candidates. A cheap low-impact optimization cannot displace
+a clearly higher-impact candidate merely because its implementation is easier.
+
+Calibrate these initial thresholds against representative observations. Keep the initial policy in one
+tested location without expanding the machine-local registry with tuning knobs.
+
+### D7. Require an attainable baseline
+
+Prefer the following sources in order.
+
+1. Controlled measurement with the suspected cause removed.
+2. Comparable successful execution without the delay.
+3. Confirmed historical performance under comparable conditions.
+4. A stated budget with demonstrated attainability.
+
+Record revision, workload, cache conditions, concurrency, and relevant environment differences when
+available. Explain exclusions and comparisons that remain uncertain.
+
+A budget breach establishes a symptom. The recoverable portion requires separate evidence.
+
+### D8. Publish two finding types through one label
+
+An `optimization` finding describes a verified loss. Its title begins with `[Performance][Optimize]`.
+
+A `measurement-gap` finding describes a demonstrated inability to make a performance decision about a
+measured costly scenario. Its title begins with `[Performance][Measure]`.
+
+Both use `performance-optimization`.
+
+A measurement finding requires observed exposure, the precise missing interval or dimension, the
+blocked decision, a check of existing sources, and a bounded measurement acceptance test. Missing
+telemetry alone is insufficient.
+
+Rank qualifying gaps by measured unobserved exposure. When coverage is duration-weighted,
+`UnmeasuredExposure = Exposure * (1 - Coverage)`. With count-only coverage, sum known durations of
+affected scenarios directly. Keep recoverable time unknown until supported.
+
+Select an eligible optimization before considering a measurement gap. A publisher error cannot trigger
+a switch to the other finding type.
+
+### D9. Preserve one canonical identity per finding
+
+Use a stable identity built from finding type, component, and normalized mechanism or missing
+measurement. Resolve known equivalent findings before selecting the canonical title.
+
+Examples of canonical titles are:
+
+- `[Performance][Optimize] Workflows - eliminate repeated history verification`
+- `[Performance][Measure] Workflows - measure review request-to-admission latency`
+
+Dates, counts, percentages, ranks, and versions belong in the body.
+
+Reuse `fingerprintOf` from the backlog publisher. It hashes the job id, a newline, and the trimmed,
+whitespace-normalized, lowercase title with SHA-256 and retains the first 16 hexadecimal characters.
+
+A measurement finding and a later proven optimization have different identities. Link the optimization
+to the measurement issue. Preserve both original descriptions.
+
+The existing publisher updates an open canonical issue once per occurrence and reopens a proven closed
+recurrence. It verifies the app author and hidden marker before adopting an existing issue.
+
+### D10. Separate ranking from publication eligibility
+
+Retain every supported candidate in the register. Compare the component, interval, mechanism, and
+acceptance criteria against existing issues, active changes, and related pull requests.
+
+| Existing work | Publication behavior |
+| --- | --- |
+| Fully covered with an eligible canonical issue | Add fresh evidence to that issue. |
+| Fully covered without an eligible canonical issue | Retain the association privately and suppress a duplicate. |
+| Partly covered | Evaluate only the independently proven uncovered remainder. |
+| Equivalent issue owned by another author | Preserve the issue and suppress automatic duplication. |
+| Implemented with insufficient follow-up evidence | Keep verification pending. |
+| Verified improvement | Record the comparison privately and stop recurrence comments. |
+| Proven recurrence after closure | Reopen the canonical issue with fresh evidence. |
+
+When the highest-ranked candidate has no eligible public action, select the highest-ranked candidate
+that does. Preserve its actual rank and explain the selection.
+
+The initial related-work inventory includes `reduce-review-start-latency`,
+`improve-session-responsiveness`, and `speed-up-openspec-panel`. Discover active changes from the
+project on every run instead of hardcoding those names into selection.
+
+Absence of observations never closes an issue automatically.
+
+### D11. Keep collection deterministic and investigation read-only
+
+The backlog Host registers the read-only `performance_evidence` tool. Its inputs are `window`, `root`,
+and optional `exclude` session ids.
+
+The window selector accepts `current`, `previous`, `recent`, and `historical`. Resolve its bounds from
+the trusted scheduled occurrence. Resolve `root` against the bound main project.
+
+A successful response contains `window` with `from`, `to`, and `label`, `mode`, `candidates`, `sources`,
+`coverage`, and `missing`.
+
+Each candidate includes its stable id, type, component, occurrence and independent sample counts,
+affected tasks, supported p50/p90/p95 values, measured excess, baseline and source, owner estimates,
+engineering and resource impacts, quality and cause-confidence evidence, possible shared mechanisms,
+and evidence references.
+
+Return one size-capped aggregate bundle per call. Report truncation and omitted counts. Never return
+a transcript, raw event dump, or invented zero for a missing sample.
+
+A missing or unreadable root, unsupported window, or failed required source returns `ok: false` with
+a reason and one remedy line. An unavailable optional source contributes a coverage limitation and
+unknown measurements. Collection never mutates investigation or publisher state.
+
+Reuse existing observability calculations behind an internal source boundary. Keep the public
+observability report, configurations, event semantics, and in-memory caching contract intact.
+The performance tool and its multi-source interpretation belong to the backlog job.
+
+The model investigates causal mechanisms, challenges alternatives, and prepares a finding from the
+bounded evidence. It does not derive authoritative totals from raw logs.
+
+### D12. Bind measurement to the main project
+
+The automation checkout contains the job's private state. The scheduled investigation reads the main
+project population explicitly.
+
+Bind the main root to the bootstrap registry and validate it before collection. Refuse an unrelated
+root. Never fall back to every workspace when a project cannot be resolved.
+
+Exclude the current investigation, its child sessions, and previously identified performance research
+sessions from measured work. Caller-provided exclusions can narrow the population further.
+
+Reuse the project's session query and available workflow data without advancing session-retrospective
+positions or changing the owner's checkout.
+
+### D13. Bound experiments and preserve the owner gate
+
+Allow passive analysis, recomputation over existing evidence, and a bounded isolated reproduction.
+
+Start with a 30-minute investigation budget. Allow one isolated experiment for the selected candidate,
+up to three repetitions, with a combined five-minute experiment budget inside the investigation budget.
+
+An experiment uses an existing safe fixture in a throwaway environment. It must leave the main and
+automation working trees and indexes unchanged, avoid live reviews and production services, and keep
+its results outside the normal workload population.
+
+The job never installs dependencies, edits production code or configuration, adds instrumentation,
+starts production workflows, performs a live rebuild, creates a change, commits, or approves work.
+
+When reproduction requires intervention, retain the limitation and evaluate the applicable finding
+contract. A timeout ends the investigation with the evidence collected so far.
+
+### D14. Start with existing telemetry and enforce one durable window decision
+
+Read available session trajectories, workflow phases, review records, build and test measurements,
+authorized CI timing, and existing interaction evidence. Keep unavailable areas explicit. A scheduled
+job does not require universal instrumentation.
+
+Use the existing backlog lease and git-ignored journal. Store one window record under
+`.dsh/backlog/performance/`, keyed by the UTC scheduled instant in a filesystem-safe form such as
+`20261214T030000Z.json`.
+
+Create the window ownership record before publication work. Atomically freeze the selected candidate
+before the first public write. Record the window bounds, selection mode, type, stable id, canonical
+title, fingerprint, occurrence, logical run identity, selected publication intent, and outcome.
+
+The publication path accepts only the frozen selection. Reuse the shared `backlog_publish` tool with
+job `performance-tuning`, the canonical title, sanitized body, draft label, stable occurrence, and
+logical run identity.
+
+The shared publisher cap counts new issues per run. The performance window decision also covers
+comments and reopens. A confirmed or quiet window is terminal. A rejected draft stays associated with
+its selected candidate. An uncertain GitHub result remains pending until read-back reconciliation.
+
+Retry the same intent after interruption. Never select a replacement finding for a window with an
+existing publication intent. Keep the shared publisher, scheduler, and monitor independent of
+performance-specific ranking logic.
+
+The full candidate register, evidence references, rejected candidates, coverage limitations, and
+publication diagnostics stay in the private run report.
+
+## Public issue contract
+
+Use the following section order for both finding types.
+
+1. Expected daily impact table with confirmed and estimated owner time, engineering time, measured
+   resources, ranks, evidence quality, and cause confidence.
+2. Selection rationale and a short anonymized candidate comparison.
+3. Observed window, independent samples, occurrences, coverage, baseline provenance, and applicable
+   formula with substituted values.
+4. Root cause and reproduction, or the observed costly scenario and exact attribution gap.
+5. Optimization direction or required measurement.
+6. Checkable acceptance criteria.
+7. Correctness, verification, privacy, and resource guardrails.
+8. Related issues and active changes.
+
+A recurrence comment preserves this order and includes previous and current observations, their delta,
+and the change in affected tasks. Unsupported values remain explicitly unknown.
+
+Every public write passes the existing publisher sanitizer. Public evidence uses repository-relative
+tracked paths and reproducible conditions. Keep secrets, local machine paths, session ids, quotations,
+raw logs, and private operational references out of public content.
+
+## Risks / Trade-offs
+
+- Direct owner blocking may be unavailable. Estimated mode keeps the distinction visible.
+- Missing dependencies can inflate recoverable-time estimates. Require a supported path or lower bound.
+- Historical workloads can differ. Record comparison conditions and reject unsupported baselines.
+- The initial thresholds can suppress rare problems or admit noisy ones. Calibrate with representative
+  fixtures and observed workload distributions.
+- A measurement gap can become an unbounded instrumentation request. Require observed cost and a
+  specific blocked decision.
+- A repeated delivery can reach GitHub after an interrupted write. Freeze one intent and reconcile it
+  before retrying.
+- Concurrent backlog changes modify the registry requirement. Reconcile their accepted requirements
+  before synchronization and preserve unrelated scenarios.
+
+## Validation
+
+The plan is checked by two intake-gate commands, each run once as a standalone foreground command
+(the gate compares the command text exactly, so no pipe, suffix, or compound form qualifies):
+
+```text
+openspec validate add-performance-tuning-automation --strict
+pnpm design:mockups:check add-performance-tuning-automation
+```
+
+The mockup check passes because `interface.md` records `mockup: none` and the change adds no user
+interface. The strict validation must exit zero; the archive itself stays blocked until the parent
+`add-backlog-automation` capability exists in the main specs, because this change's
+`backlog-automation` delta modifies requirements the parent introduces.
+
+## Migration / Rollback
+
+Ship the new job disabled. Existing registry files retain their behavior. The owner provisions the
+single required label, enables the job, and uses the existing backlog bootstrap or sync operation.
+
+Disable the job and sync to remove its owned schedule. Preserve historical issues, private publication
+records, pending evidence, and unrelated schedules. A package downgrade follows the setup's existing
+rollback procedure.
+
+Sync the backlog delta after the parent capability exists in the main specs. Reconcile any intervening
+registry additions before applying the complete modified requirements.
