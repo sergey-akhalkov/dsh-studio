@@ -179,14 +179,21 @@ export function createRuntime(ctx: ClientContextLike, options: RuntimeOptions): 
   let timer: ReturnType<typeof setTimeout> | undefined
   let started = false
   let stopped = false
+  let lastStatus: ReadonlyMap<string, SessionStatusEntry> | undefined
 
   const rows = (): SessionObservation[] | undefined => {
     let status: ReadonlyMap<string, SessionStatusEntry> | undefined
     let list: SessionListState | undefined
     try {
-      status = uiSession?.sessionStatus?.getSnapshot()
+      const source = uiSession?.sessionStatus
+      if (source !== undefined) {
+        const snapshot = source.getSnapshot()
+        lastStatus = new Map(snapshot)
+        status = snapshot
+      }
     } catch {
-      status = undefined
+      // A failed status read keeps the last good snapshot until the next one.
+      status = lastStatus
     }
     try {
       list = sessions?.list?.getSnapshot()
@@ -266,14 +273,13 @@ export function createRuntime(ctx: ClientContextLike, options: RuntimeOptions): 
   }
 
   const open = (sessionId: string): void => {
-    // Only an opening service that accepted the session clears the finished
-    // signal; a missing or failing one leaves it for the next observation.
+    // Activation selects the session; the engine clears its trace only once a
+    // fresh snapshot confirms the focused, visible conversation view.
     const workspace = service<WorkspaceFace>(ctx, 'uiWorkspace')
     const openSession = workspace?.openSession
     if (openSession !== undefined) {
       try {
         openSession.call(workspace, sessionId)
-        engine.markViewed(sessionId)
       } catch {
         // The session may have gone away; the trace keeps its signal.
       }
@@ -324,7 +330,7 @@ export function createRuntime(ctx: ClientContextLike, options: RuntimeOptions): 
           fallbackTried = true
           const live = factsOf()
           if (!live.enabled) return
-          if (!engine.hasUnseenFinished(event.sessionIds)) return
+          if (!engine.hasUnseenFinished(event.generations)) return
           const audio = live.sound && live.hasAudio && live.audioUnlocked
           if (engine.claimSound(audio)) {
             played = true

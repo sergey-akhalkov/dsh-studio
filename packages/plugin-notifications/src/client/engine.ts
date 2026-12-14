@@ -71,6 +71,7 @@ export type AttentionEvent =
   | {
       readonly kind: 'finished'
       readonly sessionIds: readonly string[]
+      readonly generations: readonly number[]
       readonly channels: ChannelPlan
     }
 
@@ -120,8 +121,9 @@ export class AttentionEngine {
   private readonly runs = new Map<string, RunState>()
   private readonly pending = new Map<string, PendingFinish>()
   private readonly waiting = new Map<string, string>()
-  private readonly finishedTrace = new Set<string>()
+  private readonly finishedTrace = new Map<string, number>()
   private readonly waitingTrace = new Map<string, string>()
+  private finishGeneration = 0
   private burst: Burst | undefined
   private lastSoundAt: number | undefined
   private muted = false
@@ -144,13 +146,17 @@ export class AttentionEngine {
 
   /** The current title trace: waiting sessions plus unseen finished sessions. */
   trace(): AttentionTrace {
-    const sessions = [...new Set([...this.waitingTrace.keys(), ...this.finishedTrace])]
+    const sessions = [...new Set([...this.waitingTrace.keys(), ...this.finishedTrace.keys()])]
     return { sessions, count: sessions.length }
   }
 
-  /** True while at least one finished signal from the event is still unseen. */
-  hasUnseenFinished(sessionIds: readonly string[]): boolean {
-    return sessionIds.some((id) => this.finishedTrace.has(id))
+  /** True while at least one finish generation from this event is still unseen. */
+  hasUnseenFinished(generations: readonly number[]): boolean {
+    if (generations.length === 0) return false
+    for (const active of this.finishedTrace.values()) {
+      if (generations.includes(active)) return true
+    }
+    return false
   }
 
   /** Claim the shared sound rate limit when delivery found the OS post failed. */
@@ -240,7 +246,8 @@ export class AttentionEngine {
         this.finishedTrace.delete(id)
         continue
       }
-      this.finishedTrace.add(id)
+      this.finishGeneration += 1
+      this.finishedTrace.set(id, this.finishGeneration)
       this.enqueueBurst(id, finish.long, finish.due, now)
     }
 
@@ -248,6 +255,7 @@ export class AttentionEngine {
       const burst = this.burst
       this.burst = undefined
       const ids: string[] = []
+      const generations: number[] = []
       const longs = new Map<string, boolean>()
       for (const [id, member] of burst.members) {
         if (viewing(facts, id)) {
@@ -255,6 +263,8 @@ export class AttentionEngine {
           continue
         }
         ids.push(id)
+        const generation = this.finishedTrace.get(id)
+        if (generation !== undefined) generations.push(generation)
         longs.set(id, member.long)
       }
       if (ids.length > 0) {
@@ -267,6 +277,7 @@ export class AttentionEngine {
         events.push({
           kind: 'finished',
           sessionIds: ids,
+          generations,
           channels: { system: canUseSystem(facts), sound },
         })
       }
