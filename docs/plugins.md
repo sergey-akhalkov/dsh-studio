@@ -341,6 +341,14 @@ from the current `PASS`, and the merge waits for a second approval of the archiv
 read-only owner board lists both pull requests of a change, its state and the next owner action. Full
 setup, limits and rollback are in [backlog-automation.md](backlog-automation.md).
 
+The same bundle carries the issue-driven OpenSpec lifecycle: authenticated owner stage labels
+(`openspec-explore`, `openspec-propose`, `openspec-apply`, and their done/ready status labels),
+one persistent `new_once` session per participating issue with an optional Host-written `sessionId`
+routing marker, shared-change coordination, direct apply entry, one owner approval of the
+implementation head H1 that authorizes the verified archive-only H2 merge without a second
+approval, and release pull-request updates in place. The row remains disabled until explicit
+owner activation after #55 closes; installation creates no schedules.
+
 ### Performance tuning
 
 The `performance-tuning` discovery job ships **disabled** by default with skill

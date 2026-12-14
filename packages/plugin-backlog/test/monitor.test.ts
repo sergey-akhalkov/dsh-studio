@@ -6,11 +6,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import type { CommandResult, CommandRunner } from '../src/host/command.ts'
 import { parseBacklogConfig } from '../src/host/config.ts'
 import type { GithubApi } from '../src/host/github.ts'
-import {
-  type AutomationReceiptApi,
-  commitArchive,
-  type ReviewStatusApi,
-} from '../src/host/implementation.ts'
+import type { AutomationReceiptApi, ReviewStatusApi } from '../src/host/implementation.ts'
 import {
   acceptedMonitorApproval,
   buildMonitorTool,
@@ -26,6 +22,7 @@ import {
 import {
   readApproval,
   readMonitorRecord,
+  readPresentation,
   writeApproval,
   writeIdentity,
   writeMonitorRecord,
@@ -476,10 +473,12 @@ describe('monitor context and successor rules', () => {
     await current.tool.execute({ action: 'scan' }, EXEC)
     expect((await readMonitorRecord(current.root, 5))?.failures).toBe(1)
     // A repeated poll of the same attempt and a second failed job in it do not count again.
-    failedChecks[0] = { ...failedChecks[0]!, name: 'ci', run_attempt: 1 }
+    const firstCheck = failedChecks[0]
+    if (firstCheck === undefined) throw new Error('missing check')
+    failedChecks[0] = { ...firstCheck, name: 'ci', run_attempt: 1 }
     await current.tool.execute({ action: 'scan' }, EXEC)
     expect((await readMonitorRecord(current.root, 5))?.failures).toBe(1)
-    failedChecks[0] = { ...failedChecks[0]!, run_attempt: 2 }
+    failedChecks[0] = { ...firstCheck, name: 'ci', run_attempt: 2 }
     await current.tool.execute({ action: 'scan' }, EXEC)
     expect((await readMonitorRecord(current.root, 5))?.failures).toBe(2)
   })
@@ -571,6 +570,7 @@ describe('monitor context and successor rules', () => {
       commentId: 1,
     })
     await writeApproval(current.root, 5, { reviewId: 5, commitSha: HEAD, approvedAt: APPROVED_AT })
+    await writeMonitorRecord(current.root, 5, { processedReviews: [5] })
     await mkdir(join(current.root, '.dsh', 'backlog', 'archives'), { recursive: true })
     await writeFile(
       join(current.root, '.dsh', 'backlog', 'archives', '5.json'),
@@ -610,6 +610,21 @@ describe('monitor context and successor rules', () => {
       return ok()
     })
     const gh = new Stub((command, args) => {
+      if (command === 'gh' && args[0] === 'pr' && args[1] === 'list') {
+        return ok(
+          JSON.stringify([
+            {
+              number: 5,
+              headRefName: 'automation/impl/auth',
+              headRefOid: HEAD,
+              baseRefName: 'main',
+              author: { login: IDENTITY.appLogin },
+              headRepositoryOwner: { login: 'owner' },
+              mergeable: 'MERGEABLE',
+            },
+          ]),
+        )
+      }
       if (command === 'gh' && args[0] === 'pr' && args[1] === 'view') {
         return ok(
           JSON.stringify({
@@ -630,23 +645,173 @@ describe('monitor context and successor rules', () => {
       }
       return ok()
     })
-    const result = await commitArchive({
-      root: current.root,
-      change: 'auth',
-      pullRequest: 5,
-      git: slowGit,
+    const tool = buildMonitorTool({
+      resolveRoot: () => current.root,
       gh,
-      receipts: current.receipts,
-      runId: 'run-1',
-      job: 'monitor',
-      token: 'app-token',
-      h1: HEAD,
-      now: NOW,
-      clock: () => nowHolder.value,
+      git: slowGit,
+      token: () => Promise.resolve('app-token'),
+      api: current.api,
+      receipts: () => current.receipts,
+      reviews: () => current.reviews,
+      readConfig: () => ({
+        ...parseBacklogConfig(undefined, current.root),
+        repository: 'owner/repo',
+      }),
+      now: () => nowHolder.value,
     })
+    const result = (await tool.execute(
+      { action: 'commit-archive', pullRequest: 5, runId: 'run-1', h1: HEAD },
+      EXEC,
+    )) as { ok: boolean; reason?: string }
     expect(result.ok).toBe(false)
     expect(result.reason).toMatch(/expired/u)
     expect(slowGit.calls.some((call) => call.args[0] === 'commit')).toBe(false)
+  })
+
+  it('converts a legacy H2 approval wait only after verifying the original live H1 approval and exact archive-only successor', async () => {
+    const reviews = [
+      {
+        id: 5,
+        user: { login: 'owner' },
+        state: 'APPROVED',
+        commit_id: HEAD,
+        submitted_at: APPROVED_AT,
+      },
+      {
+        id: 6,
+        user: { login: 'owner' },
+        state: 'APPROVED',
+        commit_id: NEXT,
+        submitted_at: '2026-01-01T02:00:00.000Z',
+      },
+    ]
+    const legacy = await harness({ headRefOid: NEXT, reviews })
+    await writePresentation(legacy.root, 5, {
+      headSha: NEXT,
+      presentedAt: '2026-01-01T01:30:00.000Z',
+      commentId: 1,
+    })
+    await writeApproval(legacy.root, 5, {
+      reviewId: 6,
+      commitSha: NEXT,
+      approvedAt: '2026-01-01T02:00:00.000Z',
+    })
+    await writeMonitorRecord(legacy.root, 5, {
+      processedReviews: [6],
+      archive: {
+        change: 'auth',
+        pullRequest: 5,
+        h1: HEAD,
+        h2: NEXT,
+        archivedAt: '2026-01-01T01:45:00.000Z',
+      },
+    })
+    const toolWith = (parents: string) =>
+      buildMonitorTool({
+        resolveRoot: () => legacy.root,
+        gh: legacy.gh,
+        git: new Stub((command, args) =>
+          command === 'git' && args[0] === 'rev-list' ? ok(`${parents}\n`) : ok(),
+        ),
+        token: () => Promise.resolve('app-token'),
+        api: legacy.api,
+        receipts: () => legacy.receipts,
+        reviews: () => legacy.reviews,
+        readConfig: () => ({
+          ...parseBacklogConfig(undefined, legacy.root),
+          repository: 'owner/repo',
+        }),
+        now: () => NOW,
+      })
+    const converted = (await toolWith(`${NEXT} ${HEAD}`).execute({ action: 'scan' }, EXEC)) as {
+      legacyConversions: Array<Record<string, unknown>>
+      decisions: Array<{ action: string }>
+    }
+    expect(converted.legacyConversions).toEqual([
+      { pullRequest: 5, from: NEXT, to: HEAD, reviewId: 5 },
+    ])
+    expect(converted.decisions[0]?.action).toBe('merge')
+    expect(await readPresentation(legacy.root, 5)).toMatchObject({ headSha: HEAD })
+    expect(await readApproval(legacy.root, 5)).toMatchObject({ reviewId: 5, commitSha: HEAD })
+
+    const invalid = await harness({ headRefOid: NEXT, reviews })
+    await writePresentation(invalid.root, 5, {
+      headSha: NEXT,
+      presentedAt: '2026-01-01T01:30:00.000Z',
+      commentId: 1,
+    })
+    await writeApproval(invalid.root, 5, {
+      reviewId: 6,
+      commitSha: NEXT,
+      approvedAt: '2026-01-01T02:00:00.000Z',
+    })
+    await writeMonitorRecord(invalid.root, 5, {
+      processedReviews: [6],
+      archive: {
+        change: 'auth',
+        pullRequest: 5,
+        h1: HEAD,
+        h2: NEXT,
+        archivedAt: '2026-01-01T01:45:00.000Z',
+      },
+    })
+    const invalidTool = buildMonitorTool({
+      resolveRoot: () => invalid.root,
+      gh: invalid.gh,
+      git: new Stub((command, args) =>
+        command === 'git' && args[0] === 'rev-list'
+          ? ok(`${NEXT} ${HEAD} ${'c'.repeat(40)}\n`)
+          : ok(),
+      ),
+      token: () => Promise.resolve('app-token'),
+      api: invalid.api,
+      receipts: () => invalid.receipts,
+      reviews: () => invalid.reviews,
+      readConfig: () => ({
+        ...parseBacklogConfig(undefined, invalid.root),
+        repository: 'owner/repo',
+      }),
+      now: () => NOW,
+    })
+    const refused = (await invalidTool.execute({ action: 'scan' }, EXEC)) as {
+      legacyConversions: unknown[]
+      decisions: Array<{ action: string }>
+    }
+    expect(refused.legacyConversions).toEqual([])
+    expect(refused.decisions[0]?.action).toBe('wait')
+    expect(await readApproval(invalid.root, 5)).toMatchObject({ commitSha: NEXT, reviewId: 6 })
+  })
+
+  it('renews the installation token immediately before each mutating API write', async () => {
+    const current = await harness()
+    const tokens = ['ghs_read', 'ghs_write', 'ghs_later']
+    let minted = 0
+    const tool = buildMonitorTool({
+      resolveRoot: () => current.root,
+      gh: current.gh,
+      git: current.git,
+      token: () => {
+        const value = tokens[Math.min(minted, tokens.length - 1)] ?? 'ghs_read'
+        minted += 1
+        return Promise.resolve(value)
+      },
+      api: current.api,
+      receipts: () => current.receipts,
+      reviews: () => current.reviews,
+      readConfig: () => ({
+        ...parseBacklogConfig(undefined, current.root),
+        repository: 'owner/repo',
+      }),
+      now: () => NOW,
+    })
+    await tool.execute({ action: 'present', pullRequest: 5 }, EXEC)
+    expect(minted).toBeGreaterThanOrEqual(2)
+    const post = current.api.calls.find((call) => call.method === 'POST')
+    expect(post?.token).toBe('ghs_later')
+    const reads = current.api.calls.filter((call) => call.method === 'GET')
+    expect(reads.length).toBeGreaterThan(0)
+    expect(reads.every((call) => call.token === 'ghs_read')).toBe(true)
+    expect(post?.token).not.toBe(reads[0]?.token)
   })
 })
 

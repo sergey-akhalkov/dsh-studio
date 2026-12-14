@@ -136,6 +136,12 @@ export declare function outstandingRemarks(entry: MonitorEntry, identity: Monito
 export declare function replyMarker(remark: Pick<MonitorRemark, 'id' | 'revision'>): string;
 /** Confirm that an app-authored reply exists for one owner remark. */
 export declare function remarkReplyConfirmed(entry: MonitorEntry, remark: MonitorRemark, appLogin: string): boolean;
+/**
+ * The original live H1 approval that permits converting a legacy H2 approval
+ * wait. H1 must have been approved by the owner before the archive commit, and
+ * no later changes-requested review or dismissal may supersede it.
+ */
+export declare function legacyH1Approval(entry: MonitorEntry, identity: MonitorSnapshot['identity']): OwnerReview | undefined;
 /** Plan the monitor decisions; pure over the read snapshot, so it can be tested. */
 export declare function planMonitor(input: MonitorSnapshot): MonitorDecision[];
 export interface MonitorToolDeps {

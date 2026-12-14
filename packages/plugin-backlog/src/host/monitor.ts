@@ -392,6 +392,47 @@ export function remarkReplyConfirmed(
   )
 }
 
+/**
+ * The original live H1 approval that permits converting a legacy H2 approval
+ * wait. H1 must have been approved by the owner before the archive commit, and
+ * no later changes-requested review or dismissal may supersede it.
+ */
+export function legacyH1Approval(
+  entry: MonitorEntry,
+  identity: MonitorSnapshot['identity'],
+): OwnerReview | undefined {
+  const archive = entry.monitor?.archive
+  const approval = entry.approval
+  const presentation = entry.presentation
+  if (
+    archive === undefined ||
+    approval === undefined ||
+    presentation === undefined ||
+    entry.pullRequest.headRefOid !== archive.h2 ||
+    approval.commitSha !== archive.h2 ||
+    presentation.headSha !== archive.h2
+  ) {
+    return undefined
+  }
+  const archivedAt = parseTime(archive.archivedAt)
+  let accepted: OwnerReview | undefined
+  for (const review of entry.reviews) {
+    if (review.login !== identity.ownerLogin || review.state !== 'APPROVED') continue
+    if (review.commitId !== archive.h1) continue
+    const submitted = parseTime(review.submittedAt)
+    if (submitted <= 0 || (archivedAt > 0 && submitted > archivedAt)) continue
+    if (accepted === undefined || submitted > parseTime(accepted.submittedAt)) accepted = review
+  }
+  if (accepted === undefined) return undefined
+  const superseded = entry.reviews.some(
+    (review) =>
+      review.login === identity.ownerLogin &&
+      review.state === 'CHANGES_REQUESTED' &&
+      parseTime(review.submittedAt) >= parseTime(accepted.submittedAt),
+  )
+  return superseded ? undefined : accepted
+}
+
 /** Why the monitor must not automate this pull request, or undefined when it may. */
 function foreignPullRequest(entry: MonitorEntry, input: MonitorSnapshot): string | undefined {
   const app = input.identity.appLogin.trim()
@@ -1259,6 +1300,69 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
       const repository = await repositoryOf(deps, root, token, config, signal)
       if (action === 'scan') {
         const { identity, entries } = await readSnapshot(deps, root, token, repository, signal)
+        const legacyConversions: Array<Record<string, unknown>> = []
+        for (const entry of entries) {
+          const archive = entry.monitor?.archive
+          if (archive === undefined) continue
+          const legacy = legacyH1Approval(entry, {
+            ownerLogin: identity.ownerLogin,
+            appLogin: identity.appLogin,
+          })
+          if (legacy === undefined || entry.monitor === undefined) continue
+          const parents = await deps.git.run(
+            'git',
+            ['rev-list', '--parents', '-n', '1', archive.h2],
+            { cwd: root, ...(signal === undefined ? {} : { signal }) },
+          )
+          const ids = parents.stdout
+            .trim()
+            .split(/\s+/u)
+            .filter((value) => value !== '')
+          if (
+            parents.exitCode !== 0 ||
+            ids.length !== 2 ||
+            ids[0] !== archive.h2 ||
+            ids[1] !== archive.h1
+          ) {
+            continue
+          }
+          const receipts = deps.receipts()
+          if (receipts !== undefined) {
+            try {
+              const verified = await receipts.verify({
+                workspace: root,
+                change: archive.change,
+                commit: archive.h1,
+                ...(signal === undefined ? {} : { signal }),
+              })
+              if (!verified.ok) continue
+            } catch {
+              continue
+            }
+          }
+          await writePresentation(root, entry.pullRequest.number, {
+            headSha: archive.h1,
+            presentedAt: legacy.submittedAt,
+            ...(entry.presentation?.commentId === undefined
+              ? {}
+              : { commentId: entry.presentation.commentId }),
+          })
+          await writeApproval(root, entry.pullRequest.number, {
+            reviewId: legacy.id,
+            commitSha: archive.h1,
+            approvedAt: legacy.submittedAt,
+          })
+          await writeMonitorRecord(root, entry.pullRequest.number, {
+            ...entry.monitor,
+            processedReviews: [...new Set([...(entry.monitor.processedReviews ?? []), legacy.id])],
+          })
+          legacyConversions.push({
+            pullRequest: entry.pullRequest.number,
+            from: archive.h2,
+            to: archive.h1,
+            reviewId: legacy.id,
+          })
+        }
         // Count one distinct completed failed check-attempt per head; repeated
         // polls of the same attempt and multiple jobs of one attempt are one.
         for (const entry of entries) {
@@ -1398,7 +1502,7 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
             })
           }
         }
-        return { repository, decisions, issueRequests, deliveries }
+        return { repository, decisions, issueRequests, deliveries, legacyConversions }
       }
       const number = pullRequestNumber(args)
       // Every public write re-reads the authoritative state first: the head, the
@@ -1414,6 +1518,7 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
       if (action === 'present') {
         if (live.decision.action !== 'present') return refusal('presented')
         const head = live.entry.pullRequest.headRefOid
+        await refreshToken()
         const response = await deps.api.request<{ id?: unknown }>({
           method: 'POST',
           path: `/repos/${repository}/issues/${String(number)}/comments`,
@@ -1528,6 +1633,7 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
         if (records?.escalatedAt !== undefined) {
           return { escalated: false, reason: 'this pull request was already escalated once' }
         }
+        await refreshToken()
         const response = await deps.api.request<{ id?: unknown }>({
           method: 'POST',
           path: `/repos/${repository}/issues/${String(number)}/comments`,
@@ -1580,6 +1686,7 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
         // dismissed review, a missing receipt, or an absent check set refuses
         // here and never reaches `gh pr merge`.
         if (live.decision.action !== 'merge') return refusal('merged')
+        await refreshToken()
         const merged = await deps.gh.run(
           'gh',
           ['pr', 'merge', String(number), '--merge', '--match-head-commit', pullRequest.headRefOid],
@@ -1642,6 +1749,7 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
         const transitions: Array<Record<string, unknown>> = []
         for (const issue of covered) {
           try {
+            await refreshToken()
             const transition =
               live.decision.kind === 'proposal'
                 ? await transitionIssueLabels({
@@ -1763,6 +1871,7 @@ export function buildMonitorTool(deps: MonitorToolDeps): ToolDefinition {
             revalidate: { change: live.decision.change, definition: 'integration-review' },
           }
         }
+        await refreshToken()
         const pushed = await deps.git.run(
           'git',
           [
