@@ -26,6 +26,11 @@ that produces and evaluates the records is described in
 - A cached local record is reused only when its target matches the declared reviewer. A record from
   another provider is treated as unreviewed, so the task review starts the required reviewer instead
   of returning the old `PASS`.
+- Integration readiness reads the same approvals from the assembled branch commit, not the worktree:
+  a matching record that exists only as an uncommitted file or only on an unmerged lane branch does
+  not approve the change for integration review. The lane that reviewed the task commits the record
+  under `openspec/changes/<change>/reviews/` on its branch; merging that branch is what delivers the
+  approval to the change worktree.
 
 ## The portable record
 
@@ -64,6 +69,48 @@ branch carries the approval into the main workspace. A `PASS` that exists only u
 visible from another clone and cannot become an approval: no command copies a local record into the
 committed path. Start the native task review, which writes `reviews/<taskId>.json` directly; the
 audit reports a task approved only through that record.
+
+## Integration evidence stays workspace-local
+
+The integration review is the change-level verdict, and it is deliberately **not** a portable
+approval. Its record lives under `.dsh/workflows/records/integration-review/<change>/integration.json`
+in the change worktree, is Git-ignored, and is never committed, copied between worktrees, or carried
+into the archived change. The portable audit and the owner's click-archive authorization cannot
+create it and cannot replace it.
+
+The engine also keeps a companion merge record at
+`.dsh/workflows/records/integration-review/<change>/merge.json`. It is versioned
+(`{ "version": 1, "baseRef", "baseHead", "branchHead", "state": "ready" | "review-required",
+"conflictAt"? }`), written atomically, and serialized per change. A missing record is the valid
+initial condition; a malformed or foreign one fails closed. `ready` only means no outstanding
+conflict obligation — it grants nothing by itself. A recorded conflict survives restart, an aborted
+attempt, and a clean retry, and only a fresh current integration `PASS` covering the resolved
+revision clears it.
+
+Integration records may carry optional `reviewedHead`, `baseRef`, `baseHead`, and
+`resolutionRevision` fields. Older records without them stay readable and keep their original
+whole-worktree comparison, but a managed merge requires the reviewed revision and its committed
+inputs to be established unambiguously; otherwise it refuses and asks for a fresh review.
+
+## Archive continuity and clean transitions
+
+A verified clean transition preserves the integration `PASS` instead of asking for another round:
+
+- the change merges into its target with Git's exact automatic result and no additional edits;
+- the target advances and merges into the change branch as the exact automatic merge commit of the
+  pinned pre-update head and the exact base head (a no-op changes no head);
+- the standard archive moves the active change to `openspec/changes/archive/<date>-<change>` with
+  identical content and synchronizes exactly the reviewed delta specs, and nothing else.
+
+Anything else — an implementation edit, a plan edit, an extra path in the archive commit, an
+unexpected merge parent or tree — invalidates the verdict. A clean retry cannot erase a recorded
+conflict: the resolution needs its own current covering `PASS`.
+
+Managed merge authorization is a separate decision obtained immediately before execution against the
+exact branch and base heads. It re-reads the live pair, requires the current integration `PASS`,
+rejects unresolved index entries or an outstanding conflict, and refuses when the pair cannot be
+merged automatically. A moved branch or base discards the decision. No portable approval, receipt,
+or human archive authorization substitutes for it.
 
 ## Audit commands
 
@@ -190,3 +237,9 @@ pnpm reviews:check --all
   remote boundary.
 - The archive gate is live only after the setup release is installed in the workspace; before that,
   `pnpm reviews:check` and the hooks are the enforcement.
+- The portable audit covers committed task approvals only. It cannot see, verify, or transfer local
+  integration evidence or merge state, so a fresh checkout that passes `pnpm reviews:check` still
+  cannot authorize a managed merge.
+- Managed merge authorization is enforced only on the engine's managed path. A plain manual merge
+  outside the engine bypasses it, and CI plus the batch gate remain the remote boundary for the
+  resulting revision.

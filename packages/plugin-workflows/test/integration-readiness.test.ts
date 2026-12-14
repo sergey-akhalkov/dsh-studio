@@ -1,0 +1,390 @@
+import { execFileSync } from 'node:child_process'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+import { currentSpecDigest } from '../src/host/evidence.ts'
+import { defaultGit } from '../src/host/git.ts'
+import { evaluateIntegrationReadiness } from '../src/host/integration-readiness.ts'
+import { writeMergeState } from '../src/host/merge-authorization.ts'
+import type { ReviewLiveEntry, ReviewSettledEntry } from '../src/host/review-status.ts'
+import { taskIdOf } from '../src/host/tasks.ts'
+
+/**
+ * The shared integration-readiness decision: one assembled branch, committed
+ * portable approvals, settled task reviews, a current whole-spec PASS, merged
+ * lanes, and a readable Git index. Every refusal names the unmet prerequisite.
+ */
+
+const roots: string[] = []
+
+afterEach(async () => {
+  for (const root of roots.splice(0)) await rm(root, { recursive: true, force: true })
+})
+
+function git(root: string, ...args: string[]): string {
+  return execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim()
+}
+
+async function repository(): Promise<string> {
+  const root = await mkdtemp(join(tmpdir(), 'workflows-readiness-'))
+  roots.push(root)
+  git(root, 'init', '-b', 'main')
+  git(root, 'config', 'user.email', 'test@example.com')
+  git(root, 'config', 'user.name', 'Test')
+  // The engine's local state never belongs to the assembled branch.
+  await writeFile(join(root, '.gitignore'), '.dsh/\n', 'utf8')
+  return root
+}
+
+async function write(root: string, path: string, text: string): Promise<void> {
+  const file = join(root, ...path.split('/'))
+  await mkdir(join(file, '..'), { recursive: true })
+  await writeFile(file, text, 'utf8')
+}
+
+async function commit(root: string, message: string): Promise<string> {
+  git(root, 'add', '-A')
+  git(root, 'commit', '-m', message)
+  return git(root, 'rev-parse', 'HEAD')
+}
+
+const PLAN = `# Tasks
+
+## 1. Lane (lane 1, owns \`src/**\`)
+
+- [x] 1.1 Add the engine
+`
+
+async function plan(root: string, text = PLAN): Promise<void> {
+  await write(root, 'openspec/changes/auth/tasks.md', text)
+}
+
+async function approval(
+  root: string,
+  taskText: string,
+  overrides: Record<string, unknown> = {},
+): Promise<string> {
+  const taskId = taskIdOf(taskText)
+  await write(
+    root,
+    `openspec/changes/auth/reviews/${taskId}.json`,
+    JSON.stringify({
+      rule: 'task-review',
+      change: 'auth',
+      scope: 'task',
+      taskId,
+      digest: 'a'.repeat(64),
+      verdict: 'PASS',
+      findings: [],
+      target: { provider: 'spawn' },
+      time: '2026-01-01T00:00:00.000Z',
+      ...overrides,
+    }),
+  )
+  return taskId
+}
+
+async function specPass(root: string): Promise<string> {
+  const digest = await currentSpecDigest(root, 'auth')
+  if (digest === undefined) throw new Error('the test change is missing')
+  await write(
+    root,
+    '.dsh/workflows/records/spec-review/auth/spec.json',
+    JSON.stringify({
+      rule: 'spec-review',
+      change: 'auth',
+      phase: 'spec',
+      scope: 'whole',
+      digest,
+      verdict: 'PASS',
+      findings: [],
+      target: { provider: 'spawn' },
+      time: '2026-01-01T00:00:00.000Z',
+    }),
+  )
+  return digest
+}
+
+function liveEntry(overrides: Partial<ReviewLiveEntry> = {}): ReviewLiveEntry {
+  return {
+    session: 'session-1',
+    runId: 'run-1',
+    change: 'auth',
+    definition: 'task-review',
+    unit: 'tasks',
+    state: 'live',
+    attempt: 1,
+    since: '2026-01-01T00:00:00.000Z',
+    ...overrides,
+  }
+}
+
+function settledEntry(overrides: Partial<ReviewSettledEntry> = {}): ReviewSettledEntry {
+  return {
+    session: 'session-1',
+    runId: 'run-1',
+    change: 'auth',
+    definition: 'task-review',
+    unit: 'tasks',
+    title: 'Task review',
+    state: 'settled',
+    attempt: 1,
+    since: '2026-01-01T00:00:00.000Z',
+    verdict: 'FINDINGS',
+    findings: 1,
+    classes: [],
+    settledAt: '2026-01-01T00:00:00.000Z',
+    ...overrides,
+  }
+}
+
+/** A committed plan, approval, and current whole-spec PASS: the ready baseline. */
+async function approvedChange(): Promise<{ root: string; approvalHead: string }> {
+  const root = await repository()
+  await plan(root)
+  await commit(root, 'plan')
+  await approval(root, 'Add the engine')
+  const approvalHead = await commit(root, 'approval')
+  await specPass(root)
+  return { root, approvalHead }
+}
+
+describe('integration readiness', () => {
+  it('accepts a fully approved assembled change', async () => {
+    const { root } = await approvedChange()
+    const readiness = await evaluateIntegrationReadiness({
+      workspace: root,
+      change: 'auth',
+      runGit: defaultGit,
+    })
+    expect(readiness).toEqual({ ready: true, state: 'ready', detail: '', remedy: '' })
+  })
+
+  it('refuses an empty plan, an incomplete plan, and a malformed checked line', async () => {
+    const empty = await repository()
+    await write(empty, 'openspec/changes/auth/tasks.md', '# Tasks\n\nNo numbered work.\n')
+    await commit(empty, 'empty plan')
+    expect(
+      await evaluateIntegrationReadiness({ workspace: empty, change: 'auth', runGit: defaultGit }),
+    ).toMatchObject({
+      ready: false,
+      state: 'incomplete',
+      detail: expect.stringContaining('no numbered tasks'),
+    })
+
+    const incomplete = await repository()
+    await plan(
+      incomplete,
+      '# Tasks\n\n## 1. Lane (lane 1, owns `src/**`)\n\n- [x] 1.1 Done\n- [ ] 1.2 Missing\n',
+    )
+    await commit(incomplete, 'incomplete plan')
+    expect(
+      await evaluateIntegrationReadiness({
+        workspace: incomplete,
+        change: 'auth',
+        runGit: defaultGit,
+      }),
+    ).toMatchObject({ ready: false, detail: expect.stringContaining('1.2') })
+
+    const malformed = await repository()
+    await plan(
+      malformed,
+      '# Tasks\n\n## 1. Lane (lane 1, owns `src/**`)\n\n- [x] 1.1 Done\n- [X] not numbered\n',
+    )
+    await commit(malformed, 'malformed plan')
+    expect(
+      await evaluateIntegrationReadiness({
+        workspace: malformed,
+        change: 'auth',
+        runGit: defaultGit,
+      }),
+    ).toMatchObject({ ready: false, detail: expect.stringContaining('not a numbered task') })
+  })
+
+  it('refuses a missing, malformed, or uncommitted committed approval', async () => {
+    const root = await repository()
+    await plan(root)
+    await commit(root, 'plan')
+    const missing = await evaluateIntegrationReadiness({
+      workspace: root,
+      change: 'auth',
+      runGit: defaultGit,
+    })
+    expect(missing).toMatchObject({
+      ready: false,
+      state: 'incomplete',
+      detail: expect.stringContaining('no committed portable task-review PASS'),
+      remedy: expect.stringContaining('task-review'),
+    })
+    // An uncommitted approval cannot approve the branch.
+    await approval(root, 'Add the engine')
+    expect(
+      await evaluateIntegrationReadiness({ workspace: root, change: 'auth', runGit: defaultGit }),
+    ).toMatchObject({ ready: false, detail: expect.stringContaining('no committed portable') })
+    // A committed malformed record is named, not treated as absent.
+    await write(root, `openspec/changes/auth/reviews/${taskIdOf('Add the engine')}.json`, '{ nope')
+    await commit(root, 'malformed approval')
+    expect(
+      await evaluateIntegrationReadiness({ workspace: root, change: 'auth', runGit: defaultGit }),
+    ).toMatchObject({
+      ready: false,
+      state: 'unverifiable',
+      detail: expect.stringContaining('not valid JSON'),
+    })
+  })
+
+  it('refuses a stale or missing whole-spec PASS', async () => {
+    const root = await repository()
+    await plan(root)
+    await commit(root, 'plan')
+    await approval(root, 'Add the engine')
+    await commit(root, 'approval')
+    const missing = await evaluateIntegrationReadiness({
+      workspace: root,
+      change: 'auth',
+      runGit: defaultGit,
+    })
+    expect(missing).toMatchObject({
+      ready: false,
+      detail: expect.stringContaining('no whole-spec PASS'),
+    })
+    await specPass(root)
+    await write(root, 'openspec/changes/auth/design.md', '# Changed plan\n')
+    expect(
+      await evaluateIntegrationReadiness({ workspace: root, change: 'auth', runGit: defaultGit }),
+    ).toMatchObject({ ready: false, detail: expect.stringContaining('stale') })
+  })
+
+  it('refuses a live or settled unsuccessful task review', async () => {
+    const { root } = await approvedChange()
+    const live = await evaluateIntegrationReadiness({
+      workspace: root,
+      change: 'auth',
+      runGit: defaultGit,
+      live: [liveEntry()],
+    })
+    expect(live).toMatchObject({ ready: false, detail: expect.stringContaining('is live') })
+    const settled = await evaluateIntegrationReadiness({
+      workspace: root,
+      change: 'auth',
+      runGit: defaultGit,
+      settled: [settledEntry()],
+    })
+    expect(settled).toMatchObject({ ready: false, detail: expect.stringContaining('FINDINGS') })
+    // The same settlement for another change does not block this one.
+    expect(
+      await evaluateIntegrationReadiness({
+        workspace: root,
+        change: 'auth',
+        runGit: defaultGit,
+        settled: [settledEntry({ change: 'other' })],
+      }),
+    ).toMatchObject({ ready: true })
+  })
+
+  it('requires every dispatched lane delivery to be included in the branch', async () => {
+    const { root } = await approvedChange()
+    const head = git(root, 'rev-parse', 'HEAD')
+    expect(
+      await evaluateIntegrationReadiness({
+        workspace: root,
+        change: 'auth',
+        runGit: defaultGit,
+        lanes: [{ lane: 'auth#1', head }],
+      }),
+    ).toMatchObject({ ready: true })
+    expect(
+      await evaluateIntegrationReadiness({
+        workspace: root,
+        change: 'auth',
+        runGit: defaultGit,
+        lanes: [{ lane: 'auth#1' }],
+      }),
+    ).toMatchObject({ ready: false, detail: expect.stringContaining('delivered no head') })
+    // A lane commit outside the assembled branch is not merged.
+    git(root, 'checkout', '-b', 'lane/side')
+    await write(root, 'src/side.ts', 'export const side = 1\n')
+    const sideHead = await commit(root, 'lane work')
+    git(root, 'checkout', 'main')
+    expect(
+      await evaluateIntegrationReadiness({
+        workspace: root,
+        change: 'auth',
+        runGit: defaultGit,
+        lanes: [{ lane: 'auth#2', head: sideHead }],
+      }),
+    ).toMatchObject({ ready: false, detail: expect.stringContaining('not included') })
+    // The lead-only lane needs no delivery, so no entry is required.
+    expect(
+      await evaluateIntegrationReadiness({
+        workspace: root,
+        change: 'auth',
+        runGit: defaultGit,
+      }),
+    ).toMatchObject({ ready: true })
+  })
+
+  it('refuses an index with unresolved entries', async () => {
+    const { root } = await approvedChange()
+    git(root, 'checkout', '-b', 'side')
+    await write(root, 'conflict.txt', 'side\n')
+    await commit(root, 'side')
+    git(root, 'checkout', 'main')
+    await write(root, 'conflict.txt', 'main\n')
+    await commit(root, 'main')
+    expect(() => git(root, 'merge', 'side')).toThrow()
+    expect(
+      await evaluateIntegrationReadiness({ workspace: root, change: 'auth', runGit: defaultGit }),
+    ).toMatchObject({
+      ready: false,
+      state: 'incomplete',
+      detail: expect.stringContaining('unresolved entries'),
+    })
+  })
+
+  it('reports unreadable Git state as unverifiable', async () => {
+    const root = await repository()
+    await plan(root)
+    const broken = async (): Promise<Buffer> => {
+      throw new Error('git is unavailable')
+    }
+    expect(
+      await evaluateIntegrationReadiness({ workspace: root, change: 'auth', runGit: broken }),
+    ).toMatchObject({ ready: false, state: 'unverifiable' })
+  })
+
+  it('keeps a recorded conflict ineligible until a completed resolution', async () => {
+    const { root } = await approvedChange()
+    const attempted = git(root, 'rev-parse', 'HEAD')
+    const state = {
+      version: 1 as const,
+      baseRef: 'main',
+      baseHead: attempted,
+      branchHead: attempted,
+      state: 'review-required' as const,
+      conflictAt: { baseHead: attempted, branchHead: attempted },
+    }
+    expect((await writeMergeState(root, 'auth', state)).ok).toBe(true)
+    expect(
+      await evaluateIntegrationReadiness({ workspace: root, change: 'auth', runGit: defaultGit }),
+    ).toMatchObject({ ready: false, detail: expect.stringContaining('completed resolution') })
+    // A commit that contains the attempted branch and base is a resolution.
+    await write(root, 'resolved.txt', 'resolved\n')
+    const resolution = await commit(root, 'resolve')
+    expect(
+      await evaluateIntegrationReadiness({ workspace: root, change: 'auth', runGit: defaultGit }),
+    ).toMatchObject({
+      ready: true,
+    })
+    expect(resolution).not.toBe(attempted)
+  })
+
+  it('fails closed on a malformed merge state', async () => {
+    const { root } = await approvedChange()
+    await write(root, '.dsh/workflows/records/integration-review/auth/merge.json', '{ broken')
+    expect(
+      await evaluateIntegrationReadiness({ workspace: root, change: 'auth', runGit: defaultGit }),
+    ).toMatchObject({ ready: false, state: 'unverifiable' })
+  })
+})

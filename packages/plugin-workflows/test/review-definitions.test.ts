@@ -42,12 +42,16 @@ function reviewStep(definition: Definition): Definition['steps'][number] {
 function conditionContext(overrides: {
   involved?: boolean
   completed?: boolean
+  integrationReady?: boolean
   specRecord?: { verdict: string; digest: string; current: boolean; pass: boolean }
 }): ConditionContext {
   return {
     event: { kind: 'turn.stopping' },
     change: {
       name: 'auth',
+      ...(overrides.integrationReady === undefined
+        ? {}
+        : { integration: { ready: overrides.integrationReady } }),
       tasks: { checked: [], unchecked: [], items: [] },
       lanes: [],
     },
@@ -236,10 +240,12 @@ describe('shipped review definitions', () => {
     expect(definition.settings.legacy).toBeUndefined()
     const condition = definition.trigger.condition
     if (condition === undefined) throw new Error('the integration-review condition is missing')
-    expect(evaluateCondition(condition, conditionContext({ completed: true }))).toBe(true)
-    expect(evaluateCondition(condition, conditionContext({ completed: false }))).toBe(false)
+    expect(evaluateCondition(condition, conditionContext({ integrationReady: true }))).toBe(true)
+    // A fully checked task list is not integration readiness by itself.
+    expect(evaluateCondition(condition, conditionContext({ completed: true }))).toBe(false)
+    expect(evaluateCondition(condition, conditionContext({ integrationReady: false }))).toBe(false)
     expect(
-      evaluateCondition(condition, conditionContext({ completed: true, involved: false })),
+      evaluateCondition(condition, conditionContext({ integrationReady: true, involved: false })),
     ).toBe(false)
   })
 })

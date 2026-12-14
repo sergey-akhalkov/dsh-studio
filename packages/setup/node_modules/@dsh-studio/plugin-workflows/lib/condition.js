@@ -301,6 +301,9 @@ export async function buildConditionContext(input) {
         event: input.event,
         change: {
             name: change,
+            ...(input.integrationReady === undefined
+                ? {}
+                : { integration: { ready: input.integrationReady } }),
             tasks: {
                 checked: tasks.filter((task) => task.checked).map((task) => task.id),
                 unchecked: tasks.filter((task) => !task.checked).map((task) => task.id),

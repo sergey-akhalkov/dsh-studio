@@ -1,4 +1,5 @@
-import { chmod, mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
+import { execFileSync } from 'node:child_process'
+import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -7,9 +8,11 @@ import {
   currentSpecDigest,
   describeEvidence,
   type ShellResultObservation,
+  scopedCurrentWorktreeDigest,
   type ToolCallObservation,
   verifyEvidence,
 } from '../src/host/evidence.ts'
+import { defaultGit } from '../src/host/git.ts'
 
 const TEMP_DIRECTORIES: string[] = []
 
@@ -1253,4 +1256,159 @@ it('renders tool arguments that the verifier accepts, without truncation', async
   )
   expect(long).toContain('expected-tail')
   expect(long).toContain('a'.repeat(220))
+})
+
+describe('reviewed revision evidence', () => {
+  function git(root: string, ...args: string[]): string {
+    return execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim()
+  }
+
+  async function gitRepository(): Promise<string> {
+    const root = await mkdtemp(join(tmpdir(), 'workflows-reviewed-'))
+    TEMP_DIRECTORIES.push(root)
+    git(root, 'init', '-b', 'main')
+    git(root, 'config', 'user.email', 'test@example.com')
+    git(root, 'config', 'user.name', 'Test')
+    await writeArtifact(root, '.gitignore', '.dsh/\n')
+    return root
+  }
+
+  async function commit(root: string, message: string): Promise<string> {
+    git(root, 'add', '-A')
+    git(root, 'commit', '-m', message)
+    return git(root, 'rev-parse', 'HEAD')
+  }
+
+  const integrationEvidence: Evidence = {
+    kind: 'record',
+    rule: 'integration-review',
+    change: '{name}',
+    phase: 'integration',
+    scope: 'whole',
+    verdict: 'PASS',
+    digest: 'current-worktree',
+    path: '.dsh/workflows/records/integration-review/{name}/integration.json',
+  } as unknown as Evidence
+
+  async function fixture(): Promise<{
+    root: string
+    reviewed: string
+    digest: string
+  }> {
+    const root = await gitRepository()
+    await writeArtifact(
+      root,
+      'openspec/changes/auth/tasks.md',
+      '# Tasks\n\n## 1. Lane (lane 1, owns `src/**`)\n\n- [x] 1.1 Add the engine\n',
+    )
+    await writeArtifact(root, 'src/app.ts', 'one\n')
+    const reviewed = await commit(root, 'reviewed')
+    const specDigest = await currentSpecDigest(root, 'auth')
+    const digest = await scopedCurrentWorktreeDigest(root, 'auth', specDigest, defaultGit)
+    if (digest === undefined) throw new Error('the scoped digest is unavailable')
+    await writeArtifact(
+      root,
+      '.dsh/workflows/records/integration-review/auth/integration.json',
+      `${JSON.stringify({
+        rule: 'integration-review',
+        change: 'auth',
+        phase: 'integration',
+        scope: 'whole',
+        digest,
+        scopeDigest: digest,
+        reviewedHead: reviewed,
+        verdict: 'PASS',
+        findings: [],
+        target: { provider: 'spawn' },
+        time: '2026-01-01T00:00:00.000Z',
+      })}\n`,
+    )
+    return { root, reviewed, digest }
+  }
+
+  it('accepts unchanged coverage and an unrelated later commit', async () => {
+    const { root } = await fixture()
+    expect(
+      (
+        await verifyEvidence(integrationEvidence, {
+          workspace: root,
+          values,
+          runGit: defaultGit,
+        })
+      ).ok,
+    ).toBe(true)
+    // A commit outside the change's owned surface keeps the verdict current.
+    await writeArtifact(root, 'docs/notes.md', '# Notes\n')
+    await commit(root, 'unrelated docs')
+    expect(
+      (
+        await verifyEvidence(integrationEvidence, {
+          workspace: root,
+          values,
+          runGit: defaultGit,
+        })
+      ).ok,
+    ).toBe(true)
+  })
+
+  it('rejects a post-PASS implementation edit committed on the branch', async () => {
+    const { root } = await fixture()
+    await writeArtifact(root, 'src/app.ts', 'two\n')
+    await commit(root, 'post-PASS edit')
+    const result = await verifyEvidence(integrationEvidence, {
+      workspace: root,
+      values,
+      runGit: defaultGit,
+    })
+    expect(result).toMatchObject({ ok: false, failure: { reason: 'record-mismatch' } })
+  })
+
+  it('rejects a worktree-only match whose committed tree changed', async () => {
+    const { root, reviewed } = await fixture()
+    const original = await readFile(join(root, 'src', 'app.ts'), 'utf8')
+    await writeArtifact(root, 'src/app.ts', 'two\n')
+    await commit(root, 'post-PASS edit')
+    // Restore the reviewed content in the worktree only: the branch still
+    // carries the edit, so the record cannot authorize it.
+    await writeFile(join(root, 'src', 'app.ts'), original, 'utf8')
+    const result = await verifyEvidence(integrationEvidence, {
+      workspace: root,
+      values,
+      runGit: defaultGit,
+    })
+    expect(result).toMatchObject({ ok: false, failure: { reason: 'record-mismatch' } })
+    if (!result.ok) expect(result.failure.detail).toContain('reviewed implementation changed')
+    void reviewed
+  })
+
+  it('keeps the original worktree comparison for an older record', async () => {
+    const { root } = await fixture()
+    const path = join(
+      root,
+      '.dsh',
+      'workflows',
+      'records',
+      'integration-review',
+      'auth',
+      'integration.json',
+    )
+    const record = JSON.parse(await readFile(path, 'utf8')) as Record<string, unknown>
+    delete record.reviewedHead
+    await writeFile(path, `${JSON.stringify(record)}\n`, 'utf8')
+    const original = await readFile(join(root, 'src', 'app.ts'), 'utf8')
+    await writeArtifact(root, 'src/app.ts', 'two\n')
+    await commit(root, 'post-PASS edit')
+    // The worktree still matches the recorded inputs, and an older record has
+    // no committed-revision binding to disprove it.
+    await writeFile(join(root, 'src', 'app.ts'), original, 'utf8')
+    expect(
+      (
+        await verifyEvidence(integrationEvidence, {
+          workspace: root,
+          values,
+          runGit: defaultGit,
+        })
+      ).ok,
+    ).toBe(true)
+  })
 })

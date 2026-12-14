@@ -1,0 +1,270 @@
+import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { CHANGE_NAME } from './command-parse.js';
+import { currentSpecDigest, MAX_REVIEW_RECORD_BYTES, readWorkspaceFile } from './evidence.js';
+import { commitIdentity, defaultGit, isAncestor, readBlob, resolveCommit, treeBlobs, unmergedPaths, } from './git.js';
+import { readMergeState } from './merge-authorization.js';
+import { bindingAcceptsProvider, reviewerBinding } from './parity.js';
+import { localRecordError, portableRecordError } from './projection.js';
+import { numberedTasks } from './tasks.js';
+const SPEC_RECORD = 'spec-review';
+const TASK_RULE = 'task-review';
+function isRecord(value) {
+    return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+function ready() {
+    return { ready: true, state: 'ready', detail: '', remedy: '' };
+}
+function incomplete(detail, remedy) {
+    return { ready: false, state: 'incomplete', detail, remedy };
+}
+function unverifiable(detail, remedy) {
+    return { ready: false, state: 'unverifiable', detail, remedy };
+}
+function bounded(text) {
+    const single = text.replace(/\s+/gu, ' ').trim();
+    return single.length <= 300 ? single : `${single.slice(0, 299)}…`;
+}
+function taskLabel(task) {
+    return `"${task.number} ${bounded(task.text)}"`;
+}
+function reviewStart(definition, change, selector) {
+    return `workflows(action: "start", definitionId: "${definition}", change: "${change}"${selector === undefined ? '' : `, ${selector}`})`;
+}
+/** Whether a committed portable approval matches the task's shape and reviewer. */
+function committedApprovalMismatch(record, change, taskId, rule, binding) {
+    const invalid = portableRecordError(record);
+    if (invalid !== undefined)
+        return invalid;
+    if (record.rule !== rule)
+        return `rule "${String(record.rule)}" is not "${rule}"`;
+    if (record.change !== change)
+        return `change "${String(record.change)}" is not "${change}"`;
+    if (record.taskId !== taskId)
+        return `task id "${String(record.taskId)}" is not "${taskId}"`;
+    const target = (record.target ?? {});
+    if (!bindingAcceptsProvider(binding, target.provider)) {
+        return `target provider "${String(target.provider)}" is not bound`;
+    }
+    if (binding?.model !== undefined && target.model !== binding.model) {
+        return `target model "${String(target.model)}" is not the bound "${binding.model}"`;
+    }
+    return undefined;
+}
+/**
+ * Read the committed portable approvals from one branch commit. Only the blobs
+ * in the branch's tree count: an uncommitted replacement in the worktree cannot
+ * approve the assembled candidate.
+ */
+async function committedApprovalsAt(workspace, change, branch, runGit, signal) {
+    const prefix = `openspec/changes/${change}/reviews/`;
+    const blobs = await treeBlobs(workspace, branch, [`openspec/changes/${change}/reviews`], runGit, signal);
+    if (blobs === undefined) {
+        return {
+            approvals: new Map(),
+            error: `the committed task approvals on branch "${branch}" cannot be read`,
+        };
+    }
+    const approvals = new Map();
+    for (const entry of blobs) {
+        if (!entry.path.startsWith(prefix) || !entry.path.endsWith('.json'))
+            continue;
+        const name = entry.path.slice(prefix.length, -'.json'.length);
+        if (name.includes('/'))
+            continue;
+        const raw = await readBlob(workspace, entry.blob, runGit, signal);
+        if (raw === undefined) {
+            return { approvals, error: `the committed approval "${entry.path}" cannot be read` };
+        }
+        let parsed;
+        try {
+            parsed = JSON.parse(raw.toString('utf8'));
+        }
+        catch {
+            return { approvals, error: `the committed approval "${entry.path}" is not valid JSON` };
+        }
+        if (!isRecord(parsed)) {
+            return { approvals, error: `the committed approval "${entry.path}" is not a JSON object` };
+        }
+        approvals.set(name, parsed);
+    }
+    return { approvals };
+}
+/** The whole-spec PASS record's digest, when a valid PASS exists. */
+async function specPassDigest(workspace, change) {
+    const read = await readWorkspaceFile(workspace, `.dsh/workflows/records/${SPEC_RECORD}/${change}/spec.json`, MAX_REVIEW_RECORD_BYTES);
+    if (read === undefined)
+        return {};
+    let parsed;
+    try {
+        parsed = JSON.parse(read.text);
+    }
+    catch {
+        return { invalid: 'the whole-spec record is not valid JSON' };
+    }
+    if (!isRecord(parsed))
+        return { invalid: 'the whole-spec record is not a JSON object' };
+    const invalid = localRecordError(parsed);
+    if (invalid !== undefined)
+        return { invalid: `the whole-spec record is invalid: ${invalid}` };
+    if (parsed.rule !== SPEC_RECORD ||
+        parsed.change !== change ||
+        parsed.phase !== 'spec' ||
+        parsed.scope !== 'whole') {
+        return { invalid: 'the whole-spec record belongs to another rule, change, or scope' };
+    }
+    if (parsed.verdict !== 'PASS')
+        return { invalid: `the whole-spec verdict is ${String(parsed.verdict)}` };
+    return typeof parsed.digest === 'string' ? { digest: parsed.digest } : {};
+}
+/**
+ * Whether a recorded conflict has a completed resolution on the branch: the
+ * branch contains both the attempted head and the attempted base, the index has
+ * no unmerged entries, and the head moved past the attempt.
+ */
+export async function conflictResolution(input, runGit, signal) {
+    const conflict = input.state.conflictAt;
+    if (conflict === undefined)
+        return 'unverifiable';
+    const head = await resolveCommit(input.workspace, input.branchHead, runGit, signal);
+    if (head === undefined)
+        return 'unverifiable';
+    const attempted = await isAncestor(input.workspace, input.state.branchHead, head, runGit, signal);
+    if (attempted === undefined)
+        return 'unverifiable';
+    if (head === input.state.branchHead)
+        return 'unresolved';
+    const base = await isAncestor(input.workspace, conflict.baseHead, head, runGit, signal);
+    if (base === undefined)
+        return 'unverifiable';
+    return attempted && base ? 'resolved' : 'unresolved';
+}
+/**
+ * Evaluate every integration prerequisite against one assembled revision. The
+ * result is fail-closed: unreadable evidence is `unverifiable`, never ready.
+ */
+export async function evaluateIntegrationReadiness(input) {
+    const { workspace, change } = input;
+    if (!CHANGE_NAME.test(change)) {
+        return unverifiable(`"${bounded(change)}" is not a valid change name`, 'name the change directory under openspec/changes');
+    }
+    const runGit = input.runGit ?? defaultGit;
+    const branchRef = input.branch ?? 'HEAD';
+    const branch = await resolveCommit(workspace, branchRef, runGit, input.signal);
+    if (branch === undefined) {
+        return unverifiable(`the assembled branch "${bounded(branchRef)}" cannot be resolved`, 'check out the change branch in this worktree and retry');
+    }
+    let markdown;
+    try {
+        markdown = await readFile(join(workspace, 'openspec', 'changes', change, 'tasks.md'), 'utf8');
+    }
+    catch {
+        return incomplete(`change "${change}" is not active in this worktree`, 'run the integration review in the change worktree, or restore the active change');
+    }
+    const tasks = numberedTasks(markdown);
+    if (tasks.length === 0) {
+        return incomplete(`change "${change}" has no numbered tasks in its plan`, 'add numbered tasks to tasks.md and complete them before integration review');
+    }
+    // A checked line the plan parser cannot read is an unapproved checked task,
+    // not an absent one.
+    for (const line of markdown.split('\n')) {
+        if (/^\s*[-*+]\s*\[[xX]\]/u.test(line) &&
+            !/^\s*-\s*\[[xX]\]\s+\d+(?:\.\d+)*\s+\S/u.test(line)) {
+            return incomplete(`checked task line "${bounded(line)}" is not a numbered task`, 'fix tasks.md so its checked tasks can be matched to their approvals');
+        }
+    }
+    const unchecked = tasks.filter((task) => !task.checked);
+    if (unchecked.length > 0) {
+        return incomplete(`${String(unchecked.length)} numbered task(s) remain unchecked: ${unchecked
+            .slice(0, 5)
+            .map((task) => task.number)
+            .join(', ')}`, 'complete and tick every task before integration review');
+    }
+    const reviewer = reviewerBinding(workspace);
+    if (reviewer?.invalid !== undefined) {
+        return incomplete(bounded(reviewer.invalid), 'fix openspec/review-approval.json before integration review');
+    }
+    const rule = reviewer?.taskRule ?? TASK_RULE;
+    const committed = await committedApprovalsAt(workspace, change, branch, runGit, input.signal);
+    if (committed.error !== undefined) {
+        return unverifiable(committed.error, 'commit the task approvals on the change branch and retry');
+    }
+    for (const task of tasks) {
+        const record = committed.approvals.get(task.id);
+        if (record === undefined) {
+            return incomplete(`checked task ${taskLabel(task)} has no committed portable ${rule} PASS`, reviewStart(rule, change, `task: "${task.id}"`));
+        }
+        const mismatch = committedApprovalMismatch(record, change, task.id, rule, reviewer);
+        if (mismatch !== undefined) {
+            return incomplete(`the committed approval for task ${taskLabel(task)} is not a matching ${rule} PASS (${bounded(mismatch)})`, reviewStart(rule, change, `task: "${task.id}"`));
+        }
+    }
+    // A live or waiting task review keeps integration ineligible even when every
+    // portable approval already exists.
+    const live = (input.live ?? []).filter((entry) => entry.change === change && entry.unit === 'tasks');
+    const firstLive = live[0];
+    if (firstLive !== undefined) {
+        return incomplete(`task review run "${bounded(firstLive.runId)}" is ${firstLive.state} for change "${change}"`, `wait for the ${firstLive.state} task review to settle, then recheck integration readiness`);
+    }
+    const settled = (input.settled ?? []).filter((entry) => entry.change === change &&
+        entry.unit === 'tasks' &&
+        (entry.verdict === 'FINDINGS' ||
+            (entry.verdict === 'ERROR' && entry.failureClass === 'invalid-output')));
+    const firstSettled = settled[0];
+    if (firstSettled !== undefined) {
+        return incomplete(`the current task review settled ${firstSettled.verdict} for change "${change}"`, `fix the findings and run the task review again before integration review`);
+    }
+    const spec = await specPassDigest(workspace, change);
+    if (spec.digest === undefined) {
+        return incomplete(spec.invalid === undefined
+            ? `change "${change}" has no whole-spec PASS`
+            : bounded(spec.invalid), reviewStart(SPEC_RECORD, change));
+    }
+    const currentDigest = await currentSpecDigest(workspace, change);
+    if (currentDigest === undefined) {
+        return unverifiable(`the change artifacts of "${change}" cannot be read for the whole-spec comparison`, 'fix the change directory and retry');
+    }
+    if (spec.digest !== currentDigest) {
+        return incomplete(`the whole-spec PASS for "${change}" is stale for the current plan`, reviewStart(SPEC_RECORD, change));
+    }
+    for (const lane of input.lanes ?? []) {
+        if (lane.head === undefined) {
+            return incomplete(`dispatched lane "${bounded(lane.lane)}" delivered no head`, `merge lane "${bounded(lane.lane)}" into the change branch before integration review`);
+        }
+        const head = await resolveCommit(workspace, lane.head, runGit, input.signal);
+        if (head === undefined) {
+            return unverifiable(`the delivered head of lane "${bounded(lane.lane)}" cannot be resolved`, `merge lane "${bounded(lane.lane)}" into the change branch and retry`);
+        }
+        const included = await isAncestor(workspace, head, branch, runGit, input.signal);
+        if (included === undefined) {
+            return unverifiable(`the inclusion of lane "${bounded(lane.lane)}" in branch "${bounded(branchRef)}" cannot be checked`, 'repair the Git repository and retry');
+        }
+        if (!included) {
+            return incomplete(`dispatched lane "${bounded(lane.lane)}" is not included in branch "${bounded(branchRef)}"`, `merge lane "${bounded(lane.lane)}" into the change branch first`);
+        }
+    }
+    const unmerged = await unmergedPaths(workspace, runGit, input.signal);
+    if (unmerged === undefined) {
+        return unverifiable('the Git index state of the change worktree cannot be read', 'repair the Git repository and retry');
+    }
+    if (unmerged.length > 0) {
+        return incomplete(`the Git index has unresolved entries: ${unmerged.slice(0, 5).join(', ')}`, 'complete or abort the unresolved merge, then recheck integration readiness');
+    }
+    const merge = await readMergeState(workspace, change);
+    if (!merge.ok) {
+        return unverifiable(bounded(merge.reason), 'repair the workspace merge state and retry');
+    }
+    if (merge.state?.state === 'review-required') {
+        const resolution = await conflictResolution({ workspace, branchHead: branch, state: merge.state }, runGit, input.signal);
+        if (resolution === 'unverifiable') {
+            return unverifiable(`the recorded merge conflict for "${change}" cannot be verified`, 'repair the workspace merge state and the Git repository, then retry');
+        }
+        if (resolution === 'unresolved') {
+            return incomplete(`the recorded merge conflict for "${change}" has no completed resolution on the branch`, 'incorporate the attempted base into the change branch, commit the resolution, then run the integration review');
+        }
+        if ((await commitIdentity(workspace, branch, runGit, input.signal)) === undefined) {
+            return unverifiable(`the resolved revision of "${change}" cannot be read`, 'repair the Git repository and retry');
+        }
+    }
+    return ready();
+}

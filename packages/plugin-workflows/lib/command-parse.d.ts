@@ -61,3 +61,35 @@ export declare function parseArchiveCommand(command: string, workspace?: string,
  * quoted or flagged `archive` subcommand is not in the set.
  */
 export declare function isNonArchiveOpenSpecCommand(command: string): boolean;
+/** What one `git merge` means for a managed change integration. */
+export type ManagedMergeKind = 'lane-assembly' | 'base-update' | 'change-merge';
+export type MergeCommandIntent = {
+    readonly kind: 'managed-merge';
+    readonly merge: ManagedMergeKind;
+    readonly source: string;
+    readonly noFf: boolean;
+} | {
+    readonly kind: 'merge-control';
+    readonly action: 'abort' | 'continue';
+}
+/** A merge-shaped command whose operation cannot be classified safely. */
+ | {
+    readonly kind: 'merge-unsafe';
+    readonly detail: string;
+};
+/** The known refs one managed merge classification compares against. */
+export interface MergeCommandContext {
+    /** The change branch the managed merge runs on. */
+    readonly branch?: string;
+    /** The target base reference the change merges into. */
+    readonly base?: string;
+}
+/**
+ * Recognize one bounded `git merge` command for a managed change integration.
+ * The result distinguishes the lane assembly into the change branch, the base
+ * update of that branch, and the final change-to-target merge. A merge-shaped
+ * command whose source or options cannot be classified safely is `merge-unsafe`
+ * so the caller can refuse it before execution; anything that is not a merge of
+ * one known ref is left untouched.
+ */
+export declare function parseMergeCommand(command: string, context?: MergeCommandContext): MergeCommandIntent | undefined;

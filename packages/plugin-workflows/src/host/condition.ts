@@ -41,6 +41,8 @@ export interface ConditionContext {
   readonly event: ConditionEvent
   readonly change: {
     readonly name: string
+    /** The shared integration-readiness decision; absent when not evaluated. */
+    readonly integration?: { readonly ready: boolean }
     readonly tasks: {
       readonly checked: readonly string[]
       readonly unchecked: readonly string[]
@@ -80,6 +82,12 @@ export interface ConditionContextInput {
   readonly changedSpec?: boolean
   /** Whether this turn completed the tracked work. */
   readonly completed?: boolean
+  /**
+   * The shared integration-readiness decision the host evaluated for this
+   * change. Absent means the readiness was not established, so an integration
+   * condition never fires from an unchecked default.
+   */
+  readonly integrationReady?: boolean
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -390,6 +398,9 @@ export async function buildConditionContext(
     event: input.event,
     change: {
       name: change,
+      ...(input.integrationReady === undefined
+        ? {}
+        : { integration: { ready: input.integrationReady } }),
       tasks: {
         checked: tasks.filter((task) => task.checked).map((task) => task.id),
         unchecked: tasks.filter((task) => !task.checked).map((task) => task.id),
