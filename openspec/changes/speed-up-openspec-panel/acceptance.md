@@ -201,3 +201,31 @@ an owner-accepted documented exception or a scope/optimization change; it is not
 ticked silently. 2.8 and 3.6 are not ticked here; the docs updates and full
 integration gate remain with the tail lane. No measurement was taken against the
 live/Desktop profile or the dev host.
+
+### Cold-open profiling (2026-12-14)
+
+Instrumented five fresh Host + fresh page cold opens with browser CDP network/DOM
+timestamps and a throwaway Host preload tracing child-process spawns (no repo files
+changed for the trace):
+
+- Client click → panel mounted and active-list request started: **44.5–55.5 ms**.
+- Host `openspec list --json` child process (`cmd.exe /d /s /c "openspec ..."`):
+  **1,887.5–2,978.9 ms** (direct CLI runs on the same fixture were ~1.0–2.0 s).
+- Request duration: **1,709–2,410 ms** in the normal samples; 5 rows became visible
+  **20–55 ms** after the response.
+- Post-CLI Host work (active-row file facts + review summaries + response): roughly
+  **100–170 ms** typical (one loaded sample ~420 ms). Totals requests start after
+  the rows response, not on the critical path.
+- No separate identity wait exists: workspace identity and version are returned in
+  the same active-list response.
+
+The dominant cost is the required cold Windows CLI process startup, and the fresh
+Host simultaneously runs unrelated setup background commands (`gh api`, `glab`,
+git worktree checks) that add CPU contention (machine load observed at 42–84% from
+other sessions/antivirus during profiling). A small safe Host overlap of review
+summaries with file enrichment would only address part of the ~100–170 ms post-CLI
+slice and cannot reliably remove the multi-second CLI tail while preserving the
+required one `list --json` read before paint and empty cold snapshots. Options are
+a clean quiet-machine re-measurement of the same fixed harness, an owner-accepted
+exception for the documented cold p95, or an explicit scope change (prewarm/cache
+or non-CLI membership); 2.8 and 3.6 remain open.
