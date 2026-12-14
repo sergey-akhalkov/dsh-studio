@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { parseBacklogConfig } from '../src/host/config.ts'
 import {
+  assignSharedChange,
   deliverIssueWork,
   ensureIssueTask,
   type IssueSessionApi,
@@ -1073,6 +1074,42 @@ describe('persistent issue sessions', () => {
     })
     expect(result.sessionId).toBe('session-original-7')
     expect(prompts).toEqual(['session-original-7'])
+  })
+
+  it('groups compatible issues into one change with one coordinator session and separate bindings', async () => {
+    const { schedule, checkout } = await issueSetup()
+    await ensureIssueTask({
+      root: checkout,
+      registryRoot: ROOT,
+      repository,
+      issue: 8,
+      schedule,
+    })
+    await recordIssueSession(checkout, 7, 'session-issue-7')
+    await recordIssueSession(checkout, 8, 'session-issue-8')
+    const bindings = await assignSharedChange({
+      root: checkout,
+      change: 'shared-change',
+      issues: [7, 8],
+      coordinatorIssue: 7,
+    })
+    expect(bindings).toHaveLength(2)
+    expect(bindings.map((binding) => binding.issue)).toEqual([7, 8])
+    expect(bindings.every((binding) => binding.change === 'shared-change')).toBe(true)
+    expect(bindings.every((binding) => binding.coordinator === 'session-issue-7')).toBe(true)
+    expect(bindings.map((binding) => binding.sessionId)).toEqual([
+      'session-issue-7',
+      'session-issue-8',
+    ])
+    expect(bindings.map((binding) => binding.taskId)).toEqual(['task-1', 'task-2'])
+    await expect(
+      assignSharedChange({
+        root: checkout,
+        change: 'another-change',
+        issues: [7],
+        coordinatorIssue: 7,
+      }),
+    ).rejects.toThrow(/already participates in change "shared-change"/u)
   })
 })
 

@@ -567,3 +567,50 @@ export async function recordIssueStage(input: IssueStageAdvanceInput): Promise<I
   })
   return updated
 }
+
+/**
+ * Bind several compatible issues to one shared change while keeping their own
+ * sessions and histories. One original issue session coordinates the shared
+ * change; every other binding records that same coordinator.
+ */
+export async function assignSharedChange(input: {
+  readonly root: string
+  readonly change: string
+  readonly issues: readonly number[]
+  readonly coordinatorIssue: number
+}): Promise<readonly IssueBinding[]> {
+  if (input.issues.length === 0)
+    throw new Error('backlog: a shared change needs at least one issue')
+  if (!input.issues.includes(input.coordinatorIssue)) {
+    throw new Error('backlog: the coordinating issue must be one of the shared change issues')
+  }
+  const bindings: IssueBinding[] = []
+  for (const issue of input.issues) {
+    const binding = await readIssueBinding(input.root, issue)
+    if (binding === undefined) {
+      throw new Error(`backlog: issue #${String(issue)} has no binding for the shared change`)
+    }
+    if (binding.change !== undefined && binding.change !== input.change) {
+      throw new Error(
+        `backlog: issue #${String(issue)} already participates in change "${binding.change}"`,
+      )
+    }
+    bindings.push(binding)
+  }
+  const coordinator = bindings.find((binding) => binding.issue === input.coordinatorIssue)
+  if (coordinator?.sessionId === undefined) {
+    throw new Error('backlog: the coordinating issue has no established session')
+  }
+  const updated: IssueBinding[] = []
+  for (const binding of bindings) {
+    updated.push(
+      await updateIssueBinding(input.root, binding.issue, (current) => ({
+        ...current,
+        change: input.change,
+        coordinator: coordinator.sessionId,
+        updatedAt: new Date().toISOString(),
+      })),
+    )
+  }
+  return updated
+}

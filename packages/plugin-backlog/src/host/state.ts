@@ -969,6 +969,8 @@ export interface IdentityRecord {
 export interface SelectionRecord {
   readonly runId: string
   readonly candidates: readonly number[]
+  /** Explicit owner-request stage per issue, recorded with the selection. */
+  readonly requests?: Readonly<Record<string, string>>
 }
 
 /** The one selection record; the checkout lock serializes proposal runs. */

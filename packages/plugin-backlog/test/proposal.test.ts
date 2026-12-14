@@ -15,6 +15,8 @@ import {
   proposalBranch,
   pushEnvironment,
   type ReviewStatusApi,
+  readIssueDiscussion,
+  repairProposalBacklink,
   selectProposalCandidates,
 } from '../src/host/proposal.ts'
 import {
@@ -266,7 +268,7 @@ describe('proposal selection', () => {
       now: () => NOW,
     })
     expect(selection.targetBranch).toBe('main')
-    expect(selection.candidates.map((candidate) => candidate.issue)).toEqual([1])
+    expect(selection.candidates.map((candidate) => candidate.issue)).toEqual([1, 6])
     expect(selection.skipped).toEqual([
       { issue: 2, title: 'Waiting', reason: 'approval' },
       { issue: 3, title: 'Already proposed', reason: 'live proposal', detail: '#40' },
@@ -277,16 +279,15 @@ describe('proposal selection', () => {
         reason: 'archived unreleased',
         detail: 'archived-one',
       },
-      { issue: 6, title: 'Beyond the cap', reason: 'cap' },
     ])
     // The selected set is recorded for this run, so `open` can answer to it.
     expect(await readSelection(directory)).toEqual({
       runId: 'run-1',
-      candidates: [1],
+      candidates: [1, 6],
     })
   })
 
-  it('caps candidates at the registry cap and reads the target from the remote', async () => {
+  it('ignores the legacy registry cap and reads the target from the remote', async () => {
     const directory = await tempRoot()
     await holdLock(directory)
     const stub = new Stub((command, args) => {
@@ -295,6 +296,9 @@ describe('proposal selection', () => {
       }
       if (command === 'gh' && args[0] === 'issue' && args[1] === 'view') return approvedView()
       if (command === 'gh' && args[0] === 'pr') return ok('[]')
+      if (command === 'gh' && args[0] === 'issue' && args[1] === 'view') {
+        return ok(JSON.stringify({ state: 'OPEN', labels: [{ name: 'approved for work' }] }))
+      }
       if (command === 'git' && args[0] === 'fetch') return ok()
       if (command === 'git' && args[0] === 'ls-tree') return ok('')
       return failed()
@@ -315,6 +319,173 @@ describe('proposal selection', () => {
     expect(selection.candidates.map((candidate) => candidate.issue)).toEqual([8])
     expect(stub.find('git', 'fetch')?.args).toEqual(['fetch', '--quiet', 'origin', 'main'])
     expect(stub.find('git', 'ls-tree')?.args).toContain('origin/main')
+  })
+
+  it('keeps proposing every eligible change beyond the legacy cap', async () => {
+    const directory = await tempRoot()
+    await holdLock(directory)
+    const stub = new Stub((command, args) => {
+      if (command === 'gh' && args[0] === 'issue' && args[1] === 'list') {
+        return ok(
+          JSON.stringify([
+            issue(11, 'Eleven', ['approved for work']),
+            issue(12, 'Twelve', ['approved for work']),
+            issue(13, 'Thirteen', ['approved for work']),
+          ]),
+        )
+      }
+      if (command === 'gh' && args[0] === 'issue' && args[1] === 'view') {
+        return ok(JSON.stringify({ state: 'OPEN', labels: [{ name: 'approved for work' }] }))
+      }
+      if (command === 'gh' && args[0] === 'pr') return ok('[]')
+      if (command === 'git' && args[0] === 'fetch') return ok()
+      if (command === 'git' && args[0] === 'ls-tree') return ok('')
+      return failed()
+    })
+    const config = parseBacklogConfig(
+      JSON.stringify({ jobs: [{ id: 'proposal', cap: 1 }] }),
+      directory,
+    )
+    const selection = await selectProposalCandidates({
+      root: directory,
+      config,
+      gh: stub,
+      git: stub,
+      token: 'token',
+      runId: 'run-1',
+      now: () => NOW,
+    })
+    expect(selection.candidates.map((candidate) => candidate.issue)).toEqual([11, 12, 13])
+    expect(selection.skipped).toEqual([])
+  })
+
+  it('selects an owner openspec-propose request without exploration or approval', async () => {
+    const directory = await tempRoot()
+    await holdLock(directory)
+    await writeIdentity(directory, {
+      appLogin: 'dsh-agent[bot]',
+      ownerLogin: 'owner',
+      monitorLogin: 'dsh-agent[bot]',
+    })
+    const event = {
+      id: 101,
+      event: 'labeled',
+      label: { name: 'openspec-propose' },
+      actor: { login: 'owner' },
+      created_at: '2026-12-12T00:00:00Z',
+    }
+    const stub = new Stub((command, args) => {
+      if (command === 'gh' && args[0] === 'issue' && args[1] === 'list') {
+        return ok(JSON.stringify([issue(7, 'Seven', ['openspec-propose'])]))
+      }
+      if (command === 'gh' && args[0] === 'api') return ok(JSON.stringify([[event]]))
+      if (command === 'gh' && args[0] === 'pr') return ok('[]')
+      if (command === 'gh' && args[0] === 'issue' && args[1] === 'view') {
+        return ok(JSON.stringify({ state: 'OPEN', labels: [{ name: 'openspec-propose' }] }))
+      }
+      if (command === 'git' && args[0] === 'fetch') return ok()
+      if (command === 'git' && args[0] === 'ls-tree') return ok('')
+      return failed()
+    })
+    const selection = await selectProposalCandidates({
+      root: directory,
+      config: configAt(directory),
+      gh: stub,
+      git: stub,
+      token: 'token',
+      runId: 'run-1',
+      now: () => NOW,
+    })
+    expect(selection.candidates).toEqual([
+      { issue: 7, title: 'Seven', request: 'propose', requestEventId: '101' },
+    ])
+    expect(selection.skipped).toEqual([])
+  })
+
+  it('prefers the most advanced applicable request and ignores foreign label events', async () => {
+    const directory = await tempRoot()
+    await holdLock(directory)
+    await writeIdentity(directory, {
+      appLogin: 'dsh-agent[bot]',
+      ownerLogin: 'owner',
+      monitorLogin: 'dsh-agent[bot]',
+    })
+    const timeline = [
+      [
+        {
+          id: 1,
+          event: 'labeled',
+          label: { name: 'openspec-explore' },
+          actor: { login: 'owner' },
+          created_at: '2026-12-12T00:00:00Z',
+        },
+        {
+          id: 2,
+          event: 'labeled',
+          label: { name: 'openspec-propose' },
+          actor: { login: 'owner' },
+          created_at: '2026-12-12T00:01:00Z',
+        },
+      ],
+      [
+        {
+          id: 3,
+          event: 'labeled',
+          label: { name: 'openspec-apply' },
+          actor: { login: 'stranger' },
+          created_at: '2026-12-12T00:02:00Z',
+        },
+      ],
+    ]
+    const stub = new Stub((command, args) => {
+      if (command === 'gh' && args[0] === 'issue' && args[1] === 'list') {
+        return ok(
+          JSON.stringify([
+            issue(7, 'Seven', ['openspec-explore', 'openspec-propose', 'openspec-apply']),
+            issue(8, 'Eight', ['openspec-apply']),
+          ]),
+        )
+      }
+      if (command === 'gh' && args[0] === 'api') {
+        const path = args.join(' ')
+        return path.includes('/issues/7/') ? ok(JSON.stringify(timeline)) : ok(JSON.stringify([]))
+      }
+      if (command === 'gh' && args[0] === 'pr') return ok('[]')
+      if (command === 'gh' && args[0] === 'issue' && args[1] === 'view') {
+        return ok(
+          JSON.stringify({
+            state: 'OPEN',
+            labels:
+              args[2] === '7'
+                ? [{ name: 'openspec-explore' }, { name: 'openspec-propose' }]
+                : [{ name: 'openspec-apply' }],
+          }),
+        )
+      }
+      if (command === 'git' && args[0] === 'fetch') return ok()
+      if (command === 'git' && args[0] === 'ls-tree') return ok('')
+      return failed()
+    })
+    const selection = await selectProposalCandidates({
+      root: directory,
+      config: configAt(directory),
+      gh: stub,
+      git: stub,
+      token: 'token',
+      runId: 'run-1',
+      now: () => NOW,
+    })
+    expect(selection.candidates).toEqual([
+      { issue: 7, title: 'Seven', request: 'propose', requestEventId: '2' },
+    ])
+    expect(selection.skipped).toEqual([
+      {
+        issue: 8,
+        title: 'Eight',
+        reason: 'owner authorization',
+        detail: 'no authenticated owner label event requests a stage for this issue',
+      },
+    ])
   })
 
   it('bounds only the proposal paths, not every file in the change tree', async () => {
@@ -514,6 +685,104 @@ describe('proposal selection', () => {
     expect(selection.skipped).toEqual([
       { issue: 7, title: 'Seven', reason: 'live proposal', detail: '#499' },
     ])
+  })
+})
+
+describe('proposal discussion and backlinks', () => {
+  it('reads every discussion page including the exploration report', async () => {
+    const pages = [
+      [
+        {
+          id: 1,
+          user: { login: 'owner' },
+          body: 'Initial request details.',
+          created_at: '2026-12-12T00:00:00Z',
+        },
+      ],
+      [
+        {
+          id: 2,
+          user: { login: 'app/dsh-agent' },
+          body: 'Exploration findings on the second page.\n\n<!-- dsh-studio:backlog-report issue=7 stage=explore event=abcdef -->',
+          created_at: '2026-12-12T01:00:00Z',
+        },
+      ],
+    ]
+    const stub = new Stub((command, args) => {
+      if (command === 'gh' && args[0] === 'api' && args.join(' ').includes('/issues/7/comments')) {
+        return ok(JSON.stringify(pages))
+      }
+      return failed()
+    })
+    const comments = await readIssueDiscussion({
+      root: '/checkout',
+      gh: stub,
+      token: 'token',
+      issue: 7,
+    })
+    expect(comments).toHaveLength(2)
+    expect(comments[1]?.body).toContain('Exploration findings on the second page.')
+    expect(comments[1]?.body).toContain('backlog-report')
+    expect(comments[0]?.author).toBe('owner')
+    const unreadable = new Stub(() => failed('page failed'))
+    await expect(
+      readIssueDiscussion({ root: '/checkout', gh: unreadable, token: 'token', issue: 7 }),
+    ).rejects.toThrow(/discussion of issue #7 could not be read/u)
+  })
+
+  it('repairs a missing issue backlink before recording propose-done', async () => {
+    let body = 'Plan summary\n'
+    let edits = 0
+    const stub = new Stub((command, args) => {
+      if (command !== 'gh' || args[0] !== 'pr') return failed()
+      if (args[1] === 'view') return ok(JSON.stringify({ number: 12, body }))
+      if (args[1] === 'edit') {
+        edits += 1
+        body = args[args.indexOf('--body') + 1] ?? ''
+        return ok()
+      }
+      return failed()
+    })
+    const repaired = await repairProposalBacklink({
+      root: '/checkout',
+      gh: stub,
+      token: 'token',
+      number: 12,
+      issues: [7],
+    })
+    expect(repaired.action).toBe('repaired')
+    expect(edits).toBe(1)
+    expect(body.split('\n').map((line) => line.trim())).toContain('Refs #7')
+    const unchanged = await repairProposalBacklink({
+      root: '/checkout',
+      gh: stub,
+      token: 'token',
+      number: 12,
+      issues: [7],
+    })
+    expect(unchanged.action).toBe('unchanged')
+    expect(edits).toBe(1)
+    // Wrong-prefix Refs #72 is not the Refs #7 backlink: it is repaired too.
+    body = 'Plan summary\n\nRefs #72\n'
+    const wrong = await repairProposalBacklink({
+      root: '/checkout',
+      gh: stub,
+      token: 'token',
+      number: 12,
+      issues: [7],
+    })
+    expect(wrong.action).toBe('repaired')
+    expect(body.split('\n').map((line) => line.trim())).toContain('Refs #7')
+    body = 'Plan summary\n\nCloses #7\n'
+    await expect(
+      repairProposalBacklink({
+        root: '/checkout',
+        gh: stub,
+        token: 'token',
+        number: 12,
+        issues: [7],
+      }),
+    ).rejects.toThrow(/issue-closing keyword/u)
   })
 })
 
@@ -787,7 +1056,7 @@ function openRunner(overrides: {
           headRefName: 'automation/change/add-thing',
           baseRefName: 'main',
           body: overrides.postedBody ?? 'Plan summary\n\nRefs #7\n',
-          labels: [{ name: 'automation' }],
+          labels: [{ name: 'automation' }, { name: 'openspec-change-proposal' }],
           author: { login: overrides.author ?? 'app/dsh-agent' },
           state: 'OPEN',
         }),
@@ -1279,7 +1548,7 @@ function capRunner(state: CapState, options: CapOptions = {}): Stub {
           headRefName: made?.head,
           baseRefName: 'main',
           body: made?.body,
-          labels: [{ name: 'automation' }],
+          labels: [{ name: 'automation' }, { name: 'openspec-change-proposal' }],
           author: { login: 'app/dsh-agent' },
           state: 'OPEN',
         }),
@@ -1333,7 +1602,7 @@ describe('proposal run authority', () => {
     const selection = (await tool.execute({ action: 'select', runId: 'run-1' }, exec)) as {
       candidates: Array<{ issue: number }>
     }
-    expect(selection.candidates.map((candidate) => candidate.issue)).toEqual([1])
+    expect(selection.candidates.map((candidate) => candidate.issue)).toEqual([1, 6])
     // A second run is refused the lock, and its select writes no selection.
     const second = (await locks.execute(
       { action: 'acquire', job: 'proposal', runId: 'run-2', waitSeconds: 0 },
@@ -1345,7 +1614,7 @@ describe('proposal run authority', () => {
       /no live proposal lock of this run/u,
     )
     expect(stub.calls).toHaveLength(before)
-    expect(await readSelection(directory)).toEqual({ runId: 'run-1', candidates: [1] })
+    expect(await readSelection(directory)).toEqual({ runId: 'run-1', candidates: [1, 6] })
     await locks.execute({ action: 'release', job: 'proposal', runId: 'run-1' }, exec)
   })
 
@@ -1448,7 +1717,7 @@ describe('proposal run authority', () => {
     expect(stub.findCreate()).toBeUndefined()
   })
 
-  it('holds the registry cap and the used issues per run', async () => {
+  it('publishes multiple independent changes of one run despite a legacy cap', async () => {
     const directory = await tempRoot()
     await writeIdentity(directory, {
       appLogin: 'dsh-agent[bot]',
@@ -1456,7 +1725,7 @@ describe('proposal run authority', () => {
       monitorLogin: 'dsh-agent[bot]',
     })
     const state: CapState = { branch: 'main', created: [] }
-    let hideCreated = false
+    const hideCreated = false
     const stub = capRunner(state, { hideCreated: () => hideCreated })
     const config = parseBacklogConfig(
       JSON.stringify({ jobs: [{ id: 'proposal', cap: 1 }] }),
@@ -1472,8 +1741,8 @@ describe('proposal run authority', () => {
       candidates: Array<{ issue: number }>
       skipped: unknown[]
     }
-    expect(selection.candidates.map((candidate) => candidate.issue)).toEqual([7])
-    expect(selection.skipped).toContainEqual({ issue: 8, title: 'Eight', reason: 'cap' })
+    expect(selection.candidates.map((candidate) => candidate.issue)).toEqual([7, 8])
+    expect(selection.skipped).toEqual([])
 
     await tool.execute({ action: 'prepare', name: 'add-a', runId: 'run-1' }, exec)
     await writePlan(directory, 'add-a', 'Fixes #7\n')
@@ -1488,16 +1757,20 @@ describe('proposal run authority', () => {
       published: 1,
     })
 
-    // The run already published its only selected issue: a second change of the
-    // same run is refused before it can reuse the issue on another branch.
-    hideCreated = true
-    await expect(
-      tool.execute({ action: 'prepare', name: 'add-b', runId: 'run-1' }, exec),
-    ).rejects.toThrow(/already published a proposal pull request for every selected issue/u)
-    expect(state.created).toHaveLength(1)
-    hideCreated = false
-
-    // A repeated select counts the published proposal and offers no third issue.
+    // The first change owns issue #7; the second owns only the remaining #8.
+    await tool.execute({ action: 'prepare', name: 'add-b', runId: 'run-1' }, exec)
+    await writePlan(directory, 'add-b', 'Fixes #8\n')
+    await tool.execute(
+      { action: 'open', name: 'add-b', runId: 'run-1', title: 'B', issues: [8] },
+      exec,
+    )
+    expect(state.created).toHaveLength(2)
+    expect(await readProposalRun(directory, 'run-1')).toEqual({
+      runId: 'run-1',
+      used: [7, 8],
+      published: 2,
+    })
+    // A repeated select sees both live proposals and offers no duplicate.
     const again = (await tool.execute({ action: 'select', runId: 'run-1' }, exec)) as {
       candidates: unknown[]
       skipped: unknown[]
@@ -1509,13 +1782,12 @@ describe('proposal run authority', () => {
       reason: 'live proposal',
       detail: '#20',
     })
-    expect(again.skipped).toContainEqual({ issue: 8, title: 'Eight', reason: 'cap' })
-    await expect(
-      tool.execute(
-        { action: 'open', name: 'add-b', runId: 'run-1', title: 'B', issues: [8] },
-        exec,
-      ),
-    ).rejects.toThrow(/issue #8 was not selected by run "run-1"/u)
+    expect(again.skipped).toContainEqual({
+      issue: 8,
+      title: 'Eight',
+      reason: 'live proposal',
+      detail: '#21',
+    })
     await locks.execute({ action: 'release', job: 'proposal', runId: 'run-1' }, exec)
   })
 
@@ -1679,7 +1951,7 @@ describe('proposal run authority', () => {
     expect(stub.findCreate()).toBeDefined()
   })
 
-  it('journals the cap before the read-back and recovers the pull request on retry', async () => {
+  it('journals the publication intent before the read-back and recovers the pull request on retry', async () => {
     const directory = await tempRoot()
     await writeIdentity(directory, {
       appLogin: 'dsh-agent[bot]',
@@ -1698,7 +1970,7 @@ describe('proposal run authority', () => {
     const selection = (await tool.execute({ action: 'select', runId: 'run-1' }, exec)) as {
       candidates: Array<{ issue: number }>
     }
-    expect(selection.candidates.map((candidate) => candidate.issue)).toEqual([7])
+    expect(selection.candidates.map((candidate) => candidate.issue)).toEqual([7, 8])
     await tool.execute({ action: 'prepare', name: 'add-a', runId: 'run-1' }, exec)
     await writePlan(directory, 'add-a', 'Fixes #7\n')
     // The reviewer's sequence: the pull request is created, then `gh pr view` fails.
@@ -1709,8 +1981,7 @@ describe('proposal run authority', () => {
       ),
     ).rejects.toThrow(/could not be read back/u)
     expect(state.created).toHaveLength(1)
-    // The cap and the issue are journaled before the failed check, so the run
-    // can never choose or publish a second issue past its cap.
+    // The pending intent and the issue are journaled before the failed check.
     expect(await readProposalRun(directory, 'run-1')).toEqual({
       runId: 'run-1',
       used: [7],
@@ -1728,14 +1999,21 @@ describe('proposal run authority', () => {
       candidates: unknown[]
       skipped: unknown[]
     }
-    expect(again.candidates).toEqual([])
+    expect(again.candidates.map((candidate) => (candidate as { issue: number }).issue)).toEqual([8])
     expect(again.skipped).toContainEqual({
       issue: 7,
       title: 'Seven',
       reason: 'live proposal',
       detail: '#20',
     })
-    expect(again.skipped).toContainEqual({ issue: 8, title: 'Eight', reason: 'cap' })
+    expect(again.skipped).toEqual([
+      {
+        issue: 7,
+        title: 'Seven',
+        reason: 'live proposal',
+        detail: '#20',
+      },
+    ])
     // The retry confirms the pull request the run already created, never a second.
     viewFails = false
     const recovered = (await tool.execute(
