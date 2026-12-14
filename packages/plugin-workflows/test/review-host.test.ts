@@ -3831,3 +3831,267 @@ describe('review-cycle reservation timestamps', { timeout: 300_000 }, () => {
     }
   }, 300_000)
 })
+
+describe('review admission races and completion acceptance', { timeout: 300_000 }, () => {
+  it('measures request-to-admission on equivalent small and large authenticated histories', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const measure = async (
+      historySize: number,
+    ): Promise<{ readonly records: number; readonly admissionMs: number }> => {
+      const workspace = await ownedWorkspace()
+      const raw = JSON.parse(JSON.stringify(reviewDefinition())) as {
+        settings: Record<string, unknown>
+      }
+      raw.settings.risk = 'high'
+      const definition = validateDefinition(raw)
+      const unregister = registerTestDefinition({
+        source: 'workflows-test',
+        definitions: [definition],
+      })
+      const host = delayedReviewHost(workspace, 'PASS', [], { askDelayMs: 40 })
+      let recorded = 0
+      try {
+        const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+        const fillerBase = createRun({
+          definition: 'filler',
+          trigger: 'turn.stopping',
+          session: 'session-filler',
+          workspace,
+          context: {},
+          steps: ['only'],
+          now: 500,
+        })
+        for (let start = 0; start < historySize; start += 100) {
+          const batch = Array.from({ length: Math.min(100, historySize - start) }, (_, offset) =>
+            writeRun(
+              workspace,
+              {
+                ...fillerBase,
+                id: `filler-${String(start + offset)}`,
+                status: 'completed',
+                nextStep: 'end',
+                updatedAt: 500,
+              },
+              auth,
+            ),
+          )
+          await Promise.all(batch)
+        }
+        apply(host.ctx as never, { reviewers: { codex: { provider: 'codex-subagent' } } })
+        const tool = host.toolDefinitions.find((entry) => entry.name === 'workflows') as {
+          execute: (
+            args: Record<string, unknown>,
+            context: { agent: unknown; signal?: AbortSignal },
+          ) => Promise<{ text?: string }>
+        }
+        const started = await tool.execute(
+          { action: 'start', definitionId: definition.id, change: 'auth' },
+          { agent: host.agent, signal: new AbortController().signal },
+        )
+        const runId = /run (\S+) started/u.exec(started.text ?? '')?.[1]
+        if (runId === undefined) throw new Error('the measured start did not create a run')
+        const run = await readAuthenticatedRun(workspace, runId, auth)
+        const phases = run?.steps.find((step) => step.id === 'review')?.phases
+        expect(phases?.requestedAt).toBeTypeOf('number')
+        expect(phases?.admittedAt).toBeTypeOf('number')
+        recorded = historySize + 1
+        return {
+          records: recorded,
+          admissionMs: (phases?.admittedAt ?? 0) - (phases?.requestedAt ?? 0),
+        }
+      } finally {
+        for (const release of host.releases) release()
+        unregister()
+      }
+    }
+    const small = await measure(0)
+    const large = await measure(1_553)
+    expect(small.records).toBe(1)
+    expect(large.records).toBe(1_554)
+    expect(small.admissionMs).toBeGreaterThanOrEqual(40)
+    expect(large.admissionMs).toBeGreaterThanOrEqual(40)
+    console.info(`review-admission-measurement ${JSON.stringify({ small, large })}`)
+  }, 300_000)
+
+  it('admits one winner for two concurrent starts of the same unit', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await ownedWorkspace()
+    const definition = reviewDefinition()
+    const unregister = registerTestDefinition({
+      source: 'workflows-test',
+      definitions: [definition],
+    })
+    const host = delayedReviewHost(workspace, 'PASS')
+    try {
+      apply(host.ctx as never, { reviewers: { codex: { provider: 'codex-subagent' } } })
+      const tool = host.toolDefinitions.find((entry) => entry.name === 'workflows') as {
+        execute: (
+          args: Record<string, unknown>,
+          context: { agent: unknown; signal?: AbortSignal },
+        ) => Promise<{ text?: string }>
+      }
+      const context = { agent: host.agent, signal: new AbortController().signal }
+      const [first, second] = await Promise.all([
+        tool.execute({ action: 'start', definitionId: definition.id, change: 'auth' }, context),
+        tool.execute({ action: 'start', definitionId: definition.id, change: 'auth' }, context),
+      ])
+      const firstId = /run (\S+)/u.exec(first.text ?? '')?.[1]
+      const secondId = /run (\S+)/u.exec(second.text ?? '')?.[1]
+      expect(firstId).toBeDefined()
+      expect(secondId).toBe(firstId)
+      await host.waitForActivation(1)
+      expect(host.digests).toHaveLength(1)
+      const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+      const runs = await listAuthenticatedRuns(workspace, auth)
+      expect(runs.filter((run) => run.definition.id === definition.id)).toHaveLength(1)
+      host.releases[0]?.()
+    } finally {
+      for (const release of host.releases) release()
+      unregister()
+    }
+  }, 300_000)
+
+  it('commits no run when the user stops during pre-admission confirmation', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await ownedWorkspace()
+    const raw = JSON.parse(JSON.stringify(reviewDefinition())) as {
+      settings: Record<string, unknown>
+    }
+    raw.settings.risk = 'high'
+    const definition = validateDefinition(raw)
+    const unregister = registerTestDefinition({
+      source: 'workflows-test',
+      definitions: [definition],
+    })
+    const host = delayedReviewHost(workspace, 'PASS', [], { askDelayMs: 80 })
+    try {
+      apply(host.ctx as never, { reviewers: { codex: { provider: 'codex-subagent' } } })
+      const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+      const tool = host.toolDefinitions.find((entry) => entry.name === 'workflows') as {
+        execute: (
+          args: Record<string, unknown>,
+          context: { agent: unknown; signal?: AbortSignal },
+        ) => Promise<{ text?: string }>
+      }
+      const controller = new AbortController()
+      const pending = tool.execute(
+        { action: 'start', definitionId: definition.id, change: 'auth' },
+        { agent: host.agent, signal: controller.signal },
+      )
+      setTimeout(() => controller.abort(), 15)
+      await expect(pending).rejects.toThrow(/stopped/u)
+      expect(await listAuthenticatedRuns(workspace, auth)).toEqual([])
+      expect(host.digests).toEqual([])
+    } finally {
+      for (const release of host.releases) release()
+      unregister()
+    }
+  }, 300_000)
+
+  it('measures at least 20 durable completions from the final approval publication', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await ownedWorkspace()
+    const definition = completionDefinition()
+    const unregister = registerTestDefinition({
+      source: 'workflows-test',
+      definitions: [definition],
+    })
+    const host = delayedReviewHost(workspace, 'PASS')
+    try {
+      const expected = new Set<string>()
+      const settledAtById = new Map<string, number>()
+      const observers = host.signals.observers
+      apply(
+        host.ctx as never,
+        { reviewers: { codex: { provider: 'codex-subagent' } } },
+        {
+          ...observers,
+          runPersisted: (target: string, run: WorkflowRun) => {
+            observers.runPersisted?.(target, run)
+            if (run.status === 'completed' && expected.has(run.id) && !settledAtById.has(run.id)) {
+              settledAtById.set(run.id, Date.now())
+            }
+          },
+        },
+      )
+      const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+      const tool = host.toolDefinitions.find((entry) => entry.name === 'workflows') as {
+        execute: (
+          args: Record<string, unknown>,
+          context: { agent: unknown; signal?: AbortSignal },
+        ) => Promise<{ text?: string }>
+      }
+      const started = await tool.execute(
+        { action: 'start', definitionId: definition.id, change: 'auth' },
+        { agent: host.agent, signal: new AbortController().signal },
+      )
+      const realRunId = /run (\S+) started/u.exec(started.text ?? '')?.[1]
+      if (realRunId === undefined) throw new Error('the acceptance run did not start')
+      // Nineteen additional eligible runs wait on the same final portable
+      // approval, giving at least 20 completion settlements in one Host.
+      const seededIds: string[] = []
+      for (let index = 0; index < 19; index += 1) {
+        const base = createRun({
+          definition: definition.id,
+          trigger: 'turn.stopping',
+          session: 'session-1',
+          workspace,
+          context: { name: 'auth', taskId: TASK_ID },
+          steps: ['review', 'complete-review'],
+          now: 1_000 + index,
+          id: `run-accept-${String(index)}`,
+        })
+        const seeded = settleStep(base, 'review', 'done', {
+          at: 1_100 + index,
+          evidence: { kind: 'check', callId: 'task-review-intermediate', at: 1_100 + index },
+        })
+        await writeRun(workspace, seeded, auth)
+        seededIds.push(base.id)
+      }
+      expected.add(realRunId)
+      for (const id of seededIds) expected.add(id)
+      const startedAt = Date.now()
+      const settlement = host.signals.waitForRun(
+        (event) => event.run.status === 'completed' && expected.has(event.run.id),
+        expected.size,
+      )
+      // Every eligible coverage step must settle; a missing settlement fails
+      // the bounded wait instead of passing a partial distribution.
+      host.releases[0]?.()
+      await settlement
+      for (const id of expected) {
+        const run = await readAuthenticatedRun(workspace, id, auth)
+        expect(run?.status).toBe('completed')
+        expect(run?.steps.find((step) => step.id === 'complete-review')?.state).toBe('done')
+      }
+      expect(expected.size).toBeGreaterThanOrEqual(20)
+      const samples = [...expected].map((id) => {
+        const at = settledAtById.get(id)
+        if (at === undefined) throw new Error(`missing durable settlement for ${id}`)
+        return at - startedAt
+      })
+      const ordered = [...samples].sort((left, right) => left - right)
+      const p95 = ordered[Math.ceil(ordered.length * 0.95) - 1]!
+      const median =
+        ordered.length % 2 === 1
+          ? ordered[Math.floor(ordered.length / 2)]!
+          : Math.round((ordered[ordered.length / 2 - 1]! + ordered[ordered.length / 2]!) / 2)
+      expect(ordered).toHaveLength(20)
+      expect(samples.every((value) => value >= 0)).toBe(true)
+      expect(p95).toBeLessThanOrEqual(5_000)
+      console.info(
+        `review-completion-acceptance ${JSON.stringify({
+          count: ordered.length,
+          median,
+          p95,
+          max: ordered.at(-1),
+          missing: expected.size - ordered.length,
+        })}`,
+      )
+      expect(host.digests).toHaveLength(1)
+    } finally {
+      for (const release of host.releases) release()
+      unregister()
+    }
+  }, 300_000)
+})

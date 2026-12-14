@@ -11778,7 +11778,31 @@ window.__ModuleLoader__.load({
       "panel.group.finished": "Finished",
       "panel.empty": "No reviews yet",
       "panel.aria": "Reviews",
-      "panel.listAria": "Reviews, newest first"
+      "panel.listAria": "Reviews, newest first",
+      "review.mode": "Input",
+      "review.mode.snapshot": "frozen snapshot",
+      "review.mode.live": "live worktree",
+      "review.unknown": "unknown",
+      "review.mode.snapshot.note": "The reviewer reads a frozen copy of the reviewed inputs.",
+      "review.mode.live.note": "The reviewer reads the live worktree under the mutation guard.",
+      "review.fallback.repo-root": "The repository root could not be resolved.",
+      "review.fallback.change-outside-root": "The change lies outside the repository root.",
+      "review.fallback.scratch-ignore": "The .dsh/ scratch directory is not Git-ignored; add .dsh/ to .gitignore.",
+      "review.fallback.unmerged-index": "The Git index has unresolved conflict entries.",
+      "review.fallback.tree": "The reviewed input tree could not be constructed.",
+      "review.fallback.commit": "The snapshot commit could not be constructed.",
+      "review.fallback.worktree": "The detached snapshot worktree could not be created.",
+      "review.fallback.artifact-copy": "The frozen change artifacts could not be copied.",
+      "review.fallback.digest": "The frozen artifact digest could not be computed.",
+      "review.fallback.thread-context": "The review thread context could not be prepared safely.",
+      "review.interval.admission": "admission",
+      "review.interval.snapshotPreparation": "snapshot preparation",
+      "review.interval.providerActivation": "provider activation",
+      "review.interval.reviewerExecution": "reviewer execution",
+      "review.interval.verdictToCoverage": "verdict to coverage",
+      "review.interval.coverageToSettlement": "coverage to settlement",
+      "review.interval.postVerdictCompletion": "post-verdict completion",
+      "review.interval.totalCycle": "total cycle"
     };
     var fallbackTranslate = (key) => EN[key] ?? key;
     function reasonLabel(reason, t) {
@@ -13878,338 +13902,6 @@ window.__ModuleLoader__.load({
     var import_react9 = require("react");
     var import_react_dom2 = require("react-dom");
 
-    // packages/plugin-workflows/src/client/review-panel-view.ts
-    function reviewTriggerText(count, t) {
-      return `${String(count)} ${t(count === 1 ? "panel.review" : "panel.reviews")}`;
-    }
-    function orderReviews(entries) {
-      const time = (entry) => {
-        const parsed = Date.parse(entry.since ?? "");
-        return Number.isFinite(parsed) ? parsed : 0;
-      };
-      return [...entries].sort((left, right) => {
-        const delta = time(right) - time(left);
-        if (delta !== 0) return delta;
-        const leftRun = "runId" in left ? left.runId ?? "" : "";
-        const rightRun = "runId" in right ? right.runId ?? "" : "";
-        return leftRun.localeCompare(rightRun);
-      });
-    }
-    function reviewSignature(entry) {
-      if (entry.state === "due") {
-        const covered = [...entry.covered ?? []].sort().join(",");
-        return `due|${entry.change}|${entry.definition}|${entry.unit}|${entry.unitKey ?? entry.label ?? ""}|${covered}|${entry.digest ?? ""}|${entry.since ?? ""}`;
-      }
-      return entry.state === "settled" ? `${entry.runId ?? ""}|${entry.unit}|settled|${entry.verdict}` : `${entry.runId ?? ""}|${entry.unit}|${entry.state}`;
-    }
-    var MAX_DISMISSED = 200;
-    function parseDismissed(raw) {
-      if (raw === null || raw === void 0) return [];
-      try {
-        const value2 = JSON.parse(raw);
-        if (!Array.isArray(value2)) return [];
-        const dismissed = [];
-        for (const item of value2.slice(0, MAX_DISMISSED)) {
-          if (typeof item === "string" && item !== "") dismissed.push(item);
-        }
-        return dismissed;
-      } catch {
-        return [];
-      }
-    }
-    function visibleReviews(entries, dismissed) {
-      return entries.filter((entry) => {
-        if (dismissed.has(reviewSignature(entry))) return false;
-        if (entry.state !== "settled") return true;
-        const legacy = `${entry.runId ?? ""}|settled|${entry.verdict}`;
-        if (!dismissed.has(legacy)) return true;
-        return entries.filter(
-          (other) => other.state === "settled" && other.runId === entry.runId && other.verdict === entry.verdict
-        ).length !== 1;
-      });
-    }
-    function reviewTriggerView(entries, dismissed, t) {
-      const visible = visibleReviews(entries, dismissed);
-      const live = visible.filter((entry) => entry.state !== "settled");
-      const waiting = live.filter((entry) => entry.state === "waiting").length;
-      const starting = live.filter((entry) => entry.state === "starting").length;
-      const running = live.filter((entry) => entry.state === "live").length;
-      const due = live.filter((entry) => entry.state === "due").length;
-      const retained = visible.length - live.length;
-      const count = live.length > 0 ? live.length : retained;
-      const text3 = reviewTriggerText(count, t);
-      return {
-        text: text3,
-        label: [
-          text3,
-          ...starting > 0 ? [`${String(starting)} ${t("panel.status.starting")}`] : [],
-          ...running > 0 ? [`${String(running)} ${t("panel.status.running")}`] : [],
-          ...waiting > 0 ? [`${String(waiting)} ${t("panel.status.waiting")}`] : [],
-          ...due > 0 ? [`${String(due)} ${t("panel.status.due")}`] : [],
-          ...retained > 0 ? [`${String(retained)} ${t("panel.status.settled")}`] : []
-        ].join("; "),
-        spinner: starting + running > 0,
-        count,
-        starting,
-        running,
-        waiting,
-        retained
-      };
-    }
-    function secondaryLine(entry) {
-      return `${entry.change} \xB7 ${entry.title ?? entry.definition}`;
-    }
-    function reviewClassText(classes) {
-      return classes.map((row) => `${row.class} ${String(row.count)}`).join(" \xB7 ");
-    }
-    function settledDetail(entry, t) {
-      const findings = entry.findings === 1 ? `1 ${t("panel.finding")}` : `${String(entry.findings)} ${t("panel.findings")}`;
-      const summary = entry.verdict === "PASS" ? entry.findings === 0 ? t("panel.verdict.pass") : findings : entry.verdict === "FINDINGS" ? findings : t("panel.verdict.error");
-      const classes = reviewClassText(entry.classes);
-      return { summary, ...classes === "" ? {} : { classes } };
-    }
-    function reviewRowView(entry, t) {
-      const title = entry.label ?? entry.title ?? entry.definition;
-      const secondary = secondaryLine(entry);
-      if (entry.state === "due") {
-        return {
-          title,
-          secondary,
-          status: "due",
-          statusLabel: t("panel.status.due"),
-          spinner: false,
-          command: entry.command
-        };
-      }
-      if (entry.state === "settled") {
-        return {
-          title,
-          secondary,
-          status: entry.verdict,
-          statusLabel: entry.verdict,
-          spinner: false,
-          ...settledDetail(entry, t)
-        };
-      }
-      const waiting = entry.state === "waiting";
-      return {
-        title,
-        secondary,
-        status: waiting ? "waiting" : "running",
-        statusLabel: waiting ? t("panel.status.waiting") : t("panel.status.running"),
-        spinner: !waiting,
-        ...entry.prompt === void 0 || waiting ? {} : { prompt: entry.prompt }
-      };
-    }
-    function reviewFocusIndex(key, current, length) {
-      if (length === 0) return void 0;
-      if (key === "ArrowDown") return current < 0 ? 0 : (current + 1) % length;
-      if (key === "ArrowUp") return current <= 0 ? length - 1 : current - 1;
-      if (key === "Home") return 0;
-      if (key === "End") return length - 1;
-      return void 0;
-    }
-    function reviewTabIndex(shiftKey, current, length) {
-      if (length === 0) return void 0;
-      if (shiftKey) return current <= 0 ? length - 1 : void 0;
-      return current < 0 || current >= length - 1 ? 0 : void 0;
-    }
-
-    // packages/plugin-workflows/src/client/review-dismissed.ts
-    var REVIEW_DISMISSED_STORAGE_KEY = "dsh-setup-workflows-reviews-dismissed";
-    var REVIEW_DISMISSED_STORAGE_PREFIX = `${REVIEW_DISMISSED_STORAGE_KEY}:`;
-    var listeners = /* @__PURE__ */ new Set();
-    var LEGACY_LIVE_SIGNATURE = /^([^|]+)\|(starting|live|waiting)\|[^|]+$/u;
-    function normalizeDismissedSignature(signature) {
-      const match = LEGACY_LIVE_SIGNATURE.exec(signature);
-      return match === null ? signature : `${match[1] ?? ""}|${match[2] ?? ""}`;
-    }
-    function storage() {
-      try {
-        return typeof window === "undefined" ? void 0 : window.localStorage;
-      } catch {
-        return void 0;
-      }
-    }
-    function readEntries(store2) {
-      const entries = [];
-      for (let index2 = 0; index2 < store2.length; index2 += 1) {
-        const key = store2.key(index2);
-        if (key === null || !key.startsWith(REVIEW_DISMISSED_STORAGE_PREFIX)) continue;
-        const signature = key.slice(REVIEW_DISMISSED_STORAGE_PREFIX.length);
-        if (signature === "") continue;
-        const at = Number(store2.getItem(key));
-        entries.push({
-          physical: key,
-          signature: normalizeDismissedSignature(signature),
-          at: Number.isFinite(at) ? at : 0
-        });
-      }
-      return entries;
-    }
-    function readDismissed() {
-      try {
-        const store2 = storage();
-        if (store2 === void 0) return [];
-        const legacy = parseDismissed(store2.getItem(REVIEW_DISMISSED_STORAGE_KEY)).map(
-          normalizeDismissedSignature
-        );
-        const newest = /* @__PURE__ */ new Map();
-        for (const entry of readEntries(store2)) {
-          const previous = newest.get(entry.signature);
-          newest.set(entry.signature, previous === void 0 ? entry.at : Math.max(previous, entry.at));
-        }
-        const ordered = [...newest.entries()].sort((left, right) => left[1] - right[1]).map(([signature]) => signature);
-        const legacyOnly = legacy.filter((signature) => !newest.has(signature));
-        return [...legacyOnly, ...ordered].slice(-MAX_DISMISSED);
-      } catch {
-        return [];
-      }
-    }
-    function mergeDismissed(current, persisted = readDismissed(), priority = /* @__PURE__ */ new Set()) {
-      const merged = [.../* @__PURE__ */ new Set([...persisted, ...current])];
-      const preferred = merged.filter((signature) => priority.has(signature));
-      const rest = merged.filter((signature) => !priority.has(signature));
-      const room = Math.max(0, MAX_DISMISSED - preferred.length);
-      return /* @__PURE__ */ new Set([...rest.slice(Math.max(0, rest.length - room)), ...preferred]);
-    }
-    function writeDismissed(dismissed, priority = /* @__PURE__ */ new Set()) {
-      try {
-        const store2 = storage();
-        if (store2 === void 0) return [...dismissed].slice(-MAX_DISMISSED);
-        const at = String(Date.now());
-        const known = new Set(readEntries(store2).map((entry) => entry.signature));
-        for (const signature of dismissed) {
-          if (known.has(signature)) continue;
-          store2.setItem(`${REVIEW_DISMISSED_STORAGE_PREFIX}${signature}`, at);
-        }
-        const groups = /* @__PURE__ */ new Map();
-        for (const entry of readEntries(store2)) {
-          const group = groups.get(entry.signature) ?? [];
-          group.push({ physical: entry.physical, at: entry.at });
-          groups.set(entry.signature, group);
-        }
-        const ranked = [...groups.entries()].map(([signature, group]) => ({
-          signature,
-          newest: Math.max(...group.map((entry) => entry.at))
-        })).sort((left, right) => right.newest - left.newest);
-        const preferred = ranked.filter((entry) => priority.has(entry.signature));
-        const rest = ranked.filter((entry) => !priority.has(entry.signature));
-        const keep = [...preferred, ...rest.slice(0, Math.max(0, MAX_DISMISSED - preferred.length))].slice(0, MAX_DISMISSED).sort((left, right) => right.newest - left.newest);
-        const keepSet = new Set(keep.map((entry) => entry.signature));
-        for (const [signature, group] of groups) {
-          if (!keepSet.has(signature)) {
-            for (const entry of group) store2.removeItem(entry.physical);
-            continue;
-          }
-          const survivor = group.reduce((best, entry) => entry.at > best.at ? entry : best);
-          for (const entry of group) {
-            if (entry.physical !== survivor.physical) store2.removeItem(entry.physical);
-          }
-        }
-        return keep.map((entry) => entry.signature).reverse();
-      } catch {
-        return [...dismissed].slice(-MAX_DISMISSED);
-      }
-    }
-    function publishDismissed(dismissed, priority = /* @__PURE__ */ new Set()) {
-      const merged = mergeDismissed(dismissed, readDismissed(), priority);
-      const kept = writeDismissed(merged, priority);
-      for (const listener of listeners) listener([...kept]);
-    }
-    function migrateDismissed(from, to) {
-      try {
-        const store2 = storage();
-        if (store2 === void 0) return;
-        const persisted = new Set(readDismissed());
-        if (!persisted.delete(from)) return;
-        persisted.add(to);
-        const perKeyAt = readEntries(store2).find((entry) => entry.signature === from)?.at;
-        const legacyList = parseDismissed(store2.getItem(REVIEW_DISMISSED_STORAGE_KEY));
-        const inLegacyList = legacyList.map(normalizeDismissedSignature).includes(from);
-        const listIndex = legacyList.map(normalizeDismissedSignature).indexOf(from);
-        const legacyAt = perKeyAt ?? (inLegacyList ? Math.max(0, listIndex) : Date.now());
-        legacyList.forEach((signature, index2) => {
-          const normalized = normalizeDismissedSignature(signature);
-          if (normalized === from) return;
-          if (!readEntries(store2).some((entry) => entry.signature === normalized)) {
-            store2.setItem(`${REVIEW_DISMISSED_STORAGE_PREFIX}${normalized}`, String(index2));
-          }
-        });
-        store2.setItem(`${REVIEW_DISMISSED_STORAGE_PREFIX}${to}`, String(legacyAt));
-        if (legacyList.length > 0) {
-          const remaining = legacyList.map(normalizeDismissedSignature).filter((entry) => entry !== from);
-          if (remaining.length === 0) store2.removeItem(REVIEW_DISMISSED_STORAGE_KEY);
-          else store2.setItem(REVIEW_DISMISSED_STORAGE_KEY, JSON.stringify(remaining));
-        }
-        for (const entry of readEntries(store2)) {
-          if (entry.signature === from) store2.removeItem(entry.physical);
-        }
-        const kept = writeDismissed(persisted);
-        for (const listener of listeners) listener([...kept]);
-      } catch {
-      }
-    }
-    function subscribeDismissed(listener) {
-      listeners.add(listener);
-      return () => {
-        listeners.delete(listener);
-      };
-    }
-    function dismissedFromStorageEvent(event) {
-      const key = event.key;
-      if (key === null || key === REVIEW_DISMISSED_STORAGE_KEY) return readDismissed();
-      if (key?.startsWith(REVIEW_DISMISSED_STORAGE_PREFIX)) return readDismissed();
-      return void 0;
-    }
-
-    // packages/plugin-workflows/src/client/review-mark.tsx
-    var import_dsh_client_ui_primitives10 = require("@deepseek-ai/dsh-client-ui-primitives");
-    var import_react8 = require("react");
-
-    // packages/plugin-workflows/src/client/review-mark-view.ts
-    function sameEntries(left, right) {
-      if (left.length !== right.length) return false;
-      return left.every((entry, index2) => sameEntry(entry, right[index2]));
-    }
-    function sameEntry(entry, other) {
-      if (other === void 0 || entry.state !== other.state) return false;
-      if (entry.state === "due") {
-        return other.state === "due" && entry.session === other.session && entry.change === other.change && entry.definition === other.definition && entry.unit === other.unit && entry.label === other.label && entry.title === other.title && entry.command === other.command && entry.since === other.since;
-      }
-      const leftPrompt = "prompt" in entry ? entry.prompt : void 0;
-      const rightPrompt = "prompt" in other ? other.prompt : void 0;
-      return entry.session === other.session && ("runId" in entry ? entry.runId : void 0) === ("runId" in other ? other.runId : void 0) && entry.change === other.change && entry.definition === other.definition && entry.unit === other.unit && entry.label === other.label && entry.state === other.state && entry.attempt === other.attempt && entry.since === other.since && entry.title === other.title && leftPrompt === rightPrompt && (entry.state !== "settled" || other.state === "settled" && entry.verdict === other.verdict && entry.findings === other.findings && entry.settledAt === other.settledAt && entry.classes.length === other.classes.length && entry.classes.every(
-        (row, rowIndex) => row.class === other.classes[rowIndex]?.class && row.count === other.classes[rowIndex]?.count
-      ));
-    }
-    var NO_ENTRIES = [];
-    function sessionEntries(state, sessionId) {
-      return state !== void 0 && sessionId !== void 0 && state.session === sessionId ? state.entries : NO_ENTRIES;
-    }
-    function openReviewEntries(entries) {
-      return entries.filter(
-        (entry) => entry.state === "starting" || entry.state === "live" || entry.state === "waiting"
-      );
-    }
-    function markEntry(entries) {
-      return entries.find((entry) => entry.state !== "waiting");
-    }
-    function reviewMarkView(entry, t) {
-      if (entry.state === "waiting") {
-        return {
-          label: `${t("mark.waiting")}: ${entry.unit}`,
-          tooltip: t("mark.waitingTooltip"),
-          waiting: true
-        };
-      }
-      return {
-        label: `${t("mark.live")}: ${entry.unit}`,
-        tooltip: `${entry.definition} ${t("mark.running")} - ${t("mark.attempt")} ${String(entry.attempt)}`,
-        waiting: false
-      };
-    }
-
     // packages/plugin-workflows/src/client/review-store.ts
     var LIVE_REVIEWS_PATH = "/api/workflows/reviews/live";
     var LIVE_POLL_MS = 4e3;
@@ -14229,6 +13921,28 @@ window.__ModuleLoader__.load({
       }
       return batch;
     }
+    var REVIEW_DIAGNOSTIC_INTERVALS = [
+      "admission",
+      "snapshotPreparation",
+      "providerActivation",
+      "reviewerExecution",
+      "verdictToCoverage",
+      "coverageToSettlement",
+      "postVerdictCompletion",
+      "totalCycle"
+    ];
+    var REVIEW_FALLBACK_CATEGORIES = [
+      "repo-root",
+      "change-outside-root",
+      "scratch-ignore",
+      "unmerged-index",
+      "tree",
+      "commit",
+      "worktree",
+      "artifact-copy",
+      "digest",
+      "thread-context"
+    ];
     function isRecord(value2) {
       return typeof value2 === "object" && value2 !== null && !Array.isArray(value2);
     }
@@ -14257,6 +13971,11 @@ window.__ModuleLoader__.load({
       const prompt = nonEmpty(value2.prompt);
       const digest = nonEmpty(value2.digest);
       const covered = stringList(value2.covered);
+      const reviewMode = value2.reviewMode === "snapshot" || value2.reviewMode === "live" ? value2.reviewMode : void 0;
+      const fallbackReason = REVIEW_FALLBACK_CATEGORIES.includes(
+        String(value2.fallbackReason)
+      ) ? value2.fallbackReason : void 0;
+      const durations = decodeDurations(value2.durations);
       return {
         session,
         runId,
@@ -14271,8 +13990,27 @@ window.__ModuleLoader__.load({
         attempt,
         since,
         ...title === void 0 ? {} : { title },
-        ...prompt === void 0 ? {} : { prompt }
+        ...prompt === void 0 ? {} : { prompt },
+        ...reviewMode === void 0 ? {} : { reviewMode },
+        ...fallbackReason === void 0 ? {} : { fallbackReason },
+        ...durations === void 0 ? {} : { durations }
       };
+    }
+    function decodeDurations(value2) {
+      if (!isRecord(value2)) return void 0;
+      const durations = {};
+      let any = false;
+      for (const key of REVIEW_DIAGNOSTIC_INTERVALS) {
+        const raw = value2[key];
+        if (raw === "unknown") {
+          durations[key] = "unknown";
+          any = true;
+        } else if (typeof raw === "number" && Number.isFinite(raw) && raw >= 0) {
+          durations[key] = raw;
+          any = true;
+        }
+      }
+      return any ? durations : void 0;
     }
     function decodeClasses(value2) {
       if (!Array.isArray(value2)) return void 0;
@@ -14502,6 +14240,370 @@ window.__ModuleLoader__.load({
           timer2 = void 0;
           documentLike?.removeEventListener?.("visibilitychange", onVisibility);
         }
+      };
+    }
+
+    // packages/plugin-workflows/src/client/review-panel-view.ts
+    function reviewTriggerText(count, t) {
+      return `${String(count)} ${t(count === 1 ? "panel.review" : "panel.reviews")}`;
+    }
+    function orderReviews(entries) {
+      const time = (entry) => {
+        const parsed = Date.parse(entry.since ?? "");
+        return Number.isFinite(parsed) ? parsed : 0;
+      };
+      return [...entries].sort((left, right) => {
+        const delta = time(right) - time(left);
+        if (delta !== 0) return delta;
+        const leftRun = "runId" in left ? left.runId ?? "" : "";
+        const rightRun = "runId" in right ? right.runId ?? "" : "";
+        return leftRun.localeCompare(rightRun);
+      });
+    }
+    function reviewSignature(entry) {
+      if (entry.state === "due") {
+        const covered = [...entry.covered ?? []].sort().join(",");
+        return `due|${entry.change}|${entry.definition}|${entry.unit}|${entry.unitKey ?? entry.label ?? ""}|${covered}|${entry.digest ?? ""}|${entry.since ?? ""}`;
+      }
+      return entry.state === "settled" ? `${entry.runId ?? ""}|${entry.unit}|settled|${entry.verdict}` : `${entry.runId ?? ""}|${entry.unit}|${entry.state}`;
+    }
+    var MAX_DISMISSED = 200;
+    function parseDismissed(raw) {
+      if (raw === null || raw === void 0) return [];
+      try {
+        const value2 = JSON.parse(raw);
+        if (!Array.isArray(value2)) return [];
+        const dismissed = [];
+        for (const item of value2.slice(0, MAX_DISMISSED)) {
+          if (typeof item === "string" && item !== "") dismissed.push(item);
+        }
+        return dismissed;
+      } catch {
+        return [];
+      }
+    }
+    function visibleReviews(entries, dismissed) {
+      return entries.filter((entry) => {
+        if (dismissed.has(reviewSignature(entry))) return false;
+        if (entry.state !== "settled") return true;
+        const legacy = `${entry.runId ?? ""}|settled|${entry.verdict}`;
+        if (!dismissed.has(legacy)) return true;
+        return entries.filter(
+          (other) => other.state === "settled" && other.runId === entry.runId && other.verdict === entry.verdict
+        ).length !== 1;
+      });
+    }
+    function reviewTriggerView(entries, dismissed, t) {
+      const visible = visibleReviews(entries, dismissed);
+      const live = visible.filter((entry) => entry.state !== "settled");
+      const waiting = live.filter((entry) => entry.state === "waiting").length;
+      const starting = live.filter((entry) => entry.state === "starting").length;
+      const running = live.filter((entry) => entry.state === "live").length;
+      const due = live.filter((entry) => entry.state === "due").length;
+      const retained = visible.length - live.length;
+      const count = live.length > 0 ? live.length : retained;
+      const text3 = reviewTriggerText(count, t);
+      return {
+        text: text3,
+        label: [
+          text3,
+          ...starting > 0 ? [`${String(starting)} ${t("panel.status.starting")}`] : [],
+          ...running > 0 ? [`${String(running)} ${t("panel.status.running")}`] : [],
+          ...waiting > 0 ? [`${String(waiting)} ${t("panel.status.waiting")}`] : [],
+          ...due > 0 ? [`${String(due)} ${t("panel.status.due")}`] : [],
+          ...retained > 0 ? [`${String(retained)} ${t("panel.status.settled")}`] : []
+        ].join("; "),
+        spinner: starting + running > 0,
+        count,
+        starting,
+        running,
+        waiting,
+        retained
+      };
+    }
+    function reviewDiagnosticLines(entry, t) {
+      const lines = [];
+      if (entry.reviewMode === "snapshot" || entry.reviewMode === "live") {
+        const noteKey = `review.mode.${entry.reviewMode}.note`;
+        const note = t(noteKey);
+        lines.push(
+          `${t("review.mode")}: ${t(`review.mode.${entry.reviewMode}`)}${note === noteKey ? "" : ` \u2014 ${note}`}`
+        );
+      }
+      if (REVIEW_FALLBACK_CATEGORIES.includes(String(entry.fallbackReason))) {
+        const key = `review.fallback.${String(entry.fallbackReason)}`;
+        lines.push(t(key));
+      }
+      for (const interval of REVIEW_DIAGNOSTIC_INTERVALS) {
+        const value2 = entry.durations?.[interval];
+        if (value2 === void 0) continue;
+        const label = t(`review.interval.${interval}`);
+        const text3 = value2 === "unknown" ? t("review.unknown") : `${String(value2)} ms`;
+        lines.push(`${label}: ${text3}`);
+      }
+      return lines;
+    }
+    function secondaryLine(entry) {
+      return `${entry.change} \xB7 ${entry.title ?? entry.definition}`;
+    }
+    function reviewClassText(classes) {
+      return classes.map((row) => `${row.class} ${String(row.count)}`).join(" \xB7 ");
+    }
+    function settledDetail(entry, t) {
+      const findings = entry.findings === 1 ? `1 ${t("panel.finding")}` : `${String(entry.findings)} ${t("panel.findings")}`;
+      const summary = entry.verdict === "PASS" ? entry.findings === 0 ? t("panel.verdict.pass") : findings : entry.verdict === "FINDINGS" ? findings : t("panel.verdict.error");
+      const classes = reviewClassText(entry.classes);
+      return { summary, ...classes === "" ? {} : { classes } };
+    }
+    function reviewRowView(entry, t) {
+      const title = entry.label ?? entry.title ?? entry.definition;
+      const secondary = secondaryLine(entry);
+      if (entry.state === "due") {
+        return {
+          title,
+          secondary,
+          status: "due",
+          statusLabel: t("panel.status.due"),
+          spinner: false,
+          command: entry.command
+        };
+      }
+      if (entry.state === "settled") {
+        const diagnostics2 = reviewDiagnosticLines(entry, t);
+        return {
+          title,
+          secondary,
+          status: entry.verdict,
+          statusLabel: entry.verdict,
+          spinner: false,
+          ...settledDetail(entry, t),
+          ...entry.reviewMode === "snapshot" || entry.reviewMode === "live" ? { reviewMode: entry.reviewMode } : {},
+          ...entry.fallbackReason === void 0 ? {} : { fallbackReason: entry.fallbackReason },
+          ...diagnostics2.length === 0 ? {} : { diagnostics: diagnostics2 }
+        };
+      }
+      const waiting = entry.state === "waiting";
+      const diagnostics = waiting ? [] : reviewDiagnosticLines(entry, t);
+      return {
+        title,
+        secondary,
+        status: waiting ? "waiting" : "running",
+        statusLabel: waiting ? t("panel.status.waiting") : t("panel.status.running"),
+        spinner: !waiting,
+        ...entry.prompt === void 0 || waiting ? {} : { prompt: entry.prompt },
+        ...waiting ? {} : {
+          ...entry.reviewMode === "snapshot" || entry.reviewMode === "live" ? { reviewMode: entry.reviewMode } : {},
+          ...entry.fallbackReason === void 0 ? {} : { fallbackReason: entry.fallbackReason },
+          ...diagnostics.length === 0 ? {} : { diagnostics }
+        }
+      };
+    }
+    function reviewFocusIndex(key, current, length) {
+      if (length === 0) return void 0;
+      if (key === "ArrowDown") return current < 0 ? 0 : (current + 1) % length;
+      if (key === "ArrowUp") return current <= 0 ? length - 1 : current - 1;
+      if (key === "Home") return 0;
+      if (key === "End") return length - 1;
+      return void 0;
+    }
+    function reviewTabIndex(shiftKey, current, length) {
+      if (length === 0) return void 0;
+      if (shiftKey) return current <= 0 ? length - 1 : void 0;
+      return current < 0 || current >= length - 1 ? 0 : void 0;
+    }
+
+    // packages/plugin-workflows/src/client/review-dismissed.ts
+    var REVIEW_DISMISSED_STORAGE_KEY = "dsh-setup-workflows-reviews-dismissed";
+    var REVIEW_DISMISSED_STORAGE_PREFIX = `${REVIEW_DISMISSED_STORAGE_KEY}:`;
+    var listeners = /* @__PURE__ */ new Set();
+    var LEGACY_LIVE_SIGNATURE = /^([^|]+)\|(starting|live|waiting)\|[^|]+$/u;
+    function normalizeDismissedSignature(signature) {
+      const match = LEGACY_LIVE_SIGNATURE.exec(signature);
+      return match === null ? signature : `${match[1] ?? ""}|${match[2] ?? ""}`;
+    }
+    function storage() {
+      try {
+        return typeof window === "undefined" ? void 0 : window.localStorage;
+      } catch {
+        return void 0;
+      }
+    }
+    function readEntries(store2) {
+      const entries = [];
+      for (let index2 = 0; index2 < store2.length; index2 += 1) {
+        const key = store2.key(index2);
+        if (key === null || !key.startsWith(REVIEW_DISMISSED_STORAGE_PREFIX)) continue;
+        const signature = key.slice(REVIEW_DISMISSED_STORAGE_PREFIX.length);
+        if (signature === "") continue;
+        const at = Number(store2.getItem(key));
+        entries.push({
+          physical: key,
+          signature: normalizeDismissedSignature(signature),
+          at: Number.isFinite(at) ? at : 0
+        });
+      }
+      return entries;
+    }
+    function readDismissed() {
+      try {
+        const store2 = storage();
+        if (store2 === void 0) return [];
+        const legacy = parseDismissed(store2.getItem(REVIEW_DISMISSED_STORAGE_KEY)).map(
+          normalizeDismissedSignature
+        );
+        const newest = /* @__PURE__ */ new Map();
+        for (const entry of readEntries(store2)) {
+          const previous = newest.get(entry.signature);
+          newest.set(entry.signature, previous === void 0 ? entry.at : Math.max(previous, entry.at));
+        }
+        const ordered = [...newest.entries()].sort((left, right) => left[1] - right[1]).map(([signature]) => signature);
+        const legacyOnly = legacy.filter((signature) => !newest.has(signature));
+        return [...legacyOnly, ...ordered].slice(-MAX_DISMISSED);
+      } catch {
+        return [];
+      }
+    }
+    function mergeDismissed(current, persisted = readDismissed(), priority = /* @__PURE__ */ new Set()) {
+      const merged = [.../* @__PURE__ */ new Set([...persisted, ...current])];
+      const preferred = merged.filter((signature) => priority.has(signature));
+      const rest = merged.filter((signature) => !priority.has(signature));
+      const room = Math.max(0, MAX_DISMISSED - preferred.length);
+      return /* @__PURE__ */ new Set([...rest.slice(Math.max(0, rest.length - room)), ...preferred]);
+    }
+    function writeDismissed(dismissed, priority = /* @__PURE__ */ new Set()) {
+      try {
+        const store2 = storage();
+        if (store2 === void 0) return [...dismissed].slice(-MAX_DISMISSED);
+        const at = String(Date.now());
+        const known = new Set(readEntries(store2).map((entry) => entry.signature));
+        for (const signature of dismissed) {
+          if (known.has(signature)) continue;
+          store2.setItem(`${REVIEW_DISMISSED_STORAGE_PREFIX}${signature}`, at);
+        }
+        const groups = /* @__PURE__ */ new Map();
+        for (const entry of readEntries(store2)) {
+          const group = groups.get(entry.signature) ?? [];
+          group.push({ physical: entry.physical, at: entry.at });
+          groups.set(entry.signature, group);
+        }
+        const ranked = [...groups.entries()].map(([signature, group]) => ({
+          signature,
+          newest: Math.max(...group.map((entry) => entry.at))
+        })).sort((left, right) => right.newest - left.newest);
+        const preferred = ranked.filter((entry) => priority.has(entry.signature));
+        const rest = ranked.filter((entry) => !priority.has(entry.signature));
+        const keep = [...preferred, ...rest.slice(0, Math.max(0, MAX_DISMISSED - preferred.length))].slice(0, MAX_DISMISSED).sort((left, right) => right.newest - left.newest);
+        const keepSet = new Set(keep.map((entry) => entry.signature));
+        for (const [signature, group] of groups) {
+          if (!keepSet.has(signature)) {
+            for (const entry of group) store2.removeItem(entry.physical);
+            continue;
+          }
+          const survivor = group.reduce((best, entry) => entry.at > best.at ? entry : best);
+          for (const entry of group) {
+            if (entry.physical !== survivor.physical) store2.removeItem(entry.physical);
+          }
+        }
+        return keep.map((entry) => entry.signature).reverse();
+      } catch {
+        return [...dismissed].slice(-MAX_DISMISSED);
+      }
+    }
+    function publishDismissed(dismissed, priority = /* @__PURE__ */ new Set()) {
+      const merged = mergeDismissed(dismissed, readDismissed(), priority);
+      const kept = writeDismissed(merged, priority);
+      for (const listener of listeners) listener([...kept]);
+    }
+    function migrateDismissed(from, to) {
+      try {
+        const store2 = storage();
+        if (store2 === void 0) return;
+        const persisted = new Set(readDismissed());
+        if (!persisted.delete(from)) return;
+        persisted.add(to);
+        const perKeyAt = readEntries(store2).find((entry) => entry.signature === from)?.at;
+        const legacyList = parseDismissed(store2.getItem(REVIEW_DISMISSED_STORAGE_KEY));
+        const inLegacyList = legacyList.map(normalizeDismissedSignature).includes(from);
+        const listIndex = legacyList.map(normalizeDismissedSignature).indexOf(from);
+        const legacyAt = perKeyAt ?? (inLegacyList ? Math.max(0, listIndex) : Date.now());
+        legacyList.forEach((signature, index2) => {
+          const normalized = normalizeDismissedSignature(signature);
+          if (normalized === from) return;
+          if (!readEntries(store2).some((entry) => entry.signature === normalized)) {
+            store2.setItem(`${REVIEW_DISMISSED_STORAGE_PREFIX}${normalized}`, String(index2));
+          }
+        });
+        store2.setItem(`${REVIEW_DISMISSED_STORAGE_PREFIX}${to}`, String(legacyAt));
+        if (legacyList.length > 0) {
+          const remaining = legacyList.map(normalizeDismissedSignature).filter((entry) => entry !== from);
+          if (remaining.length === 0) store2.removeItem(REVIEW_DISMISSED_STORAGE_KEY);
+          else store2.setItem(REVIEW_DISMISSED_STORAGE_KEY, JSON.stringify(remaining));
+        }
+        for (const entry of readEntries(store2)) {
+          if (entry.signature === from) store2.removeItem(entry.physical);
+        }
+        const kept = writeDismissed(persisted);
+        for (const listener of listeners) listener([...kept]);
+      } catch {
+      }
+    }
+    function subscribeDismissed(listener) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    }
+    function dismissedFromStorageEvent(event) {
+      const key = event.key;
+      if (key === null || key === REVIEW_DISMISSED_STORAGE_KEY) return readDismissed();
+      if (key?.startsWith(REVIEW_DISMISSED_STORAGE_PREFIX)) return readDismissed();
+      return void 0;
+    }
+
+    // packages/plugin-workflows/src/client/review-mark.tsx
+    var import_dsh_client_ui_primitives10 = require("@deepseek-ai/dsh-client-ui-primitives");
+    var import_react8 = require("react");
+
+    // packages/plugin-workflows/src/client/review-mark-view.ts
+    function sameEntries(left, right) {
+      if (left.length !== right.length) return false;
+      return left.every((entry, index2) => sameEntry(entry, right[index2]));
+    }
+    function sameEntry(entry, other) {
+      if (other === void 0 || entry.state !== other.state) return false;
+      if (entry.state === "due") {
+        return other.state === "due" && entry.session === other.session && entry.change === other.change && entry.definition === other.definition && entry.unit === other.unit && entry.label === other.label && entry.title === other.title && entry.command === other.command && entry.since === other.since;
+      }
+      const leftPrompt = "prompt" in entry ? entry.prompt : void 0;
+      const rightPrompt = "prompt" in other ? other.prompt : void 0;
+      return entry.session === other.session && ("runId" in entry ? entry.runId : void 0) === ("runId" in other ? other.runId : void 0) && entry.change === other.change && entry.definition === other.definition && entry.unit === other.unit && entry.label === other.label && entry.state === other.state && entry.attempt === other.attempt && entry.since === other.since && entry.title === other.title && leftPrompt === rightPrompt && (entry.state !== "settled" || other.state === "settled" && entry.verdict === other.verdict && entry.findings === other.findings && entry.settledAt === other.settledAt && entry.classes.length === other.classes.length && entry.classes.every(
+        (row, rowIndex) => row.class === other.classes[rowIndex]?.class && row.count === other.classes[rowIndex]?.count
+      ));
+    }
+    var NO_ENTRIES = [];
+    function sessionEntries(state, sessionId) {
+      return state !== void 0 && sessionId !== void 0 && state.session === sessionId ? state.entries : NO_ENTRIES;
+    }
+    function openReviewEntries(entries) {
+      return entries.filter(
+        (entry) => entry.state === "starting" || entry.state === "live" || entry.state === "waiting"
+      );
+    }
+    function markEntry(entries) {
+      return entries.find((entry) => entry.state !== "waiting");
+    }
+    function reviewMarkView(entry, t) {
+      if (entry.state === "waiting") {
+        return {
+          label: `${t("mark.waiting")}: ${entry.unit}`,
+          tooltip: t("mark.waitingTooltip"),
+          waiting: true
+        };
+      }
+      return {
+        label: `${t("mark.live")}: ${entry.unit}`,
+        tooltip: `${entry.definition} ${t("mark.running")} - ${t("mark.attempt")} ${String(entry.attempt)}`,
+        waiting: false
       };
     }
 
@@ -15017,6 +15119,14 @@ window.__ModuleLoader__.load({
                               children: [
                                 row.summary === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime13.jsx)("p", { className: "dsh-wf-reviews-summary", children: row.summary }),
                                 row.classes === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime13.jsx)("p", { className: "dsh-wf-reviews-classes", children: row.classes }),
+                                row.diagnostics === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime13.jsx)(
+                                  "ul",
+                                  {
+                                    className: "dsh-wf-reviews-diagnostics",
+                                    "data-review-diagnostics": row.reviewMode,
+                                    children: row.diagnostics.map((line) => /* @__PURE__ */ (0, import_jsx_runtime13.jsx)("li", { children: line }, line))
+                                  }
+                                ),
                                 entry.state === "settled" ? null : entry.state === "due" ? /* @__PURE__ */ (0, import_jsx_runtime13.jsxs)(import_jsx_runtime13.Fragment, { children: [
                                   /* @__PURE__ */ (0, import_jsx_runtime13.jsxs)("div", { className: "dsh-wf-reviews-prompt-head", children: [
                                     /* @__PURE__ */ (0, import_jsx_runtime13.jsx)("span", { children: t("panel.startCommand") }),
@@ -16216,16 +16326,23 @@ window.__ModuleLoader__.load({
               /* @__PURE__ */ (0, import_jsx_runtime16.jsx)("td", { children: step.at === void 0 ? "\u2014" : formatTime(step.at, t) }),
               /* @__PURE__ */ (0, import_jsx_runtime16.jsx)("td", { children: evidenceCell(step, session) }),
               /* @__PURE__ */ (0, import_jsx_runtime16.jsxs)("td", { children: [
+                (() => {
+                  const lines = reviewDiagnosticLines(step, t);
+                  return lines.length === 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime16.jsx)(
+                    "ul",
+                    {
+                      className: "dsh-wf-review-diagnostics",
+                      "data-review-diagnostics": step.reviewMode,
+                      children: lines.map((line) => /* @__PURE__ */ (0, import_jsx_runtime16.jsx)("li", { children: line }, line))
+                    }
+                  );
+                })(),
                 step.failureClass === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime16.jsx)("span", { "data-failure-class": step.failureClass, children: step.failureClass }),
                 step.reason === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime16.jsxs)("span", { className: "dsh-wf-error", children: [
                   " ",
                   step.reason
                 ] }),
-                step.fallbackReason === void 0 ? null : /* @__PURE__ */ (0, import_jsx_runtime16.jsxs)("span", { className: "dsh-wf-error", "data-fallback-reason": step.fallbackReason, children: [
-                  " ",
-                  step.fallbackReason
-                ] }),
-                step.failureClass === void 0 && step.reason === void 0 && step.fallbackReason === void 0 ? "\u2014" : null
+                step.failureClass === void 0 && step.reason === void 0 && reviewDiagnosticLines(step, t).length === 0 ? "\u2014" : null
               ] })
             ] }, step.id)) })
           ] })

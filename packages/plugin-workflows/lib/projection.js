@@ -3,7 +3,8 @@ import { readdir, readFile, realpath, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { isInside } from './fs-change.js';
 import { redactPayload, redactText } from './redact.js';
-import { definitionRefOf } from './runs.js';
+import { snapshotFallbackCategoryOf } from './review-snapshot.js';
+import { definitionRefOf, reviewDurationsView, } from './runs.js';
 const RUN_LIFECYCLES = new Set([
     'completed',
     'failed',
@@ -580,7 +581,7 @@ function settledEnd(steps, terminal) {
  * here; authority reads authenticate them separately. A malformed or unsigned
  * file is shown as an unreadable row, never silently dropped.
  */
-export async function engineRuns(workspace) {
+export async function engineRuns(workspace, authenticatedRun) {
     const directory = join(workspace, '.dsh', 'workflows', 'runs');
     const runs = [];
     for (const name of await listFiles(workspace, directory)) {
@@ -610,6 +611,18 @@ export async function engineRuns(workspace) {
         }
         const record = parsed.value;
         const session = typeof record.session === 'string' ? record.session : undefined;
+        const rawRunId = typeof record.id === 'string' ? record.id : undefined;
+        const definitionRef = definitionRefOf(parsed.value.definition, parsed.value.definitionName, parsed.value.definitionVersion);
+        const trusted = authenticatedRun === undefined || rawRunId === undefined
+            ? undefined
+            : await authenticatedRun(workspace, rawRunId).catch(() => undefined);
+        const trustedRun = trusted !== undefined &&
+            trusted.id === rawRunId &&
+            trusted.definition.id === definitionRef.id &&
+            trusted.session === session
+            ? trusted
+            : undefined;
+        const coverageObligation = trustedRun?.steps.some((step) => step.id === 'complete-review') === true;
         const statusValue = record.status;
         const status = statusValue === 'completed'
             ? 'done'
@@ -627,6 +640,11 @@ export async function engineRuns(workspace) {
                 continue;
             const evidence = isRecord(entry.evidence) ? entry.evidence : undefined;
             const evidenceRef = evidence === undefined ? undefined : structuredEvidence(evidence);
+            const trustedStep = trustedRun?.steps.find((step) => step.id === entry.id);
+            const fallbackReason = snapshotFallbackCategoryOf(trustedStep?.fallbackReason);
+            const hasDiagnostics = trustedStep?.reviewMode !== undefined ||
+                trustedStep?.phases !== undefined ||
+                trustedStep?.fallbackReason !== undefined;
             steps.push({
                 id: redactText(entry.id),
                 title: redactText(entry.id),
@@ -638,11 +656,14 @@ export async function engineRuns(workspace) {
                 ...(typeof entry.failureClass === 'string'
                     ? { failureClass: safeText(entry.failureClass) }
                     : {}),
-                ...(entry.reviewMode === 'snapshot' || entry.reviewMode === 'live'
-                    ? { reviewMode: entry.reviewMode }
+                ...(trustedStep?.reviewMode === 'snapshot' || trustedStep?.reviewMode === 'live'
+                    ? { reviewMode: trustedStep.reviewMode }
                     : {}),
-                ...(typeof entry.fallbackReason === 'string'
-                    ? { fallbackReason: safeText(entry.fallbackReason) }
+                ...(fallbackReason === undefined ? {} : { fallbackReason }),
+                ...(hasDiagnostics
+                    ? {
+                        durations: reviewDurationsView(trustedStep?.phases, coverageObligation || trustedStep?.phases?.coverageAt !== undefined),
+                    }
                     : {}),
                 ...(typeof entry.attempts === 'number' && Number.isSafeInteger(entry.attempts)
                     ? { attempts: entry.attempts }
@@ -692,7 +713,6 @@ export async function engineRuns(workspace) {
                 evidence: reason,
             });
         }
-        const definitionRef = definitionRefOf(parsed.value.definition, parsed.value.definitionName, parsed.value.definitionVersion);
         const definitionId = redactText(definitionRef.id);
         const definitionName = definitionRef.name;
         const definition = {
@@ -746,18 +766,18 @@ function structuredEvidence(evidence) {
     };
 }
 /** Every projected run in one workspace, unattributed runs included. */
-export async function workspaceRuns(workspace) {
+export async function workspaceRuns(workspace, authenticatedRun) {
     const local = await readLocalReviewRecords(workspace);
     const reviews = await portableReviewRuns(workspace, local.records);
     const failures = local.failures.map((failure) => errorRun(`local-review:${displayPath(workspace, failure.file)}`, 'review', workspace, failure.file, 'unattributed', undefined, failure.error));
-    const engine = await engineRuns(workspace);
+    const engine = await engineRuns(workspace, authenticatedRun);
     return [...reviews, ...failures, ...engine].sort(compareRuns);
 }
 /** The requesting session's timeline: only attributed runs, in time order. */
-export async function sessionRuns(workspace, sessionId) {
+export async function sessionRuns(workspace, sessionId, authenticatedRun) {
     const [checkpoints, workspaceRunsList] = await Promise.all([
         checkpointRuns(workspace, sessionId),
-        workspaceRuns(workspace),
+        workspaceRuns(workspace, authenticatedRun),
     ]);
     return [...checkpoints, ...workspaceRunsList]
         .filter((run) => (run.attribution !== 'unattributed' && run.session === sessionId) ||

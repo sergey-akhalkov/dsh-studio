@@ -5,7 +5,8 @@ import { collectEvidencePaths, type EvidenceContext, verifyEvidence } from './ev
 import type { HumanQuestionService } from './executors.js'
 import type { HostAuth } from './host-auth.js'
 import { type NoteInput, PROGRESS_STATUSES, type ProgressStatus } from './notes.js'
-import { liveSlotCount, reviewDurations, type WorkflowRun } from './runs.js'
+import { snapshotFallbackCategoryOf } from './review-snapshot.js'
+import { liveSlotCount, reviewDurationsView, type WorkflowRun } from './runs.js'
 
 /**
  * The model-facing `workflows` tool. It is a bounded control surface: list,
@@ -495,7 +496,10 @@ export async function executeWorkflowsTool(
       if (request.runId === undefined) fail('status needs a runId')
       // A status read never retries a failed recovery: the durable state is
       // reported as written, and the next eligible engine event still owns it.
-      const run = await (host.readRunForStatus ?? host.readRun).call(host, request.runId)
+      if (host.readRunForStatus === undefined) {
+        fail('status needs an authenticated run lookup')
+      }
+      const run = await host.readRunForStatus(request.runId)
       if (run === undefined) fail(`run "${request.runId}" is not authenticated`)
       const current = run.steps.find((step) => step.state === 'open' || step.state === 'blocked')
       // The liveness token follows the unchanged prefix so an older parser keeps
@@ -511,25 +515,44 @@ export async function executeWorkflowsTool(
                   ? `waiting on ${liveness.waitingOn ?? 'a live review'}`
                   : `orphaned${liveness.reason === undefined ? '' : `: ${liveness.reason}`}`
             }`
-      const review = run.steps.find(
-        (step) =>
-          step.reviewMode !== undefined ||
-          (step.phases !== undefined && Object.keys(step.phases).length > 0),
+      const definition = host.definitions.find((entry) => entry.id === run.definition.id)
+      const reviewStepIds = new Set(
+        (definition?.steps ?? [])
+          .filter((step) => step.executor === 'review')
+          .map((step) => step.id),
       )
-      const durations = reviewDurations(review?.phases)
-      const measured = Object.entries(durations)
-        .map(([interval, value]) => `${interval}=${String(value)}ms`)
-        .join(' ')
-      const diagnostics = [
-        ...(review?.reviewMode === undefined
-          ? []
-          : [
-              `mode ${review.reviewMode}${
-                review.fallbackReason === undefined ? '' : ` (${review.fallbackReason})`
-              }`,
-            ]),
-        ...(measured === '' ? [] : [`cycle ${measured}`]),
-      ]
+      const review =
+        run.steps.find((step) => reviewStepIds.has(step.id)) ??
+        run.steps.find(
+          (step) =>
+            step.reviewMode !== undefined ||
+            (step.phases !== undefined && Object.keys(step.phases).length > 0),
+        )
+      const diagnostics: string[] = []
+      if (review !== undefined) {
+        const mode =
+          review.reviewMode === 'snapshot' || review.reviewMode === 'live'
+            ? review.reviewMode
+            : undefined
+        const category = snapshotFallbackCategoryOf(review.fallbackReason)
+        const coverageObligation =
+          review.phases?.coverageAt !== undefined ||
+          run.steps.some((step) => step.id === 'complete-review') ||
+          (definition?.steps ?? []).some(
+            (step) =>
+              step.evidence?.kind === 'check' && step.evidence.source === 'task-review-coverage',
+          )
+        const measured = Object.entries(reviewDurationsView(review.phases, coverageObligation))
+          .map(
+            ([interval, value]) =>
+              `${interval}=${value === 'unknown' ? 'unknown' : `${String(value)}ms`}`,
+          )
+          .join(' ')
+        diagnostics.push(
+          `mode ${mode ?? 'unknown'}${category === undefined ? '' : ` (${category})`}`,
+        )
+        if (measured !== '') diagnostics.push(`cycle ${measured}`)
+      }
       return bounded(
         `run ${run.id} [${run.status}] ${run.definition.name} (${run.definition.id}); next ${current?.id ?? 'end'}${livenessText}; ${run.steps
           .map(

@@ -1,4 +1,5 @@
-import { type ReviewMode } from './runs.js';
+import { type SnapshotFallbackCategory } from './review-snapshot.js';
+import { type ReviewDurationsView, type ReviewMode, type WorkflowRun } from './runs.js';
 /**
  * Read-only run projection over the process records the setup already writes:
  * work checkpoints, native review records, and portable
@@ -7,6 +8,8 @@ import { type ReviewMode } from './runs.js';
 export type RunSource = 'checkpoint' | 'review' | 'workflow';
 export type RunAttribution = 'local' | 'portable' | 'unattributed';
 export type RunStatus = 'running' | 'done' | 'failed' | 'unknown';
+/** A Host-owned authenticated run lookup: never a key or raw-file reader. */
+export type AuthenticatedRunLookup = (workspace: string, runId: string) => Promise<WorkflowRun | undefined>;
 /** The stored lifecycle of a workflow run, before the display status folds it. */
 export type RunLifecycle = 'completed' | 'failed' | 'cancelled' | 'interrupted' | 'running' | 'blocked';
 /** One step of a projected run; evidence is the file, call id, or target. */
@@ -27,7 +30,9 @@ export interface RunStep {
     /** The review input mode the attempt selected, when the run recorded it. */
     readonly reviewMode?: ReviewMode;
     /** A bounded snapshot-fallback cause carried with the step. */
-    readonly fallbackReason?: string;
+    readonly fallbackReason?: SnapshotFallbackCategory;
+    /** Measured or unknown review-cycle intervals from the authenticated step. */
+    readonly durations?: ReviewDurationsView;
     /** The transport attempts a review step used, for a retrying review. */
     readonly attempts?: number;
     readonly reason?: string;
@@ -109,11 +114,11 @@ export declare function portableReviewRuns(workspace: string, localRecords: read
  * here; authority reads authenticate them separately. A malformed or unsigned
  * file is shown as an unreadable row, never silently dropped.
  */
-export declare function engineRuns(workspace: string): Promise<RunView[]>;
+export declare function engineRuns(workspace: string, authenticatedRun?: AuthenticatedRunLookup): Promise<RunView[]>;
 /** Every projected run in one workspace, unattributed runs included. */
-export declare function workspaceRuns(workspace: string): Promise<RunView[]>;
+export declare function workspaceRuns(workspace: string, authenticatedRun?: AuthenticatedRunLookup): Promise<RunView[]>;
 /** The requesting session's timeline: only attributed runs, in time order. */
-export declare function sessionRuns(workspace: string, sessionId: string): Promise<RunView[]>;
+export declare function sessionRuns(workspace: string, sessionId: string, authenticatedRun?: AuthenticatedRunLookup): Promise<RunView[]>;
 /** Whether a path is inside the workspace; adapters never read outside it. */
 export declare function insideWorkspace(workspace: string, path: string): boolean;
 /** A file's age, used only to display and order error rows. */

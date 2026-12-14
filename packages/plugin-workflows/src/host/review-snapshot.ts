@@ -49,6 +49,14 @@ export const SNAPSHOT_FALLBACK_CATEGORIES = [
 ] as const
 export type SnapshotFallbackCategory = (typeof SNAPSHOT_FALLBACK_CATEGORIES)[number]
 
+/** Keep only one of the bounded fallback literals; legacy free text is not one. */
+export function snapshotFallbackCategoryOf(value: unknown): SnapshotFallbackCategory | undefined {
+  return typeof value === 'string' &&
+    (SNAPSHOT_FALLBACK_CATEGORIES as readonly string[]).includes(value)
+    ? (value as SnapshotFallbackCategory)
+    : undefined
+}
+
 /** Durable copy of the Codex thread map; the snapshot checkout itself is disposable. */
 const REVIEW_THREADS_STATE = '.dsh/workflows/review-threads.json'
 const CODEX_THREADS_STATE = '.dsh/delegation/codex-review-threads.json'

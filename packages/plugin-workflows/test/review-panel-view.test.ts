@@ -54,6 +54,47 @@ const COPY: Record<string, string> = {
 
 const t = (key: string): string => COPY[key] ?? key
 
+describe('review panel diagnostics', () => {
+  it('renders fixed mode and duration lines for live and settled rows only', () => {
+    const liveRow = reviewRowView(
+      live({
+        reviewMode: 'live',
+        fallbackReason: 'scratch-ignore',
+        durations: { admission: 50, providerActivation: 'unknown', verdictToCoverage: 'unknown' },
+      }) as ReviewEntry,
+      t,
+    )
+    expect(liveRow.reviewMode).toBe('live')
+    expect(liveRow.diagnostics?.join('\n')).toContain('review.mode: review.mode.live')
+    expect(liveRow.diagnostics?.join('\n')).toContain('review.fallback.scratch-ignore')
+    expect(liveRow.diagnostics?.join('\n')).toContain('review.interval.admission: 50 ms')
+    expect(liveRow.diagnostics?.join('\n')).toContain(
+      'review.interval.providerActivation: review.unknown',
+    )
+    const settledRow = reviewRowView(
+      settled({ reviewMode: 'snapshot', durations: { admission: 0 } }) as ReviewEntry,
+      t,
+    )
+    expect(settledRow.reviewMode).toBe('snapshot')
+    expect(settledRow.diagnostics?.join('\n')).toContain('review.interval.admission: 0 ms')
+    expect(settledRow.diagnostics?.join('\n')).not.toContain('review.fallback')
+    expect(
+      reviewRowView(
+        live({ state: 'waiting', reviewMode: 'live', durations: { admission: 5 } }) as ReviewEntry,
+        t,
+      ).diagnostics,
+    ).toBeUndefined()
+    expect(
+      reviewRowView(due({ reviewMode: 'live', durations: { admission: 5 } }), t).diagnostics,
+    ).toBeUndefined()
+    const raw = reviewRowView(
+      live({ fallbackReason: '/secret/path raw stack' as never }) as ReviewEntry,
+      t,
+    )
+    expect(raw.diagnostics?.join('\n') ?? '').not.toContain('/secret/path')
+  })
+})
+
 const ROOT = globalThis as { window?: unknown }
 
 afterEach(() => {

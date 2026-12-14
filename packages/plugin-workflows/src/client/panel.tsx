@@ -98,6 +98,10 @@ export interface RunStepView {
   readonly failureClass?: string
   /** A bounded snapshot-fallback cause carried with the step. */
   readonly fallbackReason?: string
+  /** The selected review input mode from the authenticated run. */
+  readonly reviewMode?: 'snapshot' | 'live'
+  /** Measured or unknown review-cycle intervals. */
+  readonly durations?: Readonly<Record<string, number | 'unknown'>>
   readonly reason?: string
   /** A display row synthesized for a violation, not a real step. */
   readonly synthetic?: boolean

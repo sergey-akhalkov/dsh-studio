@@ -473,9 +473,11 @@ describe('review snapshot', () => {
     } catch {
       // Expected: the merge leaves unmerged index entries.
     }
+    const unmergedBefore = git(dir, ['ls-files', '-u'])
     const changeDir = join(dir, 'openspec', 'changes', 'change-a')
     await mkdir(changeDir, { recursive: true })
     await writeFile(join(changeDir, 'tasks.md'), '- [x] 1.1 Task\n')
+    const statusBefore = git(dir, ['status', '--porcelain'])
     const categories: SnapshotFallbackCategory[] = []
     const snapshot = await createReviewSnapshot(
       dir,
@@ -490,6 +492,29 @@ describe('review snapshot', () => {
     )
     expect(snapshot).toBeUndefined()
     expect(categories).toEqual(['unmerged-index'])
+    expect(git(dir, ['ls-files', '-u'])).toBe(unmergedBefore)
+    expect(git(dir, ['status', '--porcelain'])).toBe(statusBefore)
+  })
+
+  it('keeps a safe snapshot when the optional provider thread context is unreadable', async () => {
+    const dir = await repository()
+    await writeFile(join(dir, '.gitignore'), '.dsh/\n')
+    const changeDir = join(dir, 'openspec', 'changes', 'change-a')
+    await mkdir(changeDir, { recursive: true })
+    await writeFile(join(changeDir, 'tasks.md'), '- [x] 1.1 Task\n')
+    await mkdir(join(dir, '.dsh', 'delegation', 'codex-review-threads.json'), { recursive: true })
+    const snapshot = await createReviewSnapshot(
+      dir,
+      change('change-a', changeDir),
+      'run-thread-optional',
+      defaultGit,
+      new AbortController().signal,
+    )
+    if (snapshot === undefined) throw new Error('expected a safe review snapshot')
+    expect(
+      await readFile(join(snapshot.worktree, 'openspec/changes/change-a/tasks.md'), 'utf8'),
+    ).toContain('1.1 Task')
+    await discardReviewSnapshot(dir, 'run-thread-optional', defaultGit)
   })
 })
 

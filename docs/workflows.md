@@ -241,3 +241,112 @@ default, not an optimisation the owner has to request.
   at once even in the same package, and their merge conflicts are resolved once in the lead.
 - **A fix lane keeps the win.** When a lane fixes a performance path, its brief requires before and
   after measurements, so correctness cannot silently cost the speed the path existed for.
+
+## Review cycle measurements
+
+Each review step may persist a bounded optional `phases` object with seven epoch-millisecond
+boundaries: `requestedAt` (the originating start request entered the Host), `admittedAt` (the
+winning review reservation committed), `snapshotPreparedAt` (the frozen snapshot or guarded live
+inputs were ready), `activationAt` (the provider confirmed this attempt's activation), `verdictAt`
+(the authoritative verdict publication succeeded), `coverageAt` (the required current portable
+coverage was verified), and `settledAt` (the required settlement was persisted). The first five
+are recorded on the executing review step at their owning boundaries; `coverageAt` and `settledAt`
+also belong to the review step when the `complete-review` step supplies them. Only the provider's
+own confirmed activation supplies `activationAt`: a resolved startup wait, dispatch, preparation,
+or a finished verdict never substitutes for it. Entries are attempt-scoped: a retry keeps its own
+preparation and activation facts, while cycle-level request/admission facts stay with the run.
+Repeated settlement and recovery preserve established event times.
+
+The persisted fields contain only bounded literals, finite timestamps, `reviewMode`
+(`snapshot` or `live`), and one allowlisted `fallbackReason`; they never carry prompts, findings,
+diffs, credentials, exception text, or machine paths. Runs signed before these fields remain
+readable with the missing values unknown.
+
+## Snapshot fallback categories
+
+When a review cannot use a frozen snapshot it runs on guarded live inputs and records exactly one
+category from the fixed vocabulary at the failing stage:
+
+| Category              | Failing stage                                                                   |
+| --------------------- | ------------------------------------------------------------------------------- |
+| `repo-root`           | repository root or canonical change path resolution                             |
+| `change-outside-root` | change containment validation                                                   |
+| `scratch-ignore`      | scratch-directory creation or establishing the required Git ignore rule         |
+| `unmerged-index`      | inspection or detection of unmerged index entries                               |
+| `tree`                | reviewed-path enumeration, temporary index construction, or input tree creation |
+| `commit`              | snapshot commit construction                                                    |
+| `worktree`            | checkout replacement, lease creation, or detached worktree construction         |
+| `artifact-copy`       | creation or copying of the frozen change artifacts                              |
+| `digest`              | computation of the frozen artifact digest                                       |
+| `thread-context`      | required review-thread baseline or context preparation                          |
+
+Unresolved real-index conflicts are a mandatory protective refusal: they keep guarded `live` mode
+with exactly `unmerged-index`, leave the real index unchanged, and never manufacture a frozen
+snapshot. A missing `.dsh/` Git ignore rule is reported as `scratch-ignore` with the remedy to add
+`.dsh/` to `.gitignore` (the builder first appends `.dsh/` to the repository-local exclude when it
+can). An absent optional provider thread restore or an unborn repository still permits a safe
+snapshot; a secondary cleanup failure never replaces the original category. When a live fallback
+is selected, restore snapshot support or defer writes until the run settles: a later mutation,
+even one edited and restored before settlement, produces `reviewed-inputs-changed`, no `PASS`,
+and no new portable approval.
+
+## Status and read-only diagnostics
+
+`workflows status` uses an authenticated Host lookup of the durable run and never calls recovery
+or advancement for the read. It preserves the existing run identity, status, next step, liveness,
+attempt, and failure prefix, then appends `mode <snapshot|live|unknown>` (with the allowlisted
+category when live) and every applicable cycle interval. `GET /api/workflows/runs` and
+`GET /api/workflows/reviews/live` obtain mode, category, and durations only from the Host-owned
+authenticated run matching the workspace, run id, definition, review unit, and executing step;
+the Host key never crosses into projection or client data. A modified, missing, or unauthenticated
+run supplies no diagnostic values, including on a warm history-cache hit, while valid legacy
+history remains readable. Due and waiting rows never borrow another run's measurements.
+
+Intervals are derived at the shared read boundary: admission = `admittedAt - requestedAt`;
+snapshot preparation = `snapshotPreparedAt - admittedAt`; provider activation =
+`activationAt - snapshotPreparedAt`; reviewer execution = `verdictAt - activationAt`; verdict to
+coverage = `coverageAt - verdictAt`; coverage to settlement = `settledAt - coverageAt`;
+post-verdict completion = `settledAt - verdictAt`; total cycle = `settledAt - requestedAt`. Equal
+observed endpoints are a measured zero; missing, non-finite, or out-of-order endpoints are
+`unknown`. A review without a coverage obligation has no coverage intervals. Reading diagnostics
+starts no reviewer, advances no step, writes no approval, and does not retry a failed recovery.
+
+## Deterministic task-review completion
+
+The engine owns advancement of a pending eligible `complete-review` step whose evidence is
+`check` with source `task-review-coverage`. After an authoritative `PASS` publication, a matching
+reused `PASS`, or an observed portable-approval change, it takes the run lock, re-reads the
+authenticated state, and verifies the existing evidence contract: the active change and current
+plan, rule, change, task ids, `PASS`, declared reviewer provider and model, applicable digest,
+per-task portable approvals for a section (never an approval named after the synthetic section
+id), and whole-change coverage of every checked task including other sessions' tasks. Unchecked
+tasks keep the existing intermediate deferral; an unapproved checked task keeps completion
+blocked. A missing, malformed, stale, or local-only approval leaves the obligation open with the
+existing refusal. The check never dispatches a reviewer, writes an approval, manufactures
+evidence, ticks a task, or archives; it rechecks Stop, cancellation, disposal, run generation,
+archive state, and the expected stored revision before committing. Settlement is idempotent:
+concurrent ordinary advancement and deterministic completion settle the step once, and only the
+eligible coverage step is settled. The target is P95 of at most 5,000 ms from publication of the
+last required current approval to durable settlement; the unchanged waiting close and independent
+reviewer requirement remain in force.
+
+## Recovery decisions before activation
+
+On recovery and again before a recovered review can activate a provider, the engine re-reads the
+authenticated run, the authoritative verdict identity, and current portable coverage at the
+recorded identity:
+
+| Recovered evidence                                    | Decision                                                                        |
+| ----------------------------------------------------- | ------------------------------------------------------------------------------- |
+| Current accepted `PASS` and current required coverage | settle the review and eligible coverage step without another activation         |
+| Current accepted `PASS` with outstanding coverage     | preserve the settled review; keep the coverage obligation open                  |
+| Current `FINDINGS` or terminal `ERROR`                | preserve the blocked verdict and existing fresh-round remedy                    |
+| Start, transport, or discarded-input `ERROR`          | preserve existing retry eligibility                                             |
+| Missing or stale authoritative evidence               | keep existing interrupted-run, portable-recovery, resume, and fresh-round rules |
+| Archived change, cancellation, or user Stop           | no provider activation and no successful advancement                            |
+
+A record naming a run as publisher prevents verdict-less resume even when the run file was never
+updated, and an unreadable record is never proof of absence. Recovery writes no synthetic record
+and satisfies no human approval. When pre-existing coverage is discovered without a trustworthy
+publication boundary, recovery records only the observed successful check and its settlement;
+unavailable historical intervals such as verdict publication remain unknown.

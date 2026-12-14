@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -23,6 +23,7 @@ import {
 } from '../src/host/api.ts'
 import { validateDefinition } from '../src/host/definitions.ts'
 import { WorkflowHealth } from '../src/host/health.ts'
+import { HostAuth } from '../src/host/host-auth.ts'
 import { Journal, type JournalInput } from '../src/host/journal.ts'
 import { hashSession } from '../src/host/projection.ts'
 import type { InstalledDefinition } from '../src/host/registry.ts'
@@ -32,6 +33,7 @@ import type {
   ReviewLiveEntry,
   ReviewSettledEntry,
 } from '../src/host/review-status.ts'
+import { createRun, readAuthenticatedRun, writeRun } from '../src/host/runs.ts'
 import { loadCatalog } from '../src/host/triggers.ts'
 
 interface Setup {
@@ -66,6 +68,7 @@ async function setup(
       readonly plugin?: string
       readonly revision: string | null
     }[]
+    lookup?: WorkflowApiServices['readAuthenticatedRun']
   } = {},
 ): Promise<Setup> {
   const root = await mkdtemp(join(tmpdir(), 'workflows-api-'))
@@ -123,6 +126,7 @@ async function setup(
       ? {}
       : { definitionEntriesFor: async () => ({ definitions: options.entries as never }) }),
     ...(options.feed === undefined ? {} : { reviewFeedFor: options.feed }),
+    ...(options.lookup === undefined ? {} : { readAuthenticatedRun: options.lookup }),
   }
   return {
     routes: createWorkflowRoutes(services),
@@ -1385,5 +1389,60 @@ describe('live review route', () => {
       status: 200,
       body: { live: [], settled: [], due: [] },
     })
+  })
+})
+
+describe('authenticated run diagnostics route', () => {
+  const KEY = 'a'.repeat(64)
+  const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+
+  it('serves signed diagnostics and omits them after the file is modified', async () => {
+    const value = await setup({
+      lookup: (workspace, runId) => readAuthenticatedRun(workspace, runId, auth),
+    })
+    const base = createRun({
+      definition: 'spec-review',
+      trigger: 'turn.stopping',
+      session: 's1',
+      workspace: value.workspaceOne,
+      context: { name: 'auth' },
+      steps: ['review'],
+      now: 1_000,
+      id: 'run-api',
+    })
+    const run = {
+      ...base,
+      steps: [
+        {
+          ...base.steps[0]!,
+          reviewMode: 'live' as const,
+          fallbackReason: 'scratch-ignore' as const,
+          phases: { requestedAt: 100, admittedAt: 140 },
+        },
+      ],
+    }
+    const file = join(value.workspaceOne, '.dsh/workflows/runs/run-api.json')
+    await writeRun(value.workspaceOne, run, auth)
+    const response = await request(value, RUNS_ROUTE, { session: 's1' })
+    const step = (
+      response.body as { runs: Array<{ source?: string; steps: Array<Record<string, unknown>> }> }
+    ).runs.find((row) => row.source === 'workflow')?.steps[0]
+    expect(step).toMatchObject({
+      reviewMode: 'live',
+      fallbackReason: 'scratch-ignore',
+      durations: { admission: 40 },
+    })
+    const tampered = (await readFile(file, 'utf8')).replace(
+      '"admittedAt": 140',
+      '"admittedAt": 999',
+    )
+    await writeFile(file, tampered, 'utf8')
+    const after = await request(value, RUNS_ROUTE, { session: 's1' })
+    const tamperedStep = (
+      after.body as { runs: Array<{ source?: string; steps: Array<Record<string, unknown>> }> }
+    ).runs.find((row) => row.source === 'workflow')?.steps[0]
+    expect(tamperedStep).not.toHaveProperty('reviewMode')
+    expect(tamperedStep).not.toHaveProperty('fallbackReason')
+    expect(tamperedStep).not.toHaveProperty('durations')
   })
 })

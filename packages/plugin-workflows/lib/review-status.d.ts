@@ -1,6 +1,7 @@
 import { type Definition, type RecordEvidence } from './definitions.js';
 import { type GitRunner } from './git.js';
-import { type WorkflowRun } from './runs.js';
+import { type SnapshotFallbackCategory } from './review-snapshot.js';
+import { type ReviewDurationsView, type WorkflowRun } from './runs.js';
 import type { ReviewLiveness } from './tools.js';
 /**
  * The review read model the change card and the session rows render: the static
@@ -78,6 +79,12 @@ export interface ReviewLiveEntry {
     readonly title?: string;
     /** The bounded, path-redacted assignment preview of the running attempt. */
     readonly prompt?: string;
+    /** The selected input mode recorded on the authenticated review step. */
+    readonly reviewMode?: 'snapshot' | 'live';
+    /** The fixed fallback category recorded with a live review. */
+    readonly fallbackReason?: SnapshotFallbackCategory;
+    /** Measured or unknown review-cycle intervals; absent without diagnostics. */
+    readonly durations?: ReviewDurationsView;
 }
 /** One repeated finding class and its count on a settled record. */
 export interface ReviewFindingClassCount {
@@ -283,6 +290,14 @@ export declare function summaries(workspace: string, changes: readonly string[],
  * no current verdict at all.
  */
 export declare function sectionVerdicts(workspace: string, change: string, sections: readonly string[], settled: readonly ReviewSettledEntry[]): Promise<Record<string, 'PASS' | 'FINDINGS' | 'ERROR'>>;
+type AuthenticatedRunReader = (workspace: string, runId: string) => Promise<WorkflowRun | undefined>;
+/**
+ * Re-read the authenticated run for every live row at the read boundary, so a
+ * modified or removed run file supplies no stale or forged diagnostics.
+ */
+export declare function enrichLiveReviewDiagnostics(workspace: string, entries: readonly ReviewLiveEntry[], definitions: readonly Definition[], authenticatedRun: AuthenticatedRunReader): Promise<ReviewLiveEntry[]>;
+/** Re-read the authenticated run for every retained row at the read boundary. */
+export declare function enrichSettledReviewDiagnostics(workspace: string, entries: readonly ReviewSettledEntry[], definitions: readonly Definition[], authenticatedRun: AuthenticatedRunReader): Promise<ReviewSettledEntry[]>;
 /**
  * The bounded label the live route may return. User text never carries a machine
  * path off the host: the requesting workspace is the path the route knows, and a
@@ -344,4 +359,5 @@ export declare function createSettledReviewCache(options: SettledReviewCacheOpti
  * the workspace; a malformed, linked, or above-the-publisher-bound record is
  * skipped, and a disk-derived identity that looks like a path is never returned.
  */
-export declare function settledFromRecords(workspace: string, definitions: readonly Definition[]): Promise<ReviewSettledEntry[]>;
+export declare function settledFromRecords(workspace: string, definitions: readonly Definition[], authenticatedRun?: AuthenticatedRunReader): Promise<ReviewSettledEntry[]>;
+export {};
