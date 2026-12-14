@@ -642,9 +642,6 @@ window.__ModuleLoader__.load({
       if (options.window !== void 0) return options.window;
       return typeof window === "undefined" ? void 0 : window;
     }
-    function notificationTag(kind, key) {
-      return `dsh-studio-notifications:${kind}:${key}`;
-    }
     function createRuntime(ctx, options) {
       const t = options.translate;
       const now = options.now ?? Date.now;
@@ -661,6 +658,16 @@ window.__ModuleLoader__.load({
       const notifier = options.notifier ?? createNotifier(win, t);
       const title = options.title ?? createTitleTrace(doc);
       const engine = new AttentionEngine(now);
+      let tagCounter = 0;
+      const signalTags = /* @__PURE__ */ new Map();
+      const tagFor = (signal) => {
+        const known = signalTags.get(signal);
+        if (known !== void 0) return known;
+        tagCounter += 1;
+        const tag = `dsh-studio-notifications:${tagCounter}`;
+        signalTags.set(signal, tag);
+        return tag;
+      };
       let timer;
       let started = false;
       let stopped = false;
@@ -769,7 +776,7 @@ window.__ModuleLoader__.load({
               notifier.waiting(
                 titleOf(event.sessionId),
                 event.interactionKind,
-                notificationTag("waiting", `${event.sessionId}:${event.key}`),
+                tagFor(`waiting:${event.sessionId}:${event.key}`),
                 () => open(event.sessionId)
               );
             }
@@ -777,7 +784,11 @@ window.__ModuleLoader__.load({
             return;
           }
           case "waiting-closed": {
-            notifier.dismiss(notificationTag("waiting", `${event.sessionId}:${event.key}`));
+            const signal = `waiting:${event.sessionId}:${event.key}`;
+            const tag = signalTags.get(signal);
+            if (tag === void 0) return;
+            signalTags.delete(signal);
+            notifier.dismiss(tag);
             return;
           }
           case "finished": {
@@ -804,7 +815,7 @@ window.__ModuleLoader__.load({
                 posted = notifier.finished(
                   titleOf(sessionId),
                   1,
-                  notificationTag("finished", sessionId),
+                  tagFor(`finished:${sessionId}`),
                   () => open(sessionId),
                   playFallback
                 );
@@ -812,7 +823,7 @@ window.__ModuleLoader__.load({
                 posted = notifier.finished(
                   void 0,
                   event.sessionIds.length,
-                  notificationTag("summary", String(now())),
+                  tagFor("summary"),
                   focus,
                   playFallback
                 );

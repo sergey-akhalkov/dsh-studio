@@ -753,6 +753,53 @@ describe('runtime delivery and sound', () => {
     expect(h.doc.title).toBe('(1) Session — DeepSeek Product')
   })
 
+  it('keeps session ids and interaction keys out of notification options and tags', () => {
+    const sessionId = 'session-secret-4f8c'
+    const key = 'interaction-secret-9a2e'
+    const h = harness({
+      withStatus: true,
+      rows: [[sessionId, { running: true, displayTitle: 'Fix the parser' }]],
+      status: [[sessionId, { running: true, pendingInteraction: { key, kind: 'question' } }]],
+      audioUnlocked: false,
+    })
+    expect(FakeNotification.instances).toHaveLength(1)
+    const waiting = FakeNotification.instances[0]
+    expect(waiting?.options.tag).toEqual(expect.any(String))
+    const waitingOptions = JSON.stringify(waiting?.options)
+    expect(waitingOptions).not.toContain(sessionId)
+    expect(waitingOptions).not.toContain(key)
+    h.setStatus(sessionId, undefined)
+    h.setRow(sessionId, { running: false })
+    h.advance(7000)
+    expect(FakeNotification.instances).toHaveLength(2)
+    const finished = FakeNotification.instances[1]
+    expect(finished?.title).toBe('Fix the parser')
+    expect(finished?.options.tag).toEqual(expect.any(String))
+    const finishedOptions = JSON.stringify(finished?.options)
+    expect(finishedOptions).not.toContain(sessionId)
+    expect(finishedOptions).not.toContain(key)
+    expect(finished?.options.tag).not.toBe(waiting?.options.tag)
+    expect(waiting?.closed).toBe(true)
+  })
+
+  it('closes the previous single-session finish toast on a new finish', () => {
+    const h = harness({
+      rows: [['s1', { running: false, displayTitle: 'Session 1' }]],
+      audioUnlocked: false,
+    })
+    h.setRow('s1', { running: true })
+    h.setRow('s1', { running: false })
+    h.advance(7000)
+    expect(FakeNotification.instances).toHaveLength(1)
+    h.setRow('s1', { running: true })
+    h.setRow('s1', { running: false })
+    h.advance(7000)
+    expect(FakeNotification.instances).toHaveLength(2)
+    expect(FakeNotification.instances[0]?.closed).toBe(true)
+    expect(FakeNotification.instances[1]?.closed).toBe(false)
+    expect(FakeNotification.instances[1]?.title).toBe('Session 1')
+  })
+
   it('does not post a second OS notification for the same waiting signal', () => {
     const h = harness({
       withStatus: true,
