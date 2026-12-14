@@ -1675,3 +1675,44 @@ clock as a function, every renewal must refuse to extend an expired lease, and e
 must re-verify binding, owner, branch and expected revision immediately before it acts. Until that lands,
 `dsh-studio-backlog` must stay disabled: these are the paths that can move the owner's checkout or
 publish an archive without a current approval.
+
+The identity redesign landed on 2026-12-14 as five lanes, merged one at a time on `main`:
+`lane/identity-e` (merge `3c6fdce19`), `lane/identity-c` (`8b791762e`), `lane/identity-d`
+(`521aef591`, which carries the full `lane/identity-a` branch at `e3d07cf48`) and
+`lane/identity-b` (`f1611c1c8`). Every fix carries a new test that failed on the pre-fix source; the
+red evidence is in the lane reports, and the merged tree was checked after each merge with
+`pnpm typecheck`, `pnpm gen:check`, `pnpm validate:repo` and the affected package suites.
+
+What the lanes settled. The journal and the lease, lock, dispatch and claim records now carry the
+owner pair `(job, runId)` and a fresh `attempt` per acquisition; journal facts dedupe on kind, key,
+phase, owner and attempt, a late release of an earlier attempt is a no-op, and pre-attempt records are
+read as `${runId}@legacy` instead of throwing. The clock is a function read at every check after every
+await, `renewCheckoutLock` refuses an expired lock without writing, and only a new acquisition (with
+a fresh attempt and the branch/revision check) regrants. The claim and implementation tools refuse a
+root that is not the bootstrap-recorded automation checkout before any state write, token or lease.
+An expired lease no longer authorises dependent work: `acquireLease` refuses its replacement until
+`reconcileExpiration` gets the caller's `confirm`, `consumed` is appended only after that check, the
+claim tool reads the expired owner's ref before a takeover, the implementation tool reconciles its
+expired publications through `gh` and the dependency tool confirms its own expiry. The retro
+publisher binds a window's positions to the SHA-256 identity of the exact plan that publishes them,
+merges plans with `fullyObserved` as a logical AND, persists the submitted plan (with a rollback copy)
+before the installation token is minted and serializes publish actions per Host process. The
+implementation job records `publication attempted` before every push/PR-create and `confirmed` after
+the read-back, resumes the same `(runId, destination, revision)` tuple after a failed push or lost
+read-back and refuses another destination or revision. The issue publisher from section 2 closes the
+four remaining P1 of issue 61: null issue lists and missing comment arrays fail closed, duplicate
+search uses the marker across labels, a copied marker neither confirms nor blocks a publication, and
+a draft carrying the reserved marker is refused.
+
+On the final merged revision `pnpm typecheck`, `pnpm gen:check` (962 generated files), `pnpm
+validate:repo` (2 264 files), `packages/plugin-backlog/test` (518 tests) and
+`packages/plugin-session-retro/test` (156 tests) are green, and the final full `pnpm validate` is the
+gate for this revision.
+
+What remains, filed as issues rather than patched here: the dependency report write is still a
+re-read followed by a rename rather than a compare-and-set (#63); the retro publisher's staging is
+serialized only per Host process, so two Hosts on one checkout can still mix recovery plans (#64);
+the monitor archive path verifies the checkout lock by run id alone with a pinned time (#65); and the
+issue-dispatch expiry has no production reconciler wired yet (#66). The P1 list of issue 62 is
+unchanged. `dsh-studio-backlog` stays disabled and the version stays `7.0.0-rc1`: no bump, tag or
+push was made.
