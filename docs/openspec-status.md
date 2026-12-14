@@ -1716,3 +1716,16 @@ the monitor archive path verifies the checkout lock by run id alone with a pinne
 issue-dispatch expiry has no production reconciler wired yet (#66). The P1 list of issue 62 is
 unchanged. `dsh-studio-backlog` stays disabled and the version stays `7.0.0-rc1`: no bump, tag or
 push was made.
+
+## reduce-review-start-latency lane
+
+Branch `lane/review-latency` (commits `8c358f4bf`, `8325d41`) implements the remaining review-cycle
+diagnostics, authenticated read-only projections, deterministic completion guards, recovery
+rechecks, snapshot/admission measurements and documentation. `measurements.md` in the change records
+the isolated workload (31 snapshot starts: 20 snapshots, 11 required protective refusals, 0
+confirmed builder defects), admission (1 vs 1,554 records), and completion acceptance (20 samples,
+median 186 ms, nearest-rank P95 257 ms, max 269 ms, 0 missing). Strict OpenSpec validation, mockup
+check, `pnpm build`, `pnpm gen`, `pnpm gen:check` and `pnpm validate:repo` are green locally;
+`packages/plugin-workflows` typechecks clean. Task 1.45 (full configured-pool `pnpm check` on the
+integrated revision), whole-spec/task/integration review PASS records, spec sync, archive and
+batched release remain for the lead; no version bump, tag, push or release was performed here.
