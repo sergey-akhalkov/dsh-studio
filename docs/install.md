@@ -285,6 +285,15 @@ leaves the copied and live profile files unchanged, and points to the copy-only 
 [Migrate from the dsh-setup identity](#migrate-from-the-dsh-setup-identity). It never removes the
 legacy bundle or edits the copied patch.
 
+The owner-row check accepts the retired legacy row ids (`dsh-setup-nuphus-mcp`,
+`dsh-setup-serena`, `dsh-setup-delegation-rules`, and the pre-rebrand
+`dsh-setup-goal-continuity`) as no-ops instead of failing when they are absent from the composed
+copy; every active owner-patched row must still keep its effective config. Accepting
+`dsh-setup-goal-continuity` as retired does not migrate its owner config to
+`dsh-studio-goal-continuity`: the installer never edits the profile patch, so dogfood warns about
+the unmigrated config, and
+[Retarget profile-patch overrides](#retarget-profile-patch-overrides) remains the manual source.
+
 The running app is never stopped or restarted and the live profile is never written, so the command is
 safe from an agent session or the in-app terminal. It exits non-zero on a failed check, keeps the live
 snapshot for recovery, and keeps the throwaway home with `DSH_KEEP=1` for inspection. The owner home

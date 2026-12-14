@@ -27,8 +27,9 @@ import {
   PROFILE_COPY_FILES,
   patchExplicitDisabled,
   patchRowIds,
-  RETIRED_ADAPTER_ROWS,
+  RETIRED_OWNER_ROWS,
   readBundles,
+  retiredOwnerRowsNotice,
   SETUP_BUNDLE,
 } from './lib/dogfood.ts'
 import { parseDefaults } from './lib/generate.ts'
@@ -214,10 +215,12 @@ function main(): number {
   const ownerPatchText = existsSync(ownerPatchPath) ? readFileSync(ownerPatchPath, 'utf8') : ''
   const ownerIds = patchRowIds(ownerPatchText)
   const ownerExplicitDisabled = patchExplicitDisabled(ownerPatchText)
-  const retiredOwnerRows = ownerIds.filter((id) => RETIRED_ADAPTER_ROWS.has(id))
-  if (retiredOwnerRows.length > 0) {
-    console.log(`dogfood: retired adapter rows in the owner patch: ${retiredOwnerRows.join(', ')}`)
+  const retiredNotice = retiredOwnerRowsNotice(ownerIds)
+  if (retiredNotice.rows.length > 0) {
+    console.log(`dogfood: retired owner rows in the owner patch: ${retiredNotice.rows.join(', ')}`)
   }
+  if (retiredNotice.warning !== undefined)
+    console.warn(`dogfood: warning: ${retiredNotice.warning}`)
 
   for (const name of PROFILE_COPY_FILES) {
     const source = join(ownerDir, name)
@@ -394,7 +397,7 @@ function main(): number {
         baselineDump,
         installedDump,
         ownerExplicitDisabled,
-        RETIRED_ADAPTER_ROWS,
+        RETIRED_OWNER_ROWS,
       )
       if (problems.length > 0) throw new Error(problems.join('; '))
     })
