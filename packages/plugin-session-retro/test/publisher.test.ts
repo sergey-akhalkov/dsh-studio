@@ -1843,7 +1843,9 @@ describe('session-retro publication', () => {
         .processed
 
     const first = await tool.execute({ until: window.to }, exec)
-    expect((JSON.parse((first as { digest: string }).digest) as { complete: boolean }).complete).toBe(false)
+    expect(
+      (JSON.parse((first as { digest: string }).digest) as { complete: boolean }).complete,
+    ).toBe(false)
     expect(storedPositions()).toEqual({ a: 2 })
 
     // The first publication fails at the create and freezes the window.
@@ -1859,7 +1861,9 @@ describe('session-retro publication', () => {
     // The re-collection now reads both sessions and confirms the repeat.
     unreadable = new Set()
     const second = await tool.execute({ until: window.to }, exec)
-    expect((JSON.parse((second as { digest: string }).digest) as { complete: boolean }).complete).toBe(true)
+    expect(
+      (JSON.parse((second as { digest: string }).digest) as { complete: boolean }).complete,
+    ).toBe(true)
     expect(storedPositions()).toEqual({ a: 2, b: 2 })
     const recovery = join(root, 'recovery-plan.json')
     await writeFile(

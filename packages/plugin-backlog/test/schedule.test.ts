@@ -302,7 +302,9 @@ describe('bootstrap and sync', () => {
       schedule,
     })
     expect(plan.blocked).toEqual(['retro'])
-    expect(schedule.creates.some((create) => create.title === backlogTaskTitle('retro'))).toBe(false)
+    expect(schedule.creates.some((create) => create.title === backlogTaskTitle('retro'))).toBe(
+      false,
+    )
   })
 
   it('creates the daily retro task after the old weekly task is disabled', async () => {
