@@ -323,7 +323,7 @@ export function buildLockTool(seams) {
     const keyOf = (root, runId) => `${root}\u0000${runId}`;
     return {
         name: 'backlog_lock',
-        description: 'Acquire or release the one checkout lock over the automation checkout HEAD and index work for the proposal, implementation, or monitor session. After acquisition the current branch is checked; an expired lock is recovered. Lane worktrees never take this lock.',
+        description: 'Acquire or release the one checkout lock over the automation checkout HEAD and index work for the proposal, implementation, or monitor session. After acquisition the current branch is checked and, when expectedRevision is given, the revision it names; a mismatch releases the lock. An expired lock is recovered. Release the lock before waiting for the owner. Lane worktrees never take this lock.',
         parameters: {
             action: {
                 type: 'string',
@@ -339,6 +339,10 @@ export function buildLockTool(seams) {
             },
             runId: { type: 'string', required: true, description: 'This run identity.' },
             expectedBranch: { type: 'string', description: 'Branch to expect after acquisition.' },
+            expectedRevision: {
+                type: 'string',
+                description: 'Commit HEAD must name after acquisition; a checkout another session moved is refused and the lock released.',
+            },
             ttlSeconds: { type: 'integer', description: 'Lock lease in seconds; defaults to 600.' },
             waitSeconds: {
                 type: 'integer',
@@ -379,6 +383,9 @@ export function buildLockTool(seams) {
                 waitMs: waitSeconds * 1000,
                 ...(typeof record.expectedBranch === 'string'
                     ? { expectedBranch: record.expectedBranch }
+                    : {}),
+                ...(typeof record.expectedRevision === 'string'
+                    ? { expectedRevision: record.expectedRevision }
                     : {}),
                 now: seams.now,
                 ...(exec.signal === undefined ? {} : { signal: exec.signal }),

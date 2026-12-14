@@ -1,11 +1,13 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, open, readdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
+import { readCheckoutHead } from './checkout.js';
 /**
  * The run state under the automation checkout's git-ignored `.dsh/backlog/`:
  * one lease per job, the checkout lock, presentations, approvals, identities,
- * claims, publications, and run reports. Every write is atomic; a lease or lock
- * that expired is recovered, while persisted records are never silently reset.
+ * claims, publications, the durable journal, issue dispatches, and run reports.
+ * Every write is atomic; a lease, dispatch, or lock that expired is recovered,
+ * while persisted records are never silently reset.
  */
 /** State directory of one checkout. */
 export function stateDirectory(root) {
@@ -296,7 +298,9 @@ async function tryAcquireLock(request, now) {
         // Re-read inside the exclusive operation: the lock another run installed
         // after our first check is live, so its owner is never replaced.
         const existing = await readEphemeral(file);
-        if (existing !== undefined && existing.expiresAt > now) {
+        // A live lock of another run is refused; this run refreshes its own, so a
+        // restarted Host resumes without waiting for its lease to expire.
+        if (existing !== undefined && existing.expiresAt > now && existing.runId !== request.runId) {
             return { created: false, holder: existing };
         }
         // An expired (or unreadable ephemeral) holder is gone by contract.
@@ -319,13 +323,42 @@ export async function acquireCheckoutLock(request) {
         request.signal?.throwIfAborted();
         const attempt = await tryAcquireLock(request, now());
         if (attempt.created) {
-            const branch = await branchOf(request).catch(async (error) => {
-                await releaseCheckoutLock(request.root, request.runId);
-                throw error;
-            });
+            // A resumed operation verifies the branch and the revision it selected:
+            // waiting for the owner released the lock, so another session may have
+            // moved the shared checkout. The read pays for the revision only when the
+            // caller asks to verify one.
+            let branch;
+            let revision;
+            if (request.expectedRevision === undefined) {
+                branch = await branchOf(request).catch(async (error) => {
+                    await releaseCheckoutLock(request.root, request.runId);
+                    throw error;
+                });
+            }
+            else {
+                const head = await readCheckoutHead({
+                    root: request.root,
+                    git: request.git,
+                    ...(request.signal === undefined ? {} : { signal: request.signal }),
+                }).catch(async (error) => {
+                    await releaseCheckoutLock(request.root, request.runId);
+                    throw error;
+                });
+                branch = head.branch;
+                revision = head.revision;
+            }
             if (request.expectedBranch !== undefined && branch !== request.expectedBranch) {
                 await releaseCheckoutLock(request.root, request.runId);
                 return { acquired: false, reason: 'branch', expected: request.expectedBranch, branch };
+            }
+            if (request.expectedRevision !== undefined && revision !== request.expectedRevision) {
+                await releaseCheckoutLock(request.root, request.runId);
+                return {
+                    acquired: false,
+                    reason: 'revision',
+                    expected: request.expectedRevision,
+                    revision: revision ?? '',
+                };
             }
             const lock = await readEphemeral(checkoutLockFile(request.root));
             if (lock === undefined || lock.runId !== request.runId) {
@@ -337,7 +370,12 @@ export async function acquireCheckoutLock(request) {
                     ...(lock === undefined ? {} : { holder: lock }),
                 };
             }
-            return { acquired: true, branch, lock };
+            return {
+                acquired: true,
+                branch,
+                ...(revision === undefined ? {} : { revision }),
+                lock,
+            };
         }
         const remaining = deadline - now();
         if (remaining <= 0) {
@@ -399,13 +437,22 @@ export function holdCheckoutLock(root, runId, ttlMs, now = Date.now, signal) {
 export async function withCheckoutLock(request, action) {
     const result = await acquireCheckoutLock(request);
     if (!result.acquired) {
-        return result.reason === 'branch'
-            ? { acquired: false, reason: 'branch', expected: result.expected, branch: result.branch }
-            : {
+        if (result.reason === 'branch') {
+            return { acquired: false, reason: 'branch', expected: result.expected, branch: result.branch };
+        }
+        if (result.reason === 'revision') {
+            return {
                 acquired: false,
-                reason: 'busy',
-                ...(result.holder === undefined ? {} : { holder: result.holder }),
+                reason: 'revision',
+                expected: result.expected,
+                revision: result.revision,
             };
+        }
+        return {
+            acquired: false,
+            reason: 'busy',
+            ...(result.holder === undefined ? {} : { holder: result.holder }),
+        };
     }
     // Extend the lease for the whole action: a running owner keeps the lock past
     // its ttl, while a crashed owner's lease still expires and is recovered.
@@ -418,6 +465,48 @@ export async function withCheckoutLock(request, action) {
         stopHeartbeat();
         await releaseCheckoutLock(request.root, request.runId);
     }
+}
+/**
+ * Verify a run still owns the checkout lock before a dependent operation, and
+ * optionally that HEAD is on the branch and revision it selected. A run that
+ * lost the lock stops before it changes the checkout or publishes its result.
+ */
+export async function verifyCheckoutLock(request) {
+    const lock = await readCheckoutLock(request.root);
+    if (lock === undefined)
+        return { owned: false, reason: 'missing' };
+    if (lock.runId !== request.runId)
+        return { owned: false, reason: 'foreign', holder: lock };
+    if (lock.expiresAt <= (request.now ?? Date.now())) {
+        return { owned: false, reason: 'expired', holder: lock };
+    }
+    if (request.expectedBranch === undefined && request.expectedRevision === undefined) {
+        return { owned: true, lock };
+    }
+    const head = await readCheckoutHead({
+        root: request.root,
+        git: request.git,
+        ...(request.signal === undefined ? {} : { signal: request.signal }),
+    });
+    if (request.expectedBranch !== undefined && head.branch !== request.expectedBranch) {
+        return {
+            owned: false,
+            reason: 'branch',
+            holder: lock,
+            expected: request.expectedBranch,
+            actual: head.branch,
+        };
+    }
+    if (request.expectedRevision !== undefined && head.revision !== request.expectedRevision) {
+        return {
+            owned: false,
+            reason: 'revision',
+            holder: lock,
+            expected: request.expectedRevision,
+            actual: head.revision,
+        };
+    }
+    return { owned: true, lock, branch: head.branch, revision: head.revision };
 }
 /** Store the head a monitor presented to the owner. */
 export async function writePresentation(root, pullRequest, record) {
@@ -558,4 +647,390 @@ export async function writeRunReport(root, report) {
 }
 export function readRunReport(root, runId) {
     return readJsonFile(recordFile(root, 'runs', runId));
+}
+/**
+ * The durable Host journal: one append-only record of what a run attempted,
+ * confirmed, and published. Recovery and reconciliation read these facts
+ * instead of inferring state from the shape of the resources; the review
+ * engine's own records stay authoritative for verdicts.
+ */
+/** The journal's record version; an unknown or malformed version fails closed. */
+export const JOURNAL_VERSION = 1;
+const JOURNAL_KINDS = new Set([
+    'reservation',
+    'delivery',
+    'participation',
+    'publication',
+    'claim',
+    'batch',
+    'assignment',
+    'review',
+    'archive',
+    'merge',
+    'release',
+    'incident',
+    'lease',
+    'dispatch',
+]);
+const JOURNAL_PHASES = new Set([
+    'attempted',
+    'confirmed',
+    'published',
+    'consumed',
+    'released',
+    'expired',
+    'refused',
+]);
+const JOURNAL_FILE_KEYS = new Set(['version', 'entries']);
+const JOURNAL_ENTRY_KEYS = new Set([
+    'seq',
+    'at',
+    'kind',
+    'key',
+    'phase',
+    'runId',
+    'issue',
+    'change',
+    'data',
+]);
+function isRecord(value) {
+    return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+/** The path of the one journal under the automation checkout's state. */
+export function journalFile(root) {
+    return join(stateDirectory(root), 'journal.json');
+}
+/** The first reason one journal entry is unusable, or undefined when it is valid. */
+function journalEntryError(value, previousSeq) {
+    if (!isRecord(value))
+        return 'a journal entry is not a JSON object';
+    for (const key of Object.keys(value)) {
+        if (!JOURNAL_ENTRY_KEYS.has(key))
+            return `a journal entry has the unknown field "${key}"`;
+    }
+    if (typeof value.seq !== 'number' ||
+        !Number.isSafeInteger(value.seq) ||
+        value.seq <= previousSeq) {
+        return 'the journal entry sequences are not strictly increasing';
+    }
+    if (typeof value.at !== 'string' || Number.isNaN(Date.parse(value.at))) {
+        return 'a journal entry time is not an ISO date';
+    }
+    if (typeof value.kind !== 'string' || !JOURNAL_KINDS.has(value.kind)) {
+        return `the journal entry kind "${String(value.kind)}" is unknown`;
+    }
+    if (typeof value.key !== 'string' || value.key.trim() === '')
+        return 'a journal entry key is empty';
+    if (typeof value.phase !== 'string' || !JOURNAL_PHASES.has(value.phase)) {
+        return `the journal entry phase "${String(value.phase)}" is unknown`;
+    }
+    if (value.runId !== undefined && (typeof value.runId !== 'string' || value.runId.trim() === '')) {
+        return 'a journal entry run id is not a non-empty string';
+    }
+    if (value.issue !== undefined &&
+        (typeof value.issue !== 'number' || !Number.isSafeInteger(value.issue) || value.issue <= 0)) {
+        return 'a journal entry issue is not a positive integer';
+    }
+    if (value.change !== undefined &&
+        (typeof value.change !== 'string' || value.change.trim() === '')) {
+        return 'a journal entry change is not a non-empty string';
+    }
+    if (value.data !== undefined && !isRecord(value.data))
+        return 'a journal entry data is not an object';
+    return undefined;
+}
+/** The first reason the journal document is unusable, or undefined when it is valid. */
+function journalError(value) {
+    if (!isRecord(value))
+        return 'the journal is not a JSON object';
+    for (const key of Object.keys(value)) {
+        if (!JOURNAL_FILE_KEYS.has(key))
+            return `the journal has the unknown field "${key}"`;
+    }
+    if (value.version !== JOURNAL_VERSION) {
+        return `the journal version is ${JSON.stringify(value.version)}, not ${String(JOURNAL_VERSION)}`;
+    }
+    if (!Array.isArray(value.entries))
+        return 'the journal entries are not an array';
+    let previous = 0;
+    for (const entry of value.entries) {
+        const error = journalEntryError(entry, previous);
+        if (error !== undefined)
+            return error;
+        previous = entry.seq;
+    }
+    return undefined;
+}
+/** Read the journal; a missing file is the empty journal, an unusable one fails closed. */
+export async function readJournal(root) {
+    const file = journalFile(root);
+    const value = await readJsonFile(file);
+    if (value === undefined)
+        return undefined;
+    const error = journalError(value);
+    if (error !== undefined) {
+        throw new Error(`backlog: the journal at "${file}" is unusable: ${error}; it is never reset automatically`);
+    }
+    return value;
+}
+/** The first reason one caller-supplied entry is unusable, or undefined. */
+function journalInputError(input) {
+    if (!JOURNAL_KINDS.has(input.kind))
+        return `the kind "${String(input.kind)}" is unknown`;
+    if (typeof input.key !== 'string' || input.key.trim() === '')
+        return 'the key is empty';
+    if (!JOURNAL_PHASES.has(input.phase))
+        return `the phase "${String(input.phase)}" is unknown`;
+    if (input.runId !== undefined && (typeof input.runId !== 'string' || input.runId.trim() === '')) {
+        return 'the run id is empty';
+    }
+    if (input.issue !== undefined && (!Number.isSafeInteger(input.issue) || input.issue <= 0)) {
+        return 'the issue is not a positive integer';
+    }
+    if (input.change !== undefined &&
+        (typeof input.change !== 'string' || input.change.trim() === '')) {
+        return 'the change name is empty';
+    }
+    if (input.at !== undefined &&
+        (typeof input.at !== 'string' || Number.isNaN(Date.parse(input.at)))) {
+        return 'the time is not an ISO date';
+    }
+    return undefined;
+}
+/**
+ * Append one fact. The same kind, key, and phase is one fact: a retried append
+ * returns the recovered entry instead of recording it twice, so a restart can
+ * reconcile before acting. An unusable journal fails; it is never replaced.
+ */
+export async function appendJournalEntry(root, input) {
+    const invalid = journalInputError(input);
+    if (invalid !== undefined)
+        throw new Error(`backlog: the journal entry is invalid: ${invalid}`);
+    const file = journalFile(root);
+    return withStateLock(file, async () => {
+        const record = (await readJournal(root)) ?? { version: JOURNAL_VERSION, entries: [] };
+        const existing = record.entries.find((entry) => entry.kind === input.kind && entry.key === input.key && entry.phase === input.phase);
+        if (existing !== undefined)
+            return { appended: false, entry: existing };
+        const entry = {
+            seq: (record.entries[record.entries.length - 1]?.seq ?? 0) + 1,
+            at: input.at ?? new Date().toISOString(),
+            kind: input.kind,
+            key: input.key,
+            phase: input.phase,
+            ...(input.runId === undefined ? {} : { runId: input.runId }),
+            ...(input.issue === undefined ? {} : { issue: input.issue }),
+            ...(input.change === undefined ? {} : { change: input.change }),
+            ...(input.data === undefined ? {} : { data: input.data }),
+        };
+        // shortcut: one atomically rewritten JSON file; rotate it once a checkout's
+        // journal passes a few thousand entries.
+        await writeJsonFile(file, { version: JOURNAL_VERSION, entries: [...record.entries, entry] });
+        return { appended: true, entry };
+    });
+}
+/** The dispatch path of one issue. */
+export function dispatchFile(root, issue) {
+    return recordFile(root, 'dispatches', String(issue));
+}
+function assertIssueNumber(issue) {
+    if (!Number.isSafeInteger(issue) || issue <= 0) {
+        throw new Error('backlog: an issue dispatch needs a positive issue number');
+    }
+}
+/** Take the issue's one dispatch; a live dispatch of another run is refused. */
+export async function acquireIssueDispatch(request) {
+    assertIssueNumber(request.issue);
+    if (request.runId.trim() === '')
+        throw new Error('backlog: an issue dispatch needs a run id');
+    if (request.stage.trim() === '')
+        throw new Error('backlog: an issue dispatch needs a stage');
+    const now = request.now ?? Date.now();
+    const file = dispatchFile(request.root, request.issue);
+    const dispatch = {
+        issue: request.issue,
+        runId: request.runId,
+        stage: request.stage,
+        checkout: request.root,
+        startedAt: now,
+        expiresAt: now + request.ttlMs,
+        ...(request.taskId === undefined ? {} : { taskId: request.taskId }),
+        ...(request.sessionId === undefined ? {} : { sessionId: request.sessionId }),
+    };
+    // The first writer wins. Under the one exclusive operation, a run that lost
+    // the create re-reads the winner, so two simultaneous starts of an expired
+    // dispatch can never both acquire it.
+    return withStateLock(file, async () => {
+        if (await createJsonFile(file, dispatch))
+            return { acquired: true, dispatch };
+        const existing = await readEphemeral(file);
+        if (existing !== undefined && existing.runId !== request.runId && existing.expiresAt > now) {
+            return { acquired: false, dispatch: existing };
+        }
+        await writeJsonFile(file, dispatch);
+        return { acquired: true, dispatch };
+    });
+}
+/** Release one issue dispatch when this run owns it. */
+export async function releaseIssueDispatch(root, issue, runId) {
+    assertIssueNumber(issue);
+    const file = dispatchFile(root, issue);
+    return withStateLock(file, async () => {
+        const dispatch = await readEphemeral(file);
+        if (dispatch === undefined || dispatch.runId !== runId)
+            return false;
+        await unlink(file);
+        return true;
+    });
+}
+/** Read an issue's dispatch and whether it is still live. */
+export async function readIssueDispatch(root, issue, now = Date.now()) {
+    assertIssueNumber(issue);
+    const dispatch = await readEphemeral(dispatchFile(root, issue));
+    if (dispatch === undefined)
+        return undefined;
+    return { active: dispatch.expiresAt > now, dispatch };
+}
+function isLeaseRecord(value) {
+    if (!isRecord(value))
+        return false;
+    return (typeof value.job === 'string' &&
+        typeof value.runId === 'string' &&
+        typeof value.expiresAt === 'number');
+}
+function isDispatchRecord(value) {
+    if (!isRecord(value))
+        return false;
+    return (typeof value.issue === 'number' &&
+        typeof value.runId === 'string' &&
+        typeof value.stage === 'string' &&
+        typeof value.expiresAt === 'number');
+}
+/** Every readable record of one ephemeral kind; a corrupt record reads as absent. */
+async function listEphemeralRecords(root, kind, valid) {
+    let names;
+    try {
+        names = await readdir(join(stateDirectory(root), kind));
+    }
+    catch (error) {
+        if (error.code === 'ENOENT')
+            return [];
+        throw error;
+    }
+    const records = [];
+    for (const name of names.sort()) {
+        if (!name.endsWith('.json'))
+            continue;
+        const record = await readEphemeral(join(stateDirectory(root), kind, name));
+        if (record !== undefined && valid(record))
+            records.push(record);
+    }
+    return records;
+}
+/**
+ * Journal every expired lease and issue dispatch once, so a restarted Host
+ * reconciles what a dead run left instead of inferring it from timing. The
+ * records themselves are kept: the next acquisition recovers them.
+ */
+export async function reconcileExpiration(root, now = Date.now()) {
+    const leases = (await listEphemeralRecords(root, 'leases', isLeaseRecord)).filter((lease) => lease.expiresAt <= now);
+    const dispatches = (await listEphemeralRecords(root, 'dispatches', isDispatchRecord)).filter((dispatch) => dispatch.expiresAt <= now);
+    for (const lease of leases) {
+        await appendJournalEntry(root, {
+            kind: 'lease',
+            key: `${lease.job}/${lease.runId}`,
+            phase: 'expired',
+            runId: lease.runId,
+            data: { job: lease.job, acquiredAt: lease.acquiredAt, expiresAt: lease.expiresAt },
+        });
+    }
+    for (const dispatch of dispatches) {
+        await appendJournalEntry(root, {
+            kind: 'dispatch',
+            key: `${String(dispatch.issue)}/${dispatch.runId}`,
+            phase: 'expired',
+            runId: dispatch.runId,
+            issue: dispatch.issue,
+            data: { stage: dispatch.stage, expiresAt: dispatch.expiresAt },
+        });
+    }
+    return { leases, dispatches };
+}
+/** The tasks one recorded assignment dispatched, or undefined without a task list. */
+function assignmentTasks(entry) {
+    const tasks = entry.data?.['tasks'];
+    if (!Array.isArray(tasks))
+        return undefined;
+    const ids = [];
+    for (const task of tasks) {
+        if (typeof task !== 'string')
+            return undefined;
+        ids.push(task);
+    }
+    return ids;
+}
+/**
+ * Consume one review verdict for the assignment it was started for. The
+ * verdict must be a PASS for a confirmed assignment of this run, cover every
+ * task that assignment dispatched, and not have been consumed before: an
+ * earlier PASS can never complete a new assignment.
+ */
+export async function consumeReviewEvidence(root, input) {
+    const journal = await readJournal(root);
+    const assignment = journal?.entries.find((entry) => entry.kind === 'assignment' && entry.phase === 'confirmed' && entry.key === input.assignment);
+    if (assignment === undefined) {
+        return {
+            consumed: false,
+            reason: 'assignment',
+            detail: `no confirmed assignment "${input.assignment}" is recorded`,
+        };
+    }
+    if (assignment.runId !== input.runId) {
+        return {
+            consumed: false,
+            reason: 'owner',
+            detail: `the assignment belongs to run "${assignment.runId ?? ''}", not "${input.runId}"`,
+        };
+    }
+    if (input.result !== 'PASS') {
+        return {
+            consumed: false,
+            reason: 'result',
+            detail: `the review result is "${input.result}"; only a PASS consumes a lane`,
+        };
+    }
+    const tasks = assignmentTasks(assignment);
+    if (tasks === undefined) {
+        return {
+            consumed: false,
+            reason: 'coverage',
+            detail: `the assignment "${input.assignment}" records no task list`,
+        };
+    }
+    const covered = new Set(input.coverage);
+    const missing = tasks.filter((task) => !covered.has(task));
+    if (missing.length > 0) {
+        return {
+            consumed: false,
+            reason: 'coverage',
+            detail: `the review omits the dispatched task${missing.length === 1 ? '' : 's'} ${missing.join(', ')}`,
+        };
+    }
+    const appended = await appendJournalEntry(root, {
+        kind: 'review',
+        key: input.reviewId,
+        phase: 'consumed',
+        runId: input.runId,
+        ...(assignment.change === undefined ? {} : { change: assignment.change }),
+        data: { assignment: input.assignment, coverage: input.coverage, result: input.result },
+        ...(input.at === undefined ? {} : { at: input.at }),
+    });
+    if (!appended.appended) {
+        return {
+            consumed: false,
+            reason: 'review',
+            detail: `the review "${input.reviewId}" was already consumed by run "${appended.entry.runId ?? ''}"`,
+        };
+    }
+    return { consumed: true, entry: appended.entry };
 }

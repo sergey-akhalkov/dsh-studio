@@ -155,3 +155,24 @@ export async function validateAutomationCheckout(input) {
     await assertOrigin(input, await remoteOf(input.git, input.mainRoot, input.signal));
     return input.checkoutPath;
 }
+/**
+ * Read the branch and revision HEAD names without writing the checkout. A
+ * resumed operation compares both with what it selected, because waiting for
+ * the owner released the checkout lock and another session may have moved the
+ * shared checkout meanwhile.
+ */
+export async function readCheckoutHead(input) {
+    const options = {
+        cwd: input.root,
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+    };
+    const branch = await input.git.run('git', ['rev-parse', '--abbrev-ref', 'HEAD'], options);
+    if (branch.exitCode !== 0) {
+        throw new Error(`backlog: cannot read the automation checkout branch (exit ${String(branch.exitCode)}): ${branch.stderr.trim().slice(0, 300)}`);
+    }
+    const revision = await input.git.run('git', ['rev-parse', 'HEAD'], options);
+    if (revision.exitCode !== 0) {
+        throw new Error(`backlog: cannot read the automation checkout revision (exit ${String(revision.exitCode)}): ${revision.stderr.trim().slice(0, 300)}`);
+    }
+    return { branch: branch.stdout.trim(), revision: revision.stdout.trim() };
+}

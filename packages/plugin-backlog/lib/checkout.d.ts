@@ -32,3 +32,19 @@ export declare function provisionAutomationCheckout(input: ProvisionInput): Prom
  * linked worktree.
  */
 export declare function validateAutomationCheckout(input: ProvisionInput): Promise<string>;
+/** The branch and revision HEAD names in one checkout. */
+export interface CheckoutHead {
+    readonly branch: string;
+    readonly revision: string;
+}
+/**
+ * Read the branch and revision HEAD names without writing the checkout. A
+ * resumed operation compares both with what it selected, because waiting for
+ * the owner released the checkout lock and another session may have moved the
+ * shared checkout meanwhile.
+ */
+export declare function readCheckoutHead(input: {
+    readonly root: string;
+    readonly git: CommandRunner;
+    readonly signal?: AbortSignal;
+}): Promise<CheckoutHead>;
