@@ -1,10 +1,11 @@
 import { readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
+import { samePath } from './checkout.js';
 import { commandInvocation } from './command.js';
 import { readBacklogConfig } from './config.js';
 import { appTokenEnv, isAppLogin } from './github.js';
 import { CLOSING_KEYWORD, githubHttpsUrl } from './proposal.js';
-import { listClaimRecords, readApproval, readCheckoutLock, readClaimRecord, readIdentity, readMonitorRecord, readPresentation, writeMonitorRecord, } from './state.js';
+import { listClaimRecords, readApproval, readCheckoutLock, readClaimRecord, readIdentity, readMonitorRecord, readPresentation, readTaskBinding, stateDirectory, writeJsonFile, writeMonitorRecord, } from './state.js';
 /**
  * The implementation job and the archive path it shares with the monitor. The
  * selection reads the fetched remote target branch's exact tree, composes the
@@ -48,6 +49,19 @@ function parseJson(text, what) {
 }
 function repositoryPath(path) {
     return `openspec/changes/${path}`;
+}
+/** Read one small JSON record this module owns; an absent file is not an error. */
+async function readStateJson(file) {
+    let text;
+    try {
+        text = await readFile(file, 'utf8');
+    }
+    catch (error) {
+        if (error.code === 'ENOENT')
+            return undefined;
+        throw error;
+    }
+    return parseJson(text, file);
 }
 function reviewTime(value) {
     const parsed = Date.parse(value);
@@ -254,6 +268,12 @@ export async function selectEligibleChanges(input) {
     if (lock === undefined || lock.runId !== input.runId || lock.expiresAt <= now) {
         fail('acquire the checkout lock with backlog_lock for this run before selecting; no live lock of this run was found');
     }
+    // The owner's main checkout is never a job workspace: a selection that
+    // switched HEAD there would write in the checkout the design forbids.
+    const binding = await readTaskBinding(input.root);
+    if (binding === undefined || !samePath(binding.checkout, input.root)) {
+        fail('run the implementation job in the automation checkout recorded by "backlog_admin" with action "bootstrap"; this working root is not that checkout');
+    }
     const { sha, changes } = await readTargetTree({
         root: input.root,
         git: input.git,
@@ -399,6 +419,9 @@ export function implementationBranch(change) {
 function worktreePath(root, change, lane) {
     return join(dirname(root), `${basename(root)}-lane-${change}-${String(lane)}`);
 }
+function laneAssignmentFile(root, change) {
+    return join(stateDirectory(root), 'implementation', `${change}.json`);
+}
 /**
  * Create the implementation branch and one worktree per lane. The lane workers
  * stay outside the checkout lock; only the integration of their branches later
@@ -407,6 +430,7 @@ function worktreePath(root, change, lane) {
 export async function dispatchLanes(input) {
     if (!CHANGE_NAME.test(input.change))
         fail(`"${input.change}" is not a change name`);
+    const now = input.now ?? Date.now();
     const options = {
         cwd: input.root,
         ...(input.signal === undefined ? {} : { signal: input.signal }),
@@ -427,8 +451,22 @@ export async function dispatchLanes(input) {
     if (!COMMIT.test(input.sha) || base !== input.sha) {
         fail(`the target branch is at ${base}, not the selected commit ${input.sha}; re-select before dispatch`);
     }
+    // The claim is the dispatch authority: without this run's live, confirmed
+    // claim the branch and worktrees would reserve a change another run owns.
     const claim = await readClaimRecord(input.root, input.change);
-    if (claim === undefined || claim.sha !== input.sha) {
+    if (claim === undefined) {
+        fail(`the change "${input.change}" has no claim; claim the change with backlog_claim before dispatch`);
+    }
+    if (claim.runId !== input.runId && claim.expiresAt > now) {
+        fail(`the claim of "${input.change}" is held by run "${claim.runId}", not this run; a dispatch needs this run's live claim`);
+    }
+    if (claim.expiresAt <= now) {
+        fail(`the claim of "${input.change}" expired at ${new Date(claim.expiresAt).toISOString()}; claim the change again with backlog_claim before dispatch`);
+    }
+    if (claim.refSha !== input.sha) {
+        fail(`the claim of "${input.change}" has no confirmed ref at ${input.sha}; claim the change with backlog_claim before dispatch`);
+    }
+    if (claim.sha !== input.sha) {
         fail(`the claim of "${input.change}" does not name the selected commit ${input.sha}; claim the change with backlog_claim before dispatch`);
     }
     const existing = await input.git.run('git', ['rev-parse', '--verify', '--quiet', branch], options);
@@ -486,6 +524,14 @@ export async function dispatchLanes(input) {
             tag: `${input.change}#${String(lane)}`,
         });
     }
+    // The review wait reads this assignment: the list index is not the heading
+    // position, so a skipped earlier section would read another lane's verdict.
+    await writeJsonFile(laneAssignmentFile(input.root, input.change), {
+        change: input.change,
+        sha: input.sha,
+        runId: input.runId,
+        lanes: dispatches,
+    });
     return dispatches;
 }
 /** The explicit review starts for a dispatched set of lanes. */
@@ -516,11 +562,25 @@ export async function laneReviews(input) {
     if (sectionVerdicts === undefined) {
         fail('the workflows review status service cannot report section verdicts; update the dsh-studio-workflows row and start a fresh session');
     }
+    const assignment = await readStateJson(laneAssignmentFile(input.root, input.change));
+    if (assignment === undefined ||
+        !Array.isArray(assignment.lanes) ||
+        assignment.lanes.length === 0) {
+        fail(`no lane assignment is recorded for "${input.change}"; dispatch the change before reading its status`);
+    }
     const reviews = [];
-    for (const [index, unit] of input.lanes.entries()) {
-        const workspace = worktreePath(input.root, input.change, index + 1);
-        const verdicts = await sectionVerdicts(workspace, input.change, [unit]);
-        reviews.push({ change: input.change, unit, verdict: verdicts[unit] ?? 'PENDING' });
+    for (const assigned of assignment.lanes) {
+        if (!isRecord(assigned) ||
+            typeof assigned.title !== 'string' ||
+            typeof assigned.worktree !== 'string') {
+            fail(`the lane assignment of "${input.change}" is unreadable; dispatch the change again`);
+        }
+        const verdicts = await sectionVerdicts(assigned.worktree, input.change, [assigned.title]);
+        reviews.push({
+            change: input.change,
+            unit: assigned.title,
+            verdict: verdicts[assigned.title] ?? 'PENDING',
+        });
     }
     return reviews;
 }
@@ -621,6 +681,21 @@ export async function openImplementationPullRequest(input) {
     const reviews = await fileNames(join(changeDirectory, 'reviews'));
     if (reviews.length === 0) {
         fail('the implementation pull request carries no committed task-review records');
+    }
+    // A non-empty reviews directory is not evidence: every checked task needs the
+    // current PASS the workflows status reports, so a FINDINGS, missing, or
+    // partial record stops the push and the pull request.
+    const summary = await input.reviews.summaries(input.root, [change]);
+    const coverage = isRecord(summary[change]) ? summary[change].tasks : undefined;
+    if (!isRecord(coverage) ||
+        typeof coverage.checked !== 'number' ||
+        typeof coverage.passed !== 'number' ||
+        !Array.isArray(coverage.missing)) {
+        fail(`the workflows task-review coverage of "${change}" could not be read; the implementation pull request needs a current PASS for every checked task`);
+    }
+    if (coverage.missing.length > 0 || coverage.passed !== coverage.checked) {
+        const missing = coverage.missing.map((entry) => String(entry));
+        fail(`the checked tasks${missing.length === 0 ? '' : ` ${missing.join(', ')}`} of "${change}" have no current task-review PASS; the implementation pull request opens only after every checked task passes`);
     }
     const archived = (await changeNames(join(input.root, 'openspec', 'changes', 'archive'))).filter((name) => archivedChangeName(name) === change);
     if (archived.length > 0) {
@@ -743,6 +818,32 @@ async function requireLock(input) {
     if (lock === undefined || lock.runId !== input.runId || lock.expiresAt <= now) {
         fail('acquire the checkout lock with backlog_lock for this run before the archive work; no live lock of this run was found');
     }
+}
+function archivePreparationFile(root, pullRequest) {
+    return join(stateDirectory(root), 'archives', `${String(pullRequest)}.json`);
+}
+/**
+ * The current integration-review PASS, read again immediately before the stage
+ * that publishes the archive. A caller without the service falls back to its
+ * own gate; the monitor plans no archive without the PASS.
+ */
+async function requireIntegrationPass(input) {
+    const reviews = input.reviews;
+    if (reviews === undefined)
+        return { ok: true };
+    if (reviews.integrationPass === undefined) {
+        return {
+            ok: false,
+            reason: 'the workflows integration review status is unavailable; enable the dsh-studio-workflows row and start a fresh session',
+        };
+    }
+    if (!(await reviews.integrationPass(input.root, input.change))) {
+        return {
+            ok: false,
+            reason: `the integration review of "${input.change}" has no current PASS; start it and wait for the PASS before archiving`,
+        };
+    }
+    return { ok: true };
 }
 async function checkoutImplementationBranch(input) {
     const branch = implementationBranch(input.change);
@@ -897,6 +998,17 @@ export async function prepareArchive(input) {
     const confirmed = await confirmArchiveHead({ ...input, h1: approval.commitSha });
     if (!confirmed.ok)
         return confirmed;
+    const integration = await requireIntegrationPass(input);
+    if (!integration.ok)
+        return integration;
+    // H2 publication is the normal archive path: the preparation binds this
+    // pull request and H1, so a direct commit without it publishes nothing.
+    await writeJsonFile(archivePreparationFile(input.root, input.pullRequest), {
+        change: input.change,
+        pullRequest: input.pullRequest,
+        h1: confirmed.head,
+        preparedAt: new Date(input.now ?? Date.now()).toISOString(),
+    });
     return {
         ok: true,
         h1: confirmed.head,
@@ -919,6 +1031,19 @@ export async function commitArchive(input) {
     if (current.exitCode !== 0 || current.stdout.trim() !== branch) {
         return { ok: false, reason: `the checkout is not on ${branch}; archive nothing` };
     }
+    const preparation = await readStateJson(archivePreparationFile(input.root, input.pullRequest));
+    if (preparation === undefined ||
+        preparation.change !== input.change ||
+        preparation.pullRequest !== input.pullRequest ||
+        preparation.h1 !== input.h1) {
+        return {
+            ok: false,
+            reason: `no confirmed archive preparation of "${input.change}" at h1 ${input.h1} for pull request #${String(input.pullRequest)}; run archive-prepare before archive-commit`,
+        };
+    }
+    const integration = await requireIntegrationPass(input);
+    if (!integration.ok)
+        return integration;
     // The H1 binding is read again immediately before the commit: the archive
     // command ran in between, and a branch that moved, a dismissed review, or a
     // receipt replaced since the preparation must publish nothing.
@@ -1005,6 +1130,14 @@ export async function unarchiveChange(input) {
     const archive = monitor?.archive;
     if (archive === undefined)
         return { ok: false, reason: 'the change was not archived; nothing to restore' };
+    // The monitor record is keyed by pull request; a request for another change
+    // must never move, diff, push, or clear that pull request's archive record.
+    if (archive.change !== input.change || archive.pullRequest !== input.pullRequest) {
+        return {
+            ok: false,
+            reason: `pull request #${String(input.pullRequest)} archived "${archive.change}", not "${input.change}"; nothing was restored`,
+        };
+    }
     const branch = implementationBranch(input.change);
     const current = await input.git.run('git', ['rev-parse', '--abbrev-ref', 'HEAD'], {
         cwd: input.root,
@@ -1117,37 +1250,71 @@ function classifyChange(text) {
     return { addsCapability, major };
 }
 /**
- * The proposal and delta specs of one change as the target tree carries them.
- * A merged implementation change lives under `openspec/changes/archive/`, so the
- * active directory alone would classify it as a fix.
+ * Fetch the target branch and resolve the exact commit the release class is
+ * read from. A stale local `origin/main` must never decide a patch release.
  */
-async function changeArtifacts(input, directory, options) {
-    const texts = [];
-    const proposal = await input.git.run('git', ['show', `origin/${TARGET_BRANCH}:${directory}/proposal.md`], options);
-    if (proposal.exitCode === 0 && proposal.stdout.trim() !== '')
-        texts.push(proposal.stdout);
-    const files = await input.git.run('git', ['ls-tree', '-r', '--name-only', `origin/${TARGET_BRANCH}`, '--', `${directory}/specs`], options);
-    if (files.exitCode === 0) {
-        for (const path of files.stdout
-            .split(/\r?\n/u)
-            .map((line) => line.trim())
-            .filter((line) => line.endsWith('/spec.md'))) {
-            const shown = await input.git.run('git', ['show', `origin/${TARGET_BRANCH}:${path}`], options);
-            if (shown.exitCode !== 0) {
-                // A listed delta that cannot be read must not be classified as absent:
-                // a removal hidden here would silently become a patch release.
-                fail(`the delta spec ${path} of ${directory} could not be read from ${TARGET_BRANCH}; the release class cannot be decided`);
-            }
-            texts.push(shown.stdout);
-        }
+async function fetchedTarget(input) {
+    const options = {
+        cwd: input.root,
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+    };
+    const fetched = await input.git.run('git', ['fetch', '--quiet', 'origin', TARGET_BRANCH], options);
+    if (fetched.exitCode !== 0) {
+        fail(`the target branch could not be fetched: ${firstLine(fetched.stderr)}`);
     }
-    return texts.length === 0 ? undefined : texts.join('\n');
+    const resolved = await input.git.run('git', ['rev-parse', `origin/${TARGET_BRANCH}`], options);
+    const sha = resolved.stdout.trim();
+    if (resolved.exitCode !== 0 || !COMMIT.test(sha)) {
+        fail(`the fetched target branch has no readable commit: ${firstLine(resolved.stderr)}`);
+    }
+    return sha;
 }
-/** The archive directory of a merged change, when the target tree carries one. */
-async function archivedDirectory(input, change, options) {
-    const listed = await input.git.run('git', ['ls-tree', '-r', '--name-only', `origin/${TARGET_BRANCH}`, '--', 'openspec/changes/archive'], options);
-    if (listed.exitCode !== 0)
-        return undefined;
+/**
+ * The proposal and delta specs of one change as the fetched target tree
+ * carries them. A merged implementation change lives under
+ * `openspec/changes/archive/`, so the active directory alone would classify it
+ * as a fix. An enumeration or read error is reported, never read as absence.
+ */
+async function changeArtifacts(input, directory, sha, options) {
+    const listed = await input.git.run('git', ['ls-tree', '-r', '--name-only', sha, '--', directory], options);
+    if (listed.exitCode !== 0) {
+        return {
+            error: `the merged change tree of ${directory} could not be listed at ${sha}: ${firstLine(listed.stderr)}`,
+        };
+    }
+    const paths = listed.stdout
+        .split(/\r?\n/u)
+        .map((line) => line.trim())
+        .filter((line) => line !== '');
+    const proposal = `${directory}/proposal.md`;
+    if (!paths.includes(proposal)) {
+        return {
+            error: `the merged change ${directory} carries no proposal.md at ${sha}; the release class cannot be decided`,
+        };
+    }
+    const texts = [];
+    for (const path of [
+        proposal,
+        ...paths.filter((entry) => entry.startsWith(`${directory}/specs/`) && entry.endsWith('/spec.md')),
+    ]) {
+        const shown = await input.git.run('git', ['show', `${sha}:${path}`], options);
+        if (shown.exitCode !== 0) {
+            return {
+                error: `the artifact ${path} of ${directory} could not be read from ${sha}: ${firstLine(shown.stderr)}`,
+            };
+        }
+        texts.push(shown.stdout);
+    }
+    return { text: texts.join('\n') };
+}
+/** The archive directory of a merged change, when the fetched tree carries one. */
+async function archivedDirectory(input, change, sha, options) {
+    const listed = await input.git.run('git', ['ls-tree', '-r', '--name-only', sha, '--', 'openspec/changes/archive'], options);
+    if (listed.exitCode !== 0) {
+        return {
+            error: `the archived change tree could not be listed at ${sha}: ${firstLine(listed.stderr)}`,
+        };
+    }
     const matches = new Set();
     for (const path of listed.stdout.split(/\r?\n/u)) {
         const match = /^openspec\/changes\/archive\/([^/]+)\//u.exec(path);
@@ -1158,7 +1325,7 @@ async function archivedDirectory(input, change, options) {
             matches.add(`openspec/changes/archive/${name}`);
         }
     }
-    return [...matches].sort().at(-1);
+    return { directory: [...matches].sort().at(-1) };
 }
 /**
  * Recompute the release batch: the implementation pull requests merged after
@@ -1227,6 +1394,9 @@ export async function planRelease(input) {
             typeof entry.headRefName === 'string' &&
             entry.headRefName.startsWith(RELEASE_PREFIX))
         : undefined;
+    // Every merged artifact is read from the commit fetched now, so a stale ref
+    // cannot hide a removed requirement behind a patch publication.
+    const sha = await fetchedTarget(input);
     let bump = 'patch';
     const majors = [];
     const unreadable = [];
@@ -1234,8 +1404,23 @@ export async function planRelease(input) {
         const change = entry.headRefName.slice(IMPLEMENTATION_PREFIX.length);
         if (!CHANGE_NAME.test(change))
             continue;
-        const archived = await archivedDirectory(input, change, options);
-        const text = (await changeArtifacts(input, archived ?? `openspec/changes/${change}`, options)) ?? '';
+        const archived = await archivedDirectory(input, change, sha, options);
+        if (archived.error !== undefined) {
+            return {
+                action: 'stop',
+                reason: archived.error,
+                merged: implementations.map((item) => item.number),
+            };
+        }
+        const artifacts = await changeArtifacts(input, archived.directory ?? `openspec/changes/${change}`, sha, options);
+        if (artifacts.error !== undefined) {
+            return {
+                action: 'stop',
+                reason: artifacts.error,
+                merged: implementations.map((item) => item.number),
+            };
+        }
+        const text = artifacts.text ?? '';
         if (text.trim() === '') {
             unreadable.push(change);
             continue;
@@ -1253,7 +1438,7 @@ export async function planRelease(input) {
             merged: implementations.map((entry) => entry.number),
         };
     }
-    const packageFile = await input.git.run('git', ['show', `origin/${TARGET_BRANCH}:package.json`], options);
+    const packageFile = await input.git.run('git', ['show', `${sha}:package.json`], options);
     if (packageFile.exitCode !== 0)
         fail(`the root package.json could not be read: ${firstLine(packageFile.stderr)}`);
     let current = '';
@@ -1358,6 +1543,13 @@ function requireReceipts(deps) {
     }
     return receipts;
 }
+function requireReviews(deps) {
+    const reviews = deps.reviews();
+    if (reviews === undefined) {
+        fail('the workflows review status service is unavailable; enable the dsh-studio-workflows row and start a fresh session');
+    }
+    return reviews;
+}
 function laneTitles(value) {
     return Array.isArray(value)
         ? value.filter((entry) => typeof entry === 'string' && entry.trim() !== '')
@@ -1372,7 +1564,7 @@ export function buildImplementationTool(deps) {
     const readConfig = deps.readConfig ?? readBacklogConfig;
     return {
         name: 'backlog_implementation',
-        description: 'Run the implementation job steps. "select" resolves the fetched remote target branch SHA and its exact tree and reports the eligible changes (approved receipt, unchecked tasks, strict validation, no open implementation pull request, no live claim) plus every skipped change; "plan" composes the capped batch; "dispatch" creates the implementation branch at the verified target sha and one lane worktree per lane and returns the explicit review starts; "status" reads the current task-review verdict of each started lane from its own worktree; "open" opens the one app-authored implementation pull request with a Refs-only body; "release" plans the batched release pull request; "archive-prepare"/"archive-commit"/"unarchive" run the archive path after the standard shell `openspec archive` command and the owner approvals. It never writes a review verdict and never force-pushes.',
+        description: 'Run the implementation job steps. "select" resolves the fetched remote target branch SHA and its exact tree and reports the eligible changes (approved receipt, unchecked tasks, strict validation, no open implementation pull request, no live claim) plus every skipped change; "plan" composes the capped batch; "dispatch" creates the implementation branch at the verified target sha under this run\'s live confirmed claim and one lane worktree per lane, records the assignment, and returns the explicit review starts; "status" reads the current task-review verdict of each assigned lane from that lane\'s own worktree; "open" opens the one app-authored implementation pull request with a Refs-only body after a current PASS for every checked task; "release" plans the batched release pull request from the fetched target tree; "archive-prepare"/"archive-commit"/"unarchive" run the archive path after the standard shell `openspec archive` command and the owner approvals. It never writes a review verdict and never force-pushes.',
         parameters: {
             action: {
                 type: 'string',
@@ -1400,7 +1592,7 @@ export function buildImplementationTool(deps) {
             lanes: {
                 type: 'array',
                 items: { type: 'string' },
-                description: 'Lane titles (dispatch/status); one worktree and one worker each.',
+                description: 'Lane titles (dispatch); one worktree and one worker each.',
             },
             title: { type: 'string', description: 'Pull-request title (open/release).' },
             body: {
@@ -1471,6 +1663,10 @@ export function buildImplementationTool(deps) {
                 if (!COMMIT.test(sha)) {
                     throw new Error('backlog implementation: dispatch needs the target sha the selection verified');
                 }
+                const runId = typeof args.runId === 'string' ? args.runId.trim() : '';
+                if (runId === '') {
+                    throw new Error('backlog implementation: dispatch needs the runId that holds the change claim');
+                }
                 const lanes = laneTitles(args.lanes);
                 const dispatches = await dispatchLanes({
                     root,
@@ -1478,6 +1674,8 @@ export function buildImplementationTool(deps) {
                     git: deps.git,
                     sha,
                     lanes,
+                    runId,
+                    ...(deps.now === undefined ? {} : { now: deps.now() }),
                     ...(signal === undefined ? {} : { signal }),
                 });
                 return {
@@ -1491,15 +1689,7 @@ export function buildImplementationTool(deps) {
                 const change = typeof args.change === 'string' ? args.change : '';
                 if (!CHANGE_NAME.test(change))
                     throw new Error('backlog implementation: status needs a change name');
-                const reviews = deps.reviews();
-                if (reviews === undefined) {
-                    throw new Error('the workflows review status service is unavailable; enable the dsh-studio-workflows row and start a fresh session');
-                }
-                const lanes = laneTitles(args.lanes);
-                if (lanes.length === 0) {
-                    throw new Error('backlog implementation: status needs the lane titles dispatch returned; a unit that never started can never pass');
-                }
-                const perLane = await laneReviews({ root, change, lanes, reviews });
+                const perLane = await laneReviews({ root, change, reviews: requireReviews(deps) });
                 return { change, reviews: perLane, advance: advanceLanes(perLane) };
             }
             if (action === 'open') {
@@ -1511,6 +1701,7 @@ export function buildImplementationTool(deps) {
                     gh: deps.gh,
                     token: await token(),
                     title: typeof args.title === 'string' ? args.title : '',
+                    reviews: requireReviews(deps),
                     ...(typeof args.body === 'string' ? { body: args.body } : {}),
                     ...(signal === undefined ? {} : { signal }),
                 });
@@ -1560,6 +1751,7 @@ export function buildImplementationTool(deps) {
                 }
                 if (runId === '')
                     throw new Error('backlog implementation: the archive path needs the runId that holds the checkout lock');
+                const archiveReviews = deps.reviews();
                 const io = {
                     root,
                     change,
@@ -1569,6 +1761,7 @@ export function buildImplementationTool(deps) {
                     receipts: requireReceipts(deps),
                     runId,
                     token: await token(),
+                    ...(archiveReviews === undefined ? {} : { reviews: archiveReviews }),
                     ...(deps.now === undefined ? {} : { now: deps.now() }),
                     ...(signal === undefined ? {} : { signal }),
                 };

@@ -207,7 +207,10 @@ export interface DispatchInput {
     readonly sha: string;
     /** The lane titles the tasks.md sections name; one lane each. */
     readonly lanes: readonly string[];
+    /** The run that owns the claim; only its live, confirmed claim may dispatch. */
+    readonly runId: string;
     readonly signal?: AbortSignal;
+    readonly now?: number;
 }
 /**
  * Create the implementation branch and one worktree per lane. The lane workers
@@ -250,7 +253,6 @@ export declare function advanceLanes(reviews: readonly LaneReview[]): LaneAdvanc
 export declare function laneReviews(input: {
     readonly root: string;
     readonly change: string;
-    readonly lanes: readonly string[];
     readonly reviews: ReviewStatusApi;
 }): Promise<LaneReview[]>;
 /** The `git push` environment the app installation token travels in, never an argument. */
@@ -280,6 +282,8 @@ export interface ImplementationPullRequestInput {
     readonly token: string;
     readonly title: string;
     readonly body?: string;
+    /** The workflows task-review coverage every checked task must pass. */
+    readonly reviews: ReviewStatusApi;
     readonly signal?: AbortSignal;
 }
 export interface OpenedPullRequest {
@@ -304,6 +308,12 @@ export interface ArchiveIo {
     /** The GitHub seam: the archive stages read the pull request's live head. */
     readonly gh: CommandRunner;
     readonly receipts: AutomationReceiptApi;
+    /**
+     * The workflows integration-review status. The implementation tool always
+     * supplies it; a caller that omits it has already gated the archive in its own
+     * plan (the monitor reads `integrationPass` before it plans the archive).
+     */
+    readonly reviews?: ReviewStatusApi;
     readonly runId: string;
     /** The app installation token for the ordinary push. */
     readonly token: string;
