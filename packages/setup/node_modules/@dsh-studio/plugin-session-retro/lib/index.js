@@ -1,11 +1,11 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { appInstallationToken, installationTokenEnv } from './app-token.js';
 import { collectEvidence, serializeDigest } from './evidence.js';
-import { defaultPlanFile, main, processCommand } from './publisher.js';
+import { defaultPlanFile, main, processCommand, recoveryStashFile, } from './publisher.js';
 /**
  * Session-retro plugin: registers the opt-in `session-retro` skill, the
  * on-demand evidence tool, and the bundled publisher tool. Registration starts
@@ -311,6 +311,21 @@ async function runPublisher(deps, root, mode, argv) {
         throw new Error(`session-retro: the publisher ${mode} returned unreadable output`);
     }
 }
+/** Replace one private file atomically; a per-call temp name keeps two calls apart. */
+function replaceFile(file, text) {
+    const temporary = `${file}.${String(process.pid)}.${randomUUID()}.tmp`;
+    writeFileSync(temporary, text, 'utf8');
+    renameSync(temporary, file);
+}
+/** Publish calls this process runs one after another; the recovery plan is shared. */
+let publishQueue = Promise.resolve();
+// shortcut: the queue serializes publish calls in this process; two Host
+// processes on one checkout still stage the shared recovery plan concurrently.
+function serializePublish(run) {
+    const result = publishQueue.then(() => run());
+    publishQueue = result.then(() => undefined, () => undefined);
+    return result;
+}
 /**
  * Build the bundled publisher tool. It carries the checked publisher into the
  * bundle, so a checkout outside this repository never needs a copied script;
@@ -360,17 +375,27 @@ export function buildPublishTool(deps) {
                 }
                 // Stage the submission beside the saved plan under a per-call name: two
                 // concurrent publishes must never share an incoming file, or one call's
-                // plan can be validated and committed for the other. The publisher
-                // validates the plan and its window under the lock and only then
-                // replaces `.dsh/session-retro/plan.json`, so a rejected retry keeps the
-                // plan a recovery needs.
+                // plan can be validated and committed for the other.
                 const file = defaultPlanFile(root);
-                const incoming = `${file}.${String(process.pid)}.${randomUUID()}.incoming`;
+                const text = plan.endsWith('\n') ? plan : `${plan}\n`;
                 mkdirSync(dirname(file), { recursive: true });
-                writeFileSync(incoming, plan.endsWith('\n') ? plan : `${plan}\n`, 'utf8');
-                argv.push('--plan', incoming);
+                const incoming = `${file}.${String(process.pid)}.${randomUUID()}.incoming`;
+                writeFileSync(incoming, text, 'utf8');
                 try {
-                    return await runPublisher(deps, root, action, argv);
+                    return await serializePublish(async () => {
+                        // The publisher mints the installation token before it reads or
+                        // saves the plan, so a failed mint would lose the submission with
+                        // its incoming file. Persist it at the recovery location first and
+                        // keep the plan it replaces for the publisher's rejection rollback.
+                        const stash = recoveryStashFile(file);
+                        if (existsSync(file))
+                            replaceFile(stash, readFileSync(file, 'utf8'));
+                        else
+                            rmSync(stash, { force: true });
+                        replaceFile(file, text);
+                        argv.push('--plan', incoming);
+                        return runPublisher(deps, root, action, argv);
+                    });
                 }
                 finally {
                     rmSync(incoming, { force: true });
