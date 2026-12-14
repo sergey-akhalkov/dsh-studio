@@ -22,7 +22,7 @@ const DRIVE_PATH = /(?:^|[^A-Za-z0-9+.-])[A-Za-z]:[\\/]/u;
 // Both separators name one share; a scheme's `//` (after `:`) stays a URL.
 // A URL is `scheme://`; a forward-slash UNC is `//host/share` with no scheme. A backslash UNC is
 // never a URL, so a preceding colon (a `cwd:` prefix) must not hide it.
-const UNC_PATH = /(?:(?<![A-Za-z][A-Za-z0-9+.-]*:)\/\/|\\\\{1,2})[\p{L}\p{N}._-]+[/\\][\p{L}\p{N}$._-]+/u;
+const UNC_PATH = /(?:\\\\|\/\\|\\\/|(?<![A-Za-z][A-Za-z0-9+.-]*:)\/\/)[\p{L}\p{N}._-]+[/\\][\p{L}\p{N}$._-]+/u;
 const TILDE_PATH = /(?:^|[\s`([{"'=>])~[\\/]/u;
 // A POSIX absolute path must not start inside a URL host or path segment; the
 // trailing slash is optional so `/home/tester` at the end of a line is caught.

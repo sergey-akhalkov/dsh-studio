@@ -458,6 +458,8 @@ describe('issue publisher', () => {
       ['/out:', 'C:', '\\', 'work', '\\', 'project', '\\', 'log.txt'].join(''),
       ['cwd=', 'C:', '\\', 'work', '\\', 'project', '\\', 'log.txt'].join(''),
       ['cwd:', '\\', '\\', 'server', '\\', 'share', '\\', 'trace.txt'].join(''),
+      ['cwd=', '/', '\\', 'server', '\\', 'share', '\\', 'trace.txt'].join(''),
+      ['cwd=', '\\', '/', 'server', '/', 'share', '/', 'trace.txt'].join(''),
     ]
     for (const body of bodies) {
       await expect(
