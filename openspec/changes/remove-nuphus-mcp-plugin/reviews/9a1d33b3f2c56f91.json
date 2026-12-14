@@ -1,0 +1,16 @@
+{
+  "rule": "task-review",
+  "change": "remove-nuphus-mcp-plugin",
+  "scope": "task",
+  "taskId": "9a1d33b3f2c56f91",
+  "digest": "cabe2275ac7c3a76fa637cbf707ed3beb6c45ff1930ef57b1e9ef87d85b30567",
+  "worktreeDigest": "cab5e4ded4fad3c1af9a3c7e3822192e51c13cc1e8fabb10173bf84b3ed926ac",
+  "verdict": "PASS",
+  "findings": [],
+  "target": {
+    "provider": "spawn",
+    "model": "gpt-6.3-astra",
+    "reasoningEffort": "xhigh"
+  },
+  "time": "2026-12-14T14:13:25.602Z"
+}
