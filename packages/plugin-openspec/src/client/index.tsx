@@ -1851,7 +1851,15 @@ export function RootBody(props: RootBodyProps): ReactNode {
             row === null || row === undefined
               ? value.changes.filter((entry) => entry.name !== name)
               : value.changes.map((entry) => (entry.name === name ? row : entry))
-          return { ...value, changes: next, counts: { ...value.counts, active: next.length } }
+          return {
+            ...value,
+            changes: next,
+            counts: { ...value.counts, active: next.length },
+            // A forced row check advances the shared version: adopt it so the
+            // new version's totals are requested and old replies cannot win.
+            ...(response.workspace === undefined ? {} : { workspace: response.workspace }),
+            ...(response.version === undefined ? {} : { version: response.version }),
+          }
         })
       },
       () => {
@@ -2229,9 +2237,14 @@ export function CapabilityBody(props: CapabilityBodyProps): ReactNode {
       // Old requirements would disagree with the new date shown beside them; the
       // fresh accepted body stands in until the extra read replaces them.
       const sameFile = painted.modified === previous.modified
+      const sameVersion =
+        painted.version !== undefined && previous.version !== undefined
+          ? painted.version === previous.version
+          : true
+      const sameContent = sameFile && sameVersion
       return {
         ...painted,
-        ...(deferred.has('requirements') && sameFile && previous.requirements !== undefined
+        ...(deferred.has('requirements') && sameContent && previous.requirements !== undefined
           ? { requirements: previous.requirements }
           : {}),
         // History lists archived producers, not the accepted body: it survives a
@@ -2240,7 +2253,7 @@ export function CapabilityBody(props: CapabilityBodyProps): ReactNode {
           ? { history: previous.history }
           : {}),
         ...(deferred.has('purpose') &&
-        sameFile &&
+        sameContent &&
         painted.purpose === undefined &&
         previous.purpose !== undefined
           ? { purpose: previous.purpose }

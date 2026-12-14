@@ -601,7 +601,7 @@ function routeRead<T>(
   const observed = params.get('version')
   const current = reads.versionOf(workspace)
   const reconcile = fresh && (observed === null || observed === String(current))
-  if (reconcile && observed !== null) reads.invalidate(workspace, keep)
+  if (reconcile) reads.invalidate(workspace, keep)
   return reads.read(workspace, name, () => run(reconcile), { fresh: reconcile })
 }
 

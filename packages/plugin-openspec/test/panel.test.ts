@@ -5622,6 +5622,135 @@ describe('OpenSpec panel snapshot paint', () => {
       vi.useRealTimers()
     }
   })
+
+  it('fills counters and the empty preview after a forced refresh sees an external archive', async () => {
+    let archived = false
+    const fetchMock = vi.fn(async (url: string) => {
+      const target = String(url)
+      if (target.includes('totals=1')) {
+        return response({
+          counts: target.includes('segment=specs') ? { capabilities: 0 } : { archived: 1 },
+          pending: [],
+          workspace: 'w',
+          version: archived ? 1 : 0,
+        })
+      }
+      if (target.includes('preview=1')) {
+        return response({
+          changes: [],
+          archived: archived ? [ARCHIVED_ROW] : [],
+          counts: { active: 0, archived: archived ? 1 : 0, capabilities: 0 },
+          pending: [],
+          workspace: 'w',
+          version: archived ? 1 : 0,
+        })
+      }
+      return response({
+        changes: archived
+          ? []
+          : [row('add-auth', 'in-progress', 1, 2, EMPTY_PRESENCE, { summary: 'Active.' })],
+        archived: [],
+        counts: { active: archived ? 0 : 1, archived: 0, capabilities: 0 },
+        pending: archived ? ['archive', 'specs'] : [],
+        workspace: 'w',
+        version: archived ? 1 : 0,
+      })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const tab = fakeTab(ROOT_ADDRESS)
+    const body = mount(RootBody as never, rootBodyProps({ tab: tab.tab }) as never)
+    const rootTree = (): unknown => RootView(viewProps(body.tree, RootView) as never)
+    const labels = (): unknown[] =>
+      (segmented(rootTree()).props.options as Array<{ label: string }>).map(
+        (option) => option.label,
+      )
+    body.render()
+    await settle()
+    body.render()
+    await settle()
+    body.render()
+    expect(labels()).toEqual(['Changes 1', 'Specs 0', 'Archive 0'])
+
+    // The change is archived externally; no file observation reports it.
+    archived = true
+    tab.commands[0]?.refresh?.()
+    await settle()
+    body.render()
+    await settle()
+    body.render()
+    await settle()
+    body.render()
+    expect(labels()).toEqual(['Changes 0', 'Specs 0', 'Archive 1'])
+    expect(textOf(rootTree())).toContain(ARCHIVED_ROW.name)
+    const urls = fetchMock.mock.calls.map(([url]) => String(url))
+    expect(urls.some((url) => url.includes('preview=1'))).toBe(true)
+    expect(urls.filter((url) => url.includes('totals=1'))).toHaveLength(2)
+    body.destroy()
+  })
+
+  it('adopts the row check version so a delayed totals reply resolves the Archive counter', async () => {
+    const activeRow = row('add-auth', 'in-progress', 1, 2, EMPTY_PRESENCE, { summary: 'Active.' })
+    const completedRow = { ...activeRow, completedTasks: 2, status: 'complete', phase: 'complete' }
+    const delayedTotals = deferred<Response>()
+    let archiveTotalsCalls = 0
+    const fetchMock = vi.fn((url: string) => {
+      const target = String(url)
+      if (target.includes('row=add-auth')) {
+        return Promise.resolve(response({ row: completedRow, workspace: 'w', version: 1 }))
+      }
+      if (target.includes('totals=1') && target.includes('segment=archive')) {
+        archiveTotalsCalls += 1
+        if (archiveTotalsCalls === 1) return delayedTotals.promise
+        return Promise.resolve(
+          response({ counts: { archived: 3 }, pending: [], workspace: 'w', version: 1 }),
+        )
+      }
+      if (target.includes('totals=1') && target.includes('segment=specs')) {
+        return Promise.resolve(
+          response({ counts: { capabilities: 0 }, pending: [], workspace: 'w', version: 1 }),
+        )
+      }
+      return Promise.resolve(
+        response({
+          changes: [activeRow],
+          archived: [],
+          counts: { active: 1, archived: 0, capabilities: 0 },
+          pending: ['archive'],
+          workspace: 'w',
+          version: 0,
+        }),
+      )
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const body = mount(RootBody as never, rootBodyProps() as never)
+    const rootTree = (): unknown => RootView(viewProps(body.tree, RootView) as never)
+    const labels = (): unknown[] =>
+      (segmented(rootTree()).props.options as Array<{ label: string }>).map(
+        (option) => option.label,
+      )
+    body.render()
+    await settle()
+    body.render()
+    expect(labels()).toEqual(['Changes 1', 'Specs 0', 'Archive …'])
+
+    // One forced row refresh advances the shared list version while its totals reply is held.
+    const observation = nodes(body.tree).find((node) => node.type === ChangeListObservation)
+    if (observation === undefined) throw new Error('change-list observation missing')
+    ;(observation.props.refreshRow as (name: string) => void)('add-auth')
+    await settle()
+    body.render()
+    expect(textOf(rootTree())).toContain('2/2')
+    // The delayed v1 totals reply still resolves the counter once the version is adopted.
+    delayedTotals.resolve(
+      response({ counts: { archived: 3 }, pending: [], workspace: 'w', version: 1 }),
+    )
+    await settle()
+    body.render()
+    await settle()
+    body.render()
+    expect(labels()).toEqual(['Changes 1', 'Specs 0', 'Archive 3'])
+    body.destroy()
+  })
 })
 
 describe('OpenSpec change view', () => {
@@ -8554,6 +8683,91 @@ describe('OpenSpec panel capability body', () => {
     ;(viewProps(body.tree, CapabilityView).onSection as (next: string) => void)('history')
     body.render()
     expect(textOf(view())).toContain('2026-10-27-add-admin-indicator')
+    body.destroy()
+  })
+
+  it('drops deferred requirements and purpose when a forced refresh moves the capability version', async () => {
+    const newRequirement: Requirement = {
+      name: 'New requirement',
+      text: 'The system SHALL use the new path.',
+      scenarios: [],
+    }
+    const heldRest = deferred<Response>()
+    let refreshed = false
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        const target = String(url)
+        if (target.includes('rest=1')) {
+          if (!refreshed) {
+            return response({
+              extra: {
+                purpose: 'Old purpose.',
+                requirements: [SIGN_IN],
+                history: [],
+                commit: null,
+              },
+              workspace: 'w',
+              version: 0,
+            })
+          }
+          return heldRest.promise
+        }
+        // The modification time is unchanged; only the workspace version moved.
+        return response({
+          capability: {
+            id: 'auth',
+            requirementCount: 1,
+            body: refreshed
+              ? '# auth\n\n### Requirement: New\n\nThe system SHALL use the new path.\n'
+              : '# auth old',
+            modified: '2026-10-01T00:00:00',
+          },
+          pending: ['purpose', 'requirements', 'history', 'commit'],
+          workspace: 'w',
+          version: refreshed ? 1 : 0,
+        })
+      }),
+    )
+    const tab = fakeTab(capabilityAddress('auth'))
+    const body = mount(
+      CapabilityBody as never,
+      { tab: tab.tab, id: 'auth', sessionId: 's1', t, open: () => {} } as never,
+    )
+    const view = (): unknown => CapabilityView(viewProps(body.tree, CapabilityView) as never)
+    body.render()
+    await settle()
+    body.render()
+    expect(textOf(view())).toContain('Sign-in')
+    expect(textOf(view())).toContain('Old purpose.')
+
+    refreshed = true
+    tab.commands[0]?.refresh?.()
+    await settle()
+    body.render()
+    // The new body paints; the previous version's deferred requirements and
+    // purpose do not survive under it while the new second stage is held.
+    expect(typed(view(), 'MarkdownText')[0]?.props.text).toContain('use the new path')
+    expect(textOf(view())).not.toContain('Sign-in')
+    expect(textOf(view())).not.toContain('Old purpose.')
+
+    heldRest.resolve(
+      response({
+        extra: {
+          purpose: 'New purpose.',
+          requirements: [newRequirement],
+          history: [],
+          commit: null,
+        },
+        workspace: 'w',
+        version: 1,
+      }),
+    )
+    await settle()
+    body.render()
+    expect(textOf(view())).toContain('New requirement')
+    expect(textOf(view())).toContain('New purpose.')
+    expect(textOf(view())).not.toContain('Sign-in')
     body.destroy()
   })
 

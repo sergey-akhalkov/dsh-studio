@@ -1987,7 +1987,10 @@ describe('openspec read routes', () => {
 
     const forced = await harness.request(CHANGES_ROUTE, '?session=s1&fresh=1')
     expect(forced.status).toBe(200)
-    expect(await forced.json()).toEqual(firstBody)
+    const forcedBody = (await forced.json()) as typeof firstBody
+    // A forced check invalidates retained derived reads and advances the version.
+    expect(forcedBody.version).toBe(1)
+    expect({ ...forcedBody, version: firstBody.version }).toEqual(firstBody)
     expect(spawnedCommands()).toHaveLength(4)
   })
 
@@ -3036,6 +3039,179 @@ describe('openspec read routes', () => {
     )
     expect(renewed.status).toBe(200)
     expect(spawnMock.mock.calls.length).toBe(reads + 3)
+  })
+
+  it('advances the version and drops retained parts on a forced no-version refresh', async () => {
+    const cwd = workspace()
+    const directory = writeChange(cwd, 'add-auth', {
+      proposal: '# Why old\n',
+      tasks: '- [ ] one\n',
+      specs: { alpha: '# Delta\n' },
+    })
+    const specFile = writeSpec(cwd, 'alpha', '# Alpha\n\n## Purpose\n\nOld purpose.\n')
+    const harness = routeHarness(new Map([['s1', cwd]]))
+    let requirementList = [requirement({ name: 'Old', text: 'The system SHALL stay old.' })]
+    autoCli((args) => {
+      const command = commandOf(args)
+      if (command[0] === 'list' && command[1] === '--json') {
+        return {
+          stdout: listOutput(cwd, [
+            { name: 'add-auth', completedTasks: 0, totalTasks: 1, status: 'in-progress' },
+          ]),
+        }
+      }
+      if (command[0] === 'list' && command[1] === '--all') {
+        return {
+          stdout: listOutput(cwd, [
+            { name: 'add-auth', completedTasks: 0, totalTasks: 1, status: 'in-progress' },
+          ]),
+        }
+      }
+      if (command[0] === 'list' && command[1] === '--specs') {
+        return { stdout: specsOutput(cwd, [{ id: 'alpha', requirementCount: 1 }]) }
+      }
+      if (command[0] === 'show') {
+        const type = command[command.indexOf('--type') + 1]
+        if (type === 'change') return { stdout: changeShowOutput(cwd, []) }
+        if (type === 'spec') {
+          return { stdout: specShowOutput(cwd, 'alpha', 'Overview.', requirementList) }
+        }
+      }
+      if (command[0] === 'status') {
+        return { stdout: statusOutput(cwd, 'add-auth', [join(directory, 'tasks.md')]) }
+      }
+      return undefined
+    })
+
+    // Warm the header, bodies, structured extra and capability caches at version 0.
+    const warmFast = await harness.request(
+      CHANGE_DETAIL_ROUTE,
+      '?session=s1&name=add-auth&fast=1&artifact=proposal',
+    )
+    const warmFastBody = (await warmFast.json()) as {
+      change: { artifacts: { proposal: string | null } }
+      version: number
+    }
+    expect(warmFastBody.version).toBe(0)
+    expect(warmFastBody.change.artifacts.proposal).toBe('# Why old\n')
+    const warmBodies = await harness.request(
+      CHANGE_DETAIL_ROUTE,
+      '?session=s1&name=add-auth&part=bodies',
+    )
+    expect(
+      ((await warmBodies.json()) as { bodies: { artifacts: { proposal: string } } }).bodies
+        .artifacts.proposal,
+    ).toBe('# Why old\n')
+    const warmCapability = await harness.request(SPECS_ROUTE, '?session=s1&id=alpha&fast=1')
+    expect(((await warmCapability.json()) as { version: number }).version).toBe(0)
+    const warmRest = await harness.request(SPECS_ROUTE, '?session=s1&id=alpha&rest=1')
+    const warmRestBody = (await warmRest.json()) as {
+      extra: { requirements: Array<{ name: string }> }
+      version: number
+    }
+    expect(warmRestBody.version).toBe(0)
+    expect(warmRestBody.extra.requirements.map((entry) => entry.name)).toEqual(['Old'])
+
+    // The files change without a write notification, then the user refreshes.
+    writeFileSync(join(directory, 'proposal.md'), '# Why new\n')
+    writeFileSync(specFile, '# Alpha\n\n## Purpose\n\nNew purpose.\n')
+    requirementList = [requirement({ name: 'New', text: 'The system SHALL be new.' })]
+
+    const refreshed = await harness.request(
+      CHANGE_DETAIL_ROUTE,
+      '?session=s1&name=add-auth&fast=1&artifact=proposal&fresh=1',
+    )
+    const refreshedBody = (await refreshed.json()) as {
+      change: { artifacts: { proposal: string | null } }
+      version: number
+    }
+    expect(refreshedBody.version).toBe(1)
+    expect(refreshedBody.change.artifacts.proposal).toBe('# Why new\n')
+    const bodiesAfter = await harness.request(
+      CHANGE_DETAIL_ROUTE,
+      '?session=s1&name=add-auth&part=bodies',
+    )
+    const bodiesAfterBody = (await bodiesAfter.json()) as {
+      bodies: { artifacts: { proposal: string } }
+      version: number
+    }
+    expect(bodiesAfterBody.bodies.artifacts.proposal).toBe('# Why new\n')
+    expect(bodiesAfterBody.version).toBe(1)
+
+    const capabilityAfter = await harness.request(
+      SPECS_ROUTE,
+      '?session=s1&id=alpha&fast=1&fresh=1',
+    )
+    const capabilityBody = (await capabilityAfter.json()) as {
+      capability: { body: string }
+      version: number
+    }
+    expect(capabilityBody.version).toBe(2)
+    expect(capabilityBody.capability.body).toContain('New purpose.')
+    const restAfter = await harness.request(SPECS_ROUTE, '?session=s1&id=alpha&rest=1')
+    const restAfterBody = (await restAfter.json()) as {
+      extra: { requirements: Array<{ name: string }> }
+      version: number
+    }
+    expect(restAfterBody.version).toBe(2)
+    expect(restAfterBody.extra.requirements.map((entry) => entry.name)).toEqual(['New'])
+  })
+
+  it('spawns a fresh picker list instead of joining a pre-completion read', async () => {
+    const cwd = workspace()
+    writeChange(cwd, 'add-auth', { proposal: '# Why\n\nActive.\n', tasks: '- [ ] one\n' })
+    const harness = routeHarness(new Map([['s1', cwd]]))
+    let completed = 0
+    const rowOutput = (): string =>
+      listOutput(cwd, [
+        {
+          name: 'add-auth',
+          completedTasks: completed,
+          totalTasks: 1,
+          status: completed === 1 ? 'complete' : 'in-progress',
+        },
+      ])
+    const children = spawnQueue()
+
+    // A background active check is held while the CLI still reports 0/1.
+    const background = harness.request(CHANGES_ROUTE, '?session=s1&active=1&fresh=1')
+    expect(children).toHaveLength(1)
+    expect(commandOf(spawnMock.mock.calls[0]?.[1] as readonly string[])).toEqual(['list', '--json'])
+
+    // The tasks completed; the picker's forced check must not join that old read.
+    completed = 1
+    const picker = harness.request(CHANGES_ROUTE, '?session=s1&active=1&fresh=1')
+    expect(children).toHaveLength(2)
+    complete(children[1] as FakeChild, 0, rowOutput())
+    const pickerBody = (await (await picker).json()) as {
+      changes: Array<{ completedTasks: number; status: string }>
+      version: number
+    }
+    expect(pickerBody.changes[0]).toMatchObject({ completedTasks: 1, status: 'complete' })
+    expect(pickerBody.version).toBe(2)
+
+    // Releasing the old 0/1 read afterwards cannot replace the fresh state.
+    complete(
+      children[0] as FakeChild,
+      0,
+      listOutput(cwd, [
+        { name: 'add-auth', completedTasks: 0, totalTasks: 1, status: 'in-progress' },
+      ]),
+    )
+    const backgroundBody = (await (await background).json()) as {
+      changes: Array<{ completedTasks: number; status: string }>
+      version: number
+    }
+    expect(backgroundBody.changes[0]).toMatchObject({ completedTasks: 1, status: 'complete' })
+    expect(backgroundBody.version).toBe(2)
+    const cached = await harness.request(CHANGES_ROUTE, '?session=s1&active=1')
+    const cachedBody = (await cached.json()) as {
+      changes: Array<{ completedTasks: number }>
+      version: number
+    }
+    expect(cachedBody.changes[0]?.completedTasks).toBe(1)
+    expect(cachedBody.version).toBe(2)
+    expect(spawnMock).toHaveBeenCalledTimes(2)
   })
 
   it('reuses one capability inventory for the inventory, count and named validation', async () => {
