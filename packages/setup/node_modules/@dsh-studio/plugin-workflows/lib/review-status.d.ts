@@ -247,6 +247,8 @@ export interface WorkflowsReviewStatusService {
      * each lane worktree, so only a unit that actually settled has a verdict.
      */
     sectionVerdicts(workspace: string, change: string, sections: readonly string[]): Promise<Record<string, 'PASS' | 'FINDINGS' | 'ERROR'>>;
+    /** Assignment-aware read-only status bound to the dispatch worktree and inputs. */
+    assignmentStatus?(workspace: string, request: AssignmentReviewRequest): Promise<AssignmentReviewStatus>;
 }
 /** The documented bound on retained settlements in the review feed. */
 export declare const MAX_RETAINED_REVIEWS = 200;
@@ -290,6 +292,45 @@ export declare function summaries(workspace: string, changes: readonly string[],
  * no current verdict at all.
  */
 export declare function sectionVerdicts(workspace: string, change: string, sections: readonly string[], settled: readonly ReviewSettledEntry[]): Promise<Record<string, 'PASS' | 'FINDINGS' | 'ERROR'>>;
+export type AssignmentReviewKind = 'whole-spec' | 'section' | 'task' | 'integration';
+export interface AssignmentReviewRequest {
+    readonly change: string;
+    /** The actual dispatch worktree; absent reads the given workspace. */
+    readonly worktree?: string;
+    readonly startingRevision?: string;
+    readonly kind: AssignmentReviewKind;
+    readonly sectionKey?: string;
+    readonly headingOrdinal?: number;
+    readonly taskId?: string;
+    readonly assignedTaskIds?: readonly string[];
+    readonly runId?: string;
+    readonly reviewedInputsDigest?: string;
+}
+export interface AssignmentReviewStatus {
+    readonly status: 'current-pass' | 'current-findings' | 'current-error' | 'pending' | 'missing' | 'stale';
+    readonly current: boolean;
+    readonly kind: AssignmentReviewKind;
+    readonly change: string;
+    readonly worktree: string;
+    readonly revision?: string;
+    readonly sectionKey?: string;
+    readonly headingOrdinal?: number;
+    readonly checkedTaskIds?: readonly string[];
+    readonly runId?: string;
+    readonly digest?: string;
+    readonly reason: string;
+}
+/**
+ * Assignment-aware read-only review status. It binds the actual dispatch
+ * worktree and starting revision to the recorded review run, reviewed inputs
+ * and complete current checked set. Reading never writes evidence, gates or
+ * settings: every call returns a fresh observation from the filesystem.
+ */
+export declare function assignmentReviewStatus(workspace: string, request: AssignmentReviewRequest, options?: {
+    readonly runGit?: GitRunner;
+    readonly definitions?: readonly Definition[];
+    readonly authenticatedRun?: AuthenticatedRunReader;
+}): Promise<AssignmentReviewStatus>;
 type AuthenticatedRunReader = (workspace: string, runId: string) => Promise<WorkflowRun | undefined>;
 /**
  * Re-read the authenticated run for every live row at the read boundary, so a

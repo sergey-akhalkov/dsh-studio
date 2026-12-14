@@ -256,6 +256,7 @@ import {
   retainDueReview,
   retainSettledReview,
   reviewStartCommand,
+  assignmentReviewStatus as reviewStatusAssignmentStatus,
   live as reviewStatusLive,
   sectionVerdicts as reviewStatusSectionVerdicts,
   settled as reviewStatusSettled,
@@ -1966,6 +1967,11 @@ export function apply(
           ),
         )
       },
+      assignmentStatus: async (workspace, request) =>
+        reviewStatusAssignmentStatus(workspace, request, {
+          runGit: defaultGit,
+          definitions: await definitionsFor(request.worktree ?? workspace),
+        }),
     }
     ctx.provide('workflowsReviewStatus', reviewStatusService)
   } catch (error) {
