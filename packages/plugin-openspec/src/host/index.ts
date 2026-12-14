@@ -460,29 +460,52 @@ function reviewStatusOf(ctx: Context): ReviewStatusService | undefined {
  * the workflows plugin, a failed summary, or an unknown row leaves the list
  * exactly as it was; archived rows never carry the field.
  */
+function startReviewFacts(
+  workspace: string,
+  status: ReviewStatusService | undefined,
+  names: readonly string[],
+): Promise<Readonly<Record<string, unknown>> | undefined> | undefined {
+  if (status === undefined) return undefined
+  // The engine is present, so the live route is available even when the static
+  // summaries below fail; the panel must keep polling it either way.
+  try {
+    return Promise.resolve(status.summaries(workspace, names)).catch(() => undefined)
+  } catch {
+    return Promise.resolve(undefined)
+  }
+}
+
+async function attachReviewFacts(
+  list: WorkspaceChangeList,
+  status: ReviewStatusService | undefined,
+  facts: Promise<Readonly<Record<string, unknown>> | undefined> | undefined,
+): Promise<WorkspaceChangeList> {
+  if (status === undefined || facts === undefined) return list
+  const summaries = await facts
+  return {
+    ...list,
+    reviewAvailable: true,
+    changes: list.changes.map((row) =>
+      summaries?.[row.name] === undefined ? row : { ...row, review: summaries[row.name] },
+    ),
+  }
+}
+
 async function withReviewFacts(
   list: WorkspaceChangeList,
   workspace: string,
   status: ReviewStatusService | undefined,
 ): Promise<WorkspaceChangeList> {
   if (status === undefined) return list
-  // The engine is present, so the live route is available even when the static
-  // summaries below fail; the panel must keep polling it either way.
-  try {
-    const summaries = await status.summaries(
+  return attachReviewFacts(
+    list,
+    status,
+    startReviewFacts(
       workspace,
+      status,
       list.changes.map((row) => row.name),
-    )
-    return {
-      ...list,
-      reviewAvailable: true,
-      changes: list.changes.map((row) =>
-        summaries[row.name] === undefined ? row : { ...row, review: summaries[row.name] },
-      ),
-    }
-  } catch {
-    return { ...list, reviewAvailable: true }
-  }
+    ),
+  )
 }
 
 /** A bounded one-line reason, never the whole request body. */
@@ -691,8 +714,10 @@ function registerRoutes(ctx: Context): void {
                 const rows = await workspaceActiveRows(reads, workspace, fresh)
                 const row = rows.value.find((entry) => entry.name === rowName)
                 if (row === undefined) return { row: null, removed: true }
+                const status = reviewStatusOf(ctx)
+                const reviewFacts = startReviewFacts(workspace, status, [row.name])
                 const [enriched] = await enrichActiveChanges(workspace, [row])
-                const listed = await withReviewFacts(
+                const listed = await attachReviewFacts(
                   {
                     changes: enriched === undefined ? [] : [enriched],
                     archived: [],
@@ -702,8 +727,8 @@ function registerRoutes(ctx: Context): void {
                       capabilities: 0,
                     },
                   },
-                  workspace,
-                  reviewStatusOf(ctx),
+                  status,
+                  reviewFacts,
                 )
                 return {
                   row: listed.changes[0] ?? null,
@@ -825,6 +850,12 @@ function registerRoutes(ctx: Context): void {
               // and loaded by its own totals read after paint. The empty view's
               // archive preview is another after-paint read, never a wait here.
               const active = await workspaceActiveRows(reads, workspace, fresh)
+              const status = reviewStatusOf(ctx)
+              const reviewFacts = startReviewFacts(
+                workspace,
+                status,
+                active.value.map((row) => row.name),
+              )
               const changes = await enrichActiveChanges(workspace, active.value)
               const archivedKnown = reads.retained<WorkspaceChangeRows>(workspace, 'rows')
               const capabilitiesKnown = reads.retained<CapabilitySummary[]>(
@@ -835,7 +866,7 @@ function registerRoutes(ctx: Context): void {
               const pending: ('archive' | 'specs')[] = []
               if (archivedCount === undefined) pending.push('archive')
               if (capabilitiesKnown === undefined) pending.push('specs')
-              return withReviewFacts(
+              return attachReviewFacts(
                 {
                   changes,
                   archived: [],
@@ -846,8 +877,8 @@ function registerRoutes(ctx: Context): void {
                   },
                   pending,
                 },
-                workspace,
-                reviewStatusOf(ctx),
+                status,
+                reviewFacts,
               )
             },
           )
