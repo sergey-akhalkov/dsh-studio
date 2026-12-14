@@ -5,7 +5,7 @@ import { dirname, isAbsolute, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { appInstallationToken, installationTokenEnv } from './app-token.js';
 import { collectEvidence, serializeDigest } from './evidence.js';
-import { defaultPlanFile, main, processCommand, recoveryStashFile, } from './publisher.js';
+import { acquirePublisherLock, defaultPlanFile, main, processCommand, recoveryStashFile, releaseLock, } from './publisher.js';
 /**
  * Session-retro plugin: registers the opt-in `session-retro` skill, the
  * on-demand evidence tool, and the bundled publisher tool. Registration starts
@@ -285,7 +285,7 @@ async function installationToken(deps, root) {
     }
 }
 /** Run one publisher mode and return the JSON it printed; a non-zero exit throws its remedy. */
-async function runPublisher(deps, root, mode, argv) {
+async function runPublisher(deps, root, mode, argv, options = {}) {
     const token = await installationToken(deps, root);
     const output = [];
     const errors = [];
@@ -299,6 +299,7 @@ async function runPublisher(deps, root, mode, argv) {
         command: deps.command ?? processCommand(root),
         env: installationTokenEnv(token),
         ...(deps.now === undefined ? {} : { now: deps.now() }),
+        ...(options.lockHeld === true ? { lockHeld: true } : {}),
     });
     if (code !== 0) {
         throw new Error(errors.join('\n').trim() ||
@@ -316,15 +317,6 @@ function replaceFile(file, text) {
     const temporary = `${file}.${String(process.pid)}.${randomUUID()}.tmp`;
     writeFileSync(temporary, text, 'utf8');
     renameSync(temporary, file);
-}
-/** Publish calls this process runs one after another; the recovery plan is shared. */
-let publishQueue = Promise.resolve();
-// shortcut: the queue serializes publish calls in this process; two Host
-// processes on one checkout still stage the shared recovery plan concurrently.
-function serializePublish(run) {
-    const result = publishQueue.then(() => run());
-    publishQueue = result.then(() => undefined, () => undefined);
-    return result;
 }
 /**
  * Build the bundled publisher tool. It carries the checked publisher into the
@@ -381,23 +373,25 @@ export function buildPublishTool(deps) {
                 mkdirSync(dirname(file), { recursive: true });
                 const incoming = `${file}.${String(process.pid)}.${randomUUID()}.incoming`;
                 writeFileSync(incoming, text, 'utf8');
+                let lock;
                 try {
-                    return await serializePublish(async () => {
-                        // The publisher mints the installation token before it reads or
-                        // saves the plan, so a failed mint would lose the submission with
-                        // its incoming file. Persist it at the recovery location first and
-                        // keep the plan it replaces for the publisher's rejection rollback.
-                        const stash = recoveryStashFile(file);
-                        if (existsSync(file))
-                            replaceFile(stash, readFileSync(file, 'utf8'));
-                        else
-                            rmSync(stash, { force: true });
-                        replaceFile(file, text);
-                        argv.push('--plan', incoming);
-                        return runPublisher(deps, root, action, argv);
-                    });
+                    lock = await acquirePublisherLock(root, deps.now?.() ?? Date.now());
+                    // The publisher mints the installation token before it reads or
+                    // saves the plan, so a failed mint would lose the submission with
+                    // its incoming file. Persist it at the recovery location first and
+                    // keep the plan it replaces for the publisher's rejection rollback.
+                    const stash = recoveryStashFile(file);
+                    if (existsSync(file))
+                        replaceFile(stash, readFileSync(file, 'utf8'));
+                    else
+                        rmSync(stash, { force: true });
+                    replaceFile(file, text);
+                    argv.push('--plan', incoming);
+                    return await runPublisher(deps, root, action, argv, { lockHeld: true });
                 }
                 finally {
+                    if (lock !== undefined)
+                        releaseLock(lock);
                     rmSync(incoming, { force: true });
                 }
             }

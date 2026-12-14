@@ -22,10 +22,12 @@ export interface ProposalIssue {
     readonly labels: readonly string[];
 }
 /** Why one approved (or waiting) issue produced no candidate. */
-export type ProposalSkipReason = 'approval' | 'live proposal' | 'active change' | 'archived unreleased' | 'cap';
+export type ProposalSkipReason = 'approval' | 'live proposal' | 'active change' | 'archived unreleased' | 'already proposed' | 'owner authorization' | 'explicit request';
 export interface ProposalCandidate {
     readonly issue: number;
     readonly title: string;
+    readonly request?: 'explore' | 'propose' | 'apply';
+    readonly requestEventId?: string;
 }
 export interface ProposalSkipped {
     readonly issue: number;
@@ -144,6 +146,41 @@ export declare function githubHttpsUrl(remote: string): string | undefined;
  * `Refs`-only pull request for this change.
  */
 export declare function openProposal(input: OpenProposalInput): Promise<OpenedProposal>;
+/** One comment from an issue discussion, read across every GitHub page. */
+export interface IssueDiscussionComment {
+    readonly id: number | string;
+    readonly author: string;
+    readonly body: string;
+    readonly createdAt?: string;
+}
+/**
+ * Read the complete issue discussion, including exploration reports on later
+ * pages. An unreadable page fails closed instead of preparing a plan from
+ * partial context.
+ */
+export declare function readIssueDiscussion(input: {
+    readonly root: string;
+    readonly gh: CommandRunner;
+    readonly token: string;
+    readonly issue: number;
+    readonly signal?: AbortSignal;
+}): Promise<readonly IssueDiscussionComment[]>;
+/**
+ * Repair a proposal pull request's missing issue backlink before the issue's
+ * transition records completion. The edited body is read back and must carry
+ * one exact standalone `Refs #<n>` line per covered issue.
+ */
+export declare function repairProposalBacklink(input: {
+    readonly root: string;
+    readonly gh: CommandRunner;
+    readonly token: string;
+    readonly number: number;
+    readonly issues: readonly number[];
+    readonly signal?: AbortSignal;
+}): Promise<{
+    readonly action: 'repaired' | 'unchanged';
+    readonly body: string;
+}>;
 export interface ProposalToolDeps {
     readonly resolveRoot: (exec: ToolRunContext) => string;
     readonly gh: CommandRunner;

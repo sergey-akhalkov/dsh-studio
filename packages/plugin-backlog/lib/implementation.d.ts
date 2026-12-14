@@ -140,7 +140,7 @@ export interface ImplementationCandidate {
     readonly packages: readonly string[];
     readonly lanes: readonly string[];
 }
-export type ImplementationSkipReason = 'incomplete plan' | 'no unchecked tasks' | 'strict validation' | 'receipt' | 'open implementation pull request' | 'live claim';
+export type ImplementationSkipReason = 'incomplete plan' | 'no unchecked tasks' | 'strict validation' | 'receipt' | 'open implementation pull request' | 'live claim' | 'label-driven wait';
 export interface ImplementationSkipped {
     readonly change: string;
     readonly reason: ImplementationSkipReason;
@@ -186,9 +186,38 @@ export interface BatchPlan {
  * with unchecked work. The rest of the candidates wait for a later tick.
  */
 export declare function composeBatches(candidates: readonly ImplementationCandidate[], options: {
-    readonly changeCap: number;
+    readonly changeCap?: number;
     readonly laneCap?: number;
 }): BatchPlan;
+export interface DirectImplementationInput {
+    readonly root: string;
+    readonly config: BacklogConfig;
+    readonly git: CommandRunner;
+    readonly gh: CommandRunner;
+    readonly token: string;
+    readonly runId: string;
+    readonly change: string;
+    readonly issues: readonly number[];
+    readonly now?: () => number;
+    readonly clock?: Clock;
+    readonly signal?: AbortSignal;
+}
+/**
+ * Record an authenticated owner `openspec-apply` request for an issue without
+ * an adopted proposal. The authorization is bound to the event, issues, change,
+ * and fetched target revision; it requires no prior receipt and grants no
+ * archive or merge authority.
+ */
+export declare function startDirectImplementation(input: DirectImplementationInput): Promise<{
+    readonly ok: boolean;
+    readonly reason?: string;
+    readonly sha?: string;
+    readonly change?: string;
+    readonly issues?: readonly number[];
+    readonly events?: Readonly<Record<string, string>>;
+}>;
+/** The successive groups of at most `cap` lanes one wide change dispatches. */
+export declare function laneGroups(lanes: readonly string[], cap?: number): string[][];
 /** The lane worktree branch of one change lane. */
 export declare function laneBranch(change: string, lane: number): string;
 /** The implementation branch of one change. */
@@ -379,6 +408,10 @@ export declare function unarchiveChange(input: ArchiveIo): Promise<{
     readonly reason?: string;
     readonly head?: string;
 }>;
+/** The durable issue closeout plan required before an archive is published. */
+export declare function closeoutPlanFile(root: string, change: string): string;
+/** Record the closeout plan naming every issue an archived change resolves. */
+export declare function writeCloseoutPlan(root: string, change: string, issues: readonly number[]): Promise<void>;
 export type ReleaseBump = 'patch' | 'minor';
 export interface ReleasePlan {
     readonly action: 'none' | 'open' | 'update' | 'stop';

@@ -32,6 +32,7 @@ export type PreflightResult = {
     readonly repository: string;
     readonly ownerLogin: string;
     readonly appLogin: string;
+    readonly appAccountId?: number | string;
 } | {
     readonly ok: false;
     readonly remedy: string;

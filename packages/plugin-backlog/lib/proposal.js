@@ -287,8 +287,68 @@ export async function selectProposalCandidates(input) {
     if (runId === '') {
         fail('a run id is required for select; pass the run that holds the checkout lock');
     }
-    const cap = Math.max(1, job.cap);
     const approval = input.config.labels.approval.trim().toLowerCase();
+    const identity = await readIdentity(input.root);
+    const ownerLogin = identity?.ownerLogin.trim() ?? '';
+    const requestLabels = {
+        explore: input.config.labels.explore,
+        propose: input.config.labels.propose,
+        apply: input.config.labels.apply,
+    };
+    const requestKind = (label) => {
+        for (const [kind, name] of Object.entries(requestLabels)) {
+            if (name === label)
+                return kind;
+        }
+        return undefined;
+    };
+    const rank = { explore: 1, propose: 2, apply: 3 };
+    const readRequests = async (issue) => {
+        const present = issue.labels
+            .map((label) => requestKind(label.trim()))
+            .filter((kind) => kind !== undefined);
+        if (present.length === 0)
+            return { present: [], authorized: [] };
+        const timeline = await gh(input, [
+            'api',
+            '--paginate',
+            '--slurp',
+            `repos/{owner}/{repo}/issues/${String(issue.number)}/timeline`,
+        ]);
+        if (timeline.exitCode !== 0) {
+            fail(`the owner label events of issue #${String(issue.number)} could not be read: ${firstLine(timeline.stderr)}`);
+        }
+        const events = timelineEvents(parseJson(timeline.stdout, 'gh api timeline'));
+        const active = new Map();
+        for (const event of events) {
+            if (!isRecord(event) || (event.event !== 'labeled' && event.event !== 'unlabeled'))
+                continue;
+            const label = isRecord(event.label) && typeof event.label.name === 'string' ? event.label.name : '';
+            const kind = requestKind(label);
+            if (kind === undefined)
+                continue;
+            const actor = isRecord(event.actor) && typeof event.actor.login === 'string' ? event.actor.login : '';
+            if (ownerLogin === '' || actor !== ownerLogin)
+                continue;
+            if (event.event === 'labeled') {
+                const id = typeof event.id === 'number' || typeof event.id === 'string'
+                    ? String(event.id)
+                    : `${kind}:${typeof event.created_at === 'string' ? event.created_at : ''}`;
+                active.set(kind, id);
+            }
+            else {
+                active.delete(kind);
+            }
+        }
+        const authorized = [...active.keys()].filter((kind) => present.includes(kind));
+        authorized.sort((left, right) => rank[right] - rank[left]);
+        const highest = authorized[0];
+        return {
+            present,
+            authorized,
+            ...(highest === undefined ? {} : { eventId: active.get(highest) }),
+        };
+    };
     const run = {
         root: input.root,
         runId,
@@ -309,12 +369,31 @@ export async function selectProposalCandidates(input) {
     ]);
     const usage = await readProposalRun(input.root, runId);
     const used = new Set(usage?.used ?? []);
-    const remaining = Math.max(0, cap - (usage?.published ?? 0));
     const candidates = [];
     const skipped = [];
     for (const issue of issues) {
         const approved = issue.labels.some((label) => label.trim().toLowerCase() === approval);
-        if (!approved) {
+        const requests = await readRequests(issue);
+        const explicit = requests.authorized[0];
+        if (explicit === undefined && requests.present.length > 0 && !approved) {
+            skipped.push({
+                issue: issue.number,
+                title: issue.title,
+                reason: 'owner authorization',
+                detail: 'no authenticated owner label event requests a stage for this issue',
+            });
+            continue;
+        }
+        if (explicit !== undefined && explicit !== 'propose') {
+            skipped.push({
+                issue: issue.number,
+                title: issue.title,
+                reason: 'explicit request',
+                detail: explicit,
+            });
+            continue;
+        }
+        if (!approved && explicit === undefined) {
             skipped.push({ issue: issue.number, title: issue.title, reason: 'approval' });
             continue;
         }
@@ -359,23 +438,37 @@ export async function selectProposalCandidates(input) {
             skipped.push({
                 issue: issue.number,
                 title: issue.title,
-                reason: 'cap',
+                reason: 'already proposed',
                 detail: `run "${runId}" already proposed it`,
             });
             continue;
         }
-        if (candidates.length >= remaining) {
-            skipped.push({ issue: issue.number, title: issue.title, reason: 'cap' });
-            continue;
-        }
-        candidates.push({ issue: issue.number, title: issue.title });
+        candidates.push({
+            issue: issue.number,
+            title: issue.title,
+            ...(explicit === undefined
+                ? {}
+                : {
+                    request: explicit,
+                    ...(requests.eventId === undefined ? {} : { requestEventId: requests.eventId }),
+                }),
+        });
     }
     // The selected issue set is the only set this run may later pass to `open`,
     // and every selected issue must still carry the approval label to be saved.
-    await requireRunAuthority(run, candidates.map((candidate) => candidate.issue));
+    await requireRunAuthority(run, candidates.map((candidate) => candidate.issue), new Set(candidates
+        .filter((candidate) => candidate.request === 'propose')
+        .map((candidate) => candidate.issue)));
     await writeSelection(input.root, {
         runId,
         candidates: candidates.map((candidate) => candidate.issue),
+        ...(candidates.some((candidate) => candidate.request !== undefined)
+            ? {
+                requests: Object.fromEntries(candidates.flatMap((candidate) => candidate.request === undefined
+                    ? []
+                    : [[String(candidate.issue), candidate.request]])),
+            }
+            : {}),
     });
     return { targetBranch: TARGET_BRANCH, candidates, skipped };
 }
@@ -573,7 +666,7 @@ async function requireProposalLock(root, runId, now) {
     }
 }
 /** Stop unless every issue is open and still carries the approval label. */
-async function requireCurrentApproval(input, issues) {
+async function requireCurrentApproval(input, issues, explicitRequests = new Set()) {
     const approval = input.approval.trim().toLowerCase();
     for (const issue of new Set(issues)) {
         const viewed = await gh(input, ['issue', 'view', String(issue), '--json', 'state,labels']);
@@ -584,8 +677,8 @@ async function requireCurrentApproval(input, issues) {
         if (!isRecord(parsed))
             fail('gh issue view returned an unreadable issue');
         const approved = labelsOf(parsed.labels).some((label) => label.trim().toLowerCase() === approval);
-        if (parsed.state !== 'OPEN' || !approved) {
-            fail(`issue #${String(issue)} no longer carries the "${input.approval.trim()}" approval label on an open issue; a proposal may only resolve currently approved issues`);
+        if (parsed.state !== 'OPEN' || (!approved && !explicitRequests.has(issue))) {
+            fail(`issue #${String(issue)} no longer carries the "${input.approval.trim()}" approval label or an authenticated explicit request on an open issue; a proposal may only resolve currently approved or explicitly requested issues`);
         }
     }
 }
@@ -616,10 +709,16 @@ async function requireUnownedIssues(run, issues) {
  * before its write, so the lock, the approval, or an owner this run read past
  * cannot drift into a selection, a branch, a push, or a pull request.
  */
-async function requireRunAuthority(run, issues = []) {
+async function requireRunAuthority(run, issues = [], extraExplicit = new Set()) {
     await requireAutomationCheckout(run.root);
     await requireProposalLock(run.root, run.runId, run.now());
-    await requireCurrentApproval(run, issues);
+    const selection = issues.length === 0 ? undefined : await readSelection(run.root);
+    const explicitRequests = new Set(Object.entries(selection?.runId === run.runId ? (selection.requests ?? {}) : {})
+        .filter(([, request]) => request === 'propose')
+        .map(([issue]) => Number(issue)));
+    for (const issue of extraExplicit)
+        explicitRequests.add(issue);
+    await requireCurrentApproval(run, issues, explicitRequests);
     if (issues.length > 0)
         await requireUnownedIssues(run, issues);
     // The approval and ownership checks are GitHub reads; the lock can expire
@@ -698,12 +797,18 @@ async function confirmProposalPullRequest(input) {
     if (!labels.includes(input.label)) {
         fail(`the created pull request read back without the "${input.label}" label`);
     }
+    if (input.stageLabel !== undefined && !labels.includes(input.stageLabel)) {
+        fail(`the created pull request read back without the "${input.stageLabel}" label`);
+    }
     const readBody = typeof viewed.body === 'string' ? viewed.body : '';
     if (CLOSING_KEYWORD.test(readBody)) {
         fail('the created pull request read back with a GitHub issue-closing keyword');
     }
     for (const issue of input.issues) {
-        if (!readBody.includes(`Refs #${String(issue)}`)) {
+        const exactRef = readBody
+            .split(/\r?\n/u)
+            .some((line) => line.trim() === `Refs #${String(issue)}`);
+        if (!exactRef) {
             fail(`the created pull request read back without "Refs #${String(issue)}"`);
         }
     }
@@ -762,6 +867,7 @@ async function resolvePendingPublication(input, run, pending) {
         branch: pending.branch,
         issues: pending.issues,
         label: input.config.labels.automation,
+        stageLabel: input.config.labels.changeProposal,
         appLogin: await appLoginOf(input),
     });
     await writeProposalRun(input.root, {
@@ -820,20 +926,12 @@ export async function openProposal(input) {
         usage = await readProposalRun(input.root, runId);
     }
     await requireSelection(input.root, runId, issues);
-    // The cap and the used issues are per run: a second proposal of the same run
-    // may neither reuse an issue nor exceed the registry cap, whichever branch it
-    // would open from.
-    const job = jobById(input.config, 'proposal');
-    if (job === undefined)
-        fail('the registry has no "proposal" job');
+    // A second proposal of the same run may not reuse an issue, whichever branch
+    // it would open from; legacy change caps no longer restrict the run.
     if (usage !== undefined) {
         const reused = issues.filter((issue) => usage.used.includes(issue));
         if (reused.length > 0) {
             fail(`run "${runId}" already opened a proposal pull request for issue #${String(reused[0])}; one run proposes an issue once`);
-        }
-        const cap = Math.max(1, job.cap);
-        if (usage.published >= cap) {
-            fail(`run "${runId}" already opened ${String(usage.published)} proposal pull requests; the rest of its cap of ${String(cap)} is spent, so this run opens no second proposal`);
         }
     }
     const title = input.title.trim();
@@ -984,6 +1082,8 @@ export async function openProposal(input) {
         pullRequestBody,
         '--label',
         input.config.labels.automation,
+        '--label',
+        input.config.labels.changeProposal,
     ], {
         cwd: input.root,
         env: appTokenEnv(input.token),
@@ -1012,6 +1112,7 @@ export async function openProposal(input) {
         branch,
         issues,
         label: input.config.labels.automation,
+        stageLabel: input.config.labels.changeProposal,
         appLogin,
     });
     // The confirmed pull request is the only one this run will ever open for these
@@ -1022,6 +1123,96 @@ export async function openProposal(input) {
         published: counted.published,
     });
     return confirmed;
+}
+/**
+ * Read the complete issue discussion, including exploration reports on later
+ * pages. An unreadable page fails closed instead of preparing a plan from
+ * partial context.
+ */
+export async function readIssueDiscussion(input) {
+    const listed = await input.gh.run('gh', ['api', '--paginate', '--slurp', `repos/{owner}/{repo}/issues/${String(input.issue)}/comments`], {
+        cwd: input.root,
+        env: appTokenEnv(input.token),
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+    });
+    if (listed.exitCode !== 0) {
+        fail(`the discussion of issue #${String(input.issue)} could not be read: ${firstLine(listed.stderr)}`);
+    }
+    const parsed = parseJson(listed.stdout, 'gh api issue comments');
+    if (!Array.isArray(parsed))
+        fail('gh api issue comments returned a non-array');
+    const comments = [];
+    for (const page of parsed) {
+        const entries = Array.isArray(page) ? page : [page];
+        for (const entry of entries) {
+            if (!isRecord(entry))
+                continue;
+            const body = typeof entry.body === 'string' ? entry.body : '';
+            const author = isRecord(entry.user)
+                ? typeof entry.user.login === 'string'
+                    ? entry.user.login
+                    : ''
+                : isRecord(entry.author) && typeof entry.author.login === 'string'
+                    ? entry.author.login
+                    : '';
+            const id = typeof entry.id === 'number' || typeof entry.id === 'string'
+                ? entry.id
+                : comments.length + 1;
+            comments.push({
+                id,
+                author,
+                body,
+                ...(typeof entry.created_at === 'string' ? { createdAt: entry.created_at } : {}),
+            });
+        }
+    }
+    return comments;
+}
+/**
+ * Repair a proposal pull request's missing issue backlink before the issue's
+ * transition records completion. The edited body is read back and must carry
+ * one exact standalone `Refs #<n>` line per covered issue.
+ */
+export async function repairProposalBacklink(input) {
+    const options = {
+        cwd: input.root,
+        env: appTokenEnv(input.token),
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+    };
+    const view = await input.gh.run('gh', ['pr', 'view', String(input.number), '--json', 'number,body'], options);
+    if (view.exitCode !== 0) {
+        fail(`the pull request #${String(input.number)} body could not be read: ${firstLine(view.stderr)}`);
+    }
+    const viewed = parseJson(view.stdout, 'gh pr view');
+    if (!isRecord(viewed) || viewed.number !== input.number) {
+        fail('the pull request backlink read-back reported another pull request');
+    }
+    const body = typeof viewed.body === 'string' ? viewed.body : '';
+    const lines = body.split(/\r?\n/u).map((line) => line.trim());
+    const missing = input.issues.filter((issue) => !lines.includes(`Refs #${String(issue)}`));
+    if (missing.length === 0)
+        return { action: 'unchanged', body };
+    if (CLOSING_KEYWORD.test(body)) {
+        fail('the pull-request body contains a GitHub issue-closing keyword; the backlink is not repaired');
+    }
+    const repaired = `${body.trimEnd()}\n\n${missing.map((issue) => `Refs #${String(issue)}`).join('\n')}\n`;
+    const edited = await input.gh.run('gh', ['pr', 'edit', String(input.number), '--body', repaired], options);
+    if (edited.exitCode !== 0) {
+        fail(`the pull request backlink could not be repaired: ${firstLine(edited.stderr)}`);
+    }
+    const verified = await input.gh.run('gh', ['pr', 'view', String(input.number), '--json', 'number,body'], options);
+    if (verified.exitCode !== 0) {
+        fail(`the repaired pull request body could not be read back: ${firstLine(verified.stderr)}`);
+    }
+    const after = parseJson(verified.stdout, 'gh pr view');
+    const afterBody = isRecord(after) && typeof after.body === 'string' ? after.body : '';
+    const afterLines = afterBody.split(/\r?\n/u).map((line) => line.trim());
+    for (const issue of input.issues) {
+        if (!afterLines.includes(`Refs #${String(issue)}`)) {
+            fail(`the repaired pull request read back without "Refs #${String(issue)}"`);
+        }
+    }
+    return { action: 'repaired', body: afterBody };
 }
 const OUTPUT = {
     schema: { type: 'object', additionalProperties: true },

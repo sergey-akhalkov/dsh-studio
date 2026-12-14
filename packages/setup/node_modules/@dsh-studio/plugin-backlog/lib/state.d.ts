@@ -239,6 +239,10 @@ export interface MonitorRecord {
     readonly failures?: number;
     /** The newest owner remark already handled; an older remark never re-triggers. */
     readonly remarksProcessedAt?: string;
+    /** Processed owner remark revisions by GitHub event identity. */
+    readonly processedRemarks?: Readonly<Record<string, string>>;
+    /** The check attempt identity of the last counted failed attempt. */
+    readonly failureKey?: string;
     /** The archive commit state of an implementation pull request. */
     readonly archive?: ArchiveRecord;
 }
@@ -246,6 +250,7 @@ export declare function readMonitorRecord(root: string, pullRequest: number): Pr
 export declare function writeMonitorRecord(root: string, pullRequest: number, record: MonitorRecord): Promise<void>;
 export interface IdentityRecord {
     readonly appLogin: string;
+    readonly appAccountId?: number | string;
     readonly ownerLogin: string;
     readonly monitorLogin: string;
 }
@@ -257,6 +262,8 @@ export interface IdentityRecord {
 export interface SelectionRecord {
     readonly runId: string;
     readonly candidates: readonly number[];
+    /** Explicit owner-request stage per issue, recorded with the selection. */
+    readonly requests?: Readonly<Record<string, string>>;
 }
 /** The one selection record; the checkout lock serializes proposal runs. */
 export declare function selectionFile(root: string): string;
@@ -617,3 +624,89 @@ export type ReviewEvidenceConsumption = {
  * earlier PASS can never complete a new assignment.
  */
 export declare function consumeReviewEvidence(root: string, input: ReviewEvidenceInput): Promise<ReviewEvidenceConsumption>;
+/** One queued or completed delivery to an issue's persistent session. */
+export interface IssueDeliveryRecord {
+    readonly id: string;
+    readonly stage: string;
+    readonly event: string;
+    readonly attempt: string;
+    readonly status: 'queued' | 'delivered' | 'confirmed' | 'failed' | 'suspended';
+    readonly prompt: string;
+    readonly createdAt: string;
+    readonly updatedAt: string;
+    readonly sessionId?: string;
+}
+/** One stage fact retained for the issue's history and the owner board. */
+export interface IssueStageRecord {
+    readonly stage: string;
+    readonly event: string;
+    readonly status: string;
+    readonly at: string;
+    readonly change?: string;
+    readonly pullRequest?: number;
+    readonly report?: string;
+}
+/**
+ * The unique repository/issue/task/session binding. The local record is
+ * authoritative; a public issue marker is only a routing hint verified against
+ * this record before any delivery.
+ */
+export interface IssueBinding {
+    readonly version: 1;
+    readonly repository: string;
+    readonly issue: number;
+    readonly checkout: string;
+    readonly taskId?: string;
+    readonly sessionId?: string;
+    readonly coordinator?: string;
+    readonly change?: string;
+    readonly stage?: string;
+    readonly participation?: string;
+    readonly status: 'reserved' | 'active' | 'completed' | 'suspended';
+    readonly blockedReason?: string;
+    readonly marker?: string;
+    readonly stageHistory: readonly IssueStageRecord[];
+    readonly deliveries: readonly IssueDeliveryRecord[];
+    readonly pendingWrites: readonly {
+        readonly intentId: string;
+        readonly destination: string;
+        readonly revision: string;
+        readonly marker: string;
+    }[];
+    readonly replies: readonly {
+        readonly threadId: string;
+        readonly appReplyId: string;
+    }[];
+    readonly createdAt: string;
+    readonly updatedAt: string;
+}
+export declare function issueBindingFile(root: string, issue: number): string;
+export declare function readIssueBinding(root: string, issue: number): Promise<IssueBinding | undefined>;
+export declare function listIssueBindings(root: string): Promise<IssueBinding[]>;
+export declare function writeIssueBinding(root: string, binding: IssueBinding): Promise<void>;
+/**
+ * Mutate one binding under its own state lock. A missing or unreadable record
+ * fails closed instead of installing a fresh conversation.
+ */
+export declare function updateIssueBinding(root: string, issue: number, update: (binding: IssueBinding) => IssueBinding | Promise<IssueBinding>): Promise<IssueBinding>;
+export interface IssueReservationInput {
+    readonly root: string;
+    readonly repository: string;
+    readonly issue: number;
+    readonly checkout: string;
+    readonly now?: () => number;
+}
+/**
+ * Reserve one issue before creating a task. The reservation is unique in both
+ * directions: one issue has one conversation, and a session belongs to one issue.
+ */
+export declare function reserveIssueBinding(input: IssueReservationInput): Promise<{
+    readonly binding: IssueBinding;
+    readonly created: boolean;
+}>;
+/** Bind the dedicated task and then the first established session to one issue. */
+export declare function bindIssueTask(root: string, issue: number, taskId: string): Promise<IssueBinding>;
+export declare function recordIssueSession(root: string, issue: number, sessionId: string, now?: () => number): Promise<IssueBinding>;
+export declare function suspendIssueBinding(root: string, issue: number, reason: string): Promise<IssueBinding>;
+/** Mark an issue completed while retaining its task/session binding for reopening. */
+export declare function completeIssueBinding(root: string, issue: number): Promise<IssueBinding>;

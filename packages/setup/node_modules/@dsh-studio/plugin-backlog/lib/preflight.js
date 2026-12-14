@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { commandInvocation } from './command.js';
-import { appLoginOf, appTokenEnv, mintInstallationToken, readPrivateKey, } from './github.js';
+import { appAccountOf, appTokenEnv, mintInstallationToken, readPrivateKey, } from './github.js';
 function failure(remedy) {
     return { ok: false, remedy };
 }
@@ -62,14 +62,17 @@ export async function runPreflight(input) {
         return failure(messageOf(error));
     }
     let appLogin;
+    let appAccountId;
     try {
-        appLogin = await appLoginOf({
+        const account = await appAccountOf({
             appId: input.config.app.appId,
             privateKey,
             api: input.api,
             ...(input.now === undefined ? {} : { now: input.now }),
             ...(signal === undefined ? {} : { signal }),
         });
+        appLogin = account.login;
+        appAccountId = account.id;
     }
     catch (error) {
         return failure(messageOf(error));
@@ -144,6 +147,15 @@ export async function runPreflight(input) {
         input.config.labels.automation,
         input.config.labels.exploratory,
         input.config.labels.refactoring,
+        input.config.labels.explore,
+        input.config.labels.exploreDone,
+        input.config.labels.propose,
+        input.config.labels.proposeDone,
+        input.config.labels.changeProposal,
+        input.config.labels.applyReady,
+        input.config.labels.apply,
+        input.config.labels.changeApplying,
+        input.config.labels.applyDone,
     ]) {
         if (!labelNames.includes(label)) {
             return failure(`Create the missing label "${label}" with \`gh label create "${label}"\``);
@@ -218,7 +230,13 @@ export async function runPreflight(input) {
             return failure(`Enable the dsh-studio-backlog row with the observability evidence service and the installed openspec-explore skill, then start a fresh session for the enabled performance-tuning job (missing: ${missing.join(', ')})`);
         }
     }
-    return { ok: true, repository, ownerLogin, appLogin };
+    return {
+        ok: true,
+        repository,
+        ownerLogin,
+        appLogin,
+        ...(appAccountId === undefined ? {} : { appAccountId }),
+    };
 }
 function isRecord(value) {
     return typeof value === 'object' && value !== null && !Array.isArray(value);

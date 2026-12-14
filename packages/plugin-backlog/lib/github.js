@@ -92,6 +92,10 @@ export async function mintInstallationToken(input) {
 }
 /** The app bot login (`<slug>[bot]`) from the authenticated app record. */
 export async function appLoginOf(input) {
+    return (await appAccountOf(input)).login;
+}
+/** Resolve the installed app's login and stable account id from the authenticated app record. */
+export async function appAccountOf(input) {
     const jwt = appJwt(input.appId, input.privateKey, input.now ?? Date.now());
     const response = await input.api.request({
         method: 'GET',
@@ -102,7 +106,12 @@ export async function appLoginOf(input) {
     if (response.status !== 200 || typeof response.data.slug !== 'string') {
         throw new Error(`backlog: the GitHub App identity was refused (HTTP ${String(response.status)}); check the app id and private key secret`);
     }
-    return `${response.data.slug}[bot]`;
+    const id = response.data.id;
+    const numericId = typeof id === 'number' || (typeof id === 'string' && id.trim() !== '') ? id : undefined;
+    return {
+        login: `${response.data.slug}[bot]`,
+        ...(numericId === undefined ? {} : { id: numericId }),
+    };
 }
 /**
  * Whether a GitHub-reported login is the configured app. The API identifies the
@@ -119,6 +128,52 @@ export function isAppLogin(login, appLogin, isBot) {
     if (login === app || login === `app/${slug}`)
         return true;
     return isBot === true && (login === slug || login === `app/${slug}`);
+}
+/**
+ * Whether a GitHub account is the configured app. A stable account id, when
+ * both sides report one, decides first; otherwise the two supported bot login
+ * forms are recognized and a bare slug needs independent bot evidence.
+ */
+export function isAppAccount(account, app, evidence = {}) {
+    if (account === undefined)
+        return false;
+    const expectedLogin = typeof app === 'string' ? app : app.login;
+    const expectedId = typeof app === 'string' ? undefined : app.id;
+    if (account.id !== undefined &&
+        account.id !== null &&
+        expectedId !== undefined &&
+        String(account.id) !== String(expectedId)) {
+        return false;
+    }
+    if (typeof account.login !== 'string')
+        return false;
+    const bot = evidence.isBot === true || account.is_bot === true || account.type === 'Bot';
+    if (account.id !== undefined &&
+        expectedId !== undefined &&
+        String(account.id) === String(expectedId)) {
+        return true;
+    }
+    return isAppLogin(account.login, expectedLogin, bot);
+}
+/**
+ * Mint installation tokens lazily and renew them when the previous token is
+ * expired or near expiry. There is no fallback identity: a failed mint throws.
+ */
+export function installationTokenProvider(input) {
+    const now = input.now ?? Date.now;
+    const margin = input.renewBeforeMs ?? 5 * 60 * 1000;
+    let current;
+    return {
+        async token() {
+            if (current !== undefined && now() < current.renewAt)
+                return current.value;
+            const minted = await input.mint();
+            const expires = Date.parse(minted.expiresAt);
+            const renewAt = Number.isNaN(expires) ? now() : expires - margin;
+            current = { value: minted.token, renewAt };
+            return minted.token;
+        },
+    };
 }
 /**
  * `gh` environment for an app-authored write. Both token variables are set so

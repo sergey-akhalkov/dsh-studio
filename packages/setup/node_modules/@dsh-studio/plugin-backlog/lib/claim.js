@@ -194,12 +194,40 @@ export async function releaseClaim(input) {
     if (record.expiresAt > now && record.runId !== input.runId) {
         return { released: false, reason: 'not-owner' };
     }
+    if (input.confirmHandoff !== undefined && !(await input.confirmHandoff())) {
+        return { released: false, reason: 'unconfirmed' };
+    }
     const status = await deleteRef(input, input.change);
     if (status !== 204 && status !== 404) {
         throw new Error(`backlog: the claim ref "${claimRef(input.change)}" could not be deleted (HTTP ${String(status)})`);
     }
     await clearClaimRecord(input.root, input.change, record.runId, record.attempt);
     return { released: true };
+}
+/**
+ * Renew one live, confirmed claim owned by the run. An expired or unresolved
+ * claim is never revived; the owner must reconcile it instead.
+ */
+export async function renewClaim(input) {
+    const now = input.now ?? Date.now();
+    const record = await readClaimRecord(input.root, input.change);
+    if (record === undefined)
+        return { renewed: false, reason: 'absent' };
+    if (record.runId !== input.runId ||
+        (input.attempt !== undefined && record.attempt !== input.attempt)) {
+        return { renewed: false, reason: 'not-owner', claim: record };
+    }
+    if (record.expiresAt <= now)
+        return { renewed: false, reason: 'expired', claim: record };
+    if (record.refSha === undefined)
+        return { renewed: false, reason: 'unresolved', claim: record };
+    const claim = {
+        ...record,
+        acquiredAt: record.acquiredAt,
+        expiresAt: Math.max(record.expiresAt, now + input.ttlMs),
+    };
+    await writeClaimRecord(input.root, claim);
+    return { renewed: true, claim };
 }
 /**
  * Whether the run still owns an active or unresolved claim in this checkout.

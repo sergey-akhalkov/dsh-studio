@@ -1,12 +1,12 @@
 import { randomUUID } from 'node:crypto';
-import { readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { access, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import { samePath } from './checkout.js';
 import { commandInvocation } from './command.js';
 import { readBacklogConfig } from './config.js';
 import { appTokenEnv, isAppLogin } from './github.js';
 import { CLOSING_KEYWORD, githubHttpsUrl } from './proposal.js';
-import { appendJournalEntry, consumeReviewEvidence, listClaimRecords, readApproval, readClaimRecord, readIdentity, readJournal, readMonitorRecord, readPresentation, readTaskBinding, reconcileExpiration, stateDirectory, verifyCheckoutLock, writeJsonFile, writeMonitorRecord, } from './state.js';
+import { appendJournalEntry, consumeReviewEvidence, listClaimRecords, listIssueBindings, readApproval, readClaimRecord, readIdentity, readJournal, readMonitorRecord, readPresentation, readTaskBinding, reconcileExpiration, stateDirectory, verifyCheckoutLock, writeJsonFile, writeMonitorRecord, } from './state.js';
 /**
  * The implementation job and the archive path it shares with the monitor. The
  * selection reads the fetched remote target branch's exact tree, composes the
@@ -347,6 +347,7 @@ export async function selectEligibleChanges(input) {
         openImplementationPullRequests(input),
         listClaimRecords(input.root),
     ]);
+    const issueBindings = await listIssueBindings(input.root);
     const claims = liveClaim(claimRecords, now);
     const candidates = [];
     const skipped = [];
@@ -374,6 +375,20 @@ export async function selectEligibleChanges(input) {
                 change,
                 reason: 'live claim',
                 detail: `${claim.runId} until ${new Date(claim.expiresAt).toISOString()}`,
+            });
+            continue;
+        }
+        const coveredIssues = issuesOf(tree.files.get('proposal.md') ?? '');
+        const deferred = coveredIssues
+            .map((issue) => issueBindings.find((binding) => binding.issue === issue))
+            .find((binding) => binding !== undefined &&
+            binding.participation === 'label-driven' &&
+            binding.stageHistory.every((entry) => entry.stage !== 'apply' || entry.status === 'failed' || entry.status === 'waiting'));
+        if (deferred !== undefined) {
+            skipped.push({
+                change,
+                reason: 'label-driven wait',
+                detail: `issue #${String(deferred.issue)} awaits the owner's explicit openspec-apply request`,
             });
             continue;
         }
@@ -437,21 +452,20 @@ function overlaps(left, right) {
  * with unchecked work. The rest of the candidates wait for a later tick.
  */
 export function composeBatches(candidates, options) {
-    const changeCap = Math.max(1, Math.floor(options.changeCap));
     const laneCap = Math.max(1, Math.floor(options.laneCap ?? LANE_CAP));
     const groups = [];
     const deferred = [];
     for (const candidate of candidates) {
         const lanes = Math.max(1, candidate.lanes.length);
-        // The section limit is checked before a group is created: a plan that alone
-        // exceeds it is deferred instead of starting an over-limit batch.
         if (lanes > laneCap) {
-            deferred.push(candidate);
+            // A change wider than the lane bound starts as its own group; the skill
+            // dispatches its lanes in successive groups of at most laneCap.
+            groups.push([candidate]);
             continue;
         }
         let placed = false;
         for (const group of groups) {
-            if (group.length >= changeCap)
+            if (group.length === 1 && Math.max(1, group[0]?.lanes.length ?? 0) > laneCap)
                 continue;
             const used = group.reduce((total, entry) => total + Math.max(1, entry.lanes.length), 0);
             if (used + lanes > laneCap)
@@ -470,6 +484,140 @@ export function composeBatches(candidates, options) {
         batch: first,
         waiting: [...groups.slice(1).flat(), ...deferred],
     };
+}
+/**
+ * Record an authenticated owner `openspec-apply` request for an issue without
+ * an adopted proposal. The authorization is bound to the event, issues, change,
+ * and fetched target revision; it requires no prior receipt and grants no
+ * archive or merge authority.
+ */
+export async function startDirectImplementation(input) {
+    if (!CHANGE_NAME.test(input.change)) {
+        return { ok: false, reason: `"${input.change}" is not a change name` };
+    }
+    if (input.issues.length === 0 ||
+        input.issues.some((issue) => !Number.isSafeInteger(issue) || issue <= 0)) {
+        return { ok: false, reason: 'direct entry needs positive covered issue numbers' };
+    }
+    const runId = input.runId.trim();
+    if (runId === '')
+        return { ok: false, reason: 'direct entry needs the runId that holds the checkout lock' };
+    const options = {
+        cwd: input.root,
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+    };
+    const refused = await checkoutRefusal({
+        root: input.root,
+        runId,
+        git: input.git,
+        job: PUBLICATION_JOB,
+        action: 'direct implementation entry',
+        ...(input.clock === undefined ? {} : { clock: input.clock }),
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+    });
+    if (refused !== undefined)
+        return { ok: false, reason: refused };
+    await requireTaskBinding(input.root);
+    const identity = await readIdentity(input.root);
+    const owner = identity?.ownerLogin.trim() ?? '';
+    if (owner === '') {
+        return { ok: false, reason: 'the repository owner identity is not recorded in this checkout' };
+    }
+    const { sha, changes } = await readTargetTree({
+        root: input.root,
+        git: input.git,
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+    });
+    if (changes.has(input.change)) {
+        return {
+            ok: false,
+            reason: `the change "${input.change}" already exists on ${TARGET_BRANCH}; a merged plan uses the receipt path, not direct entry`,
+        };
+    }
+    const events = {};
+    for (const issue of [...new Set(input.issues)]) {
+        const listed = await input.gh.run('gh', ['api', '--paginate', '--slurp', `repos/{owner}/{repo}/issues/${String(issue)}/timeline`], { ...options, env: appTokenEnv(input.token) });
+        if (listed.exitCode !== 0) {
+            return {
+                ok: false,
+                reason: `the owner label events of issue #${String(issue)} could not be read: ${firstLine(listed.stderr)}`,
+            };
+        }
+        const parsed = parseJson(listed.stdout, 'gh api timeline');
+        const timeline = Array.isArray(parsed)
+            ? parsed.flatMap((page) => (Array.isArray(page) ? page : [page]))
+            : [];
+        let activeEvent;
+        for (const event of timeline) {
+            if (!isRecord(event) || (event.event !== 'labeled' && event.event !== 'unlabeled'))
+                continue;
+            const label = isRecord(event.label) && typeof event.label.name === 'string' ? event.label.name : '';
+            if (label !== input.config.labels.apply)
+                continue;
+            const actor = isRecord(event.actor) && typeof event.actor.login === 'string' ? event.actor.login : '';
+            if (actor !== owner)
+                continue;
+            if (event.event === 'labeled') {
+                activeEvent =
+                    typeof event.id === 'number' || typeof event.id === 'string'
+                        ? String(event.id)
+                        : `apply:${typeof event.created_at === 'string' ? event.created_at : ''}`;
+            }
+            else {
+                activeEvent = undefined;
+            }
+        }
+        if (activeEvent === undefined) {
+            return {
+                ok: false,
+                reason: `issue #${String(issue)} has no authenticated owner ${input.config.labels.apply} label event; no direct implementation started`,
+            };
+        }
+        events[String(issue)] = activeEvent;
+    }
+    await appendJournalEntry(input.root, {
+        kind: 'reservation',
+        key: `direct/${input.change}/${sha}/${[...new Set(input.issues)].sort((a, b) => a - b).join(',')}`,
+        phase: 'confirmed',
+        runId,
+        change: input.change,
+        data: {
+            kind: 'direct-entry',
+            sha,
+            change: input.change,
+            issues: [...new Set(input.issues)],
+            events,
+            authorizedBy: owner,
+            targetBranch: TARGET_BRANCH,
+            authorizedAt: new Date((input.now ?? Date.now)()).toISOString(),
+        },
+    });
+    return {
+        ok: true,
+        sha,
+        change: input.change,
+        issues: [...new Set(input.issues)],
+        events,
+    };
+}
+/** The successive groups of at most `cap` lanes one wide change dispatches. */
+export function laneGroups(lanes, cap = LANE_CAP) {
+    const size = Math.max(1, Math.floor(cap));
+    const groups = [];
+    for (let index = 0; index < lanes.length; index += size) {
+        groups.push(lanes.slice(index, index + size));
+    }
+    return groups;
+}
+/** The issue numbers named by standalone `Fixes #<n>` lines of a plan. */
+function issuesOf(proposal) {
+    const issues = [];
+    for (const line of proposal.split(/\r?\n/u)) {
+        const match = /^Fixes #(\d+)$/u.exec(line.trim());
+        if (match?.[1] !== undefined)
+            issues.push(Number(match[1]));
+    }
+    return [...new Set(issues)];
 }
 // ---------------------------------------------------------------------------
 // Lane dispatch and review waits
@@ -619,9 +767,31 @@ export async function dispatchLanes(input) {
         const worktree = worktreePath(input.root, input.change, lane);
         const laneBranchName = laneBranch(input.change, lane);
         await guardRefs('lane worktree creation');
-        const added = await input.git.run('git', ['worktree', 'add', '-b', laneBranchName, worktree, branch], options);
-        if (added.exitCode !== 0) {
-            fail(`lane ${String(lane)} worktree could not be created: ${firstLine(added.stderr)}`);
+        const existingBranch = await input.git.run('git', ['rev-parse', '--verify', '--quiet', `refs/heads/${laneBranchName}`], options);
+        const worktreeExists = await access(worktree).then(() => true, () => false);
+        if (existingBranch.exitCode === 0) {
+            const tip = existingBranch.stdout.trim();
+            if (worktreeExists) {
+                const head = await input.git.run('git', ['-C', worktree, 'rev-parse', 'HEAD'], options);
+                if (head.exitCode !== 0 || head.stdout.trim() !== tip) {
+                    fail(`the existing worktree of lane ${String(lane)} does not belong to branch ${laneBranchName} at ${tip}; local work is preserved and the dispatch stops`);
+                }
+            }
+            else {
+                const added = await input.git.run('git', ['worktree', 'add', worktree, laneBranchName], options);
+                if (added.exitCode !== 0) {
+                    fail(`lane ${String(lane)} worktree could not be reattached: ${firstLine(added.stderr)}`);
+                }
+            }
+        }
+        else {
+            if (worktreeExists) {
+                fail(`the worktree path ${worktree} exists without lane branch ${laneBranchName}; local work is preserved and the dispatch stops`);
+            }
+            const added = await input.git.run('git', ['worktree', 'add', '-b', laneBranchName, worktree, branch], options);
+            if (added.exitCode !== 0) {
+                fail(`lane ${String(lane)} worktree could not be created: ${firstLine(added.stderr)}`);
+            }
         }
         const tasks = plan === undefined ? [] : uncheckedTaskIds(plan, input.lanes.length === 0 ? undefined : title);
         const key = assignmentKey(input.change, input.sha, lane, tasks);
@@ -1182,7 +1352,10 @@ export async function openImplementationPullRequest(input) {
             fail('the created implementation pull request read back with a GitHub issue-closing keyword');
         }
         for (const issue of issues) {
-            if (!readBody.includes(`Refs #${String(issue)}`)) {
+            const exactRef = readBody
+                .split(/\r?\n/u)
+                .some((line) => line.trim() === `Refs #${String(issue)}`);
+            if (!exactRef) {
                 fail(`the created pull request read back without "Refs #${String(issue)}"`);
             }
         }
@@ -1601,6 +1774,30 @@ export async function prepareArchive(input) {
     const integration = await requireIntegrationPass(input);
     if (!integration.ok)
         return integration;
+    // The issue closeout plan names every issue the change resolves; archive
+    // publication is withheld until that plan is complete and readable.
+    const shown = await input.git.run('git', ['show', `HEAD:openspec/changes/${input.change}/proposal.md`], { cwd: input.root });
+    const proposal = shown.exitCode === 0
+        ? shown.stdout
+        : await readFile(join(input.root, 'openspec', 'changes', input.change, 'proposal.md'), 'utf8').catch(() => undefined);
+    if (proposal === undefined) {
+        return {
+            ok: false,
+            reason: `the active change "${input.change}" has no readable proposal.md; the issue closeout plan cannot be verified`,
+        };
+    }
+    const closeout = await readStateJson(closeoutPlanFile(input.root, input.change));
+    const required = issuesOf(proposal);
+    const missingCloseout = required.filter((issue) => closeout?.issues.includes(issue) !== true);
+    if (closeout === undefined ||
+        closeout.change !== input.change ||
+        !Array.isArray(closeout.issues) ||
+        missingCloseout.length > 0) {
+        return {
+            ok: false,
+            reason: `the issue closeout plan for "${input.change}" is missing or incomplete${missingCloseout.length === 0 ? '' : ` (issues ${missingCloseout.join(', ')})`}; record it before archiving`,
+        };
+    }
     // H2 publication is the normal archive path: the preparation binds this
     // pull request and H1, so a direct commit without it publishes nothing.
     await writeJsonFile(archivePreparationFile(input.root, input.pullRequest), {
@@ -1671,10 +1868,24 @@ export async function commitArchive(input) {
         .filter((line) => line !== '');
     // `openspec archive` moves the change and syncs its delta into the main
     // specs; any other path is not this archive's work and stops the commit.
-    if (changed.some((line) => !line.includes('openspec/changes/') && !line.includes('openspec/specs/'))) {
+    const allowedPath = (line) => {
+        const path = line
+            .replace(/^(?:[ADMRCU?!]{1,2})\s+/u, '')
+            .trim()
+            .replace(/^"|"$/gu, '');
+        if (path.startsWith(`openspec/changes/${input.change}/`))
+            return true;
+        if (/^openspec\/changes\/archive\/[^/]+-/.test(path) &&
+            archivedChangeName(path.split('/')[3] ?? '') === input.change)
+            return true;
+        if (path.startsWith('openspec/specs/'))
+            return true;
+        return false;
+    };
+    if (changed.some((line) => !allowedPath(line))) {
         return {
             ok: false,
-            reason: 'the archive left changes outside openspec/changes and openspec/specs; nothing was committed',
+            reason: 'the archive left unrelated edits outside the expected change movement and main-spec synchronization; nothing was committed',
         };
     }
     // The index and the commit are written only while this run still owns the
@@ -1699,6 +1910,22 @@ export async function commitArchive(input) {
         return {
             ok: false,
             reason: 'the archive commit did not produce a new head; nothing was pushed',
+        };
+    }
+    const parents = await input.git.run('git', ['rev-list', '--parents', '-n', '1', 'HEAD'], {
+        cwd: input.root,
+    });
+    const parentIds = parents.stdout
+        .trim()
+        .split(/\s+/u)
+        .filter((entry) => entry !== '');
+    if (parents.exitCode !== 0 ||
+        parentIds.length !== 2 ||
+        parentIds[0] !== h2 ||
+        parentIds[1] !== input.h1) {
+        return {
+            ok: false,
+            reason: `the prepared archive commit does not have h1 ${input.h1} as its sole parent; nothing was pushed`,
         };
     }
     // The push publishes H2 under one journal tuple: the intent is recorded
@@ -1789,12 +2016,6 @@ export async function unarchiveChange(input) {
             reason: `the archive directory does not name exactly one "${input.change}" archive`,
         };
     }
-    const beforeMove = await lockRefusal(input, 'unarchive', { branch, revision: baseHead });
-    if (beforeMove !== undefined)
-        return { ok: false, reason: beforeMove };
-    const moved = await input.git.run('git', ['mv', repositoryPath(`archive/${archived[0]}`), repositoryPath(input.change)], { cwd: input.root });
-    if (moved.exitCode !== 0)
-        return { ok: false, reason: firstLine(moved.stderr) };
     // The archive commit also synchronized the main specs. Reverse only that
     // commit's spec effect, so an independent later spec change survives; the
     // patch stays unapplied when it no longer matches the current tree.
@@ -1805,6 +2026,12 @@ export async function unarchiveChange(input) {
             reason: `the archive commit's spec changes could not be read: ${firstLine(diff.stderr)}`,
         };
     }
+    const beforeMove = await lockRefusal(input, 'unarchive', { branch, revision: baseHead });
+    if (beforeMove !== undefined)
+        return { ok: false, reason: beforeMove };
+    const moved = await input.git.run('git', ['mv', repositoryPath(`archive/${archived[0]}`), repositoryPath(input.change)], { cwd: input.root });
+    if (moved.exitCode !== 0)
+        return { ok: false, reason: firstLine(moved.stderr) };
     if (diff.stdout.trim() !== '') {
         const patch = join(input.root, '.dsh', 'backlog', `unarchive-${String(input.pullRequest)}.patch`);
         const beforeApply = await lockRefusal(input, 'unarchive', { branch, revision: baseHead });
@@ -1816,6 +2043,7 @@ export async function unarchiveChange(input) {
         });
         await rm(patch, { force: true });
         if (applied.exitCode !== 0) {
+            await input.git.run('git', ['mv', repositoryPath(input.change), repositoryPath(`archive/${archived[0]}`)], { cwd: input.root });
             return {
                 ok: false,
                 reason: `the specs the archive synchronized could not be restored: ${firstLine(applied.stderr)}`,
@@ -1868,6 +2096,20 @@ export async function unarchiveChange(input) {
         remarksProcessedAt: new Date(input.now ?? Date.now()).toISOString(),
     });
     return { ok: true, head: restored };
+}
+/** The durable issue closeout plan required before an archive is published. */
+export function closeoutPlanFile(root, change) {
+    return join(stateDirectory(root), 'closeouts', `${change}.json`);
+}
+/** Record the closeout plan naming every issue an archived change resolves. */
+export async function writeCloseoutPlan(root, change, issues) {
+    if (!CHANGE_NAME.test(change))
+        fail(`"${change}" is not a change name`);
+    await writeJsonFile(closeoutPlanFile(root, change), {
+        change,
+        issues: [...new Set(issues)],
+        recordedAt: new Date().toISOString(),
+    });
 }
 export function nextVersion(current, bump) {
     const text = current.trim();
@@ -2197,6 +2439,99 @@ export async function openReleasePullRequest(input) {
     // Publish only a decision that is still current: a merge landing after the
     // caller's plan can turn open into stop (a removed requirement) or none.
     const plan = await planRelease(input);
+    if (plan.action === 'update') {
+        if (plan.version !== input.version) {
+            return {
+                ok: false,
+                reason: `the recomputed release version is ${plan.version ?? ''}, not the prepared ${input.version}; prepare the release again before updating the open pull request`,
+            };
+        }
+        const open = await input.gh.run('gh', ['pr', 'list', '--state', 'open', '--limit', '100', '--json', 'number,headRefName,author'], { cwd: input.root, env: appTokenEnv(input.token) });
+        if (open.exitCode !== 0) {
+            return {
+                ok: false,
+                reason: `the open release pull request could not be listed: ${firstLine(open.stderr)}`,
+            };
+        }
+        const openList = parseJson(open.stdout, 'gh pr list');
+        const existing = Array.isArray(openList)
+            ? openList.find((entry) => isRecord(entry) &&
+                typeof entry.number === 'number' &&
+                typeof entry.headRefName === 'string' &&
+                entry.headRefName.startsWith(RELEASE_PREFIX))
+            : undefined;
+        if (!isRecord(existing) ||
+            typeof existing.number !== 'number' ||
+            typeof existing.headRefName !== 'string') {
+            return {
+                ok: false,
+                reason: 'the release plan expects an open release pull request, but none was found',
+            };
+        }
+        const identity = await readIdentity(input.root);
+        const author = isRecord(existing.author) && typeof existing.author.login === 'string'
+            ? existing.author.login
+            : '';
+        if (author !== '' && identity !== undefined && !isAppLogin(author, identity.appLogin)) {
+            return {
+                ok: false,
+                reason: `release pull request #${String(existing.number)} belongs to another author and is left untouched`,
+            };
+        }
+        const status = await input.git.run('git', ['status', '--porcelain'], { cwd: input.root });
+        if (status.stdout.trim() !== '') {
+            return {
+                ok: false,
+                reason: 'the release branch has uncommitted files; commit them before updating the open release pull request',
+            };
+        }
+        const branch = existing.headRefName;
+        const publication = {
+            slot: `release-update/${String(existing.number)}/${input.version}`,
+            destination: `branch/release-update/${input.version}`,
+            revision: baseHead,
+            branch,
+        };
+        const beforePush = await releaseRefusal({ branch, revision: baseHead });
+        if (beforePush !== undefined)
+            return { ok: false, reason: beforePush };
+        const claim = await beginPublication(input.root, { runId, ...publication });
+        if (claim.state === 'attempted') {
+            const pushed = await input.git.run('git', ['push', await appPushUrl(input), `HEAD:refs/heads/${branch}`], { cwd: input.root, env: pushEnvironment(input.token) });
+            if (pushed.exitCode !== 0) {
+                return {
+                    ok: false,
+                    reason: `the updated release branch could not be pushed: ${firstLine(pushed.stderr)}`,
+                };
+            }
+            await confirmPublication(input.root, { runId, attempt: claim.attempt, ...publication });
+        }
+        const title = `Release v${input.version}`;
+        const body = `${input.body.trim()}\n`;
+        const beforeEdit = await releaseRefusal({ branch, revision: baseHead });
+        if (beforeEdit !== undefined)
+            return { ok: false, reason: beforeEdit };
+        const edited = await input.gh.run('gh', ['pr', 'edit', String(existing.number), '--title', title, '--body', body], { cwd: input.root, env: appTokenEnv(input.token) });
+        if (edited.exitCode !== 0) {
+            return {
+                ok: false,
+                reason: `the open release pull request could not be updated: ${firstLine(edited.stderr)}`,
+            };
+        }
+        const verified = await input.gh.run('gh', ['pr', 'view', String(existing.number), '--json', 'number,title,body,state'], { cwd: input.root, env: appTokenEnv(input.token) });
+        const viewed = verified.exitCode === 0 ? parseJson(verified.stdout, 'gh pr view') : undefined;
+        if (!isRecord(viewed) ||
+            viewed.number !== existing.number ||
+            viewed.title !== title ||
+            viewed.body !== body ||
+            viewed.state !== 'OPEN') {
+            return {
+                ok: false,
+                reason: `the updated release pull request #${String(existing.number)} could not be read back as current`,
+            };
+        }
+        return { ok: true, number: existing.number };
+    }
     if (plan.action !== 'open' || plan.version !== input.version) {
         return {
             ok: false,
@@ -2306,6 +2641,7 @@ const OUTPUT = {
 const MUTATING_ACTIONS = new Set([
     'select',
     'plan',
+    'direct-apply',
     'dispatch',
     'open',
     'open-release',
@@ -2349,6 +2685,7 @@ export function buildImplementationTool(deps) {
                 enum: [
                     'select',
                     'plan',
+                    'direct-apply',
                     'dispatch',
                     'status',
                     'open',
@@ -2370,6 +2707,11 @@ export function buildImplementationTool(deps) {
                 type: 'array',
                 items: { type: 'string' },
                 description: 'Lane titles (dispatch); one worktree and one worker each.',
+            },
+            issues: {
+                type: 'array',
+                items: { type: 'integer' },
+                description: 'Covered issue numbers (direct-apply).',
             },
             title: { type: 'string', description: 'Pull-request title (open/release).' },
             body: {
@@ -2399,6 +2741,28 @@ export function buildImplementationTool(deps) {
             const config = readConfig(root);
             const signal = exec.signal;
             const token = () => deps.token(root, signal);
+            if (action === 'direct-apply') {
+                const runId = typeof args.runId === 'string' ? args.runId.trim() : '';
+                if (runId === '') {
+                    throw new Error('backlog implementation: direct-apply needs the runId that holds the checkout lock');
+                }
+                const change = typeof args.change === 'string' ? args.change : '';
+                const issues = Array.isArray(args.issues)
+                    ? args.issues.filter((entry) => typeof entry === 'number' && Number.isSafeInteger(entry) && entry > 0)
+                    : [];
+                return startDirectImplementation({
+                    root,
+                    config,
+                    git: deps.git,
+                    gh: deps.gh,
+                    token: await token(),
+                    runId,
+                    change,
+                    issues,
+                    ...(deps.now === undefined ? {} : { now: deps.now, clock: deps.now }),
+                    ...(signal === undefined ? {} : { signal }),
+                });
+            }
             if (action === 'select') {
                 const runId = typeof args.runId === 'string' ? args.runId.trim() : '';
                 if (runId === '')

@@ -24,6 +24,15 @@ export const DEFAULT_LABELS = {
     exploratory: 'exploratory testing',
     refactoring: 'refactoring',
     priorityPrefix: 'priority:',
+    explore: 'openspec-explore',
+    exploreDone: 'openspec-explore-done',
+    propose: 'openspec-propose',
+    proposeDone: 'openspec-propose-done',
+    changeProposal: 'openspec-change-proposal',
+    applyReady: 'openspec-apply-ready',
+    apply: 'openspec-apply',
+    changeApplying: 'openspec-change-applying',
+    applyDone: 'openspec-apply-done',
 };
 /** Default profile secret that carries the GitHub App private key PEM. */
 export const DEFAULT_SECRET_KEY = 'dsh-studio-backlog/github-app';
@@ -114,6 +123,15 @@ const LABEL_KEYS = new Set([
     'exploratory',
     'refactoring',
     'priorityPrefix',
+    'explore',
+    'exploreDone',
+    'propose',
+    'proposeDone',
+    'changeProposal',
+    'applyReady',
+    'apply',
+    'changeApplying',
+    'applyDone',
 ]);
 const JOB_KEYS = new Set(['id', 'kind', 'skill', 'enabled', 'rrule', 'cap']);
 function isRecord(value) {
@@ -226,6 +244,15 @@ export function parseBacklogConfig(text, root) {
         exploratory: labelValue('exploratory'),
         refactoring: labelValue('refactoring'),
         priorityPrefix: labelValue('priorityPrefix'),
+        explore: labelValue('explore'),
+        exploreDone: labelValue('exploreDone'),
+        propose: labelValue('propose'),
+        proposeDone: labelValue('proposeDone'),
+        changeProposal: labelValue('changeProposal'),
+        applyReady: labelValue('applyReady'),
+        apply: labelValue('apply'),
+        changeApplying: labelValue('changeApplying'),
+        applyDone: labelValue('applyDone'),
     };
     const rawApp = raw.app === undefined ? {} : requireRecord(raw.app, 'app');
     rejectUnknownKeys(rawApp, APP_KEYS, 'app');

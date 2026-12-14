@@ -68,6 +68,8 @@ export interface ClaimReleaseInput {
     readonly attempt?: string;
     readonly now?: number;
     readonly signal?: AbortSignal;
+    /** Confirmation that the implementation pull request and its association exist. */
+    readonly confirmHandoff?: () => Promise<boolean> | boolean;
 }
 /**
  * Release a claim by deleting its ref; a live claim is released only by its
@@ -75,7 +77,26 @@ export interface ClaimReleaseInput {
  */
 export declare function releaseClaim(input: ClaimReleaseInput): Promise<{
     readonly released: boolean;
-    readonly reason?: 'absent' | 'not-owner';
+    readonly reason?: 'absent' | 'not-owner' | 'unconfirmed';
+}>;
+/**
+ * Renew one live, confirmed claim owned by the run. An expired or unresolved
+ * claim is never revived; the owner must reconcile it instead.
+ */
+export declare function renewClaim(input: {
+    readonly root: string;
+    readonly change: string;
+    readonly runId: string;
+    readonly ttlMs: number;
+    readonly attempt?: string;
+    readonly now?: number;
+}): Promise<{
+    readonly renewed: true;
+    readonly claim: ClaimRecord;
+} | {
+    readonly renewed: false;
+    readonly reason: 'absent' | 'not-owner' | 'expired' | 'unresolved';
+    readonly claim?: ClaimRecord;
 }>;
 /**
  * Whether the run still owns an active or unresolved claim in this checkout.

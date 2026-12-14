@@ -68,12 +68,12 @@ const SKILLS = [
     {
         name: 'backlog-implementation',
         directory: 'backlog-implementation',
-        description: 'Backlog implementation job: select the merged changes whose receipt matches the current whole-spec PASS, compose the capped batch, run one tagged worker and one worktree per lane, start the task reviews explicitly, open one app-authored implementation pull request per change, run the owner H1 approval, the shell archive and the H2 approval, merge on green, and open the batched release pull request. Use for the implementation, archive, unarchive, and release boundaries; it writes no review verdict and never force-pushes.',
+        description: 'Backlog implementation job: select the merged changes whose receipt matches the current whole-spec PASS, compose the uncapped conflict-aware batch, run one tagged worker and one worktree per lane, start the task reviews explicitly, open one app-authored implementation pull request per change, run the owner H1 approval, the shell archive and the single-approval archive-only H2 merge on green, and open or update the batched release pull request. Also supports direct `openspec-apply` entry. Use for the implementation, archive, unarchive, and release boundaries; it writes no review verdict and never force-pushes.',
     },
     {
         name: 'backlog-monitor',
         directory: 'backlog-monitor',
-        description: 'Backlog monitor job: process every open automation pull request. Use for the presentation head, the owner APPROVED review filter, the host-signing receipt, the proposal merge, the implementation H1/H2 approvals, the archive and unarchive path, the remark update, the conflict base merge, the check wait, and the one escalation per stall or repeated failure.',
+        description: 'Backlog monitor job: process every open automation pull request and owner issue label events. Use for the presentation head, the owner APPROVED review filter, the host-signing receipt, the proposal merge, the single-approval H1 archive flow, the archive and unarchive path, event-identity remark replies, the conflict base merge, the check-attempt wait, and the one escalation per stall or repeated failure.',
     },
 ];
 const skillsRoot = fileURLToPath(new URL('../assets', import.meta.url));
@@ -246,6 +246,33 @@ export function apply(ctx) {
     };
     const performanceSources = createPerformanceSources({ projectEvidence });
     const boundMainRoot = (exec) => mainRootOf(workspaceOf(exec));
+    const sessions = () => {
+        try {
+            const controller = ctx.get('sessionController');
+            if (controller?.prompt === undefined)
+                return undefined;
+            return {
+                prompt: controller.prompt.bind(controller),
+                ...(controller.list === undefined
+                    ? {}
+                    : { list: () => controller.list?.({}) ?? Promise.resolve({ items: [] }) }),
+                ...(controller.create === undefined
+                    ? {}
+                    : {
+                        create: async (request, _signal) => {
+                            const created = await controller.create?.(request);
+                            if (created === undefined || typeof created.sessionId !== 'string') {
+                                throw new Error('the session controller established no readable session id');
+                            }
+                            return { sessionId: created.sessionId };
+                        },
+                    }),
+            };
+        }
+        catch {
+            return undefined;
+        }
+    };
     const tools = [
         buildConfigTool(seams),
         buildAdminTool(seams),
@@ -317,6 +344,15 @@ export function apply(ctx) {
             receipts,
             readConfig,
             now: () => Date.now(),
+            sessions,
+            schedule: () => {
+                try {
+                    return ctx.get('schedule');
+                }
+                catch {
+                    return undefined;
+                }
+            },
         }),
     ];
     for (const tool of tools)

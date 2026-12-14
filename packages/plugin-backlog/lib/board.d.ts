@@ -1,7 +1,7 @@
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools';
 import type { CommandRunner } from './command.js';
 import { type BacklogConfig } from './config.js';
-import { type ApprovalRecord, type ClaimRecord } from './state.js';
+import { type ApprovalRecord, type ArchiveRecord, type ClaimRecord, type IssueBinding } from './state.js';
 /**
  * The read-only owner board: one row per change, its proposal and
  * implementation pull requests, the current state, and the next expected owner
@@ -21,9 +21,16 @@ export interface BoardRecords {
     /** The accepted owner approval by pull-request number. */
     readonly approvals?: Readonly<Record<number, ApprovalRecord>>;
     readonly claims?: readonly ClaimRecord[];
+    /** Persistent participating issue bindings. */
+    readonly issues?: readonly IssueBinding[];
+    /** Recorded archive transitions by pull-request number. */
+    readonly archives?: Readonly<Record<number, ArchiveRecord>>;
 }
 export interface BoardRow {
     readonly change: string;
+    readonly issue?: number;
+    readonly stage?: string;
+    readonly linkedChange?: string;
     readonly proposal?: string;
     readonly implementation?: string;
     readonly state: string;

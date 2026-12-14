@@ -3,6 +3,8 @@ import type { CommandRunner } from './command.js';
 import { type BacklogConfig } from './config.js';
 import { type GithubApi } from './github.js';
 import { type AutomationReceiptApi, type OwnerReview, ownerApprovalOnHead, type ReviewStatusApi } from './implementation.js';
+import { type IssueSessionApi } from './issue-delivery.js';
+import type { ScheduleApi } from './schedule.js';
 import { type ApprovalRecord, type MonitorRecord, type PresentationRecord } from './state.js';
 /**
  * The one automation monitor. It reads every open automation pull request,
@@ -22,13 +24,22 @@ export interface MonitorCheck {
     readonly name: string;
     readonly status: string;
     readonly conclusion: string | null;
+    /** The check run identity, used to group jobs of one workflow attempt. */
+    readonly id?: number | string;
+    readonly runId?: number | string;
+    readonly runAttempt?: number;
+    readonly headSha?: string;
 }
 /** One owner comment, the remark surface besides a review: an issue or a code review comment. */
 export interface MonitorComment {
     readonly id: number;
     readonly login: string;
     readonly createdAt: string;
+    readonly updatedAt?: string;
     readonly body?: string;
+    readonly kind?: 'issue' | 'review';
+    readonly threadId?: number;
+    readonly inReplyTo?: number;
 }
 /** One open automation pull request and the state the monitor read for it. */
 export interface MonitorEntry {
@@ -64,6 +75,8 @@ export interface MonitorDecision {
     readonly reasons: readonly string[];
     /** The review-filter outcomes the owner may need to see. */
     readonly ignored: readonly string[];
+    /** Every outstanding owner remark, identified by event identity and revision. */
+    readonly remarks?: readonly MonitorRemark[];
 }
 export interface MonitorSnapshot {
     readonly entries: readonly MonitorEntry[];
@@ -95,6 +108,34 @@ export declare function ignoredReviewLines(input: {
 }): string[];
 /** Whether every expected check is green; an absent set is still waiting for its CI, never green. */
 export declare function monitorChecksGreen(checks: readonly MonitorCheck[]): boolean;
+/**
+ * The distinct failed check-attempt identities on one head. Repeated polls of
+ * the same attempt and multiple failed jobs in that attempt produce one key;
+ * a rerun or a new head produces another.
+ */
+export declare function failedAttemptKeys(checks: readonly MonitorCheck[], fallbackHead: string): string[];
+export interface MonitorRemark {
+    readonly id: string;
+    readonly login: string;
+    readonly at: number;
+    readonly reason: string;
+    readonly kind: 'review' | 'comment';
+    readonly body?: string;
+    readonly revision: string;
+    readonly threadId?: number;
+}
+/**
+ * The newest owner remark — a changes-requested review, a substantive commented
+ * review, an owner comment, or an owner code review comment — after the
+ * processing boundary. A remark the monitor already handed to the update path,
+ * an approval, or the archive commit superseded never decides the next action
+ * again.
+ */
+export declare function outstandingRemarks(entry: MonitorEntry, identity: MonitorSnapshot['identity']): MonitorRemark[];
+/** The hidden marker an app reply carries to confirm one remark revision. */
+export declare function replyMarker(remark: Pick<MonitorRemark, 'id' | 'revision'>): string;
+/** Confirm that an app-authored reply exists for one owner remark. */
+export declare function remarkReplyConfirmed(entry: MonitorEntry, remark: MonitorRemark, appLogin: string): boolean;
 /** Plan the monitor decisions; pure over the read snapshot, so it can be tested. */
 export declare function planMonitor(input: MonitorSnapshot): MonitorDecision[];
 export interface MonitorToolDeps {
@@ -107,6 +148,8 @@ export interface MonitorToolDeps {
     readonly reviews: () => ReviewStatusApi | undefined;
     readonly readConfig?: (root: string) => BacklogConfig;
     readonly now?: () => number;
+    readonly sessions?: () => IssueSessionApi | undefined;
+    readonly schedule?: () => ScheduleApi | undefined;
 }
 /**
  * The monitor tool: scan, present, approve, archive, merge, update, unarchive,

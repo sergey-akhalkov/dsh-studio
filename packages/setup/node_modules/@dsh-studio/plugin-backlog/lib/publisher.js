@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { jobById, readBacklogConfig } from './config.js';
-import { appTokenEnv, isAppLogin } from './github.js';
-import { emptyPublication, ensureStateDirectory, readIdentity, readPublication, withPublicationLock, writePublication, } from './state.js';
+import { appTokenEnv, isAppAccount } from './github.js';
+import { appendJournalEntry, emptyPublication, ensureStateDirectory, readIdentity, readPublication, withPublicationLock, writePublication, } from './state.js';
 export class PublicationRejectedError extends Error {
     rule;
     constructor(rule) {
@@ -289,6 +289,286 @@ export function sanitizePublicContent(text) {
     }
     return { ok: true };
 }
+const SESSION_ID_SAFE = /^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$/u;
+const SESSION_MARKER_ALL = /<!--\s*dsh-studio:backlog-session\s+sessionId=([^\s>]+)\s*-->/gu;
+const SESSION_MARKER_PREFIX = /<!--\s*dsh-studio:backlog-session\b/u;
+/** The dedicated public routing marker for one persistent issue session. */
+export function issueSessionMarker(sessionId) {
+    if (!SESSION_ID_SAFE.test(sessionId) || sessionId.includes('-->')) {
+        throw new Error('backlog publish: the session id is malformed or unbounded; no marker was written');
+    }
+    return `<!-- dsh-studio:backlog-session sessionId=${sessionId} -->`;
+}
+/**
+ * Read the routing marker(s) from an issue description. Malformed or multiple
+ * conflicting markers are reported as a conflict, never trusted as authority.
+ */
+export function readIssueSessionMarker(body) {
+    const matches = [...body.matchAll(SESSION_MARKER_ALL)];
+    if (matches.length === 0) {
+        if (SESSION_MARKER_PREFIX.test(body)) {
+            return { ok: false, reason: 'the issue carries a malformed backlog-session marker' };
+        }
+        return { ok: true };
+    }
+    const ids = new Set();
+    for (const match of matches) {
+        const value = match[1];
+        if (value === undefined || !SESSION_ID_SAFE.test(value)) {
+            return { ok: false, reason: 'the issue carries a malformed backlog-session marker' };
+        }
+        ids.add(value);
+    }
+    if (ids.size > 1) {
+        return { ok: false, reason: 'the issue carries conflicting backlog-session markers' };
+    }
+    return { ok: true, sessionId: [...ids][0] };
+}
+/**
+ * Host-only maintenance of the public issue routing marker. It reads the
+ * latest description, preserves the owner's text and unrelated markers,
+ * verifies the resulting description, and reconciles an interrupted write
+ * without issuing another edit.
+ */
+export async function writeIssueSessionMarker(input) {
+    const marker = issueSessionMarker(input.sessionId);
+    const view = await ghResult(input.gh, ['issue', 'view', String(input.issue), '--json', 'number,body'], input.token, input.root, input.signal);
+    ensureSuccess(view, `reading issue #${String(input.issue)} before updating its marker`);
+    const parsed = parseJson(view.stdout, 'gh issue view');
+    if (typeof parsed !== 'object' ||
+        parsed === null ||
+        parsed.number !== input.issue) {
+        throw new Error('backlog publish: the issue read-back of the routing marker target was not this issue');
+    }
+    const currentBody = typeof parsed.body === 'string' ? parsed.body : '';
+    const stored = readIssueSessionMarker(currentBody);
+    if (!stored.ok)
+        throw new Error(`backlog publish: ${stored.reason}; no update was written`);
+    if (stored.sessionId !== undefined && stored.sessionId !== input.sessionId) {
+        throw new Error(`backlog publish: issue #${String(input.issue)} already carries another session marker; refusing to replace it`);
+    }
+    if (stored.sessionId === input.sessionId) {
+        await appendJournalEntry(input.root, {
+            kind: 'publication',
+            key: `issue-marker/${String(input.issue)}/${input.sessionId}`,
+            phase: 'confirmed',
+            issue: input.issue,
+            data: { sessionId: input.sessionId, verified: true },
+            ...(input.now === undefined ? {} : { at: input.now }),
+        });
+        return { action: 'unchanged', body: currentBody };
+    }
+    // Strip only the dedicated session markers; every other marker and the
+    // owner's text stay verbatim. The remaining public text is sanitized so this
+    // Host operation never republishes private material.
+    const ownerText = currentBody.replace(SESSION_MARKER_ALL, '').trimEnd();
+    if (SESSION_MARKER_PREFIX.test(ownerText)) {
+        throw new Error('backlog publish: the issue carries a malformed session marker; no update was written');
+    }
+    const visibleText = ownerText.replace(/<!--[\s\S]*?-->/gu, '').trim();
+    if (visibleText !== '') {
+        const sanitized = sanitizePublicContent(visibleText);
+        if (!sanitized.ok)
+            throw new PublicationRejectedError(sanitized.rule);
+    }
+    const nextBody = ownerText.trim() === '' ? marker : `${ownerText}\n\n${marker}`;
+    await appendJournalEntry(input.root, {
+        kind: 'publication',
+        key: `issue-marker/${String(input.issue)}/${input.sessionId}`,
+        phase: 'attempted',
+        issue: input.issue,
+        data: { sessionId: input.sessionId },
+        ...(input.now === undefined ? {} : { at: input.now }),
+    });
+    const edited = await ghResult(input.gh, ['issue', 'edit', String(input.issue), '--body', nextBody], input.token, input.root, input.signal);
+    ensureSuccess(edited, `updating the routing marker on issue #${String(input.issue)}`);
+    const verify = await ghResult(input.gh, ['issue', 'view', String(input.issue), '--json', 'number,body'], input.token, input.root, input.signal);
+    ensureSuccess(verify, `verifying the routing marker on issue #${String(input.issue)}`);
+    const verified = parseJson(verify.stdout, 'gh issue view');
+    if (typeof verified !== 'object' ||
+        verified === null ||
+        verified.body !== nextBody) {
+        throw new Error('backlog publish: the published routing marker could not be verified; it stays pending');
+    }
+    await appendJournalEntry(input.root, {
+        kind: 'publication',
+        key: `issue-marker/${String(input.issue)}/${input.sessionId}`,
+        phase: 'confirmed',
+        issue: input.issue,
+        data: { sessionId: input.sessionId, verified: true },
+        ...(input.now === undefined ? {} : { at: input.now }),
+    });
+    return { action: 'updated', body: nextBody };
+}
+/** The hidden marker that identifies one verified stage report comment. */
+export function stageReportMarker(input) {
+    const digest = createHash('sha256')
+        .update(`${String(input.issue)}\n${input.stage}\n${input.event}`)
+        .digest('hex')
+        .slice(0, 16);
+    return `<!-- dsh-studio:backlog-report issue=${String(input.issue)} stage=${input.stage} event=${digest} -->`;
+}
+/**
+ * Publish one sanitized, owner-mentioning stage report comment, with durable
+ * intent and read-back verification. A retry locates the existing report by
+ * its marker instead of posting a duplicate.
+ */
+export async function publishStageReport(input) {
+    const identity = input.identity ?? (await readIdentity(input.root));
+    if (identity === undefined) {
+        throw new Error('backlog publish: the app identity is not recorded in this checkout; run `backlog_admin` with action "bootstrap" from the main checkout');
+    }
+    const owner = input.ownerLogin.trim();
+    if (owner === '')
+        throw new Error('backlog publish: the repository owner login is required for a stage report');
+    const marker = stageReportMarker(input);
+    const mention = `@${owner}`;
+    const body = input.body.trim();
+    if (body === '')
+        throw new Error('backlog publish: a stage report body is required');
+    if (!body.includes(mention)) {
+        throw new Error(`backlog publish: a stage report must mention the repository owner as ${mention}`);
+    }
+    if (RESERVED_MARKER.test(body)) {
+        throw new Error('backlog publish: the report draft carries a reserved publisher marker; remove it');
+    }
+    const commentBody = `${body}\n\n${marker}`;
+    const rejection = sanitizePublicContent(commentBody);
+    if (!rejection.ok)
+        throw new PublicationRejectedError(rejection.rule);
+    const key = `stage-report/${String(input.issue)}/${input.stage}/${marker.match(/event=([0-9a-f]+)/u)?.[1] ?? ''}`;
+    await ensureStateDirectory(input.root);
+    const view = await ghResult(input.gh, ['issue', 'view', String(input.issue), '--json', 'number,comments'], input.token, input.root, input.signal);
+    ensureSuccess(view, `reading the comments of issue #${String(input.issue)}`);
+    const parsed = parseJson(view.stdout, 'gh issue view');
+    if (typeof parsed !== 'object' ||
+        parsed === null ||
+        parsed.number !== input.issue) {
+        throw new Error('backlog publish: the stage report issue read-back was not this issue');
+    }
+    const comments = commentsOf(parsed, input.issue);
+    const existing = comments.find((comment) => typeof comment.body === 'string' &&
+        comment.body.includes(marker) &&
+        isAppAuthor(comment, identity));
+    if (existing !== undefined) {
+        await appendJournalEntry(input.root, {
+            kind: 'publication',
+            key,
+            phase: 'confirmed',
+            issue: input.issue,
+            data: { marker, stage: input.stage, event: input.event, verified: true },
+            ...(input.now === undefined ? {} : { at: input.now }),
+        });
+        return { action: 'unchanged', marker };
+    }
+    await appendJournalEntry(input.root, {
+        kind: 'publication',
+        key,
+        phase: 'attempted',
+        issue: input.issue,
+        data: { marker, stage: input.stage, event: input.event },
+        ...(input.now === undefined ? {} : { at: input.now }),
+    });
+    const commented = await ghResult(input.gh, ['issue', 'comment', String(input.issue), '--body', commentBody], input.token, input.root, input.signal);
+    ensureSuccess(commented, `publishing the ${input.stage} report on issue #${String(input.issue)}`);
+    const verify = await ghResult(input.gh, ['issue', 'view', String(input.issue), '--json', 'number,comments'], input.token, input.root, input.signal);
+    ensureSuccess(verify, `verifying the ${input.stage} report on issue #${String(input.issue)}`);
+    const verified = parseJson(verify.stdout, 'gh issue view');
+    const verifiedComments = typeof verified === 'object' && verified !== null
+        ? commentsOf(verified, input.issue)
+        : [];
+    const confirmed = verifiedComments.some((comment) => typeof comment.body === 'string' &&
+        comment.body.includes(marker) &&
+        isAppAuthor(comment, identity));
+    if (!confirmed) {
+        throw new Error(`backlog publish: the ${input.stage} report on issue #${String(input.issue)} could not be verified; it stays pending`);
+    }
+    await appendJournalEntry(input.root, {
+        kind: 'publication',
+        key,
+        phase: 'confirmed',
+        issue: input.issue,
+        data: { marker, stage: input.stage, event: input.event, verified: true },
+        ...(input.now === undefined ? {} : { at: input.now }),
+    });
+    return { action: 'commented', marker };
+}
+/**
+ * Replace consumed labels while preserving unrelated ones: add and confirm the
+ * destination labels first, then remove the consumed labels and verify the
+ * result. A partial replacement resumes from the observed GitHub state.
+ */
+export async function transitionIssueLabels(input) {
+    const add = [...new Set(input.add.map((label) => label.trim()).filter((label) => label !== ''))];
+    const remove = [
+        ...new Set(input.remove.map((label) => label.trim()).filter((label) => label !== '')),
+    ].filter((label) => !add.includes(label));
+    const key = `labels/${String(input.issue)}/${[...add].sort().join(',')}|${[...remove].sort().join(',')}`;
+    const readLabels = async (action) => {
+        const viewed = await ghResult(input.gh, ['issue', 'view', String(input.issue), '--json', 'number,labels'], input.token, input.root, input.signal);
+        ensureSuccess(viewed, `${action} issue #${String(input.issue)} labels`);
+        const parsed = parseJson(viewed.stdout, 'gh issue view');
+        if (typeof parsed !== 'object' ||
+            parsed === null ||
+            parsed.number !== input.issue) {
+            throw new Error('backlog publish: the label read-back reported another issue');
+        }
+        return labelNames(parsed.labels);
+    };
+    const before = await readLabels('reading');
+    const missingAdd = add.filter((label) => !before.includes(label));
+    const presentRemove = remove.filter((label) => before.includes(label));
+    if (missingAdd.length === 0 && presentRemove.length === 0) {
+        return { action: 'unchanged', labels: before };
+    }
+    await appendJournalEntry(input.root, {
+        kind: 'publication',
+        key,
+        phase: 'attempted',
+        issue: input.issue,
+        data: { add, remove, before },
+        ...(input.now === undefined ? {} : { at: input.now }),
+    });
+    if (missingAdd.length > 0) {
+        const added = await ghResult(input.gh, [
+            'issue',
+            'edit',
+            String(input.issue),
+            ...missingAdd.flatMap((label) => ['--add-label', label]),
+        ], input.token, input.root, input.signal);
+        ensureSuccess(added, `adding destination labels on issue #${String(input.issue)}`);
+    }
+    const withDestination = await readLabels('confirming');
+    const absent = add.filter((label) => !withDestination.includes(label));
+    if (absent.length > 0) {
+        throw new Error(`backlog publish: issue #${String(input.issue)} did not confirm the destination label${absent.length === 1 ? '' : 's'} ${absent.join(', ')}; the consumed labels were not removed`);
+    }
+    const stillPresent = remove.filter((label) => withDestination.includes(label));
+    if (stillPresent.length > 0) {
+        const removed = await ghResult(input.gh, [
+            'issue',
+            'edit',
+            String(input.issue),
+            ...stillPresent.flatMap((label) => ['--remove-label', label]),
+        ], input.token, input.root, input.signal);
+        ensureSuccess(removed, `removing consumed labels on issue #${String(input.issue)}`);
+    }
+    const after = await readLabels('verifying');
+    const keptAdd = add.filter((label) => !after.includes(label));
+    const keptRemove = remove.filter((label) => after.includes(label));
+    if (keptAdd.length > 0 || keptRemove.length > 0) {
+        throw new Error(`backlog publish: the label transition on issue #${String(input.issue)} could not be verified; it stays pending`);
+    }
+    await appendJournalEntry(input.root, {
+        kind: 'publication',
+        key,
+        phase: 'confirmed',
+        issue: input.issue,
+        data: { add, remove, before, after },
+        ...(input.now === undefined ? {} : { at: input.now }),
+    });
+    return { action: 'changed', labels: after };
+}
 /**
  * The tracker boundary: only GitHub has an adapter, so a configured tracker
  * without one stops before a token is minted or a single call is sent.
@@ -324,13 +604,10 @@ function commentMarker(job, fingerprint, occurrence) {
 }
 /** Whether the author is the configured GitHub App in the CLI's response format. */
 function isAppAuthor(subject, identity) {
-    const login = subject.author?.login;
-    if (typeof login !== 'string')
-        return false;
-    // CLI 2.97 serializes a comment author with its login only, so the app is
-    // proven by its confirmed bot login (`app/<slug>` or `<slug>[bot]`), both
-    // bot-only forms; a foreign or absent author stays out.
-    return isAppLogin(login, identity.appLogin);
+    return isAppAccount(subject.author, {
+        login: identity.appLogin,
+        ...(identity.appAccountId === undefined ? {} : { id: identity.appAccountId }),
+    });
 }
 function parseJson(text, what) {
     try {

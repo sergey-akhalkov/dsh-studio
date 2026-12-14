@@ -31,6 +31,15 @@ export interface LabelMap {
     readonly exploratory: string;
     readonly refactoring: string;
     readonly priorityPrefix: string;
+    readonly explore: string;
+    readonly exploreDone: string;
+    readonly propose: string;
+    readonly proposeDone: string;
+    readonly changeProposal: string;
+    readonly applyReady: string;
+    readonly apply: string;
+    readonly changeApplying: string;
+    readonly applyDone: string;
 }
 /** The resolved registry: defaults already merged with the machine-local file. */
 export interface BacklogConfig {

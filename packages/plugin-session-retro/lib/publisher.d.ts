@@ -165,6 +165,14 @@ export declare function windowFor(progress: Progress, now: number): PendingWindo
  * for a retry.
  */
 export declare function readStoredPositions(root: string, window: PendingWindow, read?: PositionsReader): StoredPositions;
+/**
+ * Wait for the durable cross-process publisher lock. A second Host or process
+ * serializes its staging and publication behind the first instead of replacing
+ * the shared recovery plan.
+ */
+export declare function acquirePublisherLock(root: string, now: number, waitMs?: number): Promise<string>;
+/** Remove the publisher lock this run owns; a replaced lock belongs to another run. */
+export declare function releaseLock(lock: string): void;
 /** Public preflight facts. */
 export interface Prerequisites {
     readonly window: PendingWindow;
@@ -289,6 +297,8 @@ export interface PublishOptions {
     readonly now: number;
     /** Overrides the stored-positions reader; tests inject a read failure. */
     readonly readPositionsFile?: PositionsReader;
+    /** The caller already owns the durable publisher lock. */
+    readonly lockHeld?: boolean;
 }
 /** The generated comment that closes a quiet issue. */
 export declare function oneOffComment(): string;
@@ -308,5 +318,7 @@ export interface MainOptions {
     env?: NodeJS.ProcessEnv;
     out?: (line: string) => void;
     err?: (line: string) => void;
+    /** The caller already owns the durable publisher lock. */
+    lockHeld?: boolean;
 }
 export declare function main(argv: readonly string[], options?: MainOptions): number;

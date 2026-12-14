@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs';
 import { readBacklogConfig } from './config.js';
 import { appTokenEnv } from './github.js';
-import { listClaimRecords, readApproval } from './state.js';
+import { listClaimRecords, listIssueBindings, readApproval, readMonitorRecord, } from './state.js';
 const PROPOSAL_PREFIX = 'automation/change/';
 const IMPLEMENTATION_PREFIX = 'automation/impl/';
 const STATE_RANK = {
@@ -128,6 +128,59 @@ export function buildBoard(pullRequests, records = {}, now = Date.now()) {
             nextAction,
         });
     }
+    for (const binding of [...(records.issues ?? [])].sort((left, right) => left.issue - right.issue)) {
+        const change = binding.change ?? '';
+        const changeRow = rows.find((row) => row.change === change);
+        const stage = binding.stage ?? binding.stageHistory.at(-1)?.stage ?? binding.participation ?? 'waiting';
+        const archive = changeRow?.implementation === undefined
+            ? undefined
+            : Object.values(records.archives ?? {}).find((record) => `#${String(record.pullRequest)} open` === changeRow.implementation);
+        let nextAction = changeRow?.nextAction ??
+            (binding.participation === 'label-driven'
+                ? `Wait for the owner's next stage request on issue #${String(binding.issue)}`
+                : `Apply an OpenSpec stage label to issue #${String(binding.issue)}`);
+        if (binding.status === 'suspended') {
+            nextAction = `Recover the bound session of issue #${String(binding.issue)}: ${binding.blockedReason ?? 'the bound session is unavailable'}`;
+        }
+        else if (stage === 'propose' &&
+            binding.stageHistory.some((entry) => entry.stage === 'propose' && entry.status === 'completed')) {
+            nextAction = `Wait for the owner review of the proposal pull request; apply openspec-apply to issue #${String(binding.issue)} when ready`;
+        }
+        else if (stage === 'explore' &&
+            binding.stageHistory.some((entry) => entry.stage === 'explore' && entry.status === 'completed')) {
+            nextAction = `Wait for the owner's next stage label on issue #${String(binding.issue)} (openspec-explore does not request a proposal)`;
+        }
+        else if (archive !== undefined && changeRow?.implementation !== undefined) {
+            nextAction = `Wait for the verified archive checks on pull request #${String(archive.pullRequest)}; H1 approval remains the only approval`;
+        }
+        else if (binding.status === 'completed') {
+            nextAction = 'None (reopening the issue reuses the original session)';
+        }
+        rows.push({
+            change: change === '' ? `issue #${String(binding.issue)}` : change,
+            issue: binding.issue,
+            stage,
+            linkedChange: change === '' ? undefined : change,
+            ...(changeRow?.proposal === undefined ? {} : { proposal: changeRow.proposal }),
+            ...(changeRow?.implementation === undefined
+                ? {}
+                : { implementation: changeRow.implementation }),
+            state: [
+                `issue #${String(binding.issue)} stage ${stage}`,
+                `session ${binding.sessionId ?? 'unbound'}`,
+                ...(archive === undefined
+                    ? []
+                    : [
+                        `H1 ${archive.h1.slice(0, 12)} approved; archive ` +
+                            `${archive.h2.slice(0, 12)} pending checks`,
+                    ]),
+                ...(binding.status === 'suspended'
+                    ? [`blocked: ${binding.blockedReason ?? 'session recovery required'}`]
+                    : []),
+            ].join('; '),
+            nextAction,
+        });
+    }
     return rows;
 }
 /** Render the board as a short text table. */
@@ -251,7 +304,19 @@ export function buildBoardTool(deps) {
                     approvals[pullRequest.number] = approval;
             }
             const claims = await listClaimRecords(stateRoot);
-            const rows = buildBoard(pullRequests, { approvals, claims }).filter((row) => change === undefined || row.change === change);
+            const issues = await listIssueBindings(stateRoot);
+            const archives = {};
+            for (const pullRequest of pullRequests) {
+                const record = await readMonitorRecord(stateRoot, pullRequest.number);
+                if (record?.archive !== undefined)
+                    archives[pullRequest.number] = record.archive;
+            }
+            const rows = buildBoard(pullRequests, { approvals, claims, issues, archives }).filter((row) => change === undefined ||
+                row.change === change ||
+                row.linkedChange === change ||
+                (change !== undefined &&
+                    row.issue !== undefined &&
+                    row.change === `issue #${String(row.issue)}`));
             return { rows };
         },
     };

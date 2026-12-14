@@ -19,14 +19,20 @@ export interface ScheduleTask {
     readonly prompt?: string;
     readonly rrule?: string;
     readonly status?: string;
+    readonly sessionId?: string;
 }
 /** A fresh-session delivery target that captures the automation checkout. */
-export interface NewSessionTarget {
+export type NewSessionTarget = {
     readonly kind: 'new';
     readonly create: {
         readonly cwd: string;
     };
-}
+} | {
+    readonly kind: 'new_once';
+    readonly create: {
+        readonly cwd: string;
+    };
+};
 /** The rrule timing form; the schedule subset requires one DTSTART and one RRULE line. */
 export interface RruleTiming {
     readonly kind: 'rrule';
@@ -102,6 +108,7 @@ export interface TaskPlan {
 }
 /** The one remedy for the retro job's migration gate. */
 export declare const OLD_RETRO_REMEDY = "Disable the owner's old weekly session-retro task; the daily retro job starts once that schedule is inactive";
+export declare function listAllTasks(schedule: ScheduleApi, signal?: AbortSignal): Promise<ScheduleTask[]>;
 /**
  * Apply the registry to the schedule. A task of a job that is disabled or was
  * removed from the registry is deleted on bootstrap and sync alike: the

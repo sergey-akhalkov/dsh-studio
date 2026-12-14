@@ -546,8 +546,29 @@ function acquireLock(root, now) {
         throw new RetroError(`another publisher holds the lock ${file}; wait for it to finish, or after confirming no publisher is running remove that file and retry`);
     }
 }
+/**
+ * Wait for the durable cross-process publisher lock. A second Host or process
+ * serializes its staging and publication behind the first instead of replacing
+ * the shared recovery plan.
+ */
+export async function acquirePublisherLock(root, now, waitMs = 30_000) {
+    const deadline = Date.now() + waitMs;
+    for (;;) {
+        try {
+            return acquireLock(root, now);
+        }
+        catch (error) {
+            if (!(error instanceof RetroError) ||
+                !/another publisher holds the lock/u.test(error.message) ||
+                Date.now() >= deadline) {
+                throw error;
+            }
+            await new Promise((resolve) => setTimeout(resolve, 15));
+        }
+    }
+}
 /** Remove the publisher lock this run owns; a replaced lock belongs to another run. */
-function releaseLock(lock) {
+export function releaseLock(lock) {
     try {
         const value = JSON.parse(readFileSync(lock, 'utf8'));
         const owner = isRecord(value) ? value.pid : undefined;
@@ -1482,7 +1503,7 @@ function readStashedPlan(text) {
  * cap, priority, quiet windows, and read-back, then commit private progress.
  */
 export function publishPlan(options) {
-    const lock = acquireLock(options.root, options.now);
+    const lock = options.lockHeld === true ? undefined : acquireLock(options.root, options.now);
     try {
         // Freeze the pending window locally first: every repeated external check
         // below runs after this window's plan is on disk, so a failing check leaves
@@ -1808,7 +1829,8 @@ export function publishPlan(options) {
         };
     }
     finally {
-        releaseLock(lock);
+        if (lock !== undefined)
+            releaseLock(lock);
     }
 }
 function parseArguments(argv) {
@@ -1894,7 +1916,13 @@ export function main(argv, options = {}) {
             err(`session-retro: the plan file does not exist: ${planFile}`);
             return 1;
         }
-        const result = publishPlan({ root, planFile, command, now });
+        const result = publishPlan({
+            root,
+            planFile,
+            command,
+            now,
+            ...(options.lockHeld === true ? { lockHeld: true } : {}),
+        });
         out(JSON.stringify(result, null, 2));
         return 0;
     }

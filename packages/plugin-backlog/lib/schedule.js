@@ -66,7 +66,7 @@ export function jobPrompt(job, checkoutPath, registry, options = {}) {
 export const OLD_RETRO_REMEDY = "Disable the owner's old weekly session-retro task; the daily retro job starts once that schedule is inactive";
 const PAGE_SIZE = 100;
 const MAX_PAGES = 20;
-async function listAll(schedule, signal) {
+export async function listAllTasks(schedule, signal) {
     const tasks = [];
     let offset = 0;
     for (let page = 0; page < MAX_PAGES; page += 1) {
@@ -81,6 +81,7 @@ async function listAll(schedule, signal) {
     }
     return tasks;
 }
+const listAll = listAllTasks;
 /** A task the Host still runs; a paused or ended task is not active. */
 function isActiveTask(task) {
     return task.status === undefined || task.status === 'active';

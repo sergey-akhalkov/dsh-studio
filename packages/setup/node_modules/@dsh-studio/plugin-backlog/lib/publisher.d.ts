@@ -36,6 +36,86 @@ export declare function sanitizePublicContent(text: string): {
     ok: false;
     rule: SanitizerRule;
 };
+/** The dedicated public routing marker for one persistent issue session. */
+export declare function issueSessionMarker(sessionId: string): string;
+/**
+ * Read the routing marker(s) from an issue description. Malformed or multiple
+ * conflicting markers are reported as a conflict, never trusted as authority.
+ */
+export declare function readIssueSessionMarker(body: string): {
+    readonly ok: true;
+    readonly sessionId?: string;
+} | {
+    readonly ok: false;
+    readonly reason: string;
+};
+export interface IssueSessionMarkerInput {
+    readonly root: string;
+    readonly issue: number;
+    readonly sessionId: string;
+    readonly token: string;
+    readonly gh: CommandRunner;
+    readonly signal?: AbortSignal;
+    readonly now?: string;
+}
+/**
+ * Host-only maintenance of the public issue routing marker. It reads the
+ * latest description, preserves the owner's text and unrelated markers,
+ * verifies the resulting description, and reconciles an interrupted write
+ * without issuing another edit.
+ */
+export declare function writeIssueSessionMarker(input: IssueSessionMarkerInput): Promise<{
+    readonly action: 'updated' | 'unchanged';
+    readonly body: string;
+}>;
+/** The hidden marker that identifies one verified stage report comment. */
+export declare function stageReportMarker(input: {
+    readonly issue: number;
+    readonly stage: string;
+    readonly event: string;
+}): string;
+export interface StageReportInput {
+    readonly root: string;
+    readonly issue: number;
+    readonly stage: string;
+    readonly event: string;
+    readonly ownerLogin: string;
+    readonly body: string;
+    readonly token: string;
+    readonly gh: CommandRunner;
+    readonly identity?: IdentityRecord;
+    readonly signal?: AbortSignal;
+    readonly now?: string;
+}
+/**
+ * Publish one sanitized, owner-mentioning stage report comment, with durable
+ * intent and read-back verification. A retry locates the existing report by
+ * its marker instead of posting a duplicate.
+ */
+export declare function publishStageReport(input: StageReportInput): Promise<{
+    readonly action: 'commented' | 'unchanged';
+    readonly marker: string;
+    readonly commentId?: number;
+}>;
+export interface LabelTransitionInput {
+    readonly root: string;
+    readonly issue: number;
+    readonly add: readonly string[];
+    readonly remove: readonly string[];
+    readonly token: string;
+    readonly gh: CommandRunner;
+    readonly signal?: AbortSignal;
+    readonly now?: string;
+}
+/**
+ * Replace consumed labels while preserving unrelated ones: add and confirm the
+ * destination labels first, then remove the consumed labels and verify the
+ * result. A partial replacement resumes from the observed GitHub state.
+ */
+export declare function transitionIssueLabels(input: LabelTransitionInput): Promise<{
+    readonly action: 'changed' | 'unchanged';
+    readonly labels: readonly string[];
+}>;
 /** The stable fingerprint of one finding: the job plus its normalized title. */
 export declare function fingerprintOf(job: string, title: string): string;
 export interface PublishInput {
