@@ -1874,7 +1874,6 @@ export function publishPlan(options: PublishOptions): PublishResult {
     // The saved recovery plan is replaced only after the local validation
     // below; a rejected retry leaves the previous plan untouched.
     const savedPlan = defaultPlanFile(options.root)
-    const consumedPlan = savedPlan
     // A retry of a pending window resumes the plan saved for that very window:
     // a re-collection that lost the original evidence must not apply an
     // incompatible plan and consume the recovery copy. The re-collection may
@@ -1885,43 +1884,29 @@ export function publishPlan(options: PublishOptions): PublishResult {
       progress.pending === undefined || !existsSync(savedPlan)
         ? undefined
         : readRecoveryPlan(savedPlan)
+    let reconciled = false
     if (
       recovery !== undefined &&
       recovery.window.from === window.from &&
       recovery.window.to === window.to
     ) {
       plan = reconcilePlans(recovery, plan)
+      reconciled = true
     }
+    // Read the local inputs first: validation needs the active changes and the
+    // tracked file list, and the saved plan must be written before the inventory
+    // read.
     const cap = retroJobCap(options.root)
     const storedPositions = readStoredPositions(options.root, window, options.readPositionsFile)
-    const inventory = readInventory(options.command, repository).issues
     const changes = readActiveChanges(options.command, options.root)
     const tracked = readTrackedFiles(options.command)
 
-    const state: PublishState = {
-      progress,
-      window,
-      tracked,
-      repository,
-      inventory,
-      changes,
-      plan,
-      created: [],
-      commented: [],
-      labeled: [],
-      reopened: [],
-      closed: [],
-      reconciled: [],
-      withheld: [],
-      touched: new Set<number>(),
-    }
-
-    // Validate everything this plan will publish before the new plan replaces
-    // the recovery plan: a rejected retry must still find the previous plan.
-    // A create needs the five sections; a recurrence or tracked change only
+    // Validate everything this plan will publish before it replaces the
+    // recovery plan: a rejected retry must still find the previous plan. A
+    // create needs the five sections; a recurrence or tracked change only
     // needs its comment accepted.
     for (const candidate of plan.candidates) {
-      const context = { tracked, repository: state.repository }
+      const context = { tracked, repository }
       const creates =
         candidate.title !== undefined &&
         candidate.body !== undefined &&
@@ -1951,12 +1936,33 @@ export function publishPlan(options: PublishOptions): PublishResult {
         )
       }
     }
-    // A retry of a pending window keeps an existing saved plan: it is the
-    // recovery copy of the original attempt. Only a first attempt (or a fresh
-    // window) records its validated plan now.
-    const keptRecoveryPlan = progress.pending !== undefined && existsSync(savedPlan)
-    if (!keptRecoveryPlan && resolve(options.planFile) !== resolve(savedPlan)) {
-      persistPlan(savedPlan, planText)
+    // Save the validated, reconciled plan for this window atomically before the
+    // inventory read: a failed read must leave exactly the plan a retry applies,
+    // including the candidates a re-collection added to a resumed plan. The
+    // positions are committed only once every operation succeeded, so no
+    // position advances without its plan on disk.
+    if (resolve(options.planFile) !== resolve(savedPlan)) {
+      persistPlan(savedPlan, reconciled ? `${JSON.stringify(plan, null, 2)}\n` : planText)
+    }
+
+    const inventory = readInventory(options.command, repository).issues
+
+    const state: PublishState = {
+      progress,
+      window,
+      tracked,
+      repository,
+      inventory,
+      changes,
+      plan,
+      created: [],
+      commented: [],
+      labeled: [],
+      reopened: [],
+      closed: [],
+      reconciled: [],
+      withheld: [],
+      touched: new Set<number>(),
     }
 
     // Issues this pending window already created count against the cap even
@@ -2106,7 +2112,7 @@ export function publishPlan(options: PublishOptions): PublishResult {
     // The window's positions are now committed; the saved plan and this
     // window's own positions file are consumed, while another window's file
     // stays for it.
-    rmSync(consumedPlan, { force: true })
+    rmSync(savedPlan, { force: true })
     if (storedPositions.file !== undefined) rmSync(storedPositions.file, { force: true })
 
     const quiet: Record<string, readonly string[]> = {}

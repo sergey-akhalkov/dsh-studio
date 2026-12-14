@@ -2015,6 +2015,138 @@ describe('session-retro publication', () => {
     expect(readFileSync(saved, 'utf8')).toBe(savedText)
     expect(loadProgress(progressFile(root)).pending).toEqual(window)
   })
+
+  it('saves the validated plan before the inventory read so a failed read keeps the candidate', async () => {
+    const root = await tempRepo()
+    const fake = new FakeGitHub()
+    const window = firstWindow()
+    const positions = join(root, '.dsh', 'session-retro', positionsFileName(window))
+    await mkdir(dirname(positions), { recursive: true })
+    await writeFile(
+      positions,
+      `${JSON.stringify({ from: window.from, to: window.to, processed: { session: 2 } })}\n`,
+      'utf8',
+    )
+    const tool = buildPublishTool({
+      resolveRoot: () => root,
+      command: fake.command,
+      now: () => NOW,
+      token: () => Promise.resolve(APP_TOKEN),
+    })
+    await tool.execute({ action: 'preflight', root }, {} as never)
+    const candidate = safeCandidate('inventory-loss-1', 1)
+
+    // The public inventory read inside publish fails after the Host staged the
+    // plan; the staged copy is consumed, so only the saved plan can recover it.
+    fake.apiFailure = true
+    await expect(
+      tool.execute(
+        { action: 'publish', root, plan: JSON.stringify(planFor(window, [candidate])) },
+        {} as never,
+      ),
+    ).rejects.toThrow(/inventory is incomplete/u)
+    expect(existsSync(defaultPlanFile(root))).toBe(true)
+    expect(loadProgress(progressFile(root)).pending).toEqual(window)
+
+    // The session resumes past the window and the re-collection is empty. The
+    // saved plan must still publish its candidate before the position is recorded.
+    fake.apiFailure = false
+    const resumed = (await tool.execute(
+      { action: 'publish', root, plan: JSON.stringify(planFor(window, [])) },
+      {} as never,
+    )) as { created: number[] }
+    expect(resumed.created).toHaveLength(1)
+    expect(fake.issues).toHaveLength(1)
+    expect(fake.issues[0]?.body).toContain('<!-- dsh-studio:retro-key=inventory-loss-1 -->')
+    const committed = loadProgress(progressFile(root))
+    expect(committed.pending).toBeUndefined()
+    expect(committed.processed).toEqual({ session: 2 })
+    expect(existsSync(defaultPlanFile(root))).toBe(false)
+    expect(existsSync(positions)).toBe(false)
+  })
+
+  it('saves the resumed plan with the candidate a re-collection added before publishing it', async () => {
+    const root = await tempRepo()
+    const fake = new FakeGitHub()
+    const window = firstWindow()
+    const positions = join(root, '.dsh', 'session-retro', positionsFileName(window))
+    await mkdir(dirname(positions), { recursive: true })
+    await writeFile(
+      positions,
+      `${JSON.stringify({ from: window.from, to: window.to, processed: { a: 2, b: 2 } })}\n`,
+      'utf8',
+    )
+    const tool = buildPublishTool({
+      resolveRoot: () => root,
+      command: fake.command,
+      now: () => NOW,
+      token: () => Promise.resolve(APP_TOKEN),
+    })
+    await tool.execute({ action: 'preflight', root }, {} as never)
+
+    // The first attempt publishes nothing: the create response is refused.
+    fake.failCreates = true
+    await expect(
+      tool.execute(
+        {
+          action: 'publish',
+          root,
+          plan: JSON.stringify(planFor(window, [safeCandidate('two-failures-a', 1)])),
+        },
+        {} as never,
+      ),
+    ).rejects.toThrow(/create refused/u)
+
+    // The re-collection adds candidate B and finds the existing issue A matches.
+    const existing = fake.seed({ number: 7, labels: ['retro'], body: 'An existing idea.' })
+    const added = safeCandidate('two-failures-b', 2)
+    await expect(
+      tool.execute(
+        {
+          action: 'publish',
+          root,
+          plan: JSON.stringify(
+            planFor(window, [
+              {
+                key: 'two-failures-a',
+                rank: 1,
+                match: 7,
+                comment: 'The same idea was observed again while the publication was pending.',
+              },
+              added,
+            ]),
+          ),
+        },
+        {} as never,
+      ),
+    ).rejects.toThrow(/create refused/u)
+    // A published its comment; B's create still failed. The saved plan must be
+    // the reconciled one, or the retry closes the window without publishing B.
+    expect(existing.comments).toHaveLength(1)
+    const saved = JSON.parse(readFileSync(defaultPlanFile(root), 'utf8')) as Plan
+    expect(saved.candidates.map((candidate) => candidate.key)).toEqual([
+      'two-failures-a',
+      'two-failures-b',
+    ])
+
+    // The session resumes past the window and the re-collection is empty.
+    fake.failCreates = false
+    const resumed = (await tool.execute(
+      { action: 'publish', root, plan: JSON.stringify(planFor(window, [])) },
+      {} as never,
+    )) as { created: number[] }
+    expect(resumed.created).toHaveLength(1)
+    expect(
+      fake.issues.filter((issue) =>
+        issue.body.includes('<!-- dsh-studio:retro-key=two-failures-b -->'),
+      ),
+    ).toHaveLength(1)
+    const committed = loadProgress(progressFile(root))
+    expect(committed.pending).toBeUndefined()
+    expect(committed.processed).toEqual({ a: 2, b: 2 })
+    expect(existsSync(defaultPlanFile(root))).toBe(false)
+    expect(existsSync(positions)).toBe(false)
+  })
 })
 
 describe('session-retro quiet-window safety', () => {
