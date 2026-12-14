@@ -2977,7 +2977,12 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
       if (reviewStep === undefined) continue
       const pending = pendingStep(run)
       const coverage = definition.steps.find((step) => step.id === pending)
-      if (coverage?.evidence?.source !== 'task-review-coverage') continue
+      if (
+        coverage?.evidence?.kind !== 'check' ||
+        coverage.evidence.source !== 'task-review-coverage'
+      ) {
+        continue
+      }
       await withRunLock(run.id, async () => {
         const current = await readAuthenticatedRun(workspace, run.id, auth)
         if (current === undefined) return
