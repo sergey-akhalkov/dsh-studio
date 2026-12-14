@@ -9,6 +9,7 @@ import {
   type IssueBinding,
   type IssueDeliveryRecord,
   readIssueBinding,
+  reconcileExpiration,
   recordIssueSession,
   releaseIssueDispatch,
   reserveIssueBinding,
@@ -453,6 +454,35 @@ export async function deliverIssueWork(input: IssueDeliveryInput): Promise<Issue
   }
   const deadline = Date.now() + (input.waitMs ?? 30_000)
   const runId = input.runId ?? `issue-delivery-${String(input.issue)}`
+  // An expired dispatch must be reconciled against the locally recorded
+  // delivery/tracker state before a replacement is granted.
+  await reconcileExpiration(input.root, {
+    clock,
+    confirm: async (_fact, unfinished) => {
+      for (const work of unfinished) {
+        if (work.kind !== 'dispatch' || work.issue === undefined) continue
+        const current = await readIssueBinding(input.root, work.issue)
+        const prefix = `${String(work.issue)}/`
+        const deliveryId = work.key.startsWith(prefix) ? work.key.slice(prefix.length) : work.key
+        const recorded = current?.deliveries.find((delivery) => delivery.id === deliveryId)
+        const verified = recorded?.status === 'confirmed' && current?.sessionId !== undefined
+        await appendJournalEntry(input.root, {
+          kind: 'dispatch',
+          key: work.key,
+          phase: verified ? 'confirmed' : 'refused',
+          issue: work.issue,
+          ...(work.owner === undefined ? {} : { owner: work.owner }),
+          ...(work.attempt === undefined ? {} : { attempt: work.attempt }),
+          data: {
+            observed: recorded?.status ?? 'missing',
+            delivery: deliveryId,
+            verified,
+          },
+        })
+      }
+      return true
+    },
+  })
   let acquired: Awaited<ReturnType<typeof acquireIssueDispatch>>
   for (;;) {
     acquired = await acquireIssueDispatch({

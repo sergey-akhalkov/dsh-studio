@@ -6,14 +6,22 @@ import { afterEach, describe, expect, it } from 'vitest'
 import type { CommandResult, CommandRunner } from '../src/host/command.ts'
 import { parseBacklogConfig } from '../src/host/config.ts'
 import type { GithubApi } from '../src/host/github.ts'
-import type { AutomationReceiptApi, ReviewStatusApi } from '../src/host/implementation.ts'
+import {
+  type AutomationReceiptApi,
+  commitArchive,
+  type ReviewStatusApi,
+} from '../src/host/implementation.ts'
 import {
   acceptedMonitorApproval,
   buildMonitorTool,
+  failedAttemptKeys,
   ignoredReviewLines,
   type MonitorEntry,
   monitorChecksGreen,
+  outstandingRemarks,
   planMonitor,
+  remarkReplyConfirmed,
+  replyMarker,
 } from '../src/host/monitor.ts'
 import {
   readApproval,
@@ -67,6 +75,7 @@ interface ApiCall {
   readonly method: string
   readonly path: string
   readonly body?: unknown
+  readonly token?: string
 }
 
 class Api implements GithubApi {
@@ -87,11 +96,13 @@ class Api implements GithubApi {
     readonly method: string
     readonly path: string
     readonly body?: unknown
+    readonly token?: string
   }): Promise<{ readonly status: number; readonly data: T }> {
     this.calls.push({
       method: request.method,
       path: request.path,
       ...(request.body === undefined ? {} : { body: request.body }),
+      ...(typeof request.token === 'string' ? { token: request.token } : {}),
     })
     return Promise.resolve(
       this.handle(request.method, request.path, request.body) as {
@@ -256,6 +267,386 @@ describe('monitor review filter', () => {
     expect(
       plan({ pullRequest: { ...entry().pullRequest, headRepositoryOwner: 'fork' } })?.action,
     ).toBe('ignore')
+  })
+})
+
+describe('monitor context and successor rules', () => {
+  it('merges the verified archive successor on the standing H1 approval without asking for H2 approval', () => {
+    const entryWith = (overrides: Partial<MonitorEntry> = {}): MonitorEntry =>
+      entry({
+        pullRequest: {
+          ...entry().pullRequest,
+          headRefName: 'automation/impl/auth',
+          headRefOid: NEXT,
+        },
+        presentation: { headSha: HEAD, presentedAt: PRESENTED_AT, commentId: 1 },
+        reviews: [
+          {
+            id: 5,
+            login: 'owner',
+            state: 'APPROVED',
+            commitId: HEAD,
+            submittedAt: APPROVED_AT,
+          },
+        ],
+        approval: { reviewId: 5, commitSha: HEAD, approvedAt: APPROVED_AT },
+        monitor: {
+          processedReviews: [5],
+          archive: {
+            change: 'auth',
+            pullRequest: 5,
+            h1: HEAD,
+            h2: NEXT,
+            archivedAt: new Date(NOW).toISOString(),
+          },
+        },
+        receipt: 'match',
+        integration: true,
+        ...overrides,
+      })
+    const merged = planMonitor({
+      entries: [entryWith()],
+      identity: IDENTITY,
+      repository: REPOSITORY,
+      now: NOW,
+    })[0]
+    expect(merged?.action).toBe('merge')
+    expect(merged?.reasons.join(' ')).toMatch(/no H2 approval/u)
+    // Revoking the H1 approval cancels the archive merge; no H2 approval is requested.
+    const revoked = planMonitor({
+      entries: [entryWith({ reviews: [] })],
+      identity: IDENTITY,
+      repository: REPOSITORY,
+      now: NOW,
+    })[0]
+    expect(revoked?.action).toBe('wait')
+    expect(revoked?.reasons.join(' ')).toMatch(/H1 approval is dismissed|no H2 approval/u)
+  })
+
+  it('routes two owner comments with equal timestamps by event identity', () => {
+    const remarks = outstandingRemarks(
+      entry({
+        comments: [
+          { id: 101, login: 'owner', createdAt: '2026-01-01T02:00:00.000Z', body: 'first' },
+          { id: 102, login: 'owner', createdAt: '2026-01-01T02:00:00.000Z', body: 'second' },
+        ],
+      }),
+      IDENTITY,
+    )
+    expect(remarks.map((remark) => remark.id)).toEqual(['comment:101', 'comment:102'])
+    const decision = plan({
+      comments: [
+        { id: 101, login: 'owner', createdAt: '2026-01-01T02:00:00.000Z', body: 'first' },
+        { id: 102, login: 'owner', createdAt: '2026-01-01T02:00:00.000Z', body: 'second' },
+      ],
+    })
+    expect(decision?.action).toBe('update')
+    expect(decision?.remarks?.map((remark) => remark.id)).toEqual(['comment:101', 'comment:102'])
+  })
+
+  it('processes an edited owner remark as a new revision and confirms its reply before completion', async () => {
+    const first = outstandingRemarks(
+      entry({
+        comments: [
+          { id: 101, login: 'owner', createdAt: '2026-01-01T02:00:00.000Z', body: 'fix one' },
+        ],
+      }),
+      IDENTITY,
+    )[0]
+    if (first === undefined) throw new Error('missing remark')
+    const processed = { 'comment:101': first.revision }
+    expect(
+      outstandingRemarks(
+        entry({
+          monitor: { processedRemarks: processed },
+          comments: [
+            { id: 101, login: 'owner', createdAt: '2026-01-01T02:00:00.000Z', body: 'fix one' },
+          ],
+        }),
+        IDENTITY,
+      ),
+    ).toEqual([])
+    const edited = outstandingRemarks(
+      entry({
+        monitor: { processedRemarks: processed },
+        comments: [
+          {
+            id: 101,
+            login: 'owner',
+            createdAt: '2026-01-01T02:00:00.000Z',
+            updatedAt: '2026-01-01T03:00:00.000Z',
+            body: 'fix one and two',
+          },
+        ],
+      }),
+      IDENTITY,
+    )
+    expect(edited).toHaveLength(1)
+    expect(edited[0]?.revision).not.toBe(first.revision)
+    // A reply without the matching revision marker does not confirm the edit.
+    const noMarker = entry({
+      comments: [
+        {
+          id: 501,
+          login: IDENTITY.appLogin,
+          createdAt: '2026-01-01T03:05:00.000Z',
+          body: 'Done',
+        },
+      ],
+    })
+    expect(remarkReplyConfirmed(noMarker, edited[0] ?? first, IDENTITY.appLogin)).toBe(false)
+    const withMarker = entry({
+      comments: [
+        {
+          id: 502,
+          login: IDENTITY.appLogin,
+          createdAt: '2026-01-01T03:05:00.000Z',
+          body: `Addressed.\n\n${replyMarker(edited[0] ?? first)}`,
+        },
+      ],
+    })
+    expect(remarkReplyConfirmed(withMarker, edited[0] ?? first, IDENTITY.appLogin)).toBe(true)
+
+    const comments = [
+      {
+        id: 101,
+        user: { login: 'owner' },
+        created_at: '2026-01-01T02:00:00.000Z',
+        body: 'fix one and two',
+        updated_at: '2026-01-01T03:00:00.000Z',
+      },
+      {
+        id: 502,
+        user: { login: IDENTITY.appLogin },
+        created_at: '2026-01-01T03:05:00.000Z',
+        body: `Addressed.\n\n${replyMarker(edited[0] ?? first)}`,
+      },
+    ]
+    const current = await harness({ comments })
+    const confirmed = (await current.tool.execute(
+      { action: 'confirm-reply', pullRequest: 5 },
+      EXEC,
+    )) as { ok: boolean; confirmed: string[] }
+    expect(confirmed).toMatchObject({ ok: true, confirmed: ['comment:101'] })
+    expect((await readMonitorRecord(current.root, 5))?.processedRemarks?.['comment:101']).toBe(
+      (edited[0] ?? first).revision,
+    )
+  })
+
+  it('counts distinct failed CI attempts not repeated polls or multiple check jobs', async () => {
+    expect(
+      failedAttemptKeys(
+        [
+          {
+            name: 'lint',
+            status: 'completed',
+            conclusion: 'failure',
+            runId: 10,
+            runAttempt: 1,
+            headSha: HEAD,
+          },
+          {
+            name: 'test',
+            status: 'completed',
+            conclusion: 'failure',
+            runId: 10,
+            runAttempt: 1,
+            headSha: HEAD,
+          },
+        ],
+        HEAD,
+      ),
+    ).toEqual([`${HEAD}:10:1`])
+    const failedChecks = [
+      {
+        name: 'ci',
+        status: 'completed',
+        conclusion: 'failure',
+        head_sha: HEAD,
+        check_suite: { id: 10 },
+        run_attempt: 1,
+      },
+    ]
+    const current = await harness({ checks: failedChecks })
+    await writePresentation(current.root, 5, {
+      headSha: HEAD,
+      presentedAt: PRESENTED_AT,
+      commentId: 1,
+    })
+    await current.tool.execute({ action: 'scan' }, EXEC)
+    expect((await readMonitorRecord(current.root, 5))?.failures).toBe(1)
+    // A repeated poll of the same attempt and a second failed job in it do not count again.
+    failedChecks[0] = { ...failedChecks[0]!, name: 'ci', run_attempt: 1 }
+    await current.tool.execute({ action: 'scan' }, EXEC)
+    expect((await readMonitorRecord(current.root, 5))?.failures).toBe(1)
+    failedChecks[0] = { ...failedChecks[0]!, run_attempt: 2 }
+    await current.tool.execute({ action: 'scan' }, EXEC)
+    expect((await readMonitorRecord(current.root, 5))?.failures).toBe(2)
+  })
+
+  it('discovers an owner stage request from issue events on a later page and stops on incomplete evidence', async () => {
+    const page1 = Array.from({ length: 100 }, (_, index) => ({
+      id: index + 1,
+      event: 'labeled',
+      label: { name: `other-${String(index)}` },
+      actor: { login: 'owner' },
+      issue: { number: 1 },
+    }))
+    const later = await harness({
+      apiHandler: (method, path) => {
+        if (method === 'GET' && path.includes('/issues/events')) {
+          return pageOf(path) === 1
+            ? { status: 200, data: page1 }
+            : {
+                status: 200,
+                data: [
+                  {
+                    id: 777,
+                    event: 'labeled',
+                    label: { name: 'openspec-propose' },
+                    actor: { login: 'owner' },
+                    issue: { number: 7 },
+                    created_at: '2026-01-01T00:00:00.000Z',
+                  },
+                ],
+              }
+        }
+        return undefined
+      },
+    })
+    const scanned = (await later.tool.execute({ action: 'scan' }, EXEC)) as {
+      issueRequests: Array<{ issue: number; stage: string; eventId: string }>
+    }
+    expect(scanned.issueRequests).toEqual([
+      { issue: 7, stage: 'propose', eventId: '777', label: 'openspec-propose', actor: 'owner' },
+    ])
+    const incomplete = await harness({
+      apiHandler: (method, path) => {
+        if (method === 'GET' && path.includes('/issues/events')) {
+          return pageOf(path) === 1
+            ? { status: 200, data: page1 }
+            : { status: 503, data: { message: 'unavailable' } }
+        }
+        return undefined
+      },
+    })
+    await expect(incomplete.tool.execute({ action: 'scan' }, EXEC)).rejects.toThrow(
+      /issue label events could not be read/u,
+    )
+  })
+
+  it('renews the installation token at operation boundaries without owner fallback', async () => {
+    const current = await harness()
+    const tokens = ['ghs_first', 'ghs_second']
+    let minted = 0
+    const tool = buildMonitorTool({
+      resolveRoot: () => current.root,
+      gh: current.gh,
+      git: current.git,
+      token: () => {
+        const value = tokens[Math.min(minted, tokens.length - 1)] ?? 'ghs_first'
+        minted += 1
+        return Promise.resolve(value)
+      },
+      api: current.api,
+      receipts: () => current.receipts,
+      reviews: () => current.reviews,
+      readConfig: () => ({
+        ...parseBacklogConfig(undefined, current.root),
+        repository: 'owner/repo',
+      }),
+      now: () => NOW,
+    })
+    await tool.execute({ action: 'scan' }, EXEC)
+    expect(minted).toBeGreaterThanOrEqual(2)
+    expect(current.api.calls.some((call) => call.token === 'ghs_first')).toBe(true)
+    expect(current.api.calls.some((call) => call.token === 'ghs_second')).toBe(true)
+  })
+
+  it('refuses archive work when the monitor lock expires during a slow git read', async () => {
+    const current = await harness()
+    await writePresentation(current.root, 5, {
+      headSha: HEAD,
+      presentedAt: PRESENTED_AT,
+      commentId: 1,
+    })
+    await writeApproval(current.root, 5, { reviewId: 5, commitSha: HEAD, approvedAt: APPROVED_AT })
+    await mkdir(join(current.root, '.dsh', 'backlog', 'archives'), { recursive: true })
+    await writeFile(
+      join(current.root, '.dsh', 'backlog', 'archives', '5.json'),
+      `${JSON.stringify({ change: 'auth', pullRequest: 5, h1: HEAD, preparedAt: new Date(APPROVED_AT).toISOString() })}\n`,
+      'utf8',
+    )
+    await mkdir(join(current.root, 'openspec', 'changes', 'archive', '2026-01-01-auth'), {
+      recursive: true,
+    })
+    const nowHolder = { value: NOW }
+    const { acquireCheckoutLock } = await import('../src/host/state.ts')
+    const lockGit = new Stub((command, args) =>
+      command === 'git' && args[0] === 'rev-parse' ? ok('automation/impl/auth\n') : ok(),
+    )
+    await acquireCheckoutLock({
+      root: current.root,
+      job: 'monitor',
+      runId: 'run-1',
+      git: lockGit,
+      ttlMs: 1_000,
+      waitMs: 0,
+      now: () => NOW,
+    })
+    const slowGit = new Stub((command, args) => {
+      if (command === 'git' && args[0] === 'rev-parse' && args[1] === '--abbrev-ref') {
+        return ok('automation/impl/auth\n')
+      }
+      if (command === 'git' && args[0] === 'rev-parse') {
+        nowHolder.value = NOW + 5_000
+        return ok(`${HEAD}\n`)
+      }
+      if (command === 'git' && args[0] === 'status') {
+        return ok(
+          ' D openspec/changes/auth/proposal.md\n?? openspec/changes/archive/2026-01-01-auth/proposal.md\n',
+        )
+      }
+      return ok()
+    })
+    const gh = new Stub((command, args) => {
+      if (command === 'gh' && args[0] === 'pr' && args[1] === 'view') {
+        return ok(
+          JSON.stringify({
+            headRefName: 'automation/impl/auth',
+            headRefOid: HEAD,
+            state: 'OPEN',
+            reviews: [
+              {
+                id: 5,
+                author: { login: 'owner' },
+                state: 'APPROVED',
+                commit: { oid: HEAD },
+                submittedAt: APPROVED_AT,
+              },
+            ],
+          }),
+        )
+      }
+      return ok()
+    })
+    const result = await commitArchive({
+      root: current.root,
+      change: 'auth',
+      pullRequest: 5,
+      git: slowGit,
+      gh,
+      receipts: current.receipts,
+      runId: 'run-1',
+      job: 'monitor',
+      token: 'app-token',
+      h1: HEAD,
+      now: NOW,
+      clock: () => nowHolder.value,
+    })
+    expect(result.ok).toBe(false)
+    expect(result.reason).toMatch(/expired/u)
+    expect(slowGit.calls.some((call) => call.args[0] === 'commit')).toBe(false)
   })
 })
 
@@ -522,11 +913,15 @@ async function harness(
     if (method === 'GET' && path.includes('/check-runs')) {
       return { status: 200, data: { check_runs: options.checks ?? greenChecks() } }
     }
+    if (method === 'GET' && path.includes('/issues/events')) {
+      return { status: 200, data: [] }
+    }
     if (method === 'POST' && path.includes('/comments')) {
       return { status: 201, data: { id: 71 } }
     }
     return { status: 404, data: {} }
   })
+  const labels = new Map<number, string[]>()
   const gh = new Stub((command, args) => {
     if (command === 'gh' && args[0] === 'pr' && args[1] === 'list') {
       return ok(
@@ -542,6 +937,37 @@ async function harness(
           },
         ]),
       )
+    }
+    if (command === 'gh' && args[0] === 'pr' && args[1] === 'view') {
+      return ok(JSON.stringify({ number: 5, state: 'MERGED', body: 'Refs #7\n' }))
+    }
+    if (command === 'gh' && args[0] === 'pr' && args[1] === 'merge') return ok()
+    if (command === 'gh' && args[0] === 'issue' && args[1] === 'view') {
+      const issue = Number(args[2])
+      return ok(
+        JSON.stringify({
+          number: issue,
+          state: 'OPEN',
+          labels: (labels.get(issue) ?? []).map((name) => ({ name })),
+        }),
+      )
+    }
+    if (command === 'gh' && args[0] === 'issue' && args[1] === 'edit') {
+      const issue = Number(args[2])
+      const current = labels.get(issue) ?? []
+      for (let index = 0; index < args.length; index += 1) {
+        if (args[index] === '--add-label') {
+          const label = args[index + 1] ?? ''
+          if (label !== '' && !current.includes(label)) current.push(label)
+        }
+        if (args[index] === '--remove-label') {
+          const label = args[index + 1] ?? ''
+          const at = current.indexOf(label)
+          if (at !== -1) current.splice(at, 1)
+        }
+      }
+      labels.set(issue, current)
+      return ok()
     }
     return ok()
   })
@@ -824,7 +1250,7 @@ describe('monitor write actions', () => {
     expect(call?.args).toContain('--merge')
   })
 
-  it('records the H2 approval without signing a second receipt', async () => {
+  it('never requests a second approval for the archive-only successor', async () => {
     const { root, receipts, tool } = await harness()
     await writePresentation(root, 5, { headSha: HEAD, presentedAt: PRESENTED_AT, commentId: 1 })
     await writeMonitorRecord(root, 5, {
@@ -840,9 +1266,9 @@ describe('monitor write actions', () => {
       ok: boolean
       reviewId: number
     }
-    expect(approved).toMatchObject({ ok: true, reviewId: 5 })
+    expect(approved).toMatchObject({ ok: false })
     expect(receipts.issued).toHaveLength(0)
-    expect(await readApproval(root, 5)).toMatchObject({ commitSha: HEAD })
+    expect(await readApproval(root, 5)).toBeUndefined()
   })
 
   it('updates a conflicting branch with a base merge and never a force-push', async () => {

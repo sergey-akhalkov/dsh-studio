@@ -935,6 +935,10 @@ export interface MonitorRecord {
   readonly failures?: number
   /** The newest owner remark already handled; an older remark never re-triggers. */
   readonly remarksProcessedAt?: string
+  /** Processed owner remark revisions by GitHub event identity. */
+  readonly processedRemarks?: Readonly<Record<string, string>>
+  /** The check attempt identity of the last counted failed attempt. */
+  readonly failureKey?: string
   /** The archive commit state of an implementation pull request. */
   readonly archive?: ArchiveRecord
 }
