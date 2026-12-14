@@ -61,7 +61,7 @@ describe('selectPagesArtifact', () => {
 describe('createGitHubArtifactsClient', () => {
   it('lists the run artifacts with a read-only GET', async () => {
     const fetchImpl = vi.fn(
-      async () =>
+      async (_input: string | URL | Request, _init?: RequestInit) =>
         new Response(
           JSON.stringify({
             total_count: 2,
@@ -86,14 +86,16 @@ describe('createGitHubArtifactsClient', () => {
       artifact(13, { expired: true }),
     ])
     expect(fetchImpl).toHaveBeenCalledTimes(1)
-    const [url, init] = fetchImpl.mock.calls[0] ?? []
+    const call = fetchImpl.mock.calls[0]
+    if (call === undefined) throw new Error('fetch was not called')
+    const [url, init] = call
     expect(url).toBe(
       'https://api.example.test/repos/owner/repo/actions/runs/77/artifacts?per_page=100',
     )
-    const headers = new Headers((init as RequestInit | undefined)?.headers)
+    const headers = new Headers(init?.headers)
     expect(headers.get('authorization')).toBe('Bearer read-token')
     expect(headers.get('accept')).toBe('application/vnd.github+json')
-    expect((init as RequestInit | undefined)?.method).toBeUndefined()
+    expect(init?.method).toBeUndefined()
   })
 
   it('rejects a non-2xx response instead of treating it as an empty artifact list', async () => {

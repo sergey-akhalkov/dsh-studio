@@ -6,6 +6,7 @@ import { parse } from 'yaml'
 interface Step {
   id?: string
   name?: string
+  if?: string
   uses?: string
   with?: Record<string, unknown>
   run?: string
