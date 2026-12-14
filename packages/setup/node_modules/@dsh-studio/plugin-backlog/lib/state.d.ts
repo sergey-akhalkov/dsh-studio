@@ -269,14 +269,20 @@ export interface PendingPublication {
     readonly labels?: readonly string[];
 }
 /**
- * One occurrence comment journaled before it was sent. It stays until a
- * read-back confirms the comment, the issue state, and the labels, so an
+ * One occurrence comment journaled before it was sent. It stays until a later
+ * read or write confirms the comment, the issue state, and the labels, so an
  * uncertain update is never silently forgotten.
  */
 export interface PendingEvent {
     readonly fingerprint: string;
     readonly occurrence: string;
     readonly startedAt: string;
+    /**
+     * The exact labels the update required. A later read confirms the event only
+     * when every one is present; absent on an older note, which no other event's
+     * read may confirm.
+     */
+    readonly labels?: readonly string[];
 }
 export interface PublicationFinding {
     readonly issue: number;
