@@ -14,6 +14,7 @@ import { currentSpecDigest, reviewDigest } from '../src/host/evidence.ts'
 import { defaultGit } from '../src/host/git.ts'
 import { reviewInputTree, scopedReviewTree } from '../src/host/review-snapshot.ts'
 import {
+  assignmentReviewStatus,
   createSettledReviewCache,
   enrichLiveReviewDiagnostics,
   enrichSettledReviewDiagnostics,
@@ -22,6 +23,7 @@ import {
   live,
   MAX_RETAINED_REVIEWS,
   mergeSettledReviews,
+  REVIEW_LIVE_EXPIRY_MS,
   type ReviewDueEntry,
   type ReviewFeed,
   type ReviewLiveCandidate,
@@ -58,6 +60,200 @@ afterEach(async () => {
       await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
     }),
   )
+})
+
+describe('assignment-aware review status', () => {
+  const head = 'a'.repeat(40)
+  const gitAt = (revision = head) =>
+    ((args: readonly string[]) =>
+      Promise.resolve(Buffer.from(args[0] === 'rev-parse' ? `${revision}\n` : ''))) as never
+  const sectionRecord = async (
+    workspace: string,
+    verdict: 'PASS' | 'FINDINGS' | 'ERROR' = 'PASS',
+    covered: readonly string[] = [taskId('One')],
+  ) => {
+    await writeJson(
+      workspace,
+      `.dsh/workflows/records/task-review/${CHANGE}/tasks/${sectionRecordId('Runtime')}.json`,
+      {
+        definition: 'task-review',
+        rule: 'task-review',
+        change: CHANGE,
+        phase: 'task',
+        scope: 'task',
+        taskId: sectionRecordId('Runtime'),
+        section: 'Runtime',
+        sectionTitle: 'Runtime',
+        taskIds: covered,
+        digest: 'c'.repeat(64),
+        verdict,
+        findings:
+          verdict === 'PASS'
+            ? []
+            : [{ severity: 'P1', class: 'missing-test', title: 'f', evidence: 'e', fix: 'x' }],
+        target: { provider: 'codex-subagent' },
+        reviewer: 'reviewer',
+        session: 'session-1',
+        runId: runIdFor(1),
+        time: '2026-01-01T00:00:00.000Z',
+      },
+    )
+  }
+  it('binds a section assignment to its worktree, revision, section identity, run, digest and complete checked set', async () => {
+    const workspace = await tempWorkspace()
+    await writeTasks(workspace, '## Runtime\n\n- [x] 1.1 One\n\n## Tests\n\n- [x] 2.1 Two\n')
+    await sectionRecord(workspace)
+    const request = {
+      change: CHANGE,
+      startingRevision: head,
+      kind: 'section' as const,
+      sectionKey: 'Runtime',
+      headingOrdinal: 1,
+      assignedTaskIds: [taskId('One')],
+      runId: runIdFor(1),
+      reviewedInputsDigest: 'c'.repeat(64),
+    }
+    const options = { runGit: gitAt(), definitions: shipped }
+    const status = await assignmentReviewStatus(workspace, request, options)
+    expect(status).toMatchObject({
+      status: 'current-pass',
+      current: true,
+      revision: head,
+      sectionKey: 'Runtime',
+      headingOrdinal: 1,
+      checkedTaskIds: [taskId('One')],
+      runId: runIdFor(1),
+    })
+    // Repeated reads return the same observation and never write evidence.
+    expect(await assignmentReviewStatus(workspace, request, options)).toEqual(status)
+    const wrongWorktree = await tempWorkspace()
+    expect(
+      (
+        await assignmentReviewStatus(wrongWorktree, request, {
+          runGit: gitAt(),
+          definitions: shipped,
+        })
+      ).status,
+    ).toBe('missing')
+    expect(
+      (
+        await assignmentReviewStatus(
+          workspace,
+          { ...request, startingRevision: 'b'.repeat(40) },
+          options,
+        )
+      ).status,
+    ).toBe('stale')
+    expect(
+      (
+        await assignmentReviewStatus(
+          workspace,
+          { ...request, assignedTaskIds: [taskId('Two')] },
+          options,
+        )
+      ).status,
+    ).toBe('stale')
+    expect(
+      (await assignmentReviewStatus(workspace, { ...request, runId: runIdFor(9) }, options)).status,
+    ).toBe('stale')
+    // A newly checked task invalidates the old checked set.
+    await writeTasks(workspace, '## Runtime\n\n- [x] 1.1 One\n- [x] 1.2 Three\n')
+    expect((await assignmentReviewStatus(workspace, request, options)).status).toBe('stale')
+    await writeTasks(workspace, '## Runtime\n\n- [x] 1.1 One\n')
+    await sectionRecord(workspace, 'FINDINGS')
+    expect((await assignmentReviewStatus(workspace, request, options)).status).toBe(
+      'current-findings',
+    )
+    await sectionRecord(workspace, 'ERROR')
+    expect((await assignmentReviewStatus(workspace, request, options)).status).toBe('current-error')
+  })
+  it('checks whole-spec, individual-task and integration assignments against current inputs', async () => {
+    const workspace = await tempWorkspace()
+    await writeTasks(workspace, '## Runtime\n\n- [x] 1.1 One\n')
+    await writeArtifact(workspace, `openspec/changes/${CHANGE}/proposal.md`, '# Plan\n')
+    const digest = (await currentSpecDigest(workspace, CHANGE)) as string
+    await writeJson(workspace, `.dsh/workflows/records/spec-review/${CHANGE}/spec.json`, {
+      rule: 'spec-review',
+      change: CHANGE,
+      phase: 'spec',
+      scope: 'whole',
+      verdict: 'PASS',
+      findings: [],
+      digest,
+      time: '2026-01-01T00:00:00.000Z',
+      target: { provider: 'codex-subagent' },
+    })
+    const options = { runGit: gitAt(), definitions: shipped }
+    expect(
+      (
+        await assignmentReviewStatus(
+          workspace,
+          { change: CHANGE, kind: 'whole-spec', reviewedInputsDigest: digest },
+          options,
+        )
+      ).status,
+    ).toBe('current-pass')
+    await writeArtifact(workspace, `openspec/changes/${CHANGE}/proposal.md`, '# Plan changed\n')
+    expect(
+      (await assignmentReviewStatus(workspace, { change: CHANGE, kind: 'whole-spec' }, options))
+        .status,
+    ).toBe('stale')
+    await writeJson(
+      workspace,
+      `.dsh/workflows/records/integration-review/${CHANGE}/integration.json`,
+      {
+        rule: 'integration-review',
+        change: CHANGE,
+        phase: 'integration',
+        scope: 'whole',
+        verdict: 'PASS',
+        findings: [],
+        digest: 'd'.repeat(64),
+        time: '2026-01-01T00:00:00.000Z',
+        target: { provider: 'codex-subagent' },
+      },
+    )
+    const integration = await assignmentReviewStatus(
+      workspace,
+      { change: CHANGE, kind: 'integration' },
+      options,
+    )
+    expect(['missing', 'stale', 'current-pass']).toContain(integration.status)
+    await writeJson(
+      workspace,
+      `.dsh/workflows/records/task-review/${CHANGE}/tasks/${taskId('One')}.json`,
+      {
+        definition: 'task-review',
+        rule: 'task-review',
+        change: CHANGE,
+        phase: 'task',
+        scope: 'task',
+        taskId: taskId('One'),
+        digest: 'e'.repeat(64),
+        verdict: 'PASS',
+        findings: [],
+        target: { provider: 'codex-subagent' },
+        reviewer: 'reviewer',
+        session: 'session-1',
+        runId: runIdFor(2),
+        time: '2026-01-01T00:00:00.000Z',
+      },
+    )
+    const task = await assignmentReviewStatus(
+      workspace,
+      {
+        change: CHANGE,
+        kind: 'task',
+        taskId: taskId('One'),
+        assignedTaskIds: [taskId('One')],
+        runId: runIdFor(2),
+        reviewedInputsDigest: 'e'.repeat(64),
+      },
+      options,
+    )
+    expect(task.status).toBe('current-pass')
+    expect(task.checkedTaskIds).toEqual([taskId('One')])
+  })
 })
 
 async function tempWorkspace(): Promise<string> {
@@ -661,6 +857,113 @@ describe('integration review summary', () => {
   })
 })
 
+describe('integration review summary committed inputs', () => {
+  const gitText = (workspace: string, ...args: string[]): string =>
+    execFileSync('git', args, { cwd: workspace, encoding: 'utf8' }).trim()
+
+  const commitEngine = async (workspace: string, content: string): Promise<void> => {
+    await writeArtifact(workspace, 'src/engine.ts', content)
+    execFileSync('git', ['add', 'src/engine.ts'], { cwd: workspace, stdio: 'ignore' })
+    execFileSync('git', ['commit', '-m', 'edit engine'], { cwd: workspace, stdio: 'ignore' })
+  }
+
+  it('keeps a current PASS when the reviewed revision is unchanged', async () => {
+    const workspace = await tempWorkspace()
+    const specDigest = await completePlan(workspace)
+    gitRepo(workspace)
+    const reviewedHead = gitText(workspace, 'rev-parse', 'HEAD')
+    const scopeDigest = await scopedDigestOf(workspace, specDigest)
+    await writeJson(
+      workspace,
+      INTEGRATION_RECORD,
+      integrationValue('a'.repeat(64), { scopeDigest, reviewedHead }),
+    )
+    const summary = await reviewSummary(workspace, CHANGE, undefined, {
+      integration: shippedIntegrationEvidence(),
+    })
+    expect(summary?.integration).toMatchObject({ verdict: 'PASS', current: true })
+  })
+
+  it('marks outdated when a committed implementation edit is followed by a restored worktree', async () => {
+    const workspace = await tempWorkspace()
+    const specDigest = await completePlan(workspace)
+    gitRepo(workspace)
+    const reviewedHead = gitText(workspace, 'rev-parse', 'HEAD')
+    const scopeDigest = await scopedDigestOf(workspace, specDigest)
+    await writeJson(
+      workspace,
+      INTEGRATION_RECORD,
+      integrationValue('a'.repeat(64), { scopeDigest, reviewedHead }),
+    )
+    await commitEngine(workspace, 'export const engine = 2\n')
+    await writeArtifact(workspace, 'src/engine.ts', 'export const engine = 1\n')
+    expect(await scopedDigestOf(workspace, specDigest)).toBe(scopeDigest)
+    const summary = await reviewSummary(workspace, CHANGE, undefined, {
+      integration: shippedIntegrationEvidence(),
+    })
+    expect(summary?.integration).toMatchObject({ verdict: 'PASS', current: false })
+  })
+
+  it('marks outdated when the reviewed revision is not contained in the branch', async () => {
+    const workspace = await tempWorkspace()
+    const specDigest = await completePlan(workspace)
+    gitRepo(workspace)
+    const baseBranch = gitText(workspace, 'rev-parse', '--abbrev-ref', 'HEAD')
+    gitText(workspace, 'checkout', '-b', 'side-review')
+    await commitEngine(workspace, 'export const engine = 3\n')
+    const sideHead = gitText(workspace, 'rev-parse', 'HEAD')
+    gitText(workspace, 'checkout', baseBranch)
+    const scopeDigest = await scopedDigestOf(workspace, specDigest)
+    await writeJson(
+      workspace,
+      INTEGRATION_RECORD,
+      integrationValue('a'.repeat(64), { scopeDigest, reviewedHead: sideHead }),
+    )
+    const summary = await reviewSummary(workspace, CHANGE, undefined, {
+      integration: shippedIntegrationEvidence(),
+    })
+    expect(summary?.integration).toMatchObject({ verdict: 'PASS', current: false })
+  })
+
+  it('marks outdated when reviewedHead is not a commit id', async () => {
+    const workspace = await tempWorkspace()
+    const specDigest = await completePlan(workspace)
+    gitRepo(workspace)
+    const scopeDigest = await scopedDigestOf(workspace, specDigest)
+    await writeJson(
+      workspace,
+      INTEGRATION_RECORD,
+      integrationValue('a'.repeat(64), { scopeDigest, reviewedHead: 'not-a-commit' }),
+    )
+    const summary = await reviewSummary(workspace, CHANGE, undefined, {
+      integration: shippedIntegrationEvidence(),
+    })
+    expect(summary?.integration).toMatchObject({ verdict: 'PASS', current: false })
+  })
+
+  it('keeps the previous behavior when reviewedHead is absent', async () => {
+    const workspace = await tempWorkspace()
+    const specDigest = await completePlan(workspace)
+    gitRepo(workspace)
+    const scopeDigest = await scopedDigestOf(workspace, specDigest)
+    await writeJson(
+      workspace,
+      INTEGRATION_RECORD,
+      integrationValue('a'.repeat(64), { scopeDigest }),
+    )
+    const before = await reviewSummary(workspace, CHANGE, undefined, {
+      integration: shippedIntegrationEvidence(),
+    })
+    expect(before?.integration).toMatchObject({ verdict: 'PASS', current: true })
+    await commitEngine(workspace, 'export const engine = 4\n')
+    await writeArtifact(workspace, 'src/engine.ts', 'export const engine = 1\n')
+    const after = await reviewSummary(workspace, CHANGE, undefined, {
+      integration: shippedIntegrationEvidence(),
+    })
+    expect(after?.integration).toMatchObject({ verdict: 'PASS', current: true })
+  })
+})
+
 /** One pending review run of a shipped review definition. */
 function reviewRun(input: {
   readonly definition: string
@@ -908,6 +1211,82 @@ describe('live reviews', () => {
     const waitingEntry = entries.find((entry) => entry.runId === waiting.id)
     expect(waitingEntry?.state).toBe('waiting')
     expect(waitingEntry).not.toHaveProperty('prompt')
+  })
+
+  it('reports an overdue orphan as expired without touching its run or gate coverage', () => {
+    const createdAt = 1_762_500_000_000
+    const now = createdAt + REVIEW_LIVE_EXPIRY_MS + 1
+    const orphan = reviewRun({ definition: 'spec-review', session: 'session-4', now: createdAt })
+    const entries = live('/workspace', {
+      ...source([candidate(orphan, { state: 'orphaned', reason: 'the host restarted' })]),
+      now,
+      includeExpired: true,
+    })
+    expect(entries).toHaveLength(1)
+    expect(entries[0]).toMatchObject({
+      session: 'session-4',
+      runId: orphan.id,
+      state: 'live',
+      expired: true,
+      ageMs: now - createdAt,
+    })
+    expect(entries[0]?.expiryReason).toBeTruthy()
+    expect((entries[0]?.expiryReason ?? '').length).toBeLessThanOrEqual(200)
+    // The projection is report-only: the authenticated run stays untouched.
+    expect(orphan.status).toBe('running')
+    expect(orphan.steps[0]?.state).toBe('open')
+    // An expired entry never covers a due obligation.
+    const due: ReviewDueEntry = {
+      session: 'session-4',
+      change: CHANGE,
+      definition: 'spec-review',
+      unit: 'spec',
+      digest: 'd'.repeat(64),
+      command: reviewStartCommand(CHANGE, 'spec-review'),
+    }
+    const expired = { ...entries[0], digest: 'd'.repeat(64) }
+    expect(uncoveredDueReviews([due], [expired], [])).toEqual([due])
+    // The default projection still omits an orphan entirely.
+    expect(
+      live(
+        '/workspace',
+        source([candidate(orphan, { state: 'orphaned', reason: 'the host restarted' })]),
+      ),
+    ).toEqual([])
+  })
+
+  it('never expires an active admitted attempt or a pending thread-held waiter', () => {
+    const createdAt = 1_762_500_000_000
+    const now = createdAt + REVIEW_LIVE_EXPIRY_MS * 100
+    const admitted = reviewRun({
+      definition: 'spec-review',
+      session: 'session-2',
+      now: createdAt,
+    })
+    const waiting = withStep(reviewRun({ definition: 'task-review', now: createdAt }), {
+      requestedAt: createdAt,
+    })
+    const entries = live('/workspace', {
+      ...source([
+        candidate(admitted, { state: 'live', attempt: 2 }),
+        candidate(waiting, { state: 'waiting', waitingOn: admitted.id }),
+      ]),
+      now,
+      includeExpired: true,
+    })
+    expect(entries).toHaveLength(2)
+    expect(entries[0]).toMatchObject({
+      runId: admitted.id,
+      state: 'live',
+      ageMs: now - createdAt,
+    })
+    expect(entries[0]?.expired).toBeUndefined()
+    expect(entries[1]).toMatchObject({
+      runId: waiting.id,
+      state: 'waiting',
+      ageMs: now - createdAt,
+    })
+    expect(entries[1]?.expired).toBeUndefined()
   })
 })
 

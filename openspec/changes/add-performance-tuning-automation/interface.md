@@ -45,15 +45,21 @@ label, so no `LabelMap` key is added.
   [...], sources: [...], coverage: {...}, missing: [...] }` where each candidate carries its stable id,
   type (`optimization` | `measurement-gap`), component, occurrences, independent samples, affected tasks,
   distributions (`p50`, `p90`, `p95` or `unknown`), measured excess, baseline and its source, the three
-  impacts or `unknown`, evidence quality, cause confidence, suspicion of shared root cause, and the
-  evidence reference for every value.
+  impacts or `unknown`, native `unit`, evidence quality, cause confidence, suspicion of shared root
+  cause, and the evidence reference for every value. Only `unit: "ms"` enters latency ranking; tokens
+  and tool calls remain separate `impact.resources` observations with unknown optimized savings.
 - Production sources: session evidence from the bound main project, paired workflow phase spans,
   Workflow review records with the matching run step's `requestedAt`/`verdictAt`/`settledAt` phases
   (publication time alone leaves completion unknown), and recorded local Vitest JSON timings; absent
   producers stay `unavailable` and empty distributions/incomplete percentile samples are named in
-  `missing`. Research exclusions (previous window-claim sessions, current caller, and descendants)
-  apply to every source. Raw repeated durations are assessed into an evidence-backed estimated
-  optimization (fastest attained comparable execution as baseline) or a bounded measurement gap.
+  `missing`. Research exclusions (all window-claim attempt sessions/history, current caller, and
+  descendants) apply to every source. Raw repeated durations may record only measurable excess over
+  the fastest attained comparable run (at most a measured/signal candidate); they never become
+  verified without dependencies, mechanism evidence, critical-path impact and verification. Missing
+  baseline stays a private signal until D8 conditions are demonstrated (substantial cost, concrete
+  blocked decision, no equivalent source, bounded acceptance); insubstantial observations such as a
+  single 1ms sample produce no gap and select nothing. Marker/window extraction uses the real
+  ToolRunContext SessionEvent `user/message` and `session.header.createdAt` contract.
 - Failure shapes: a missing or unreadable root, an unsupported window, or a source that cannot be read
   returns `ok: false` with the reason and a path-free remedy line; partial reads return `ok: true`
   with coverage limitations; the tool never invents a value and never returns zero for an absent
@@ -71,18 +77,29 @@ label, so no `LabelMap` key is added.
   canonical trimmed title, fingerprint, occurrence bound to the window key, logical run identity,
   publication intent (`create`/`comment`/`reopen`), body/metadata digests, and the verified safe body
   and draft labels so a fresh session can replay using only private state; it is idempotent for the
-  same digest and refuses a different one or a trailing-space title. `complete(published)` is owner-only
+  same digest and refuses a different one, a trailing-space title, missing/invalid digests, or
+  unpublishable/owner-conflicting labels while keeping `claimed`. `complete(published)` is owner-only
   from `pending` after a confirmed publisher result; `quiet` is only `claimed -> quiet`. A sanitizer
   refusal before any external write moves `pending -> rejected`, keeps the frozen selection and
-  rejection reason, and advances the recurrence cursor without publishing.
+  rejection reason, and advances the recurrence cursor without publishing. Rejection matching uses the
+  verified pending selection's occurrence and logical run id, while the publisher keeps the Host
+  session id as the shared cap run; a failed rejection write is reported instead of silently leaving
+  pending. Research sessions of every claim attempt are retained in `researchSessions` across lease
+  handoff and completion. Each window stores the recurrence grid that owned it (`schedule`), so a
+  DTSTART or INTERVAL change keeps old completed windows valid history and recovery follows the
+  active grid after the newest legacy boundary (including DAILY/INTERVAL=2/DAILY cycles). A live
+  attempt belongs to its claiming session even when two sessions share a run id; expired leases may
+  hand off. Freeze rejects label values with comma/quote, owner conflicts, and reserved publisher
+  markers while leaving the window claimed.
 - `recover` refuses while a claimed or pending window exists or on ambiguity, and atomically writes
   `discarded` cursor marks for missed instants strictly between the last active-grid completed or
   discarded boundary and the latest occurred recurrence without touching `published`, `quiet`,
   `rejected`, or `discarded` records. Published/quiet/rejected journals advance normally; pending is
-  a separate refusal. Records before a changed schedule's DTSTART remain valid history on the old
-  grid. The performance RRULE accepts FREQ=DAILY with optional positive INTERVAL from DTSTART;
-  unsupported parameters are refused before task creation/update. `discarded` moves only the cursor
-  and publishes nothing. `read` never writes.
+  a separate refusal. Records from a previous schedule grid (old DTSTART or INTERVAL) remain valid
+  history. One parser at registry load accepts only one UTC `DTSTART:...Z` plus
+  `FREQ=DAILY[;INTERVAL=N]` with a single positive INTERVAL; non-UTC DTSTART, duplicate parameters
+  and unsupported RRULEs are refused before any registry copy or schedule create/update, preserving
+  the old configuration. `discarded` moves only the cursor and publishes nothing. `read` never writes.
 
 ## Host tool: publication record
 
@@ -99,7 +116,15 @@ label, so no `LabelMap` key is added.
   `labels.approval`, `labels.explore`, `labels.propose`, or `labels.apply`, and any draft carrying one
   of those owner labels, is refused before any token or GitHub call. A frozen publication stores the
   exact body and labels with the digests so a fresh session replays the stored draft rather than
-  re-formatting it.
+  re-formatting it. Publisher presence checks distinguish a confirmed foreign author from incomplete
+  author data; an unlabelled marker with unknown author stops preserving pending and never duplicates
+  the create. Reconciliation confirms missing interval/acceptance fields from issue/PR body text;
+  active changes and private records require explicit confirmed links and criteria, full coverage is
+  checked before partial remainders regardless of order, and a noncanonical app-authored equivalent
+  issue is private coverage rather than a comment target so selection moves to the next candidate.
+  Selected remainders expose their mechanism and acceptance. Equivalent numeric follow-up minima
+  (`≥5`, `>=5`, `5+`, `samples >= 5`, `5 or more independent observations`, `minimum 3 observations`,
+  word numbers, reversed phrasing) all apply and the largest wins.
 
 ## Private state and report
 

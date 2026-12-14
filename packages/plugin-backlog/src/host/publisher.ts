@@ -873,6 +873,20 @@ function commentsOf(issue: GithubIssue, number: number): readonly GithubComment[
   return issue.comments
 }
 
+type IssueAuthorState = 'app' | 'foreign' | 'unknown'
+
+/** Distinguish a confirmed foreign author from missing/incomplete author data. */
+function issueAuthorState(
+  issue: { readonly author?: GithubAuthor },
+  identity: IdentityRecord,
+): IssueAuthorState {
+  const author = issue.author
+  if (author === undefined || typeof author.login !== 'string' || author.login.trim() === '') {
+    return 'unknown'
+  }
+  return isAppAuthor(issue, identity) ? 'app' : 'foreign'
+}
+
 function matchingIssues(
   issues: readonly GithubIssue[],
   job: string,
@@ -881,7 +895,8 @@ function matchingIssues(
 ): GithubIssue[] {
   // A copied marker is not a publication: only the app's own issue counts.
   return issues.filter(
-    (issue) => carriesOwnMarker(issue.body, job, fingerprint) && isAppAuthor(issue, identity),
+    (issue) =>
+      carriesOwnMarker(issue.body, job, fingerprint) && issueAuthorState(issue, identity) === 'app',
   )
 }
 
@@ -906,6 +921,26 @@ function numberOf(issue: GithubIssue): number {
  * raw-string comparison; every label, the fallback included, goes through this
  * one check before any `gh` call. The owner's approval label is never applied.
  */
+/** Whether a label value can be passed through the publisher's label validator. */
+export function publishableLabelConflict(raw: string, approval: string): string | undefined {
+  try {
+    const label = labelArgument(raw, approval)
+    if (label !== undefined) return undefined
+    return raw.trim() === ''
+      ? 'draft labels must be non-empty strings'
+      : `draft label "${raw}" equals the approval label and cannot be applied`
+  } catch (error) {
+    return error instanceof Error ? error.message : String(error)
+  }
+}
+
+/** The shared reserved-marker refusal used by publisher and freeze. */
+export function reservedPublisherMarkerConflict(title: string, body: string): string | undefined {
+  return RESERVED_MARKER.test(`${title}\n${body}`)
+    ? 'the draft carries the reserved publisher marker "<!-- dsh-studio:backlog ... -->"; remove it because only the publisher writes its own marker'
+    : undefined
+}
+
 function labelArgument(raw: string, approval: string): string | undefined {
   const label = raw.trim()
   if (label === '') return undefined
@@ -986,6 +1021,8 @@ export interface PublishInput {
   }) => Promise<void> | void
   /** Caller-supplied logical run identity while `runId` remains the Host session cap key. */
   readonly logicalRunId?: string
+  /** Host session executing this call (same as runId when called through the tool). */
+  readonly callerSessionId?: string
 }
 
 export interface PublishResult {
@@ -1291,6 +1328,13 @@ async function authorizeWrite(
     ...(context.input.labels === undefined ? {} : { labels: context.input.labels }),
     occurrence: context.occurrence,
     runId: context.runId,
+    ...(context.input.logicalRunId === undefined
+      ? {}
+      : { logicalRunId: context.input.logicalRunId }),
+    ...(context.input.callerSessionId === undefined
+      ? {}
+      : { callerSessionId: context.input.callerSessionId }),
+    now: Date.now(),
     operation,
     ...(issue === undefined ? {} : { issue }),
   })
@@ -1342,7 +1386,12 @@ function withoutAbsentMarker(
   const entries = Object.entries(record.pending)
   const kept = entries.filter(
     ([fingerprint, entry]) =>
-      entry.issue !== undefined || matchingIssues(issues, job, fingerprint, identity).length > 0,
+      entry.issue !== undefined ||
+      issues.some(
+        (issue) =>
+          carriesOwnMarker(issue.body, job, fingerprint) &&
+          issueAuthorState(issue, identity) !== 'foreign',
+      ),
   )
   if (kept.length === entries.length) return record
   return publicationRecord(
@@ -1639,6 +1688,22 @@ async function updateDraft(
     now,
   )
   await writePublication(input.root, jobId, intent.record)
+  const hasPendingEvent = record.pendingEvents?.some(
+    (entry) => entry.fingerprint === fingerprint && entry.occurrence === occurrence,
+  )
+  const uncertainComment =
+    hasPendingEvent === true &&
+    current.comments.some(
+      (comment) =>
+        typeof comment.body === 'string' &&
+        comment.body.includes(markerText) &&
+        issueAuthorState(comment, context.identity) === 'unknown',
+    )
+  if (uncertainComment) {
+    throw new Error(
+      `backlog publish: issue #${String(number)} carries this occurrence's comment marker but its author could not be verified; the pending event is preserved and nothing was sent`,
+    )
+  }
   // The concrete external operation is checked against any frozen intent
   // before the reopen, label edit, or comment can reach the tracker.
   await authorizeWrite(context, current.state !== 'OPEN' ? 'reopen' : 'comment', number)
@@ -1831,6 +1896,49 @@ export async function publishDraft(input: PublishInput): Promise<PublishResult> 
             `backlog publish: the issue search reached its ${String(LIST_MAX)}-issue bound without proving absence; nothing was sent`,
           )
         }
+        const incompleteIssue = all.issues.find(
+          (issue) => typeof issue.body !== 'string' || typeof issue.title !== 'string',
+        )
+        if (incompleteIssue !== undefined) {
+          const number =
+            typeof incompleteIssue.number === 'number' ? ` #${String(incompleteIssue.number)}` : ''
+          throw new Error(
+            `backlog publish: issue${number} was returned without complete title/body data; absence of the finding's marker is not proven, the pending note is preserved, and nothing was sent`,
+          )
+        }
+        const currentPending = record.pending?.[fingerprint]
+        if (currentPending !== undefined) {
+          const expectedTitle = (currentPending.title ?? title)
+            .trim()
+            .replace(/\s+/gu, ' ')
+            .toLowerCase()
+          const suspicious = all.issues.find(
+            (issue) =>
+              issueAuthorState(issue, identity) === 'app' &&
+              typeof issue.title === 'string' &&
+              issue.title.trim().replace(/\s+/gu, ' ').toLowerCase() === expectedTitle &&
+              !carriesOwnMarker(issue.body, job.id, fingerprint),
+          )
+          if (suspicious !== undefined) {
+            const number =
+              typeof suspicious.number === 'number' ? ` #${String(suspicious.number)}` : ''
+            throw new Error(
+              `backlog publish: app-authored issue${number} has the unfinished create title but not its marker; reconcile that issue by number instead of creating a duplicate; the pending note is preserved and nothing was sent`,
+            )
+          }
+        }
+        const uncertainAuthor = all.issues.find(
+          (issue) =>
+            carriesOwnMarker(issue.body, job.id, fingerprint) &&
+            issueAuthorState(issue, identity) === 'unknown',
+        )
+        if (uncertainAuthor !== undefined) {
+          const number =
+            typeof uncertainAuthor.number === 'number' ? ` #${String(uncertainAuthor.number)}` : ''
+          throw new Error(
+            `backlog publish: issue${number} carries this finding's marker but its author could not be verified; check that issue by number or retry with complete author data; the unfinished-create note is preserved and nothing was sent`,
+          )
+        }
         record = withoutAbsentMarker(record, job.id, all.issues, identity)
         // The cleared note is persisted under the publication lock before any
         // early return (for example a capped run) can drop the change.
@@ -1880,6 +1988,9 @@ export interface PublishGuardInput {
   readonly labels?: readonly string[]
   readonly occurrence?: string
   readonly runId?: string
+  readonly logicalRunId?: string
+  readonly callerSessionId?: string
+  readonly now?: number
 }
 
 export interface PublishToolDeps {
@@ -1913,6 +2024,11 @@ export interface PublishToolDeps {
     readonly logicalRunId?: string
     readonly rule: string
   }) => Promise<void> | void
+  /** Optional stored draft labels of a verified pending intent (canonical order). */
+  readonly draftLabels?: (
+    input: PublishGuardInput,
+    exec: ToolRunContext,
+  ) => Promise<readonly string[] | undefined> | readonly string[] | undefined
 }
 
 const OUTPUT = {
@@ -2019,22 +2135,25 @@ export function buildPublishTool(deps: PublishToolDeps): ToolDefinition {
       const body = typeof record.body === 'string' ? record.body : ''
       const occurrence = typeof record.occurrence === 'string' ? record.occurrence : undefined
       // The job authorization runs before any token or GitHub call.
+      const guardInput = {
+        root,
+        config,
+        jobId,
+        title,
+        body,
+        ...(labels === undefined ? {} : { labels }),
+        ...(occurrence === undefined ? {} : { occurrence }),
+        ...(runId === undefined ? {} : { runId }),
+        ...(logicalRunId === undefined ? {} : { logicalRunId }),
+        ...(runId === undefined ? {} : { callerSessionId: runId }),
+        now: Date.now(),
+      }
       if (deps.guard !== undefined) {
-        const refusal = await deps.guard(
-          {
-            root,
-            config,
-            jobId,
-            title,
-            body,
-            ...(labels === undefined ? {} : { labels }),
-            ...(occurrence === undefined ? {} : { occurrence }),
-            ...(runId === undefined ? {} : { runId }),
-          },
-          exec,
-        )
+        const refusal = await deps.guard(guardInput, exec)
         if (refusal !== undefined) throw new Error(refusal)
       }
+      const storedLabels = await deps.draftLabels?.(guardInput, exec)
+      const effectiveLabels = storedLabels ?? labels
       const token = await deps.token(root, exec.signal)
       return publishDraft({
         root,
@@ -2042,7 +2161,8 @@ export function buildPublishTool(deps: PublishToolDeps): ToolDefinition {
         jobId,
         title,
         body,
-        ...(labels === undefined ? {} : { labels }),
+        ...(effectiveLabels === undefined ? {} : { labels: effectiveLabels }),
+        ...(runId === undefined ? {} : { callerSessionId: runId }),
         ...(occurrence === undefined ? {} : { occurrence }),
         ...(runId === undefined ? {} : { runId }),
         ...(logicalRunId === undefined ? {} : { logicalRunId }),

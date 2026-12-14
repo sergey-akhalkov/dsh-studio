@@ -274,7 +274,18 @@ describe('production performance source adapters', () => {
       'sessions:episode-tokens',
       'sessions:episode-tool-calls',
     ])
-    expect(result.candidates.every((candidate) => (candidate.percentiles?.p50 ?? 0) > 0)).toBe(true)
+    for (const candidate of result.candidates) {
+      if (candidate.id.endsWith('-tokens') || candidate.id.endsWith('-tool-calls')) {
+        expect(candidate.percentiles).toBeUndefined()
+        expect(candidate.impact?.resources?.[0]?.observed).toBeGreaterThan(0)
+        expect(candidate.impact?.resources?.[0]?.unit).toBe(
+          candidate.id.endsWith('-tokens') ? 'tokens' : 'calls',
+        )
+      } else {
+        expect(candidate.percentiles?.p50 ?? 0).toBeGreaterThan(0)
+        expect(candidate.unit).toBe('ms')
+      }
+    }
   })
 
   it('treats an optional API returning undefined as unavailable for the window', async () => {

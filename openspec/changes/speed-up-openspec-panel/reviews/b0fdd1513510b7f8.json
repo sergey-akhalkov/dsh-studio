@@ -1,0 +1,16 @@
+{
+  "rule": "task-review",
+  "change": "speed-up-openspec-panel",
+  "scope": "task",
+  "taskId": "b0fdd1513510b7f8",
+  "digest": "f35d25604cf5974e8cb3d51b8e04443f84ec6bfb693b2bb1d95abb5df6efdeea",
+  "worktreeDigest": "26a8fded3c7e870b3edab38b9b45447a1abb63af4e55510ef54beb8d7d0baf3c",
+  "verdict": "PASS",
+  "findings": [],
+  "target": {
+    "provider": "spawn",
+    "model": "gpt-6.3-astra",
+    "reasoningEffort": "xhigh"
+  },
+  "time": "2026-12-14T21:48:07.448Z"
+}

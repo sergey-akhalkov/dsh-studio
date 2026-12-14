@@ -62,6 +62,11 @@ export declare const DEFAULT_CHECKOUT_SUFFIX = "-automation";
  * with `"enabled": false`.
  */
 export declare const DEFAULT_JOBS: readonly JobConfig[];
+/** One parser for the performance schedule, used before config copy and before schedule sync. */
+export declare function parsePerformanceRrule(rrule: string): {
+    readonly first: number;
+    readonly intervalMs: number;
+} | undefined;
 /** Resolve the automation checkout: absolute as given, or relative to the main checkout. */
 export declare function resolveCheckoutPath(root: string, configured?: string): string;
 /** Parse the registry; `undefined` means no file, so the proposed defaults apply. */

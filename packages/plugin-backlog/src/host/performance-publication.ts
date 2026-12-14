@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 import type { BacklogConfig } from './config.js'
+import { isAppLogin } from './github.js'
 import {
   type Baseline,
   type Candidate,
@@ -14,7 +15,7 @@ import {
 } from './performance-contract.js'
 import { type RankedMeasurementGap, rankMeasurementGaps } from './performance-ranking.js'
 import { readPerformanceWindowRecords } from './performance-window.js'
-import { fingerprintOf } from './publisher.js'
+import { fingerprintOf, publishableLabelConflict } from './publisher.js'
 
 /**
  * Performance publication decisions: canonical identity and titles, the frozen
@@ -134,6 +135,52 @@ export interface PerformancePublishGuardInput {
   readonly labels?: readonly string[]
   readonly occurrence?: string
   readonly runId?: string
+  readonly logicalRunId?: string
+  readonly callerSessionId?: string
+  readonly now?: number
+}
+
+function ownerRefusal(
+  record: PerformanceWindowRecord,
+  input: PerformancePublishGuardInput,
+): string | undefined {
+  const owner = record.owner
+  if (owner === undefined) {
+    return 'the pending performance window has no active owner; claim it again before publishing'
+  }
+  const now = input.now ?? Date.now()
+  if (
+    (owner.sessionId !== undefined || input.callerSessionId !== undefined) &&
+    (record.leaseExpiresAt ?? 0) <= now
+  ) {
+    return 'the performance window claim lease expired; claim the window again to take over its frozen intent before publishing'
+  }
+  if (
+    input.callerSessionId !== undefined &&
+    owner.sessionId !== undefined &&
+    owner.sessionId !== input.callerSessionId
+  ) {
+    return 'the performance window is owned by another session; claim it after the lease expires to replay the frozen intent'
+  }
+  const selection = record.selection
+  if (
+    input.logicalRunId !== undefined &&
+    selection !== undefined &&
+    input.logicalRunId !== selection.runId
+  ) {
+    return 'the publication logical run id does not match the frozen performance decision'
+  }
+  return undefined
+}
+
+/** The stored label order of the unique matching pending intent, when present. */
+export async function performanceFrozenLabels(
+  input: PerformancePublishGuardInput,
+): Promise<readonly string[] | undefined> {
+  if (input.jobId !== PERFORMANCE_JOB) return undefined
+  const located = await locateFrozenIntent(input)
+  if (!located.ok || located.located.matches.length !== 1) return undefined
+  return located.located.matches[0]?.selection?.labels
 }
 
 /** The shared approval-label collision remedy for the enabled performance job. */
@@ -210,6 +257,10 @@ export function performanceDraftLabelsConflict(
   if (rawLabels.some((label) => label.trim() === '' || label !== label.trim())) {
     return 'draft labels must be non-empty trimmed strings'
   }
+  for (const label of rawLabels) {
+    const conflict = publishableLabelConflict(label, config.labels.approval)
+    if (conflict !== undefined) return conflict
+  }
   if (!rawLabels.includes(PERFORMANCE_LABEL)) {
     const variant = rawLabels.some((label) => label.trim().toLowerCase() === PERFORMANCE_LABEL)
     return variant
@@ -246,7 +297,10 @@ export async function performancePublishGuard(
   const located = await locateFrozenIntent(input)
   if (!located.ok) return refuse(located.reason)
   const { pending, matches } = located.located
-  if (matches.length === 1) return undefined
+  if (matches.length === 1) {
+    const refusal = ownerRefusal(matches[0] as PerformanceWindowRecord, input)
+    return refusal === undefined ? undefined : refuse(refusal)
+  }
   if (matches.length > 1) {
     return refuse(
       'more than one pending performance window matches this intent; reconcile the journal before publishing',
@@ -287,6 +341,8 @@ export async function performanceOperationGuard(
   }
   const intent = matches[0]?.selection
   if (intent === undefined) return refuse('the frozen intent is unreadable')
+  const ownershipRefusal = ownerRefusal(matches[0] as PerformanceWindowRecord, input)
+  if (ownershipRefusal !== undefined) return refuse(ownershipRefusal)
   if (!(ALLOWED_OPERATIONS[intent.intent] ?? []).includes(input.operation)) {
     return refuse(
       `the frozen publication intent is "${intent.intent}", which does not allow the concrete "${input.operation}" operation`,
@@ -400,6 +456,29 @@ function mentions(text: string, part: string): boolean {
   return normalizedPart !== '' && normalizedText.includes(normalizedPart)
 }
 
+/** Token-boundary match so interval 7d never matches 17d. */
+function mentionsInterval(text: string, interval: string): boolean {
+  const normalizedText = normalizeIdentityPart(text)
+  const normalizedInterval = normalizeIdentityPart(interval)
+  if (normalizedInterval === '') return false
+  const escaped = normalizedInterval.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')
+  return new RegExp(`(?<![a-z0-9])${escaped}(?![a-z0-9])`, 'u').test(normalizedText)
+}
+
+function issueAppOwned(
+  issue: ExistingIssue,
+  existing: {
+    readonly appLogin?: string
+  },
+): boolean {
+  return (
+    issue.appAuthor === true ||
+    (existing.appLogin !== undefined &&
+      issue.author !== undefined &&
+      isAppLogin(issue.author, existing.appLogin))
+  )
+}
+
 function parseCanonicalTitle(
   title: string,
 ):
@@ -485,6 +564,40 @@ function criteriaMatch(
   return true
 }
 
+/**
+ * Criteria are confirmed either by structured fields or, for content-bearing
+ * records (issues and PRs), by the text itself. Missing fields never act as a
+ * wildcard when the candidate states criteria.
+ */
+function criteriaConfirmed(
+  entry: {
+    readonly interval?: string
+    readonly acceptance?: readonly string[]
+  },
+  candidate: Candidate,
+  text: string | undefined,
+): boolean {
+  const entryAcceptance =
+    entry.acceptance === undefined || entry.acceptance.length === 0 ? undefined : entry.acceptance
+  const normalizedEntry = {
+    ...entry,
+    ...(entryAcceptance === undefined
+      ? { acceptance: undefined }
+      : { acceptance: entryAcceptance }),
+  }
+  const entryInterval = entry.interval?.trim() === '' ? undefined : entry.interval
+  if (!criteriaMatch({ ...normalizedEntry, interval: entryInterval }, candidate)) return false
+  if (entryInterval === undefined && candidate.interval !== undefined) {
+    if (text === undefined || !mentionsInterval(text, candidate.interval)) return false
+  }
+  const acceptance = candidate.acceptance ?? candidate.gap?.acceptance
+  if (entryAcceptance === undefined && acceptance !== undefined && acceptance.length > 0) {
+    if (text === undefined) return false
+    if (!acceptance.every((criterion) => mentions(text, criterion))) return false
+  }
+  return true
+}
+
 function issueMatches(candidate: Candidate, issue: ExistingIssue): boolean {
   const parsed = parseCanonicalTitle(issue.title)
   const component = normalizeIdentityPart(candidate.component)
@@ -498,7 +611,7 @@ function issueMatches(candidate: Candidate, issue: ExistingIssue): boolean {
       return false
     }
     if (issue.type !== undefined && issue.type !== candidate.type) return false
-    return criteriaMatch(issue, candidate)
+    return criteriaConfirmed(issue, candidate, `${issue.title}\n${issue.body ?? ''}`)
   }
   const text = `${issue.title}\n${issue.body ?? ''}`
   if (!mentions(text, candidate.component) || !mentions(text, part)) return false
@@ -514,7 +627,7 @@ function issueMatches(candidate: Candidate, issue: ExistingIssue): boolean {
   if (candidate.type === 'measurement-gap' && normalizedText.includes('[performance][optimize]')) {
     return false
   }
-  return criteriaMatch(issue, candidate)
+  return criteriaConfirmed(issue, candidate, text)
 }
 
 /**
@@ -566,10 +679,8 @@ export function reconcilePerformanceCandidate(
   for (const issue of allIssues) {
     if (parseCanonicalTitle(issue.title) === undefined) continue
     if (performanceFingerprint(issue.title) !== candidateFingerprint) continue
-    if (criteriaMatch(issue, candidate)) continue
-    const appOwned =
-      issue.appAuthor === true ||
-      (existing.appLogin !== undefined && issue.author === existing.appLogin)
+    if (criteriaConfirmed(issue, candidate, `${issue.title}\n${issue.body ?? ''}`)) continue
+    const appOwned = issueAppOwned(issue, existing)
     return {
       candidateId: candidate.id,
       identity,
@@ -602,9 +713,7 @@ export function reconcilePerformanceCandidate(
         ...relatedFields,
       }
     }
-    const appOwned =
-      issue.appAuthor === true ||
-      (existing.appLogin !== undefined && issue.author === existing.appLogin)
+    const appOwned = issueAppOwned(issue, existing)
     if (!appOwned) {
       return {
         candidateId: candidate.id,
@@ -617,6 +726,18 @@ export function reconcilePerformanceCandidate(
         coverage: 'full',
         reason: `equivalent issue #${String(issue.number)} is owned by another author; preserve it and suppress duplication`,
         references: [`issue:#${String(issue.number)}`],
+        ...relatedFields,
+      }
+    }
+    if (parseCanonicalTitle(issue.title) === undefined) {
+      return {
+        candidateId: candidate.id,
+        identity,
+        status: 'covered',
+        action: 'none',
+        coverage: 'full',
+        reason: `app-authored equivalent issue #${String(issue.number)} is not a canonical performance title; keep the association private and do not comment or reopen it`,
+        references: linkReferences,
         ...relatedFields,
       }
     }
@@ -639,11 +760,19 @@ export function reconcilePerformanceCandidate(
   }
   const matchesChange = (entry: ExistingChange): boolean =>
     (entry.type === undefined || entry.type === candidate.type) &&
-    (entry.component === undefined || normalizeIdentityPart(entry.component) === component) &&
-    (entry.mechanism === undefined || normalizeIdentityPart(entry.mechanism) === normalizedPart) &&
-    criteriaMatch(entry, candidate)
-  for (const change of existing.activeChanges ?? []) {
-    if (!matchesChange(change)) continue
+    entry.component !== undefined &&
+    normalizeIdentityPart(entry.component) === component &&
+    entry.mechanism !== undefined &&
+    mechanismsEquivalent(normalizeIdentityPart(entry.mechanism), normalizedPart) &&
+    criteriaConfirmed(entry, candidate, undefined)
+  const matchedChanges = (existing.activeChanges ?? [])
+    .filter(matchesChange)
+    .sort(
+      (left, right) =>
+        (left.coverage === right.coverage ? 0 : left.coverage === 'full' ? -1 : 1) ||
+        left.name.localeCompare(right.name),
+    )
+  for (const change of matchedChanges) {
     if (change.association === 'uncertain') {
       return {
         candidateId: candidate.id,
@@ -739,22 +868,7 @@ export function reconcilePerformanceCandidate(
     if (pullMechanism === undefined || !mechanismsEquivalent(pullMechanism, normalizedPart)) {
       continue
     }
-    if (!criteriaMatch(pull, candidate)) continue
-    if (
-      pull.interval === undefined &&
-      candidate.interval !== undefined &&
-      !mentions(text, candidate.interval)
-    ) {
-      continue
-    }
-    const acceptance = candidate.acceptance ?? candidate.gap?.acceptance
-    if (
-      pull.acceptance === undefined &&
-      acceptance !== undefined &&
-      !acceptance.every((criterion) => mentions(text, criterion))
-    ) {
-      continue
-    }
+    if (!criteriaConfirmed(pull, candidate, text)) continue
     if (pull.association === 'uncertain') {
       return {
         candidateId: candidate.id,
@@ -783,7 +897,7 @@ export function reconcilePerformanceCandidate(
       (record.type === undefined || record.type === candidate.type) &&
       normalizeIdentityPart(record.component) === component &&
       normalizeIdentityPart(record.mechanism) === normalizedPart &&
-      criteriaMatch(record, candidate)
+      criteriaConfirmed(record, candidate, undefined)
     ) {
       if (record.association === 'uncertain') {
         return {
@@ -880,6 +994,7 @@ export interface PublicationSelection {
   readonly candidate?: Candidate
   readonly gap?: RankedMeasurementGap
   readonly missingMeasurement?: string
+  readonly mechanism?: string
   readonly acceptance?: readonly string[]
 }
 
@@ -935,6 +1050,7 @@ export function selectPerformanceFinding(input: {
     const reconciled = reconciliationById.get(candidate.id) ?? fallback(candidate)
     if (!publicAction(reconciled)) continue
     const mechanism = reconciled.uncoveredRemainder?.mechanism ?? candidate.mechanism
+    const acceptance = reconciled.uncoveredRemainder?.acceptance ?? candidate.acceptance
     const title =
       reconciled.uncoveredRemainder === undefined && reconciled.canonicalTitle !== undefined
         ? reconciled.canonicalTitle
@@ -965,6 +1081,8 @@ export function selectPerformanceFinding(input: {
       totalRanked: order.length,
       reason: reconciled.reason,
       references: reconciled.references,
+      mechanism,
+      ...(acceptance === undefined ? {} : { acceptance }),
       candidate,
     }
   }
@@ -1021,6 +1139,7 @@ export function selectPerformanceFinding(input: {
       candidate,
       gap: adjustedGap,
       missingMeasurement: missing,
+      mechanism: reconciled.uncoveredRemainder?.mechanism ?? candidate.mechanism,
       acceptance,
     }
   }
@@ -1320,32 +1439,50 @@ function acceptanceMinimumSamples(acceptance: readonly string[] | undefined): nu
   const nouns = '(?:observations?|samples?|runs?|measurements?|trials?|forms?)'
   const modifiers = '(?:[a-z0-9-]+\\s+){0,4}?'
   const numeric = new RegExp(
-    `(?:minimum(?:\\s+of)?|at\\s+least|min\\.?|>=|≥|no\\s+fewer\\s+than|not\\s+less\\s+than)\\s+(\\d+)\\s+${modifiers}${nouns}\\b`,
+    `(?:minimum(?:\\s+of)?|at\\s+least|min\\.?|>=|no\\s+fewer\\s+than|not\\s+less\\s+than)\\s*(\\d+)\\s+${modifiers}${nouns}\\b`,
     'giu',
   )
   const wordPattern = new RegExp(
-    `(?:minimum(?:\\s+of)?|at\\s+least|min\\.?)\\s+([a-z]+)\\s+${modifiers}${nouns}\\b`,
+    `(?:minimum(?:\\s+of)?|at\\s+least|min\\.?)\\s*([a-z]+)\\s+${modifiers}${nouns}\\b`,
     'giu',
   )
   const reverseNumeric = new RegExp(
-    `(\\d+)\\s+${modifiers}${nouns}\\s+(?:or\\s+more|minimum)\\b`,
+    `(\\d+)\\s*\\+?\\s+${modifiers}${nouns}\\s+(?:or\\s+more|minimum)\\b`,
+    'giu',
+  )
+  const plusNumeric = new RegExp(`(\\d+)\\s*\\+\\s*${nouns}\\b`, 'giu')
+  const leadingOrMoreNumeric = new RegExp(
+    `(\\d+)\\s*(?:\\+|or\\s+more)\\s+${modifiers}${nouns}\\b`,
+    'giu',
+  )
+  const trailingOperatorNumeric = new RegExp(
+    `${nouns}\\s*(?:>=|minimum(?:\\s+of)?|at\\s+least|min\\.?)\\s*(\\d+)\\b`,
     'giu',
   )
   const reverseWord = new RegExp(
     `([a-z]+)\\s+${modifiers}${nouns}\\s+(?:or\\s+more|minimum)\\b`,
     'giu',
   )
+  const leadingOrMoreWord = new RegExp(`([a-z]+)\\s+or\\s+more\\s+${modifiers}${nouns}\\b`, 'giu')
+  const trailingOperatorWord = new RegExp(
+    `${nouns}\\s*(?:minimum(?:\\s+of)?|at\\s+least|min\\.?)\\s*([a-z]+)\\b`,
+    'giu',
+  )
   for (const criterion of acceptance ?? []) {
-    const text = criterion.trim().toLowerCase()
-    for (const match of text.matchAll(numeric)) {
-      const value = Number(match[1])
-      if (Number.isFinite(value) && value > 0) required = Math.max(required ?? 0, value)
+    const text = criterion.trim().toLowerCase().replaceAll('≥', '>=').replaceAll('≤', '<=')
+    for (const pattern of [
+      numeric,
+      reverseNumeric,
+      plusNumeric,
+      leadingOrMoreNumeric,
+      trailingOperatorNumeric,
+    ]) {
+      for (const match of text.matchAll(pattern)) {
+        const value = Number(match[1])
+        if (Number.isFinite(value) && value > 0) required = Math.max(required ?? 0, value)
+      }
     }
-    for (const match of text.matchAll(reverseNumeric)) {
-      const value = Number(match[1])
-      if (Number.isFinite(value) && value > 0) required = Math.max(required ?? 0, value)
-    }
-    for (const pattern of [wordPattern, reverseWord]) {
+    for (const pattern of [wordPattern, reverseWord, leadingOrMoreWord, trailingOperatorWord]) {
       for (const match of text.matchAll(pattern)) {
         const word = match[1]
         const value = word === undefined ? undefined : NUMBER_WORDS[word]

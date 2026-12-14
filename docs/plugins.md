@@ -1257,8 +1257,21 @@ fills the composer with a repair request for that change, without submitting it:
 the plan to be finished, `AI spec review outdated` for the review to be refreshed, `AI spec review:
 N findings` for the findings to be fixed and the review re-run, `AI spec review failed` for the
 review to be retried, and `AI spec review not run` for it to be started (archive still needs that
-review). A passed review and the informational statuses stay plain facts. The row keeps one uniform
-gap between facts. The navigation row holds one text button per artifact
+review). A passed review and the informational statuses stay plain facts. After the whole-spec unit,
+the integration record reads `AI integration review passed`, `AI integration review not run`,
+`AI integration review outdated`, `AI integration review: N findings`, or
+`AI integration review failed`: passed carries the green success dot, not run and outdated the amber
+warning dot, and findings and failed the red error dot. The unit appears only while the change's task
+list is non-empty and fully checked and the workspace's `integration-review` definition is installed
+and owned; an open task, an empty plan, or a missing, foreign, or disabled definition omits it.
+Warning and error integration facts are buttons whose click fills the composer with a draft naming
+`integration-review` for the start, refresh, fix-findings-and-re-run, or retry request, without
+starting or submitting it; their tooltip names the action, and not run and outdated also state that
+archive needs the review. A passed integration review is not a button. While an integration review
+is live its unit keeps the existing `AI code review · N` name (or `Waiting for the AI reviewer` while
+waiting), replaces only that integration unit, and the settled integration fact returns when the
+live review ends. The row keeps one uniform gap between facts. The navigation row holds one text
+button per artifact
 the change carries (`proposal`, `design`, `specs N`, `tasks N`) beside both actions: `Apply` while the
 change is not complete and `Archive` once every task is done, with the inapplicable one disabled and
 its reason on the control. An active row states no commit fact — the change detail header carries it —

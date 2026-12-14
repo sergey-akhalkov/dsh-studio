@@ -256,6 +256,7 @@ import {
   retainDueReview,
   retainSettledReview,
   reviewStartCommand,
+  assignmentReviewStatus as reviewStatusAssignmentStatus,
   live as reviewStatusLive,
   sectionVerdicts as reviewStatusSectionVerdicts,
   settled as reviewStatusSettled,
@@ -606,6 +607,26 @@ function collapseDotSegments(text: string): string {
 const RELATIVE_ARCHIVE =
   /(?:^|[\s;:=([])(?:\.{1,2}[\\/])*(?:changes[\\/])?archive(?:[\\/]|[<>)}\s;&|]|$)/u
 
+/**
+ * A move whose readable source and destination are both already under
+ * `openspec/changes/archive/` cannot archive an active change.
+ */
+function archiveInternalRename(candidate: string): boolean {
+  try {
+    if (/[;&|<>\r\n]/u.test(candidate)) return false
+    const archivePaths = candidate.match(/openspec[\\/]+changes[\\/]+archive(?:[\\/]|$)/gu)
+    if (archivePaths === null || archivePaths.length < 2) return false
+    if (/openspec[\\/]+changes[\\/]+(?!archive(?:[\\/]|$))[^\\/\s;&|<>()]+/u.test(candidate)) {
+      return false
+    }
+    if (/(?:^|[\s;&|<>()])openspec[\\/]+changes(?=$|[\s;&|<>()])/u.test(candidate)) return false
+    if (RELATIVE_ARCHIVE.test(candidate)) return false
+    return true
+  } catch {
+    return false
+  }
+}
+
 /** A crude archive mention for a compound command the ordinary parser cannot read. */
 function rawArchiveAction(command: string): 'invocation' | 'move' | undefined {
   // A backtick or backslash line continuation joins two physical lines.
@@ -629,9 +650,10 @@ function rawArchiveAction(command: string): 'invocation' | 'move' | undefined {
     collapseDotSegments(spaced),
     collapseDotSegments(spacedPath),
   ].flatMap((value) => [value, value.replace(/[\\/]+/gu, '/')])
-  const moveVerb = /\b(?:git\s+mv|mv|move-item)\b/u
+  const moveVerb = /(?<![\w/\\-])(?:git\s+mv|mv|move-item)(?![\w/\\-])/u
   if (moveVerb.test(merged) || moveVerb.test(spaced)) {
     for (const candidate of candidates) {
+      if (archiveInternalRename(candidate)) continue
       if (/openspec[\\/]+changes[\\/]+archive(?:[\\/]|[<>)}\s;&|,]|$)/u.test(candidate)) {
         return 'move'
       }
@@ -639,7 +661,7 @@ function rawArchiveAction(command: string): 'invocation' | 'move' | undefined {
       if (/[\\/]archive[\\/]/u.test(candidate)) return 'move'
     }
   }
-  const invocation = /\bopenspec\b[\s\S]*\barchive\b/u
+  const invocation = /(?<![\w/\\])openspec(?![\w/\\])[\s\S]*?(?<![\w/\\])archive(?![\w/\\])/u
   if (invocation.test(merged) || invocation.test(spaced)) return 'invocation'
   return undefined
 }
@@ -975,6 +997,7 @@ function sectionReviewOf(
   return {
     key: section.key,
     title: section.title,
+    headingOrdinal: section.headingOrdinal,
     recordId,
     covered: covered.map((task) => ({ id: task.id, number: task.number, text: task.text })),
     unchecked: section.unchecked.map((task) => ({
@@ -1965,6 +1988,11 @@ export function apply(
           ),
         )
       },
+      assignmentStatus: async (workspace, request) =>
+        reviewStatusAssignmentStatus(workspace, request, {
+          runGit: defaultGit,
+          definitions: await definitionsFor(request.worktree ?? workspace),
+        }),
     }
     ctx.provide('workflowsReviewStatus', reviewStatusService)
   } catch (error) {
@@ -7662,6 +7690,7 @@ export function apply(
       workspace: string,
       runId: string,
     ) => Promise<WorkflowRun | undefined> = authenticatedRunLookup,
+    options: { readonly includeExpired?: boolean } = {},
   ): Promise<{
     readonly live: readonly ReviewLiveEntry[]
     readonly settled: readonly ReviewSettledEntry[]
@@ -7685,6 +7714,8 @@ export function apply(
       previewFor: (runId) => reviewScheduler.previewFor(runId),
       digestFor: (runId) => reviewScheduler.digestFor(runId),
       scopeDigestFor: (runId) => reviewScheduler.scopeDigestFor(runId),
+      now: journal.time(),
+      ...(options.includeExpired === true ? { includeExpired: true } : {}),
     })
     const live = await enrichLiveReviewDiagnostics(
       workspace,
@@ -7731,6 +7762,7 @@ export function apply(
       workspace: string,
       runId: string,
     ) => Promise<WorkflowRun | undefined> = authenticatedRunLookup,
+    options: { readonly includeExpired?: boolean } = {},
   ): Promise<ReviewFeed> {
     await loadDefinitions(workspace)
     // The persisted rows are the exact pre-restart obligations; only a workspace
@@ -7822,7 +7854,7 @@ export function apply(
         if (!failed) reconciledRestored.add(key)
       }
     }
-    const { live, settled } = await reviewFeedFacts(workspace, authenticatedRun)
+    const { live, settled } = await reviewFeedFacts(workspace, authenticatedRun, options)
     // Only the due rows no run or verdict already covers: an explicit start
     // turns its unit into a live row instead of keeping both. The read stays
     // pure; the obligation ends when its settlement is recorded.
@@ -11365,10 +11397,12 @@ export function apply(
             askCallId: string
             order: number
             /** The durable event sequence, matched to the receipt's answerSeq. */
-            seq?: number
+            seq: number
             questionIds: readonly string[]
             /** The questions this reply actually answered; a skipped one is absent. */
             answeredIds: readonly string[]
+            /** The digest of the answer batch, matched to the receipt's answerDigest. */
+            answerDigest?: string
             turn: number
           }> = []
           /** The last successful checkpoint in each turn: its call and optional digest. */
@@ -11441,6 +11475,47 @@ export function apply(
               return undefined
             }
           }
+          /** One answer batch parsed the way the goal host hashes it. */
+          const answerDigestOfText = (text: string): string | undefined => {
+            try {
+              const value: unknown = JSON.parse(text)
+              if (!isRecord(value) || !Array.isArray((value as { answers?: unknown }).answers)) {
+                return undefined
+              }
+              const answers: Array<{
+                readonly id: string
+                readonly selected: readonly string[]
+                readonly custom: string
+              }> = []
+              for (const raw of (value as { answers: unknown[] }).answers) {
+                if (!isRecord(raw) || typeof raw.id !== 'string') return undefined
+                const selected = Array.isArray(raw.selected)
+                  ? raw.selected.filter((entry): entry is string => typeof entry === 'string')
+                  : []
+                answers.push({
+                  id: raw.id,
+                  selected,
+                  custom: typeof raw.custom === 'string' ? raw.custom : '',
+                })
+              }
+              return createHash('sha256')
+                .update(
+                  JSON.stringify(
+                    [...answers]
+                      .map((answer) => ({
+                        id: answer.id,
+                        selected: [...answer.selected],
+                        custom: answer.custom,
+                      }))
+                      .sort((left, right) => left.id.localeCompare(right.id)),
+                  ),
+                )
+                .digest('hex')
+                .slice(0, 32)
+            } catch {
+              return undefined
+            }
+          }
           /** The question ids one sent `ask_user_question` arguments value names. */
           const askedIdsOf = (raw: unknown): string[] | undefined => {
             try {
@@ -11505,11 +11580,17 @@ export function apply(
                     typeof event.data.arguments === 'string'
                       ? JSON.parse(event.data.arguments)
                       : event.data.arguments
-                  if (isRecord(raw) && isRecord(raw.bottleneck)) {
-                    const action =
-                      typeof raw.bottleneck.action === 'string' ? raw.bottleneck.action : undefined
-                    const id = typeof raw.bottleneck.id === 'string' ? raw.bottleneck.id : undefined
+                  if (isRecord(raw)) {
                     const outcome = typeof raw.outcome === 'string' ? raw.outcome : undefined
+                    const bottleneck = isRecord(raw.bottleneck) ? raw.bottleneck : undefined
+                    const action =
+                      bottleneck !== undefined && typeof bottleneck.action === 'string'
+                        ? bottleneck.action
+                        : undefined
+                    const id =
+                      bottleneck !== undefined && typeof bottleneck.id === 'string'
+                        ? bottleneck.id
+                        : undefined
                     if (action !== undefined || id !== undefined || outcome === 'done') {
                       checkpointPlanCalls.set(callId, {
                         ...(action === undefined ? {} : { action }),
@@ -11553,20 +11634,24 @@ export function apply(
               }
               if (index < start) continue
               if (event.data?.message?.isError === true || !askCalls.has(callId)) continue
-              const answered = answerIdsOf(textOf(event.data?.message?.content))
+              const contentText = textOf(event.data?.message?.content)
+              const answered = answerIdsOf(contentText)
               if (answered !== undefined) {
                 pendingAskCalls.delete(callId)
+                const answerDigest = answerDigestOfText(contentText)
                 replies.push({
                   askCallId: callId,
                   order: index,
-                  ...(typeof (event as { seq?: unknown }).seq === 'number'
-                    ? { seq: (event as { seq: number }).seq }
-                    : {}),
+                  seq:
+                    typeof (event as { seq?: unknown }).seq === 'number'
+                      ? (event as { seq: number }).seq
+                      : index,
                   questionIds: askQuestionIdsByCall.get(callId) ?? answered,
-                  answeredIds: selectedIdsOf(textOf(event.data?.message?.content)) ?? [],
+                  answeredIds: selectedIdsOf(contentText) ?? [],
+                  ...(answerDigest === undefined ? {} : { answerDigest }),
                   turn,
                 })
-              } else if (/pending/iu.test(textOf(event.data?.message?.content))) {
+              } else if (/pending/iu.test(contentText)) {
                 pendingAskCalls.add(callId)
               }
               continue
@@ -11584,26 +11669,19 @@ export function apply(
             pendingAskCalls.delete(source.callId)
             // The reply carries its own answer batch: its question ids prove
             // which questions it actually answered.
+            const replyText =
+              typeof event.data?.text === 'string' ? event.data.text : textOf(event.data?.content)
+            const replyDigest = answerDigestOfText(replyText)
             replies.push({
               askCallId: source.callId,
               order: index,
-              ...(typeof (event as { seq?: unknown }).seq === 'number'
-                ? { seq: (event as { seq: number }).seq }
-                : {}),
-              questionIds:
-                askQuestionIdsByCall.get(source.callId) ??
-                answerIdsOf(
-                  typeof event.data?.text === 'string'
-                    ? event.data.text
-                    : textOf(event.data?.content),
-                ) ??
-                [],
-              answeredIds:
-                selectedIdsOf(
-                  typeof event.data?.text === 'string'
-                    ? event.data.text
-                    : textOf(event.data?.content),
-                ) ?? [],
+              seq:
+                typeof (event as { seq?: unknown }).seq === 'number'
+                  ? (event as { seq: number }).seq
+                  : index,
+              questionIds: askQuestionIdsByCall.get(source.callId) ?? answerIdsOf(replyText) ?? [],
+              answeredIds: selectedIdsOf(replyText) ?? [],
+              ...(replyDigest === undefined ? {} : { answerDigest: replyDigest }),
               turn,
             })
           }
@@ -11614,15 +11692,38 @@ export function apply(
            */
           const savedAnswersByTurn = new Map<
             number,
-            { readonly keys: Set<string>; readonly order: number } | undefined
+            | {
+                readonly answers: Map<
+                  string,
+                  { readonly answerSeq: number; readonly answerDigest: string }
+                >
+                readonly order: number
+              }
+            | undefined
           >()
           const savedAnswerKeys = (
             checkpointTurn: number,
-          ): { readonly keys: Set<string>; readonly order: number } | undefined => {
+          ):
+            | {
+                readonly answers: Map<
+                  string,
+                  { readonly answerSeq: number; readonly answerDigest: string }
+                >
+                readonly order: number
+              }
+            | undefined => {
             if (savedAnswersByTurn.has(checkpointTurn)) {
               return savedAnswersByTurn.get(checkpointTurn)
             }
-            let saved: { readonly keys: Set<string>; readonly order: number } | undefined
+            let saved:
+              | {
+                  readonly answers: Map<
+                    string,
+                    { readonly answerSeq: number; readonly answerDigest: string }
+                  >
+                  readonly order: number
+                }
+              | undefined
             try {
               const record = readCheckpointRecord(
                 workspace,
@@ -11640,28 +11741,35 @@ export function apply(
                 checkpointRecordDigest(record) === expected.digest &&
                 Array.isArray(record.decisions)
               ) {
-                const keys = new Set<string>()
-                const decisionKeys = Array.isArray(record.decisionKeys) ? record.decisionKeys : []
-                // A keyed record matches only its full ask+question pair; the
-                // display ids are clipped and redacted and can collide.
-                const keyed = Array.isArray(record.decisionKeys)
-                for (const [position, entry] of record.decisions.entries()) {
-                  if (!isRecord(entry) || entry.kind !== 'answered') continue
-                  if (typeof entry.askCallId !== 'string' || typeof entry.id !== 'string') continue
-                  if (keyed) {
+                const answers = new Map<
+                  string,
+                  { readonly answerSeq: number; readonly answerDigest: string }
+                >()
+                if (Array.isArray(record.decisionKeys)) {
+                  const decisionKeys = record.decisionKeys
+                  for (const [position, entry] of record.decisions.entries()) {
+                    if (!isRecord(entry) || entry.kind !== 'answered') continue
+                    if (typeof entry.askCallId !== 'string' || typeof entry.id !== 'string') {
+                      continue
+                    }
                     const key = decisionKeys[position]
                     if (
                       isRecord(key) &&
                       typeof key.id === 'string' &&
-                      typeof key.askCallId === 'string'
+                      typeof key.askCallId === 'string' &&
+                      typeof key.answerSeq === 'number' &&
+                      Number.isSafeInteger(key.answerSeq) &&
+                      typeof key.answerDigest === 'string' &&
+                      /^[a-f0-9]{32}$/u.test(key.answerDigest)
                     ) {
-                      keys.add(`${key.askCallId}\u0000${key.id}`)
+                      answers.set(`${key.askCallId}\u0000${key.id}`, {
+                        answerSeq: key.answerSeq,
+                        answerDigest: key.answerDigest,
+                      })
                     }
-                    continue
                   }
-                  keys.add(`${entry.askCallId}\u0000${entry.id}`)
                 }
-                saved = { keys, order: expected.order }
+                if (answers.size > 0) saved = { answers, order: expected.order }
               }
             } catch {
               saved = undefined
@@ -11711,6 +11819,8 @@ export function apply(
           const alreadySettled = (reply: {
             readonly askCallId: string
             readonly order: number
+            readonly seq: number
+            readonly answerDigest?: string
             readonly questionIds: readonly string[]
             readonly turn: number
           }): boolean => {
@@ -11740,6 +11850,9 @@ export function apply(
             ) {
               return true
             }
+            if (reply.answerDigest === undefined) return false
+            const answerSeq = reply.seq
+            const answerDigest = reply.answerDigest
             for (let turn = reply.turn; turn <= payload.turn; turn += 1) {
               const saved = savedAnswerKeys(turn)
               // An earlier checkpoint cannot settle a later answer event.
@@ -11747,11 +11860,14 @@ export function apply(
               const calls = linkedCalls(reply.askCallId)
               if (
                 reply.questionIds.every((id) =>
-                  calls.some(
-                    (call) =>
-                      saved.keys.has(`${call}\u0000${id}`) ||
-                      saved.keys.has(`${identity(call)}\u0000${identity(id)}`),
-                  ),
+                  calls.some((call) => {
+                    const pair = saved.answers.get(`${identity(call)}\u0000${identity(id)}`)
+                    return (
+                      pair !== undefined &&
+                      pair.answerSeq === answerSeq &&
+                      pair.answerDigest === answerDigest
+                    )
+                  }),
                 )
               ) {
                 return true
@@ -14249,7 +14365,9 @@ export function apply(
     },
     readAuthenticatedRun: authenticatedRunLookup,
     reviewFeedFor: (workspace, sessions, authenticatedRun) =>
-      liveReviewsIn(workspace, sessions, authenticatedRun ?? authenticatedRunLookup),
+      liveReviewsIn(workspace, sessions, authenticatedRun ?? authenticatedRunLookup, {
+        includeExpired: true,
+      }),
     cancelReviewFor: async (workspace, session, runId) => {
       const feed = await liveReviewsIn(workspace, [session])
       if (!feed.live.some((entry) => entry.runId === runId && entry.session === session))

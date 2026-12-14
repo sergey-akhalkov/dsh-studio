@@ -120,6 +120,7 @@ function observationOfPhase(
     lossClass: record.lossClass ?? 'workflow-phase',
     mechanism: record.mechanism,
     source: 'workflows',
+    unit: 'ms',
     durations,
     ...(record.percentiles === undefined ? {} : { percentiles: record.percentiles }),
     ...(record.runId === undefined ? {} : { runId: record.runId }),
@@ -159,6 +160,7 @@ function observationOfMeasurement(
   return {
     ...rest,
     source,
+    unit: record.unit ?? 'ms',
     lossClass: lossClass ?? source,
     durations,
     ...(effectiveCoverage === undefined ? {} : { coverage: effectiveCoverage }),
@@ -247,6 +249,7 @@ export function createPerformanceSources(
         distribution: (typeof evidence)['durationMinutes'],
         scale: number,
         ref: string,
+        unit: PerformanceObservation['unit'],
       ): PerformanceObservation | undefined => {
         const percentiles = toPercentiles(distribution, scale)
         if (distribution.n === 0 || percentiles === undefined) {
@@ -265,6 +268,7 @@ export function createPerformanceSources(
           lossClass,
           mechanism,
           source: 'sessions',
+          unit,
           durations: [],
           percentiles,
           occurrences: distribution.n,
@@ -282,6 +286,7 @@ export function createPerformanceSources(
           evidence.durationMinutes,
           60_000,
           'sessions:durationMinutes',
+          'ms',
         ),
         makeObservation(
           'sessions:episode-active',
@@ -290,6 +295,7 @@ export function createPerformanceSources(
           evidence.activeMinutes,
           60_000,
           'sessions:activeMinutes',
+          'ms',
         ),
         makeObservation(
           'sessions:episode-tokens',
@@ -298,6 +304,7 @@ export function createPerformanceSources(
           evidence.tokensPerEpisode,
           1,
           'sessions:tokensPerEpisode',
+          'tokens',
         ),
         makeObservation(
           'sessions:episode-tool-calls',
@@ -306,6 +313,7 @@ export function createPerformanceSources(
           evidence.toolCallsPerEpisode,
           1,
           'sessions:toolCallsPerEpisode',
+          'calls',
         ),
       ].filter((observation): observation is PerformanceObservation => observation !== undefined)
       return {

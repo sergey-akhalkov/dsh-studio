@@ -1383,6 +1383,47 @@ describe('issue publisher', () => {
     expect(Object.keys(record?.findings ?? {})).toHaveLength(2)
   })
 
+  it('keeps pending when an unlabelled marker carries incomplete author data', async () => {
+    const root = await tempRoot()
+    await writeIdentity(root, IDENTITY)
+    const github = new FakeGithub()
+    const config = parseBacklogConfig(
+      JSON.stringify({ jobs: [{ id: 'exploratory', cap: 1 }] }),
+      root,
+    )
+    const title = 'Incomplete author finding'
+    const fingerprint = fingerprintOf('exploratory', title)
+    const call = {
+      title,
+      body: 'The checkout is slow on a warm cache.',
+      labels: ['priority:P2'],
+      occurrence: 'window-1',
+      runId: 'run-1',
+      cap: 1,
+    }
+    github.loseCreate = true
+    await expect(publishDraft(input(root, github, config, call))).rejects.toThrow(
+      /creating the issue failed/u,
+    )
+    const issue = github.issues[0]
+    if (issue === undefined) throw new Error('created issue missing')
+    issue.labels = []
+    delete (issue as { author?: { login: string; is_bot?: boolean } }).author
+    await expect(
+      publishDraft(input(root, github, config, { ...call, occurrence: 'window-2' })),
+    ).rejects.toThrow(/author could not be verified/u)
+    expect(callsOf(github, 'issue', 'create')).toHaveLength(1)
+    expect((await readPublication(root, 'exploratory'))?.pending?.[fingerprint]).toBeDefined()
+    // Complete author data no longer treats the issue as uncertain, but an
+    // unlabelled unfinished create still stops instead of creating a duplicate.
+    ;(issue as { author?: { login: string; is_bot?: boolean } }).author = APP_AUTHOR
+    await expect(publishDraft(input(root, github, config, call))).rejects.toThrow(
+      /unfinished create/u,
+    )
+    expect(callsOf(github, 'issue', 'create')).toHaveLength(1)
+    expect((await readPublication(root, 'exploratory'))?.pending?.[fingerprint]).toBeDefined()
+  })
+
   it('reconciles an unfinished create and counts it once', async () => {
     const root = await tempRoot()
     await writeIdentity(root, IDENTITY)

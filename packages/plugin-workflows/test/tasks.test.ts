@@ -13,6 +13,7 @@ import {
   sectionSelector,
   taskIdOf,
   taskLanes,
+  taskSections,
 } from '../src/host/tasks.ts'
 
 const SECTIONS = `# Tasks
@@ -51,6 +52,7 @@ describe('section selectors', () => {
       ).toEqual(['Unchecked follow-up'])
     }
     expect(sectionRecordId('1')).toMatch(/^[0-9a-f]{16}$/u)
+    expect(resolveTaskSection(SECTIONS, '1', 'auth').headingOrdinal).toBe(1)
   })
 
   it('keeps unnumbered headings distinct by their record id', () => {
@@ -59,6 +61,10 @@ describe('section selectors', () => {
     const beta = resolveTaskSection(plan, sectionSelector('Beta lane'), 'auth')
     expect(alpha.title).toBe('Alpha lane')
     expect(beta.title).toBe('Beta lane')
+    expect(alpha.headingOrdinal).toBe(1)
+    expect(beta.headingOrdinal).toBe(2)
+    const untitled = taskSections('- [x] 1.1 Preamble\n\n## Alpha lane\n\n- [x] 1.2 A\n')
+    expect(untitled.map((entry) => entry.headingOrdinal)).toEqual([0, 1])
     // A duplicate unnumbered heading is ambiguous and never selectable.
     const duplicate = '# Tasks\n\n## Same lane\n\n- [x] 1.1 A\n\n## Same lane\n\n- [x] 1.2 B\n'
     expect(sectionSelectable(duplicate, 'Same lane')).toBe(false)

@@ -249,6 +249,40 @@ describe('automation receipt issuance', () => {
     expect(await receiptsState(workspace)).toEqual({})
   })
 
+  it('refuses a revoked approval (later changes-requested or dismissed) and signs nothing', async () => {
+    const workspace = await tempWorkspace()
+    await writeChange(workspace)
+    for (const state of ['CHANGES_REQUESTED', 'DISMISSED']) {
+      const { result } = await issue(workspace, {
+        reviews: [review(), review({ id: 11, state, submittedAt: '2026-01-01T00:20:00.000Z' })],
+      })
+      expect(result.ok).toBe(false)
+      if (!result.ok) expect(result.reason).toContain('APPROVED review')
+    }
+    expect(await receiptsState(workspace)).toEqual({})
+  })
+
+  it('issues the first H1 adoption for a revised plan B only at its own tree and PASS digest', async () => {
+    const workspace = await tempWorkspace()
+    const digestA = await writeChange(workspace)
+    const first = await issue(workspace)
+    expect(first.result).toEqual({ ok: true, digest: digestA, kind: 'adoption' })
+    const planB = { ...PLAN, 'proposal.md': '# Proposal B revised\n' }
+    const digestB = await writeChange(workspace, planB)
+    expect(digestB).not.toBe(digestA)
+    // The new approved H1 tree and its fresh owner review sign plan B; the
+    // old plan A tree cannot piggyback on plan B's local PASS.
+    const stale = await issue(workspace, { files: PLAN })
+    expect(stale.result.ok).toBe(false)
+    if (!stale.result.ok) expect(stale.result.reason).toContain('different plan')
+    const revised = await issue(workspace, { files: planB })
+    expect(revised.result).toEqual({ ok: true, digest: digestB, kind: 'adoption' })
+    expect(await readReceipt(workspace, 'auth', auth())).toMatchObject({
+      digest: digestB,
+      kind: 'adoption',
+    })
+  })
+
   it('signs nothing when the local PASS is for another approved tree', async () => {
     const workspace = await tempWorkspace()
     const passDigest = await writeChange(workspace)
