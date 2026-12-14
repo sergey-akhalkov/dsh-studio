@@ -26,11 +26,13 @@
  * Recovery
  * --------
  * A failure leaves the pending window and the plan in place; fix the cause and
- * rerun `publish` with the same plan. Inventory markers reconcile a created issue
- * whose response was lost, a comment posted before a label or state update, and
- * a label or state changed before its comment. A publisher lock means another
- * invocation is live: wait for it, or after confirming no publisher is running,
- * remove the lock file the diagnostic names and retry.
+ * rerun `publish`. A retry of the window resumes that saved plan, so a
+ * re-collected plan cannot replace a recovery copy it did not fulfill. Inventory
+ * markers reconcile a created issue whose response was lost, a comment posted
+ * before a label or state update, and a label or state changed before its
+ * comment. A publisher lock means another invocation is live: wait for it, or
+ * after confirming no publisher is running, remove the lock file the diagnostic
+ * names and retry.
  *
  * Identity
  * --------
@@ -263,6 +265,18 @@ function persistPlan(file, text) {
     writeFileSync(temporary, text, 'utf8');
     renameSync(temporary, file);
     return file;
+}
+/**
+ * Read the saved recovery plan; a corrupted copy stops the publication before
+ * any progress change. Removing it lets the next attempt record its own plan.
+ */
+function readRecoveryPlan(file) {
+    try {
+        return parsePlan(readFileSync(file, 'utf8'));
+    }
+    catch (error) {
+        throw new RetroError(`the saved recovery plan is unusable: ${file} (${messageOf(error)}); remove it and rerun the collection`);
+    }
 }
 /** Read private progress; malformed state is reported, never silently reset. */
 export function loadProgress(file) {
@@ -1378,6 +1392,18 @@ export function publishPlan(options) {
         // below; a rejected retry leaves the previous plan untouched.
         const savedPlan = defaultPlanFile(options.root);
         const consumedPlan = savedPlan;
+        // A retry of a pending window resumes the plan saved for that very window:
+        // a re-collection that lost the original evidence must not apply an
+        // incompatible plan and consume the recovery copy. A saved plan for
+        // another window is stale, not this window's recovery copy.
+        const recovery = progress.pending === undefined || !existsSync(savedPlan)
+            ? undefined
+            : readRecoveryPlan(savedPlan);
+        if (recovery !== undefined &&
+            recovery.window.from === window.from &&
+            recovery.window.to === window.to) {
+            plan = recovery;
+        }
         const cap = retroJobCap(options.root);
         const storedPositions = readStoredPositions(options.root, window, options.readPositionsFile);
         const inventory = readInventory(options.command, repository).issues;

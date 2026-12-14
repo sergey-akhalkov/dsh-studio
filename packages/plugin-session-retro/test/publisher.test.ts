@@ -1722,6 +1722,80 @@ describe('session-retro publication', () => {
     expect(progress.recentWindows.at(-1)?.to).toBe(window.to)
     expect(progress.lastCutoff).toBe(window.to)
   })
+
+  it('resumes the saved plan instead of consuming it with an empty re-collection', async () => {
+    const root = await tempRepo()
+    const fake = new FakeGitHub()
+    const window = firstWindow()
+    // The Host stored this window's positions before the first attempt.
+    const positions = join(root, '.dsh', 'session-retro', positionsFileName(window))
+    await mkdir(dirname(positions), { recursive: true })
+    await writeFile(
+      positions,
+      `${JSON.stringify({ from: window.from, to: window.to, processed: { session: 2 } })}\n`,
+      'utf8',
+    )
+    // The tool stages each submission beside the saved plan under its own name.
+    const saved = defaultPlanFile(root)
+    const firstPlan = `${JSON.stringify(planFor(window, [safeCandidate('recovery-plan-1', 1)]))}\n`
+    const firstPlanFile = join(root, 'first-plan.json')
+    await writeFile(firstPlanFile, firstPlan, 'utf8')
+
+    // A failed create leaves the proposal saved and the window pending.
+    fake.failCreates = true
+    const failed = runPublish(fake, root, firstPlanFile)
+    expect(failed.error?.message).toContain('create refused')
+    expect(readFileSync(saved, 'utf8')).toBe(firstPlan)
+    const pending = loadProgress(progressFile(root))
+    expect(pending.pending).toEqual(window)
+    expect(pending.lastCutoff).toBeUndefined()
+    expect(pending.processed).toEqual({})
+
+    // The owner session resumes outside the frozen window and re-collects it as
+    // an empty plan; the saved proposal must be fulfilled before the window's
+    // position is recorded.
+    fake.failCreates = false
+    const emptyPlanFile = join(root, 'empty-plan.json')
+    await writeFile(emptyPlanFile, `${JSON.stringify(planFor(window, []))}\n`, 'utf8')
+    const resumed = runPublish(fake, root, emptyPlanFile)
+    expect(resumed.error).toBeUndefined()
+    expect(resumed.result?.created).toHaveLength(1)
+    expect(fake.issues).toHaveLength(1)
+    expect(fake.issues[0]?.body).toContain('<!-- dsh-studio:retro-key=recovery-plan-1 -->')
+    const committed = loadProgress(progressFile(root))
+    expect(committed.pending).toBeUndefined()
+    expect(committed.lastCutoff).toBe(window.to)
+    expect(committed.processed).toEqual({ session: 2 })
+    expect(existsSync(saved)).toBe(false)
+    expect(existsSync(positions)).toBe(false)
+  })
+
+  it('does not resume a saved plan that belongs to another window', async () => {
+    const root = await tempRepo()
+    const fake = new FakeGitHub()
+    const earlier = firstWindow()
+    const window = windowAfter(earlier, NOW + 7 * DAY)
+    saveProgress(progressFile(root), {
+      version: 1,
+      processed: {},
+      quiet: {},
+      recentWindows: [],
+      pending: window,
+    })
+    // A crash left the previous window's plan behind while this window is pending.
+    await writePlan(root, planFor(earlier, [safeCandidate('stale-plan-1', 1)]))
+    const planFile = join(root, 'incoming-plan.json')
+    await writeFile(
+      planFile,
+      `${JSON.stringify(planFor(window, [safeCandidate('fresh-plan-1', 1)]))}\n`,
+      'utf8',
+    )
+    const { result, error } = runPublish(fake, root, planFile, NOW + 7 * DAY)
+    expect(error).toBeUndefined()
+    expect(result?.created).toHaveLength(1)
+    expect(fake.issues[0]?.body).toContain('<!-- dsh-studio:retro-key=fresh-plan-1 -->')
+    expect(fake.issues[0]?.body).not.toContain('stale-plan-1')
+  })
 })
 
 describe('session-retro quiet-window safety', () => {

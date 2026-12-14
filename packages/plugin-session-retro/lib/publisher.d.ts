@@ -26,11 +26,13 @@
  * Recovery
  * --------
  * A failure leaves the pending window and the plan in place; fix the cause and
- * rerun `publish` with the same plan. Inventory markers reconcile a created issue
- * whose response was lost, a comment posted before a label or state update, and
- * a label or state changed before its comment. A publisher lock means another
- * invocation is live: wait for it, or after confirming no publisher is running,
- * remove the lock file the diagnostic names and retry.
+ * rerun `publish`. A retry of the window resumes that saved plan, so a
+ * re-collected plan cannot replace a recovery copy it did not fulfill. Inventory
+ * markers reconcile a created issue whose response was lost, a comment posted
+ * before a label or state update, and a label or state changed before its
+ * comment. A publisher lock means another invocation is live: wait for it, or
+ * after confirming no publisher is running, remove the lock file the diagnostic
+ * names and retry.
  *
  * Identity
  * --------
