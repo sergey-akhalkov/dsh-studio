@@ -212,6 +212,111 @@ describe('backlog lock tool', () => {
     expect(monitor).toMatchObject({ acquired: true, branch })
     await tool.execute({ action: 'release', job: 'monitor', runId: 'run-monitor' }, exec)
   })
+
+  it('refuses a checkout at another revision and releases the lock', async () => {
+    const root = await tempRoot()
+    const calls: string[][] = []
+    const git: CommandRunner = {
+      run(command, args) {
+        calls.push([command, ...args])
+        const revision = args[0] === 'rev-parse' && args[1] === 'HEAD'
+        return Promise.resolve({
+          exitCode: 0,
+          stdout: `${revision ? 'revision-2' : 'automation/change/A'}\n`,
+          stderr: '',
+        })
+      },
+    }
+    const tool = buildLockTool({ ...seams(root, 'automation/change/A'), git })
+    const refused = (await tool.execute(
+      {
+        action: 'acquire',
+        job: 'proposal',
+        runId: 'run-1',
+        expectedBranch: 'automation/change/A',
+        expectedRevision: 'revision-1',
+        waitSeconds: 0,
+      },
+      exec,
+    )) as Record<string, unknown>
+    expect(refused).toMatchObject({
+      acquired: false,
+      reason: 'revision',
+      expected: 'revision-1',
+      revision: 'revision-2',
+    })
+    // The mismatch released the lock instead of protecting a moved checkout.
+    expect(existsSync(join(root, '.dsh', 'backlog', 'checkout.lock'))).toBe(false)
+    const accepted = (await tool.execute(
+      {
+        action: 'acquire',
+        job: 'monitor',
+        runId: 'run-2',
+        expectedRevision: 'revision-2',
+        waitSeconds: 0,
+      },
+      exec,
+    )) as Record<string, unknown>
+    expect(accepted).toMatchObject({
+      acquired: true,
+      branch: 'automation/change/A',
+      revision: 'revision-2',
+    })
+    expect(calls.map((call) => call.join(' '))).toContain('git rev-parse HEAD')
+    await tool.execute({ action: 'release', job: 'monitor', runId: 'run-2' }, exec)
+  })
+
+  it('releases the checkout lock while the owner waits, so another run proceeds', async () => {
+    const root = await tempRoot()
+    const tool = buildLockTool(seams(root, 'automation/change/A'))
+    await tool.execute(
+      { action: 'acquire', job: 'monitor', runId: 'run-1', ttlSeconds: 1, waitSeconds: 0 },
+      exec,
+    )
+    // The owner response is awaited without the checkout lock.
+    expect(
+      (await tool.execute({ action: 'release', job: 'monitor', runId: 'run-1' }, exec)) as Record<
+        string,
+        unknown
+      >,
+    ).toMatchObject({ released: true })
+    // The stopped heartbeat never resurrects the lock for the waiting run.
+    await new Promise((resolve) => setTimeout(resolve, 400))
+    expect(existsSync(join(root, '.dsh', 'backlog', 'checkout.lock'))).toBe(false)
+    const contender = (await tool.execute(
+      { action: 'acquire', job: 'implementation', runId: 'run-2', ttlSeconds: 1, waitSeconds: 0 },
+      exec,
+    )) as Record<string, unknown>
+    expect(contender).toMatchObject({ acquired: true })
+    await tool.execute({ action: 'release', job: 'implementation', runId: 'run-2' }, exec)
+  })
+
+  it('re-acquires this run after a Host restart and keeps other runs out', async () => {
+    const root = await tempRoot()
+    const first = buildLockTool(seams(root, 'automation/change/A'))
+    await first.execute(
+      { action: 'acquire', job: 'proposal', runId: 'run-1', ttlSeconds: 60, waitSeconds: 0 },
+      exec,
+    )
+    // A restarted Host has no heartbeat map; the resumed session re-acquires.
+    const second = buildLockTool(seams(root, 'automation/change/A'))
+    const resumed = (await second.execute(
+      { action: 'acquire', job: 'proposal', runId: 'run-1', ttlSeconds: 60, waitSeconds: 0 },
+      exec,
+    )) as Record<string, unknown>
+    expect(resumed).toMatchObject({ acquired: true })
+    const other = (await first.execute(
+      { action: 'acquire', job: 'proposal', runId: 'run-2', ttlSeconds: 60, waitSeconds: 0 },
+      exec,
+    )) as Record<string, unknown>
+    expect(other).toMatchObject({ acquired: false, reason: 'busy', holder: { runId: 'run-1' } })
+    expect(
+      (await second.execute(
+        { action: 'release', job: 'proposal', runId: 'run-1' },
+        exec,
+      )) as Record<string, unknown>,
+    ).toMatchObject({ released: true })
+  })
 })
 
 const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 })

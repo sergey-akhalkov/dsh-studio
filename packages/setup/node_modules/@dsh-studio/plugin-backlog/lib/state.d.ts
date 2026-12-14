@@ -2,8 +2,9 @@ import type { CommandRunner } from './command.js';
 /**
  * The run state under the automation checkout's git-ignored `.dsh/backlog/`:
  * one lease per job, the checkout lock, presentations, approvals, identities,
- * claims, publications, and run reports. Every write is atomic; a lease or lock
- * that expired is recovered, while persisted records are never silently reset.
+ * claims, publications, the durable journal, issue dispatches, and run reports.
+ * Every write is atomic; a lease, dispatch, or lock that expired is recovered,
+ * while persisted records are never silently reset.
  */
 /** State directory of one checkout. */
 export declare function stateDirectory(root: string): string;
@@ -60,6 +61,8 @@ export interface LockRequest {
     readonly waitMs: number;
     readonly pollMs?: number;
     readonly expectedBranch?: string;
+    /** The revision the caller selected; a checkout another session moved is refused. */
+    readonly expectedRevision?: string;
     readonly now?: () => number;
     readonly sleep?: (ms: number) => Promise<void>;
     readonly signal?: AbortSignal;
@@ -67,6 +70,7 @@ export interface LockRequest {
 export type LockResult = {
     readonly acquired: true;
     readonly branch: string;
+    readonly revision?: string;
     readonly lock: LockRecord;
 } | {
     readonly acquired: false;
@@ -77,6 +81,11 @@ export type LockResult = {
     readonly reason: 'branch';
     readonly expected: string;
     readonly branch: string;
+} | {
+    readonly acquired: false;
+    readonly reason: 'revision';
+    readonly expected: string;
+    readonly revision: string;
 };
 /**
  * Acquire the one checkout lock, then read the branch it protects. A waiting
@@ -109,7 +118,42 @@ export declare function withCheckoutLock<T>(request: LockRequest, action: (branc
     readonly reason: 'branch';
     readonly expected: string;
     readonly branch: string;
+} | {
+    readonly acquired: false;
+    readonly reason: 'revision';
+    readonly expected: string;
+    readonly revision: string;
+    /** Absent: the mismatch released the lock before any action ran. */
+    readonly holder?: LockRecord;
 }>;
+/** What one run's lock verification found. */
+export type LockOwnership = {
+    readonly owned: true;
+    readonly lock: LockRecord;
+    readonly branch?: string;
+    readonly revision?: string;
+} | {
+    readonly owned: false;
+    readonly reason: 'missing' | 'foreign' | 'expired' | 'branch' | 'revision';
+    readonly holder?: LockRecord;
+    readonly expected?: string;
+    readonly actual?: string;
+};
+export interface LockVerifyRequest {
+    readonly root: string;
+    readonly runId: string;
+    readonly git: CommandRunner;
+    readonly expectedBranch?: string;
+    readonly expectedRevision?: string;
+    readonly now?: number;
+    readonly signal?: AbortSignal;
+}
+/**
+ * Verify a run still owns the checkout lock before a dependent operation, and
+ * optionally that HEAD is on the branch and revision it selected. A run that
+ * lost the lock stops before it changes the checkout or publishes its result.
+ */
+export declare function verifyCheckoutLock(request: LockVerifyRequest): Promise<LockOwnership>;
 export interface PresentationRecord {
     readonly headSha: string;
     readonly presentedAt: string;
@@ -324,3 +368,141 @@ export interface RunReport {
 /** Store one job run report. */
 export declare function writeRunReport(root: string, report: RunReport): Promise<void>;
 export declare function readRunReport(root: string, runId: string): Promise<RunReport | undefined>;
+/**
+ * The durable Host journal: one append-only record of what a run attempted,
+ * confirmed, and published. Recovery and reconciliation read these facts
+ * instead of inferring state from the shape of the resources; the review
+ * engine's own records stay authoritative for verdicts.
+ */
+/** The journal's record version; an unknown or malformed version fails closed. */
+export declare const JOURNAL_VERSION = 1;
+/** The fact kinds the journal retains. */
+export type JournalKind = 'reservation' | 'delivery' | 'participation' | 'publication' | 'claim' | 'batch' | 'assignment' | 'review' | 'archive' | 'merge' | 'release' | 'incident' | 'lease' | 'dispatch';
+/** Where one fact sits on the attempted -> confirmed -> published spine. */
+export type JournalPhase = 'attempted' | 'confirmed' | 'published' | 'consumed' | 'released' | 'expired' | 'refused';
+/** One JSON value a fact may carry. */
+export type JournalValue = string | number | boolean | null | readonly JournalValue[] | {
+    readonly [key: string]: JournalValue;
+};
+/** One recorded fact. Its kind, key, and phase are its stable identity. */
+export interface JournalEntry {
+    readonly seq: number;
+    readonly at: string;
+    readonly kind: JournalKind;
+    readonly key: string;
+    readonly phase: JournalPhase;
+    readonly runId?: string;
+    readonly issue?: number;
+    readonly change?: string;
+    readonly data?: Readonly<Record<string, JournalValue>>;
+}
+/** The one journal document; its version is checked before any entry is used. */
+export interface JournalRecord {
+    readonly version: number;
+    readonly entries: readonly JournalEntry[];
+}
+/** The fields a caller supplies; the journal stamps the sequence and time. */
+export interface JournalInput {
+    readonly kind: JournalKind;
+    readonly key: string;
+    readonly phase: JournalPhase;
+    readonly runId?: string;
+    readonly issue?: number;
+    readonly change?: string;
+    readonly data?: Readonly<Record<string, JournalValue>>;
+    /** The time the fact happened; defaults to now. */
+    readonly at?: string;
+}
+export type JournalAppend = {
+    readonly appended: true;
+    readonly entry: JournalEntry;
+} | {
+    readonly appended: false;
+    readonly entry: JournalEntry;
+};
+/** The path of the one journal under the automation checkout's state. */
+export declare function journalFile(root: string): string;
+/** Read the journal; a missing file is the empty journal, an unusable one fails closed. */
+export declare function readJournal(root: string): Promise<JournalRecord | undefined>;
+/**
+ * Append one fact. The same kind, key, and phase is one fact: a retried append
+ * returns the recovered entry instead of recording it twice, so a restart can
+ * reconcile before acting. An unusable journal fails; it is never replaced.
+ */
+export declare function appendJournalEntry(root: string, input: JournalInput): Promise<JournalAppend>;
+/**
+ * The one active dispatch of an issue: its persistent conversation has one run
+ * working on it at a time, while different issues proceed in parallel. An
+ * expired dispatch permits recovery after reconciliation.
+ */
+export interface DispatchRecord {
+    readonly issue: number;
+    readonly runId: string;
+    readonly stage: string;
+    readonly checkout: string;
+    readonly startedAt: number;
+    readonly expiresAt: number;
+    readonly taskId?: string;
+    readonly sessionId?: string;
+}
+export interface DispatchState {
+    readonly active: boolean;
+    readonly dispatch: DispatchRecord;
+}
+export interface DispatchRequest {
+    readonly root: string;
+    readonly issue: number;
+    readonly runId: string;
+    readonly stage: string;
+    readonly ttlMs: number;
+    readonly taskId?: string;
+    readonly sessionId?: string;
+    readonly now?: number;
+}
+/** The dispatch path of one issue. */
+export declare function dispatchFile(root: string, issue: number): string;
+/** Take the issue's one dispatch; a live dispatch of another run is refused. */
+export declare function acquireIssueDispatch(request: DispatchRequest): Promise<{
+    readonly acquired: boolean;
+    readonly dispatch: DispatchRecord;
+}>;
+/** Release one issue dispatch when this run owns it. */
+export declare function releaseIssueDispatch(root: string, issue: number, runId: string): Promise<boolean>;
+/** Read an issue's dispatch and whether it is still live. */
+export declare function readIssueDispatch(root: string, issue: number, now?: number): Promise<DispatchState | undefined>;
+/** What one restart found expired; every record is kept for the next recovery. */
+export interface ExpirationReconciliation {
+    readonly leases: readonly LeaseRecord[];
+    readonly dispatches: readonly DispatchRecord[];
+}
+/**
+ * Journal every expired lease and issue dispatch once, so a restarted Host
+ * reconciles what a dead run left instead of inferring it from timing. The
+ * records themselves are kept: the next acquisition recovers them.
+ */
+export declare function reconcileExpiration(root: string, now?: number): Promise<ExpirationReconciliation>;
+export interface ReviewEvidenceInput {
+    readonly runId: string;
+    readonly reviewId: string;
+    /** The journal key of the assignment the verdict was started for. */
+    readonly assignment: string;
+    /** The task ids the review engine's result covers. */
+    readonly coverage: readonly string[];
+    readonly result: string;
+    readonly at?: string;
+}
+export type ReviewEvidenceConsumption = {
+    readonly consumed: true;
+    readonly entry: JournalEntry;
+} | {
+    readonly consumed: false;
+    readonly reason: 'assignment' | 'owner' | 'result' | 'coverage' | 'review';
+    readonly detail: string;
+};
+/**
+ * Consume one review verdict for the assignment it was started for. The
+ * verdict must be a PASS for a confirmed assignment of this run, cover every
+ * task that assignment dispatched, and not have been consumed before: an
+ * earlier PASS can never complete a new assignment.
+ */
+export declare function consumeReviewEvidence(root: string, input: ReviewEvidenceInput): Promise<ReviewEvidenceConsumption>;
