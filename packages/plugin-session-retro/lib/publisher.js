@@ -645,14 +645,6 @@ export function preflight(command, root, now) {
         };
     });
 }
-/** Run preflight for publication; the caller already holds the publisher lock. */
-export function prepareWindow(command, root, now) {
-    const check = checkPrerequisites(command);
-    if (check.ok === false)
-        throw new RetroError(check.remedy, 2);
-    const { window, progress } = freezeWindow(root, now);
-    return { window, progress, repository: check.repository };
-}
 function parseIssueView(text) {
     const parsed = JSON.parse(text);
     if (!isRecord(parsed))
@@ -1432,7 +1424,10 @@ function applyQuietWindows(command, state) {
 export function publishPlan(options) {
     const lock = acquireLock(options.root, options.now);
     try {
-        const { window, progress, repository } = prepareWindow(options.command, options.root, options.now);
+        // Freeze the pending window locally first: every repeated external check
+        // below runs after this window's plan is on disk, so a failing check leaves
+        // exactly the plan a retry applies.
+        const { window, progress } = freezeWindow(options.root, options.now);
         let planText;
         let plan;
         try {
@@ -1447,8 +1442,9 @@ export function publishPlan(options) {
         if (plan.window.to !== window.to || plan.window.from !== window.from) {
             throw new RetroError(`the plan window (${plan.window.from ?? 'start'}..${plan.window.to}) does not match the pending window (${window.id}); rerun preflight and rebuild the plan`);
         }
-        // The saved recovery plan is replaced only after the local validation
-        // below; a rejected retry leaves the previous plan untouched.
+        // The saved recovery plan is replaced only after the pending-window check
+        // and the reconciliation below; a rejected retry leaves the previous plan
+        // untouched.
         const savedPlan = defaultPlanFile(options.root);
         // A retry of a pending window resumes the plan saved for that very window:
         // a re-collection that lost the original evidence must not apply an
@@ -1466,45 +1462,67 @@ export function publishPlan(options) {
             plan = reconcilePlans(recovery, plan);
             reconciled = true;
         }
-        // Read the local inputs first: validation needs the active changes and the
-        // tracked file list, and the saved plan must be written before the inventory
-        // read.
+        // Save the window-bound plan atomically before every repeated external
+        // check: the Host consumes the incoming file after this call, so a failing
+        // `gh` check must find the plan a retry has to apply. A rejected plan
+        // restores the previous copy below.
+        // shortcut: a crash before the content check leaves this copy saved even
+        // when that check would reject it; stage it separately if crash-safe
+        // predecessor retention is required.
+        const replacesSaved = resolve(options.planFile) !== resolve(savedPlan);
+        const previousPlan = replacesSaved && existsSync(savedPlan) ? readFileSync(savedPlan, 'utf8') : undefined;
+        if (replacesSaved) {
+            persistPlan(savedPlan, reconciled ? `${JSON.stringify(plan, null, 2)}\n` : planText);
+        }
+        const check = checkPrerequisites(options.command);
+        if (check.ok === false)
+            throw new RetroError(check.remedy, 2);
+        const repository = check.repository;
         const cap = retroJobCap(options.root);
         const storedPositions = readStoredPositions(options.root, window, options.readPositionsFile);
         const changes = readActiveChanges(options.command, options.root);
         const tracked = readTrackedFiles(options.command);
-        // Validate everything this plan will publish before it replaces the
-        // recovery plan: a rejected retry must still find the previous plan. A
-        // create needs the five sections; a recurrence or tracked change only
-        // needs its comment accepted.
-        for (const candidate of plan.candidates) {
-            const context = { tracked, repository };
-            const creates = candidate.title !== undefined &&
-                candidate.body !== undefined &&
-                candidate.match === undefined &&
-                candidate.owningChange === undefined;
-            if (creates && candidate.title !== undefined && candidate.body !== undefined) {
-                requirePublicationSections(candidate.body);
-                requirePublicContent(candidate.title, context, 'the candidate title');
-                requirePublicContent(withMarkers(candidate.body, candidate.key, window.id), context, 'the candidate body');
-            }
-            if (candidate.comment !== undefined) {
-                // The outgoing comment carries the owner prefix the publishing path
-                // adds, so the check runs on the exact body that would be sent.
-                const owner = candidate.owningChange === undefined
-                    ? undefined
-                    : changes.find((change) => change.name === candidate.owningChange);
-                const prefix = owner === undefined ? '' : `tracked in ${owner.name}\n\n`;
-                requirePublicContent(withMarkers(`${prefix}${candidate.comment}`, candidate.key, window.id), context, 'the candidate comment');
+        // Validate everything this plan will publish before any public write. A
+        // rejected plan restores the previous recovery copy it replaced: a create
+        // needs the five sections; a recurrence or tracked change only needs its
+        // comment accepted. The positions are committed only once every operation
+        // succeeded, so no position advances without its plan on disk.
+        try {
+            for (const candidate of plan.candidates) {
+                const context = { tracked, repository };
+                const creates = candidate.title !== undefined &&
+                    candidate.body !== undefined &&
+                    candidate.match === undefined &&
+                    candidate.owningChange === undefined;
+                if (creates && candidate.title !== undefined && candidate.body !== undefined) {
+                    requirePublicationSections(candidate.body);
+                    requirePublicContent(candidate.title, context, 'the candidate title');
+                    requirePublicContent(withMarkers(candidate.body, candidate.key, window.id), context, 'the candidate body');
+                }
+                if (candidate.comment !== undefined) {
+                    // The outgoing comment carries the owner prefix the publishing path
+                    // adds, so the check runs on the exact body that would be sent.
+                    const owner = candidate.owningChange === undefined
+                        ? undefined
+                        : changes.find((change) => change.name === candidate.owningChange);
+                    const prefix = owner === undefined ? '' : `tracked in ${owner.name}\n\n`;
+                    requirePublicContent(withMarkers(`${prefix}${candidate.comment}`, candidate.key, window.id), context, 'the candidate comment');
+                }
             }
         }
-        // Save the validated, reconciled plan for this window atomically before the
-        // inventory read: a failed read must leave exactly the plan a retry applies,
-        // including the candidates a re-collection added to a resumed plan. The
-        // positions are committed only once every operation succeeded, so no
-        // position advances without its plan on disk.
-        if (resolve(options.planFile) !== resolve(savedPlan)) {
-            persistPlan(savedPlan, reconciled ? `${JSON.stringify(plan, null, 2)}\n` : planText);
+        catch (error) {
+            if (replacesSaved) {
+                try {
+                    if (previousPlan === undefined)
+                        rmSync(savedPlan, { force: true });
+                    else
+                        persistPlan(savedPlan, previousPlan);
+                }
+                catch (restoreError) {
+                    throw new RetroError(`${messageOf(error)}; the previous saved plan could not be restored (${messageOf(restoreError)})`);
+                }
+            }
+            throw error;
         }
         const inventory = readInventory(options.command, repository).issues;
         const state = {
