@@ -289,11 +289,12 @@ The owner-row check accepts the retired legacy row ids (`dsh-setup-nuphus-mcp`,
 `dsh-setup-nuphus-guidance`, `dsh-studio-nuphus-guidance`, `dsh-setup-serena`,
 `dsh-setup-delegation-rules`, and the pre-rebrand `dsh-setup-goal-continuity`) as absentable
 no-ops only when the installed composition omits those rows; every active owner-patched row must
-still keep its effective config. A surviving owner row whose patch sets only `disabled` keeps that
-owner flag while its inherited setup config may change; an explicitly owner-set `config` is
-compared strictly. Accepting `dsh-setup-goal-continuity` as retired does not migrate its owner
-config to `dsh-studio-goal-continuity`: the installer never edits the profile patch, so dogfood
-warns about the unmigrated config, and
+still keep its effective config. Only for a surviving owner row whose patch sets just `disabled` on
+`dsh-studio-mcp-lazy` or `dsh-studio-observability` may the inherited setup config change while
+the owner flag is preserved; every other surviving owner row keeps strict comparison, and an
+explicitly owner-set `config` is compared strictly. Accepting `dsh-setup-goal-continuity` as
+retired does not migrate its owner config to `dsh-studio-goal-continuity`: the installer never
+edits the profile patch, so dogfood warns about the unmigrated config, and
 [Retarget profile-patch overrides](#retarget-profile-patch-overrides) remains the manual source.
 
 The running app is never stopped or restarted and the live profile is never written, so the command is
