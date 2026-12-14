@@ -294,6 +294,8 @@ function delayedReviewHost(
      * count only the unit under test.
      */
     readonly autoPassLabels?: readonly string[]
+    /** A controlled delay between the tool request and its Host admission. */
+    readonly askDelayMs?: number
   } = {},
 ): DelayedReviewHost {
   const listeners = new Map<string, Listener[]>()
@@ -342,12 +344,17 @@ function delayedReviewHost(
       }
       if (name === 'userQuestions') {
         return {
-          ask: async (request: { questions: ReadonlyArray<{ id: string }> }) => ({
-            answers: request.questions.map((question) => ({
-              id: question.id,
-              selected: ['yes'],
-            })),
-          }),
+          ask: async (request: { questions: ReadonlyArray<{ id: string }> }) => {
+            if (options.askDelayMs !== undefined) {
+              await new Promise((resolve) => setTimeout(resolve, options.askDelayMs))
+            }
+            return {
+              answers: request.questions.map((question) => ({
+                id: question.id,
+                selected: ['yes'],
+              })),
+            }
+          },
         }
       }
       if (name === 'subagents') {
@@ -3470,6 +3477,64 @@ describe('due review feed', () => {
       }
     } finally {
       for (const release of host.releases) release()
+    }
+  }, 120_000)
+})
+
+describe('review-cycle reservation timestamps', () => {
+  it('records the request before admission and keeps the winner on a duplicate', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await ownedWorkspace()
+    // The high-risk confirmation makes a controlled delay between the tool
+    // request and the Host admission, so the measured interval must include it.
+    const raw = JSON.parse(JSON.stringify(reviewDefinition())) as {
+      settings: Record<string, unknown>
+    }
+    raw.settings.risk = 'high'
+    const definition = validateDefinition(raw)
+    const unregister = registerTestDefinition({
+      source: 'workflows-test',
+      definitions: [definition],
+    })
+    const host = delayedReviewHost(workspace, 'PASS', [], { askDelayMs: 60 })
+    try {
+      apply(host.ctx as never, { reviewers: { codex: { provider: 'codex-subagent' } } })
+      const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+      const tool = host.toolDefinitions.find((entry) => entry.name === 'workflows') as
+        | {
+            execute: (
+              args: Record<string, unknown>,
+              context: { agent: unknown; signal?: AbortSignal },
+            ) => Promise<{ text?: string }>
+          }
+        | undefined
+      const started = await tool?.execute(
+        { action: 'start', definitionId: definition.id, change: 'auth' },
+        { agent: host.agent, signal: new AbortController().signal },
+      )
+      expect(started?.text).toContain('started')
+      const runId = /run (\S+) started/u.exec(started?.text ?? '')?.[1]
+      if (runId === undefined) throw new Error('the start named no run')
+      const phasesOf = async (): Promise<Record<string, number | undefined> | undefined> =>
+        (await readAuthenticatedRun(workspace, runId, auth))?.steps.find(
+          (step) => step.id === 'review',
+        )?.phases
+      const first = await phasesOf()
+      expect(first?.requestedAt).toBeTypeOf('number')
+      expect(first?.admittedAt).toBeTypeOf('number')
+      expect((first?.admittedAt ?? 0) - (first?.requestedAt ?? 0)).toBeGreaterThanOrEqual(40)
+
+      // A duplicate start joins the winner and preserves its established facts.
+      const duplicate = await tool?.execute(
+        { action: 'start', definitionId: definition.id, change: 'auth' },
+        { agent: host.agent, signal: new AbortController().signal },
+      )
+      expect(duplicate?.text).toContain(runId)
+      expect(await phasesOf()).toEqual(first)
+      expect(await readAuthenticatedRun(workspace, runId, auth)).toBeDefined()
+    } finally {
+      for (const release of host.releases) release()
+      unregister()
     }
   }, 120_000)
 })

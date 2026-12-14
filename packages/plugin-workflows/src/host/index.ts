@@ -278,6 +278,7 @@ import {
   runsDirectoryProbe,
   setRunStatus,
   settleStep,
+  stampReviewPhase,
   storedRuns,
   type WorkflowRun,
   workspaceStoreKey,
@@ -8887,6 +8888,8 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
     readonly dedupeKey?: string
     /** Pin an explicit retry to its own run; discovery otherwise. */
     readonly targetId?: string
+    /** Epoch ms when the originating start request entered the Host. */
+    readonly requestedAt?: number
     /** Adopt a scanned host-ended run: no fresh fallback when it moved. */
     readonly adoption?: boolean
     /**
@@ -8902,6 +8905,7 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
     ) => Promise<WorkflowRun>
   }): Promise<ReviewStartResult> => {
     if (input.deferred !== undefined) return { kind: 'deferred', reason: input.deferred }
+    const requestedAt = input.requestedAt ?? journal.time()
     // The shipped setup disables automatic review starts: a change event or a
     // turn close leaves the unit due and the close gate names the explicit start.
     // Admission follows the executor the run activates first, so a workflow that
@@ -8937,6 +8941,36 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
       input.cancelled?.() === true ||
       endedSessionIds.has(input.sessionId) ||
       entryGeneration !== sessionGeneration(input.sessionId)
+    // The review step whose cycle this start reserves: the step being activated
+    // first when it is the review, otherwise a later review step this run owns.
+    const reservationStepId =
+      input.step?.executor === 'review'
+        ? input.step.id
+        : input.activationStep?.executor === 'review'
+          ? input.activationStep.id
+          : undefined
+    /**
+     * Stamp the winning reservation with the originating request time and the
+     * admission time. A resumed run keeps its own earlier reservation facts;
+     * a caller joining a live run never reaches this write.
+     */
+    const stampReviewReservation = async (run: WorkflowRun): Promise<WorkflowRun> => {
+      const stepId = reservationStepId
+      if (stepId === undefined) return run
+      const admittedAt = journal.time()
+      return withRunLock(run.id, async () => {
+        const current = await readAuthenticatedRun(input.workspace, run.id, input.auth)
+        if (current === undefined) return run
+        const phases = current.steps.find((step) => step.id === stepId)?.phases
+        if (phases?.requestedAt !== undefined && phases.admittedAt !== undefined) return current
+        const stamped = stampReviewPhase(current, stepId, {
+          ...(phases?.requestedAt === undefined ? { requestedAt } : {}),
+          ...(phases?.admittedAt === undefined ? { admittedAt } : {}),
+        })
+        const published = await writeCommit(input.workspace, stamped, input.auth).catch(() => false)
+        return published ? stamped : current
+      })
+    }
     /**
      * A stop that lands after the fresh run's rename must not leave a running
      * review on disk: withdraw the just-published run under its lock and release
@@ -9083,10 +9117,11 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
           await withdrawFreshRun(run)
           return { kind: 'stopped' }
         }
+        const admitted = await stampReviewReservation(run)
         return {
           kind: 'started',
-          run,
-          generation: runGeneration(run.id),
+          run: admitted,
+          generation: runGeneration(admitted.id),
           resumed: false,
         }
       } catch (error) {
@@ -9412,7 +9447,7 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
             )
             decision = {
               kind: 'started',
-              run: nextRun,
+              run: await stampReviewReservation(nextRun),
               generation: runGeneration(current.id),
               resumed: true,
             }
@@ -9472,7 +9507,7 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
         )
         decision = {
           kind: 'started',
-          run: rebound,
+          run: await stampReviewReservation(rebound),
           generation: runGeneration(current.id),
           resumed: true,
         }
@@ -12914,7 +12949,7 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
             : `1\u0000${unit.change}\u0000${unit.unit}`
         return starts.sort((left, right) => keyOf(left).localeCompare(keyOf(right)))
       },
-      startRun: async (definition, _at, selection) => {
+      startRun: async (definition, at, selection) => {
         const sessionId = String(agent.session.id)
         const reviewStep = definition.steps.find((step) => step.executor === 'review')
         // A signal-less model start may outlive its turn's in-memory binding
@@ -13151,6 +13186,7 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
                 step: reviewStep,
                 context,
                 explicit: true,
+                requestedAt: at,
                 cancelled,
                 ...(pending === undefined ? {} : { deferred: pending }),
                 runs: history,

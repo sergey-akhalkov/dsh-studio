@@ -1420,8 +1420,11 @@ export async function writePortableApproval(
 
 /** A review's runner: it can report when the target actually started. */
 export interface ReviewSubagentRunner extends SubagentRunner {
-  /** Resolves once the most recent target activation is published; rejects on a start failure. */
-  awaitStart?(): Promise<void>
+  /**
+   * Resolves once the most recent target activation is published, with its
+   * epoch time; rejects on a start failure.
+   */
+  awaitStart?(): Promise<number | undefined>
 }
 
 export interface ReviewRunInput {
@@ -2372,8 +2375,12 @@ export interface ReviewAttemptOutcome {
 }
 
 export interface ReviewAttemptHandle {
-  /** Resolves when the target actually started; rejects with the raw start failure. */
-  readonly started: Promise<void>
+  /**
+   * Resolves when the target actually started, with the confirmed activation
+   * time; rejects with the raw start failure. A runner that cannot confirm its
+   * own activation resolves without a time.
+   */
+  readonly started: Promise<number | undefined>
   /** The attempt result; it never rejects. */
   readonly result: Promise<ReviewAttemptOutcome>
   readonly now: number
@@ -2985,14 +2992,14 @@ export async function beginReviewAttempt(input: ReviewRunInput): Promise<ReviewA
   const now = input.now ?? Date.now()
   const prepared = await prepareAttempt(input, now)
   if (prepared.kind === 'failed') {
-    return { started: Promise.resolve(), result: Promise.resolve(prepared.outcome), now }
+    return { started: Promise.resolve(undefined), result: Promise.resolve(prepared.outcome), now }
   }
   // The asynchronous preparation (prior record, focused diff) can outlive the
   // scheduler's disposal or a fence: a disposed run must not start a reviewer on
   // a checkout that was already released.
   if (input.cancelled?.() === true) {
     return {
-      started: Promise.resolve(),
+      started: Promise.resolve(undefined),
       result: Promise.resolve(
         failureOutcome(
           prepared.record,
@@ -3037,7 +3044,10 @@ export async function beginReviewAttempt(input: ReviewRunInput): Promise<ReviewA
       result: resultFailure(error, 'unknown'),
     }))
   const runner = input.runner
-  const started = typeof runner.awaitStart === 'function' ? runner.awaitStart() : Promise.resolve()
+  // Only the runner's own confirmation supplies an activation time: a runner
+  // without `awaitStart` (or the Host's absent-runner fallback) has none.
+  const started =
+    typeof runner.awaitStart === 'function' ? runner.awaitStart() : Promise.resolve(undefined)
   // The scheduler awaits this to classify a start failure; direct callers only
   // await the result, so an unobserved rejection must not be unhandled.
   started.catch(() => undefined)
