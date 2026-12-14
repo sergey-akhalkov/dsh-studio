@@ -711,8 +711,10 @@ export async function planReleaseWindow(input: ReleasePlannerInput): Promise<Rel
   const canonicalIssues = new Set(window.value.issues)
   const blockers: string[] = []
   let feature = false
+  let breaking = false
   for (const [name, classified] of classifications) {
     if (classified.removal !== undefined) {
+      breaking = true
       blockers.push(`the archived change ${name} removes ${classified.removal}`)
     }
     if (classified.addsCapability) feature = true
@@ -730,19 +732,21 @@ export async function planReleaseWindow(input: ReleasePlannerInput): Promise<Rel
   for (const record of commitLog) {
     const declared = declaredClassification(record.text.trim(), bodyByCommit.get(record.sha) ?? '')
     if (declared === 'breaking') {
+      breaking = true
       blockers.push(`the commit ${record.sha.slice(0, 12)} declares a breaking change`)
     }
     if (declared === 'feature') feature = true
   }
   for (const concern of input.concerns ?? []) {
-    if (concern.trim() !== '')
-      blockers.push(`an unresolved compatibility concern: ${concern.trim()}`)
+    if (concern.trim() === '') continue
+    breaking = true
+    blockers.push(`an unresolved compatibility concern: ${concern.trim()}`)
   }
 
   if (blockers.length > 0) {
     return finishPlan(state, {
       decision: 'blocked',
-      classification: 'breaking',
+      classification: breaking ? 'breaking' : feature ? 'feature' : 'maintenance',
       reason: `${blockers.join('; ')}. Resolve each one before a release; a major version needs owner review`,
       blockers,
     })

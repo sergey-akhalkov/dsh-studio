@@ -417,6 +417,7 @@ describe('release window planning', () => {
       token: 'token',
     })
     expect(plan.decision).toBe('blocked')
+    expect(plan.classification).toBe('breaking')
     expect(plan.blockers.join(' ')).toContain(DIRECT.slice(0, 12))
   })
 
@@ -537,6 +538,7 @@ describe('release window planning', () => {
       token: 'token',
     })
     expect(plan.decision).toBe('blocked')
+    expect(plan.classification).toBe('maintenance')
     expect(plan.blockers.join(' ')).toContain('#12')
     expect(plan.blockers.join(' ')).toContain('no completion directive')
   })
