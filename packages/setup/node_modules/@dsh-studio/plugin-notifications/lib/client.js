@@ -72,8 +72,9 @@ window.__ModuleLoader__.load({
       runs = /* @__PURE__ */ new Map();
       pending = /* @__PURE__ */ new Map();
       waiting = /* @__PURE__ */ new Map();
-      finishedTrace = /* @__PURE__ */ new Set();
+      finishedTrace = /* @__PURE__ */ new Map();
       waitingTrace = /* @__PURE__ */ new Map();
+      finishGeneration = 0;
       burst;
       lastSoundAt;
       muted = false;
@@ -93,12 +94,16 @@ window.__ModuleLoader__.load({
       }
       /** The current title trace: waiting sessions plus unseen finished sessions. */
       trace() {
-        const sessions = [.../* @__PURE__ */ new Set([...this.waitingTrace.keys(), ...this.finishedTrace])];
+        const sessions = [.../* @__PURE__ */ new Set([...this.waitingTrace.keys(), ...this.finishedTrace.keys()])];
         return { sessions, count: sessions.length };
       }
-      /** True while at least one finished signal from the event is still unseen. */
-      hasUnseenFinished(sessionIds) {
-        return sessionIds.some((id) => this.finishedTrace.has(id));
+      /** True while at least one finish generation from this event is still unseen. */
+      hasUnseenFinished(generations) {
+        if (generations.length === 0) return false;
+        for (const active of this.finishedTrace.values()) {
+          if (generations.includes(active)) return true;
+        }
+        return false;
       }
       /** Claim the shared sound rate limit when delivery found the OS post failed. */
       claimSound(eligible) {
@@ -175,13 +180,15 @@ window.__ModuleLoader__.load({
             this.finishedTrace.delete(id);
             continue;
           }
-          this.finishedTrace.add(id);
+          this.finishGeneration += 1;
+          this.finishedTrace.set(id, this.finishGeneration);
           this.enqueueBurst(id, finish.long, finish.due, now);
         }
         if (this.burst !== void 0 && this.burst.due <= now) {
           const burst = this.burst;
           this.burst = void 0;
           const ids = [];
+          const generations = [];
           const longs = /* @__PURE__ */ new Map();
           for (const [id, member] of burst.members) {
             if (viewing(facts, id)) {
@@ -189,6 +196,8 @@ window.__ModuleLoader__.load({
               continue;
             }
             ids.push(id);
+            const generation = this.finishedTrace.get(id);
+            if (generation !== void 0) generations.push(generation);
             longs.set(id, member.long);
           }
           if (ids.length > 0) {
@@ -199,6 +208,7 @@ window.__ModuleLoader__.load({
             events.push({
               kind: "finished",
               sessionIds: ids,
+              generations,
               channels: { system: canUseSystem(facts), sound }
             });
           }
@@ -675,13 +685,19 @@ window.__ModuleLoader__.load({
       let timer;
       let started = false;
       let stopped = false;
+      let lastStatus;
       const rows = () => {
         let status;
         let list;
         try {
-          status = uiSession?.sessionStatus?.getSnapshot();
+          const source = uiSession?.sessionStatus;
+          if (source !== void 0) {
+            const snapshot = source.getSnapshot();
+            lastStatus = new Map(snapshot);
+            status = snapshot;
+          }
         } catch {
-          status = void 0;
+          status = lastStatus;
         }
         try {
           list = sessions?.list?.getSnapshot();
@@ -757,7 +773,6 @@ window.__ModuleLoader__.load({
         if (openSession !== void 0) {
           try {
             openSession.call(workspace, sessionId);
-            engine.markViewed(sessionId);
           } catch {
           }
         }
@@ -803,7 +818,7 @@ window.__ModuleLoader__.load({
               fallbackTried = true;
               const live = factsOf();
               if (!live.enabled) return;
-              if (!engine.hasUnseenFinished(event.sessionIds)) return;
+              if (!engine.hasUnseenFinished(event.generations)) return;
               const audio = live.sound && live.hasAudio && live.audioUnlocked;
               if (engine.claimSound(audio)) {
                 played = true;
