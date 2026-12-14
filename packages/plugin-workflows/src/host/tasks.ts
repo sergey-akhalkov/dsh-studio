@@ -315,6 +315,8 @@ const normalizeText = (text: string): string => text.replace(/\s+/gu, ' ').trim(
 export interface TaskSection {
   readonly key: string
   readonly title: string
+  /** Level-2 heading ordinal in document order; 0 for the untitled leading group. */
+  readonly headingOrdinal: number
   readonly tasks: readonly NumberedTaskLine[]
   readonly covered: readonly NumberedTaskLine[]
   readonly unchecked: readonly NumberedTaskLine[]
@@ -350,10 +352,11 @@ export function sectionSelector(key: string): string {
   return `id:${sectionRecordId(key)}`
 }
 
-function sectionOf(title: string, tasks: NumberedTaskLine[]): TaskSection {
+function sectionOf(title: string, tasks: NumberedTaskLine[], headingOrdinal: number): TaskSection {
   return {
     key: sectionKeyOf(title),
     title,
+    headingOrdinal,
     tasks,
     covered: tasks.filter((task) => task.checked),
     unchecked: tasks.filter((task) => !task.checked),
@@ -386,8 +389,8 @@ export function taskSections(markdown: string): TaskSection[] {
     if (current === undefined) untitled.push(entry)
     else current.tasks.push(entry)
   }
-  const built = sections.map((section) => sectionOf(section.title, section.tasks))
-  return untitled.length === 0 ? built : [sectionOf('', untitled), ...built]
+  const built = sections.map((section, index) => sectionOf(section.title, section.tasks, index + 1))
+  return untitled.length === 0 ? built : [sectionOf('', untitled, 0), ...built]
 }
 
 /** One-line description of a section's selectors, for a rejection message. */

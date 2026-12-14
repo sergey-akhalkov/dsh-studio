@@ -319,7 +319,7 @@ and runs last. Keep shared registration, generated output, and repository-wide c
 
 ## 14. Authoritative review evidence and adoption — `packages/plugin-workflows/src/host/`, `packages/plugin-workflows/test/`
 
-- [ ] 14.1 Implement authoritative section evidence in `review.ts`, `review-snapshot.ts`, `tasks.ts`, and
+- [x] 14.1 Implement authoritative section evidence in `review.ts`, `review-snapshot.ts`, `tasks.ts`, and
       the existing run records. Retain the run, workspace and reviewed worktree, change, resolved section key
       and heading ordinal, reviewed revision and digest, complete frozen checked task set, settlement state,
       and verdict. Bind task ids and texts, artifacts, and reviewed snapshot content; verify
@@ -333,14 +333,14 @@ and runs last. Keep shared registration, generated output, and repository-wide c
       verify `review-status.test.ts` and `host-wiring.test.ts` reproduce the #55 stale-PASS defect, reject
       missing historical coverage, another assignment or worktree, changed inputs, and newer unsettled or
       failed reviews, and leave all evidence, gates, and autostart settings unchanged on repeated reads.
-- [ ] 14.3 Extend Host-only issuance and read-only verification in `automation-receipt.ts`, `receipts.ts`,
+- [x] 14.3 Extend Host-only issuance and read-only verification in `automation-receipt.ts`, `receipts.ts`,
       and `index.ts` to approved proposal heads and directly introduced or revised implementation plans.
       Compute the digest from the approved commit tree, require the live owner review, strict validation,
       current matching whole-spec `PASS`, and green checks, and verify signature, workspace, change, tree,
       and digest without renewing evidence; verify `automation-receipt.test.ts` covers first issuance at
       H1 without a merged proposal, revised plan B, revoked approval, unreadable commits, mismatched
       working copies, missing evidence, and refusal of model-originated writes.
-- [ ] 14.4 Preserve the authenticated archive gate in `archive-authorization.ts`, `engine-gates.ts`, and
+- [x] 14.4 Preserve the authenticated archive gate in `archive-authorization.ts`, `engine-gates.ts`, and
       `gates.ts` while applying the current receipt and review evidence contract. Require the applicable
       intake or authenticated receipt, matching plan digest, current whole-spec and integration evidence,
       and completed required steps; verify `archive-authorization.test.ts`, `gates.test.ts`, and
@@ -450,7 +450,7 @@ and runs last. Keep shared registration, generated output, and repository-wide c
       and `packages/setup/`. Run `openspec validate add-backlog-automation --strict` and one `pnpm check`
       on the pinned integrated revision; verify the change validates, the full gate passes at the configured
       worker pool, and the tested revision is recorded.
-- [ ] 10.2 Run `pnpm gen:check`, `pnpm validate:repo`, `pnpm validate:composition`, and
+- [x] 10.2 Run `pnpm gen:check`, `pnpm validate:repo`, `pnpm validate:composition`, and
       `pnpm validate:installer` on that revision and inspect `git diff --exit-code`; verify the committed
       build and setup output matches its sources, the packaged skills and Host services are current, the
       backlog row remains disabled, and no unrelated generated file drifts.
