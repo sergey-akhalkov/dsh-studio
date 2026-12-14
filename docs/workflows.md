@@ -217,3 +217,27 @@ reproduction blocks it; the remaining P1s are deferred to the change's `issues.m
 round must not re-open a class recorded there. The working budget for any change is two review rounds
 (initial plus one fix round); after that the owner archives with the deferred issues or parks the
 change and moves on.
+
+## Parallelize by default
+
+The always-on contract is byte-capped, so the operating detail lives here. Parallelism is the
+default, not an optimisation the owner has to request.
+
+- **Split as soon as two parts share no file.** A change with several independent sections, or two
+  changes in different packages, are separate lanes. Write down lanes, owners and scopes before the
+  first edit and update them at every checkpoint.
+- **One lane, one sibling worktree.** A write lane always gets its own `git worktree` root, including
+  when it only adds a new file; a read lane may share the lead root. The lead owns at most one
+  runnable lane and merges one lane at a time, reviewing the final diff and re-running the checks on
+  the merged tree.
+- **Start every runnable lane in one message.** Independent delegations go out together; waiting for
+  one before starting the next is the default only when the parts share a file.
+- **Reviews batch, lanes do not.** Start each due review wave with one selector-free
+  `workflows(action: "start", all: true)` call per calling session and workspace. Reviewers and
+  implementation lanes share the same child limit, so a fan-out that needs every slot holds reviews
+  until the batch is ready, then runs the wave once.
+- **Choose lane boundaries by conflict risk, not by task count.** Two lanes that would edit the same
+  file are one lane, or ordered by `blockedBy`. Two lanes that only add new modules are safe to run
+  at once even in the same package, and their merge conflicts are resolved once in the lead.
+- **A fix lane keeps the win.** When a lane fixes a performance path, its brief requires before and
+  after measurements, so correctness cannot silently cost the speed the path existed for.
