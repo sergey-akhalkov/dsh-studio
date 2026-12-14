@@ -264,6 +264,8 @@ export interface Candidate {
   readonly component: string
   readonly lossClass: string
   readonly mechanism: string
+  /** Native unit of the measured distribution; only `ms` enters latency ranking. */
+  readonly unit?: 'ms' | 'tokens' | 'calls' | string
   readonly claim: ClaimKind
   readonly occurrences: number
   readonly samples: number

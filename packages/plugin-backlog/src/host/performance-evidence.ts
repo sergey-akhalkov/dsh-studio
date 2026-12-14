@@ -2,7 +2,7 @@ import { statSync } from 'node:fs'
 import { isAbsolute } from 'node:path'
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { samePath } from './checkout.js'
-import type { BacklogConfig } from './config.js'
+import { type BacklogConfig, parsePerformanceRrule } from './config.js'
 import {
   type Baseline,
   type Candidate,
@@ -76,57 +76,10 @@ export function windowBounds(instant: number, label: WindowLabel): WindowBounds 
   return { from: to - span.hours * HOUR_MS, to }
 }
 
-const DTSTART = /^DTSTART:(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/mu
-
 /** Parse the registry rrule into its first instant and supported DAILY step. */
 export function recurrenceOf(rrule: string): Recurrence | undefined {
-  const lines = rrule
-    .split('\n')
-    .map((line) => line.trim())
-    .filter((line) => line !== '')
-  if (lines.length !== 2) return undefined
-  const start = lines.find((line) => line.startsWith('DTSTART:'))
-  const rule = lines.find((line) => line.startsWith('RRULE:'))
-  if (start === undefined || rule === undefined) return undefined
-  const match = DTSTART.exec(start)
-  if (match === null) return undefined
-  const params = new Map<string, string>()
-  for (const part of rule.slice('RRULE:'.length).split(';')) {
-    const separator = part.indexOf('=')
-    if (separator <= 0) return undefined
-    const key = part.slice(0, separator).toUpperCase()
-    const value = part.slice(separator + 1).toUpperCase()
-    if (params.has(key)) return undefined
-    params.set(key, value)
-  }
-  if (params.get('FREQ') !== 'DAILY') return undefined
-  if ([...params.keys()].some((key) => key !== 'FREQ' && key !== 'INTERVAL')) return undefined
-  const intervalText = params.get('INTERVAL') ?? '1'
-  if (!/^[1-9]\d{0,2}$/u.test(intervalText)) return undefined
-  const interval = Number(intervalText)
-  if (!Number.isSafeInteger(interval) || interval < 1) return undefined
-  const [, year, month, day, hour, minute, second] = match
-  if (
-    year === undefined ||
-    month === undefined ||
-    day === undefined ||
-    hour === undefined ||
-    minute === undefined ||
-    second === undefined
-  ) {
-    return undefined
-  }
-  const first = Date.UTC(
-    Number(year),
-    Number(month) - 1,
-    Number(day),
-    Number(hour),
-    Number(minute),
-    Number(second),
-  )
-  return Number.isFinite(first) ? { first, intervalMs: DAY_MS * interval } : undefined
+  return parsePerformanceRrule(rrule)
 }
-
 const AMBIGUOUS_REMEDY =
   'Reconcile the performance schedule with its journal: run `backlog_admin` action "sync", or run performance_window action "recover" to mark the missed periods, then retry'
 const NOT_DUE_REMEDY =
@@ -203,6 +156,7 @@ export function reviewCompletionObservation(record: ReviewRecord): PerformanceOb
     lossClass: 'review-admission',
     mechanism: record.mechanism,
     source: 'reviews',
+    unit: 'ms',
     durations: completed ? [record.completedAt - record.requestedAt] : [],
     ...(record.runId === undefined ? {} : { runId: record.runId }),
     ...(record.limitations === undefined ? {} : { limitations: record.limitations }),
@@ -561,17 +515,47 @@ function candidateOf(merged: MergedObservation, windowDays: number): Candidate {
   const perDay = 1 / windowDays
   let baseline = selectBaseline(merged.baselines)
   const percentiles = merged.percentiles ?? percentilesOf(merged.durations)
+  const unit = first.unit ?? 'ms'
+  if (unit !== 'ms' && percentiles !== undefined) {
+    // Resource units are kept separate from latency ranking: tokens and calls
+    // never become millisecond exposure or a latency winner.
+    return {
+      id: first.id,
+      type: 'optimization',
+      component: first.component,
+      lossClass: first.lossClass,
+      mechanism: first.mechanism,
+      unit,
+      claim: merged.claim,
+      occurrences: merged.occurrences,
+      samples: merged.samples,
+      tasks: merged.tasks,
+      sources: merged.sources,
+      impact: {
+        resources: [{ unit, observed: percentiles.p50, optimized: percentiles.p50 }],
+        unknown: [`optimized-resource-unknown:${unit}`],
+      },
+      factors: merged.factors,
+      ...(merged.coverage === undefined ? {} : { coverage: merged.coverage }),
+      refs: [...merged.refs, `resource:${unit}`],
+      ...(merged.sharedMechanisms.length === 0
+        ? {}
+        : { sharedMechanisms: merged.sharedMechanisms }),
+      ...(first.interval === undefined ? {} : { interval: first.interval }),
+      ...(first.acceptance === undefined ? {} : { acceptance: first.acceptance }),
+    }
+  }
   const engineering = engineeringOf(merged.taskGraphs, first.id)
   const observedConfirmed = ownerImpactRange(
     merged.ownerWaits.filter((wait) => wait.basis === 'confirmed'),
   )
-  let observedEstimated = ownerImpactRange(
+  const observedEstimated = ownerImpactRange(
     merged.ownerWaits.filter((wait) => wait.basis === 'estimated'),
   )
-  // Convert raw production observations into either an evidence-backed
-  // optimization (only when repeated comparable runs show a measured excess
-  // over the fastest attained comparable execution) or a bounded measurement
-  // gap. No missing baseline, owner impact, or factor is invented here.
+  // Measured excess over the fastest attained comparable run is recorded as a
+  // baseline signal. It never proves an optimization by itself: dependencies,
+  // mechanism confidence, critical-path impact and verification still need
+  // their own evidence before a candidate can become verified.
   const rawOnly =
     merged.baselines.length === 0 &&
     merged.ownerWaits.length === 0 &&
@@ -579,9 +563,9 @@ function candidateOf(merged: MergedObservation, windowDays: number): Candidate {
     merged.gap === undefined &&
     merged.ownerImpact === undefined &&
     Object.keys(merged.factors).length === 0
-  let factors = merged.factors
-  let verification = merged.verification
-  let coverage = merged.coverage
+  const factors = merged.factors
+  const verification = merged.verification
+  const coverage = merged.coverage
   const positiveDurations = merged.durations.filter(
     (duration) => Number.isFinite(duration) && duration > 0,
   )
@@ -593,7 +577,6 @@ function candidateOf(merged: MergedObservation, windowDays: number): Candidate {
       Number.isFinite(fastest) &&
       fastest < percentiles.p50
     ) {
-      const excess = percentiles.p50 - fastest
       baseline = {
         durationMs: fastest,
         source: 'comparable',
@@ -601,23 +584,6 @@ function candidateOf(merged: MergedObservation, windowDays: number): Candidate {
         samples: merged.samples,
         conditions: ['observed comparable execution in the same window'],
       }
-      observedEstimated = { lowerMs: excess, upperMs: excess }
-      coverage = coverage ?? 1
-      factors = {
-        Q: {
-          score: (coverage ?? 0) >= 0.8 ? 2 : 1,
-          evidence: `measured coverage ${String(coverage ?? 0)} with ${String(merged.samples)} independent samples`,
-        },
-        A: {
-          score: 2,
-          evidence: `direct ${first.source} measurements identify ${first.mechanism}`,
-        },
-        S: {
-          score: merged.samples >= 3 ? 2 : 1,
-          evidence: `${String(merged.samples)} independent comparable samples`,
-        },
-      }
-      verification = `Compare ${first.mechanism} duration in the next comparable window`
     }
   }
   const confirmed = merged.conflictConfirmed
@@ -651,7 +617,13 @@ function candidateOf(merged: MergedObservation, windowDays: number): Candidate {
     percentiles === undefined || baseline === undefined
       ? undefined
       : percentiles.p50 - baseline.durationMs
-  if (rawOnly && percentiles !== undefined && baseline === undefined) {
+  if (
+    rawOnly &&
+    percentiles !== undefined &&
+    baseline === undefined &&
+    percentiles.p50 * Math.max(1, merged.occurrences) >= MIN_SUBSTANTIVE_GAP_MS
+  ) {
+    // shortcut: fixed 5-minute materiality floor until calibration supplies a policy value
     const exposureMs = percentiles.p50 * Math.max(1, merged.occurrences)
     const acceptance = [
       `Record at least 3 independent comparable observations of ${first.mechanism}`,
@@ -663,6 +635,7 @@ function candidateOf(merged: MergedObservation, windowDays: number): Candidate {
       component: first.component,
       lossClass: first.lossClass,
       mechanism: `measure ${first.mechanism}`,
+      unit,
       claim: merged.claim,
       occurrences: merged.occurrences,
       samples: merged.samples,
@@ -696,6 +669,7 @@ function candidateOf(merged: MergedObservation, windowDays: number): Candidate {
     component: first.component,
     lossClass: first.lossClass,
     mechanism: first.mechanism,
+    unit,
     claim: merged.claim,
     occurrences: merged.occurrences,
     samples: merged.samples,
@@ -772,6 +746,8 @@ function clipObservation(
 }
 
 const DEFAULT_MAX_BYTES = 64 * 1024
+/** Minimum observed cost before a raw observation may become a measurement-gap candidate. */
+export const MIN_SUBSTANTIVE_GAP_MS = 5 * 60_000
 
 function isWindowLabel(value: string): value is WindowLabel {
   return (WINDOW_LABELS as readonly string[]).includes(value)

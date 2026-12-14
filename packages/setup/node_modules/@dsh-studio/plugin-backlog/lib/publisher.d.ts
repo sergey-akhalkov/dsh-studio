@@ -118,6 +118,16 @@ export declare function transitionIssueLabels(input: LabelTransitionInput): Prom
 }>;
 /** The stable fingerprint of one finding: the job plus its normalized title. */
 export declare function fingerprintOf(job: string, title: string): string;
+/**
+ * One label argument GitHub may apply. `gh --label` parses its value as CSV, so
+ * a comma or a quote can smuggle a second label (the approval included) past a
+ * raw-string comparison; every label, the fallback included, goes through this
+ * one check before any `gh` call. The owner's approval label is never applied.
+ */
+/** Whether a label value can be passed through the publisher's label validator. */
+export declare function publishableLabelConflict(raw: string, approval: string): string | undefined;
+/** The shared reserved-marker refusal used by publisher and freeze. */
+export declare function reservedPublisherMarkerConflict(title: string, body: string): string | undefined;
 export interface PublishInput {
     readonly root: string;
     readonly config: BacklogConfig;

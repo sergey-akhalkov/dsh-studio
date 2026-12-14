@@ -1,17 +1,22 @@
+import { generateKeyPairSync } from 'node:crypto'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assertObjectJsonSchema, projectToolSchema } from '@deepseek-ai/dsh-tools'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { apply } from '../src/host/index.ts'
 import type {
   ProjectEvidenceApi,
   ProjectEvidenceMeasurement,
 } from '../src/host/performance-contract.ts'
-import { performanceWindowKey } from '../src/host/performance-window.ts'
+import {
+  performanceWindowKey,
+  readPerformanceWindowRecords,
+} from '../src/host/performance-window.ts'
 import { backlogTaskMarker, registryIdOf } from '../src/host/schedule.ts'
-import { taskBindingFile } from '../src/host/state.ts'
-import { DAY, HOUR, MINUTE, T } from './fixtures/performance/index.ts'
+import { taskBindingFile, writeIdentity } from '../src/host/state.ts'
+import { typedFreshSessionExec } from './fixtures/dsh-session.ts'
+import { DAY, frozenIntent, HOUR, MINUTE, T } from './fixtures/performance/index.ts'
 
 interface ToolShape {
   name: string
@@ -22,6 +27,7 @@ interface ToolShape {
 const cleanups: Array<() => void> = []
 
 afterEach(() => {
+  vi.unstubAllGlobals()
   while (cleanups.length > 0) cleanups.pop()?.()
 })
 
@@ -72,7 +78,10 @@ function evidenceMeasurement(root: string): ProjectEvidenceMeasurement {
   }
 }
 
-function makeHarness(projectEvidence?: ProjectEvidenceApi): {
+function makeHarness(
+  projectEvidence?: ProjectEvidenceApi,
+  credentialRecord?: unknown,
+): {
   tools: Map<string, ToolShape>
   credentials: { calls: number }
 } {
@@ -81,7 +90,7 @@ function makeHarness(projectEvidence?: ProjectEvidenceApi): {
     calls: 0,
     readRecord: () => {
       credentials.calls += 1
-      return Promise.resolve(undefined)
+      return Promise.resolve(credentialRecord as never)
     },
   }
   const ctx = {
@@ -369,6 +378,145 @@ describe('performance host integration review regressions', () => {
         ),
       ).toBe(true)
     }
+  })
+
+  it('extracts the marker and session-start window from the typed real session contract', async () => {
+    const project = tempDir('performance-host-project-')
+    const beforeRoot = workspace(project)
+    const beforeBoundary = typedFreshSessionExec({
+      prompt: markerFor(beforeRoot, project),
+      createdAt: T - MINUTE,
+      cwd: beforeRoot,
+    })
+    const harness = makeHarness()
+    expect(
+      await harness.tools
+        .get('performance_window')
+        ?.execute({ action: 'claim', runId: 'run-before', attempt: 'a1' }, beforeBoundary),
+    ).toMatchObject({ ok: true, record: { instant: T - DAY } })
+
+    const afterRoot = workspace(project)
+    const afterBoundary = typedFreshSessionExec({
+      prompt: markerFor(afterRoot, project),
+      createdAt: T + MINUTE,
+      cwd: afterRoot,
+      sessionId: 'session-2',
+    })
+    expect(
+      await harness.tools
+        .get('performance_window')
+        ?.execute({ action: 'claim', runId: 'run-after', attempt: 'a1' }, afterBoundary),
+    ).toMatchObject({ ok: true, record: { instant: T } })
+
+    const unboundRoot = workspace(project)
+    const ordinary = typedFreshSessionExec({
+      prompt: 'ordinary interactive session without a task marker',
+      createdAt: T + MINUTE,
+      cwd: unboundRoot,
+    })
+    expect(
+      await harness.tools
+        .get('performance_window')
+        ?.execute({ action: 'claim', runId: 'run-ordinary', attempt: 'a1' }, ordinary),
+    ).toMatchObject({ ok: false, reason: 'caller' })
+  })
+
+  it('records terminal sanitizer rejection through registered backlog_publish with distinct runId and agent.id', async () => {
+    const project = tempDir('performance-host-project-')
+    const root = workspace(project)
+    writeFileSync(
+      join(root, '.dsh', 'backlog.json'),
+      JSON.stringify({
+        app: { appId: '123', installationId: '456', privateKeySecret: 'dsh-studio/secret' },
+        checkout: root,
+        repository: 'owner/name',
+        jobs: [{ id: 'performance-tuning', enabled: true }],
+      }),
+    )
+    const { privateKey } = generateKeyPairSync('rsa', {
+      modulusLength: 2048,
+      publicKeyEncoding: { type: 'spki', format: 'pem' },
+      privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+    })
+    const harness = makeHarness(undefined, { kind: 'grant', payload: { privateKey } })
+    await writeIdentity(root, {
+      appLogin: 'dsh-agent[bot]',
+      ownerLogin: 'owner',
+      monitorLogin: 'dsh-agent[bot]',
+    })
+    const fetchMock = vi.fn(
+      async () =>
+        new Response(
+          JSON.stringify({
+            token: 'ghs_test',
+            expires_at: new Date(Date.now() + HOUR).toISOString(),
+            permissions: {},
+            repository_selection: 'all',
+          }),
+          { status: 201, headers: { 'content-type': 'application/json' } },
+        ),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+    const title = '[Performance][Optimize] Workflows - review admission'
+    const occurrence = performanceWindowKey(T)
+    const unsafeBody = `## 1. Expected daily impact\n\nOpen ${['C:', 'Users', 'private', 'project', 'file.ts'].join('\\')} to inspect.`
+    const intent = frozenIntent({
+      title,
+      occurrence,
+      runId: 'run-1',
+      body: unsafeBody,
+      labels: ['performance-optimization'],
+    })
+    const firstExec = typedFreshSessionExec({
+      prompt: markerFor(root, project),
+      createdAt: T + 17 * MINUTE,
+      cwd: root,
+      sessionId: 'session-1',
+    })
+    expect(
+      await harness.tools
+        .get('performance_window')
+        ?.execute({ action: 'claim', runId: 'run-1', attempt: 'a1' }, firstExec),
+    ).toMatchObject({ ok: true })
+    expect(
+      await harness.tools
+        .get('performance_window')
+        ?.execute({ action: 'freeze', runId: 'run-1', attempt: 'a1', intent }, firstExec),
+    ).toMatchObject({ ok: true, record: { state: 'pending' } })
+    await expect(
+      harness.tools.get('backlog_publish')?.execute(
+        {
+          job: 'performance-tuning',
+          title,
+          body: unsafeBody,
+          labels: ['performance-optimization'],
+          occurrence,
+          runId: 'run-1',
+        },
+        firstExec,
+      ),
+    ).rejects.toThrow(/machine path/u)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(await readPerformanceWindowRecords(root)).toMatchObject([
+      {
+        state: 'rejected',
+        outcome: 'rejected',
+        rejection: expect.stringContaining('machine path'),
+        selection: { runId: 'run-1', body: unsafeBody },
+        researchSessions: ['session-1'],
+      },
+    ])
+    const nextExec = typedFreshSessionExec({
+      prompt: markerFor(root, project),
+      createdAt: T + DAY + MINUTE,
+      cwd: root,
+      sessionId: 'session-2',
+    })
+    expect(
+      await harness.tools
+        .get('performance_window')
+        ?.execute({ action: 'claim', runId: 'run-2', attempt: 'a2' }, nextExec),
+    ).toMatchObject({ ok: true, record: { instant: T + DAY, state: 'claimed' } })
   })
 
   it('refuses backlog_publish for performance-tuning after quiet or published before any credential read', async () => {

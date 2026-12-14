@@ -1,8 +1,9 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { afterEach, describe, expect, it } from 'vitest'
+import { collectProjectEvidence as collectObservationEvidence } from '../../plugin-observability/src/host/evidence.ts'
 import { parseBacklogConfig } from '../src/host/config.ts'
 import type {
   Candidate,
@@ -24,7 +25,7 @@ import {
   selectPerformanceFinding,
   verifyFollowUp,
 } from '../src/host/performance-publication.ts'
-import { register } from '../src/host/performance-ranking.ts'
+import { rankCandidates, register } from '../src/host/performance-ranking.ts'
 import {
   createPerformanceSources,
   readProjectReviewEvidence,
@@ -148,10 +149,10 @@ describe('round2 schedule and window regressions', () => {
       )?.rrule,
     ).toContain('INTERVAL=2')
     expect(() => recurrence('DTSTART:20261214T030000Z\nRRULE:FREQ=DAILY;BYDAY=MO')).toThrow(
-      /supports only FREQ=DAILY/u,
+      /supports only one UTC DTSTART/u,
     )
     expect(() => recurrence('DTSTART:20261214T030000Z\nRRULE:FREQ=WEEKLY')).toThrow(
-      /supports only FREQ=DAILY/u,
+      /supports only one UTC DTSTART/u,
     )
   })
 
@@ -277,11 +278,27 @@ describe('round2 schedule and window regressions', () => {
       ...publicationDigests({ title: TITLE, body: BODY, labels: LABELS, occurrence }),
     })
     const { body: _body, labels: _labels, ...incomplete } = valid
+    const commaLabel = frozenIntent({
+      title: TITLE,
+      occurrence,
+      runId: 'run-1',
+      body: BODY,
+      labels: [...LABELS, 'performance-optimization,explore'],
+    })
+    const reservedMarker = frozenIntent({
+      title: TITLE,
+      occurrence,
+      runId: 'run-1',
+      body: `${BODY}\n<!-- dsh-studio:backlog job=performance-tuning -->`,
+      labels: LABELS,
+    })
     for (const bad of [
       incomplete as FrozenPublicationIntent,
       { ...valid, labels: ['Performance-Optimization'] },
       { ...valid, bodyDigest: 'a'.repeat(64) },
       { ...valid, labels: [...LABELS, CONFIG.labels.apply] },
+      commaLabel,
+      reservedMarker,
     ]) {
       expect(
         await executePerformanceWindow(
@@ -299,6 +316,184 @@ describe('round2 schedule and window regressions', () => {
     ).toMatchObject({
       ok: true,
       record: { state: 'pending', selection: { body: BODY, labels: LABELS } },
+    })
+  })
+
+  it('keeps one live attempt per session and run id until lease expiry', async () => {
+    const automation = tempDir('perf-session-owner-')
+    const context = (now: number, callerSessionId: string) => ({
+      checkoutPath: automation,
+      config: CONFIG,
+      callerPrompt: `Task marker: ${backlogTaskMarker('performance-tuning', automation, registryIdOf(BOUND_ROOT))}.`,
+      boundRoot: BOUND_ROOT,
+      now,
+      runStart: now,
+      callerSessionId,
+    })
+    expect(
+      await executePerformanceWindow(
+        { action: 'claim', runId: 'same-run', attempt: 'a1', leaseTtlMs: 1_000 },
+        context(T + MINUTE, 'session-1'),
+      ),
+    ).toMatchObject({ ok: true, record: { owner: { sessionId: 'session-1' } } })
+    expect(
+      await executePerformanceWindow(
+        { action: 'claim', runId: 'same-run', attempt: 'a1' },
+        context(T + MINUTE, 'session-2'),
+      ),
+    ).toMatchObject({ ok: false })
+    const intent = frozenIntent({ occurrence: performanceWindowKey(T), runId: 'same-run' })
+    expect(
+      await executePerformanceWindow(
+        { action: 'freeze', runId: 'same-run', attempt: 'a1', intent },
+        context(T + MINUTE, 'session-2'),
+      ),
+    ).toMatchObject({ ok: false })
+    expect(
+      await executePerformanceWindow(
+        { action: 'freeze', runId: 'same-run', attempt: 'a1', intent },
+        context(T + MINUTE, 'session-1'),
+      ),
+    ).toMatchObject({ ok: true })
+    expect(
+      await executePerformanceWindow(
+        { action: 'complete', runId: 'same-run', attempt: 'a1', outcome: 'quiet' },
+        context(T + MINUTE, 'session-2'),
+      ),
+    ).toMatchObject({ ok: false })
+    expect(
+      await executePerformanceWindow(
+        { action: 'claim', runId: 'same-run', attempt: 'a2', leaseTtlMs: 60_000 },
+        context(T + 2 * MINUTE, 'session-2'),
+      ),
+    ).toMatchObject({
+      ok: true,
+      record: {
+        state: 'pending',
+        owner: { runId: 'same-run', attempt: 'a2', sessionId: 'session-2' },
+        researchSessions: ['session-1', 'session-2'],
+      },
+    })
+    expect(
+      await executePerformanceWindow(
+        {
+          action: 'freeze',
+          runId: 'same-run',
+          attempt: 'a2',
+          intent: { ...intent, runId: 'session-2' },
+        },
+        context(T + 2 * MINUTE, 'session-2'),
+      ),
+    ).toMatchObject({ ok: false, reason: 'frozen-intent' })
+  })
+
+  it('recovers cycles DAILY to INTERVAL=2 back to DAILY using the newest legacy boundary', async () => {
+    const automation = tempDir('perf-cycle-')
+    const base = {
+      checkoutPath: automation,
+      callerPrompt: `Task marker: ${backlogTaskMarker('performance-tuning', automation, registryIdOf(BOUND_ROOT))}.`,
+      boundRoot: BOUND_ROOT,
+    }
+    const configFor = (interval: number) =>
+      parseBacklogConfig(
+        JSON.stringify({
+          jobs: [
+            {
+              id: 'performance-tuning',
+              enabled: true,
+              rrule:
+                interval === 1
+                  ? 'DTSTART:20261213T030000Z\nRRULE:FREQ=DAILY'
+                  : 'DTSTART:20261213T030000Z\nRRULE:FREQ=DAILY;INTERVAL=2',
+            },
+          ],
+        }),
+        automation,
+      )
+    const daily = configFor(1)
+    const everyTwo = configFor(2)
+    expect(
+      await executePerformanceWindow(
+        { action: 'claim', runId: 'r1', attempt: 'a1' },
+        { ...base, config: daily, now: T + MINUTE, runStart: T + MINUTE },
+      ),
+    ).toMatchObject({ ok: true, record: { instant: T } })
+    expect(
+      await executePerformanceWindow(
+        { action: 'complete', runId: 'r1', attempt: 'a1', outcome: 'quiet' },
+        { ...base, config: daily, now: T + MINUTE, runStart: T + MINUTE },
+      ),
+    ).toMatchObject({ ok: true })
+    expect(
+      await executePerformanceWindow(
+        { action: 'claim', runId: 'r2', attempt: 'a2' },
+        { ...base, config: everyTwo, now: T + DAY + MINUTE, runStart: T + DAY + MINUTE },
+      ),
+    ).toMatchObject({ ok: true, record: { instant: T + DAY } })
+    expect(
+      await executePerformanceWindow(
+        { action: 'complete', runId: 'r2', attempt: 'a2', outcome: 'quiet' },
+        { ...base, config: everyTwo, now: T + DAY + MINUTE, runStart: T + DAY + MINUTE },
+      ),
+    ).toMatchObject({ ok: true })
+    const back = T + 4 * DAY + MINUTE
+    const recovered = await executePerformanceWindow(
+      { action: 'recover' },
+      { ...base, config: daily, now: back, runStart: back },
+    )
+    expect(recovered).toMatchObject({ ok: true, discarded: [T + 2 * DAY, T + 3 * DAY] })
+    expect(
+      await executePerformanceWindow(
+        { action: 'claim', runId: 'r3', attempt: 'a3' },
+        { ...base, config: daily, now: back, runStart: back },
+      ),
+    ).toMatchObject({ ok: true, record: { instant: T + 4 * DAY } })
+  })
+
+  it('rejects a pending window using the occurrence when the session id differs from the logical run id', async () => {
+    const automation = tempDir('perf-reject-occurrence-')
+    const context = {
+      checkoutPath: automation,
+      config: CONFIG,
+      callerPrompt: `Task marker: ${backlogTaskMarker('performance-tuning', automation, registryIdOf(BOUND_ROOT))}.`,
+      boundRoot: BOUND_ROOT,
+      now: T + MINUTE,
+      runStart: T + MINUTE,
+      callerSessionId: 'session-1',
+    }
+    expect(
+      await executePerformanceWindow({ action: 'claim', runId: 'run-1', attempt: 'a1' }, context),
+    ).toMatchObject({ ok: true })
+    const occurrence = performanceWindowKey(T)
+    const intent = frozenIntent({
+      occurrence,
+      runId: 'run-1',
+      title: TITLE,
+      fingerprint: performanceFingerprint(TITLE),
+      body: BODY,
+      labels: LABELS,
+      ...publicationDigests({ title: TITLE, body: BODY, labels: LABELS, occurrence }),
+    })
+    expect(
+      await executePerformanceWindow(
+        { action: 'freeze', runId: 'run-1', attempt: 'a1', intent },
+        context,
+      ),
+    ).toMatchObject({ ok: true })
+    expect(
+      await recordPerformanceRejection({
+        checkoutPath: automation,
+        occurrence,
+        runId: 'session-1',
+        reason: 'sanitizer rejected the frozen draft: machine path',
+      }),
+    ).toMatchObject({
+      ok: true,
+      record: {
+        state: 'rejected',
+        selection: { runId: 'run-1' },
+        rejection: expect.stringContaining('machine path'),
+      },
     })
   })
 
@@ -1136,12 +1331,14 @@ describe('round2 production source regressions', () => {
     )
     expect(optimizing.ok).toBe(true)
     if (!optimizing.ok) return
-    expect(optimizing.mode).toBe('estimated')
+    expect(optimizing.mode).toBe('insufficient')
     expect(optimizing.candidates[0]).toMatchObject({
       type: 'optimization',
-      level: 'verified',
+      level: 'measured',
       baseline: { source: 'comparable', durationMs: 10 * MINUTE },
+      gate: expect.arrayContaining(['owner-unmeasured', 'cause-confidence', 'verification']),
     })
+    expect(optimizing.candidates[0]?.impact?.estimated).toBeUndefined()
     const gap = await collectPerformanceEvidence(
       { window: 'previous' },
       {
@@ -1180,6 +1377,578 @@ describe('round2 production source regressions', () => {
       gate: ['measurement-gap'],
       gap: { missingMeasurement: 'attainable baseline and owner impact for episode duration' },
     })
+  })
+
+  it('keeps a single 1ms observation as a private signal instead of creating a measurement gap', async () => {
+    const result = await collectPerformanceEvidence(
+      { window: 'previous' },
+      {
+        boundRoot: BOUND_ROOT,
+        automationCheckout: '/automation',
+        config: CONFIG,
+        callerPrompt: `Task marker: ${marker()}.`,
+        now: T + 17 * MINUTE,
+        records: [],
+        sources: [
+          {
+            name: 'sessions' as const,
+            required: true,
+            read: () =>
+              Promise.resolve({
+                ok: true as const,
+                observations: [
+                  {
+                    id: 'sessions:episode-duration',
+                    component: 'sessions',
+                    lossClass: 'session-duration',
+                    mechanism: 'episode duration',
+                    source: 'sessions',
+                    unit: 'ms',
+                    durations: [],
+                    percentiles: { p50: 1, p90: 1, p95: 1 },
+                    occurrences: 1,
+                    samples: 1,
+                    coverage: 1,
+                  },
+                ],
+              }),
+          },
+        ],
+        isDirectory: () => true,
+      },
+    )
+    expect(result.ok).toBe(true)
+    if (!result.ok) return
+    expect(result.mode).toBe('insufficient')
+    const entry = result.candidates[0]
+    expect(entry?.type).toBe('optimization')
+    expect(entry?.gap).toBeUndefined()
+    expect(entry?.level).not.toBe('verified')
+    const selection = selectPerformanceFinding({
+      ranking: rankCandidates(register(result.candidates)),
+      entries: register(result.candidates),
+      reconciliations: [],
+    })
+    expect(selection.outcome).toBe('quiet')
+  })
+
+  it('keeps tokens and tool calls as resources and ranks only measured durations', async () => {
+    const base = T - DAY
+    const result = await collectPerformanceEvidence(
+      { window: 'previous' },
+      {
+        boundRoot: BOUND_ROOT,
+        automationCheckout: '/automation',
+        config: CONFIG,
+        callerPrompt: `Task marker: ${marker()}.`,
+        now: T + 17 * MINUTE,
+        records: [],
+        sources: [
+          {
+            name: 'sessions' as const,
+            required: true,
+            read: () =>
+              Promise.resolve({
+                ok: true as const,
+                observations: [
+                  {
+                    id: 'sessions:episode-tokens',
+                    component: 'sessions',
+                    lossClass: 'session-resource',
+                    mechanism: 'episode-tokens',
+                    source: 'sessions',
+                    unit: 'tokens',
+                    durations: [],
+                    percentiles: { p50: 100_000, p90: 100_000, p95: 100_000 },
+                    occurrences: 1,
+                    samples: 1,
+                    coverage: 1,
+                  },
+                  {
+                    id: 'sessions:episode-tool-calls',
+                    component: 'sessions',
+                    lossClass: 'session-resource',
+                    mechanism: 'episode-tool-calls',
+                    source: 'sessions',
+                    unit: 'calls',
+                    durations: [],
+                    percentiles: { p50: 25, p90: 25, p95: 25 },
+                    occurrences: 1,
+                    samples: 1,
+                    coverage: 1,
+                  },
+                ],
+              }),
+          },
+          {
+            name: 'workflows' as const,
+            required: false,
+            read: () =>
+              Promise.resolve({
+                ok: true as const,
+                observations: [
+                  {
+                    id: 'workflows:phase:review',
+                    component: 'workflows',
+                    lossClass: 'owner-wait',
+                    mechanism: 'review admission',
+                    source: 'workflows',
+                    unit: 'ms',
+                    durations: [10 * MINUTE],
+                    occurrences: 2,
+                    samples: 3,
+                    baseline: {
+                      durationMs: 6 * MINUTE,
+                      source: 'controlled',
+                      attainable: true,
+                      samples: 3,
+                    },
+                    ownerWaits: [
+                      {
+                        from: base - 12 * MINUTE,
+                        to: base,
+                        recoverableMs: 2 * MINUTE,
+                        basis: 'confirmed',
+                      },
+                    ],
+                    taskGraphs: [
+                      {
+                        id: 'task-1',
+                        operations: [
+                          {
+                            id: 'review',
+                            durationMs: 12 * MINUTE,
+                            dependsOn: [],
+                            candidateId: 'workflows:phase:review',
+                            baselineMs: 6 * MINUTE,
+                          },
+                        ],
+                      },
+                    ],
+                    factors: {
+                      Q: { score: 2, evidence: 'coverage 1, three samples' },
+                      A: { score: 2, evidence: 'controlled baseline' },
+                    },
+                    coverage: 1,
+                    verification: 'compare next comparable window',
+                    refs: ['ref:review'],
+                  },
+                ],
+              }),
+          },
+        ],
+        isDirectory: () => true,
+      },
+    )
+    expect(result.ok).toBe(true)
+    if (!result.ok) return
+    const tokens = result.candidates.find((entry) => entry.id === 'sessions:episode-tokens')
+    const calls = result.candidates.find((entry) => entry.id === 'sessions:episode-tool-calls')
+    expect(tokens).toMatchObject({
+      unit: 'tokens',
+      impact: { resources: [{ unit: 'tokens', observed: 100_000 }] },
+    })
+    expect(tokens?.percentiles).toBeUndefined()
+    expect(tokens?.measuredExcessMs).toBeUndefined()
+    expect(calls).toMatchObject({
+      unit: 'calls',
+      impact: { resources: [{ unit: 'calls', observed: 25 }] },
+    })
+    expect(calls?.percentiles).toBeUndefined()
+    const entries = register(result.candidates)
+    const ranking = rankCandidates(entries)
+    expect(ranking.winner?.candidate.id).toBe('workflows:phase:review')
+    expect(ranking.order.map((entry) => entry.candidate.id)).not.toContain(
+      'sessions:episode-tokens',
+    )
+    expect(ranking.order.map((entry) => entry.candidate.id)).not.toContain(
+      'sessions:episode-tool-calls',
+    )
+  })
+
+  it('rejects criteria conflicts hidden only in issue body text and unrelated active changes', () => {
+    const candidate = {
+      id: 'strict-body',
+      type: 'optimization' as const,
+      component: 'workflows',
+      lossClass: 'owner-wait',
+      mechanism: 'admission wait',
+      claim: 'direct' as const,
+      occurrences: 2,
+      samples: 3,
+      tasks: ['task-1'],
+      sources: ['sessions'],
+      interval: '7d',
+      acceptance: ['admission below 2 minutes'],
+      baseline: {
+        durationMs: 4 * MINUTE,
+        source: 'controlled' as const,
+        attainable: true,
+        samples: 3,
+      },
+      impact: { confirmed: { lowerMs: 6 * MINUTE, upperMs: 6 * MINUTE } },
+      factors: { Q: { score: 2 as const, evidence: 'q' }, A: { score: 2 as const, evidence: 'a' } },
+      coverage: 1,
+      refs: ['ref:strict'],
+      verification: 'compare next window',
+    }
+    const conflict = reconcilePerformanceCandidate(candidate, {
+      appLogin: 'app-bot',
+      issues: [
+        {
+          number: 1,
+          title: '[Performance][Optimize] Workflows - admission wait',
+          body: 'Interval: 30d. Target: admission below 5 minutes.',
+          author: 'app-bot',
+          appAuthor: true,
+          state: 'OPEN',
+        },
+      ],
+    })
+    expect(conflict).toMatchObject({ status: 'covered', action: 'none' })
+    expect(conflict.reason).toContain('different interval or acceptance criteria')
+    const bodyMatch = reconcilePerformanceCandidate(candidate, {
+      appLogin: 'app-bot',
+      issues: [
+        {
+          number: 2,
+          title: '[Performance][Optimize] Workflows - admission wait',
+          body: 'Interval: 7d. Target: admission below 2 minutes.',
+          author: 'app-bot',
+          appAuthor: true,
+          state: 'OPEN',
+        },
+      ],
+    })
+    expect(bodyMatch).toMatchObject({ status: 'eligible', action: 'comment', canonicalIssue: 2 })
+    const unrelatedChange = reconcilePerformanceCandidate(candidate, {
+      activeChanges: [{ name: 'some-unrelated-change', coverage: 'full' }],
+    })
+    expect(unrelatedChange).toMatchObject({ status: 'eligible', action: 'create' })
+    const unconfirmedChange = reconcilePerformanceCandidate(candidate, {
+      activeChanges: [
+        {
+          name: 'review-admission-change',
+          type: 'optimization',
+          component: 'workflows',
+          mechanism: 'admission wait',
+          coverage: 'full',
+        },
+      ],
+    })
+    expect(unconfirmedChange).toMatchObject({ status: 'eligible', action: 'create' })
+    const unconfirmedPrivate = reconcilePerformanceCandidate(candidate, {
+      privateRecords: [
+        {
+          id: 'private-without-criteria',
+          component: 'workflows',
+          mechanism: 'admission wait',
+          coverage: 'full',
+        },
+      ],
+    })
+    expect(unconfirmedPrivate).toMatchObject({ status: 'eligible', action: 'create' })
+    const bodyConflictPR = reconcilePerformanceCandidate(candidate, {
+      pullRequests: [
+        {
+          number: 7,
+          title: 'Optimize Workflows - admission wait',
+          body: 'Interval: 30d. Target: admission below 5 minutes.',
+          type: 'optimization',
+          component: 'workflows',
+          mechanism: 'admission wait',
+          association: 'certain',
+        },
+      ],
+    })
+    expect(bodyConflictPR).toMatchObject({ status: 'eligible', action: 'create' })
+  })
+
+  it('checks all full coverages before partial remainders and selection keeps remainder mechanism and acceptance', () => {
+    const base = {
+      id: 'remainder',
+      type: 'optimization' as const,
+      component: 'workflows',
+      lossClass: 'owner-wait',
+      mechanism: 'admission wait',
+      claim: 'direct' as const,
+      occurrences: 2,
+      samples: 3,
+      interval: '7d',
+      acceptance: ['admission below 2 minutes'],
+      tasks: ['task-1'],
+      sources: ['sessions'],
+      baseline: {
+        durationMs: 4 * MINUTE,
+        source: 'controlled' as const,
+        attainable: true,
+        samples: 3,
+      },
+      impact: { confirmed: { lowerMs: 6 * MINUTE, upperMs: 6 * MINUTE } },
+      factors: { Q: { score: 2 as const, evidence: 'q' }, A: { score: 2 as const, evidence: 'a' } },
+      coverage: 1,
+      refs: ['ref:remainder'],
+      verification: 'compare next window',
+    }
+    const full = {
+      name: 'full-change',
+      type: 'optimization' as const,
+      component: 'workflows',
+      mechanism: 'admission wait',
+      interval: '7d',
+      acceptance: ['admission below 2 minutes'],
+      coverage: 'full' as const,
+    }
+    const partial = {
+      name: 'partial-change',
+      type: 'optimization' as const,
+      component: 'workflows',
+      mechanism: 'admission wait',
+      interval: '7d',
+      acceptance: ['admission below 2 minutes'],
+      coverage: 'partial' as const,
+      remainder: {
+        mechanism: 'queue scheduling wait',
+        acceptance: ['queue wait below 1 minute'],
+        verified: true,
+      },
+    }
+    for (const activeChanges of [
+      [partial, full],
+      [full, partial],
+    ]) {
+      expect(reconcilePerformanceCandidate(base, { activeChanges })).toMatchObject({
+        status: 'covered',
+        action: 'none',
+        coverage: 'full',
+      })
+    }
+    const entry = register([base])[0]
+    expect(entry).toBeDefined()
+    if (entry === undefined) return
+    const reconciliation = reconcilePerformanceCandidate(base, {
+      activeChanges: [partial, full],
+    })
+    const remainder = reconcilePerformanceCandidate(base, {
+      activeChanges: [partial],
+    })
+    expect(remainder).toMatchObject({
+      status: 'uncovered-remainder',
+      action: 'create',
+      uncoveredRemainder: {
+        mechanism: 'queue scheduling wait',
+        acceptance: ['queue wait below 1 minute'],
+      },
+    })
+    expect(reconciliation.action).toBe('none')
+    for (const activeChanges of [[partial], [partial, full]]) {
+      const r = reconcilePerformanceCandidate(base, { activeChanges })
+      const ranking = {
+        mode: 'confirmed' as const,
+        band: ['remainder'],
+        order: [entry],
+        fullOrder: [entry],
+        throughput: [],
+        winner: entry,
+      }
+      const selected = selectPerformanceFinding({
+        ranking,
+        entries: [entry],
+        reconciliations: [r],
+      })
+      if (activeChanges.length === 1) {
+        expect(selected).toMatchObject({
+          outcome: 'optimization',
+          action: 'create',
+          mechanism: 'queue scheduling wait',
+          acceptance: ['queue wait below 1 minute'],
+          title: '[Performance][Optimize] workflows - queue scheduling wait',
+        })
+      } else {
+        expect(selected).toMatchObject({ outcome: 'quiet' })
+      }
+    }
+  })
+
+  it('does not select a noncanonical app-authored equivalent issue for a comment and picks the next candidate', () => {
+    const first = {
+      id: 'first',
+      type: 'optimization' as const,
+      component: 'workflows',
+      lossClass: 'owner-wait',
+      mechanism: 'admission wait',
+      claim: 'direct' as const,
+      occurrences: 2,
+      samples: 3,
+      tasks: ['task-1'],
+      sources: ['sessions'],
+      baseline: {
+        durationMs: 4 * MINUTE,
+        source: 'controlled' as const,
+        attainable: true,
+        samples: 3,
+      },
+      impact: { confirmed: { lowerMs: 6 * MINUTE, upperMs: 6 * MINUTE } },
+      factors: { Q: { score: 2 as const, evidence: 'q' }, A: { score: 2 as const, evidence: 'a' } },
+      coverage: 1,
+      refs: ['ref:first'],
+      verification: 'compare next window',
+    }
+    const second = {
+      ...first,
+      id: 'second',
+      mechanism: 'fixture loading',
+      refs: ['ref:second'],
+    }
+    const reconciled = reconcilePerformanceCandidate(first, {
+      appLogin: 'app-bot',
+      issues: [
+        {
+          number: 3,
+          title: 'Slow admission',
+          body: 'Admission wait blocks owners in workflows.',
+          author: 'app-bot',
+          appAuthor: true,
+          state: 'OPEN',
+        },
+      ],
+    })
+    expect(reconciled).toMatchObject({ status: 'covered', action: 'none' })
+    const entries = register([first, second])
+    const ranking = rankCandidates(entries)
+    const selected = selectPerformanceFinding({
+      ranking,
+      entries,
+      reconciliations: [
+        reconciled,
+        {
+          candidateId: 'second',
+          identity: 'optimization:workflows:fixture loading',
+          status: 'eligible',
+          action: 'create',
+          coverage: 'none',
+          reason: 'eligible',
+          references: [],
+        },
+      ],
+    })
+    expect(selected).toMatchObject({ outcome: 'optimization', candidateId: 'second' })
+  })
+
+  it('honors compact numeric operators, unicode greater-or-equal, plus and word forms with the maximum', () => {
+    const target = {
+      candidateId: 'cand',
+      baselineMs: 10 * MINUTE,
+      targetMs: 5 * MINUTE,
+      acceptance: ['at least 3 samples', '≥5 runs'],
+    }
+    expect(
+      verifyFollowUp(target, { comparable: true, observedMs: 4 * MINUTE, samples: 4 }).status,
+    ).toBe('pending')
+    expect(
+      verifyFollowUp(target, { comparable: true, observedMs: 4 * MINUTE, samples: 5 }).status,
+    ).toBe('improved')
+    for (const [criterion, atFour, atFive] of [
+      ['>=5 runs', 'pending', 'improved'],
+      ['5+ samples', 'pending', 'improved'],
+      ['minimum of five independent forms', 'pending', 'improved'],
+      ['five samples or more', 'pending', 'improved'],
+      ['samples >= 5', 'pending', 'improved'],
+      ['5 or more independent observations', 'pending', 'improved'],
+      ['observations at least five', 'pending', 'improved'],
+    ] as const) {
+      const form = { ...target, acceptance: ['at least 3 observations', criterion] }
+      expect(
+        verifyFollowUp(form, { comparable: true, observedMs: 4 * MINUTE, samples: 4 }).status,
+      ).toBe(atFour)
+      expect(
+        verifyFollowUp(form, { comparable: true, observedMs: 4 * MINUTE, samples: 5 }).status,
+      ).toBe(atFive)
+    }
+    const minimumThree = { ...target, acceptance: ['minimum 3 observations'] }
+    expect(
+      verifyFollowUp(minimumThree, { comparable: true, observedMs: 4 * MINUTE, samples: 2 }).status,
+    ).toBe('pending')
+    expect(
+      verifyFollowUp(minimumThree, { comparable: true, observedMs: 4 * MINUTE, samples: 3 }).status,
+    ).toBe('improved')
+  })
+
+  it('rejects non-UTC DTSTART and duplicate INTERVAL before config copy, preserving the existing registry', () => {
+    for (const rrule of [
+      'DTSTART:20261214T030000\nRRULE:FREQ=DAILY',
+      'DTSTART:20261214T030000Z\nRRULE:FREQ=DAILY;INTERVAL=2;INTERVAL=3',
+    ]) {
+      expect(() =>
+        parseBacklogConfig(
+          JSON.stringify({
+            jobs: [{ id: 'performance-tuning', enabled: true, rrule }],
+          }),
+          '/automation',
+        ),
+      ).toThrow(/UTC DTSTART/u)
+    }
+    const root = tempDir('perf-config-')
+    const automation = join(root, 'automation')
+    mkdirSync(join(root, '.dsh'), { recursive: true })
+    mkdirSync(join(automation, '.dsh'), { recursive: true })
+    const valid = JSON.stringify({
+      checkout: automation,
+      jobs: [
+        {
+          id: 'performance-tuning',
+          enabled: true,
+          rrule: 'DTSTART:20261214T030000Z\nRRULE:FREQ=DAILY;INTERVAL=2',
+        },
+      ],
+    })
+    writeFileSync(join(root, '.dsh', 'backlog.json'), valid)
+    expect(() =>
+      parseBacklogConfig(
+        JSON.stringify({
+          jobs: [
+            {
+              id: 'performance-tuning',
+              enabled: true,
+              rrule: 'DTSTART:20261214T030000\nRRULE:FREQ=DAILY',
+            },
+          ],
+        }),
+        root,
+      ),
+    ).toThrow(/UTC DTSTART/u)
+    expect(readFileSync(join(root, '.dsh', 'backlog.json'), 'utf8')).toBe(valid)
+  })
+
+  it('keeps the bound root path out of the full performance_evidence refusal for an empty project', async () => {
+    const project = tempDir('perf-empty-project-')
+    const api: ProjectEvidenceApi = {
+      collectProjectEvidence: (query) =>
+        collectObservationEvidence({
+          query: { listSessions: () => Promise.resolve([]) } as never,
+          root: query.root,
+          from: query.from,
+          to: query.to,
+        }),
+    }
+    const result = await collectPerformanceEvidence(
+      { window: 'previous' },
+      {
+        boundRoot: project,
+        automationCheckout: '/automation',
+        config: CONFIG,
+        callerPrompt: `Task marker: ${backlogTaskMarker('performance-tuning', '/automation', registryIdOf(project))}.`,
+        now: T + 17 * MINUTE,
+        records: [],
+        sources: createPerformanceSources({ projectEvidence: api }),
+        isDirectory: () => true,
+      },
+    )
+    expect(result.ok).toBe(false)
+    expect(renderPerformanceEvidence(result)).not.toContain(project)
+    expect(JSON.stringify(result)).toContain(
+      'no recorded session ran under that bound project root',
+    )
   })
 
   it('excludes previously claimed research sessions from sessions, phases, and reviews through the shared query', async () => {

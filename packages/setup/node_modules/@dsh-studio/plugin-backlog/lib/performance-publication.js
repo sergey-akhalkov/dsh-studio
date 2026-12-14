@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { PERFORMANCE_JOB, PERFORMANCE_LABEL, } from './performance-contract.js';
 import { rankMeasurementGaps } from './performance-ranking.js';
 import { readPerformanceWindowRecords } from './performance-window.js';
-import { fingerprintOf } from './publisher.js';
+import { fingerprintOf, publishableLabelConflict } from './publisher.js';
 /**
  * Performance publication decisions: canonical identity and titles, the frozen
  * intent guard, existing-work reconciliation, optimization-first selection,
@@ -123,6 +123,11 @@ export function performanceDraftLabelsConflict(config, rawLabels) {
         return conflict;
     if (rawLabels.some((label) => label.trim() === '' || label !== label.trim())) {
         return 'draft labels must be non-empty trimmed strings';
+    }
+    for (const label of rawLabels) {
+        const conflict = publishableLabelConflict(label, config.labels.approval);
+        if (conflict !== undefined)
+            return conflict;
     }
     if (!rawLabels.includes(PERFORMANCE_LABEL)) {
         const variant = rawLabels.some((label) => label.trim().toLowerCase() === PERFORMANCE_LABEL);
@@ -279,6 +284,27 @@ function criteriaMatch(entry, candidate) {
     }
     return true;
 }
+/**
+ * Criteria are confirmed either by structured fields or, for content-bearing
+ * records (issues and PRs), by the text itself. Missing fields never act as a
+ * wildcard when the candidate states criteria.
+ */
+function criteriaConfirmed(entry, candidate, text) {
+    if (!criteriaMatch(entry, candidate))
+        return false;
+    if (entry.interval === undefined && candidate.interval !== undefined) {
+        if (text === undefined || !mentions(text, candidate.interval))
+            return false;
+    }
+    const acceptance = candidate.acceptance ?? candidate.gap?.acceptance;
+    if (entry.acceptance === undefined && acceptance !== undefined && acceptance.length > 0) {
+        if (text === undefined)
+            return false;
+        if (!acceptance.every((criterion) => mentions(text, criterion)))
+            return false;
+    }
+    return true;
+}
 function issueMatches(candidate, issue) {
     const parsed = parseCanonicalTitle(issue.title);
     const component = normalizeIdentityPart(candidate.component);
@@ -291,7 +317,7 @@ function issueMatches(candidate, issue) {
         }
         if (issue.type !== undefined && issue.type !== candidate.type)
             return false;
-        return criteriaMatch(issue, candidate);
+        return criteriaConfirmed(issue, candidate, `${issue.title}\n${issue.body ?? ''}`);
     }
     const text = `${issue.title}\n${issue.body ?? ''}`;
     if (!mentions(text, candidate.component) || !mentions(text, part))
@@ -307,7 +333,7 @@ function issueMatches(candidate, issue) {
     if (candidate.type === 'measurement-gap' && normalizedText.includes('[performance][optimize]')) {
         return false;
     }
-    return criteriaMatch(issue, candidate);
+    return criteriaConfirmed(issue, candidate, text);
 }
 /**
  * Reconcile one candidate with existing issues, active changes, pull requests,
@@ -353,7 +379,7 @@ export function reconcilePerformanceCandidate(candidate, existing) {
             continue;
         if (performanceFingerprint(issue.title) !== candidateFingerprint)
             continue;
-        if (criteriaMatch(issue, candidate))
+        if (criteriaConfirmed(issue, candidate, `${issue.title}\n${issue.body ?? ''}`))
             continue;
         const appOwned = issue.appAuthor === true ||
             (existing.appLogin !== undefined && issue.author === existing.appLogin);
@@ -405,6 +431,18 @@ export function reconcilePerformanceCandidate(candidate, existing) {
                 ...relatedFields,
             };
         }
+        if (parseCanonicalTitle(issue.title) === undefined) {
+            return {
+                candidateId: candidate.id,
+                identity,
+                status: 'covered',
+                action: 'none',
+                coverage: 'full',
+                reason: `app-authored equivalent issue #${String(issue.number)} is not a canonical performance title; keep the association private and do not comment or reopen it`,
+                references: linkReferences,
+                ...relatedFields,
+            };
+        }
         const closed = issue.state === 'CLOSED';
         return {
             candidateId: candidate.id,
@@ -423,12 +461,16 @@ export function reconcilePerformanceCandidate(candidate, existing) {
         };
     }
     const matchesChange = (entry) => (entry.type === undefined || entry.type === candidate.type) &&
-        (entry.component === undefined || normalizeIdentityPart(entry.component) === component) &&
-        (entry.mechanism === undefined || normalizeIdentityPart(entry.mechanism) === normalizedPart) &&
-        criteriaMatch(entry, candidate);
-    for (const change of existing.activeChanges ?? []) {
-        if (!matchesChange(change))
-            continue;
+        entry.component !== undefined &&
+        normalizeIdentityPart(entry.component) === component &&
+        entry.mechanism !== undefined &&
+        mechanismsEquivalent(normalizeIdentityPart(entry.mechanism), normalizedPart) &&
+        criteriaConfirmed(entry, candidate, undefined);
+    const matchedChanges = (existing.activeChanges ?? [])
+        .filter(matchesChange)
+        .sort((left, right) => (left.coverage === right.coverage ? 0 : left.coverage === 'full' ? -1 : 1) ||
+        left.name.localeCompare(right.name));
+    for (const change of matchedChanges) {
         if (change.association === 'uncertain') {
             return {
                 candidateId: candidate.id,
@@ -521,19 +563,8 @@ export function reconcilePerformanceCandidate(candidate, existing) {
         if (pullMechanism === undefined || !mechanismsEquivalent(pullMechanism, normalizedPart)) {
             continue;
         }
-        if (!criteriaMatch(pull, candidate))
+        if (!criteriaConfirmed(pull, candidate, text))
             continue;
-        if (pull.interval === undefined &&
-            candidate.interval !== undefined &&
-            !mentions(text, candidate.interval)) {
-            continue;
-        }
-        const acceptance = candidate.acceptance ?? candidate.gap?.acceptance;
-        if (pull.acceptance === undefined &&
-            acceptance !== undefined &&
-            !acceptance.every((criterion) => mentions(text, criterion))) {
-            continue;
-        }
         if (pull.association === 'uncertain') {
             return {
                 candidateId: candidate.id,
@@ -561,7 +592,7 @@ export function reconcilePerformanceCandidate(candidate, existing) {
         if ((record.type === undefined || record.type === candidate.type) &&
             normalizeIdentityPart(record.component) === component &&
             normalizeIdentityPart(record.mechanism) === normalizedPart &&
-            criteriaMatch(record, candidate)) {
+            criteriaConfirmed(record, candidate, undefined)) {
             if (record.association === 'uncertain') {
                 return {
                     candidateId: candidate.id,
@@ -682,6 +713,7 @@ export function selectPerformanceFinding(input) {
         if (!publicAction(reconciled))
             continue;
         const mechanism = reconciled.uncoveredRemainder?.mechanism ?? candidate.mechanism;
+        const acceptance = reconciled.uncoveredRemainder?.acceptance ?? candidate.acceptance;
         const title = reconciled.uncoveredRemainder === undefined && reconciled.canonicalTitle !== undefined
             ? reconciled.canonicalTitle
             : canonicalTitleFor({
@@ -710,6 +742,8 @@ export function selectPerformanceFinding(input) {
             totalRanked: order.length,
             reason: reconciled.reason,
             references: reconciled.references,
+            mechanism,
+            ...(acceptance === undefined ? {} : { acceptance }),
             candidate,
         };
     }
@@ -762,6 +796,7 @@ export function selectPerformanceFinding(input) {
             candidate,
             gap: adjustedGap,
             missingMeasurement: missing,
+            mechanism: reconciled.uncoveredRemainder?.mechanism ?? candidate.mechanism,
             acceptance,
         };
     }
@@ -953,23 +988,31 @@ function acceptanceMinimumSamples(acceptance) {
     let required;
     const nouns = '(?:observations?|samples?|runs?|measurements?|trials?|forms?)';
     const modifiers = '(?:[a-z0-9-]+\\s+){0,4}?';
-    const numeric = new RegExp(`(?:minimum(?:\\s+of)?|at\\s+least|min\\.?|>=|≥|no\\s+fewer\\s+than|not\\s+less\\s+than)\\s+(\\d+)\\s+${modifiers}${nouns}\\b`, 'giu');
-    const wordPattern = new RegExp(`(?:minimum(?:\\s+of)?|at\\s+least|min\\.?)\\s+([a-z]+)\\s+${modifiers}${nouns}\\b`, 'giu');
-    const reverseNumeric = new RegExp(`(\\d+)\\s+${modifiers}${nouns}\\s+(?:or\\s+more|minimum)\\b`, 'giu');
+    const numeric = new RegExp(`(?:minimum(?:\\s+of)?|at\\s+least|min\\.?|>=|no\\s+fewer\\s+than|not\\s+less\\s+than)\\s*(\\d+)\\s+${modifiers}${nouns}\\b`, 'giu');
+    const wordPattern = new RegExp(`(?:minimum(?:\\s+of)?|at\\s+least|min\\.?)\\s*([a-z]+)\\s+${modifiers}${nouns}\\b`, 'giu');
+    const reverseNumeric = new RegExp(`(\\d+)\\s*\\+?\\s+${modifiers}${nouns}\\s+(?:or\\s+more|minimum)\\b`, 'giu');
+    const plusNumeric = new RegExp(`(\\d+)\\s*\\+\\s*${nouns}\\b`, 'giu');
+    const leadingOrMoreNumeric = new RegExp(`(\\d+)\\s*(?:\\+|or\\s+more)\\s+${modifiers}${nouns}\\b`, 'giu');
+    const trailingOperatorNumeric = new RegExp(`${nouns}\\s*(?:>=|minimum(?:\\s+of)?|at\\s+least|min\\.?)\\s*(\\d+)\\b`, 'giu');
     const reverseWord = new RegExp(`([a-z]+)\\s+${modifiers}${nouns}\\s+(?:or\\s+more|minimum)\\b`, 'giu');
+    const leadingOrMoreWord = new RegExp(`([a-z]+)\\s+or\\s+more\\s+${modifiers}${nouns}\\b`, 'giu');
+    const trailingOperatorWord = new RegExp(`${nouns}\\s*(?:minimum(?:\\s+of)?|at\\s+least|min\\.?)\\s*([a-z]+)\\b`, 'giu');
     for (const criterion of acceptance ?? []) {
-        const text = criterion.trim().toLowerCase();
-        for (const match of text.matchAll(numeric)) {
-            const value = Number(match[1]);
-            if (Number.isFinite(value) && value > 0)
-                required = Math.max(required ?? 0, value);
+        const text = criterion.trim().toLowerCase().replaceAll('≥', '>=').replaceAll('≤', '<=');
+        for (const pattern of [
+            numeric,
+            reverseNumeric,
+            plusNumeric,
+            leadingOrMoreNumeric,
+            trailingOperatorNumeric,
+        ]) {
+            for (const match of text.matchAll(pattern)) {
+                const value = Number(match[1]);
+                if (Number.isFinite(value) && value > 0)
+                    required = Math.max(required ?? 0, value);
+            }
         }
-        for (const match of text.matchAll(reverseNumeric)) {
-            const value = Number(match[1]);
-            if (Number.isFinite(value) && value > 0)
-                required = Math.max(required ?? 0, value);
-        }
-        for (const pattern of [wordPattern, reverseWord]) {
+        for (const pattern of [wordPattern, reverseWord, leadingOrMoreWord, trailingOperatorWord]) {
             for (const match of text.matchAll(pattern)) {
                 const word = match[1];
                 const value = word === undefined ? undefined : NUMBER_WORDS[word];

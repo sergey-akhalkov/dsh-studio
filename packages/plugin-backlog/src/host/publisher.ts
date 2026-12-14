@@ -873,6 +873,20 @@ function commentsOf(issue: GithubIssue, number: number): readonly GithubComment[
   return issue.comments
 }
 
+type IssueAuthorState = 'app' | 'foreign' | 'unknown'
+
+/** Distinguish a confirmed foreign author from missing/incomplete author data. */
+function issueAuthorState(
+  issue: { readonly author?: GithubAuthor },
+  identity: IdentityRecord,
+): IssueAuthorState {
+  const author = issue.author
+  if (author === undefined || typeof author.login !== 'string' || author.login.trim() === '') {
+    return 'unknown'
+  }
+  return isAppAuthor(issue, identity) ? 'app' : 'foreign'
+}
+
 function matchingIssues(
   issues: readonly GithubIssue[],
   job: string,
@@ -881,7 +895,8 @@ function matchingIssues(
 ): GithubIssue[] {
   // A copied marker is not a publication: only the app's own issue counts.
   return issues.filter(
-    (issue) => carriesOwnMarker(issue.body, job, fingerprint) && isAppAuthor(issue, identity),
+    (issue) =>
+      carriesOwnMarker(issue.body, job, fingerprint) && issueAuthorState(issue, identity) === 'app',
   )
 }
 
@@ -906,6 +921,26 @@ function numberOf(issue: GithubIssue): number {
  * raw-string comparison; every label, the fallback included, goes through this
  * one check before any `gh` call. The owner's approval label is never applied.
  */
+/** Whether a label value can be passed through the publisher's label validator. */
+export function publishableLabelConflict(raw: string, approval: string): string | undefined {
+  try {
+    const label = labelArgument(raw, approval)
+    if (label !== undefined) return undefined
+    return raw.trim() === ''
+      ? 'draft labels must be non-empty strings'
+      : `draft label "${raw}" equals the approval label and cannot be applied`
+  } catch (error) {
+    return error instanceof Error ? error.message : String(error)
+  }
+}
+
+/** The shared reserved-marker refusal used by publisher and freeze. */
+export function reservedPublisherMarkerConflict(title: string, body: string): string | undefined {
+  return RESERVED_MARKER.test(`${title}\n${body}`)
+    ? 'the draft carries the reserved publisher marker "<!-- dsh-studio:backlog ... -->"; remove it because only the publisher writes its own marker'
+    : undefined
+}
+
 function labelArgument(raw: string, approval: string): string | undefined {
   const label = raw.trim()
   if (label === '') return undefined
@@ -1342,7 +1377,12 @@ function withoutAbsentMarker(
   const entries = Object.entries(record.pending)
   const kept = entries.filter(
     ([fingerprint, entry]) =>
-      entry.issue !== undefined || matchingIssues(issues, job, fingerprint, identity).length > 0,
+      entry.issue !== undefined ||
+      issues.some(
+        (issue) =>
+          carriesOwnMarker(issue.body, job, fingerprint) &&
+          issueAuthorState(issue, identity) !== 'foreign',
+      ),
   )
   if (kept.length === entries.length) return record
   return publicationRecord(
@@ -1829,6 +1869,18 @@ export async function publishDraft(input: PublishInput): Promise<PublishResult> 
         if (!all.complete) {
           throw new Error(
             `backlog publish: the issue search reached its ${String(LIST_MAX)}-issue bound without proving absence; nothing was sent`,
+          )
+        }
+        const uncertainAuthor = all.issues.find(
+          (issue) =>
+            carriesOwnMarker(issue.body, job.id, fingerprint) &&
+            issueAuthorState(issue, identity) === 'unknown',
+        )
+        if (uncertainAuthor !== undefined) {
+          const number =
+            typeof uncertainAuthor.number === 'number' ? ` #${String(uncertainAuthor.number)}` : ''
+          throw new Error(
+            `backlog publish: issue${number} carries this finding's marker but its author could not be verified; check that issue by number or retry with complete author data; the unfinished-create note is preserved and nothing was sent`,
           )
         }
         record = withoutAbsentMarker(record, job.id, all.issues, identity)

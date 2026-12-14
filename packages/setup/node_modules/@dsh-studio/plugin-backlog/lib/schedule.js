@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { resolve } from 'node:path';
-import { recurrenceOf } from './performance-evidence.js';
+import { parsePerformanceRrule } from './config.js';
 import { readTaskBinding, writeTaskBinding } from './state.js';
 /** Stable prefix that identifies a backlog task by its job id. */
 export const TASK_TITLE_PREFIX = 'Backlog: ';
@@ -154,7 +154,7 @@ export async function applyBacklogTasks(input) {
         return Object.entries(binding?.jobs ?? {}).find(([, id]) => id === task.id)?.[0];
     };
     for (const job of enabledJobs.values()) {
-        if (job.id === 'performance-tuning' && recurrenceOf(job.rrule) === undefined) {
+        if (job.id === 'performance-tuning' && parsePerformanceRrule(job.rrule) === undefined) {
             throw new Error('"jobs.performance-tuning.rrule" supports only FREQ=DAILY with optional positive INTERVAL; fix the registry before syncing the performance task');
         }
     }
