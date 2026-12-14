@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -45,7 +46,7 @@ interface FakeIssue {
   state: string
   labels: string[]
   author: FakeAuthor
-  comments: string[]
+  comments: { author?: FakeAuthor; body: string }[]
 }
 
 interface RecordedCall {
@@ -73,6 +74,8 @@ class FakeGithub {
   failViews = 0
   /** Report a successful reopen without changing the issue state. */
   ignoreReopen = false
+  /** Hide the app's own comments from every view, like a stub that lost them. */
+  hideAppComments = false
   /** Delay every labelled list, widening the window a concurrent read could use. */
   listDelayMs = 0
   private next = 1
@@ -127,11 +130,12 @@ class FakeGithub {
   } {
     const [area, action] = args
     if (area === 'issue' && action === 'list') {
-      const label = args[args.indexOf('--label') + 1] ?? ''
+      const labelIndex = args.indexOf('--label')
+      const label = labelIndex === -1 ? undefined : (args[labelIndex + 1] ?? '')
       const limitIndex = args.indexOf('--limit')
       const limit = limitIndex === -1 ? 30 : Number(args[limitIndex + 1] ?? '30')
       const items = this.issues
-        .filter((issue) => issue.labels.includes(label))
+        .filter((issue) => label === undefined || issue.labels.includes(label))
         .slice(0, limit)
         .map((issue) => ({
           number: issue.number,
@@ -168,7 +172,7 @@ class FakeGithub {
       const body = args[args.indexOf('--body') + 1] ?? ''
       const issue = this.issues.find((entry) => entry.number === number)
       if (issue === undefined) return { exitCode: 1, stdout: '', stderr: 'not found' }
-      issue.comments.push(body)
+      issue.comments.push({ author: APP_AUTHOR, body })
       if (this.failAfterComment) {
         this.failAfterComment = false
         this.failViews += 1
@@ -207,13 +211,19 @@ class FakeGithub {
       }
       const fields = args[args.indexOf('--json') + 1] ?? ''
       if (fields.includes('comments')) {
+        const visible = this.hideAppComments
+          ? issue.comments.filter((comment) => comment.author?.login !== APP_AUTHOR.login)
+          : issue.comments
         return {
           exitCode: 0,
           stdout: JSON.stringify({
             number: issue.number,
             state: issue.state,
             labels: issue.labels.map((name) => ({ name })),
-            comments: issue.comments.map((body) => ({ body })),
+            comments: visible.map((comment) => ({
+              body: comment.body,
+              ...(comment.author === undefined ? {} : { author: comment.author }),
+            })),
           }),
           stderr: '',
         }
@@ -273,6 +283,11 @@ function publishTool(
 
 function issueMarker(job: string, fingerprint: string): string {
   return `<!-- dsh-studio:backlog job=${job} fingerprint=${fingerprint} -->`
+}
+
+function commentMarker(job: string, fingerprint: string, occurrence: string): string {
+  const digest = createHash('sha256').update(occurrence).digest('hex').slice(0, 16)
+  return `<!-- dsh-studio:backlog-comment job=${job} fingerprint=${fingerprint} occurrence=${digest} -->`
 }
 
 function input(
@@ -341,7 +356,7 @@ describe('issue publisher', () => {
     expect(callsOf(github, 'issue', 'create')).toHaveLength(1)
     expect(callsOf(github, 'issue', 'comment')).toHaveLength(1)
     expect(github.issues).toHaveLength(1)
-    expect(github.issues[0]?.comments[0]).toContain(
+    expect(github.issues[0]?.comments[0]?.body).toContain(
       '<!-- dsh-studio:backlog-comment job=exploratory',
     )
   })
@@ -566,7 +581,7 @@ describe('issue publisher', () => {
     const sent = github.calls.flatMap((call) => [...call.args]).join('\n')
     expect(sent).not.toContain(occurrence)
     expect(sent).not.toContain(leakedToken)
-    const comment = github.issues[0]?.comments[0] ?? ''
+    const comment = github.issues[0]?.comments[0]?.body ?? ''
     expect(comment).toMatch(/occurrence=[0-9a-f]{16}/u)
     expect(comment).not.toContain(occurrence)
     expect(comment).not.toContain(leakedToken)
@@ -597,6 +612,57 @@ describe('issue publisher', () => {
     )
     expect(retry).toMatchObject({ action: 'unchanged', issue: 1 })
     expect(callsOf(github, 'issue', 'comment')).toHaveLength(3)
+  })
+
+  it('does not confirm an occurrence from a foreign comment quoting its marker', async () => {
+    const { root, github, config } = await setup()
+    const title = 'Slow checkout'
+    const fingerprint = fingerprintOf('exploratory', title)
+    const publish = (occurrence: string): ReturnType<typeof publishDraft> =>
+      publishDraft(
+        input(root, github, config, {
+          occurrence,
+          body: `The checkout is slow in ${occurrence}.`,
+        }),
+      )
+    expect(await publish('window-1')).toMatchObject({ action: 'created' })
+    // The w2 comment lands, then its read-back fails and records nothing.
+    github.failAfterComment = true
+    await expect(publish('window-2')).rejects.toThrow(/transient read failure/u)
+    const issue = github.issues[0]
+    if (issue === undefined) throw new Error('the first issue is missing')
+    const posted = issue.comments.at(-1)
+    if (posted === undefined) throw new Error('the posted comment is missing')
+    // The owner quotes the app's marker, and the view no longer shows the app's
+    // own comment: a quote is not the app's publication.
+    github.hideAppComments = true
+    issue.comments.push({ author: { login: 'owner', is_bot: false }, body: `> ${posted.body}` })
+    await expect(publish('window-2')).rejects.toThrow(/could not be read back/u)
+    expect(callsOf(github, 'issue', 'comment')).toHaveLength(2)
+    expect(
+      (await readPublication(root, 'exploratory'))?.findings[fingerprint]?.occurrences,
+    ).toEqual(['window-1'])
+  })
+
+  it('does not confirm an occurrence from a comment without an author', async () => {
+    const { root, github, config } = await setup()
+    const title = 'Slow checkout'
+    const fingerprint = fingerprintOf('exploratory', title)
+    const issue = github.seed({
+      title,
+      body: `The checkout takes 40 seconds on a warm cache.\n\n${issueMarker('exploratory', fingerprint)}`,
+    })
+    // A marker-bearing comment whose author the tracker does not report proves
+    // nothing about the app's own comment.
+    issue.comments.push({ body: commentMarker('exploratory', fingerprint, 'window-2') })
+    const result = await publishDraft(
+      input(root, github, config, { occurrence: 'window-2', body: 'second window' }),
+    )
+    expect(result).toMatchObject({ action: 'commented', issue: issue.number })
+    expect(callsOf(github, 'issue', 'comment')).toHaveLength(1)
+    expect(
+      (await readPublication(root, 'exploratory'))?.findings[fingerprint]?.occurrences,
+    ).toEqual(['window-2'])
   })
 
   it('never exceeds the registry cap through the public tool', async () => {
@@ -863,6 +929,44 @@ describe('issue publisher', () => {
     expect(callsOf(github, 'issue', 'create')).toHaveLength(0)
   })
 
+  it('stops when the confirmed issue loses its marker, keeping its number and history', async () => {
+    const { root, github, config } = await setup()
+    const title = 'Slow checkout'
+    const fingerprint = fingerprintOf('exploratory', title)
+    const publish = (occurrence: string): ReturnType<typeof publishDraft> =>
+      publishDraft(
+        input(root, github, config, {
+          occurrence,
+          body: `The checkout is slow in ${occurrence}.`,
+        }),
+      )
+    await publish('window-1')
+    await publish('window-2')
+    const issue = github.issues[0]
+    if (issue === undefined) throw new Error('the first issue is missing')
+    const original = issue.body
+    issue.body = issue.body.replace(issueMarker('exploratory', fingerprint), '')
+    // The owner replaced the description: the recorded issue is still this
+    // finding's publication, so publication stops instead of creating #2.
+    await expect(publish('window-3')).rejects.toThrow(/no longer carries this finding's marker/u)
+    expect(callsOf(github, 'issue', 'create')).toHaveLength(1)
+    expect(callsOf(github, 'issue', 'comment')).toHaveLength(1)
+    expect((await readPublication(root, 'exploratory'))?.findings[fingerprint]).toMatchObject({
+      issue: issue.number,
+      occurrences: ['window-1', 'window-2'],
+    })
+    // A repeat of w2 while the marker is missing sends no duplicate comment.
+    await expect(publish('window-2')).rejects.toThrow(/no longer carries this finding's marker/u)
+    expect(callsOf(github, 'issue', 'comment')).toHaveLength(1)
+    // Restoring the marker resumes publication with the same history.
+    issue.body = original
+    expect(await publish('window-2')).toMatchObject({ action: 'unchanged', issue: issue.number })
+    expect(callsOf(github, 'issue', 'comment')).toHaveLength(1)
+    expect(
+      (await readPublication(root, 'exploratory'))?.findings[fingerprint]?.occurrences,
+    ).toEqual(['window-1', 'window-2'])
+  })
+
   it('keeps one named rule and a provable corpus for every sanitizer rule', () => {
     // A lost, renamed, or reordered rule fails here before any publication test.
     expect(SANITIZER_RULES.map((rule) => rule.name)).toEqual([
@@ -929,6 +1033,56 @@ describe('issue publisher', () => {
     }
     expect(callsOf(github, 'issue', 'comment')).toHaveLength(0)
     expect(callsOf(github, 'issue', 'create')).toHaveLength(1)
+  })
+
+  it('refuses Unicode machine paths and quoted session payloads on create and comment', async () => {
+    const { root, github, config } = await setup()
+    const tool = publishTool(root, github, config)
+    // A canonical issue exists first, so its title takes the comment path and
+    // any other title takes the create path.
+    await tool.execute(
+      {
+        job: 'exploratory',
+        title: 'Slow checkout',
+        body: 'The checkout is slow.',
+        occurrence: 'window-0',
+        runId: 'run-0',
+      },
+      exec,
+    )
+    expect(callsOf(github, 'issue', 'create')).toHaveLength(1)
+    // Issue 58's probes: a UNC path with a Cyrillic share, a POSIX home path
+    // with a Cyrillic user, a Markdown role quote, a structured session
+    // message, and a backticked session id.
+    const cases = [
+      [
+        ['Read ', '\\\\', 'fileserver', '\\', 'Данные', '\\', 'report.txt'].join(''),
+        'machine path',
+      ],
+      [['See ', '/home/', 'Иван', '/log.txt'].join(''), 'machine path'],
+      ['> **User:** personal session message', 'session quote'],
+      ['{"role":"user","content":"personal session message"}', 'session quote'],
+      [['sessionId: `', 'demo01234567', '`'].join(''), 'session identifier'],
+    ] as const
+    const before = github.calls.length
+    for (const [body, rule] of cases) {
+      for (const title of ['Slow checkout', 'A different finding']) {
+        await expect(
+          tool.execute(
+            {
+              job: 'exploratory',
+              title,
+              body,
+              occurrence: 'window-1',
+              runId: 'run-1',
+            },
+            exec,
+          ),
+        ).rejects.toMatchObject({ name: 'PublicationRejectedError', rule })
+      }
+    }
+    expect(github.calls).toHaveLength(before)
+    expect(callsOf(github, 'issue', 'comment')).toHaveLength(0)
   })
 
   it('stops on a tracker without an adapter before minting a token or calling gh', async () => {
@@ -1096,11 +1250,17 @@ describe('issue publisher', () => {
     await writeIdentity(root, IDENTITY)
     const github = new FakeGithub()
     const configP2 = parseBacklogConfig(
-      JSON.stringify({ labels: { exploratory: 'priority:P2' }, jobs: [{ id: 'exploratory', cap: 2 }] }),
+      JSON.stringify({
+        labels: { exploratory: 'priority:P2' },
+        jobs: [{ id: 'exploratory', cap: 2 }],
+      }),
       root,
     )
     const configP1 = parseBacklogConfig(
-      JSON.stringify({ labels: { exploratory: 'priority:P1' }, jobs: [{ id: 'exploratory', cap: 2 }] }),
+      JSON.stringify({
+        labels: { exploratory: 'priority:P1' },
+        jobs: [{ id: 'exploratory', cap: 2 }],
+      }),
       root,
     )
     const call = {
@@ -1117,11 +1277,96 @@ describe('issue publisher', () => {
       /transient read failure/u,
     )
     // The configured label changed, so the `priority:P1` list cannot prove the
-    // unfinished `priority:P2` create absent: a second create must be refused.
+    // unfinished `priority:P2` create absent: the saved issue number is read
+    // back and a second create is refused on its missing label.
     await expect(
       publishDraft(input(root, github, configP1, { ...call, runId: 'run-2' })),
-    ).rejects.toThrow(/unfinished create/u)
+    ).rejects.toThrow(/no longer carries the label "priority:P1"/u)
     expect(callsOf(github, 'issue', 'create')).toHaveLength(1)
+  })
+
+  it('keeps the created number and pending note when the issue loses its label', async () => {
+    const root = await tempRoot()
+    await writeIdentity(root, IDENTITY)
+    const github = new FakeGithub()
+    const config = parseBacklogConfig(
+      JSON.stringify({ jobs: [{ id: 'exploratory', cap: 1 }] }),
+      root,
+    )
+    const title = 'Slow checkout'
+    const fingerprint = fingerprintOf('exploratory', title)
+    const call = {
+      title,
+      body: 'The checkout takes 40 seconds on a warm cache.',
+      labels: ['priority:P2'],
+      occurrence: 'window-1',
+      runId: 'run-1',
+      cap: 1,
+    }
+    // The create lands, then its read-back fails.
+    github.failViews = 1
+    await expect(publishDraft(input(root, github, config, call))).rejects.toThrow(
+      /transient read failure/u,
+    )
+    const issue = github.issues[0]
+    if (issue === undefined) throw new Error('the created issue is missing')
+    // The owner removes the label before the retry reads the issue back.
+    issue.labels = []
+    await expect(publishDraft(input(root, github, config, call))).rejects.toThrow(
+      /no longer carries the label/u,
+    )
+    expect(callsOf(github, 'issue', 'create')).toHaveLength(1)
+    expect(github.issues).toHaveLength(1)
+    let record = await readPublication(root, 'exploratory')
+    expect(record?.findings).toEqual({})
+    expect(record?.runs).toEqual({})
+    expect(record?.pending?.[fingerprint]).toMatchObject({
+      issue: issue.number,
+      runId: 'run-1',
+      occurrence: 'window-1',
+    })
+    // The saved number is the reconciliation: restoring the label confirms the
+    // create once, on the same issue, with no second create.
+    issue.labels = ['exploratory testing', 'priority:P2']
+    const retry = await publishDraft(input(root, github, config, call))
+    expect(retry).toMatchObject({ action: 'created', issue: issue.number })
+    expect(callsOf(github, 'issue', 'create')).toHaveLength(1)
+    record = await readPublication(root, 'exploratory')
+    expect(record?.runs).toEqual({ 'run-1': 1 })
+    expect(record?.pending).toBeUndefined()
+    expect(record?.findings[fingerprint]).toMatchObject({ issue: issue.number })
+  })
+
+  it('keeps an unfinished create without a saved number when only its label is gone', async () => {
+    const { root, github, config } = await setup()
+    const title = 'Slow checkout'
+    const fingerprint = fingerprintOf('exploratory', title)
+    // The create reached GitHub but the run died before saving its number, and
+    // the owner removed the label: only a marker search can find it.
+    const issue = github.seed({
+      title,
+      body: `The checkout takes 40 seconds on a warm cache.\n\n${issueMarker('exploratory', fingerprint)}`,
+      labels: [],
+    })
+    await writePublication(root, 'exploratory', {
+      findings: {},
+      runs: {},
+      pending: {
+        [fingerprint]: {
+          runId: 'run-1',
+          occurrence: 'window-1',
+          startedAt: '2026-12-12T00:00:00.000Z',
+          label: 'exploratory testing',
+        },
+      },
+    })
+    await expect(
+      publishDraft(input(root, github, config, { occurrence: 'window-1' })),
+    ).rejects.toThrow(/unfinished create/u)
+    expect(callsOf(github, 'issue', 'create')).toHaveLength(0)
+    expect(github.issues).toHaveLength(1)
+    expect(issue.number).toBe(1)
+    expect((await readPublication(root, 'exploratory'))?.pending?.[fingerprint]).toBeDefined()
   })
 
   it('confirms a create the owner closed before its read-back, then reopens for a new event', async () => {

@@ -791,6 +791,11 @@ export interface PendingPublication {
    * absence. Absent on a record written before the field existed.
    */
   readonly label?: string
+  /**
+   * The issue number the create returned, saved before its read-back. A retry
+   * reconciles that issue even when the issue lost the label the search uses.
+   */
+  readonly issue?: number
 }
 
 export interface PublicationFinding {
