@@ -96,6 +96,10 @@ window.__ModuleLoader__.load({
         const sessions = [.../* @__PURE__ */ new Set([...this.waitingTrace.keys(), ...this.finishedTrace])];
         return { sessions, count: sessions.length };
       }
+      /** True while at least one finished signal from the event is still unseen. */
+      hasUnseenFinished(sessionIds) {
+        return sessionIds.some((id) => this.finishedTrace.has(id));
+      }
       /** Claim the shared sound rate limit when delivery found the OS post failed. */
       claimSound(eligible) {
         return this.takeSound(eligible, this.clock());
@@ -798,6 +802,8 @@ window.__ModuleLoader__.load({
               if (stopped || played || fallbackTried) return;
               fallbackTried = true;
               const live = factsOf();
+              if (!live.enabled) return;
+              if (!engine.hasUnseenFinished(event.sessionIds)) return;
               const audio = live.sound && live.hasAudio && live.audioUnlocked;
               if (engine.claimSound(audio)) {
                 played = true;

@@ -148,6 +148,11 @@ export class AttentionEngine {
     return { sessions, count: sessions.length }
   }
 
+  /** True while at least one finished signal from the event is still unseen. */
+  hasUnseenFinished(sessionIds: readonly string[]): boolean {
+    return sessionIds.some((id) => this.finishedTrace.has(id))
+  }
+
   /** Claim the shared sound rate limit when delivery found the OS post failed. */
   claimSound(eligible: boolean): boolean {
     return this.takeSound(eligible, this.clock())
