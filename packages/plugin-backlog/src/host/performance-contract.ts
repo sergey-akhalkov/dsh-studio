@@ -474,6 +474,7 @@ export interface WindowCompleteRequest {
   readonly action: 'complete'
   readonly runId: string
   readonly attempt: string
+  readonly instant?: number
   readonly outcome: WindowOutcome
   readonly report?: string
 }

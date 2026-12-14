@@ -54,7 +54,7 @@ committed contracts. The serial integration tail owns shared Host registration a
 
 ## 3. Window ownership, existing work, and publication — `packages/plugin-backlog/src/host/performance-window.ts`, `packages/plugin-backlog/src/host/performance-publication.ts`, `packages/plugin-backlog/src/host/publisher.ts`, `packages/plugin-backlog/test/performance-window.test.ts`, `packages/plugin-backlog/test/performance-publication.test.ts`, `packages/plugin-backlog/test/publisher.test.ts`
 
-- [ ] 3.1 Implement the `performance_window` Host tool (`claim`, `freeze`, `complete`, `recover`, `read`)
+- [x] 3.1 Implement the `performance_window` Host tool (`claim`, `freeze`, `complete`, `recover`, `read`)
       with durable window ownership under `.dsh/backlog/performance/` using the existing lease and atomic
       state mechanisms. Model states `claimed -> pending (frozen) -> published` and `claimed -> quiet`:
       `freeze` atomically records the derived bounds, mode, type, stable id, canonical title, fingerprint,
@@ -68,29 +68,29 @@ committed contracts. The serial integration tail owns shared Host registration a
       replay, replay in a different Harness session, recover preserving published/quiet/pending while
       moving the cursor, two missed periods recovered before a successful next daily run, freeze after
       claim, repeated identical freeze, refusal of a different intent, and complete only by the owner.
-- [ ] 3.2 Reconcile findings with existing issues, active changes, related pull requests, and private
+- [x] 3.2 Reconcile findings with existing issues, active changes, related pull requests, and private
       records by component, interval, mechanism, and acceptance criteria. Test full coverage, a proven
       uncovered remainder, an equivalent foreign-authored issue, an uncertain association, and selection
       of the next eligible finding without changing its actual rank.
-- [ ] 3.3 Implement the optimization-first decision, the actionable measurement-gap fallback, and the
+- [x] 3.3 Implement the optimization-first decision, the actionable measurement-gap fallback, and the
       quiet outcome. Verify that bare missing telemetry, unsupported causes, and failed evidence gates
       cannot generate an optimization or an unearned measurement issue.
-- [ ] 3.4 Preserve canonical titles and use the existing publisher fingerprint and draft-label contracts.
+- [x] 3.4 Preserve canonical titles and use the existing publisher fingerprint and draft-label contracts.
       Test changing dates, counts, ranks, and versions, distinct measurement and optimization identities,
       recurrence comments, closed recurrence, preserved issue descriptions, and links to prior measurement
       work.
-- [ ] 3.5 Enforce the frozen decision across creates, comments, reopens, and retries. With stubbed GitHub
+- [x] 3.5 Enforce the frozen decision across creates, comments, reopens, and retries. With stubbed GitHub
       responses, verify one public finding per window, sanitizer rejection, a failed read-back, recovery
       after a successful external write, and refusal to switch candidates after an uncertain result.
-- [ ] 3.6 Implement private follow-up verification against comparable observations and recorded acceptance
+- [x] 3.6 Implement private follow-up verification against comparable observations and recorded acceptance
       criteria. Verify measured improvement, a missed target, pending verification after an inactive
       window, and supported regression without automatic issue closure or owner approval.
-- [ ] 3.7 Keep the unfinished-create record on an indeterminate publisher result and let the existing
+- [x] 3.7 Keep the unfinished-create record on an indeterminate publisher result and let the existing
       reconciliation confirm it on retry: an accepted-but-unanswered create counts once and adds no second
       comment, while a complete labelled absence proof clears the record. Verify the lost-answer case,
       the complete-absence-check case, one counter increment, zero second comments, the note preserved
       across an indeterminate result, and unchanged fingerprint, label, cap, and read-back behavior.
-- [ ] 3.8 Add one comment only for a new unconfirmed occurrence of a canonical issue: a new occurrence on
+- [x] 3.8 Add one comment only for a new unconfirmed occurrence of a canonical issue: a new occurrence on
       an open or closed canonical issue adds exactly one comment (reopening a closed issue), while a
       repeat of the same confirmed occurrence adds zero comments. Verify the confirmed-occurrence replay
       and the reopened recurrence.

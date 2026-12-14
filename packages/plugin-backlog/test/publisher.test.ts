@@ -2085,4 +2085,99 @@ describe('issue publisher', () => {
     )
     expect(github.calls).toHaveLength(0)
   })
+
+  it('keeps the lost-answer note and reconciles one accepted create without a second comment', async () => {
+    const { root, github, config } = await setup()
+    const call = input(root, github, config, { occurrence: 'window-1' })
+    const fingerprint = fingerprintOf('exploratory', call.title)
+    // The server accepts the create but the CLI returns a non-zero exit.
+    github.loseCreate = true
+    await expect(publishDraft(call)).rejects.toThrow(/creating the issue failed/u)
+    expect(github.issues).toHaveLength(1)
+    expect(callsOf(github, 'issue', 'create')).toHaveLength(1)
+    // The pending note is retained despite the non-zero exit.
+    expect((await readPublication(root, 'exploratory'))?.pending?.[fingerprint]).toMatchObject({
+      occurrence: 'window-1',
+      label: 'exploratory testing',
+    })
+    const retry = await publishDraft(call)
+    expect(retry).toMatchObject({ action: 'created', issue: 1 })
+    expect(callsOf(github, 'issue', 'create')).toHaveLength(1)
+    expect(callsOf(github, 'issue', 'comment')).toHaveLength(0)
+    expect(github.issues[0]?.comments).toHaveLength(0)
+    const record = await readPublication(root, 'exploratory')
+    expect(record?.runs).toEqual({ 'run-1': 1 })
+    expect(record?.findings[fingerprint]).toMatchObject({
+      issue: 1,
+      occurrences: ['window-1'],
+    })
+    expect(record?.pending).toBeUndefined()
+  })
+
+  it('clears the pending note only after a complete labelled list proves the issue absent', async () => {
+    const { root, github, config } = await setup()
+    const call = input(root, github, config, { occurrence: 'window-1' })
+    const fingerprint = fingerprintOf('exploratory', call.title)
+    github.loseCreate = true
+    await expect(publishDraft(call)).rejects.toThrow(/creating the issue failed/u)
+    expect((await readPublication(root, 'exploratory'))?.pending?.[fingerprint]).toBeDefined()
+    // Simulate that the create never reached the tracker: the complete list is
+    // empty, so the absence proof clears the stale note and allows one create.
+    github.issues = []
+    const retried = await publishDraft(call)
+    expect(retried).toMatchObject({ action: 'created' })
+    expect(callsOf(github, 'issue', 'create')).toHaveLength(2)
+    expect(callsOf(github, 'issue', 'comment')).toHaveLength(0)
+    const record = await readPublication(root, 'exploratory')
+    expect(record?.pending).toBeUndefined()
+    expect(record?.findings[fingerprint]).toMatchObject({ occurrences: ['window-1'] })
+  })
+
+  it('adds one comment for a new unconfirmed occurrence and none for its replay', async () => {
+    const { root, github, config } = await setup()
+    const first = await publishDraft(input(root, github, config, { occurrence: 'window-1' }))
+    expect(first).toMatchObject({ action: 'created', issue: 1 })
+    const issue = github.issues[0]
+    if (issue === undefined) throw new Error('missing canonical issue')
+    const originalBody = issue.body
+    const second = await publishDraft(
+      input(root, github, config, {
+        occurrence: 'window-2',
+        body: 'Fresh evidence for the new occurrence.',
+      }),
+    )
+    expect(second).toMatchObject({ action: 'commented', issue: 1 })
+    expect(issue.comments).toHaveLength(1)
+    // The existing issue description is preserved; only a comment is added.
+    expect(issue.body).toBe(originalBody)
+    const replay = await publishDraft(
+      input(root, github, config, {
+        occurrence: 'window-2',
+        body: 'Fresh evidence for the new occurrence.',
+      }),
+    )
+    expect(replay).toMatchObject({ action: 'unchanged', issue: 1 })
+    expect(issue.comments).toHaveLength(1)
+    // A closed recurrence reopens with exactly one new occurrence comment.
+    issue.state = 'CLOSED'
+    const closed = await publishDraft(
+      input(root, github, config, {
+        occurrence: 'window-3',
+        body: 'Recurrence after closure.',
+      }),
+    )
+    expect(closed).toMatchObject({ action: 'reopened', issue: 1 })
+    expect(issue.state).toBe('OPEN')
+    expect(issue.comments).toHaveLength(2)
+    expect(
+      await publishDraft(
+        input(root, github, config, {
+          occurrence: 'window-3',
+          body: 'Recurrence after closure.',
+        }),
+      ),
+    ).toMatchObject({ action: 'unchanged', issue: 1 })
+    expect(issue.comments).toHaveLength(2)
+    expect(callsOf(github, 'issue', 'create')).toHaveLength(1)
+  })
 })

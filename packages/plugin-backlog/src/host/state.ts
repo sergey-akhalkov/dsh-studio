@@ -181,7 +181,7 @@ async function removeStaleGuard(
  * removes only the guard instance this operation created. A long operation
  * passes a longer stale bound so its live guard is never recovered as dead.
  */
-async function withStateLock<T>(
+export async function withStateLock<T>(
   file: string,
   action: () => Promise<T>,
   options: { readonly staleMs?: number } = {},
