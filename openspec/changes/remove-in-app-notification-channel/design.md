@@ -7,6 +7,25 @@ It does not establish which runtime input misidentified the view.
 
 Source paths below are relative to `packages/plugin-notifications/` unless stated otherwise.
 
+## Observed inputs
+
+Verified base build: `7.0.0-rc2` at `061d89104a8a04cf010cddd10399364c5d6b3099` on Windows
+Desktop and Web with DSH `0.2.2-rc.2`. For an event in chat A, the runtime inputs at startup and at
+delivery were:
+
+| Displayed view | `document.hasFocus()` | `visibilityState` | `retainedBy.mainView` for A | `activePanelId` | `sessions` / `uiSession` / `layout` |
+| --- | --- | --- | --- | --- | --- |
+| Chat A open | `true` | `visible` | `1` | `null` | available at startup and delivery |
+| Chat B open | `true` | `visible` | absent (`0`; B has `1`) | `null` | available at startup and delivery |
+| Settings covers A | `true` | `visible` | `1` (still retained) | non-null (`settings` panel) | available at startup and delivery |
+| Hidden window reporting focus | `true` | `hidden` | `1` | `null` | available at startup and delivery |
+
+`src/client/index.tsx` declares `sessions`, `layout`, and `uiSession.sessionStatus` as required
+injections, so `createRuntime` captures all three before `start()` and before Settings opens. The
+runtime reads fresh snapshots through those faces on every run and subscribes to `sessions.list`,
+`layout.panelInfo`, and `uiSession.sessionStatus` during startup. A missing panel source is read as
+the conversation only as a defensive partial-host fallback; the observed hosts always expose it.
+
 ## Goals / Non-Goals
 
 - Deliver a native Windows toast for an eligible event outside the affected conversation,
@@ -62,13 +81,61 @@ Waiting sound remains independent of OS success. The title counter follows sessi
 Choosing finished sound from permission alone would lose the sound on a failed short-turn
 post. A separate Electron sender would duplicate delivery and activation logic across surfaces.
 
+### Keep notification tags opaque and handle asynchronous post failure
+
+The runtime maps each logical signal key (waiting session plus interaction key, single finished
+session, or summary) to a runtime-local opaque tag allocated from a monotonic counter. The operating
+system receives only that local token: `sessionId` and the interaction key never appear in
+`NotificationOptions`, including `tag`. The map preserves waiting replacement (closing the old tag),
+dismissal when the interaction is answered or gone, duplicate suppression, and reuse of a session's
+tag so a new finish closes its previous single-session toast.
+
+Constructing a `Notification` proves only that the constructor accepted the call, not that the OS
+displayed it. The adapter attaches `onerror`, clears its active entry, detaches handlers on click,
+replacement, or dismissal, and reports the failure through an optional callback. For a finished
+delivery the runtime keeps one guard per event: a long turn that already claimed and played its
+sound, a synchronous `false`, locked or disabled audio, and a rate-limited window never gain a
+second sound from a repeated or late error. Otherwise the error handler claims the shared
+five-second limit once and plays the enabled, unlocked fallback sound; the title trace stays
+untouched.
+
+## Risk posture
+
+- **Deployment and trust boundary.** The plugin runs in the Desktop renderer and the Web GUI. The
+  Harness process, profile, page, and the machine's OS notification centre are trusted; the plugin
+  makes no network call, exposes no Host service, and stores no session text. A closed page is
+  silent and an OS that suppresses toasts is outside the plugin; sound and the title trace remain
+  local cues.
+- **Data loss.** The only persisted data is three boolean preferences under
+  `dsh-setup-notifications`; no session data is stored, so rollback (disabling the row) loses
+  nothing and leaves the key inert. Losing a signal is data loss when a pending interaction or
+  unseen finish leaves no title trace. Dismissing a waiting toast, expiring a finished toast, or a
+  host title rewrite must not clear the trace or pending state.
+- **Leak and exposure.** The OS title is the session title the window already shows; the body is
+  the bundle's fixed event text, and a summary carries only an integer count. The tag is opaque
+  metadata carrying no session id or interaction key; session identity travels only in the local
+  activation handler. Any added message text, tool output, path, credential, or other session text
+  in the visible payload is a P0 privacy defect; a session id or interaction key in tag/options is
+  a P1 privacy defect to fix before archive.
+- **Delivery failure.** A failed post disables only OS delivery for that event and never creates an
+  in-app card. An asynchronous `onerror` is part of the posting result: the adapter reports it once
+  and the runtime may play the single short-turn fallback sound within the shared rate limit.
+- **Mis-delivery.** Signalling a child session, keeping a toast after its interaction is answered,
+  or signalling the conversation the owner is viewing is P1. Duplicate delivery across open clients
+  is P1 by declared limitation; keep one client open.
+- **Accepted P1 budget.** One sound suppressed inside a burst; a summary opens no session; a goal
+  resumed after the watchdog; a seeded fork treated as root; duplicate signals with two clients
+  open; a Desktop window staying in the tray after activation; an owner-dismissed waiting toast
+  leaving the title trace and pending state; OS Focus Assist suppressing a toast.
+
 ## Risks / Trade-offs
 
 - Unit tests can confirm a post was requested. Desktop acceptance must also observe a native
   Windows toast for chat A while B or Settings is focused, and silence while A is displayed.
   Exercise the reported question case and a finished turn without reloading the owner's profile.
 - If the OS cannot post and audio is locked or disabled, the page title is the only cue.
-  Cover this case alongside a rejected post with unlocked audio.
+  Cover this case alongside a rejected post with unlocked audio, both for a synchronous `false`
+  and for an asynchronous `onerror` after a successful constructor.
 
 ## Migration Plan
 
