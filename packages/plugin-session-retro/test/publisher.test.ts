@@ -1796,6 +1796,221 @@ describe('session-retro publication', () => {
     expect(fake.issues[0]?.body).toContain('<!-- dsh-studio:retro-key=fresh-plan-1 -->')
     expect(fake.issues[0]?.body).not.toContain('stale-plan-1')
   })
+
+  it('reconciles a resumed plan with the repeat and positions a re-collection adds', async () => {
+    const root = await tempRepo()
+    const fake = new FakeGitHub()
+    const window = firstWindow()
+    const cutoff = Date.parse(window.to)
+    const repeatKey = 'repeat-idea-0001'
+    const earlierWindow = `start..${new Date(cutoff - 30 * DAY).toISOString()}`
+    fake.seed({
+      number: 11,
+      labels: ['retro'],
+      body: `<!-- dsh-studio:retro-key=${repeatKey} -->\n<!-- dsh-studio:retro-window=${earlierWindow} -->\n`,
+    })
+    // Session B is unreadable for the first collection and readable afterwards.
+    let unreadable = new Set(['b'])
+    const sessions = completedSessionsQuery(root, [
+      {
+        id: 'a',
+        events: [
+          ownerText('First session observation.', cutoff - 2 * HOUR),
+          turnEndEvent(cutoff - HOUR),
+        ],
+      },
+      {
+        id: 'b',
+        events: [
+          ownerText('Second session observation.', cutoff - 2 * HOUR),
+          turnEndEvent(cutoff - HOUR),
+        ],
+      },
+    ])
+    const query: SessionQuery = {
+      listSessions: (signal) => sessions.listSessions(signal),
+      listEvents: (id) => sessions.listEvents(id),
+      readSession: (id) =>
+        unreadable.has(String(id))
+          ? Promise.reject(new Error('snapshot unreadable'))
+          : sessions.readSession(id),
+    }
+    const tool = buildEvidenceTool(() => query)
+    const exec = { agent: { session: { header: { cwd: root } } } } as never
+    const positions = join(root, '.dsh', 'session-retro', positionsFileName(window))
+    const storedPositions = (): Record<string, number> =>
+      (JSON.parse(readFileSync(positions, 'utf8')) as { processed: Record<string, number> })
+        .processed
+
+    const first = await tool.execute({ until: window.to }, exec)
+    expect((JSON.parse(first.digest) as { complete: boolean }).complete).toBe(false)
+    expect(storedPositions()).toEqual({ a: 2 })
+
+    // The first publication fails at the create and freezes the window.
+    fake.failCreates = true
+    const candidate = safeCandidate('recovery-plan-1', 1)
+    const firstPlan = await writePlan(root, planFor(window, [candidate]))
+    const savedPlanText = readFileSync(firstPlan, 'utf8')
+    const failed = runPublish(fake, root, firstPlan)
+    expect(failed.error?.message).toContain('create refused')
+    expect(readFileSync(defaultPlanFile(root), 'utf8')).toBe(savedPlanText)
+    expect(loadProgress(progressFile(root)).pending).toEqual(window)
+
+    // The re-collection now reads both sessions and confirms the repeat.
+    unreadable = new Set()
+    const second = await tool.execute({ until: window.to }, exec)
+    expect((JSON.parse(second.digest) as { complete: boolean }).complete).toBe(true)
+    expect(storedPositions()).toEqual({ a: 2, b: 2 })
+    const recovery = join(root, 'recovery-plan.json')
+    await writeFile(
+      recovery,
+      `${JSON.stringify(
+        planFor(window, [
+          candidate,
+          {
+            key: repeatKey,
+            rank: 2,
+            match: 11,
+            comment: 'The same review finding recurred in a second window.',
+          },
+        ]),
+      )}\n`,
+      'utf8',
+    )
+
+    fake.failCreates = false
+    const { result, error } = runPublish(fake, root, recovery)
+    expect(error).toBeUndefined()
+    // The recovered create still lands, and the re-collection's repeat is published too.
+    expect(result?.created).toHaveLength(1)
+    expect(fake.issues).toHaveLength(2)
+    expect(fake.issue(11)?.comments).toHaveLength(1)
+    expect(fake.issue(11)?.labels).toEqual(['retro', 'retro:repeat'])
+    const committed = loadProgress(progressFile(root))
+    expect(committed.pending).toBeUndefined()
+    expect(committed.processed).toEqual({ a: 2, b: 2 })
+    expect(existsSync(defaultPlanFile(root))).toBe(false)
+    expect(existsSync(positions)).toBe(false)
+  })
+
+  it('reconciles a saved create with the match a re-collection found', async () => {
+    const root = await tempRepo()
+    const fake = new FakeGitHub()
+    const window = firstWindow()
+    const candidate = safeCandidate('duplicate-risk-1', 1)
+    fake.failCreates = true
+    const saved = await writePlan(root, planFor(window, [candidate]))
+    const failed = runPublish(fake, root, saved)
+    expect(failed.error?.message).toContain('create refused')
+    expect(loadProgress(progressFile(root)).pending).toEqual(window)
+
+    // The identical idea appeared meanwhile, without the hidden key.
+    fake.seed({
+      number: 1,
+      title: candidate.title ?? '',
+      body: candidate.body ?? '',
+      labels: ['retro'],
+    })
+    fake.failCreates = false
+    const recovery = join(root, 'recovery-plan.json')
+    await writeFile(
+      recovery,
+      `${JSON.stringify(
+        planFor(window, [
+          {
+            key: 'duplicate-risk-1',
+            rank: 1,
+            match: 1,
+            comment: 'The same idea was observed again while the publication was pending.',
+          },
+        ]),
+      )}\n`,
+      'utf8',
+    )
+    const { result, error } = runPublish(fake, root, recovery)
+    expect(error).toBeUndefined()
+    // No duplicate create: the saved candidate is reconciled with the match.
+    expect(fake.creates()).toHaveLength(1)
+    expect(fake.issues).toHaveLength(1)
+    expect(fake.issue(1)?.comments).toHaveLength(1)
+    expect(result?.commented).toEqual([1])
+    expect(loadProgress(progressFile(root)).pending).toBeUndefined()
+    expect(existsSync(defaultPlanFile(root))).toBe(false)
+  })
+
+  it('comments on the keyed issue a saved create collides with', async () => {
+    const root = await tempRepo()
+    const fake = new FakeGitHub()
+    const window = firstWindow()
+    const cutoff = Date.parse(window.to)
+    const earlierWindow = `start..${new Date(cutoff - 30 * DAY).toISOString()}`
+    const candidate = safeCandidate('keyed-risk-0001', 1)
+    fake.failCreates = true
+    const saved = await writePlan(root, planFor(window, [candidate]))
+    const failed = runPublish(fake, root, saved)
+    expect(failed.error?.message).toContain('create refused')
+
+    // An earlier window already created the same keyed issue; this window's
+    // marker is absent, so the saved create is a recurrence.
+    fake.seed({
+      number: 1,
+      title: candidate.title ?? '',
+      body: `${candidate.body ?? ''}\n\n<!-- dsh-studio:retro-key=keyed-risk-0001 -->\n<!-- dsh-studio:retro-window=${earlierWindow} -->\n`,
+      labels: ['retro'],
+    })
+    fake.failCreates = false
+    const recovery = join(root, 'recovery-plan.json')
+    await writeFile(
+      recovery,
+      `${JSON.stringify(
+        planFor(window, [
+          {
+            key: 'keyed-risk-0001',
+            rank: 1,
+            match: 1,
+            comment: 'The same keyed idea was observed again while the publication was pending.',
+          },
+        ]),
+      )}\n`,
+      'utf8',
+    )
+    const { result, error } = runPublish(fake, root, recovery)
+    expect(error).toBeUndefined()
+    expect(fake.creates()).toHaveLength(1)
+    expect(fake.issues).toHaveLength(1)
+    expect(fake.issue(1)?.comments).toHaveLength(1)
+    expect(fake.issue(1)?.labels).toEqual(['retro', 'retro:repeat'])
+    expect(result?.commented).toEqual([1])
+  })
+
+  it('stops a resume whose saved candidate conflicts with the re-collection', async () => {
+    const root = await tempRepo()
+    const fake = new FakeGitHub()
+    const window = firstWindow()
+    const candidate = safeCandidate('conflict-idea-1', 1)
+    fake.failCreates = true
+    const saved = await writePlan(root, planFor(window, [candidate]))
+    const savedText = readFileSync(saved, 'utf8')
+    const failed = runPublish(fake, root, saved)
+    expect(failed.error?.message).toContain('create refused')
+
+    fake.failCreates = false
+    const conflicting = join(root, 'conflicting-plan.json')
+    await writeFile(
+      conflicting,
+      `${JSON.stringify(
+        planFor(window, [{ ...candidate, title: 'A reworded proposal for the same key' }]),
+      )}\n`,
+      'utf8',
+    )
+    const { error } = runPublish(fake, root, conflicting)
+    expect(error?.message).toContain('disagree')
+    expect(error?.message).toContain('candidate #1')
+    // Nothing is published, and both copies stay for the reconciliation.
+    expect(fake.creates()).toHaveLength(1)
+    expect(readFileSync(saved, 'utf8')).toBe(savedText)
+    expect(loadProgress(progressFile(root)).pending).toEqual(window)
+  })
 })
 
 describe('session-retro quiet-window safety', () => {
