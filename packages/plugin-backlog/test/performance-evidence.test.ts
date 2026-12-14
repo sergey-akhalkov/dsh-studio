@@ -21,6 +21,15 @@ import {
   windowBounds,
 } from '../src/host/performance-evidence.ts'
 import { backlogTaskMarker, registryIdOf } from '../src/host/schedule.ts'
+import {
+  MINUTE as FIXTURE_MINUTE,
+  T as FIXTURE_T,
+  frozenIntent,
+  performanceCandidate,
+  performanceGap,
+  performanceObservation,
+  windowRecord,
+} from './fixtures/performance/index.ts'
 
 const MINUTE = 60_000
 const HOUR = 60 * MINUTE
@@ -179,12 +188,65 @@ describe('window instant derivation', () => {
     })
     expect(ambiguous.status).toBe('ambiguous')
     expect(ambiguous.remedy).toContain('backlog_admin')
+    expect(ambiguous.remedy).toContain('recover')
     const next = resolveWindowInstant({
       runStart: T + MINUTE,
       recurrence: RECURRENCE,
       records: [{ instant: T - DAY, state: 'quiet' }],
     })
     expect(next).toMatchObject({ status: 'next', instant: T })
+  })
+
+  it('advances the recurrence cursor across discarded recovery marks', () => {
+    const recovered = resolveWindowInstant({
+      runStart: T + MINUTE,
+      recurrence: RECURRENCE,
+      records: [
+        { instant: T - 3 * DAY, state: 'published', outcome: 'published' },
+        { instant: T - 2 * DAY, state: 'discarded' },
+        { instant: T - DAY, state: 'discarded' },
+      ],
+    })
+    expect(recovered).toMatchObject({ status: 'next', instant: T })
+    // A discard mark is never resumed as an unfinished window.
+    const onlyDiscarded = resolveWindowInstant({
+      runStart: T + MINUTE,
+      recurrence: RECURRENCE,
+      records: [
+        { instant: T - 2 * DAY, state: 'published', outcome: 'published' },
+        { instant: T - DAY, state: 'discarded' },
+      ],
+    })
+    expect(onlyDiscarded).toMatchObject({ status: 'next', instant: T })
+  })
+})
+
+describe('frozen shared contracts', () => {
+  it('re-exports the contract vocabulary from the evidence boundary', async () => {
+    const evidence = await import('../src/host/performance-contract.ts')
+    const reexport = await import('../src/host/performance-evidence.ts')
+    expect(reexport.PERFORMANCE_JOB).toBe(evidence.PERFORMANCE_JOB)
+    expect(reexport.PERFORMANCE_LABEL).toBe('performance-optimization')
+    expect(reexport.WINDOW_LABELS).toBe(evidence.WINDOW_LABELS)
+    expect(reexport.WINDOW_ACTIONS).toEqual(['claim', 'freeze', 'complete', 'recover', 'read'])
+    expect(reexport.SOURCE_NAMES).toEqual([
+      'sessions',
+      'workflows',
+      'reviews',
+      'builds',
+      'tests',
+      'ci',
+      'interactions',
+    ])
+    expect(FIXTURE_MINUTE).toBe(MINUTE)
+    expect(FIXTURE_T).toBe(T)
+    expect(frozenIntent().window.label).toBe('current')
+    expect(
+      windowRecord({ instant: T, state: 'pending', selection: frozenIntent() }).selection?.intent,
+    ).toBe('create')
+    expect(performanceObservation().id).toBe('candidate-1')
+    expect(performanceCandidate({ id: 'c1' }).id).toBe('c1')
+    expect(performanceGap().id).toBe('gap-1')
   })
 })
 

@@ -159,14 +159,22 @@ Use the scheduled occurrence instant `T` in UTC.
 
 1. A recorded window that is claimed, pending, or otherwise unfinished resumes that same instant.
 2. Otherwise the instant is the most recent recurrence not later than the run start and later than the
-   last completed window instant; more than one such instant means a missed period and stops the run
-   with a remedy.
+   last completed or discarded window instant; more than one such instant means a missed period and
+   stops the run with one remedy naming the `recover` action.
 3. With an empty journal the instant is the most recent recurrence not later than the run start, and the
    first run measures only that window without inventing earlier periods.
 4. A replay of a completed window publishes nothing and reports the stored outcome.
 
 A 03:00 occurrence delivered at 03:17 and retried at 09:00 both resolve to 03:00, because the interrupted
 claim is resumed by rule 1 before rule 2 is applied.
+
+The Host's `performance_window` tool exposes an explicit `recover` action for the missed-period stop.
+Only a caller bound to the enabled performance job may call it; it refuses while a claimed or pending
+window exists and refuses an ambiguous journal. It atomically writes `discarded` cursor marks for every
+missed recurrence instant strictly between the last completed or already discarded boundary and the
+latest recurrence that has occurred, without touching `published`, `quiet`, or `pending` records. A
+`discarded` mark only advances the recurrence cursor: it is not a window outcome and publishes nothing.
+The next run then resolves the latest instant as `next` and publishes it normally.
 
 Use explicit window boundaries with the existing trajectory reader. The dashboard's local-hour and
 local-day buckets remain unchanged.
@@ -315,7 +323,7 @@ acceptance criteria against existing issues, active changes, and related pull re
 
 | Existing work | Publication behavior |
 | --- | --- |
-| Fully covered with an eligible canonical issue | Add fresh evidence to that issue. |
+| Fully covered with an eligible canonical issue | Add fresh evidence to that issue for a new unconfirmed occurrence. |
 | Fully covered without an eligible canonical issue | Retain the association privately and suppress a duplicate. |
 | Partly covered | Evaluate only the independently proven uncovered remainder. |
 | Equivalent issue owned by another author | Preserve the issue and suppress automatic duplication. |
@@ -409,17 +417,22 @@ Use the existing backlog lease and git-ignored journal. Store one window record 
 `.dsh/backlog/performance/`, keyed by the UTC scheduled instant in a filesystem-safe form such as
 `20261214T030000Z.json`.
 
-Create the window ownership record before publication work. Atomically freeze the selected candidate
-before the first public write. Record the window bounds, selection mode, type, stable id, canonical
-title, fingerprint, occurrence, logical run identity, selected publication intent, and outcome.
+The window states are `claimed -> pending (frozen) -> published` and `claimed -> quiet`. Create the
+window ownership record with `claim` before publication work. `pending` is created only by the new atomic
+`freeze` action, never by `complete(pending)`. `freeze` accepts the complete publication intent: window
+bounds `from`/`to`/`label`, selection mode, finding type, stable candidate id, canonical title,
+fingerprint, stable occurrence, logical run identity, the publication intent (`create`, `comment`, or
+`reopen`), and the digest of the body and metadata. It is idempotent for the same digest and refuses a
+different intent. `quiet` is allowed only as `claimed -> quiet`. `complete(published)` is allowed only
+for the claim holder from `pending` after the publisher confirmed the write; `pending` stays after an
+indeterminate response and is replayed with the same frozen intent.
 
-The publication path accepts only the frozen selection. Reuse the shared `backlog_publish` tool with
-job `performance-tuning`, the canonical title, sanitized body, draft label, stable occurrence, and
-logical run identity.
-
-The shared publisher cap counts new issues per run. The performance window decision also covers
-comments and reopens. A confirmed or quiet window is terminal. A rejected draft stays associated with
-its selected candidate. An uncertain GitHub result remains pending until read-back reconciliation.
+The publication path accepts only the frozen selection. A sanitizer or draft rejection keeps the
+associated selection and forbids substitution: no alternative finding is selected for that window. For
+`performance-tuning`, `backlog_publish` checks that a matching frozen intent exists before it obtains a
+token or makes any GitHub call. The shared publisher receives no ranking logic; the shared cap counts
+new issues per run while the performance window decision also covers comments and reopens. A confirmed
+or quiet window is terminal.
 
 Retry the same intent after interruption. Never select a replacement finding for a window with an
 existing publication intent. Keep the shared publisher, scheduler, and monitor independent of
@@ -430,10 +443,14 @@ publication diagnostics stay in the private run report.
 
 ### D15. The window decision is a Host record, not a publication
 
-Add the `performance_window` Host tool with `claim`, `complete`, and `read`. The job claims the derived
-window before ranking and completes it once with `quiet`, `published`, or `pending` plus the private
-report reference. Completion is atomic and only the claim holder may complete it; `quiet` and
-`published` are terminal.
+Add the `performance_window` Host tool with `claim`, `freeze`, `complete`, `recover`, and `read`. The
+job claims the derived window before ranking, freezes its full publication intent with `freeze` before
+the first public write, and completes it once as `quiet` or `published` plus the private report
+reference. Completion and freeze are atomic, only the claim holder may freeze or complete its attempt,
+`claimed -> quiet` is the only quiet transition, and `complete(published)` requires the frozen
+`pending` state and a confirmed publisher result. `recover` is the bound-caller-only action that records
+`discarded` cursor marks for missed recurrences; `read` never writes. `published` and `quiet` are
+terminal, while `pending` stays replayable with its frozen intent.
 
 `backlog_publish` requires a non-empty title and body and therefore cannot record a quiet window. Without
 this tool a replay would select a candidate for a window that already ended without publication, which
@@ -441,19 +458,16 @@ the one-finding contract forbids.
 
 ### D16. Publication record durability belongs to this change
 
-The shared publisher writes an unfinished-create note before the external write, but a non-zero `gh`
-exit drops that note on the assumption that no issue can exist. The assumption fails when the server
-accepted the request and the answer was lost: the retry finds the issue by marker and author, sees no
-recorded occurrence, and adds a second comment.
+The shared publisher's current behavior is the baseline: it writes an unfinished-create note before the
+external write and already keeps that note on a non-zero `gh` exit (the prior claim that the note was
+dropped is stale). The minimal resolution does not add a transport flag to `CommandResult` or
+`command.ts`: the note stays on every indeterminate result and is cleared only by a complete proof of
+absence (`withoutAbsentMarker`, a complete labelled list that proves the issue absent) or by
+confirmation of the create. Premature "proven not sent" clearing is not required.
 
-The fix keeps the note on an indeterminate result and lets the existing reconciliation decide: a later
-complete labelled list with `confirmCreate` establishes whether the create landed, and
-`withoutAbsentPending` clears a note whose issue is absent. Only a failure that proves the request never
-reached GitHub may clear it.
-
-The change owns `publisher.ts` and its tests because its own one-finding contract depends on that path.
-The fix MUST NOT change the fingerprint, label, cap, or read-back contracts, and it is covered by the
-existing publisher suite plus the lost-answer case.
+This change owns tests and documentation for that path because its own one-finding contract depends on
+it, and closes the lost-answer and new-occurrence behavior with the existing publisher suite. The fix
+MUST NOT change the fingerprint, label, cap, or read-back contracts.
 
 ## Public issue contract
 
@@ -471,7 +485,9 @@ Use the following section order for both finding types.
 8. Related issues and active changes.
 
 A recurrence comment preserves this order and includes previous and current observations, their delta,
-and the change in affected tasks. Unsupported values remain explicitly unknown.
+and the change in affected tasks. Only a new unconfirmed occurrence adds an occurrence comment; a
+confirmed occurrence and a lost-answer create reconciliation add no comment. Unsupported values remain
+explicitly unknown.
 
 Every public write passes the existing publisher sanitizer. Public evidence uses repository-relative
 tracked paths and reproducible conditions. Keep secrets, local machine paths, session ids, quotations,
@@ -488,9 +504,9 @@ raw logs, and private operational references out of public content.
   specific blocked decision.
 - A repeated delivery can reach GitHub after an interrupted write. Freeze one intent and reconcile it
   before retrying.
-- The publisher fix touches code shared by every backlog job. Reconcile the record on retry without
-  changing the fingerprint, label, cap, or read-back contracts, and keep the new case in the publisher
-  suite.
+- The publication contract is shared by every backlog job. Keep the existing pending note, reconcile it
+  on retry without changing the fingerprint, label, cap, or read-back contracts, and cover the
+  lost-answer and new-occurrence cases in the publisher suite.
 - Concurrent backlog changes modify the registry requirement. Reconcile their accepted requirements
   before synchronization and preserve unrelated scenarios.
 
@@ -520,7 +536,9 @@ Correctness criteria: an unavailable measurement stays `unknown`, an unsupported
 claimed saving, and an ungrounded candidate is excluded with a stated reason. The plan therefore cannot
 silently invent a benefit, and the owner approval boundary is unchanged.
 
-Review posture: this revision resolves the six P1 findings of the first whole-spec review. None of them
+Review posture: this revision resolves the P1 findings of the prior whole-spec review and issue #57:
+explicit missed-window recovery, an atomic frozen publication intent, one comment only for a new
+unconfirmed occurrence, and the publisher durability baseline without a transport flag. None of them
 changed the value model, the publication boundary, or the owner gate, so they are hardening rather than
 a P0. A P0 would require a reproduction of a rubric class: an automation write without the owner review,
 an approval label set by the automation, mutation of a profile or checkout, or an unbounded content

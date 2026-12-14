@@ -84,9 +84,10 @@ historical occurrence counts into it.
 ### Requirement: Occurrence derivation
 
 The Host SHALL resolve the window instant in one order: resume an unfinished recorded window; otherwise
-the most recent recurrence not later than the run start and later than the last completed window;
-otherwise, with an empty journal, the most recent recurrence not later than the run start; and a replay
-of a completed window MUST publish nothing.
+the most recent recurrence not later than the run start and later than the last completed or discarded
+window; otherwise, with an empty journal, the most recent recurrence not later than the run start; and a
+replay of a completed window MUST publish nothing. A `discarded` cursor mark advances only the recurrence
+cursor, is not a window outcome, and publishes nothing.
 
 #### Scenario: A late delivery and its retry agree
 
@@ -106,7 +107,37 @@ of a completed window MUST publish nothing.
 #### Scenario: The occurrence is ambiguous
 
 - **WHEN** an interrupted period leaves two unmatched recurrence instants and no unfinished window
-- **THEN** the run stops with one remedy and does not silently shift the window
+- **THEN** the run stops with one remedy naming the `recover` action and does not silently shift the window
+
+### Requirement: Missed-window recovery
+
+The Host SHALL provide an explicit `recover` action on `performance_window` for a bound caller with the
+enabled performance job. It MUST refuse while a claimed or pending window exists or when the journal is
+ambiguous, and MUST atomically write `discarded` cursor marks for every missed recurrence instant strictly
+between the last completed or already discarded boundary and the latest occurred recurrence without
+touching `published`, `quiet`, or `pending` records.
+
+#### Scenario: Missed periods are recovered before the next daily run
+
+- **WHEN** two recurrence periods were missed after the last completed window, `recover` runs, and the
+  next daily run starts
+- **THEN** the two missed instants carry `discarded` marks, the next run resolves the latest instant as
+  `next`, and it publishes normally
+
+#### Scenario: Recovery refuses an active or ambiguous window
+
+- **WHEN** a claimed or pending window exists or the journal is ambiguous
+- **THEN** `recover` returns a refusal with one remedy and writes nothing
+
+#### Scenario: Recovery preserves existing outcomes and publishes nothing
+
+- **WHEN** `recover` marks missed instants while `published`, `quiet`, or `pending` records exist
+- **THEN** existing records remain unchanged and no GitHub write occurs for a `discarded` mark
+
+#### Scenario: An unbound caller requests recovery
+
+- **WHEN** a caller not bound to the enabled performance job requests `recover`
+- **THEN** the tool refuses and writes nothing
 
 ### Requirement: Project-scoped evidence collection
 
@@ -517,7 +548,8 @@ and private records by component, interval, mechanism, and acceptance criteria.
 
 #### Scenario: A closed problem returns
 
-- **WHEN** fresh evidence establishes recurrence of a previously closed canonical finding
+- **WHEN** fresh evidence establishes a new unconfirmed occurrence of a previously closed canonical
+  finding
 - **THEN** the publisher reopens that issue with one confirmed occurrence comment
 
 #### Scenario: A measurement enables an optimization
@@ -543,7 +575,10 @@ publish an independently verified uncovered remainder.
 ### Requirement: Durable one-finding window decision
 
 The Host SHALL enforce the one-finding limit independently of the shared publisher's new-issue cap, using
-the job lease and an atomic window record in the git-ignored `.dsh/backlog/performance/` state.
+the job lease and an atomic window record in the git-ignored `.dsh/backlog/performance/` state. The
+window states SHALL be `claimed -> pending (frozen) -> published` and `claimed -> quiet`; `pending` is
+created only by `freeze`, and `complete(published)` is allowed only from `pending` after a confirmed
+publisher result.
 
 #### Scenario: A comment consumes the window
 
@@ -556,26 +591,45 @@ the job lease and an atomic window record in the git-ignored `.dsh/backlog/perfo
 - **WHEN** two sessions attempt to select different findings for the same scheduled window
 - **THEN** only one window decision is acquired and the other session cannot publish a competing finding
 
+#### Scenario: A quiet completion does not freeze a publication
+
+- **WHEN** the claim holder completes a window as `quiet`
+- **THEN** the window is terminal and no frozen publication intent exists for it
+
 ### Requirement: Frozen publication intent
 
-Before the first public write the Host SHALL freeze the window, mode, finding type, stable id, canonical
-title, fingerprint, occurrence, logical run identity, and intent, and MUST NOT substitute another
-candidate afterwards.
+The Host SHALL atomically freeze the window bounds, mode, finding type, stable id,
+canonical title, fingerprint, occurrence, logical run id, publication intent, and body/metadata digests
+through `freeze` before the first public write, and MUST NOT substitute another candidate afterwards.
+Freezing is idempotent for the same digest and refuses a different one. For `performance-tuning`,
+`backlog_publish` MUST verify a matching frozen intent before any token or GitHub call.
+
+#### Scenario: Freeze is idempotent and refuses a different intent
+
+- **WHEN** the claim holder freezes the same intent digest twice
+- **THEN** the second freeze returns the same frozen record, and a freeze with a different digest is refused
 
 #### Scenario: Publication is interrupted
 
 - **WHEN** GitHub may have accepted the selected issue or comment before the Host recorded confirmation
-- **THEN** recovery reconciles that same intent and never selects a replacement finding
+- **THEN** the window remains `pending`, recovery reconciles that same intent, and no replacement finding
+  is selected
 
 #### Scenario: A draft is rejected
 
 - **WHEN** the publisher rejects a selected finding for private content
-- **THEN** the run retains the rejection privately and attempts no alternate issue or comment
+- **THEN** the run retains the rejection privately, keeps the associated selection frozen, and attempts no
+  alternate issue or comment
+
+#### Scenario: Publication bypasses the frozen intent
+
+- **WHEN** a performance job calls `backlog_publish` without a matching frozen intent
+- **THEN** the call is refused before any token or GitHub request and nothing is published
 
 ### Requirement: Terminal window states
 
-A confirmed and a quiet outcome SHALL be terminal for their window, and a replay SHALL reuse the frozen
-selection.
+A confirmed `published` outcome and a `quiet` outcome SHALL be terminal for their window, a `pending`
+window SHALL remain replayable with its frozen intent, and a replay SHALL reuse the frozen selection.
 
 #### Scenario: A delivery is replayed
 
@@ -589,23 +643,32 @@ selection.
 
 ### Requirement: Quiet window completion
 
-Completing a window SHALL be a Host operation that records `quiet`, `published`, or `pending` with the
-private report reference, atomically and only for the claim holder, and MUST NOT rely on the publisher.
+Completing a window SHALL be a Host operation that records `quiet` (only from `claimed`) or `published`
+(only from `pending` after a confirmed publisher result) with the private report reference, atomically and
+only for the claim holder, and MUST NOT rely on the publisher.
 
 #### Scenario: A quiet window is replayed
 
 - **WHEN** a window completed as quiet is delivered again and a candidate now qualifies
 - **THEN** the stored quiet outcome prevents every GitHub write for that window
 
+#### Scenario: Complete only follows the allowed transition and owner
+
+- **WHEN** a non-owner attempt or a transition other than `claimed -> quiet` or `pending -> published` is
+  requested
+- **THEN** completion is refused and the stored record is unchanged
+
 ### Requirement: Public publication path
 
 Every public finding SHALL use the GitHub App through `backlog_publish` with the
-`performance-optimization` label, and the job MUST NOT call a direct GitHub issue write command.
+`performance-optimization` label, only after the Host has frozen the matching publication intent, and the
+job MUST NOT call a direct GitHub issue write command.
 
 #### Scenario: A finding is published
 
 - **WHEN** the job publishes an optimization or a measurement finding
-- **THEN** the issue is authored by the app, carries the label, and passes the publisher sanitizer
+- **THEN** the issue is authored by the app, carries the label, passes the publisher sanitizer, and was
+  published under a matching frozen intent
 
 #### Scenario: The content fails sanitization
 

@@ -5,20 +5,42 @@ import type { BacklogConfig } from './config.js'
 import {
   type Baseline,
   type Candidate,
+  type CandidateEvidence,
   type CandidateImpact,
-  type ClaimKind,
+  DAY_MS,
+  type EngineeringTask,
+  type EvidenceCoverageEntry,
+  type EvidenceMissingEntry,
+  type EvidenceQuery,
   type Factors,
   type FindingType,
-  type ImpactBasis,
   type MeasurementGap,
+  type OwnerWait,
+  PERFORMANCE_JOB,
   type Percentiles,
+  type PerformanceEvidenceFailure,
+  type PerformanceEvidenceRequest,
+  type PerformanceEvidenceResult,
+  type PerformanceObservation,
+  type PerformanceSource,
+  type PerformanceWindowRecord,
+  type Recurrence,
   type ResourceImpact,
-  register,
+  type ReviewRecord,
+  SOURCE_NAMES,
+  type SourceName,
+  type SourceRead,
+  type SourceStatus,
   type SupportedRange,
-  selectBaseline,
-  selectRankingMode,
-} from './performance-ranking.js'
+  WINDOW_LABELS,
+  type WindowBounds,
+  type WindowDerivation,
+  type WindowLabel,
+} from './performance-contract.js'
+import { register, selectBaseline, selectRankingMode } from './performance-ranking.js'
 import { backlogTaskMarker, registryIdOf } from './schedule.js'
+
+export * from './performance-contract.js'
 
 /**
  * The read-only `performance_evidence` boundary: window derivation, the
@@ -28,15 +50,7 @@ import { backlogTaskMarker, registryIdOf } from './schedule.js'
  * missing sample.
  */
 
-/** The registry id and the required draft label of the performance job. */
-export const PERFORMANCE_JOB = 'performance-tuning'
-
 const HOUR_MS = 3_600_000
-export const DAY_MS = 24 * HOUR_MS
-
-/** The four observation selectors, anchored to the scheduled occurrence. */
-export const WINDOW_LABELS = ['current', 'previous', 'recent', 'historical'] as const
-export type WindowLabel = (typeof WINDOW_LABELS)[number]
 
 const WINDOW_SPANS: Readonly<
   Record<WindowLabel, { readonly hours: number; readonly offsetHours: number }>
@@ -48,19 +62,10 @@ const WINDOW_SPANS: Readonly<
 }
 
 /** One selectable half-open window around the occurrence instant. */
-export function windowBounds(
-  instant: number,
-  label: WindowLabel,
-): { readonly from: number; readonly to: number } {
+export function windowBounds(instant: number, label: WindowLabel): WindowBounds {
   const span = WINDOW_SPANS[label]
   const to = instant - span.offsetHours * HOUR_MS
   return { from: to - span.hours * HOUR_MS, to }
-}
-
-/** A daily UTC recurrence; the performance job's rrule is the only supported form. */
-export interface Recurrence {
-  readonly first: number
-  readonly intervalMs: number
 }
 
 const DTSTART = /^DTSTART:(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/mu
@@ -91,29 +96,8 @@ export function recurrenceOf(rrule: string): Recurrence | undefined {
   return Number.isFinite(first) ? { first, intervalMs: DAY_MS } : undefined
 }
 
-/** The states of one durable window record; `published` and `quiet` are terminal. */
-export type WindowState = 'claimed' | 'pending' | 'published' | 'quiet'
-
-/** One window record read from the automation checkout's private journal. */
-export interface PerformanceWindowRecord {
-  readonly instant: number
-  readonly state: WindowState
-  readonly outcome?: 'published' | 'quiet' | 'pending'
-  readonly report?: string
-}
-
-/** How the run relates to its scheduled recurrence. */
-export type DerivationStatus = 'first' | 'resume' | 'next' | 'replay' | 'ambiguous' | 'not-due'
-
-export interface WindowDerivation {
-  readonly status: DerivationStatus
-  readonly instant: number
-  readonly record?: PerformanceWindowRecord
-  readonly remedy?: string
-}
-
 const AMBIGUOUS_REMEDY =
-  'Reconcile the performance schedule with its journal: run `backlog_admin` action "sync", then retry when one recurrence remains unresolved'
+  'Reconcile the performance schedule with its journal: run `backlog_admin` action "sync", or run performance_window action "recover" to mark the missed periods, then retry'
 const NOT_DUE_REMEDY =
   'Check the performance job recurrence rule: no recurrence has started at or before this run'
 
@@ -121,10 +105,14 @@ function isTerminal(record: PerformanceWindowRecord): boolean {
   return record.state === 'published' || record.state === 'quiet'
 }
 
+function isCursor(record: PerformanceWindowRecord): boolean {
+  return isTerminal(record) || record.state === 'discarded'
+}
+
 /**
  * Resolve `T` in the one deterministic order: resume an unfinished window,
- * then the next recurrence after the last completed one, then the first run,
- * then a replay; a missed period is refused instead of shifted.
+ * then the next recurrence after the last completed or discarded one, then the
+ * first run, then a replay; a missed period is refused instead of shifted.
  */
 export function resolveWindowInstant(input: {
   readonly runStart: number
@@ -133,7 +121,7 @@ export function resolveWindowInstant(input: {
 }): WindowDerivation {
   const records = [...input.records].sort((a, b) => a.instant - b.instant)
   for (const record of records) {
-    if (!isTerminal(record)) return { status: 'resume', instant: record.instant, record }
+    if (!isCursor(record)) return { status: 'resume', instant: record.instant, record }
   }
   const step = input.recurrence.intervalMs
   if (step <= 0)
@@ -143,111 +131,17 @@ export function resolveWindowInstant(input: {
     return { status: 'not-due', instant: input.recurrence.first, remedy: NOT_DUE_REMEDY }
   }
   const latest = input.recurrence.first + days * step
-  const completed = records.filter(isTerminal)
-  const last = completed.at(-1)
+  const cursors = records.filter(isCursor)
+  const last = cursors.at(-1)
   if (last === undefined) return { status: 'first', instant: latest }
-  if (latest <= last.instant) return { status: 'replay', instant: last.instant, record: last }
+  if (latest <= last.instant) {
+    const terminal = records.filter(isTerminal).at(-1)
+    const replayed = terminal ?? last
+    return { status: 'replay', instant: replayed.instant, record: replayed }
+  }
   const missed = Math.round((latest - last.instant) / step)
   if (missed > 1) return { status: 'ambiguous', instant: latest, remedy: AMBIGUOUS_REMEDY }
   return { status: 'next', instant: latest }
-}
-
-/** The seven read-only sources the investigation combines. */
-export const SOURCE_NAMES = [
-  'sessions',
-  'workflows',
-  'reviews',
-  'builds',
-  'tests',
-  'ci',
-  'interactions',
-] as const
-export type SourceName = (typeof SOURCE_NAMES)[number]
-
-/** One project-scoped read; exclusions can only narrow the population. */
-export interface EvidenceQuery {
-  readonly root: string
-  readonly from: number
-  readonly to: number
-  readonly exclude: readonly string[]
-}
-
-/** One measured owner wait; `ownerDecision` waits never become owner savings. */
-export interface OwnerWait {
-  readonly from: number
-  readonly to: number
-  readonly recoverableMs: number
-  readonly lowerMs?: number
-  readonly upperMs?: number
-  readonly basis: ImpactBasis
-  readonly ownerDecision?: boolean
-  readonly refs?: readonly string[]
-}
-
-/** One step of an engineering task; a candidate step carries its attainable baseline. */
-export interface TaskOperation {
-  readonly id: string
-  readonly durationMs: number
-  readonly dependsOn: readonly string[]
-  readonly candidateId?: string
-  readonly baselineMs?: number
-}
-
-/** One independently identifiable engineering result. */
-export interface EngineeringTask {
-  readonly id: string
-  readonly operations: readonly TaskOperation[]
-}
-
-/** One source-normalized measurement group for one candidate identity. */
-export interface PerformanceObservation {
-  readonly id: string
-  readonly component: string
-  readonly lossClass: string
-  readonly mechanism: string
-  readonly source: SourceName
-  readonly durations: readonly number[]
-  readonly occurrences?: number
-  readonly samples?: number
-  readonly baselineSamples?: number
-  readonly claim?: ClaimKind
-  readonly tasks?: readonly string[]
-  readonly ownerWaits?: readonly OwnerWait[]
-  readonly taskGraphs?: readonly EngineeringTask[]
-  readonly baseline?: Baseline
-  readonly resources?: readonly ResourceImpact[]
-  readonly factors?: Factors
-  readonly coverage?: number
-  readonly refs?: readonly string[]
-  readonly verification?: string
-  readonly sharedMechanisms?: readonly string[]
-  readonly ownerImpact?: {
-    readonly confirmed?: SupportedRange
-    readonly estimated?: SupportedRange
-  }
-  readonly gap?: MeasurementGap
-}
-
-export type SourceRead =
-  | { readonly ok: true; readonly observations: readonly PerformanceObservation[] }
-  | { readonly ok: false; readonly reason: string; readonly remedy?: string }
-
-/** One read-only adapter; `sessions` is always required by the collector. */
-export interface PerformanceSource {
-  readonly name: SourceName
-  readonly required: boolean
-  readonly read: (query: EvidenceQuery) => Promise<SourceRead>
-}
-
-/** One review record as the review source reads it. */
-export interface ReviewRecord {
-  readonly id: string
-  readonly component: string
-  readonly mechanism: string
-  readonly requestedAt: number
-  readonly publishedAt?: number
-  readonly completedAt?: number
-  readonly refs?: readonly string[]
 }
 
 /**
@@ -621,56 +515,6 @@ function candidateOf(merged: MergedObservation, windowDays: number): Candidate {
     ...(merged.sharedMechanisms.length === 0 ? {} : { sharedMechanisms: merged.sharedMechanisms }),
     ...(merged.gap === undefined ? {} : { gap: merged.gap }),
   }
-}
-
-/** A candidate with its register level and gate reasons. */
-export interface CandidateEvidence extends Candidate {
-  readonly level: 'signal' | 'measured' | 'verified'
-  readonly gate: readonly string[]
-}
-
-export interface SourceStatus {
-  readonly source: SourceName
-  readonly status: 'read' | 'unavailable'
-  readonly observations: number
-  readonly reason?: string
-}
-
-export interface EvidenceCoverageEntry {
-  readonly area: string
-  readonly covered: boolean
-  readonly note?: string
-}
-
-export interface EvidenceMissingEntry {
-  readonly area: string
-  readonly reason: string
-}
-
-export interface PerformanceEvidenceBundle {
-  readonly ok: true
-  readonly window: { readonly from: number; readonly to: number; readonly label: WindowLabel }
-  readonly occurrence: { readonly instant: number; readonly status: DerivationStatus }
-  readonly mode: ReturnType<typeof selectRankingMode>
-  readonly candidates: readonly CandidateEvidence[]
-  readonly sources: readonly SourceStatus[]
-  readonly coverage: readonly EvidenceCoverageEntry[]
-  readonly missing: readonly EvidenceMissingEntry[]
-  readonly omitted?: { readonly candidates: number }
-}
-
-export interface PerformanceEvidenceFailure {
-  readonly ok: false
-  readonly reason: string
-  readonly remedy: string
-}
-
-export type PerformanceEvidenceResult = PerformanceEvidenceBundle | PerformanceEvidenceFailure
-
-export interface PerformanceEvidenceRequest {
-  readonly window?: string
-  readonly root?: string
-  readonly exclude?: readonly string[]
 }
 
 /** Everything the collector needs; the tool wrapper supplies it from the Host seams. */

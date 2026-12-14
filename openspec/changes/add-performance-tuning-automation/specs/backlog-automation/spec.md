@@ -192,28 +192,34 @@ gates SHALL remain in effect for the fix phase.
 
 The Host publisher SHALL create or update issues with the configured labels, a hidden stable marker, and a
 stable fingerprint, authored by the app. Before a create it SHALL read open and closed issues with the
-label, and on a match SHALL add one comment instead of creating a duplicate. It SHALL keep a deterministic
-cap per job, MUST NOT edit issue bodies or delete issues, and SHALL reject secrets, machine paths, session
-quotes, and session identifiers in public content.
+label, and on a match for a new unconfirmed occurrence it SHALL add one comment instead of creating a
+duplicate. A confirmed occurrence and the reconciliation of a lost create MUST NOT add a comment. It SHALL
+keep a deterministic cap per job, MUST NOT edit issue bodies or delete issues, and SHALL reject secrets,
+machine paths, session quotes, and session identifiers in public content.
 
 The publisher SHALL record an unfinished create before the external write and SHALL keep that record when
 the outcome is indeterminate, so a retry reconciles the accepted create instead of duplicating a comment.
-Only a failure that proves the request was never sent SHALL clear the record, and a complete labelled
-list that proves the issue absent SHALL clear it as well.
+Only confirmation of the create or a complete labelled list that proves the issue absent SHALL clear the
+record; an indeterminate result without that proof keeps it.
 
 #### Scenario: A new finding creates one issue
 
 - **WHEN** no issue carries the finding fingerprint
 - **THEN** the publisher creates one app-authored issue with the configured label and marker
 
-#### Scenario: A repeat updates the canonical issue
+#### Scenario: A new occurrence updates the canonical issue
 
-- **WHEN** an open issue carries the same fingerprint
+- **WHEN** a new unconfirmed occurrence matches an open issue with the same fingerprint
 - **THEN** the publisher adds one comment and creates no second issue
+
+#### Scenario: A confirmed occurrence is not commented again
+
+- **WHEN** the same occurrence is delivered again for an open issue after its comment was confirmed
+- **THEN** the publisher adds no comment and creates no issue
 
 #### Scenario: A closed recurrence reopens
 
-- **WHEN** the canonical issue is closed and the finding recurs
+- **WHEN** the canonical issue is closed and a new unconfirmed occurrence of the finding recurs
 - **THEN** the publisher reopens it with one comment
 
 #### Scenario: Private content blocks publication
@@ -224,9 +230,10 @@ list that proves the issue absent SHALL clear it as well.
 #### Scenario: A lost answer is reconciled
 
 - **WHEN** GitHub accepted the create and the command reported a non-zero exit
-- **THEN** the retry confirms the existing issue, counts the create once, and adds no comment
+- **THEN** the retry confirms the existing issue, counts the create once, adds no comment, and the note is
+  cleared only by that confirmation
 
-#### Scenario: A create never reached the server
+#### Scenario: A complete absence check clears the note
 
-- **WHEN** a failure proves the create request was never sent
-- **THEN** the next attempt creates normally and no stale record blocks it
+- **WHEN** the create record is still pending and a complete labelled list proves the issue absent
+- **THEN** the note is cleared and the next attempt creates normally with no stale record blocking it

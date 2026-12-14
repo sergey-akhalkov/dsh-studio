@@ -23,11 +23,13 @@ committed contracts. The serial integration tail owns shared Host registration a
 ## 2. Performance evidence and ranking — `packages/plugin-backlog/src/host/performance-evidence.ts`, `packages/plugin-backlog/src/host/performance-ranking.ts`, `packages/plugin-backlog/test/performance-evidence.test.ts`, `packages/plugin-backlog/test/performance-ranking.test.ts`
 
 - [ ] 2.1 Implement the bounded `performance_evidence` tool contract with project validation, the
-      caller's scheduled-job marker, the derived window instant (resume, next, first run, replay),
-      the four window selectors, source coverage, exclusion inputs, missing-source diagnostics, and one
-      remedy on required-source failure. Test a late delivery, a retry resolving to the same instant, a
-      resumed claimed window, an empty journal, an ambiguous missed period, an unbound caller, a disabled
-      job, an unsupported window, a missing root, a failed required source, and an absent optional source.
+      caller's scheduled-job marker, the derived window instant (resume, next, first run, replay,
+      discarded cursor), the four window selectors, source coverage, exclusion inputs, missing-source
+      diagnostics, and one remedy on required-source failure. Test a late delivery, a retry resolving to
+      the same instant, a resumed claimed window, an empty journal, an ambiguous missed period with its
+      `recover` remedy, recovery of two missed periods followed by a successful next daily run, an
+      unbound caller, a disabled job, an unsupported window, a missing root, a failed required source, and
+      an absent optional source.
 - [ ] 2.2 Combine available session, workflow phase, review, build, test, CI, and interaction evidence
       through read-only adapters. Preserve source provenance and unknown values. Verify that publication
       time is distinguished from final review completion and that absent UI or CI evidence remains unknown.
@@ -52,12 +54,20 @@ committed contracts. The serial integration tail owns shared Host registration a
 
 ## 3. Window ownership, existing work, and publication — `packages/plugin-backlog/src/host/performance-window.ts`, `packages/plugin-backlog/src/host/performance-publication.ts`, `packages/plugin-backlog/src/host/publisher.ts`, `packages/plugin-backlog/test/performance-window.test.ts`, `packages/plugin-backlog/test/performance-publication.test.ts`, `packages/plugin-backlog/test/publisher.test.ts`
 
-- [ ] 3.1 Implement the `performance_window` Host tool (`claim`, `complete`, `read`) with durable window
-      ownership under `.dsh/backlog/performance/` using the existing lease and atomic state mechanisms.
-      Freeze the derived bounds, mode, candidate identity, title, fingerprint, occurrence, logical run,
-      intent, and outcome before the first public write, and record `quiet`, `published`, or `pending`
-      without the publisher. Test competing owners, an expired lease, a quiet completion replay, and a
-      replay in a different Harness session.
+- [ ] 3.1 Implement the `performance_window` Host tool (`claim`, `freeze`, `complete`, `recover`, `read`)
+      with durable window ownership under `.dsh/backlog/performance/` using the existing lease and atomic
+      state mechanisms. Model states `claimed -> pending (frozen) -> published` and `claimed -> quiet`:
+      `freeze` atomically records the derived bounds, mode, type, stable id, canonical title, fingerprint,
+      occurrence, logical run identity, publication intent, and body/metadata digests; it is idempotent
+      for the same digest and refuses a different one. `complete(published)` requires the owner's frozen
+      `pending` window after a confirmed publisher result; `quiet` is only `claimed -> quiet` and does
+      not need the publisher. `recover` is available only to the bound caller with an enabled job, refuses
+      while a claimed/pending window exists or on ambiguity, and atomically writes `discarded` cursor marks
+      for every missed occurrence without touching `published`, `quiet`, or `pending`. Test competing
+      owners, an expired lease/attempt, resume after expiry only through reconcile, quiet completion
+      replay, replay in a different Harness session, recover preserving published/quiet/pending while
+      moving the cursor, two missed periods recovered before a successful next daily run, freeze after
+      claim, repeated identical freeze, refusal of a different intent, and complete only by the owner.
 - [ ] 3.2 Reconcile findings with existing issues, active changes, related pull requests, and private
       records by component, interval, mechanism, and acceptance criteria. Test full coverage, a proven
       uncovered remainder, an equivalent foreign-authored issue, an uncertain association, and selection
@@ -77,9 +87,13 @@ committed contracts. The serial integration tail owns shared Host registration a
       window, and supported regression without automatic issue closure or owner approval.
 - [ ] 3.7 Keep the unfinished-create record on an indeterminate publisher result and let the existing
       reconciliation confirm it on retry: an accepted-but-unanswered create counts once and adds no second
-      comment, while a failure that proves the request was never sent clears the record. Verify the
-      lost-answer case, the never-sent case, one counter increment, one comment, and unchanged
-      fingerprint, label, cap, and read-back behavior.
+      comment, while a complete labelled absence proof clears the record. Verify the lost-answer case,
+      the complete-absence-check case, one counter increment, zero second comments, the note preserved
+      across an indeterminate result, and unchanged fingerprint, label, cap, and read-back behavior.
+- [ ] 3.8 Add one comment only for a new unconfirmed occurrence of a canonical issue: a new occurrence on
+      an open or closed canonical issue adds exactly one comment (reopening a closed issue), while a
+      repeat of the same confirmed occurrence adds zero comments. Verify the confirmed-occurrence replay
+      and the reopened recurrence.
 
 ## 4. Investigation skill and operating guide — `packages/plugin-backlog/assets/backlog-performance-tuning/`, `packages/plugin-backlog/assets/backlog/SKILL.md`, `docs/plugins.md`
 
