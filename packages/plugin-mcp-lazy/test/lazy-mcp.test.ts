@@ -267,6 +267,64 @@ describe('lazy MCP lifecycle', () => {
     expect(second.tools[0]?.description).toBe('call 2')
   })
 
+  it('starts Serena on demand and lists symbol tools after activate_project on one transport', async () => {
+    const baseTools: McpTool[] = [
+      { name: 'get_current_config', description: 'Show the active project' },
+      { name: 'activate_project', description: 'Activate a project' },
+    ]
+    const symbolTools: McpTool[] = [
+      ...baseTools,
+      { name: 'find_symbol', description: 'Find a symbol by name path' },
+      { name: 'replace_symbol_body', description: 'Replace a symbol body' },
+    ]
+    let active = false
+    const client = new FakeClient({ serena: baseTools })
+    client.listTools = async () => ({ tools: active ? symbolTools : baseTools })
+    client.handler = (params) => {
+      if (params.name === 'activate_project') {
+        active = true
+        return {
+          content: [{ type: 'text', text: 'Activated project fixture-workspace' }],
+        }
+      }
+      return { content: [{ type: 'text', text: `${params.name} completed` }] }
+    }
+    const harness = new Harness({ servers: [server('serena')] }, { clients: () => client })
+
+    expect(harness.transports).toHaveLength(0)
+    const before = await harness.callTool(TOOLS_TOOL, { server: 'serena' })
+    expect(listedTools(before.text)).toEqual(['get_current_config', 'activate_project'])
+    expect(harness.transports).toHaveLength(1)
+
+    const activation = await harness.callTool(CALL_TOOL, {
+      server: 'serena',
+      tool: 'activate_project',
+      args: { project: 'fixture-workspace' },
+    })
+    expect(activation.text).toBe('Activated project fixture-workspace')
+
+    const after = await harness.callTool(TOOLS_TOOL, { server: 'serena' })
+    expect(listedTools(after.text)).toEqual([
+      'get_current_config',
+      'activate_project',
+      'find_symbol',
+      'replace_symbol_body',
+    ])
+    const symbolResult = await harness.callTool(CALL_TOOL, {
+      server: 'serena',
+      tool: 'find_symbol',
+      args: { name_path: 'Fixture/run' },
+    })
+    expect(symbolResult.text).toBe('find_symbol completed')
+    expect(client.calls.map((call) => call.params.name)).toEqual([
+      'activate_project',
+      'find_symbol',
+    ])
+    expect(client.calls[0]?.params.arguments).toEqual({ project: 'fixture-workspace' })
+    expect(harness.transports).toHaveLength(1)
+    expect(harness.clients).toHaveLength(1)
+  })
+
   it('terminates every started process on unload and none other', async () => {
     const harness = new Harness({ servers: [server('one'), server('two'), server('never')] })
     await harness.callTool(TOOLS_TOOL, { server: 'one' })

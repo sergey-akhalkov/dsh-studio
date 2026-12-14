@@ -1,9 +1,10 @@
 # Serena code guidance
 
 `@dsh-studio/plugin-serena` ships one row: the guidance row. It contributes a short always-on trigger
-and the on-demand `serena-discipline` skill. The server itself is the setup's lazy `serena` entry, so a
-session reaches Serena through `mcp_tools`/`mcp_call` and never through static `mcp__serena__*` tools.
-A standalone install of this package provides the guidance only: configure the server with
+and the on-demand `serena-discipline` skill. The server itself is the only shipped server in the
+setup's lazy `dsh-studio-mcp-lazy` row, so a session reaches Serena through `mcp_tools`/`mcp_call`
+and never through static `mcp__serena__*` tools. A standalone install of this package provides the
+guidance only: configure the server with
 [`@dsh-studio/plugin-mcp-lazy`](lazy-mcp.md), or add a static adapter row yourself (the lazy one-home
 rule applies to whichever home you choose).
 
@@ -116,8 +117,9 @@ configured:
   disabled: true
 ```
 
-To stop the server itself, override the lazy row without `serena` — a patch replaces the whole
-`servers` list, so restate the servers you keep — or set an empty list:
+Serena is the only server the setup ships. To stop it, override the lazy row without `serena`.
+A patch replaces the whole `config` object and `servers` list, so restate only the servers you
+added yourself, or use `servers: []` when you have added none:
 
 ```yaml
 - id: dsh-studio-mcp-lazy
