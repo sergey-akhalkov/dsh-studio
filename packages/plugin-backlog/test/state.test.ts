@@ -12,6 +12,7 @@ import {
   checkoutLockFile,
   clearClaimRecord,
   consumeReviewEvidence,
+  dispatchFile,
   emptyPublication,
   ensureStateDirectory,
   type JournalInput,
@@ -131,12 +132,14 @@ describe('backlog state', () => {
       ref: 'refs/heads/automation/claim/one',
       sha: 'a'.repeat(40),
       runId: 'run-1',
+      attempt: 'attempt-1',
       acquiredAt: 1,
       expiresAt: 2,
     }
     await writeClaimRecord(root, claim)
     expect(await readClaimRecord(root, 'one')).toEqual(claim)
-    await clearClaimRecord(root, 'one')
+    expect(await clearClaimRecord(root, 'one', 'run-1', 'attempt-2')).toBe(false)
+    expect(await clearClaimRecord(root, 'one', 'run-1', 'attempt-1')).toBe(true)
     expect(await readClaimRecord(root, 'one')).toBeUndefined()
 
     await writePublication(root, 'exploratory', {
@@ -175,7 +178,7 @@ describe('backlog state', () => {
       job: 'proposal',
       runId: 'run-1',
       ttlMs: 60_000,
-      now: 1_000,
+      now: () => 1_000,
     })
     expect(first.acquired).toBe(true)
     const refused = await acquireLease({
@@ -183,59 +186,84 @@ describe('backlog state', () => {
       job: 'proposal',
       runId: 'run-2',
       ttlMs: 60_000,
-      now: 1_000,
+      now: () => 1_000,
     })
     expect(refused.acquired).toBe(false)
     expect(refused.lease.runId).toBe('run-1')
-    expect(await readLease(root, 'proposal', 1_000)).toMatchObject({ active: true })
+    expect(await readLease(root, 'proposal', () => 1_000)).toMatchObject({ active: true })
 
-    expect(await releaseLease(root, 'proposal', 'run-2')).toBe(false)
-    expect(await releaseLease(root, 'proposal', 'run-1')).toBe(true)
+    expect(await releaseLease(root, 'proposal', 'run-2', first.lease.attempt)).toBe(false)
+    // A different attempt of the same run never releases the live record.
+    expect(await releaseLease(root, 'proposal', 'run-1', 'another-attempt')).toBe(false)
+    expect(await releaseLease(root, 'proposal', 'run-1', first.lease.attempt, () => 1_500)).toBe(
+      true,
+    )
 
-    await acquireLease({ root, job: 'proposal', runId: 'run-1', ttlMs: 1_000, now: 2_000 })
+    await acquireLease({ root, job: 'proposal', runId: 'run-1', ttlMs: 1_000, now: () => 2_000 })
+    expect(
+      await reconcileExpiration(root, { clock: () => 4_000, confirm: async () => true }),
+    ).toMatchObject({ leases: [{ runId: 'run-1' }] })
     const recovered = await acquireLease({
       root,
       job: 'proposal',
       runId: 'run-2',
       ttlMs: 60_000,
-      now: 4_000,
+      now: () => 4_000,
     })
     expect(recovered.acquired).toBe(true)
     expect(recovered.lease.runId).toBe('run-2')
     // A stale record without a live owner never refuses the next scheduler.
-    expect(await readLease(root, 'proposal', 4_000)).toMatchObject({ active: true })
+    expect(await readLease(root, 'proposal', () => 4_000)).toMatchObject({ active: true })
   })
 
   it('recovers one expired lease for exactly one of two concurrent runs', async () => {
     const root = await tempRoot()
-    await acquireLease({ root, job: 'proposal', runId: 'run-0', ttlMs: 600, now: 0 })
+    await acquireLease({ root, job: 'proposal', runId: 'run-0', ttlMs: 600, now: () => 0 })
+    // Without a reconciliation the expired lease authorizes no new attempt.
+    const blocked = await Promise.all([
+      acquireLease({ root, job: 'proposal', runId: 'run-1', ttlMs: 60_000, now: () => 1_000 }),
+      acquireLease({ root, job: 'proposal', runId: 'run-2', ttlMs: 60_000, now: () => 1_000 }),
+    ])
+    expect(blocked.every((attempt) => !attempt.acquired && attempt.expired === true)).toBe(true)
+    await reconcileExpiration(root, { clock: () => 1_000, confirm: async () => true })
     const [first, second] = await Promise.all([
-      acquireLease({ root, job: 'proposal', runId: 'run-1', ttlMs: 60_000, now: 1_000 }),
-      acquireLease({ root, job: 'proposal', runId: 'run-2', ttlMs: 60_000, now: 1_000 }),
+      acquireLease({ root, job: 'proposal', runId: 'run-1', ttlMs: 60_000, now: () => 1_000 }),
+      acquireLease({ root, job: 'proposal', runId: 'run-2', ttlMs: 60_000, now: () => 1_000 }),
     ])
     expect([first.acquired, second.acquired].filter(Boolean)).toHaveLength(1)
     const winner = first.acquired ? 'run-1' : 'run-2'
     // The winner's record is the surviving one; recovery never overwrites it.
-    expect((await readLease(root, 'proposal', 1_000))?.lease.runId).toBe(winner)
+    expect((await readLease(root, 'proposal', () => 1_000))?.lease.runId).toBe(winner)
   })
 
   it('recovers an expired lease under a stale guard for exactly one run', async () => {
     const root = await tempRoot()
-    await acquireLease({ root, job: 'proposal', runId: 'run-0', ttlMs: 600, now: 0 })
+    await acquireLease({ root, job: 'proposal', runId: 'run-0', ttlMs: 600, now: () => 0 })
     // A dead process left its guard behind; both contenders see the same stale
     // instance and must not delete the guard the other one installs.
     await staleGuard(`${leaseFile(root, 'proposal')}.guard`)
+    await reconcileExpiration(root, { clock: () => 1_000, confirm: async () => true })
     const [first, second] = await Promise.all([
-      acquireLease({ root, job: 'proposal', runId: 'run-1', ttlMs: 60_000, now: 1_000 }),
-      acquireLease({ root, job: 'proposal', runId: 'run-2', ttlMs: 60_000, now: 1_000 }),
+      acquireLease({ root, job: 'proposal', runId: 'run-1', ttlMs: 60_000, now: () => 1_000 }),
+      acquireLease({ root, job: 'proposal', runId: 'run-2', ttlMs: 60_000, now: () => 1_000 }),
     ])
     expect([first.acquired, second.acquired].filter(Boolean)).toHaveLength(1)
     const winner = first.acquired ? 'run-1' : 'run-2'
-    const stored = await readLease(root, 'proposal', 1_000)
-    expect(stored?.lease.runId).toBe(winner)
+    const winnerLease = first.acquired ? first.lease : second.lease
+    const stored = await readLease(root, 'proposal', () => 1_000)
+    expect(stored?.lease).toEqual(winnerLease)
     // The loser's release is false: only the recorded owner can release.
-    expect(await releaseLease(root, 'proposal', winner === 'run-1' ? 'run-2' : 'run-1')).toBe(false)
-    expect(await releaseLease(root, 'proposal', winner)).toBe(true)
+    expect(
+      await releaseLease(
+        root,
+        'proposal',
+        winner === 'run-1' ? 'run-2' : 'run-1',
+        winnerLease.attempt,
+      ),
+    ).toBe(false)
+    expect(await releaseLease(root, 'proposal', winner, winnerLease.attempt, () => 1_000)).toBe(
+      true,
+    )
   })
 })
 
@@ -253,6 +281,7 @@ describe('checkout lock', () => {
     })
     expect(held).toMatchObject({ acquired: true, branch: 'automation/change/A' })
     expect(await readFile(checkoutLockFile(root), 'utf8')).toContain('"runId": "run-1"')
+    if (!held.acquired) throw new Error('the proposal lock was not acquired')
 
     const busy = await acquireCheckoutLock({
       root,
@@ -264,7 +293,8 @@ describe('checkout lock', () => {
     })
     expect(busy).toMatchObject({ acquired: false, reason: 'busy', holder: { runId: 'run-1' } })
 
-    expect(await releaseCheckoutLock(root, 'run-1', 'proposal')).toBe(true)
+    expect(await releaseCheckoutLock(root, 'run-1', 'proposal', 'another-attempt')).toBe(false)
+    expect(await releaseCheckoutLock(root, 'run-1', 'proposal', held.lock.attempt)).toBe(true)
     const acquired = await acquireCheckoutLock({
       root,
       job: 'implementation',
@@ -287,7 +317,7 @@ describe('checkout lock', () => {
     let now = 1_000
     const steps: number[] = []
     let released = false
-    await acquireCheckoutLock({
+    const proposal = await acquireCheckoutLock({
       root,
       job: 'proposal',
       runId: 'run-1',
@@ -296,6 +326,7 @@ describe('checkout lock', () => {
       waitMs: 0,
       now: () => now,
     })
+    if (!proposal.acquired) throw new Error('the proposal lock was not acquired')
     const result = await acquireCheckoutLock({
       root,
       job: 'implementation',
@@ -311,7 +342,7 @@ describe('checkout lock', () => {
         now += ms
         if (!released) {
           released = true
-          await releaseCheckoutLock(root, 'run-1', 'proposal')
+          await releaseCheckoutLock(root, 'run-1', 'proposal', proposal.lock.attempt)
         }
       },
     })
@@ -410,8 +441,11 @@ describe('checkout lock', () => {
     expect(owners).toHaveLength(1)
     // The recovery re-reads the owner and never deletes a lock it did not take.
     expect(await readFile(checkoutLockFile(root), 'utf8')).toContain(`"runId": "${owners[0]}"`)
-    expect(await releaseCheckoutLock(root, 'run-0', 'proposal')).toBe(false)
-    expect(await releaseCheckoutLock(root, owners[0] as string, 'monitor')).toBe(true)
+    const stored = await readCheckoutLock(root)
+    expect(await releaseCheckoutLock(root, 'run-0', 'proposal', stored?.attempt ?? '')).toBe(false)
+    expect(
+      await releaseCheckoutLock(root, owners[0] as string, 'monitor', stored?.attempt ?? ''),
+    ).toBe(true)
   })
 
   it('recovers a stale lock and guard for exactly one owner', async () => {
@@ -445,8 +479,9 @@ describe('checkout lock', () => {
     const winner = owners[0] ?? ''
     // The record on disk is the winner's, not a later recovery overwrite.
     expect(await readFile(file, 'utf8')).toContain(`"runId": "${winner}"`)
-    expect(await releaseCheckoutLock(root, 'run-0', 'proposal')).toBe(false)
-    expect(await releaseCheckoutLock(root, winner, 'monitor')).toBe(true)
+    const stored = await readCheckoutLock(root)
+    expect(await releaseCheckoutLock(root, 'run-0', 'proposal', stored?.attempt ?? '')).toBe(false)
+    expect(await releaseCheckoutLock(root, winner, 'monitor', stored?.attempt ?? '')).toBe(true)
   })
 
   it('extends a running action past the ttl and releases it after the action', async () => {
@@ -555,7 +590,7 @@ describe('checkout lock', () => {
       root,
       runId: 'run-1',
       git: git.runner,
-      now: 1_500,
+      now: () => 1_500,
       expectedBranch: 'automation/change/A',
     })
     expect(held).toMatchObject({ owned: true, branch: 'automation/change/A' })
@@ -563,7 +598,7 @@ describe('checkout lock', () => {
       root,
       runId: 'run-1',
       git: git.runner,
-      now: 1_500,
+      now: () => 1_500,
       expectedRevision: 'revision-1',
     })
     expect(moved).toMatchObject({
@@ -584,17 +619,18 @@ describe('checkout lock', () => {
     })
     expect(recovered.acquired).toBe(true)
     await expect(
-      verifyCheckoutLock({ root, runId: 'run-1', git: git.runner, now: 3_000 }),
+      verifyCheckoutLock({ root, runId: 'run-1', git: git.runner, now: () => 3_000 }),
     ).resolves.toMatchObject({ owned: false, reason: 'foreign', holder: { runId: 'run-2' } })
     await expect(
-      verifyCheckoutLock({ root, runId: 'run-2', git: git.runner, now: 3_000 }),
+      verifyCheckoutLock({ root, runId: 'run-2', git: git.runner, now: () => 3_000 }),
     ).resolves.toMatchObject({ owned: true })
-    await releaseCheckoutLock(root, 'run-2', 'proposal')
+    if (!recovered.acquired) throw new Error('the recovering lock was not acquired')
+    await releaseCheckoutLock(root, 'run-2', 'proposal', recovered.lock.attempt)
     await expect(
-      verifyCheckoutLock({ root, runId: 'run-1', git: git.runner, now: 3_000 }),
+      verifyCheckoutLock({ root, runId: 'run-1', git: git.runner, now: () => 3_000 }),
     ).resolves.toMatchObject({ owned: false, reason: 'missing' })
     // A lock of ours that expired but nobody recovered is reported as expired.
-    await acquireCheckoutLock({
+    const expiring = await acquireCheckoutLock({
       root,
       job: 'proposal',
       runId: 'run-3',
@@ -603,10 +639,11 @@ describe('checkout lock', () => {
       waitMs: 0,
       now: () => 3_000,
     })
+    if (!expiring.acquired) throw new Error('the expiring lock was not acquired')
     await expect(
-      verifyCheckoutLock({ root, runId: 'run-3', git: git.runner, now: 5_000 }),
+      verifyCheckoutLock({ root, runId: 'run-3', git: git.runner, now: () => 5_000 }),
     ).resolves.toMatchObject({ owned: false, reason: 'expired', holder: { runId: 'run-3' } })
-    await releaseCheckoutLock(root, 'run-3', 'proposal')
+    await releaseCheckoutLock(root, 'run-3', 'proposal', expiring.lock.attempt)
   })
 
   it('keeps ownership on the (job, runId) pair and never removes another job’s lock', async () => {
@@ -639,9 +676,30 @@ describe('checkout lock', () => {
       reason: 'busy',
       holder: { job: 'proposal', runId: 'run-1' },
     })
-    expect(await renewCheckoutLock(root, 'run-1', 'implementation', 60_000, 1_000)).toBe(false)
-    expect(await renewCheckoutLock(root, 'run-1', 'proposal', 60_000, 1_000)).toBe(true)
-    expect(await releaseCheckoutLock(root, 'run-1', 'implementation')).toBe(false)
+    if (!proposal.acquired) throw new Error('the proposal lock was not acquired')
+    expect(
+      await renewCheckoutLock(
+        root,
+        'run-1',
+        'implementation',
+        proposal.lock.attempt,
+        60_000,
+        () => 1_000,
+      ),
+    ).toBe(false)
+    expect(
+      await renewCheckoutLock(
+        root,
+        'run-1',
+        'proposal',
+        proposal.lock.attempt,
+        60_000,
+        () => 1_000,
+      ),
+    ).toBe(true)
+    expect(await releaseCheckoutLock(root, 'run-1', 'implementation', proposal.lock.attempt)).toBe(
+      false,
+    )
     expect(await readCheckoutLock(root)).toMatchObject({ job: 'proposal', runId: 'run-1' })
     await expect(
       verifyCheckoutLock({
@@ -649,7 +707,7 @@ describe('checkout lock', () => {
         runId: 'run-1',
         job: 'implementation',
         git: git.runner,
-        now: 1_500,
+        now: () => 1_500,
       }),
     ).resolves.toMatchObject({ owned: false, reason: 'foreign', holder: { job: 'proposal' } })
     // The proposal keeps working: no third run takes the checkout it protects.
@@ -663,7 +721,7 @@ describe('checkout lock', () => {
       now: () => 1_500,
     })
     expect(third).toMatchObject({ acquired: false, reason: 'busy', holder: { runId: 'run-1' } })
-    expect(await releaseCheckoutLock(root, 'run-1', 'proposal')).toBe(true)
+    expect(await releaseCheckoutLock(root, 'run-1', 'proposal', proposal.lock.attempt)).toBe(true)
     const after = await acquireCheckoutLock({
       root,
       job: 'monitor',
@@ -803,7 +861,8 @@ describe('checkout lock', () => {
       reason: 'busy',
       holder: { job: 'proposal', runId: 'run-1' },
     })
-    expect(await releaseCheckoutLock(root, 'run-1', 'proposal')).toBe(true)
+    const stored = await readCheckoutLock(root)
+    expect(await releaseCheckoutLock(root, 'run-1', 'proposal', stored?.attempt ?? '')).toBe(true)
   })
 })
 
@@ -819,10 +878,10 @@ describe('issue dispatch', () => {
       ttlMs: 60_000,
       taskId: 'task-7',
       sessionId: 'session-7',
-      now: 1_000,
+      now: () => 1_000,
     })
     expect(first.acquired).toBe(true)
-    expect(await readIssueDispatch(root, 7, 1_000)).toMatchObject({ active: true })
+    expect(await readIssueDispatch(root, 7, () => 1_000)).toMatchObject({ active: true })
     // The one persistent conversation of this issue has one live dispatch. A
     // second delivery under the same run id is a different request and is
     // refused instead of destroying the first one's stage, task, and session.
@@ -833,7 +892,7 @@ describe('issue dispatch', () => {
       runId: 'run-1',
       stage: 'openspec-propose',
       ttlMs: 60_000,
-      now: 1_000,
+      now: () => 1_000,
     })
     expect(refused).toMatchObject({
       acquired: false,
@@ -852,15 +911,46 @@ describe('issue dispatch', () => {
       runId: 'run-1',
       stage: 'openspec-apply',
       ttlMs: 60_000,
-      now: 1_500,
+      now: () => 1_500,
     })
     expect(repeat).toMatchObject({
       acquired: true,
       dispatch: { stage: 'openspec-apply', taskId: 'task-7', sessionId: 'session-7' },
     })
-    // Release is by the same delivery identity; another delivery releases nothing.
-    expect(await releaseIssueDispatch(root, 7, 'openspec-propose/event-2', 1_500)).toBe(false)
-    expect(await releaseIssueDispatch(root, 7, 'openspec-apply/event-1', 1_500)).toBe(true)
+    // A repeat is a new grant: the earlier attempt can no longer release it.
+    expect(first.dispatch.attempt).not.toBe(repeat.dispatch.attempt)
+    // Release is by the same delivery identity and attempt; another delivery or
+    // an earlier attempt releases nothing.
+    expect(
+      await releaseIssueDispatch(
+        root,
+        7,
+        'openspec-propose/event-2',
+        'run-1',
+        repeat.dispatch.attempt,
+        () => 1_500,
+      ),
+    ).toBe(false)
+    expect(
+      await releaseIssueDispatch(
+        root,
+        7,
+        'openspec-apply/event-1',
+        'run-1',
+        first.dispatch.attempt,
+        () => 1_500,
+      ),
+    ).toBe(false)
+    expect(
+      await releaseIssueDispatch(
+        root,
+        7,
+        'openspec-apply/event-1',
+        'run-1',
+        repeat.dispatch.attempt,
+        () => 1_500,
+      ),
+    ).toBe(true)
 
     // An expired delivery is persisted and refused to a new owner until it is
     // reconciled, then the new delivery is granted.
@@ -873,7 +963,7 @@ describe('issue dispatch', () => {
       ttlMs: 1_000,
       taskId: 'task-7',
       sessionId: 'session-8',
-      now: 2_000,
+      now: () => 2_000,
     })
     const blocked = await acquireIssueDispatch({
       root,
@@ -882,16 +972,17 @@ describe('issue dispatch', () => {
       runId: 'run-2',
       stage: 'openspec-apply',
       ttlMs: 60_000,
-      now: 4_000,
+      now: () => 4_000,
     })
     expect(blocked).toMatchObject({
       acquired: false,
       expired: true,
       dispatch: { stage: 'openspec-apply', taskId: 'task-7', sessionId: 'session-8' },
     })
-    expect((await reconcileExpiration(root, 4_000)).dispatches).toMatchObject([
-      { issue: 7, delivery: 'openspec-apply/event-3', sessionId: 'session-8' },
-    ])
+    expect(
+      (await reconcileExpiration(root, { clock: () => 4_000, confirm: async () => true }))
+        .dispatches,
+    ).toMatchObject([{ issue: 7, delivery: 'openspec-apply/event-3', sessionId: 'session-8' }])
     const recovered = await acquireIssueDispatch({
       root,
       issue: 7,
@@ -899,7 +990,7 @@ describe('issue dispatch', () => {
       runId: 'run-2',
       stage: 'openspec-apply',
       ttlMs: 60_000,
-      now: 4_000,
+      now: () => 4_000,
     })
     expect(recovered).toMatchObject({
       acquired: true,
@@ -916,7 +1007,7 @@ describe('issue dispatch', () => {
       runId: 'run-0',
       stage: 'explore',
       ttlMs: 600,
-      now: 0,
+      now: () => 0,
     })
     // Both contenders see the expired but unreconciled delivery and are refused.
     const blocked = await Promise.all([
@@ -927,7 +1018,7 @@ describe('issue dispatch', () => {
         runId: 'run-1',
         stage: 'explore',
         ttlMs: 60_000,
-        now: 1_000,
+        now: () => 1_000,
       }),
       acquireIssueDispatch({
         root,
@@ -936,11 +1027,11 @@ describe('issue dispatch', () => {
         runId: 'run-2',
         stage: 'explore',
         ttlMs: 60_000,
-        now: 1_000,
+        now: () => 1_000,
       }),
     ])
     expect(blocked.every((attempt) => !attempt.acquired && attempt.expired === true)).toBe(true)
-    await reconcileExpiration(root, 1_000)
+    await reconcileExpiration(root, { clock: () => 1_000, confirm: async () => true })
     const [first, second] = await Promise.all([
       acquireIssueDispatch({
         root,
@@ -949,7 +1040,7 @@ describe('issue dispatch', () => {
         runId: 'run-1',
         stage: 'explore',
         ttlMs: 60_000,
-        now: 1_000,
+        now: () => 1_000,
       }),
       acquireIssueDispatch({
         root,
@@ -958,12 +1049,12 @@ describe('issue dispatch', () => {
         runId: 'run-2',
         stage: 'explore',
         ttlMs: 60_000,
-        now: 1_000,
+        now: () => 1_000,
       }),
     ])
     expect([first.acquired, second.acquired].filter(Boolean)).toHaveLength(1)
     const winner = first.acquired ? 'run-1' : 'run-2'
-    expect((await readIssueDispatch(root, 9, 1_000))?.dispatch.runId).toBe(winner)
+    expect((await readIssueDispatch(root, 9, () => 1_000))?.dispatch.runId).toBe(winner)
   })
 
   it('never replaces an expired delivery before its reconciliation', async () => {
@@ -977,7 +1068,7 @@ describe('issue dispatch', () => {
       ttlMs: 1_000,
       taskId: 'task-7',
       sessionId: 'session-7',
-      now: 1_000,
+      now: () => 1_000,
     })
     // The next delivery arrives after the first expired: it is not granted
     // while the previous delivery's session and task binding are unfinished.
@@ -988,7 +1079,7 @@ describe('issue dispatch', () => {
       runId: 'run-2',
       stage: 'openspec-apply',
       ttlMs: 60_000,
-      now: 5_000,
+      now: () => 5_000,
     })
     expect(blocked).toMatchObject({ acquired: false, expired: true })
     expect(blocked.dispatch).toMatchObject({
@@ -1005,10 +1096,11 @@ describe('issue dispatch', () => {
       data: { stage: 'explore', taskId: 'task-7', sessionId: 'session-7' },
     })
     // Reconciliation returns that identity and only then is a new owner granted.
-    expect((await reconcileExpiration(root, 5_000)).dispatches).toMatchObject([
-      { delivery: 'explore/event-1', sessionId: 'session-7' },
-    ])
-    expect((await readIssueDispatch(root, 7, 5_000))?.dispatch).toMatchObject({
+    expect(
+      (await reconcileExpiration(root, { clock: () => 5_000, confirm: async () => true }))
+        .dispatches,
+    ).toMatchObject([{ delivery: 'explore/event-1', sessionId: 'session-7' }])
+    expect((await readIssueDispatch(root, 7, () => 5_000))?.dispatch).toMatchObject({
       sessionId: 'session-7',
     })
     const granted = await acquireIssueDispatch({
@@ -1018,19 +1110,31 @@ describe('issue dispatch', () => {
       runId: 'run-2',
       stage: 'openspec-apply',
       ttlMs: 60_000,
-      now: 5_001,
+      now: () => 5_001,
     })
     expect(granted).toMatchObject({ acquired: true, dispatch: { runId: 'run-2' } })
   })
 
-  it('persists an expired lease identity before the next run replaces it', async () => {
+  it('persists an expired lease identity and refuses its replacement until reconciled', async () => {
     const root = await tempRoot()
-    await acquireLease({ root, job: 'implementation', runId: 'run-1', ttlMs: 1_000, now: 1_000 })
-    await expect(
-      acquireLease({ root, job: 'implementation', runId: 'run-2', ttlMs: 60_000, now: 5_000 }),
-    ).resolves.toMatchObject({ acquired: true })
-    // The replaced lease is still reconcilable from the journal, so a restart
-    // never returns empty lists for the run that owned it.
+    await acquireLease({
+      root,
+      job: 'implementation',
+      runId: 'run-1',
+      ttlMs: 1_000,
+      now: () => 1_000,
+    })
+    // An expired lease that nobody reconciled authorizes no dependent work.
+    const refused = await acquireLease({
+      root,
+      job: 'implementation',
+      runId: 'run-2',
+      ttlMs: 60_000,
+      now: () => 5_000,
+    })
+    expect(refused).toMatchObject({ acquired: false, expired: true, lease: { runId: 'run-1' } })
+    // The expired identity is durable in the journal, so a restart never returns
+    // an empty list for the run that owned it.
     const expired = (await readJournal(root))?.entries.find(
       (entry) => entry.kind === 'lease' && entry.phase === 'expired',
     )
@@ -1038,7 +1142,18 @@ describe('issue dispatch', () => {
       key: 'implementation/run-1',
       data: { runId: 'run-1', checkout: root, acquiredAt: 1_000, expiresAt: 2_000 },
     })
-    expect((await reconcileExpiration(root, 6_000)).leases).toMatchObject([{ runId: 'run-1' }])
+    expect(
+      (await reconcileExpiration(root, { clock: () => 6_000, confirm: async () => true })).leases,
+    ).toMatchObject([{ runId: 'run-1' }])
+    await expect(
+      acquireLease({
+        root,
+        job: 'implementation',
+        runId: 'run-2',
+        ttlMs: 60_000,
+        now: () => 6_000,
+      }),
+    ).resolves.toMatchObject({ acquired: true, lease: { runId: 'run-2' } })
   })
 })
 
@@ -1378,7 +1493,7 @@ describe('durable journal', () => {
       job: 'implementation',
       runId: 'run-1',
       ttlMs: 1_000,
-      now: 1_000,
+      now: () => 1_000,
     })
     await acquireIssueDispatch({
       root,
@@ -1387,9 +1502,12 @@ describe('durable journal', () => {
       runId: 'run-7',
       stage: 'openspec-apply',
       ttlMs: 1_000,
-      now: 1_000,
+      now: () => 1_000,
     })
-    const expired = await reconcileExpiration(root, 5_000)
+    const expired = await reconcileExpiration(root, {
+      clock: () => 5_000,
+      confirm: async () => true,
+    })
     expect(expired.leases).toMatchObject([{ job: 'implementation', runId: 'run-1' }])
     expect(expired.dispatches).toMatchObject([
       {
@@ -1418,11 +1536,21 @@ describe('durable journal', () => {
       },
     ])
     // A second restart reconciles nothing new; the facts are already recorded.
-    expect(await reconcileExpiration(root, 6_000)).toEqual({ leases: [], dispatches: [] })
+    expect(await reconcileExpiration(root, { clock: () => 6_000 })).toEqual({
+      leases: [],
+      dispatches: [],
+      unreconciled: [],
+    })
     expect((await readJournal(root))?.entries).toHaveLength(journal?.entries.length ?? 0)
     // The next runs recover both authorities.
     await expect(
-      acquireLease({ root, job: 'implementation', runId: 'run-2', ttlMs: 60_000, now: 6_000 }),
+      acquireLease({
+        root,
+        job: 'implementation',
+        runId: 'run-2',
+        ttlMs: 60_000,
+        now: () => 6_000,
+      }),
     ).resolves.toMatchObject({ acquired: true })
     await expect(
       acquireIssueDispatch({
@@ -1432,7 +1560,7 @@ describe('durable journal', () => {
         runId: 'run-8',
         stage: 'openspec-apply',
         ttlMs: 60_000,
-        now: 6_000,
+        now: () => 6_000,
       }),
     ).resolves.toMatchObject({ acquired: true, dispatch: { runId: 'run-8' } })
   })
@@ -1440,8 +1568,14 @@ describe('durable journal', () => {
   it('lets independent jobs, issues, and facts proceed in parallel', async () => {
     const root = await tempRoot()
     const [proposal, implementation] = await Promise.all([
-      acquireLease({ root, job: 'proposal', runId: 'run-p', ttlMs: 60_000, now: 1_000 }),
-      acquireLease({ root, job: 'implementation', runId: 'run-i', ttlMs: 60_000, now: 1_000 }),
+      acquireLease({ root, job: 'proposal', runId: 'run-p', ttlMs: 60_000, now: () => 1_000 }),
+      acquireLease({
+        root,
+        job: 'implementation',
+        runId: 'run-i',
+        ttlMs: 60_000,
+        now: () => 1_000,
+      }),
     ])
     expect([proposal.acquired, implementation.acquired]).toEqual([true, true])
     const [first, second] = await Promise.all([
@@ -1452,7 +1586,7 @@ describe('durable journal', () => {
         runId: 'run-a',
         stage: 'explore',
         ttlMs: 60_000,
-        now: 1_000,
+        now: () => 1_000,
       }),
       acquireIssueDispatch({
         root,
@@ -1461,7 +1595,7 @@ describe('durable journal', () => {
         runId: 'run-b',
         stage: 'openspec-propose',
         ttlMs: 60_000,
-        now: 1_000,
+        now: () => 1_000,
       }),
     ])
     expect([first.acquired, second.acquired]).toEqual([true, true])
@@ -1487,5 +1621,342 @@ describe('durable journal', () => {
     )
     expect(reservations).toHaveLength(2)
     expect(reservations?.[1]?.seq).toBe((reservations?.[0]?.seq ?? 0) + 1)
+  })
+})
+
+describe('attempt identity', () => {
+  it('keeps one run’s attempts distinct and never releases a newer attempt', async () => {
+    const root = await tempRoot()
+    const first = await acquireLease({
+      root,
+      job: 'implementation',
+      runId: 'run-1',
+      ttlMs: 1_000,
+      now: () => 1_000,
+    })
+    expect(first.acquired).toBe(true)
+    // The same run acquires again after its lease expired and was reconciled:
+    // that is a second attempt, not a renewal of the first.
+    await reconcileExpiration(root, { clock: () => 3_000, confirm: async () => true })
+    const second = await acquireLease({
+      root,
+      job: 'implementation',
+      runId: 'run-1',
+      ttlMs: 60_000,
+      now: () => 3_000,
+    })
+    expect(second.acquired).toBe(true)
+    expect(second.lease.attempt).not.toBe(first.lease.attempt)
+    // A late release of the first attempt leaves the second record intact.
+    expect(await releaseLease(root, 'implementation', 'run-1', first.lease.attempt)).toBe(false)
+    expect(await readLease(root, 'implementation', () => 3_000)).toMatchObject({
+      active: true,
+      lease: { attempt: second.lease.attempt, expiresAt: 63_000 },
+    })
+    const journal = await readJournal(root)
+    expect(
+      journal?.entries.filter((entry) => entry.kind === 'lease' && entry.phase === 'expired'),
+    ).toMatchObject([{ attempt: first.lease.attempt, owner: { job: 'implementation' } }])
+    expect(
+      journal?.entries
+        .filter((entry) => entry.kind === 'lease' && entry.phase === 'confirmed')
+        .map((entry) => entry.attempt),
+    ).toEqual([first.lease.attempt, second.lease.attempt])
+    expect(
+      await releaseLease(root, 'implementation', 'run-1', second.lease.attempt, () => 3_500),
+    ).toBe(true)
+  })
+
+  it('records a re-delivery under the same key and a new attempt as a new fact', async () => {
+    const root = await tempRoot()
+    const fact: JournalInput = {
+      kind: 'delivery',
+      key: '7/explore/event-1',
+      phase: 'attempted',
+      issue: 7,
+      runId: 'run-1',
+      owner: { job: 'explore', runId: 'run-1' },
+      attempt: 'attempt-1',
+      at: '2026-12-14T01:00:00Z',
+      data: { stage: 'explore' },
+    }
+    expect(await appendJournalEntry(root, fact)).toMatchObject({ appended: true })
+    expect(await appendJournalEntry(root, fact)).toMatchObject({ appended: false })
+    const redelivered = await appendJournalEntry(root, { ...fact, attempt: 'attempt-2' })
+    expect(redelivered).toMatchObject({ appended: true, entry: { attempt: 'attempt-2' } })
+    expect((await readJournal(root))?.entries).toHaveLength(2)
+    // An entry written before owner and attempt existed still reads.
+    await writeJsonFile(journalFile(root), {
+      version: 1,
+      entries: [
+        { seq: 3, at: '2026-12-14T00:00:00Z', kind: 'claim', key: 'one', phase: 'confirmed' },
+      ],
+    })
+    await expect(readJournal(root)).resolves.toMatchObject({
+      entries: [{ key: 'one', phase: 'confirmed' }],
+    })
+    await expect(
+      appendJournalEntry(root, { kind: 'claim', key: 'two', phase: 'confirmed', attempt: '' }),
+    ).rejects.toThrow(/attempt is empty/u)
+    await expect(
+      appendJournalEntry(root, {
+        kind: 'claim',
+        key: 'two',
+        phase: 'confirmed',
+        owner: { job: '', runId: 'run-1' },
+      }),
+    ).rejects.toThrow(/owner job is not a non-empty string/u)
+  })
+
+  it('reads the clock again after the state lock and after a slow HEAD read', async () => {
+    const root = await tempRoot()
+    // A live record expires at 3_000. The first clock reading builds the new
+    // record; the second decides whether the stored one is live. Reusing the
+    // first would grant over the still-live record.
+    await writeJsonFile(leaseFile(root, 'proposal'), {
+      job: 'proposal',
+      runId: 'run-1',
+      checkout: root,
+      attempt: 'attempt-1',
+      acquiredAt: 1_000,
+      expiresAt: 3_000,
+    })
+    let reads = 0
+    const sequence = (): number => (reads++ === 0 ? 2_000 : 5_000)
+    const second = await acquireLease({
+      root,
+      job: 'proposal',
+      runId: 'run-2',
+      ttlMs: 60_000,
+      now: sequence,
+    })
+    expect(second).toMatchObject({
+      acquired: false,
+      expired: true,
+      lease: { runId: 'run-1', attempt: 'attempt-1' },
+    })
+    expect(reads).toBe(2)
+
+    const lockRoot = await tempRoot()
+    const git = fakeGit('automation/change/A')
+    const held = await acquireCheckoutLock({
+      root: lockRoot,
+      job: 'proposal',
+      runId: 'run-1',
+      git: git.runner,
+      ttlMs: 1_000,
+      waitMs: 0,
+      now: () => 1_000,
+    })
+    if (!held.acquired) throw new Error('the lock was not acquired')
+    // Live at the first check, expired at the check after the HEAD reads: the
+    // verification must not reuse the first reading.
+    const checkReads = [1_500, 5_000]
+    let checks = 0
+    const clock = (): number => checkReads[Math.min(checks++, checkReads.length - 1)] as number
+    await expect(
+      verifyCheckoutLock({
+        root: lockRoot,
+        runId: 'run-1',
+        job: 'proposal',
+        git: git.runner,
+        expectedBranch: 'automation/change/A',
+        now: clock,
+      }),
+    ).resolves.toMatchObject({ owned: false, reason: 'expired' })
+    expect(checks).toBe(2)
+  })
+
+  it('never renews an expired lock and grants only through a new acquisition', async () => {
+    const root = await tempRoot()
+    const git = fakeGit()
+    const acquired = await acquireCheckoutLock({
+      root,
+      job: 'proposal',
+      runId: 'run-1',
+      git: git.runner,
+      ttlMs: 1_000,
+      waitMs: 0,
+      now: () => 1_000,
+    })
+    if (!acquired.acquired) throw new Error('the lock was not acquired')
+    expect(
+      await renewCheckoutLock(
+        root,
+        'run-1',
+        'proposal',
+        acquired.lock.attempt,
+        60_000,
+        () => 2_000,
+      ),
+    ).toBe(false)
+    // The refused renewal wrote nothing: the record still expires at its old time.
+    expect(await readCheckoutLock(root)).toMatchObject({
+      attempt: acquired.lock.attempt,
+      expiresAt: 2_000,
+    })
+    await expect(
+      verifyCheckoutLock({
+        root,
+        runId: 'run-1',
+        job: 'proposal',
+        git: git.runner,
+        now: () => 2_000,
+      }),
+    ).resolves.toMatchObject({ owned: false, reason: 'expired' })
+    const regranted = await acquireCheckoutLock({
+      root,
+      job: 'proposal',
+      runId: 'run-1',
+      git: git.runner,
+      ttlMs: 5_000,
+      waitMs: 0,
+      now: () => 2_000,
+    })
+    expect(regranted.acquired).toBe(true)
+    if (!regranted.acquired) throw new Error('the lock was not regranted')
+    expect(regranted.lock.attempt).not.toBe(acquired.lock.attempt)
+    expect(regranted.lock.expiresAt).toBe(7_000)
+  })
+
+  it('consumes an expired lease only after the caller confirms its unfinished work', async () => {
+    const root = await tempRoot()
+    await acquireLease({
+      root,
+      job: 'implementation',
+      runId: 'run-1',
+      ttlMs: 1_000,
+      now: () => 1_000,
+    })
+    // A lost Create Reference response leaves a claim record and no journal
+    // fact; the lease's work is unfinished until the caller checks it.
+    await writeClaimRecord(root, {
+      change: 'one',
+      ref: 'refs/heads/automation/claim/one',
+      sha: 'a'.repeat(40),
+      runId: 'run-1',
+      attempt: 'claim-attempt',
+      acquiredAt: 1_000,
+      expiresAt: 600_000,
+    })
+    const refused = await reconcileExpiration(root, { clock: () => 5_000 })
+    expect(refused).toMatchObject({
+      leases: [],
+      unreconciled: [
+        {
+          kind: 'lease',
+          unfinished: [{ kind: 'claim', change: 'one', claim: { sha: 'a'.repeat(40) } }],
+        },
+      ],
+    })
+    expect(
+      (await readJournal(root))?.entries.filter(
+        (entry) => entry.kind === 'lease' && entry.phase === 'consumed',
+      ),
+    ).toEqual([])
+    const confirmed = await reconcileExpiration(root, {
+      clock: () => 5_000,
+      confirm: async (_fact, unfinished) => unfinished.length === 1,
+    })
+    expect(confirmed.leases).toMatchObject([{ runId: 'run-1' }])
+    expect(confirmed.unreconciled).toEqual([])
+    expect(
+      (await readJournal(root))?.entries.filter(
+        (entry) => entry.kind === 'lease' && entry.phase === 'consumed',
+      ),
+    ).toMatchObject([{ key: 'implementation/run-1' }])
+  })
+
+  it('migrates a lease and a dispatch written before attempts existed', async () => {
+    const root = await tempRoot()
+    // The previous shipped version wrote these records without an attempt.
+    await writeJsonFile(leaseFile(root, 'implementation'), {
+      job: 'implementation',
+      runId: 'run-legacy',
+      checkout: root,
+      acquiredAt: 1_000,
+      expiresAt: 2_000,
+    })
+    await writeJsonFile(dispatchFile(root, 7), {
+      issue: 7,
+      delivery: 'explore/event-1',
+      runId: 'run-legacy',
+      stage: 'explore',
+      checkout: root,
+      startedAt: 1_000,
+      expiresAt: 2_000,
+    })
+    // A deterministic legacy attempt is read instead of an unreadable record.
+    const refused = await acquireLease({
+      root,
+      job: 'implementation',
+      runId: 'run-2',
+      ttlMs: 60_000,
+      now: () => 5_000,
+    })
+    expect(refused).toMatchObject({
+      acquired: false,
+      expired: true,
+      lease: { runId: 'run-legacy', attempt: 'run-legacy@legacy' },
+    })
+    const blocked = await acquireIssueDispatch({
+      root,
+      issue: 7,
+      delivery: 'explore/event-2',
+      runId: 'run-2',
+      stage: 'explore',
+      ttlMs: 60_000,
+      now: () => 5_000,
+    })
+    expect(blocked).toMatchObject({
+      acquired: false,
+      expired: true,
+      dispatch: { runId: 'run-legacy', attempt: 'run-legacy@legacy' },
+    })
+    const expired = (await readJournal(root))?.entries.filter((entry) => entry.phase === 'expired')
+    expect(expired).toMatchObject([
+      {
+        kind: 'lease',
+        key: 'implementation/run-legacy',
+        attempt: 'run-legacy@legacy',
+        data: { runId: 'run-legacy', attempt: 'run-legacy@legacy' },
+      },
+      {
+        kind: 'dispatch',
+        key: '7/explore/event-1',
+        attempt: 'run-legacy@legacy',
+        data: { delivery: 'explore/event-1', attempt: 'run-legacy@legacy' },
+      },
+    ])
+    // The normal reconciliation path clears both.
+    const reconciled = await reconcileExpiration(root, {
+      clock: () => 5_000,
+      confirm: async () => true,
+    })
+    expect(reconciled.leases).toMatchObject([{ runId: 'run-legacy', attempt: 'run-legacy@legacy' }])
+    expect(reconciled.dispatches).toMatchObject([
+      { runId: 'run-legacy', attempt: 'run-legacy@legacy' },
+    ])
+    // New writes always carry a fresh attempt.
+    const granted = await acquireLease({
+      root,
+      job: 'implementation',
+      runId: 'run-2',
+      ttlMs: 60_000,
+      now: () => 5_000,
+    })
+    expect(granted.acquired).toBe(true)
+    expect(granted.lease.attempt).not.toBe('run-legacy@legacy')
+    const dispatch = await acquireIssueDispatch({
+      root,
+      issue: 7,
+      delivery: 'explore/event-2',
+      runId: 'run-2',
+      stage: 'explore',
+      ttlMs: 60_000,
+      now: () => 5_000,
+    })
+    expect(dispatch.acquired).toBe(true)
+    expect(dispatch.dispatch.attempt).not.toBe('run-legacy@legacy')
   })
 })

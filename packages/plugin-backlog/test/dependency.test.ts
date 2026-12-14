@@ -307,6 +307,8 @@ interface HarnessOptions {
   readonly rows: readonly CheckedRow[]
   readonly branch?: string
   readonly heads?: readonly string[]
+  /** Gates one HEAD read by its zero-based index; every other read answers at once. */
+  readonly headGate?: (read: number) => Promise<void> | undefined
   readonly exits?: Readonly<Record<string, number>>
   readonly pullRequests?: readonly { readonly number: number; readonly headRefName: string }[]
   readonly now?: () => number
@@ -325,9 +327,12 @@ function harness(root: string, options: HarnessOptions): Harness {
         return Promise.resolve({ exitCode: 0, stdout: `${options.branch ?? 'main'}\n`, stderr: '' })
       }
       if (args[0] === 'rev-parse' && args[1] === 'HEAD') {
+        const read = headIndex
         const sha = heads[Math.min(headIndex, heads.length - 1)] ?? SHA
         headIndex += 1
-        return Promise.resolve({ exitCode: 0, stdout: `${sha}\n`, stderr: '' })
+        const answer = { exitCode: 0, stdout: `${sha}\n`, stderr: '' }
+        const gate = options.headGate?.(read)
+        return gate === undefined ? Promise.resolve(answer) : gate.then(() => answer)
       }
       return Promise.resolve({ exitCode: 1, stdout: '', stderr: 'unexpected git command' })
     },
@@ -389,6 +394,15 @@ async function call(
   args: Record<string, unknown>,
 ): Promise<Record<string, unknown>> {
   return (await tool.execute(args, exec)) as Record<string, unknown>
+}
+
+/** A promise a test resolves by hand, for a seam that must wait. */
+function pending(): { readonly promise: Promise<void>; readonly resolve: () => void } {
+  let resolve = (): void => {}
+  const promise = new Promise<void>((done) => {
+    resolve = done
+  })
+  return { promise, resolve }
 }
 
 /** Every checkout file except the run state. */
@@ -468,11 +482,25 @@ function updateRow(row: RowCase): CheckedRow {
 }
 
 /** The journal's recorded facts. */
-async function journalEntries(
-  root: string,
-): Promise<{ kind: string; key: string; phase: string; runId?: string }[]> {
+async function journalEntries(root: string): Promise<
+  {
+    kind: string
+    key: string
+    phase: string
+    runId?: string
+    owner?: { readonly job: string; readonly runId: string }
+    attempt?: string
+  }[]
+> {
   const record = JSON.parse(await readFile(journalFile(root), 'utf8')) as {
-    entries: { kind: string; key: string; phase: string; runId?: string }[]
+    entries: {
+      kind: string
+      key: string
+      phase: string
+      runId?: string
+      owner?: { readonly job: string; readonly runId: string }
+      attempt?: string
+    }[]
   }
   return record.entries
 }
@@ -480,7 +508,7 @@ async function journalEntries(
 /** One checkout with a single selected row, ready for a procedure test. */
 async function checkoutFor(
   testCase: RowCase,
-  options: { readonly now?: () => number } = {},
+  options: { readonly now?: () => number; readonly exits?: Readonly<Record<string, number>> } = {},
 ): Promise<{ root: string; harness: Harness; tool: ToolDefinition }> {
   const root = await tempRoot()
   const rows: FixtureRow[] = [
@@ -518,6 +546,7 @@ async function checkoutFor(
   const harnessed = harness(root, {
     rows: checked,
     ...(options.now === undefined ? {} : { now: options.now }),
+    ...(options.exits === undefined ? {} : { exits: options.exits }),
   })
   return { root, harness: harnessed, tool: buildDependencyTool(harnessed.seams) }
 }
@@ -528,6 +557,9 @@ async function reportOf(root: string): Promise<ReportJson> {
 
 /** The report fields the tests read. */
 interface ReportJson {
+  readonly runId: string
+  readonly owner?: { readonly job: string; readonly runId: string }
+  readonly attempt?: string
   readonly sha: string
   readonly completedAt?: string
   readonly selected: readonly string[]
@@ -685,7 +717,7 @@ describe('dependency check', () => {
       fixtures: {},
       rows: [{ id: 'hindsight-package', shape: 'release', pinned: '0.8.2' }],
     })
-    await acquireLease({ root, job: JOB, runId: 'holder', ttlMs: 60_000, now: NOW })
+    await acquireLease({ root, job: JOB, runId: 'holder', ttlMs: 60_000, now: () => NOW })
     const harnessed = harness(root, { rows: [] })
     const tool = buildDependencyTool(harnessed.seams)
     const checked = await call(tool, { action: 'check', runId: 'run-1' })
@@ -797,7 +829,7 @@ describe('dependency write boundary', () => {
 
       expect(harnessed.checkCalls).toHaveLength(0)
       expect(existsSync(dependencyReportFile(root))).toBe(false)
-      expect(await readLease(root, JOB, NOW)).toBeUndefined()
+      expect(await readLease(root, JOB, () => NOW)).toBeUndefined()
       expect(changedFiles(before, await snapshot(root))).toEqual([])
     },
   )
@@ -808,7 +840,7 @@ describe('dependency run ownership', () => {
     const testCase = ROW_CASES[0] as RowCase
     const { root, harness: harnessed, tool } = await checkoutFor(testCase)
     expect(await call(tool, { action: 'check', runId: 'run-1' })).toMatchObject({ ok: true })
-    expect(await readLease(root, JOB, NOW)).toMatchObject({
+    expect(await readLease(root, JOB, () => NOW)).toMatchObject({
       active: true,
       lease: { runId: 'run-1' },
     })
@@ -831,7 +863,7 @@ describe('dependency run ownership', () => {
       assessments: [assessment(testCase.id, testCase.current, testCase.target)],
     })
     expect(prepared).toMatchObject({ ok: true, applied: [{ row: testCase.id }] })
-    expect(await readLease(root, JOB, NOW)).toMatchObject({
+    expect(await readLease(root, JOB, () => NOW)).toMatchObject({
       active: true,
       lease: { runId: 'run-1' },
     })
@@ -840,7 +872,7 @@ describe('dependency run ownership', () => {
       ok: true,
       ready: true,
     })
-    expect(await readLease(root, JOB, NOW)).toBeUndefined()
+    expect(await readLease(root, JOB, () => NOW)).toBeUndefined()
   })
 
   it('journals the confirmed batch and its completion', async () => {
@@ -1827,5 +1859,325 @@ describe('upstream replacement review', () => {
     const report = await reportOf(root)
     expect(report.completedAt).toBeUndefined()
     expect(report.deferred).toEqual([])
+  })
+})
+
+describe('dependency re-check state', () => {
+  it('refuses an open that carries a failed install after a re-check selects nothing', async () => {
+    const testCase = ROW_CASES[1] as RowCase
+    const root = await tempRoot()
+    await writeCheckout(root, {
+      fixtures: { [HINDSIGHT_MANIFEST]: hindsightManifest() },
+      rows: [{ id: testCase.id, shape: 'release', pinned: testCase.current }],
+    })
+    const rows: CheckedRow[] = [updateRow(testCase)]
+    const harnessed = harness(root, { rows, exits: { install: 1 } })
+    const tool = buildDependencyTool(harnessed.seams)
+    expect(await call(tool, { action: 'check', runId: 'run-1' })).toMatchObject({ ok: true })
+    expect(
+      await call(tool, {
+        action: 'prepare',
+        runId: 'run-1',
+        assessments: [assessment(testCase.id, testCase.current, testCase.target)],
+      }),
+    ).toMatchObject({ ok: false, reason: 'command' })
+
+    // The failed pin stays in the working tree; the next check reports the row
+    // as needing attention, so no row is selected while the batch still owns
+    // the applied pin and its failed gate.
+    rows.splice(0, 1, {
+      id: testCase.id,
+      state: 'needs-attention',
+      current: testCase.target,
+      target: null,
+      latest: testCase.target,
+      detail: 'The installed pin disagrees with the inventory.',
+      releaseAvailable: true,
+    })
+    expect(await call(tool, { action: 'check', runId: 'run-1' })).toMatchObject({ ok: true })
+    const report = await reportOf(root)
+    expect(report.procedures).toHaveLength(1)
+    expect(report.gates.at(-1)).toMatchObject({ command: 'pnpm install', exitCode: 1 })
+
+    const opened = await call(tool, { action: 'open', runId: 'run-1' })
+    expect(opened).toMatchObject({ ok: false, reason: 'gate' })
+    expect(String(opened.remedy)).toMatch(/`pnpm install` exited 1/u)
+  })
+
+  it('keeps a deferred retirement through a handed-off re-check and still does not apply it', async () => {
+    const testCase = ROW_CASES[0] as RowCase
+    let clock = NOW
+    const { root, tool } = await checkoutFor(testCase, { now: () => clock })
+    expect(await call(tool, { action: 'check', runId: 'run-1' })).toMatchObject({ ok: true })
+    expect(
+      await call(tool, {
+        action: 'prepare',
+        runId: 'run-1',
+        assessments: [assessment(testCase.id, testCase.current, testCase.target, [retired()])],
+      }),
+    ).toMatchObject({ ok: true, applied: [], completed: true })
+
+    clock = NOW + 31 * 60_000
+    expect(await call(tool, { action: 'check', runId: 'run-2' })).toMatchObject({
+      ok: true,
+      sha: SHA,
+    })
+    const carried = await reportOf(root)
+    expect(carried.owner).toEqual({ job: JOB, runId: 'run-2' })
+    expect(carried.deferred.map((item) => item.row)).toEqual([testCase.id])
+    expect(carried.assessments).toHaveLength(1)
+    const batches = (await journalEntries(root)).filter((entry) => entry.kind === 'batch')
+    expect(batches.map((entry) => `${entry.runId}:${entry.phase}`)).toEqual([
+      'run-1:confirmed',
+      'run-1:consumed',
+      'run-1:expired',
+      'run-2:confirmed',
+    ])
+    expect(batches[1]?.attempt).not.toBe(batches[3]?.attempt)
+
+    // The row waiting for its migration is never applied by a no-overlap
+    // assessment after the handoff.
+    const before = await snapshot(root)
+    const prepared = await call(tool, {
+      action: 'prepare',
+      runId: 'run-2',
+      assessments: [assessment(testCase.id, testCase.current, testCase.target)],
+    })
+    expect(prepared).toMatchObject({ ok: true, applied: [] })
+    expect((await reportOf(root)).deferred).toHaveLength(1)
+    expect(changedFiles(before, await snapshot(root))).toEqual([])
+  })
+
+  it('refuses a handed-off re-assessment of an applied row as retire and leaves one record', async () => {
+    const testCase = ROW_CASES[0] as RowCase
+    let clock = NOW
+    const { root, tool } = await checkoutFor(testCase, { now: () => clock })
+    expect(await call(tool, { action: 'check', runId: 'run-1' })).toMatchObject({ ok: true })
+    expect(
+      await call(tool, {
+        action: 'prepare',
+        runId: 'run-1',
+        assessments: [assessment(testCase.id, testCase.current, testCase.target)],
+      }),
+    ).toMatchObject({ ok: true, applied: [{ row: testCase.id }] })
+
+    clock = NOW + 31 * 60_000
+    expect(await call(tool, { action: 'check', runId: 'run-2' })).toMatchObject({ ok: true })
+    const reassessed = await call(tool, {
+      action: 'prepare',
+      runId: 'run-2',
+      assessments: [assessment(testCase.id, testCase.current, testCase.target, [retired()])],
+    })
+    expect(reassessed).toMatchObject({ ok: false, reason: 'assessment' })
+    expect(String(reassessed.remedy)).toMatch(/already carries an applied procedure/u)
+    const report = await reportOf(root)
+    expect(report.deferred).toEqual([])
+    expect(report.procedures).toHaveLength(1)
+    expect(await readFile(join(root, HINDSIGHT_MANIFEST), 'utf8')).toContain(testCase.target)
+
+    // The applied update wins: the tree and the evidence still agree, so the
+    // publication guards hold, with no second record for the retired decision.
+    const opened = await call(tool, { action: 'open', runId: 'run-2' })
+    expect(opened).toMatchObject({ ok: true, ready: true })
+  })
+
+  it('invalidates an assessment when the prepared pin changes without moving HEAD', async () => {
+    const testCase = ROW_CASES[1] as RowCase
+    const { root, harness: harnessed, tool } = await checkoutFor(testCase)
+    expect(await call(tool, { action: 'check', runId: 'run-1' })).toMatchObject({ ok: true })
+    expect(
+      await call(tool, {
+        action: 'prepare',
+        runId: 'run-1',
+        assessments: [assessment(testCase.id, testCase.current, testCase.target)],
+      }),
+    ).toMatchObject({ ok: true, ready: true })
+
+    const manifest = await readFile(join(root, HINDSIGHT_MANIFEST), 'utf8')
+    await writeFile(
+      join(root, HINDSIGHT_MANIFEST),
+      manifest.replace(`"fflate": "${testCase.target}"`, '"fflate": "0.8.6"'),
+      'utf8',
+    )
+    expect(await call(tool, { action: 'check', runId: 'run-1' })).toMatchObject({ ok: true })
+    const report = await reportOf(root)
+    // The applied pin moved, so the procedure and the evidence it carried are
+    // invalidated even though HEAD did not move.
+    expect(report.procedures).toEqual([])
+    expect(report.assessments).toEqual([])
+    expect(report.gates).toEqual([])
+
+    const opened = await call(tool, { action: 'open', runId: 'run-1' })
+    expect(opened).toMatchObject({ ok: false, reason: 'assessment' })
+    expect(String(opened.remedy)).toMatch(/no recorded upstream-replacement assessment/u)
+
+    const stale = await call(tool, {
+      action: 'prepare',
+      runId: 'run-1',
+      assessments: [assessment(testCase.id, testCase.current, testCase.target)],
+    })
+    expect(stale).toMatchObject({ ok: false, reason: 'edit' })
+    expect(String(stale.remedy)).toMatch(/no longer carries/u)
+    expect(harnessed.calls).toHaveLength(4)
+  })
+})
+
+describe('dependency batch ownership', () => {
+  it('hands an applied batch to a new run with both attempts journaled', async () => {
+    const testCase = ROW_CASES[0] as RowCase
+    let clock = NOW
+    const { root, tool } = await checkoutFor(testCase, { now: () => clock })
+    expect(await call(tool, { action: 'check', runId: 'run-1' })).toMatchObject({ ok: true })
+    expect(
+      await call(tool, {
+        action: 'prepare',
+        runId: 'run-1',
+        assessments: [assessment(testCase.id, testCase.current, testCase.target)],
+      }),
+    ).toMatchObject({ ok: true, applied: [{ row: testCase.id }] })
+    const before = await snapshot(root)
+
+    clock = NOW + 31 * 60_000
+    expect(await call(tool, { action: 'check', runId: 'run-2' })).toMatchObject({
+      ok: true,
+      sha: SHA,
+    })
+    const report = await reportOf(root)
+    expect(report.owner).toEqual({ job: JOB, runId: 'run-2' })
+    expect(report.attempt).toEqual(expect.any(String))
+    expect(report.selected).toEqual([testCase.id])
+    expect(report.procedures.map((procedure) => procedure.row)).toEqual([testCase.id])
+    expect(report.assessments).toHaveLength(1)
+    expect(report.gates.every((gate) => gate.exitCode === 0)).toBe(true)
+
+    // The handoff is an attempt of its own: the previous owner's last attempt
+    // is journaled expired before the new attempt is confirmed.
+    const batches = (await journalEntries(root)).filter((entry) => entry.kind === 'batch')
+    expect(batches.map((entry) => `${entry.runId}:${entry.phase}`)).toEqual([
+      'run-1:confirmed',
+      'run-1:expired',
+      'run-2:confirmed',
+    ])
+    for (const entry of batches) {
+      expect(entry.owner).toEqual({ job: JOB, runId: entry.runId })
+      expect(entry.attempt).toEqual(expect.any(String))
+    }
+    expect(batches[0]?.attempt).not.toBe(batches[1]?.attempt)
+    expect(batches[1]?.attempt).not.toBe(batches[2]?.attempt)
+    expect(changedFiles(before, await snapshot(root))).toEqual([])
+
+    // The previous owner's write is refused and never reaches the report.
+    const stale = await call(tool, {
+      action: 'prepare',
+      runId: 'run-1',
+      assessments: [assessment(testCase.id, testCase.current, testCase.target)],
+    })
+    expect(stale).toMatchObject({ ok: false, reason: 'lease' })
+    expect(String(stale.remedy)).toMatch(/held by run "run-2"/u)
+    expect((await reportOf(root)).owner).toEqual({ job: JOB, runId: 'run-2' })
+    expect(changedFiles(before, await snapshot(root))).toEqual([])
+
+    expect(await call(tool, { action: 'open', runId: 'run-2' })).toMatchObject({
+      ok: true,
+      ready: true,
+    })
+  })
+
+  it('takes an expired batch over in a prepare with a journaled handoff', async () => {
+    const testCase = ROW_CASES[0] as RowCase
+    let clock = NOW
+    const { root, tool } = await checkoutFor(testCase, { now: () => clock })
+    expect(await call(tool, { action: 'check', runId: 'run-1' })).toMatchObject({ ok: true })
+    clock = NOW + 31 * 60_000
+
+    const prepared = await call(tool, {
+      action: 'prepare',
+      runId: 'run-2',
+      assessments: [assessment(testCase.id, testCase.current, testCase.target)],
+    })
+    expect(prepared).toMatchObject({ ok: true, applied: [{ row: testCase.id }] })
+    const report = await reportOf(root)
+    expect(report.owner).toEqual({ job: JOB, runId: 'run-2' })
+    expect(report.assessments).toHaveLength(1)
+    // The handoff is journaled before the new attempt writes the report.
+    const batches = (await journalEntries(root)).filter((entry) => entry.kind === 'batch')
+    expect(batches.map((entry) => `${entry.runId}:${entry.phase}`)).toEqual([
+      'run-1:confirmed',
+      'run-1:expired',
+    ])
+    expect(batches[1]).toMatchObject({
+      owner: { job: JOB, runId: 'run-1' },
+      attempt: expect.any(String),
+    })
+    // One fresh acquisition attempt is recorded.
+    const leases = (await journalEntries(root)).filter(
+      (entry) => entry.kind === 'lease' && entry.runId === 'run-2',
+    )
+    expect(leases.filter((entry) => entry.phase === 'confirmed')).toHaveLength(1)
+    expect(leases[0]).toMatchObject({
+      owner: { job: JOB, runId: 'run-2' },
+      attempt: expect.any(String),
+    })
+
+    // The previous owner's write is refused and leaves the new report intact.
+    const before = await snapshot(root)
+    const stale = await call(tool, {
+      action: 'prepare',
+      runId: 'run-1',
+      assessments: [assessment(testCase.id, testCase.current, testCase.target)],
+    })
+    expect(stale).toMatchObject({ ok: false, reason: 'lease' })
+    expect(changedFiles(before, await snapshot(root))).toEqual([])
+    expect((await reportOf(root)).owner).toEqual({ job: JOB, runId: 'run-2' })
+  })
+
+  it('refuses a stale attempt of an in-flight prepare after a new attempt takes over', async () => {
+    const testCase = ROW_CASES[0] as RowCase
+    let clock = NOW
+    const root = await tempRoot()
+    await writeCheckout(root, {
+      fixtures: testCase.fixtures,
+      rows: [{ id: testCase.id, shape: 'release', pinned: testCase.current }],
+    })
+    const reached = pending()
+    const release = pending()
+    const harnessed = harness(root, {
+      rows: [updateRow(testCase)],
+      now: () => clock,
+      headGate: (read) => {
+        if (read !== 2) return undefined
+        reached.resolve()
+        return release.promise
+      },
+    })
+    const tool = buildDependencyTool(harnessed.seams)
+    expect(await call(tool, { action: 'check', runId: 'run-1' })).toMatchObject({ ok: true })
+
+    const stalePrepare = call(tool, {
+      action: 'prepare',
+      runId: 'run-1',
+      assessments: [assessment(testCase.id, testCase.current, testCase.target)],
+    })
+    await reached.promise
+    clock = NOW + 31 * 60_000
+    expect(await call(tool, { action: 'check', runId: 'run-2' })).toMatchObject({ ok: true })
+    const before = await snapshot(root)
+
+    release.resolve()
+    const stale = await stalePrepare
+    expect(stale).toMatchObject({ ok: false, reason: 'lease' })
+    expect((await reportOf(root)).owner).toEqual({ job: JOB, runId: 'run-2' })
+    expect((await reportOf(root)).procedures).toEqual([])
+    expect(changedFiles(before, await snapshot(root))).toEqual([])
+    // The stale attempt ran no command and recorded no second new attempt.
+    expect(harnessed.calls).toHaveLength(0)
+    const newAttempts = (await journalEntries(root)).filter(
+      (entry) => entry.kind === 'lease' && entry.runId === 'run-2' && entry.phase === 'confirmed',
+    )
+    expect(newAttempts).toHaveLength(1)
+    const confirmed = (await journalEntries(root)).filter(
+      (entry) => entry.kind === 'batch' && entry.phase === 'confirmed',
+    )
+    expect(confirmed.map((entry) => entry.runId)).toEqual(['run-1', 'run-2'])
   })
 })

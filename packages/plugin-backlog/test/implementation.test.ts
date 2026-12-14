@@ -33,6 +33,8 @@ import {
   appendJournalEntry,
   clearClaimRecord,
   consumeReviewEvidence,
+  readCheckoutLock,
+  readClaimRecord,
   readMonitorRecord,
   releaseCheckoutLock,
   writeApproval,
@@ -146,10 +148,17 @@ async function claimChange(root: string, change: string, sha: string): Promise<v
     ref: `refs/heads/automation/claim/${change}`,
     sha,
     runId: 'run-1',
+    attempt: `claim-${change}-${sha.slice(0, 8)}`,
     acquiredAt: NOW,
     expiresAt: NOW + 600_000,
     refSha: sha,
   })
+}
+
+/** Clear one change's claim record by the identity it recorded. */
+async function clearChangeClaim(root: string, change: string): Promise<void> {
+  const claim = await readClaimRecord(root, change)
+  await clearClaimRecord(root, change, claim?.runId ?? '', claim?.attempt ?? '')
 }
 
 /** Record the automation checkout bootstrap recorded, as a real run finds it. */
@@ -328,6 +337,7 @@ describe('eligible-change selection', () => {
       ref: 'refs/heads/automation/claim/claimed',
       sha: SHA,
       runId: 'other-run',
+      attempt: 'claimed-attempt',
       acquiredAt: past,
       expiresAt: NOW + 600_000,
       refSha: SHA,
@@ -337,6 +347,7 @@ describe('eligible-change selection', () => {
       ref: 'refs/heads/automation/claim/expired',
       sha: SHA,
       runId: 'crashed-run',
+      attempt: 'expired-attempt',
       acquiredAt: past - 600_000,
       expiresAt: past,
       refSha: SHA,
@@ -658,6 +669,7 @@ describe('lane dispatch and review waits', () => {
         ref: 'refs/heads/automation/claim/auth',
         sha: SHA,
         runId: record.runId,
+        attempt: 'auth-attempt',
         acquiredAt: NOW - 60_000,
         expiresAt: record.expiresAt,
         ...(record.refSha === undefined ? {} : { refSha: record.refSha }),
@@ -873,7 +885,7 @@ describe('lane dispatch and review waits', () => {
 
     // The receipt passed the selection and expired before dispatch: the branch
     // and worktrees are created only for a revision the engine still signs.
-    await clearClaimRecord(root, 'auth')
+    await clearChangeClaim(root, 'auth')
     receiptOk = true
     const selected = (await tool.execute({ action: 'select', runId: 'run-1' }, EXEC)) as {
       candidates: Array<{ change: string }>
@@ -1370,7 +1382,8 @@ describe('implementation pull request', () => {
 
   it('refuses to open the pull request after another run took the checkout lock', async () => {
     const root = await implementationWorkspace()
-    await releaseCheckoutLock(root, 'run-1')
+    const heldLock = await readCheckoutLock(root)
+    await releaseCheckoutLock(root, 'run-1', 'implementation', heldLock?.attempt ?? '')
     await acquireRunLock(root, 'run-2')
     const gh = pullRequestStub()
     const tool = implementationTool(
@@ -2540,11 +2553,12 @@ it('clears a claim record between runs', async () => {
     ref: 'refs/heads/automation/claim/auth',
     sha: SHA,
     runId: 'run',
+    attempt: 'claim-attempt',
     acquiredAt: NOW,
     expiresAt: NOW + 1,
     refSha: SHA,
   })
-  await clearClaimRecord(root, 'auth')
+  await clearChangeClaim(root, 'auth')
   await expect(
     readFile(join(root, '.dsh', 'backlog', 'claims', 'auth.json'), 'utf8'),
   ).rejects.toMatchObject({

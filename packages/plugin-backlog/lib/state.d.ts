@@ -5,6 +5,10 @@ import type { CommandRunner } from './command.js';
  * claims, publications, the durable journal, issue dispatches, and run reports.
  * Every write is atomic; a lease, dispatch, or lock that expired is recovered,
  * while persisted records are never silently reset.
+ *
+ * A record's stable owner is the (job, runId) pair; every acquisition mints a
+ * fresh `attempt` beside it, so a late release or renewal of an earlier attempt
+ * never touches the record a newer acquisition installed.
  */
 /** State directory of one checkout. */
 export declare function stateDirectory(root: string): string;
@@ -12,10 +16,17 @@ export declare function stateDirectory(root: string): string;
 export declare function ensureStateDirectory(root: string): Promise<string>;
 /** Write one state file atomically (temp file + rename). */
 export declare function writeJsonFile(file: string, value: unknown): Promise<void>;
+/** The ownership pair one fact or record belongs to. */
+export interface Owner {
+    readonly job: string;
+    readonly runId: string;
+}
 export interface LeaseRecord {
     readonly job: string;
     readonly runId: string;
     readonly checkout: string;
+    /** Minted on every acquisition; a release names the exact attempt it owns. */
+    readonly attempt: string;
     readonly acquiredAt: number;
     readonly expiresAt: number;
 }
@@ -25,25 +36,37 @@ export interface LeaseState {
 }
 /** The lease path of one job. */
 export declare function leaseFile(root: string, job: string): string;
-/** Acquire or refresh one job lease; a live lease of another run is refused. */
+/**
+ * Acquire or refresh one job lease; a live lease of another run is refused. An
+ * expired lease is never replaced before its full identity is journaled and its
+ * expiration is reconciled, so a dead run's unfinished claims are checked first.
+ */
 export declare function acquireLease(input: {
     readonly root: string;
     readonly job: string;
     readonly runId: string;
     readonly ttlMs: number;
-    readonly now?: number;
+    readonly now?: () => number;
 }): Promise<{
     readonly acquired: boolean;
     readonly lease: LeaseRecord;
+    /** Set when the expired previous attempt still waits for reconciliation. */
+    readonly expired?: boolean;
 }>;
-/** Release one job lease when this run owns it. */
-export declare function releaseLease(root: string, job: string, runId: string): Promise<boolean>;
+/**
+ * Release one job lease when this exact attempt owns it. An expired lease is
+ * released only after its expiration was reconciled, so a late release never
+ * drops the unfinished work its identity records.
+ */
+export declare function releaseLease(root: string, job: string, runId: string, attempt: string, now?: () => number): Promise<boolean>;
 /** Read a job lease and whether it is still live. */
-export declare function readLease(root: string, job: string, now?: number): Promise<LeaseState | undefined>;
+export declare function readLease(root: string, job: string, now?: () => number): Promise<LeaseState | undefined>;
 export interface LockRecord {
     readonly job: string;
     readonly runId: string;
     readonly checkout: string;
+    /** Minted on every acquisition; a renewal or release names the exact attempt. */
+    readonly attempt: string;
     readonly acquiredAt: number;
     readonly expiresAt: number;
     readonly pid: number;
@@ -94,21 +117,24 @@ export type LockResult = {
  * covers HEAD and index work, and lane worktrees never take it.
  */
 export declare function acquireCheckoutLock(request: LockRequest): Promise<LockResult>;
-/** Extend a held checkout lock; false when this run no longer owns it. */
-export declare function renewCheckoutLock(root: string, runId: string, job: string, ttlMs: number, now?: number): Promise<boolean>;
 /**
- * Release the checkout lock when this run owns it. The job narrows ownership to
- * the exact (job, runId) pair; a caller that omits it falls back to the run id
- * alone for the older call sites that predate the pair.
+ * Extend a held checkout lock. False when the record is missing, belongs to
+ * another (job, runId, attempt), or already expired: only a new acquisition
+ * may grant an expired lock, never a renewal.
  */
-export declare function releaseCheckoutLock(root: string, runId: string, job?: string): Promise<boolean>;
+export declare function renewCheckoutLock(root: string, runId: string, job: string, attempt: string, ttlMs: number, now?: () => number): Promise<boolean>;
+/**
+ * Release the checkout lock when this exact attempt owns it. A late release
+ * from an earlier attempt never removes the record a newer attempt installed.
+ */
+export declare function releaseCheckoutLock(root: string, runId: string, job: string, attempt: string): Promise<boolean>;
 /**
  * Renew a held checkout lock until the protected operation ends. A run that
  * lost the lock stops renewing, and a cancelled run stops at once; the timer
  * never keeps the process alive, so a crashed owner still leaves an expiring
  * lock.
  */
-export declare function holdCheckoutLock(root: string, runId: string, job: string, ttlMs: number, now?: () => number, signal?: AbortSignal): () => void;
+export declare function holdCheckoutLock(root: string, runId: string, job: string, attempt: string, ttlMs: number, now?: () => number, signal?: AbortSignal): () => void;
 /** Run one HEAD/index action while holding the checkout lock and always release it. */
 export declare function withCheckoutLock<T>(request: LockRequest, action: (branch: string, lock: LockRecord) => Promise<T>): Promise<{
     readonly acquired: true;
@@ -148,11 +174,13 @@ export interface LockVerifyRequest {
     readonly runId: string;
     /** The job that acquired the lock; omitted, the run id alone names the owner. */
     readonly job?: string;
+    /** The attempt this caller acquired; omitted, any live attempt of the run owns it. */
+    readonly attempt?: string;
     readonly git: CommandRunner;
     readonly expectedBranch?: string;
     readonly expectedRevision?: string;
-    /** A pinned time, or a clock read again after the slow HEAD read. */
-    readonly now?: number | (() => number);
+    /** A clock read again after the slow HEAD read. */
+    readonly now?: () => number;
     readonly signal?: AbortSignal;
 }
 /**
@@ -283,6 +311,8 @@ export interface ClaimRecord {
     readonly ref: string;
     readonly sha: string;
     readonly runId: string;
+    /** Minted on every claim grant; a takeover installs a new attempt. */
+    readonly attempt: string;
     readonly acquiredAt: number;
     readonly expiresAt: number;
     /** Set after the GitHub Create Reference response was read back. */
@@ -293,8 +323,11 @@ export declare function writeClaimRecord(root: string, record: ClaimRecord): Pro
 export declare function readClaimRecord(root: string, change: string): Promise<ClaimRecord | undefined>;
 /** Every persisted claim record, for the read-only owner board. */
 export declare function listClaimRecords(root: string): Promise<ClaimRecord[]>;
-/** Remove a released claim record. */
-export declare function clearClaimRecord(root: string, change: string): Promise<void>;
+/**
+ * Remove a released claim record only while it is still the exact (run, attempt)
+ * observed. A late clear from an earlier attempt never removes a newer record.
+ */
+export declare function clearClaimRecord(root: string, change: string, runId: string, attempt: string): Promise<boolean>;
 /** One create that reached the tracker but whose read-back has not confirmed it yet. */
 export interface PendingPublication {
     readonly runId: string;
@@ -391,7 +424,12 @@ export type JournalPhase = 'attempted' | 'confirmed' | 'published' | 'consumed' 
 export type JournalValue = string | number | boolean | null | readonly JournalValue[] | {
     readonly [key: string]: JournalValue;
 };
-/** One recorded fact. Its kind, key, and phase are its stable identity. */
+/**
+ * One recorded fact. Its kind, key, phase, owner pair, and attempt are its
+ * dedup identity: a re-delivery under the same stable key with a new attempt is
+ * a new fact, while `owner` and `attempt` stay absent on entries written before
+ * they existed.
+ */
 export interface JournalEntry {
     readonly seq: number;
     readonly at: string;
@@ -401,6 +439,8 @@ export interface JournalEntry {
     readonly runId?: string;
     readonly issue?: number;
     readonly change?: string;
+    readonly owner?: Owner;
+    readonly attempt?: string;
     readonly data?: Readonly<Record<string, JournalValue>>;
 }
 /** The one journal document; its version is checked before any entry is used. */
@@ -416,6 +456,8 @@ export interface JournalInput {
     readonly runId?: string;
     readonly issue?: number;
     readonly change?: string;
+    readonly owner?: Owner;
+    readonly attempt?: string;
     readonly data?: Readonly<Record<string, JournalValue>>;
     /** The time the fact happened; defaults to now. */
     readonly at?: string;
@@ -432,9 +474,10 @@ export declare function journalFile(root: string): string;
 /** Read the journal; a missing file is the empty journal, an unusable one fails closed. */
 export declare function readJournal(root: string): Promise<JournalRecord | undefined>;
 /**
- * Append one fact. The same kind, key, and phase is one fact: a retried append
- * returns the recovered entry instead of recording it twice, so a restart can
- * reconcile before acting. An unusable journal fails; it is never replaced.
+ * Append one fact. The same kind, key, phase, owner pair, and attempt is one
+ * fact: a retried append returns the recovered entry instead of recording it
+ * twice, while the same stable key under a new attempt is a new fact. An
+ * unusable journal fails; it is never replaced.
  */
 export declare function appendJournalEntry(root: string, input: JournalInput): Promise<JournalAppend>;
 /**
@@ -449,6 +492,8 @@ export interface DispatchRecord {
     readonly runId: string;
     readonly stage: string;
     readonly checkout: string;
+    /** Minted on every grant; a released dispatch names the exact attempt. */
+    readonly attempt: string;
     readonly startedAt: number;
     readonly expiresAt: number;
     readonly taskId?: string;
@@ -468,7 +513,7 @@ export interface DispatchRequest {
     readonly ttlMs: number;
     readonly taskId?: string;
     readonly sessionId?: string;
-    readonly now?: number;
+    readonly now?: () => number;
 }
 export interface DispatchAcquisition {
     readonly acquired: boolean;
@@ -480,23 +525,60 @@ export interface DispatchAcquisition {
 export declare function dispatchFile(root: string, issue: number): string;
 /** Take the issue's one dispatch; a live dispatch of another run is refused. */
 export declare function acquireIssueDispatch(request: DispatchRequest): Promise<DispatchAcquisition>;
-/** Release one issue dispatch by its delivery identity; an expired one waits for reconciliation. */
-export declare function releaseIssueDispatch(root: string, issue: number, delivery: string, now?: number): Promise<boolean>;
+/**
+ * Release one issue dispatch by its owner pair and attempt; an expired one
+ * waits for its reconciliation, and a late release of an earlier attempt never
+ * removes the delivery a newer attempt installed.
+ */
+export declare function releaseIssueDispatch(root: string, issue: number, delivery: string, runId: string, attempt: string, now?: () => number): Promise<boolean>;
 /** Read an issue's dispatch and whether it is still live. */
-export declare function readIssueDispatch(root: string, issue: number, now?: number): Promise<DispatchState | undefined>;
+export declare function readIssueDispatch(root: string, issue: number, now?: () => number): Promise<DispatchState | undefined>;
+/**
+ * One piece of a dead run's work whose external state an expiry must reconcile
+ * before a new attempt may replace it.
+ */
+export interface UnfinishedWork {
+    readonly kind: 'claim' | 'dispatch' | 'publication';
+    readonly key: string;
+    readonly change?: string;
+    readonly issue?: number;
+    readonly owner?: Owner;
+    readonly attempt?: string;
+    /** The journal fact, when one recorded this work. */
+    readonly entry?: JournalEntry;
+    /** The persisted claim record, when one survived a lost response. */
+    readonly claim?: ClaimRecord;
+}
+/** One expired fact whose unfinished work the caller did not confirm settled. */
+export interface UnreconciledExpiration {
+    readonly kind: 'lease' | 'dispatch';
+    readonly fact: JournalEntry;
+    readonly unfinished: readonly UnfinishedWork[];
+}
 /** What one restart reconciled; every returned record is now journaled as expired. */
 export interface ExpirationReconciliation {
     readonly leases: readonly LeaseRecord[];
     readonly dispatches: readonly DispatchRecord[];
+    /** Expired facts left unconsumed because their external state was not confirmed. */
+    readonly unreconciled: readonly UnreconciledExpiration[];
+}
+export interface ExpirationReconcileOptions {
+    readonly clock?: () => number;
+    /**
+     * Check the external state of one expired fact's unfinished work. The fact is
+     * consumed only when this answers true; without it nothing is consumed.
+     */
+    readonly confirm?: (fact: JournalEntry, unfinished: readonly UnfinishedWork[]) => Promise<boolean>;
 }
 /**
  * Reconcile every expired lease and issue dispatch once. An expired record is
  * first journaled with its full identity — even when a later acquisition has
- * already replaced its file — then the journal records the reconciliation, so
- * a new owner never replaces an expiry whose identity was not persisted, and a
- * dispatch waits for the reconciliation before a new delivery is granted.
+ * already replaced its file — then its unfinished work is computed from the
+ * journal, and only a caller that confirmed that external state lets the fact
+ * be consumed. Without a confirmation nothing is consumed (fail closed), so a
+ * new attempt never replaces an expiry whose work was not checked.
  */
-export declare function reconcileExpiration(root: string, now?: number): Promise<ExpirationReconciliation>;
+export declare function reconcileExpiration(root: string, options?: ExpirationReconcileOptions): Promise<ExpirationReconciliation>;
 export interface ReviewEvidenceInput {
     readonly runId: string;
     readonly reviewId: string;

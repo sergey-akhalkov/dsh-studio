@@ -324,7 +324,9 @@ function lanesOf(markdown: string | undefined): string[] {
 /** The checked task numbers of a plan; the coverage a review result must name. */
 function checkedTaskIds(markdown: string): string[] {
   const ids: string[] = []
-  for (const match of markdown.matchAll(/^[ \t]*[-*+][ \t]+\[[xX]\][ \t]+(\d+(?:\.\d+)*)[ \t]+\S/gmu)) {
+  for (const match of markdown.matchAll(
+    /^[ \t]*[-*+][ \t]+\[[xX]\][ \t]+(\d+(?:\.\d+)*)[ \t]+\S/gmu,
+  )) {
     const id = match[1]
     if (id !== undefined) ids.push(id)
   }
@@ -1051,7 +1053,9 @@ async function checkoutRefusal(input: {
     git: input.git,
     ...(input.expectedBranch === undefined ? {} : { expectedBranch: input.expectedBranch }),
     ...(input.expectedRevision === undefined ? {} : { expectedRevision: input.expectedRevision }),
-    ...(input.now === undefined ? {} : { now: input.now }),
+    // shortcut: the caller pinned one action time; pass a clock that keeps the
+    // pinned reading until an action needs a later check.
+    ...(input.now === undefined ? {} : { now: () => input.now ?? Date.now() }),
     ...(input.signal === undefined ? {} : { signal: input.signal }),
   })
   if (ownership.owned) return undefined

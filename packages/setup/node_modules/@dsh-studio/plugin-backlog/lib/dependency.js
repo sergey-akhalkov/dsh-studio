@@ -2,7 +2,7 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { samePath } from './checkout.js';
 import { commandInvocation } from './command.js';
-import { acquireLease, appendJournalEntry, ensureStateDirectory, readTaskBinding, releaseLease, withCheckoutLock, writeJsonFile, } from './state.js';
+import { acquireLease, appendJournalEntry, ensureStateDirectory, readLease, readTaskBinding, reconcileExpiration, releaseLease, withCheckoutLock, writeJsonFile, } from './state.js';
 /**
  * The dependency update job: one Host-owned procedure per inventory row, the
  * upstream-replacement assessment gate, and the per-run report under
@@ -181,6 +181,25 @@ function success(action, extra) {
 export function dependencyReportFile(root) {
     return join(root, REPORT);
 }
+/** The owner pair one report belongs to; a pre-attempt report falls back to its run id. */
+function reportOwner(report) {
+    return report.owner ?? { job: JOB, runId: report.runId };
+}
+/**
+ * Journal one foreign report's explicit handoff and answer the same batch
+ * under this owner; the previous owner's last attempt is recorded expired first.
+ */
+async function handedOff(root, report, ownership) {
+    if (reportOwner(report).runId !== ownership.runId) {
+        await journalBatch(root, report, 'expired');
+    }
+    return {
+        ...report,
+        runId: ownership.runId,
+        owner: { job: ownership.job, runId: ownership.runId },
+        attempt: ownership.attempt,
+    };
+}
 async function readReport(root) {
     let text;
     try {
@@ -218,6 +237,38 @@ async function readHead(git, root, signal) {
         throw new Error(`The dependency checkout "${root}" has no readable HEAD (git exit ${String(result.exitCode)}): ${firstLine(result.stderr)}`);
     }
     return sha;
+}
+/**
+ * Whether this exact attempt still holds the live dependency lease. Every
+ * report and working-tree write is preceded by this check, so an attempt whose
+ * lease expired or was replaced never writes into the new owner's batch.
+ */
+async function stillOwns(root, seams, ownership) {
+    const lease = await readLease(root, JOB, seams.now);
+    if (lease === undefined || !lease.active)
+        return false;
+    return (lease.lease.job === ownership.job &&
+        lease.lease.runId === ownership.runId &&
+        lease.lease.attempt === ownership.attempt);
+}
+/** The refusal for an action whose lease no longer authorizes its writes. */
+function leaseLost(action) {
+    return {
+        result: failure(action, 'lease', 'The dependency lease of this attempt expired or was taken over; run action "check" in the current batch before writing again'),
+        finished: true,
+    };
+}
+/**
+ * Write one owned report, refusing before the write when this attempt lost the lease.
+ *
+ * shortcut: the lease is re-read immediately before the atomic write instead of
+ * holding it across the write; upgrade when a report write must be a compare-and-set.
+ */
+async function ownedReportWrite(root, seams, ownership, action, report) {
+    if (!(await stillOwns(root, seams, ownership)))
+        return leaseLost(action);
+    await writeReport(root, report);
+    return undefined;
 }
 /**
  * Read the inventory the checkout carries. The generated module is the same
@@ -340,12 +391,15 @@ function selectRows(rows) {
     return { selected, skipped };
 }
 /** Journal one batch fact: what a run confirmed, lost, or finished. */
-async function journalBatch(root, report, phase) {
+async function journalBatch(root, report, phase, attempt = report.attempt) {
+    const owner = reportOwner(report);
     await appendJournalEntry(root, {
         kind: 'batch',
         key: `${report.runId}/${report.sha}`,
         phase,
         runId: report.runId,
+        owner,
+        ...(attempt === undefined ? {} : { attempt }),
         data: {
             sha: report.sha,
             selected: report.selected,
@@ -405,14 +459,21 @@ async function appliedDrift(root, report) {
 async function carriedBatch(root, previous, rows, sha, inventory) {
     const procedures = [];
     let reverted = false;
+    const dropped = new Set();
     for (const procedure of previous.procedures) {
         if (await procedureIntact(root, procedure))
             procedures.push(procedure);
-        else
+        else {
             reverted = true;
+            dropped.add(procedure.row);
+        }
     }
     const byRow = new Map(rows.map((row) => [row.id, row]));
     const assessments = previous.assessments.filter((record) => {
+        // A pin that moved after it was assessed invalidates the evidence even when
+        // the fetched inventory still reports the old pair.
+        if (dropped.has(record.row))
+            return false;
         const row = byRow.get(record.row);
         return row !== undefined && 'record' in readAssessment(row, record, sha);
     });
@@ -422,7 +483,7 @@ async function carriedBatch(root, previous, rows, sha, inventory) {
     return { procedures, assessments, deferred, gates };
 }
 /** The `check` action: the shared check, the carried batch, and the selection. */
-async function checkAction(seams, root, runId, signal) {
+async function checkAction(seams, root, ownership, signal) {
     const previous = await readReport(root);
     const inventory = await readInventory(root);
     const before = await readHead(seams.git, root, signal);
@@ -448,7 +509,9 @@ async function checkAction(seams, root, runId, signal) {
         ? { procedures: [], assessments: [], deferred: [], gates: [] }
         : await carriedBatch(root, previous, rows, before, inventory.rows);
     const report = {
-        runId,
+        runId: ownership.runId,
+        owner: { job: ownership.job, runId: ownership.runId },
+        attempt: ownership.attempt,
         fetchedAt: at,
         date: at.slice(0, 10),
         sha: before,
@@ -462,12 +525,17 @@ async function checkAction(seams, root, runId, signal) {
         gates: carried.gates,
         pullRequest: null,
     };
-    await writeReport(root, report);
-    // A competing run's batch survives on record as expired before this one is
-    // confirmed; a repeated check by the same run is the same confirmed batch.
-    if (previous !== undefined && previous.runId !== runId) {
+    // A stale attempt never writes into the batch: the lease must still be this
+    // exact acquisition before the handoff and the report are written.
+    if (!(await stillOwns(root, seams, ownership)))
+        return leaseLost('check');
+    // A competing owner's batch survives on record as expired before this one is
+    // confirmed and replaces the report; a repeated check by the same owner is
+    // the same batch under a new attempt.
+    if (previous !== undefined && reportOwner(previous).runId !== ownership.runId) {
         await journalBatch(root, previous, 'expired');
     }
+    await writeReport(root, report);
     await journalBatch(root, report, 'confirmed');
     return {
         result: success('check', {
@@ -866,7 +934,7 @@ function driftRemedy(procedure) {
     return `The working tree no longer carries the prepared ${procedure.target} of row "${procedure.row}"; restore the prepared documents or run action "check" again`;
 }
 /** The `prepare` action: assessments, retirement routing, then routine rows. */
-async function prepareAction(seams, root, input, signal) {
+async function prepareAction(seams, root, ownership, input, signal) {
     const report = await readReport(root);
     if (report === undefined) {
         return {
@@ -927,20 +995,53 @@ async function prepareAction(seams, root, input, signal) {
     // A retry after a failed command re-runs the gate even though every edit is
     // already applied; a resumed run with green gates applies nothing.
     const runGate = routine.length > 0 && (pending.length > 0 || failedGates || report.gates.length === 0);
+    // With no routine row left there is no retry path: a carried failed gate or
+    // an applied procedure without its gate result is never completed silently.
+    if (routine.length === 0) {
+        const failed = report.gates.find((gate) => gate.exitCode !== 0);
+        if (failed !== undefined) {
+            return {
+                result: failure('prepare', 'gate', `\`${failed.command}\` exited ${String(failed.exitCode)}${failed.firstError === undefined ? '' : `: ${failed.firstError}`}; no batch may complete until every gate passes`),
+                finished: false,
+            };
+        }
+        if (report.procedures.length > 0 && report.gates.length === 0) {
+            return {
+                result: failure('prepare', 'gate', 'The row procedures recorded no gate; run action "prepare" so the publication gate has a result'),
+                finished: false,
+            };
+        }
+    }
     // The assessments are the gate on every procedure: persist them first, so a
     // command failure or a later restart still reads the evidence they ran on.
     const assessed = {
         ...report,
+        owner: { job: ownership.job, runId: ownership.runId },
+        attempt: ownership.attempt,
         assessments: resolved.records,
         deferred,
     };
-    await writeReport(root, assessed);
+    // A new owner takes an expired batch over here only through a journaled
+    // handoff; the previous owner's last report is recorded expired before the
+    // report is rewritten under this attempt.
+    if (!(await stillOwns(root, seams, ownership)))
+        return leaseLost('prepare');
+    if (reportOwner(report).runId !== ownership.runId) {
+        await journalBatch(root, report, 'expired');
+    }
+    const assessedLost = await ownedReportWrite(root, seams, ownership, 'prepare', assessed);
+    if (assessedLost !== undefined)
+        return assessedLost;
     if (!runGate) {
         const completedAt = report.completedAt ?? (routine.length === 0 ? new Date(seams.now()).toISOString() : undefined);
         if (completedAt !== undefined) {
             const completed = { ...assessed, completedAt };
-            await writeReport(root, completed);
-            await journalBatch(root, completed, 'consumed');
+            const completedLost = await ownedReportWrite(root, seams, ownership, 'prepare', completed);
+            if (completedLost !== undefined)
+                return completedLost;
+            if (!(await stillOwns(root, seams, ownership)))
+                return leaseLost('prepare');
+            await journalBatch(root, completed, 'consumed', ownership.attempt);
             return {
                 result: success('prepare', {
                     sha: report.sha,
@@ -970,6 +1071,8 @@ async function prepareAction(seams, root, input, signal) {
     const plan = await planEdits(root, report, pending);
     if ('remedy' in plan)
         return { result: failure('prepare', 'edit', plan.remedy), finished: false };
+    if (!(await stillOwns(root, seams, ownership)))
+        return leaseLost('prepare');
     await writeDocuments(root, plan.files);
     // Record the applied rows before the commands run: a failing gate leaves the
     // working tree and the report naming exactly what was applied.
@@ -984,7 +1087,9 @@ async function prepareAction(seams, root, input, signal) {
         })),
     ];
     const staged = { ...assessed, procedures };
-    await writeReport(root, staged);
+    const stagedLost = await ownedReportWrite(root, seams, ownership, 'prepare', staged);
+    if (stagedLost !== undefined)
+        return stagedLost;
     // The gate covers every applied row, including the rows an earlier run
     // applied and a re-check carried: the commands are idempotent and the
     // verification must see the whole tree.
@@ -993,10 +1098,17 @@ async function prepareAction(seams, root, input, signal) {
     for (const step of STEPS) {
         if (!needed.has(step))
             continue;
+        if (!(await stillOwns(root, seams, ownership)))
+            return leaseLost('prepare');
         const gate = await runStep(seams.run, root, step, signal);
         gates.push(gate);
         if (gate.exitCode !== 0) {
-            await writeReport(root, { ...staged, gates });
+            const failedLost = await ownedReportWrite(root, seams, ownership, 'prepare', {
+                ...staged,
+                gates,
+            });
+            if (failedLost !== undefined)
+                return failedLost;
             return {
                 result: failure('prepare', 'command', `\`${gate.command}\` exited ${String(gate.exitCode)}${gate.firstError === undefined ? '' : `: ${gate.firstError}`}; the applied edits stay in the working tree and no pull request may open`),
                 finished: false,
@@ -1004,7 +1116,9 @@ async function prepareAction(seams, root, input, signal) {
         }
     }
     const finalReport = { ...staged, gates };
-    await writeReport(root, finalReport);
+    const finalLost = await ownedReportWrite(root, seams, ownership, 'prepare', finalReport);
+    if (finalLost !== undefined)
+        return finalLost;
     return {
         result: success('prepare', {
             sha: report.sha,
@@ -1083,7 +1197,7 @@ async function findOpenPullRequest(seams, root, signal) {
     return { open: false };
 }
 /** The `open` action: every guard that must hold before publication. */
-async function openAction(seams, root, signal) {
+async function openAction(seams, root, ownership, signal) {
     const report = await readReport(root);
     if (report === undefined) {
         return {
@@ -1113,6 +1227,22 @@ async function openAction(seams, root, signal) {
             finished: false,
         };
     }
+    // A carried gate result describes the tree even when the re-check no longer
+    // selects its row: a failed gate with no routine row left still blocks, and an
+    // applied procedure without any gate result is incomplete evidence.
+    const failed = report.gates.find((gate) => gate.exitCode !== 0);
+    if (failed !== undefined) {
+        return {
+            result: failure('open', 'gate', `\`${failed.command}\` exited ${String(failed.exitCode)}${failed.firstError === undefined ? '' : `: ${failed.firstError}`}; no pull request may open until every gate passes`),
+            finished: false,
+        };
+    }
+    if (report.procedures.length > 0 && report.gates.length === 0) {
+        return {
+            result: failure('open', 'gate', 'The row procedures recorded no gate; run action "prepare" so the publication gate has a result'),
+            finished: false,
+        };
+    }
     const routine = report.selected.filter((id) => !deferredRows.has(id));
     const unsupported = routine.find((id) => !PROCEDURES.has(id));
     if (unsupported !== undefined) {
@@ -1134,7 +1264,9 @@ async function openAction(seams, root, signal) {
         };
     }
     if (routine.length === 0) {
-        await journalBatch(root, report, 'consumed');
+        if (!(await stillOwns(root, seams, ownership)))
+            return leaseLost('open');
+        await journalBatch(root, await handedOff(root, report, ownership), 'consumed', ownership.attempt);
         return {
             result: success('open', {
                 sha: report.sha,
@@ -1147,19 +1279,6 @@ async function openAction(seams, root, signal) {
             finished: true,
         };
     }
-    const failed = report.gates.find((gate) => gate.exitCode !== 0);
-    if (failed !== undefined) {
-        return {
-            result: failure('open', 'gate', `\`${failed.command}\` exited ${String(failed.exitCode)}${failed.firstError === undefined ? '' : `: ${failed.firstError}`}; no pull request may open until every gate passes`),
-            finished: false,
-        };
-    }
-    if (report.gates.length === 0) {
-        return {
-            result: failure('open', 'gate', 'The row procedures recorded no gate; run action "prepare" so the publication gate has a result'),
-            finished: false,
-        };
-    }
     const existing = await findOpenPullRequest(seams, root, signal);
     if ('remedy' in existing) {
         return { result: failure('open', 'github', existing.remedy), finished: false };
@@ -1170,7 +1289,9 @@ async function openAction(seams, root, signal) {
             finished: false,
         };
     }
-    await journalBatch(root, report, 'consumed');
+    if (!(await stillOwns(root, seams, ownership)))
+        return leaseLost('open');
+    await journalBatch(root, await handedOff(root, report, ownership), 'consumed', ownership.attempt);
     return {
         result: success('open', {
             sha: report.sha,
@@ -1189,16 +1310,38 @@ async function openAction(seams, root, signal) {
 async function withRun(seams, root, runId, options, action) {
     const ttlMinutes = options.ttlMinutes !== undefined && options.ttlMinutes > 0 ? options.ttlMinutes : 30;
     const ttlMs = ttlMinutes * 60_000;
+    // An expired lease authorizes no dependent action until its expiration is
+    // reconciled. The dependency job journals no claim, dispatch, or publication,
+    // so its own batch expiry consumes here; external work under the same run id
+    // belongs to another job and is never confirmed from this tool.
+    const previous = await readLease(root, JOB, seams.now);
+    if (previous !== undefined && !previous.active) {
+        const reconciled = await reconcileExpiration(root, {
+            clock: seams.now,
+            confirm: async () => false,
+        });
+        const stuck = reconciled.unreconciled.find((item) => item.fact.kind === 'lease' &&
+            item.fact.key === `${JOB}/${previous.lease.runId}` &&
+            (item.fact.attempt ?? '') === previous.lease.attempt);
+        if (stuck !== undefined) {
+            const work = stuck.unfinished.map((item) => `${item.kind} "${item.key}"`).join(', ');
+            return failure('run', 'expired', `The expired dependency lease of run "${previous.lease.runId}" still carries unfinished work (${work}); settle it through its owning tool before another dependency action`);
+        }
+    }
     const lease = await acquireLease({
         root,
         job: JOB,
         runId,
         ttlMs,
-        now: seams.now(),
+        now: seams.now,
     });
     if (!lease.acquired) {
+        if (lease.expired === true) {
+            return failure('run', 'expired', `The dependency lease of run "${lease.lease.runId}" expired and its unfinished work was not reconciled; settle it and retry`);
+        }
         return failure('run', 'lease', `The dependency update lease is held by run "${lease.lease.runId}"; wait for it to finish or expire`);
     }
+    const ownership = { job: JOB, runId, attempt: lease.lease.attempt };
     const waitMs = options.waitSeconds !== undefined && options.waitSeconds >= 0 ? options.waitSeconds * 1000 : 0;
     const lock = await withCheckoutLock({
         root,
@@ -1211,10 +1354,10 @@ async function withRun(seams, root, runId, options, action) {
         now: seams.now,
         ...(options.expectedBranch === undefined ? {} : { expectedBranch: options.expectedBranch }),
         ...(options.signal === undefined ? {} : { signal: options.signal }),
-    }, async (branch) => ({ branch, outcome: await action(options.signal) }));
+    }, async (branch) => ({ branch, outcome: await action(ownership, options.signal) }));
     if (!lock.acquired) {
         // The checkout was never touched, so this run owns no batch to hold.
-        await releaseLease(root, JOB, runId);
+        await releaseLease(root, JOB, runId, ownership.attempt, seams.now);
         if (lock.reason === 'branch') {
             return failure('run', 'branch', `The dependency checkout is on "${lock.branch}", not the expected "${lock.expected}"; check out the expected branch and retry`);
         }
@@ -1222,8 +1365,9 @@ async function withRun(seams, root, runId, options, action) {
     }
     // The lease covers the whole batch: check, prepare, and open are one run's
     // work, so only a finished batch (or a dead run's expiry) frees the slot.
-    if (lock.value.outcome.finished)
-        await releaseLease(root, JOB, runId);
+    if (lock.value.outcome.finished) {
+        await releaseLease(root, JOB, runId, ownership.attempt, seams.now);
+    }
     // The branch is read only after the lock is acquired; the result carries it
     // so the run can prove which branch the procedures edited.
     return { ...lock.value.outcome.result, branch: lock.value.branch };
@@ -1296,12 +1440,12 @@ export function buildDependencyTool(seams) {
                 ...(typeof record.ttlMinutes === 'number' ? { ttlMinutes: record.ttlMinutes } : {}),
                 ...(exec.signal === undefined ? {} : { signal: exec.signal }),
             };
-            const outcome = await withRun(seams, root, runId, options, async (signal) => {
+            const outcome = await withRun(seams, root, runId, options, async (ownership, signal) => {
                 if (action === 'check')
-                    return checkAction(seams, root, runId, signal);
+                    return checkAction(seams, root, ownership, signal);
                 if (action === 'prepare')
-                    return prepareAction(seams, root, assessments, signal);
-                return openAction(seams, root, signal);
+                    return prepareAction(seams, root, ownership, assessments, signal);
+                return openAction(seams, root, ownership, signal);
             });
             return { ...outcome, action };
         },

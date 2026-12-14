@@ -95,7 +95,10 @@ describe('implementation claim', () => {
       },
     ])
     expect(result).toMatchObject({ created: true, claim: { refSha: SHA, runId: 'run-1' } })
-    expect(await activeClaim(root, 'one', 2_000)).toMatchObject({ runId: 'run-1', refSha: SHA })
+    expect(await activeClaim(root, 'one', () => 2_000)).toMatchObject({
+      runId: 'run-1',
+      refSha: SHA,
+    })
   })
 
   it('refuses a second live claim without touching the ref', async () => {
@@ -202,7 +205,10 @@ describe('implementation claim', () => {
       method: 'GET',
       path: '/repos/owner/name/git/ref/heads/automation/claim/one',
     })
-    expect(await activeClaim(root, 'one', 2_500)).toMatchObject({ runId: 'run-1', refSha: SHA })
+    expect(await activeClaim(root, 'one', () => 2_500)).toMatchObject({
+      runId: 'run-1',
+      refSha: SHA,
+    })
   })
 
   it('keeps the record when the first create completes during the retry POST', async () => {
@@ -385,6 +391,7 @@ describe('implementation claim', () => {
       ref: claimRef('one'),
       sha: SHA,
       runId: 'run-1',
+      attempt: 'attempt-1',
       acquiredAt: 1_000,
       expiresAt: 9_000,
     })
@@ -416,6 +423,7 @@ describe('implementation claim', () => {
       ref: claimRef('one'),
       sha: SHA,
       runId: 'run-1',
+      attempt: 'attempt-1',
       acquiredAt: 1_000,
       expiresAt: 9_000,
     })
@@ -442,6 +450,7 @@ describe('implementation claim', () => {
       ref: claimRef('one'),
       sha: SHA,
       runId: 'run-1',
+      attempt: 'attempt-1',
       acquiredAt: 1_000,
       expiresAt: 2_000,
       refSha: SHA,
@@ -499,6 +508,7 @@ describe('implementation claim', () => {
       ref: claimRef('one'),
       sha: SHA,
       runId: 'run-1',
+      attempt: 'attempt-1',
       acquiredAt: 10_000,
       expiresAt: 20_000,
       refSha: SHA,
@@ -532,7 +542,7 @@ describe('implementation claim', () => {
     })
     expect(await readClaimRecord(root, 'one')).toBeUndefined()
     // A later tick can select the change again: no record and no live claim.
-    expect(await activeClaim(root, 'one', 12_000)).toBeUndefined()
+    expect(await activeClaim(root, 'one', () => 12_000)).toBeUndefined()
   })
 
   it('releases an expired claim without an owner and refuses a bad identity', async () => {
@@ -543,6 +553,7 @@ describe('implementation claim', () => {
       ref: claimRef('one'),
       sha: SHA,
       runId: 'run-1',
+      attempt: 'attempt-1',
       acquiredAt: 1_000,
       expiresAt: 2_000,
       refSha: SHA,
@@ -570,5 +581,70 @@ describe('implementation claim', () => {
         now: 1_000,
       }),
     ).rejects.toThrow(/owner\/name/u)
+  })
+
+  it('distinguishes a takeover from a late release of the earlier attempt', async () => {
+    const root = await tempRoot()
+    let refSha: string | undefined
+    const { api } = fakeApi((request) => {
+      if (request.method === 'POST') {
+        refSha = (request.body as { sha?: string }).sha
+        return created(refSha)
+      }
+      if (request.method === 'DELETE') {
+        const existed = refSha !== undefined
+        refSha = undefined
+        return { status: existed ? 204 : 404, data: {} }
+      }
+      return { status: 500, data: {} }
+    })
+    const create = (runId: string, now: number) =>
+      createClaim({
+        root,
+        repository: REPOSITORY,
+        change: 'one',
+        sha: SHA,
+        runId,
+        ttlMs: 1_000,
+        token: 'app-token',
+        api,
+        now,
+      })
+    const first = await create('run-1', 1_000)
+    if (!first.created) throw new Error('the first claim was not created')
+    const second = await create('run-2', 3_000)
+    if (!second.created) throw new Error('the takeover was not created')
+    expect(second.claim.runId).toBe('run-2')
+    expect(second.claim.attempt).not.toBe(first.claim.attempt)
+    // The expired run's attempt never releases the record the takeover owns.
+    await expect(
+      releaseClaim({
+        root,
+        repository: REPOSITORY,
+        change: 'one',
+        token: 'app-token',
+        api,
+        runId: 'run-1',
+        attempt: first.claim.attempt,
+        now: 3_100,
+      }),
+    ).resolves.toEqual({ released: false, reason: 'not-owner' })
+    expect(await readClaimRecord(root, 'one')).toMatchObject({
+      runId: 'run-2',
+      attempt: second.claim.attempt,
+    })
+    await expect(
+      releaseClaim({
+        root,
+        repository: REPOSITORY,
+        change: 'one',
+        token: 'app-token',
+        api,
+        runId: 'run-2',
+        attempt: second.claim.attempt,
+        now: 3_100,
+      }),
+    ).resolves.toEqual({ released: true })
+    expect(await readClaimRecord(root, 'one')).toBeUndefined()
   })
 })
