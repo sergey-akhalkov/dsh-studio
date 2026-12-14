@@ -6,6 +6,11 @@ import type { ToolRuntime } from '@deepseek-ai/dsh-tools'
 import { isRange, RANGES, type Range, rangeWindow } from './aggregate.js'
 import { SessionCache } from './cache.js'
 import { type PluginConfig, parseConfig } from './config.js'
+import {
+  collectProjectEvidence,
+  PROJECT_EVIDENCE_SERVICE,
+  type ProjectEvidenceApi,
+} from './evidence.js'
 import type { MetricValues } from './hypotheses.js'
 import { FULL_WINDOW } from './metrics.js'
 import { type InstalledPluginRead, installedPlugins } from './plugins.js'
@@ -290,6 +295,23 @@ export async function computeReport(
 export function apply(ctx: HostContext, rawConfig?: Config): void {
   const config = parseConfig(rawConfig)
   const cache = new SessionCache()
+  const sessionQuery = (ctx as unknown as { sessionQuery: SessionQueryService }).sessionQuery
+  const evidenceApi: ProjectEvidenceApi = {
+    collectProjectEvidence: (query) =>
+      collectProjectEvidence({
+        query: sessionQuery,
+        root: query.root,
+        from: query.from,
+        to: query.to,
+        ...(query.exclude === undefined ? {} : { exclude: query.exclude }),
+        idleGapMinutes: config.idleGapMinutes,
+      }),
+  }
+  // Optional integration service: the report route stays the public surface.
+  const provide = (ctx as unknown as { provide?: (name: string, value: unknown) => void }).provide
+  if (typeof provide === 'function') {
+    provide.call(ctx, PROJECT_EVIDENCE_SERVICE, evidenceApi)
+  }
   // shortcut: a 10-second report cache, fine for a dashboard and refreshed by
   // reopening after the TTL; move to an event-driven invalidation if writes
   // ever need to show immediately.

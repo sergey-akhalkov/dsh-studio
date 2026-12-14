@@ -8,15 +8,15 @@ committed contracts. The serial integration tail owns shared Host registration a
 
 ## 1. Project-scoped evidence source — `packages/plugin-observability/src/host/`, `packages/plugin-observability/test/`
 
-- [ ] 1.1 Expose the existing trajectory reader and episode calculations through an internal read-only
+- [x] 1.1 Expose the existing trajectory reader and episode calculations through an internal read-only
       integration boundary for a validated project population and explicit time bounds. Verify the public
       report route, dashboard ranges, configuration, and persistence behavior remain unchanged.
-- [ ] 1.2 Reuse inherited-event exclusion, descendant joins, interval clipping, merged overlap duration,
+- [x] 1.2 Reuse inherited-event exclusion, descendant joins, interval clipping, merged overlap duration,
       distributions, and coverage calculations. Add fixtures for nested tools, parallel children, an
       interval crossing midnight, an unlinked child, and an empty sample.
-- [ ] 1.3 Exclude research sessions and their descendants while preserving unrelated project sessions.
+- [x] 1.3 Exclude research sessions and their descendants while preserving unrelated project sessions.
       Verify that an unrelated root and an unresolved scope cannot broaden collection to every workspace.
-- [ ] 1.4 Verify current and previous equal windows, incomplete seven-day and thirty-day history,
+- [x] 1.4 Verify current and previous equal windows, incomplete seven-day and thirty-day history,
       unavailable percentiles, and bounded omissions. Run the affected observability reader, episode,
       metric, process, and report suites and confirm that collection writes no files.
 
