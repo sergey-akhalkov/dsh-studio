@@ -2378,6 +2378,148 @@ describe('retro fresh checkpoint', () => {
     expect(staleSteers.filter((text) => text.includes('UNCHECKED')).length).toBe(1)
     expect(staleSteers.length).toBeLessThanOrEqual(4)
   })
+
+  it('settles a valid continue checkpoint across turns without a second retro obligation', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await tempWorkspace()
+    const host = fakeHost(workspace)
+    apply(host.ctx as never)
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    const preStep = async (turn: number): Promise<void> => {
+      await host.emit(
+        'agent/pre-step',
+        {
+          agent: host.agent,
+          turn,
+          step: 1,
+          messages: [],
+          signal: new AbortController().signal,
+          modelSelection: { provider: 'p', model: 'm' },
+        },
+        async () => ({ kind: 'continue' }),
+      )
+    }
+    const progress = async (turn: number): Promise<void> => {
+      for (const [index, name] of ['read', 'read', 'read', 'read', 'write'].entries()) {
+        await host.emit(
+          'tools/result',
+          {
+            agent: host.agent,
+            callId: `call-${String(turn)}-${String(index)}`,
+            name,
+            arguments: name === 'write' ? { file_path: 'src/app.ts' } : {},
+          },
+          { isError: false, content: [{ type: 'text', text: 'ok' }] },
+        )
+      }
+      await host.emit(
+        'tools/result',
+        {
+          agent: host.agent,
+          callId: `checkpoint-call-${String(turn)}`,
+          name: 'work_checkpoint',
+          arguments: {},
+        },
+        { isError: false, content: [{ type: 'text', text: 'checkpoint recorded' }] },
+      )
+    }
+    const runs = await import('../src/host/runs.ts')
+    const { HostAuth } = await import('../src/host/host-auth.ts')
+    const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+    const retroFor = async (
+      turn: number,
+    ): Promise<{ id: string; context: Record<string, unknown> } | undefined> => {
+      let found: { id: string; context: Record<string, unknown> } | undefined
+      await waitFor(async () => {
+        found = (await runs.listAuthenticatedRuns(workspace, auth)).find(
+          (entry) =>
+            entry.definition.id === 'retro' &&
+            String(entry.context.checkpoint ?? '').endsWith(`/${String(turn)}.json`),
+        ) as typeof found
+        return found !== undefined
+      })
+      return found
+    }
+    const validRecord = (turn: number, target: string): string =>
+      JSON.stringify({
+        checkpoint: `checkpoint-${String(turn)}-aaaaaaaa`,
+        outcome: 'continue',
+        turn,
+        lanes: [],
+        next: 'continue the work',
+        bottleneckAge: 0,
+        bottleneck: {
+          id: `guard-${String(turn)}`,
+          owner: 'lead',
+          action: 'lead_action',
+          blockingLanes: ['edit'],
+          targets: [target],
+        },
+      })
+    const remedy = async (turn: number, target: string): Promise<void> => {
+      await host.emit(
+        'tools/result',
+        {
+          agent: host.agent,
+          callId: `remedy-call-${String(turn)}`,
+          name: 'edit',
+          arguments: { file_path: target },
+        },
+        { isError: false, content: [{ type: 'text', text: 'ok' }] },
+      )
+    }
+    const sessionKey = createHash('sha256').update('session-1').digest('hex').slice(0, 16)
+    const writeRecord = async (turn: number, target: string): Promise<void> => {
+      const path = join(workspace, '.dsh', 'work-checkpoints', sessionKey, `${String(turn)}.json`)
+      await mkdir(dirname(path), { recursive: true })
+      await writeFile(path, validRecord(turn, target), 'utf8')
+    }
+    // Turn 1: a valid continue record and its executed remedy exist before the close.
+    await preStep(1)
+    await progress(1)
+    await remedy(1, 'src/app.ts')
+    await writeRecord(1, 'src/app.ts')
+    await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
+    const first = await retroFor(1)
+    await waitFor(async () => {
+      const stored = await runs.readAuthenticatedRun(workspace, first?.id ?? '', auth)
+      return stored?.status === 'completed'
+    })
+    const settled = await runs.readAuthenticatedRun(workspace, first?.id ?? '', auth)
+    expect(settled?.steps.map((step) => step.state)).toEqual(['done', 'done'])
+    const steersAfterFirst = host.steers.length
+    expect(
+      host.steers
+        .map((message) =>
+          ((message as { content?: Array<{ text?: string }> }).content ?? [])
+            .map((block) => block.text ?? '')
+            .join(''),
+        )
+        .filter((text) =>
+          /older than the configured step interval|survived|does not match/u.test(text),
+        ),
+    ).toEqual([])
+
+    // Turn 2: a fresh checkpoint settles its own run, leaving no second open retro.
+    await preStep(2)
+    await progress(2)
+    await remedy(2, 'src/next.ts')
+    await writeRecord(2, 'src/next.ts')
+    await host.emit('agent/turn-stopping', { agent: host.agent, turn: 2 })
+    const second = await retroFor(2)
+    await waitFor(async () => {
+      const stored = await runs.readAuthenticatedRun(workspace, second?.id ?? '', auth)
+      return stored?.status === 'completed'
+    })
+    // A further close of the same turn adds no second retro obligation.
+    await host.emit('agent/turn-stopping', { agent: host.agent, turn: 2 })
+    const all = await runs.listAuthenticatedRuns(workspace, auth)
+    const retro = all.filter((entry) => entry.definition.id === 'retro')
+    expect(
+      retro.filter((entry) => entry.status === 'running' || entry.status === 'blocked'),
+    ).toEqual([])
+    expect(host.steers.slice(steersAfterFirst), JSON.stringify(host.steers)).toEqual([])
+  })
 })
 
 describe('verify auto-start', () => {
