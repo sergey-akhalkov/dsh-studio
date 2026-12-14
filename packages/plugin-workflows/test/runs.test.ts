@@ -338,7 +338,7 @@ describe('run store', () => {
   })
 
   it('merges phase facts from a replacement attempt without losing established events', () => {
-    const workspace = 'C:/workflows-phase-merge'
+    const workspace = '/workspace'
     const run = createRun({
       definition: 'task-review',
       trigger: 'turn.stopping',
