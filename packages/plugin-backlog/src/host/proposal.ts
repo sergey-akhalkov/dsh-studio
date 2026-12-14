@@ -5,15 +5,18 @@ import { samePath } from './checkout.js'
 import { type CommandRunner, commandInvocation } from './command.js'
 import { type BacklogConfig, jobById, readBacklogConfig } from './config.js'
 import { appTokenEnv, isAppLogin } from './github.js'
+import { transitionIssueLabels } from './publisher.js'
 import {
   type IdentityRecord,
   type PendingProposalPublication,
   type ProposalRunRecord,
   readCheckoutLock,
   readIdentity,
+  readIssueBinding,
   readProposalRun,
   readSelection,
   readTaskBinding,
+  updateIssueBinding,
   writeProposalRun,
   writeSelection,
 } from './state.js'
@@ -1081,16 +1084,33 @@ async function confirmProposalPullRequest(input: ConfirmProposalInput): Promise<
   if (input.stageLabel !== undefined && !labels.includes(input.stageLabel)) {
     fail(`the created pull request read back without the "${input.stageLabel}" label`)
   }
-  const readBody = typeof viewed.body === 'string' ? viewed.body : ''
+  let readBody = typeof viewed.body === 'string' ? viewed.body : ''
   if (CLOSING_KEYWORD.test(readBody)) {
     fail('the created pull request read back with a GitHub issue-closing keyword')
   }
-  for (const issue of input.issues) {
-    const exactRef = readBody
-      .split(/\r?\n/u)
-      .some((line) => line.trim() === `Refs #${String(issue)}`)
-    if (!exactRef) {
-      fail(`the created pull request read back without "Refs #${String(issue)}"`)
+  const missingRefs = (body: string): number[] =>
+    input.issues.filter(
+      (issue) => !body.split(/\r?\n/u).some((line) => line.trim() === `Refs #${String(issue)}`),
+    )
+  let missing = missingRefs(readBody)
+  if (missing.length > 0) {
+    // A body that already names another issue is a mismatched backlink, not a
+    // missing one: refuse it. Only a wholly absent backlink block is repaired.
+    if (readBody.split(/\r?\n/u).some((line) => /^Refs #\d+$/u.test(line.trim()))) {
+      fail(`the created pull request read back without "Refs #${String(missing[0])}"`)
+    }
+    const repaired = await repairProposalBacklink({
+      root: input.root,
+      gh: input.gh,
+      token: input.token,
+      number: input.number,
+      issues: input.issues,
+      ...(input.signal === undefined ? {} : { signal: input.signal }),
+    })
+    readBody = repaired.body
+    missing = missingRefs(readBody)
+    if (missing.length > 0) {
+      fail(`the created pull request read back without "Refs #${String(missing[0])}"`)
     }
   }
   const author = isRecord(viewed.author) ? viewed.author.login : undefined
@@ -1162,12 +1182,94 @@ async function resolvePendingPublication(
     stageLabel: input.config.labels.changeProposal,
     appLogin: await appLoginOf(input),
   })
+  await finalizeProposalIssues(input, confirmed, pending.issues)
   await writeProposalRun(input.root, {
     runId: run.runId,
     used: [...new Set([...pending.usedBefore, ...pending.issues])],
     published: pending.publishedBefore + 1,
   })
   return confirmed
+}
+
+/**
+ * Repair any missing issue backlink and complete the explicit proposal request
+ * transition on every covered issue before the run records completion.
+ */
+async function finalizeProposalIssues(
+  input: Pick<OpenProposalInput, 'root' | 'gh' | 'token' | 'config' | 'signal'>,
+  opened: OpenedProposal,
+  issues: readonly number[],
+): Promise<void> {
+  await repairProposalBacklink({
+    root: input.root,
+    gh: input.gh,
+    token: input.token,
+    number: opened.number,
+    issues,
+    ...(input.signal === undefined ? {} : { signal: input.signal }),
+  })
+  for (const issue of issues) {
+    const viewed = await input.gh.run(
+      'gh',
+      ['issue', 'view', String(issue), '--json', 'number,labels'],
+      {
+        cwd: input.root,
+        env: appTokenEnv(input.token),
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+      },
+    )
+    if (viewed.exitCode !== 0) continue
+    let labels: string[] = []
+    try {
+      const parsed = JSON.parse(viewed.stdout) as unknown
+      if (
+        typeof parsed === 'object' &&
+        parsed !== null &&
+        Array.isArray((parsed as { labels?: unknown }).labels)
+      ) {
+        labels = ((parsed as { labels: unknown[] }).labels ?? []).flatMap((entry) =>
+          typeof entry === 'string'
+            ? [entry]
+            : typeof entry === 'object' &&
+                entry !== null &&
+                typeof (entry as { name?: unknown }).name === 'string'
+              ? [(entry as { name: string }).name]
+              : [],
+        )
+      }
+    } catch {
+      continue
+    }
+    if (!labels.includes(input.config.labels.propose)) continue
+    await transitionIssueLabels({
+      root: input.root,
+      issue,
+      add: [input.config.labels.proposeDone],
+      remove: [input.config.labels.propose],
+      token: input.token,
+      gh: input.gh,
+      ...(input.signal === undefined ? {} : { signal: input.signal }),
+    })
+    const binding = await readIssueBinding(input.root, issue)
+    if (binding !== undefined) {
+      const at = new Date().toISOString()
+      await updateIssueBinding(input.root, issue, (current) => ({
+        ...current,
+        stage: 'propose',
+        stageHistory: [
+          ...current.stageHistory,
+          {
+            stage: 'propose',
+            event: `pull-request:${String(opened.number)}`,
+            status: 'completed',
+            at,
+            change: opened.branch.replace(/^automation\/change\//u, ''),
+          },
+        ],
+        updatedAt: at,
+      }))
+    }
+  }
 }
 
 /**
@@ -1455,6 +1557,7 @@ export async function openProposal(input: OpenProposalInput): Promise<OpenedProp
     used: counted.used,
     published: counted.published,
   })
+  await finalizeProposalIssues(input, confirmed, issues)
   return confirmed
 }
 

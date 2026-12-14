@@ -1321,6 +1321,7 @@ function pullRequestStub(
           baseRefName: 'main',
           body: overrides.body ?? 'Refs #7',
           state: 'OPEN',
+          labels: [{ name: 'automation' }, { name: 'openspec-change-applying' }],
         }),
       )
     }
@@ -3509,6 +3510,7 @@ function publishableStub(
             body: 'Refs #7',
             state: 'OPEN',
             url: 'https://github.com/owner/repo/pull/77',
+            labels: [{ name: 'automation' }, { name: 'openspec-change-applying' }],
           }),
         )
       )
@@ -3587,6 +3589,7 @@ describe('publication intent', () => {
                 body: 'Refs #7',
                 state: 'OPEN',
                 url: 'https://github.com/owner/repo/pull/77',
+                labels: [{ name: 'automation' }, { name: 'openspec-change-applying' }],
               }),
             ),
     })

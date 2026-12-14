@@ -6,6 +6,7 @@ import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { CommandRunner } from '../src/host/command.ts'
 import { parseBacklogConfig } from '../src/host/config.ts'
+import { completeExploreRequest } from '../src/host/issue-delivery.ts'
 import {
   buildPublishTool,
   fingerprintOf,
@@ -2400,5 +2401,52 @@ describe('stage reports, routing marker, and label transitions', () => {
       ).rejects.toBeInstanceOf(PublicationRejectedError)
     }
     expect(github.calls).toEqual([])
+  })
+
+  it('publishes an exploration report and then replaces its request label without a proposal or discovery charge', async () => {
+    const { root, github, config } = await setup()
+    const issue = github.seed({
+      title: 'Explore issue',
+      body: 'Owner description',
+      labels: ['openspec-explore', 'unrelated'],
+    })
+    const first = await completeExploreRequest({
+      root,
+      config,
+      issue: issue.number,
+      event: 'explore-label-1',
+      ownerLogin: 'owner',
+      body: 'Findings: reproduced on a warm cache. Possible approach: reuse the cache key.',
+      token: 'ghs_app',
+      gh: github.runner,
+      identity: IDENTITY,
+    })
+    expect(first.report.action).toBe('commented')
+    expect(first.labels.action).toBe('changed')
+    expect(issue.comments).toHaveLength(1)
+    expect(issue.comments[0]?.body).toContain('@owner')
+    expect(issue.comments[0]?.body).toContain(first.report.marker)
+    expect(issue.comments[0]?.author?.login).toBe('app/dsh-agent')
+    expect(issue.labels).toEqual(['unrelated', 'openspec-explore-done'])
+    // Exploration creates no change, proposal pull request, or discovery budget record.
+    expect(github.calls.some((call) => call.args[0] === 'pr')).toBe(false)
+    expect(github.calls.some((call) => call.args[0] === 'issue' && call.args[1] === 'create')).toBe(
+      false,
+    )
+    expect(await readPublication(root, 'exploratory')).toBeUndefined()
+    const replay = await completeExploreRequest({
+      root,
+      config,
+      issue: issue.number,
+      event: 'explore-label-1',
+      ownerLogin: 'owner',
+      body: 'Findings: reproduced on a warm cache. Possible approach: reuse the cache key.',
+      token: 'ghs_app',
+      gh: github.runner,
+      identity: IDENTITY,
+    })
+    expect(replay.report.action).toBe('unchanged')
+    expect(replay.labels.action).toBe('unchanged')
+    expect(issue.comments).toHaveLength(1)
   })
 })

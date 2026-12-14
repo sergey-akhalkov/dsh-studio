@@ -939,6 +939,12 @@ export interface MonitorRecord {
   readonly processedRemarks?: Readonly<Record<string, string>>
   /** The check attempt identity of the last counted failed attempt. */
   readonly failureKey?: string
+  /** When a tracked pull request was confirmed merged by reconciliation. */
+  readonly mergedAt?: string
+  /** When a tracked pull request was confirmed closed without merging. */
+  readonly closedAt?: string
+  /** Issue transitions completed for a tracked merged pull request. */
+  readonly completedIssueTransitions?: readonly number[]
   /** The archive commit state of an implementation pull request. */
   readonly archive?: ArchiveRecord
 }
@@ -956,6 +962,28 @@ export function writeMonitorRecord(
   record: MonitorRecord,
 ): Promise<void> {
   return writeJsonFile(recordFile(root, 'monitor', String(pullRequest)), record)
+}
+
+/** All tracked per-pull-request monitor records, ordered by pull request number. */
+export async function listMonitorRecords(
+  root: string,
+): Promise<readonly { readonly pullRequest: number; readonly record: MonitorRecord }[]> {
+  let names: string[]
+  try {
+    names = await readdir(join(stateDirectory(root), 'monitor'))
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []
+    throw error
+  }
+  const records: Array<{ readonly pullRequest: number; readonly record: MonitorRecord }> = []
+  for (const name of names.sort()) {
+    if (!name.endsWith('.json')) continue
+    const pullRequest = Number(name.slice(0, -5))
+    if (!Number.isSafeInteger(pullRequest) || pullRequest <= 0) continue
+    const record = await readJsonFile<MonitorRecord>(join(stateDirectory(root), 'monitor', name))
+    if (record !== undefined) records.push({ pullRequest, record })
+  }
+  return records.sort((left, right) => left.pullRequest - right.pullRequest)
 }
 
 export interface IdentityRecord {

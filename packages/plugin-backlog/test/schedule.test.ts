@@ -6,8 +6,10 @@ import { parseBacklogConfig } from '../src/host/config.ts'
 import {
   assignSharedChange,
   deliverIssueWork,
+  deliverSharedDecision,
   ensureIssueTask,
   type IssueSessionApi,
+  issueTaskMarker,
   verifyIssueSessionMarker,
 } from '../src/host/issue-delivery.ts'
 import {
@@ -70,6 +72,7 @@ interface FakeTask {
   prompt?: string
   rrule?: string
   status?: string
+  sessionId?: string
 }
 
 class FakeSchedule implements ScheduleApi {
@@ -78,6 +81,7 @@ class FakeSchedule implements ScheduleApi {
   creates: RecordedCreate[] = []
   edits: RecordedEdit[] = []
   private next = 1
+  nextSessionId?: string
 
   create(request: {
     readonly title: string
@@ -98,6 +102,7 @@ class FakeSchedule implements ScheduleApi {
       prompt: request.prompt,
       rrule: request.timing.rrule,
       status: 'active',
+      ...(this.nextSessionId === undefined ? {} : { sessionId: this.nextSessionId }),
     }
     this.next += 1
     this.tasks.push(task)
@@ -1171,6 +1176,117 @@ describe('persistent issue sessions', () => {
       repository,
       issue: 7,
     })
+  })
+
+  it('serializes concurrent selectors and reconciles an interrupted session creation before binding persistence', async () => {
+    const schedule = new FakeSchedule()
+    const checkout = await tempCheckout()
+    const first = await Promise.all([
+      ensureIssueTask({
+        root: checkout,
+        registryRoot: ROOT,
+        repository,
+        issue: 7,
+        schedule,
+      }),
+      ensureIssueTask({
+        root: checkout,
+        registryRoot: ROOT,
+        repository,
+        issue: 7,
+        schedule,
+      }),
+    ])
+    expect(schedule.creates).toHaveLength(1)
+    expect(first.map((entry) => entry.taskId)).toEqual(['task-1', 'task-1'])
+    expect(first.filter((entry) => entry.created)).toHaveLength(1)
+    expect((await readIssueBinding(checkout, 7))?.taskId).toBe('task-1')
+
+    // Crash point: the new_once task exists with its established session, but
+    // the local binding was never updated. A restart reconciles it in place.
+    const interruptedCheckout = await tempCheckout()
+    const interrupted = new FakeSchedule()
+    interrupted.nextSessionId = 'session-restored-9'
+    await interrupted.create({
+      title: 'Backlog issue #9',
+      prompt: `Persistent task. ${issueTaskMarker({ registry: registryIdOf(ROOT), issue: 9, checkoutPath: interruptedCheckout })}`,
+      timing: { kind: 'rrule', rrule: 'DTSTART:20260101T000000Z\nRRULE:FREQ=DAILY' },
+      target: { kind: 'new_once', create: { cwd: interruptedCheckout } },
+    } as never)
+    const recovered = await ensureIssueTask({
+      root: interruptedCheckout,
+      registryRoot: ROOT,
+      repository,
+      issue: 9,
+      schedule: interrupted,
+    })
+    expect(recovered.created).toBe(false)
+    expect(recovered.taskId).toBe('task-1')
+    expect(recovered.binding.sessionId).toBe('session-restored-9')
+    expect(interrupted.creates).toHaveLength(1)
+  })
+
+  it('delivers shared decisions to every affected issue session and keeps the coordinator across restart', async () => {
+    const { schedule, checkout } = await issueSetup()
+    await ensureIssueTask({
+      root: checkout,
+      registryRoot: ROOT,
+      repository,
+      issue: 8,
+      schedule,
+    })
+    await recordIssueSession(checkout, 7, 'session-issue-7')
+    await recordIssueSession(checkout, 8, 'session-issue-8')
+    await assignSharedChange({
+      root: checkout,
+      change: 'shared-change',
+      issues: [7, 8],
+      coordinatorIssue: 7,
+    })
+    const prompts: Array<{ sessionId: string; text: string }> = []
+    const session: IssueSessionApi = {
+      prompt: (request) => {
+        prompts.push({ sessionId: request.sessionId, text: request.content[0]?.text ?? '' })
+        return Promise.resolve({ accepted: true })
+      },
+    }
+    const delivered = await deliverSharedDecision({
+      root: checkout,
+      repository,
+      change: 'shared-change',
+      stage: 'apply',
+      event: 'shared-decision-1',
+      session,
+      promptForIssue: (binding) =>
+        `Shared decision for change shared-change on issue #${String(binding.issue)}: https://github.com/${repository}/issues/${String(binding.issue)}`,
+    })
+    expect(delivered.map((entry) => entry.issue)).toEqual([7, 8])
+    expect(delivered.every((entry) => entry.coordinator === 'session-issue-7')).toBe(true)
+    expect(prompts.map((entry) => entry.sessionId).sort()).toEqual([
+      'session-issue-7',
+      'session-issue-8',
+    ])
+    expect(prompts.find((entry) => entry.sessionId === 'session-issue-7')?.text).toContain(
+      'issues/7',
+    )
+    expect(prompts.find((entry) => entry.sessionId === 'session-issue-8')?.text).toContain(
+      'issues/8',
+    )
+    // Restart: coordinator binding persists and a replay of the same event is
+    // idempotent for every issue.
+    expect((await readIssueBinding(checkout, 8))?.coordinator).toBe('session-issue-7')
+    const replay = await deliverSharedDecision({
+      root: checkout,
+      repository,
+      change: 'shared-change',
+      stage: 'apply',
+      event: 'shared-decision-1',
+      session,
+      promptForIssue: (binding) =>
+        `Shared decision for change shared-change on issue #${String(binding.issue)}`,
+    })
+    expect(replay.every((entry) => entry.result.repeated)).toBe(true)
+    expect(prompts).toHaveLength(2)
   })
 })
 

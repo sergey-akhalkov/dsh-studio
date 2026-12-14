@@ -1870,7 +1870,13 @@ export async function openImplementationPullRequest(
   ): Promise<{ number: number; url: string }> => {
     const viewed = await input.gh.run(
       'gh',
-      ['pr', 'view', String(number), '--json', 'number,headRefName,baseRefName,body,state,url'],
+      [
+        'pr',
+        'view',
+        String(number),
+        '--json',
+        'number,headRefName,baseRefName,body,state,url,labels',
+      ],
       {
         cwd: input.root,
         env: appTokenEnv(input.token),
@@ -1896,6 +1902,19 @@ export async function openImplementationPullRequest(
     const readBody = typeof read.body === 'string' ? read.body : ''
     if (CLOSING_KEYWORD.test(readBody)) {
       fail('the created implementation pull request read back with a GitHub issue-closing keyword')
+    }
+    if (
+      Array.isArray(read.labels) &&
+      !read.labels.some(
+        (label) =>
+          typeof label === 'object' &&
+          label !== null &&
+          (label as { name?: unknown }).name === input.config.labels.changeApplying,
+      )
+    ) {
+      fail(
+        `the implementation pull request is missing the "${input.config.labels.changeApplying}" label`,
+      )
     }
     for (const issue of issues) {
       const exactRef = readBody
@@ -2117,6 +2136,8 @@ export async function openImplementationPullRequest(
       pullRequestBody,
       '--label',
       input.config.labels.automation,
+      '--label',
+      input.config.labels.changeApplying,
     ],
     {
       cwd: input.root,

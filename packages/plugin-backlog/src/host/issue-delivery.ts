@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
-import { readIssueSessionMarker } from './publisher.js'
+import type { BacklogConfig } from './config.js'
+import { publishStageReport, readIssueSessionMarker, transitionIssueLabels } from './publisher.js'
 import type { ScheduleApi, ScheduleTask } from './schedule.js'
 import { listAllTasks, registryIdOf } from './schedule.js'
 import {
@@ -8,6 +9,8 @@ import {
   bindIssueTask,
   type IssueBinding,
   type IssueDeliveryRecord,
+  issueBindingFile,
+  listIssueBindings,
   readIssueBinding,
   reconcileExpiration,
   recordIssueSession,
@@ -15,6 +18,7 @@ import {
   reserveIssueBinding,
   suspendIssueBinding,
   updateIssueBinding,
+  withStateLock,
 } from './state.js'
 
 /**
@@ -88,7 +92,7 @@ export interface IssueTaskResult {
  * reconciles the recorded task, or an interrupted task carrying the issue
  * marker, instead of creating another conversation.
  */
-export async function ensureIssueTask(input: IssueTaskInput): Promise<IssueTaskResult> {
+async function ensureIssueTaskLocked(input: IssueTaskInput): Promise<IssueTaskResult> {
   const reservation = await reserveIssueBinding({
     root: input.root,
     repository: input.repository,
@@ -180,6 +184,18 @@ export async function ensureIssueTask(input: IssueTaskInput): Promise<IssueTaskR
     binding = await recordIssueSession(input.root, input.issue, created.sessionId, input.now)
   }
   return { binding, taskId: created.id, created: true }
+}
+
+/**
+ * Serialize one issue's reservation, task creation, and binding reconciliation
+ * across concurrent selectors so one issue never creates two conversations.
+ */
+export async function ensureIssueTask(input: IssueTaskInput): Promise<IssueTaskResult> {
+  return withStateLock(
+    `${issueBindingFile(input.root, input.issue)}.task`,
+    () => ensureIssueTaskLocked(input),
+    { staleMs: 30_000 },
+  )
 }
 
 /** Verify a public routing hint against the authoritative local binding. */
@@ -643,4 +659,125 @@ export async function assignSharedChange(input: {
     )
   }
   return updated
+}
+
+export interface ExploreCompletionInput {
+  readonly root: string
+  readonly config: BacklogConfig
+  readonly issue: number
+  readonly event: string
+  readonly ownerLogin: string
+  readonly body: string
+  readonly token: string
+  readonly gh: import('./command.js').CommandRunner
+  readonly identity?: import('./state.js').IdentityRecord
+  readonly signal?: AbortSignal
+  readonly now?: () => number
+}
+
+/**
+ * Publish the sanitized exploration report, confirm its marker, and only then
+ * replace the `openspec-explore` request with `openspec-explore-done`. The
+ * report is reconciled idempotently, so a retry after either step never posts a
+ * duplicate or charges the discovery publication budget.
+ */
+export async function completeExploreRequest(input: ExploreCompletionInput): Promise<{
+  readonly report: { readonly action: 'commented' | 'unchanged'; readonly marker: string }
+  readonly labels: { readonly action: 'changed' | 'unchanged'; readonly labels: readonly string[] }
+}> {
+  const body = input.body.includes(`@${input.ownerLogin}`)
+    ? input.body
+    : `@${input.ownerLogin} ${input.body}`
+  const report = await publishStageReport({
+    root: input.root,
+    issue: input.issue,
+    stage: 'explore',
+    event: input.event,
+    ownerLogin: input.ownerLogin,
+    body,
+    token: input.token,
+    gh: input.gh,
+    ...(input.identity === undefined ? {} : { identity: input.identity }),
+    ...(input.signal === undefined ? {} : { signal: input.signal }),
+  })
+  await recordIssueStage({
+    root: input.root,
+    issue: input.issue,
+    stage: 'explore',
+    event: input.event,
+    status: 'completed',
+    report: report.marker,
+    ...(input.now === undefined ? {} : { now: input.now }),
+  }).catch(() => undefined)
+  const labels = await transitionIssueLabels({
+    root: input.root,
+    issue: input.issue,
+    add: [input.config.labels.exploreDone],
+    remove: [input.config.labels.explore],
+    token: input.token,
+    gh: input.gh,
+    ...(input.signal === undefined ? {} : { signal: input.signal }),
+  })
+  return {
+    report: { action: report.action, marker: report.marker },
+    labels: { action: labels.action, labels: labels.labels },
+  }
+}
+
+export interface SharedDecisionInput {
+  readonly root: string
+  readonly repository: string
+  readonly change: string
+  readonly stage: string
+  readonly event: string
+  readonly session: IssueSessionApi
+  readonly promptForIssue: (binding: IssueBinding) => string
+  readonly now?: () => number
+  readonly signal?: AbortSignal
+}
+
+/**
+ * Deliver one shared decision to every issue bound to the shared change.
+ * Each issue keeps its own session and history; the coordinator recorded on
+ * every binding survives a restart, and a replay of the same event is
+ * idempotent per issue.
+ */
+export async function deliverSharedDecision(input: SharedDecisionInput): Promise<
+  readonly {
+    readonly issue: number
+    readonly coordinator: string | undefined
+    readonly result: IssueDeliveryResult
+  }[]
+> {
+  const bindings = (await listIssueBindings(input.root))
+    .filter(
+      (binding) =>
+        binding.change === input.change &&
+        binding.repository === input.repository &&
+        binding.status !== 'suspended',
+    )
+    .sort((left, right) => left.issue - right.issue)
+  if (bindings.length === 0) {
+    throw new Error(`backlog: no issue bindings participate in shared change "${input.change}"`)
+  }
+  const results: Array<{
+    readonly issue: number
+    readonly coordinator: string | undefined
+    readonly result: IssueDeliveryResult
+  }> = []
+  for (const binding of bindings) {
+    const result = await deliverIssueWork({
+      root: input.root,
+      repository: input.repository,
+      issue: binding.issue,
+      stage: input.stage,
+      event: input.event,
+      prompt: input.promptForIssue(binding),
+      session: input.session,
+      ...(input.now === undefined ? {} : { now: input.now }),
+      ...(input.signal === undefined ? {} : { signal: input.signal }),
+    })
+    results.push({ issue: binding.issue, coordinator: binding.coordinator, result })
+  }
+  return results
 }
