@@ -9,6 +9,7 @@ import { type SessionQueryService } from './reader.js';
 import { type Report } from './report.js';
 /** Observability: signal counts derived from the session event logs. */
 export declare const name = "@dsh-studio/plugin-observability";
+export * from './evidence.js';
 /** Services the report route reads through. */
 export declare const inject: string[];
 /** Read-only report route used by the view. */
@@ -48,4 +49,3 @@ export declare function computeReport(ctx: {
 includeHypotheses?: boolean): Promise<Report>;
 /** Register the read-only report route. */
 export declare function apply(ctx: HostContext, rawConfig?: Config): void;
-export {};

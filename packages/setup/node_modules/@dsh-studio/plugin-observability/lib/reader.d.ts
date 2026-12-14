@@ -41,11 +41,19 @@ export interface ReadSessionsOptions {
     };
     /** Open session; scopes `session` ranges and the workspace of wider ranges. */
     readonly sessionId?: SessionId | undefined;
+    /**
+     * A grounded population for a wider range. When present the read never falls
+     * back to every workspace: only these sessions and their in-scope ancestors
+     * are read, so an unresolved scope cannot broaden collection.
+     */
+    readonly scope?: ReadonlySet<SessionId>;
     readonly concurrency?: number;
     readonly cache?: SessionCache;
     /** Argument fields the configured predicates read; nothing else is kept. */
     readonly argumentFields?: ArgumentFieldMap;
 }
+/** Add every descendant of the seed sessions through the parent links. */
+export declare function addDescendants(records: readonly SessionRecord[], ids: Set<SessionId>): void;
 /**
  * Read every session a range covers and return the neutral records it owns
  * together with the header metadata of the sessions they came from.

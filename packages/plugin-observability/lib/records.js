@@ -192,7 +192,7 @@ const FALLBACK_WORKSPACE = '/workspace';
  * Normalize one path: separators unified, dot segments resolved, case folded,
  * and a root (`/` or drive) kept. Relative input is resolved first.
  */
-function normalizedPath(value) {
+export function normalizedPath(value) {
     const unified = value.trim().replace(/\\/g, '/');
     const rooted = unified.startsWith('/') || /^[A-Za-z]:/u.test(unified);
     // A leading // is a network share on Windows, never the local drive root; its
@@ -232,7 +232,7 @@ function resolvedPath(value, workspace) {
     return normalizedPath(rooted ? unified : `${base}/${unified}`);
 }
 /** Whether one normalized path equals another or lies beneath it by path component. */
-function pathIsWithin(path, root) {
+export function pathIsWithin(path, root) {
     if (path === root)
         return true;
     // The local root contains local paths only, never a UNC share.

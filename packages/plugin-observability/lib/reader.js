@@ -95,7 +95,7 @@ async function readOne(query, id, stamp, cache, fields, listed) {
     return { records, meta };
 }
 /** Add every descendant of the seed sessions through the parent links. */
-function addDescendants(records, ids) {
+export function addDescendants(records, ids) {
     for (let changed = true; changed;) {
         changed = false;
         for (const record of records) {
@@ -206,7 +206,15 @@ export async function readSessions(options) {
         // The open session is not in the corpus: do not guess a wider scope.
         return { records: [], sessions: [] };
     }
-    const workspace = current === undefined ? records : scopeRecords(records, byId, current);
+    const scope = options.scope;
+    const workspace = scope === undefined
+        ? current === undefined
+            ? records
+            : scopeRecords(records, byId, current)
+        : records.filter((record) => scope.has(record.header.id));
+    // Ancestors are only read for episode reconstruction; a grounded scope keeps
+    // them inside the same population.
+    const ancestorPool = scope === undefined ? byId : new Map([...byId].filter(([id]) => scope.has(id)));
     const listed = await mapLimit(workspace, limit, async (record) => {
         const events = await query.listEvents(record.header.id);
         return { record, events, stamp: modificationStamp(events) };
@@ -215,7 +223,7 @@ export async function readSessions(options) {
     // A child can overlap the window while its parent does not; read the parent
     // chain too, or the human message that started the episode is unavailable.
     const selectedIds = new Set(selected.map((entry) => entry.record.header.id));
-    addAncestors(byId, selectedIds);
+    addAncestors(ancestorPool, selectedIds);
     for (const entry of selected)
         selectedIds.delete(entry.record.header.id);
     const listedById = new Map(listed.map((entry) => [entry.record.header.id, entry]));
@@ -226,7 +234,7 @@ export async function readSessions(options) {
     const outside = [...selectedIds]
         .filter((id) => !listedById.has(id))
         .flatMap((id) => {
-        const record = byId.get(id);
+        const record = ancestorPool.get(id);
         return record === undefined ? [] : [record];
     });
     const outsideListed = await mapLimit(outside, limit, async (record) => {

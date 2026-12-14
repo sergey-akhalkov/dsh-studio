@@ -1,6 +1,6 @@
 import { aggregate } from './aggregate.js';
 import { builtinRows, matchesOwnedTool, testableRow } from './builtins.js';
-import { addUsage, buildEpisodes, clipIntervals, intervalLength, laneIntervals, NO_USAGE, } from './episodes.js';
+import { addUsage, buildEpisodes, clipIntervals, episodesOf, intervalLength, laneIntervals, NO_USAGE, } from './episodes.js';
 import { serialRunFindings } from './findings.js';
 import { buildFailureGroups, classifyFailures } from './groups.js';
 import { evaluateHypotheses } from './hypotheses.js';
@@ -109,26 +109,6 @@ function callOutcomes(records, range, window) {
     return [...calls.entries()]
         .map(([tool, count]) => ({ tool, calls: count, failed: failed.get(tool) ?? 0 }))
         .sort((left, right) => right.calls - left.calls || left.tool.localeCompare(right.tool));
-}
-/** The episode inputs a record corpus forms, with its listed header metadata. */
-function episodesOf(records, sessions) {
-    const bySession = new Map();
-    for (const record of records) {
-        const list = bySession.get(record.sessionId) ?? [];
-        list.push(record);
-        bySession.set(record.sessionId, list);
-    }
-    const metaById = new Map((sessions ?? []).map((meta) => [meta.id, meta]));
-    const inputs = [...bySession.entries()].map(([id, list]) => ({
-        id,
-        records: list,
-        meta: metaById.get(id) ?? { id },
-    }));
-    for (const meta of sessions ?? []) {
-        if (!bySession.has(meta.id))
-            inputs.push({ id: meta.id, records: [], meta });
-    }
-    return inputs;
 }
 /** Usage from the episode's start through the cutoff, including pre-window work. */
 function usageUntil(episode, cutoff) {
