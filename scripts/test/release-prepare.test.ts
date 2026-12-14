@@ -10,8 +10,16 @@ const workspace = vi.hoisted(() => ({
   listPackages: (): unknown[] => [],
 }))
 
+const releaseWindow = vi.hoisted(() => ({
+  archivedChanges: vi.fn(() => []),
+  previousTag: vi.fn(() => 'v1.0.0'),
+  planFromChanges: vi.fn(() => []),
+  describePlan: vi.fn(() => ['no issues to close']),
+}))
+
 vi.mock('node:child_process', () => ({ execFileSync: vi.fn(() => '') }))
 vi.mock('../lib/workspace.ts', () => workspace)
+vi.mock('../lib/release-window.ts', () => releaseWindow)
 
 describe('release-prepare closeout preview', () => {
   it('prints the offline dry-run plan before naming the next step', async () => {
@@ -23,12 +31,6 @@ describe('release-prepare closeout preview', () => {
       await writeFile(join(root, 'package.json'), '{"name":"fixture","version":"0.1.0"}\n', 'utf8')
       workspace.rootDir = root
       workspace.setupDir = join(root, 'packages', 'setup')
-      vi.mocked(execFileSync).mockImplementation(((...args: unknown[]) => {
-        const commandArgs = args[1] as string[]
-        return commandArgs.some((arg) => arg.endsWith('close-issues.ts'))
-          ? 'no issues to close\n'
-          : ''
-      }) as never)
 
       process.argv = ['node', 'scripts/release-prepare.ts', '--version', '9.9.9']
       await import('../release-prepare.ts')
@@ -36,10 +38,12 @@ describe('release-prepare closeout preview', () => {
       const output = log.mock.calls.flat().join('\n')
       expect(output).toContain('release closeout plan (previous tag .. HEAD):')
       expect(output).toContain('no issues to close')
+      expect(releaseWindow.previousTag).toHaveBeenCalledWith(root, 'HEAD')
+      expect(releaseWindow.archivedChanges).toHaveBeenCalledWith(root, 'v1.0.0', 'HEAD')
       expect(vi.mocked(execFileSync)).toHaveBeenCalledWith(
         process.execPath,
-        [join(root, 'scripts', 'close-issues.ts')],
-        { cwd: root, encoding: 'utf8' },
+        [join(root, 'scripts', 'generate.ts')],
+        { cwd: root, stdio: 'inherit' },
       )
       expect(output.indexOf('no issues to close')).toBeLessThan(output.indexOf('next: pnpm build'))
     } finally {
