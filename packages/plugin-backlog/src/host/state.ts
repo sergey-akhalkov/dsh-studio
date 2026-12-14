@@ -786,9 +786,9 @@ export interface PendingPublication {
   readonly occurrence: string
   readonly startedAt: string
   /**
-   * The primary label the create used. A retry searches that label, so a note
-   * whose label differs from the current one is never mistaken for proof of
-   * absence. Absent on a record written before the field existed.
+   * The primary label the create used, the first entry of `labels`. A retry
+   * searches that label, so a note whose label differs from the current one is
+   * never mistaken for proof of absence. Absent on an older note.
    */
   readonly label?: string
   /**
@@ -796,6 +796,24 @@ export interface PendingPublication {
    * reconciles that issue even when the issue lost the label the search uses.
    */
   readonly issue?: number
+  /**
+   * The exact title and labels the create sent. A retry confirms that create
+   * with its own expected values, never with the new event's. Absent on an
+   * older note.
+   */
+  readonly title?: string
+  readonly labels?: readonly string[]
+}
+
+/**
+ * One occurrence comment journaled before it was sent. It stays until a
+ * read-back confirms the comment, the issue state, and the labels, so an
+ * uncertain update is never silently forgotten.
+ */
+export interface PendingEvent {
+  readonly fingerprint: string
+  readonly occurrence: string
+  readonly startedAt: string
 }
 
 export interface PublicationFinding {
@@ -812,6 +830,8 @@ export interface PublicationRecord {
   readonly runs: Record<string, number>
   /** An unfinished create per fingerprint; recovered on the retry that finds its issue. */
   readonly pending?: Readonly<Record<string, PendingPublication>>
+  /** Occurrence comments journaled before they were sent, until their read-back confirms them. */
+  readonly pendingEvents?: readonly PendingEvent[]
 }
 
 const EMPTY_PUBLICATION: PublicationRecord = { findings: {}, runs: {} }

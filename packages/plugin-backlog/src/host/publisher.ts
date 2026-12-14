@@ -7,6 +7,7 @@ import {
   emptyPublication,
   ensureStateDirectory,
   type IdentityRecord,
+  type PendingEvent,
   type PendingPublication,
   type PublicationFinding,
   type PublicationRecord,
@@ -376,9 +377,10 @@ function isAppAuthor(
 ): boolean {
   const login = subject.author?.login
   if (typeof login !== 'string') return false
-  // `gh` serializes an app bot as `app/<slug>` with `is_bot: true`; older
-  // responses use `<slug>[bot]`, which is why both forms are accepted.
-  return isAppLogin(login, identity.appLogin) && subject.author?.is_bot === true
+  // CLI 2.97 serializes a comment author with its login only, so the app is
+  // proven by its confirmed bot login (`app/<slug>` or `<slug>[bot]`), both
+  // bot-only forms; a foreign or absent author stays out.
+  return isAppLogin(login, identity.appLogin)
 }
 
 function parseJson(text: string, what: string): unknown {
@@ -771,14 +773,30 @@ interface PublicationContext {
   readonly record: PublicationRecord
 }
 
+/**
+ * One publication record with its optional notes, dropping an emptied note so a
+ * cleared record does not keep an empty field.
+ */
+function publicationRecord(
+  findings: PublicationRecord['findings'],
+  runs: PublicationRecord['runs'],
+  pending: PublicationRecord['pending'],
+  pendingEvents: PublicationRecord['pendingEvents'],
+): PublicationRecord {
+  return {
+    findings,
+    runs,
+    ...(pending === undefined || Object.keys(pending).length === 0 ? {} : { pending }),
+    ...(pendingEvents === undefined || pendingEvents.length === 0 ? {} : { pendingEvents }),
+  }
+}
+
 /** Drop the unfinished-create note of one fingerprint, keeping every other field. */
 function withoutPending(record: PublicationRecord, fingerprint: string): PublicationRecord {
   if (record.pending === undefined || record.pending[fingerprint] === undefined) return record
   const pending = { ...record.pending }
   delete pending[fingerprint]
-  return Object.keys(pending).length === 0
-    ? { findings: record.findings, runs: record.runs }
-    : { findings: record.findings, runs: record.runs, pending }
+  return publicationRecord(record.findings, record.runs, pending, record.pendingEvents)
 }
 
 /**
@@ -786,7 +804,9 @@ function withoutPending(record: PublicationRecord, fingerprint: string): Publica
  * absent. The search ignores labels on purpose: a create can lose its label
  * before the retry, and only its marker proves whether the issue exists. A note
  * whose marker is still present is kept, because a duplicate create is worse
- * than a blocked finding.
+ * than a blocked finding. A note with a saved number is never dropped here: the
+ * number is authoritative, the owner can edit the marker away, and only a read
+ * of its own issue confirms it.
  */
 function withoutAbsentMarker(
   record: PublicationRecord,
@@ -797,20 +817,29 @@ function withoutAbsentMarker(
   if (record.pending === undefined) return record
   const entries = Object.entries(record.pending)
   const kept = entries.filter(
-    ([fingerprint]) => matchingIssues(issues, job, fingerprint, identity).length > 0,
+    ([fingerprint, entry]) =>
+      entry.issue !== undefined || matchingIssues(issues, job, fingerprint, identity).length > 0,
   )
   if (kept.length === entries.length) return record
-  return kept.length === 0
-    ? { findings: record.findings, runs: record.runs }
-    : { findings: record.findings, runs: record.runs, pending: Object.fromEntries(kept) }
+  return publicationRecord(
+    record.findings,
+    record.runs,
+    Object.fromEntries(kept),
+    record.pendingEvents,
+  )
 }
 
-/** The record after one confirmed event, with every earlier event kept. */
+/**
+ * The record after one confirmed event, with every earlier event kept. Every
+ * journaled event of this finding was confirmed by the caller's read-back, so
+ * its notes are dropped here.
+ */
 function nextFindingRecord(
   record: PublicationRecord,
   fingerprint: string,
   number: number,
   occurrence: string,
+  sent: readonly string[],
   now: string,
 ): PublicationRecord {
   const previous = record.findings[fingerprint]
@@ -819,16 +848,56 @@ function nextFindingRecord(
     issue: number,
     lastOccurrence: occurrence,
     updatedAt: now,
-    occurrences: [...new Set([...events, occurrence])],
+    occurrences: [...new Set([...events, ...sent, occurrence])],
   }
+  const pendingEvents = record.pendingEvents?.filter((entry) => entry.fingerprint !== fingerprint)
   return withoutPending(
-    {
-      findings: { ...record.findings, [fingerprint]: finding },
-      runs: record.runs,
-      ...(record.pending === undefined ? {} : { pending: record.pending }),
-    },
+    publicationRecord(
+      { ...record.findings, [fingerprint]: finding },
+      record.runs,
+      record.pending,
+      pendingEvents,
+    ),
     fingerprint,
   )
+}
+
+/**
+ * The record after journaling one occurrence comment before its first external
+ * write. A journaled note whose app-authored marker this read shows was sent and
+ * is returned for recording; one whose marker is absent was never sent, so its
+ * note is dropped. Other findings' notes are kept.
+ */
+function withEventIntent(
+  record: PublicationRecord,
+  job: string,
+  fingerprint: string,
+  occurrence: string,
+  comments: readonly GithubComment[],
+  identity: IdentityRecord,
+  now: string,
+): { readonly record: PublicationRecord; readonly sent: readonly string[] } {
+  const sent: string[] = []
+  const kept: PendingEvent[] = []
+  for (const entry of record.pendingEvents ?? []) {
+    if (entry.fingerprint !== fingerprint) {
+      kept.push(entry)
+      continue
+    }
+    const marker = commentMarker(job, fingerprint, entry.occurrence)
+    const visible = comments.some(
+      (comment) =>
+        typeof comment.body === 'string' &&
+        comment.body.includes(marker) &&
+        isAppAuthor(comment, identity),
+    )
+    if (visible) sent.push(entry.occurrence)
+  }
+  kept.push({ fingerprint, occurrence, startedAt: now })
+  return {
+    record: publicationRecord(record.findings, record.runs, record.pending, kept),
+    sent,
+  }
 }
 
 async function addLabels(
@@ -867,12 +936,17 @@ async function createDraft(context: PublicationContext): Promise<PublishResult> 
   // failure then reconciles on retry and counts the create exactly once. Every
   // other unfinished create is kept: one finding's retry must never erase
   // another finding's recovery note.
-  const pending = { runId, occurrence, startedAt: now, label: labels[0] }
-  await writePublication(input.root, jobId, {
-    findings: record.findings,
-    runs: record.runs,
-    pending: { ...(record.pending ?? {}), [fingerprint]: pending },
-  })
+  const pending = { runId, occurrence, startedAt: now, label: labels[0], title, labels }
+  await writePublication(
+    input.root,
+    jobId,
+    publicationRecord(
+      record.findings,
+      record.runs,
+      { ...(record.pending ?? {}), [fingerprint]: pending },
+      record.pendingEvents,
+    ),
+  )
   const created = await ghResult(
     input.gh,
     [
@@ -899,15 +973,21 @@ async function createDraft(context: PublicationContext): Promise<PublishResult> 
   const number = issueNumberOf(created.stdout)
   // The number is saved before the read-back: a failed read still names the
   // issue, so a retry reconciles it even after the issue loses its label.
-  await writePublication(input.root, jobId, {
-    findings: record.findings,
-    runs: record.runs,
-    pending: { ...(record.pending ?? {}), [fingerprint]: { ...pending, issue: number } },
-  })
+  await writePublication(
+    input.root,
+    jobId,
+    publicationRecord(
+      record.findings,
+      record.runs,
+      { ...(record.pending ?? {}), [fingerprint]: { ...pending, issue: number } },
+      record.pendingEvents,
+    ),
+  )
   const readBack = await readBackIssue(input, number, context.identity, { expectState: 'OPEN' })
   assertCreateReadBack(readBack, context.identity, number, title, marker, labels)
   const next = withoutPending(
     {
+      ...record,
       findings: {
         ...record.findings,
         [fingerprint]: {
@@ -918,7 +998,6 @@ async function createDraft(context: PublicationContext): Promise<PublishResult> 
         },
       },
       runs: { ...record.runs, [runId]: used + 1 },
-      ...(record.pending === undefined ? {} : { pending: record.pending }),
     },
     fingerprint,
   )
@@ -941,9 +1020,12 @@ async function confirmCreate(
     readBack,
     context.identity,
     number,
-    context.title,
+    // The unfinished create's own title and labels are the expected values: the
+    // new event may carry another priority label or an exact title spelling
+    // that only its fingerprint normalizes.
+    pending.title ?? context.title,
     context.marker,
-    context.labels,
+    pending.labels ?? context.labels,
   )
   const used = context.record.runs[pending.runId] ?? 0
   const next = withoutPending(
@@ -993,6 +1075,19 @@ async function updateDraft(
   }
   const markerText = commentMarker(jobId, fingerprint, occurrence)
   const current = await readIssueComments(input, number)
+  // Journal the occurrence before the first external write: the reopen, the
+  // label edit, or the comment can reach the tracker and leave its read-back
+  // uncertain, so the next call settles a confirmed comment from this note.
+  const intent = withEventIntent(
+    active,
+    jobId,
+    fingerprint,
+    occurrence,
+    current.comments,
+    context.identity,
+    now,
+  )
+  await writePublication(input.root, jobId, intent.record)
   let reopened = false
   if (current.state !== 'OPEN') {
     const reopenedResult = await ghResult(
@@ -1027,7 +1122,7 @@ async function updateDraft(
     await writePublication(
       input.root,
       jobId,
-      nextFindingRecord(active, fingerprint, number, occurrence, now),
+      nextFindingRecord(active, fingerprint, number, occurrence, intent.sent, now),
     )
     return { action: 'unchanged', issue: number, fingerprint }
   }
@@ -1053,7 +1148,7 @@ async function updateDraft(
   await writePublication(
     input.root,
     jobId,
-    nextFindingRecord(active, fingerprint, number, occurrence, now),
+    nextFindingRecord(active, fingerprint, number, occurrence, intent.sent, now),
   )
   return { action: reopened ? 'reopened' : 'commented', issue: number, fingerprint }
 }
@@ -1155,9 +1250,13 @@ export async function publishDraft(input: PublishInput): Promise<PublishResult> 
         )
       }
       // A labelled list cannot prove an unfinished create absent: the issue may
-      // have lost its label. Only a complete marker search proves absence, so a
-      // note keeps blocking a second create until then.
-      if (canonical === undefined && record.pending !== undefined) {
+      // have lost its label. Only a complete marker search proves absence, and
+      // only a note without a saved number needs one: a numbered note is
+      // reconciled from its own issue and never spends the search bound.
+      const needsMarkerSearch =
+        record.pending !== undefined &&
+        Object.values(record.pending).some((entry) => entry.issue === undefined)
+      if (canonical === undefined && needsMarkerSearch) {
         const all = await listIssues(input)
         if (!all.complete) {
           throw new Error(
@@ -1273,7 +1372,7 @@ export function buildPublishTool(deps: PublishToolDeps): ToolDefinition {
       runId: {
         type: 'string',
         description:
-          'Run identity for the per-job cap; defaults to the Host session, so every finding of one run shares it.',
+          'Run identity for the per-job cap; inside a Host session the session is the run, so every finding of one run shares the cap.',
       },
       cap: {
         type: 'integer',
@@ -1295,10 +1394,11 @@ export function buildPublishTool(deps: PublishToolDeps): ToolDefinition {
       const labels = Array.isArray(record.labels)
         ? record.labels.filter((label): label is string => typeof label === 'string')
         : undefined
+      // The Host session is the run when there is one: a caller-supplied id
+      // would otherwise open a fresh cap for every finding of the same run.
       const runId =
-        typeof record.runId === 'string' && record.runId.trim() !== ''
-          ? record.runId
-          : sessionRunId(exec)
+        sessionRunId(exec) ??
+        (typeof record.runId === 'string' && record.runId.trim() !== '' ? record.runId : undefined)
       return publishDraft({
         root,
         config,

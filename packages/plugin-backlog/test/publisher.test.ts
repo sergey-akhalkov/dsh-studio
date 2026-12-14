@@ -36,7 +36,7 @@ async function tempRoot(): Promise<string> {
 
 interface FakeAuthor {
   login: string
-  is_bot: boolean
+  is_bot?: boolean
 }
 
 interface FakeIssue {
@@ -63,6 +63,8 @@ interface SeedOptions {
 }
 
 const APP_AUTHOR: FakeAuthor = { login: 'app/dsh-agent', is_bot: true }
+/** CLI 2.97 serializes a comment author with its login only, without the bot flag. */
+const APP_COMMENT_AUTHOR: FakeAuthor = { login: 'app/dsh-agent' }
 
 /** A stateful `gh` stub with the exact commands the publisher uses. */
 class FakeGithub {
@@ -70,6 +72,8 @@ class FakeGithub {
   calls: RecordedCall[] = []
   /** Fail the issue view that follows the next comment, like a transient read error. */
   failAfterComment = false
+  /** Fail the next comment call without posting it, like a lost transport error. */
+  failComments = false
   /** Fail the next `issue view` calls, like a transient read error. */
   failViews = 0
   /** Report a successful reopen without changing the issue state. */
@@ -168,11 +172,12 @@ class FakeGithub {
       }
     }
     if (area === 'issue' && action === 'comment') {
+      if (this.failComments) return { exitCode: 1, stdout: '', stderr: 'comment failed' }
       const number = Number(args[2])
       const body = args[args.indexOf('--body') + 1] ?? ''
       const issue = this.issues.find((entry) => entry.number === number)
       if (issue === undefined) return { exitCode: 1, stdout: '', stderr: 'not found' }
-      issue.comments.push({ author: APP_AUTHOR, body })
+      issue.comments.push({ author: APP_COMMENT_AUTHOR, body })
       if (this.failAfterComment) {
         this.failAfterComment = false
         this.failViews += 1
@@ -663,6 +668,73 @@ describe('issue publisher', () => {
     expect(
       (await readPublication(root, 'exploratory'))?.findings[fingerprint]?.occurrences,
     ).toEqual(['window-2'])
+  })
+
+  it('accepts an app comment whose CLI author carries only a login', async () => {
+    const { root, github, config } = await setup()
+    const title = 'Slow checkout'
+    const fingerprint = fingerprintOf('exploratory', title)
+    expect(
+      await publishDraft(input(root, github, config, { occurrence: 'window-1' })),
+    ).toMatchObject({ action: 'created' })
+    const issue = github.issues[0]
+    if (issue === undefined) throw new Error('the first issue is missing')
+    // CLI 2.97 reports a comment author as `{login}` only; the app is proven by
+    // its bot-only login, so the reopened recurrence still confirms its comment.
+    issue.state = 'CLOSED'
+    const recurrence = await publishDraft(
+      input(root, github, config, {
+        occurrence: 'window-2',
+        body: 'The checkout is still slow.',
+      }),
+    )
+    expect(recurrence).toMatchObject({ action: 'reopened', issue: issue.number })
+    expect(issue.comments).toHaveLength(1)
+    const replay = await publishDraft(
+      input(root, github, config, {
+        occurrence: 'window-2',
+        body: 'The checkout is still slow.',
+      }),
+    )
+    expect(replay).toMatchObject({ action: 'unchanged', issue: issue.number })
+    expect(issue.comments).toHaveLength(1)
+    expect(
+      (await readPublication(root, 'exploratory'))?.findings[fingerprint]?.occurrences,
+    ).toEqual(['window-1', 'window-2'])
+  })
+
+  it('journals an update intent before its first write and settles it on the next event', async () => {
+    const { root, github, config } = await setup()
+    const title = 'Slow checkout'
+    const fingerprint = fingerprintOf('exploratory', title)
+    const publish = (occurrence: string): ReturnType<typeof publishDraft> =>
+      publishDraft(
+        input(root, github, config, {
+          occurrence,
+          body: `The checkout is slow in ${occurrence}.`,
+        }),
+      )
+    expect(await publish('window-1')).toMatchObject({ action: 'created' })
+    // The intent is journaled before the comment: a failed send leaves it.
+    github.failComments = true
+    await expect(publish('window-2')).rejects.toThrow(/commenting on issue #1 failed/u)
+    expect(await readPublication(root, 'exploratory')).toMatchObject({
+      pendingEvents: [{ fingerprint, occurrence: 'window-2' }],
+    })
+    github.failComments = false
+    // The comment lands, then its read-back fails: the intent stays pending.
+    github.failAfterComment = true
+    await expect(publish('window-2')).rejects.toThrow(/transient read failure/u)
+    expect(await readPublication(root, 'exploratory')).toMatchObject({
+      pendingEvents: [{ fingerprint, occurrence: 'window-2' }],
+    })
+    expect(github.issues[0]?.comments).toHaveLength(1)
+    // The next event settles the sent comment into the history, then records itself.
+    expect(await publish('window-3')).toMatchObject({ action: 'commented', issue: 1 })
+    const record = await readPublication(root, 'exploratory')
+    expect(record?.findings[fingerprint]?.occurrences).toEqual(['window-1', 'window-2', 'window-3'])
+    expect(record?.pendingEvents).toBeUndefined()
+    expect(github.issues[0]?.comments).toHaveLength(2)
   })
 
   it('never exceeds the registry cap through the public tool', async () => {
@@ -1337,6 +1409,136 @@ describe('issue publisher', () => {
     expect(record?.findings[fingerprint]).toMatchObject({ issue: issue.number })
   })
 
+  it('keeps another finding’s numbered unfinished create when its description changed', async () => {
+    const root = await tempRoot()
+    await writeIdentity(root, IDENTITY)
+    const github = new FakeGithub()
+    const config = parseBacklogConfig(
+      JSON.stringify({ jobs: [{ id: 'exploratory', cap: 1 }] }),
+      root,
+    )
+    const call = {
+      title: 'Slow checkout',
+      body: 'The checkout takes 40 seconds on a warm cache.',
+      labels: ['priority:2'],
+      occurrence: 'window-1',
+      runId: 'run-1',
+    }
+    // The create lands, then its read-back fails: the note keeps its number.
+    github.failViews = 1
+    await expect(publishDraft(input(root, github, config, call))).rejects.toThrow(
+      /transient read failure/u,
+    )
+    const first = github.issues[0]
+    if (first === undefined) throw new Error('the created issue is missing')
+    const fingerprint = fingerprintOf('exploratory', call.title)
+    expect((await readPublication(root, 'exploratory'))?.pending?.[fingerprint]).toMatchObject({
+      issue: first.number,
+    })
+    // The owner replaces the description, so only the saved number names it.
+    first.body = 'The owner rewrote this description.'
+    // Another finding of the same run carries another label. It must neither
+    // erase the numbered note nor use the slot the unfinished create already
+    // took: the note is reconciled by its number, never by a marker search.
+    const other = await publishDraft(
+      input(root, github, config, {
+        ...call,
+        title: 'Slow test suite',
+        body: 'The suite takes 90 seconds on a warm cache.',
+        labels: ['priority:1'],
+        occurrence: 'window-2',
+      }),
+    )
+    expect(other).toMatchObject({ action: 'capped' })
+    expect(github.issues).toHaveLength(1)
+    expect(callsOf(github, 'issue', 'create')).toHaveLength(1)
+    expect((await readPublication(root, 'exploratory'))?.pending?.[fingerprint]).toMatchObject({
+      issue: first.number,
+    })
+  })
+
+  it('publishes another finding at the search bound when the note has a number', async () => {
+    const root = await tempRoot()
+    await writeIdentity(root, IDENTITY)
+    const github = new FakeGithub()
+    const config = parseBacklogConfig(
+      JSON.stringify({ jobs: [{ id: 'exploratory', cap: 2 }] }),
+      root,
+    )
+    const call = {
+      title: 'Slow checkout',
+      body: 'The checkout takes 40 seconds on a warm cache.',
+      labels: ['priority:2'],
+      occurrence: 'window-1',
+      runId: 'run-1',
+    }
+    github.failViews = 1
+    await expect(publishDraft(input(root, github, config, call))).rejects.toThrow(
+      /transient read failure/u,
+    )
+    const fingerprint = fingerprintOf('exploratory', call.title)
+    // The unlabelled full list reaches its bound, but the only unfinished create
+    // has a saved number, so no marker search is needed to publish this one.
+    for (let index = 0; index < 1000; index += 1) {
+      github.seed({ title: `noise ${String(index)}`, body: 'unrelated', labels: [] })
+    }
+    const other = await publishDraft(
+      input(root, github, config, {
+        ...call,
+        title: 'Slow test suite',
+        body: 'The suite takes 90 seconds on a warm cache.',
+        labels: ['priority:1'],
+        occurrence: 'window-2',
+      }),
+    )
+    expect(other).toMatchObject({ action: 'created' })
+    expect(callsOf(github, 'issue', 'create')).toHaveLength(2)
+    expect((await readPublication(root, 'exploratory'))?.pending?.[fingerprint]).toMatchObject({
+      issue: 1,
+    })
+  })
+
+  it('confirms an unfinished create from its own title and labels, then updates it', async () => {
+    const { root, github, config } = await setup()
+    const call = {
+      title: 'Slow  checkout',
+      body: 'The checkout takes 40 seconds on a warm cache.',
+      labels: ['priority:2'],
+      occurrence: 'window-1',
+      runId: 'run-1',
+    }
+    // The create lands with its own exact title and labels, then its read fails.
+    github.failViews = 1
+    await expect(publishDraft(input(root, github, config, call))).rejects.toThrow(
+      /transient read failure/u,
+    )
+    const issue = github.issues[0]
+    if (issue === undefined) throw new Error('the created issue is missing')
+    expect(issue.labels).toEqual(['exploratory testing', 'priority:2'])
+    // The next event carries another priority and another exact title: the
+    // create must be confirmed from its recorded values, then the event is an
+    // ordinary update that adds the new label and comments once.
+    const next = await publishDraft(
+      input(root, github, config, {
+        ...call,
+        title: 'Slow checkout',
+        labels: ['priority:1'],
+        occurrence: 'window-2',
+      }),
+    )
+    expect(next).toMatchObject({ action: 'commented', issue: issue.number })
+    expect(callsOf(github, 'issue', 'create')).toHaveLength(1)
+    expect(callsOf(github, 'issue', 'comment')).toHaveLength(1)
+    expect(issue.labels).toEqual(['exploratory testing', 'priority:2', 'priority:1'])
+    const record = await readPublication(root, 'exploratory')
+    expect(record?.runs).toEqual({ 'run-1': 1 })
+    expect(record?.pending).toBeUndefined()
+    expect(record?.findings[fingerprintOf('exploratory', 'Slow checkout')]?.occurrences).toEqual([
+      'window-1',
+      'window-2',
+    ])
+  })
+
   it('keeps an unfinished create without a saved number when only its label is gone', async () => {
     const { root, github, config } = await setup()
     const title = 'Slow checkout'
@@ -1590,6 +1792,41 @@ describe('issue publisher', () => {
       } as unknown as ToolRunContext,
     )
     expect(headerSession).toMatchObject({ action: 'created' })
+  })
+
+  it('keys the per-job cap by the Host session even when the caller names run ids', async () => {
+    const root = await tempRoot()
+    await writeIdentity(root, IDENTITY)
+    const github = new FakeGithub()
+    const config = parseBacklogConfig(
+      JSON.stringify({ jobs: [{ id: 'exploratory', cap: 1 }] }),
+      root,
+    )
+    const tool = publishTool(root, github, config)
+    const first = await tool.execute(
+      {
+        job: 'exploratory',
+        title: 'Area A finding',
+        body: 'The first area finding.',
+        occurrence: 'area-a',
+        runId: 'run-a',
+      },
+      sessionExec('session-1'),
+    )
+    const second = await tool.execute(
+      {
+        job: 'exploratory',
+        title: 'Area B finding',
+        body: 'The second area finding.',
+        occurrence: 'area-b',
+        runId: 'run-b',
+      },
+      sessionExec('session-1'),
+    )
+    expect(first).toMatchObject({ action: 'created' })
+    expect(second).toMatchObject({ action: 'capped' })
+    expect(callsOf(github, 'issue', 'create')).toHaveLength(1)
+    expect((await readPublication(root, 'exploratory'))?.runs).toEqual({ 'session-1': 1 })
   })
 
   it('requires a run identity before any GitHub call', async () => {
