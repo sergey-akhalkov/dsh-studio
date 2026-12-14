@@ -285,13 +285,13 @@ function commentMarker(job, fingerprint, occurrence) {
     return `<!-- dsh-studio:backlog-comment job=${job} fingerprint=${fingerprint} occurrence=${digest} -->`;
 }
 /** Whether the author is the configured GitHub App in the CLI's response format. */
-function isAppAuthor(issue, identity) {
-    const login = issue.author?.login;
+function isAppAuthor(subject, identity) {
+    const login = subject.author?.login;
     if (typeof login !== 'string')
         return false;
     // `gh` serializes an app bot as `app/<slug>` with `is_bot: true`; older
     // responses use `<slug>[bot]`, which is why both forms are accepted.
-    return isAppLogin(login, identity.appLogin) && issue.author?.is_bot === true;
+    return isAppLogin(login, identity.appLogin) && subject.author?.is_bot === true;
 }
 function parseJson(text, what) {
     try {
@@ -387,7 +387,7 @@ function ensureSuccess(result, action) {
         return;
     throw new Error(`backlog publish: ${action} failed (gh exit ${String(result.exitCode)}): ${result.stderr.trim().slice(0, 300)}`);
 }
-async function readBackIssue(input, number, options) {
+async function readBackIssue(input, number, identity, options) {
     const fields = options.commentMarker === undefined
         ? 'number,title,body,state,labels,author'
         : 'number,state,comments,labels';
@@ -406,7 +406,11 @@ async function readBackIssue(input, number, options) {
     }
     if (options.commentMarker !== undefined) {
         const markerText = options.commentMarker;
-        const seen = (issue.comments ?? []).some((comment) => typeof comment.body === 'string' && comment.body.includes(markerText));
+        // Only the app's own comment confirms the app's publication: an owner
+        // quote of the marker is public text, not the comment the app sent.
+        const seen = (issue.comments ?? []).some((comment) => typeof comment.body === 'string' &&
+            comment.body.includes(markerText) &&
+            isAppAuthor(comment, identity));
         if (!seen) {
             throw new Error(`backlog publish: the comment at issue #${String(number)} could not be read back`);
         }
@@ -469,16 +473,18 @@ async function listIssues(input, label) {
         limit = Math.min(limit * 2, LIST_MAX);
     }
 }
-/** The recorded canonical issue, checked before any list can page it away. */
-async function storedIssueOf(input, record, job, fingerprint, identity) {
-    const stored = record.findings[fingerprint]?.issue;
-    if (stored === undefined)
-        return undefined;
+/**
+ * The issue the local record names for one fingerprint, checked before any list
+ * can page it away. A recorded number is authoritative: when its marker or
+ * author no longer matches, publication stops instead of treating the finding
+ * as new.
+ */
+async function recordedIssueOf(input, stored, job, fingerprint, identity, what) {
     const view = await ghResult(input.gh, ['issue', 'view', String(stored), '--json', 'number,title,body,state,labels,author'], input.token, input.root, input.signal);
     if (view.exitCode !== 0) {
         // The local record names this issue, so an unreadable read leaves its true
         // state unknown; creating anything now could duplicate it.
-        throw new Error(`backlog publish: the recorded canonical issue #${String(stored)} could not be read (gh exit ${String(view.exitCode)}): ${view.stderr.trim().slice(0, 300)}; nothing was sent`);
+        throw new Error(`backlog publish: the ${what} #${String(stored)} could not be read (gh exit ${String(view.exitCode)}): ${view.stderr.trim().slice(0, 300)}; nothing was sent`);
     }
     const parsed = parseJson(view.stdout, 'gh issue view');
     if (typeof parsed !== 'object' || parsed === null) {
@@ -486,16 +492,20 @@ async function storedIssueOf(input, record, job, fingerprint, identity) {
     }
     const issue = parsed;
     if (issue.number !== stored) {
-        throw new Error(`backlog publish: the read-back of the recorded issue #${String(stored)} reported another number; nothing was sent`);
+        throw new Error(`backlog publish: the read-back of the ${what} #${String(stored)} reported another number; nothing was sent`);
     }
     const marker = typeof issue.body === 'string' ? MARKER.exec(issue.body) : null;
-    if (marker === null || marker[1] !== job || marker[2] !== fingerprint)
-        return undefined;
-    if (!isAppAuthor(issue, identity))
-        return undefined;
+    if (marker === null ||
+        marker[1] !== job ||
+        marker[2] !== fingerprint ||
+        !isAppAuthor(issue, identity)) {
+        // The owner can edit the description; the number still names this finding's
+        // publication, and creating again would duplicate it.
+        throw new Error(`backlog publish: the ${what} #${String(stored)} no longer carries this finding's marker from the app; restore the marker in the issue description or reconcile the saved publication record; nothing was sent`);
+    }
     return issue;
 }
-/** Read an issue's state, labels, and comment bodies; a failure means no comment is sent. */
+/** Read an issue's state, labels, and comments; a failure means no comment is sent. */
 async function readIssueComments(input, number) {
     const view = await ghResult(input.gh, ['issue', 'view', String(number), '--json', 'number,state,comments,labels'], input.token, input.root, input.signal);
     ensureSuccess(view, `reading issue #${String(number)}`);
@@ -510,7 +520,7 @@ async function readIssueComments(input, number) {
     return {
         state: issue.state,
         labels: labelNames(issue.labels),
-        comments: (issue.comments ?? []).map((comment) => typeof comment.body === 'string' ? comment.body : ''),
+        comments: issue.comments ?? [],
     };
 }
 /** Drop the unfinished-create note of one fingerprint, keeping every other field. */
@@ -524,45 +534,19 @@ function withoutPending(record, fingerprint) {
         : { findings: record.findings, runs: record.runs, pending };
 }
 /**
- * Drop the unfinished-create notes whose issue a completed labelled list proved
- * absent. A create interrupted before its external write leaves such a note;
- * without this recovery the job could never publish that finding again, while
- * an incomplete list still keeps the note and blocks a duplicate create.
- *
- * shortcut: absence is proven only while the created issue keeps the primary
- * label; upgrade to a marker-bearing search outside the label when a create can
- * legitimately lose its label before this reconciliation.
+ * Drop the unfinished-create notes that a complete marker search proves
+ * absent. The search ignores labels on purpose: a create can lose its label
+ * before the retry, and only its marker proves whether the issue exists. A note
+ * whose marker is still present is kept, because a duplicate create is worse
+ * than a blocked finding.
  */
-function withoutAbsentPending(record, job, issues, identity, primaryLabel) {
+function withoutAbsentMarker(record, job, issues, identity) {
     if (record.pending === undefined)
         return record;
-    const retained = Object.entries(record.pending).filter(([fingerprint, entry]) => 
-    // A note written under another label proves nothing about this label's
-    // list. A note written before the label field existed cannot name its
-    // label at all, so it is kept until a marker search reconciles it: a
-    // duplicate create is worse than a blocked finding.
-    entry.label === undefined ||
-        entry.label !== primaryLabel ||
-        matchingIssues(issues, job, fingerprint, identity).length > 0);
-    if (retained.length === Object.keys(record.pending).length)
+    const entries = Object.entries(record.pending);
+    const kept = entries.filter(([fingerprint]) => matchingIssues(issues, job, fingerprint, identity).length > 0);
+    if (kept.length === entries.length)
         return record;
-    return retained.length === 0
-        ? { findings: record.findings, runs: record.runs }
-        : { findings: record.findings, runs: record.runs, pending: Object.fromEntries(retained) };
-}
-/**
- * Drop the unlabeled unfinished-create notes that a complete marker search
- * proves absent. A note written before the label field existed cannot be
- * reconciled against a labelled list, and a create interrupted before its
- * external write would otherwise block the finding forever.
- */
-function withoutAbsentMarker(record, job, issues, identity, unlabeled) {
-    const absent = new Set(unlabeled
-        .filter(([fingerprint]) => matchingIssues(issues, job, fingerprint, identity).length === 0)
-        .map(([fingerprint]) => fingerprint));
-    if (absent.size === 0)
-        return record;
-    const kept = Object.entries(record.pending ?? {}).filter(([fingerprint]) => !absent.has(fingerprint));
     return kept.length === 0
         ? { findings: record.findings, runs: record.runs }
         : { findings: record.findings, runs: record.runs, pending: Object.fromEntries(kept) };
@@ -608,13 +592,11 @@ async function createDraft(context) {
     // failure then reconciles on retry and counts the create exactly once. Every
     // other unfinished create is kept: one finding's retry must never erase
     // another finding's recovery note.
+    const pending = { runId, occurrence, startedAt: now, label: labels[0] };
     await writePublication(input.root, jobId, {
         findings: record.findings,
         runs: record.runs,
-        pending: {
-            ...(record.pending ?? {}),
-            [fingerprint]: { runId, occurrence, startedAt: now, label: labels[0] },
-        },
+        pending: { ...(record.pending ?? {}), [fingerprint]: pending },
     });
     const created = await ghResult(input.gh, [
         'issue',
@@ -634,7 +616,14 @@ async function createDraft(context) {
         ensureSuccess(created, 'creating the issue');
     }
     const number = issueNumberOf(created.stdout);
-    const readBack = await readBackIssue(input, number, { expectState: 'OPEN' });
+    // The number is saved before the read-back: a failed read still names the
+    // issue, so a retry reconciles it even after the issue loses its label.
+    await writePublication(input.root, jobId, {
+        findings: record.findings,
+        runs: record.runs,
+        pending: { ...(record.pending ?? {}), [fingerprint]: { ...pending, issue: number } },
+    });
+    const readBack = await readBackIssue(input, number, context.identity, { expectState: 'OPEN' });
     assertCreateReadBack(readBack, context.identity, number, title, marker, labels);
     const next = withoutPending({
         findings: {
@@ -658,7 +647,7 @@ async function confirmCreate(context, pending, canonical) {
     // The create is confirmed by its author, marker, title, and labels, never by
     // its current state: an issue the owner closed before the read-back is still
     // this run's create, and a new event reopens it through the ordinary path.
-    const readBack = await readBackIssue(context.input, number, {});
+    const readBack = await readBackIssue(context.input, number, context.identity, {});
     assertCreateReadBack(readBack, context.identity, number, context.title, context.marker, context.labels);
     const used = context.record.runs[pending.runId] ?? 0;
     const next = withoutPending({
@@ -708,11 +697,18 @@ async function updateDraft(context, canonical, record) {
     // never touching its body, and confirm them in the read-back below.
     const missing = labels.filter((label) => !current.labels.includes(label));
     await addLabels(input, number, missing);
-    if (current.comments.some((comment) => comment.includes(markerText))) {
+    const seen = current.comments.some((comment) => typeof comment.body === 'string' &&
+        comment.body.includes(markerText) &&
+        isAppAuthor(comment, context.identity));
+    if (seen) {
         // The comment landed earlier; confirm the issue is open and still carries
         // the marker and labels before recording the occurrence. An indeterminate
         // read throws and records nothing, so a retry re-compares.
-        await readBackIssue(input, number, { expectState: 'OPEN', commentMarker: markerText, labels });
+        await readBackIssue(input, number, context.identity, {
+            expectState: 'OPEN',
+            commentMarker: markerText,
+            labels,
+        });
         await writePublication(input.root, jobId, nextFindingRecord(active, fingerprint, number, occurrence, now));
         return { action: 'unchanged', issue: number, fingerprint };
     }
@@ -725,7 +721,11 @@ async function updateDraft(context, canonical, record) {
     // Record the occurrence only after the read-back confirms the open state, the
     // comment marker, and the labels: a failed verification is not a publication,
     // and a retry re-checks them before it can comment again.
-    await readBackIssue(input, number, { expectState: 'OPEN', commentMarker: markerText, labels });
+    await readBackIssue(input, number, context.identity, {
+        expectState: 'OPEN',
+        commentMarker: markerText,
+        labels,
+    });
     await writePublication(input.root, jobId, nextFindingRecord(active, fingerprint, number, occurrence, now));
     return { action: reopened ? 'reopened' : 'commented', issue: number, fingerprint };
 }
@@ -781,7 +781,13 @@ export async function publishDraft(input) {
     await ensureStateDirectory(input.root);
     return withPublicationLock(input.root, job.id, async () => {
         let record = recordOf(await readPublication(input.root, job.id));
-        let canonical = await storedIssueOf(input, record, job.id, fingerprint, identity);
+        // A recorded number is authoritative for its fingerprint: the confirmed
+        // finding first, then the unfinished create's saved number.
+        const confirmed = record.findings[fingerprint]?.issue;
+        const recorded = confirmed ?? record.pending?.[fingerprint]?.issue;
+        let canonical = recorded === undefined
+            ? undefined
+            : await recordedIssueOf(input, recorded, job.id, fingerprint, identity, confirmed === undefined ? 'unfinished create' : 'recorded canonical issue');
         if (canonical !== undefined) {
             // A canonical issue that lost the configured label left the public record
             // scope design.md sets; stop with a private diagnostic instead of reopening
@@ -800,21 +806,15 @@ export async function publishDraft(input) {
                 // absence is not proven, so no create may run.
                 throw new Error(`backlog publish: the labelled issue search reached its ${String(LIST_MAX)}-issue bound without proving absence; nothing was sent`);
             }
-            // Every created issue carries the primary label, so a complete list also
-            // proves an outstanding unfinished create absent; only then is a new
-            // create safe and the stale note recoverable.
-            if (listed.complete) {
-                record = withoutAbsentPending(record, job.id, listed.issues, identity, primaryLabel);
-            }
-            // A note written before the label field existed cannot be proven absent
-            // by a labelled list: search every issue by marker before blocking it.
-            const unlabeled = Object.entries(record.pending ?? {}).filter(([, entry]) => entry.label === undefined);
-            if (unlabeled.length > 0) {
+            // A labelled list cannot prove an unfinished create absent: the issue may
+            // have lost its label. Only a complete marker search proves absence, so a
+            // note keeps blocking a second create until then.
+            if (canonical === undefined && record.pending !== undefined) {
                 const all = await listIssues(input);
                 if (!all.complete) {
-                    throw new Error(`backlog publish: the issue search reached its ${String(LIST_MAX)}-issue bound without proving an old unfinished create absent; nothing was sent`);
+                    throw new Error(`backlog publish: the issue search reached its ${String(LIST_MAX)}-issue bound without proving an unfinished create absent; nothing was sent`);
                 }
-                record = withoutAbsentMarker(record, job.id, all.issues, identity, unlabeled);
+                record = withoutAbsentMarker(record, job.id, all.issues, identity);
             }
         }
         const unfinished = record.pending?.[fingerprint];
