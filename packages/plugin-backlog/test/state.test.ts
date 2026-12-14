@@ -12,6 +12,7 @@ import {
   checkoutLockFile,
   clearClaimRecord,
   consumeReviewEvidence,
+  dispatchFile,
   emptyPublication,
   ensureStateDirectory,
   type JournalInput,
@@ -1709,16 +1710,17 @@ describe('attempt identity', () => {
 
   it('reads the clock again after the state lock and after a slow HEAD read', async () => {
     const root = await tempRoot()
-    const first = await acquireLease({
-      root,
+    // A live record expires at 3_000. The first clock reading builds the new
+    // record; the second decides whether the stored one is live. Reusing the
+    // first would grant over the still-live record.
+    await writeJsonFile(leaseFile(root, 'proposal'), {
       job: 'proposal',
       runId: 'run-1',
-      ttlMs: 2_000,
-      now: () => 1_000,
+      checkout: root,
+      attempt: 'attempt-1',
+      acquiredAt: 1_000,
+      expiresAt: 3_000,
     })
-    expect(first.acquired).toBe(true)
-    // First reading builds the new record, second decides whether the stored
-    // one is live: reusing the first would grant over the still-live record.
     let reads = 0
     const sequence = (): number => (reads++ === 0 ? 2_000 : 5_000)
     const second = await acquireLease({
@@ -1731,7 +1733,7 @@ describe('attempt identity', () => {
     expect(second).toMatchObject({
       acquired: false,
       expired: true,
-      lease: { runId: 'run-1', attempt: first.lease.attempt },
+      lease: { runId: 'run-1', attempt: 'attempt-1' },
     })
     expect(reads).toBe(2)
 
@@ -1863,5 +1865,98 @@ describe('attempt identity', () => {
         (entry) => entry.kind === 'lease' && entry.phase === 'consumed',
       ),
     ).toMatchObject([{ key: 'implementation/run-1' }])
+  })
+
+  it('migrates a lease and a dispatch written before attempts existed', async () => {
+    const root = await tempRoot()
+    // The previous shipped version wrote these records without an attempt.
+    await writeJsonFile(leaseFile(root, 'implementation'), {
+      job: 'implementation',
+      runId: 'run-legacy',
+      checkout: root,
+      acquiredAt: 1_000,
+      expiresAt: 2_000,
+    })
+    await writeJsonFile(dispatchFile(root, 7), {
+      issue: 7,
+      delivery: 'explore/event-1',
+      runId: 'run-legacy',
+      stage: 'explore',
+      checkout: root,
+      startedAt: 1_000,
+      expiresAt: 2_000,
+    })
+    // A deterministic legacy attempt is read instead of an unreadable record.
+    const refused = await acquireLease({
+      root,
+      job: 'implementation',
+      runId: 'run-2',
+      ttlMs: 60_000,
+      now: () => 5_000,
+    })
+    expect(refused).toMatchObject({
+      acquired: false,
+      expired: true,
+      lease: { runId: 'run-legacy', attempt: 'run-legacy@legacy' },
+    })
+    const blocked = await acquireIssueDispatch({
+      root,
+      issue: 7,
+      delivery: 'explore/event-2',
+      runId: 'run-2',
+      stage: 'explore',
+      ttlMs: 60_000,
+      now: () => 5_000,
+    })
+    expect(blocked).toMatchObject({
+      acquired: false,
+      expired: true,
+      dispatch: { runId: 'run-legacy', attempt: 'run-legacy@legacy' },
+    })
+    const expired = (await readJournal(root))?.entries.filter((entry) => entry.phase === 'expired')
+    expect(expired).toMatchObject([
+      {
+        kind: 'lease',
+        key: 'implementation/run-legacy',
+        attempt: 'run-legacy@legacy',
+        data: { runId: 'run-legacy', attempt: 'run-legacy@legacy' },
+      },
+      {
+        kind: 'dispatch',
+        key: '7/explore/event-1',
+        attempt: 'run-legacy@legacy',
+        data: { delivery: 'explore/event-1', attempt: 'run-legacy@legacy' },
+      },
+    ])
+    // The normal reconciliation path clears both.
+    const reconciled = await reconcileExpiration(root, {
+      clock: () => 5_000,
+      confirm: async () => true,
+    })
+    expect(reconciled.leases).toMatchObject([{ runId: 'run-legacy', attempt: 'run-legacy@legacy' }])
+    expect(reconciled.dispatches).toMatchObject([
+      { runId: 'run-legacy', attempt: 'run-legacy@legacy' },
+    ])
+    // New writes always carry a fresh attempt.
+    const granted = await acquireLease({
+      root,
+      job: 'implementation',
+      runId: 'run-2',
+      ttlMs: 60_000,
+      now: () => 5_000,
+    })
+    expect(granted.acquired).toBe(true)
+    expect(granted.lease.attempt).not.toBe('run-legacy@legacy')
+    const dispatch = await acquireIssueDispatch({
+      root,
+      issue: 7,
+      delivery: 'explore/event-2',
+      runId: 'run-2',
+      stage: 'explore',
+      ttlMs: 60_000,
+      now: () => 5_000,
+    })
+    expect(dispatch.acquired).toBe(true)
+    expect(dispatch.dispatch.attempt).not.toBe('run-legacy@legacy')
   })
 })
