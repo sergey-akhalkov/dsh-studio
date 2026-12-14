@@ -23,12 +23,12 @@
 
 ## 3. Dependency Host tool and procedures — `packages/plugin-backlog/src/host/`
 
-- [ ] 3.1 Add the `backlog_dependency` tool with `check`, `prepare`, and `open` actions under the existing
+- [x] 3.1 Add the `backlog_dependency` tool with `check`, `prepare`, and `open` actions under the existing
       lease and checkout lock; verify a locked checkout waits, the expected branch is checked after
       acquisition, and a second scheduler is refused.
-- [ ] 3.2 Implement the `check` action over the target checkout inventory and record the selected and skipped
+- [x] 3.2 Implement the `check` action over the target checkout inventory and record the selected and skipped
       rows; verify every row gets a state, one failed source leaves the others, and no stale result is used.
-- [ ] 3.3 Implement the procedure table for the repository pin rows (`hindsight-package`, `fflate`,
+- [x] 3.3 Implement the procedure table for the repository pin rows (`hindsight-package`, `fflate`,
       `mcp-client`, `yaml`, `schemastery`, `openai-codex`, `serena-agent`, `pnpm`) and verify each edit touches
       only the owning document, the inventory, and the lockfile.
 - [ ] 3.4 Implement the script, commit, and fork procedures (`openspec-assets`, `ponytail-assets`,
@@ -37,17 +37,17 @@
 - [ ] 3.5 Implement the installer, engine, and machine procedures (`hindsight-embed`, `dsh-engine`, `node`,
       `uv`, `nuphus-mcp`, `rtk`, `python`, `playwright`, `ffmpeg`); verify an exact idempotent command is
       recorded and a documentation-only row is reported as an owner action instead of being guessed.
-- [ ] 3.6 Implement `prepare` to apply only a selected row's supported procedure and `open` to refuse an
+- [x] 3.6 Implement `prepare` to apply only a selected row's supported procedure and `open` to refuse an
       unsupported row, an already-open dependency pull request, or a failed gate; verify the refusal messages.
-- [ ] 3.7 Accept the skill's assessments in `prepare` and persist them in the dependency report before
+- [x] 3.7 Accept the skill's assessments in `prepare` and persist them in the dependency report before
       any procedure. Test source references, compared capabilities, explicit `no-overlap` and decisions
       per plugin and capability. Verify a missing source, one undecided finding or an unsupported `retain`
       in the last row prevents all edits and machine commands and identifies the missing evidence.
-- [ ] 3.8 Route `retire` and dependent rows to the normal OpenSpec process. Test full and partial coverage,
+- [x] 3.8 Route `retire` and dependent rows to the normal OpenSpec process. Test full and partial coverage,
       a justified `retain` and reuse of `remove-nuphus-mcp-plugin` for a `dsh-engine` fixture. Verify the
       report lists the migration and verification work, no duplicate change is created and only unrelated
       routine procedures run.
-- [ ] 3.9 Bind assessments to the fetched SHA, row id, current value and target. Test restart with
+- [x] 3.9 Bind assessments to the fetched SHA, row id, current value and target. Test restart with
       matching and changed inputs. Verify stale evidence blocks successful completion even without a
       pull request and a planned retirement stays pending until verified.
 
