@@ -20,6 +20,7 @@ interface NotificationOptionsLike {
 
 interface NotificationInstanceLike {
   onclick: (() => void) | null
+  onerror?: (() => void) | null
   close(): void
 }
 
@@ -34,8 +35,20 @@ export interface Notifier {
   readonly supported: boolean
   permission(): NotificationPermissionState
   request(): Promise<NotificationPermissionState>
-  waiting(title: string, kind: string | undefined, tag: string, activate: () => void): boolean
-  finished(title: string | undefined, count: number, tag: string, activate: () => void): boolean
+  waiting(
+    title: string,
+    kind: string | undefined,
+    tag: string,
+    activate: () => void,
+    onError?: () => void,
+  ): boolean
+  finished(
+    title: string | undefined,
+    count: number,
+    tag: string,
+    activate: () => void,
+    onError?: () => void,
+  ): boolean
   /** Close the notification for a signal that is answered or gone. */
   dismiss(tag: string): void
 }
@@ -73,13 +86,20 @@ export function createNotifier(scope: unknown, t: Translate): Notifier {
   if (Constructor === undefined) return UNSUPPORTED
   const permission = (): NotificationPermissionState => notificationPermissionOf(scope)
   const active = new Map<string, NotificationInstanceLike>()
-  const show = (title: string, options: NotificationOptionsLike, activate: () => void): boolean => {
+  const show = (
+    title: string,
+    options: NotificationOptionsLike,
+    activate: () => void,
+    onError?: () => void,
+  ): boolean => {
     if (permission() !== 'granted') return false
     const tag = options.tag
     try {
       const previous = tag === undefined ? undefined : active.get(tag)
       if (tag !== undefined && previous !== undefined) {
         active.delete(tag)
+        previous.onclick = null
+        previous.onerror = null
         try {
           previous.close()
         } catch {
@@ -88,10 +108,16 @@ export function createNotifier(scope: unknown, t: Translate): Notifier {
       }
       const notification = new Constructor(title, options)
       if (tag !== undefined) active.set(tag, notification)
+      let settled = false
+      const current = (): boolean => tag === undefined || active.get(tag) === notification
       notification.onclick = () => {
+        if (settled || !current()) return
         try {
           activate()
         } finally {
+          settled = true
+          notification.onclick = null
+          notification.onerror = null
           try {
             notification.close()
           } catch {
@@ -99,6 +125,14 @@ export function createNotifier(scope: unknown, t: Translate): Notifier {
           }
           if (tag !== undefined && active.get(tag) === notification) active.delete(tag)
         }
+      }
+      notification.onerror = () => {
+        if (settled || !current()) return
+        settled = true
+        notification.onclick = null
+        notification.onerror = null
+        if (tag !== undefined && active.get(tag) === notification) active.delete(tag)
+        onError?.()
       }
       return true
     } catch {
@@ -117,25 +151,29 @@ export function createNotifier(scope: unknown, t: Translate): Notifier {
       }
       return permission()
     },
-    waiting(title, kind, tag, activate) {
+    waiting(title, kind, tag, activate, onError) {
       return show(
         title,
         { body: t(bodyKey(kind)), tag, silent: true, requireInteraction: true },
         activate,
+        onError,
       )
     },
-    finished(title, count, tag, activate) {
+    finished(title, count, tag, activate, onError) {
       const single = count === 1 && title !== undefined
       return show(
         single ? title : t('os.summary', { count }),
         single ? { body: t('os.finished'), tag, silent: true } : { tag, silent: true },
         activate,
+        onError,
       )
     },
     dismiss(tag) {
       const notification = active.get(tag)
       if (notification === undefined) return
       active.delete(tag)
+      notification.onclick = null
+      notification.onerror = null
       try {
         notification.close()
       } catch {

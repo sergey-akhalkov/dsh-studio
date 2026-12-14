@@ -145,10 +145,6 @@ function resolveWindow(options: RuntimeOptions): WindowLike | undefined {
   return typeof window === 'undefined' ? undefined : (window as unknown as WindowLike)
 }
 
-function notificationTag(kind: 'waiting' | 'finished' | 'summary', key: string): string {
-  return `dsh-studio-notifications:${kind}:${key}`
-}
-
 /** Build the runtime over the Client root context. */
 export function createRuntime(ctx: ClientContextLike, options: RuntimeOptions): Runtime {
   const t = options.translate
@@ -169,6 +165,16 @@ export function createRuntime(ctx: ClientContextLike, options: RuntimeOptions): 
   const notifier = options.notifier ?? createNotifier(win, t)
   const title = options.title ?? createTitleTrace(doc)
   const engine = new AttentionEngine(now)
+  let tagCounter = 0
+  const signalTags = new Map<string, string>()
+  const tagFor = (signal: string): string => {
+    const known = signalTags.get(signal)
+    if (known !== undefined) return known
+    tagCounter += 1
+    const tag = `dsh-studio-notifications:${tagCounter}`
+    signalTags.set(signal, tag)
+    return tag
+  }
 
   let timer: ReturnType<typeof setTimeout> | undefined
   let started = false
@@ -288,14 +294,14 @@ export function createRuntime(ctx: ClientContextLike, options: RuntimeOptions): 
     }
   }
 
-  const deliver = (event: AttentionEvent, facts: AttentionFacts): void => {
+  const deliver = (event: AttentionEvent): void => {
     switch (event.kind) {
       case 'waiting': {
         if (event.channels.system) {
           notifier.waiting(
             titleOf(event.sessionId),
             event.interactionKind,
-            notificationTag('waiting', `${event.sessionId}:${event.key}`),
+            tagFor(`waiting:${event.sessionId}:${event.key}`),
             () => open(event.sessionId),
           )
         }
@@ -303,10 +309,30 @@ export function createRuntime(ctx: ClientContextLike, options: RuntimeOptions): 
         return
       }
       case 'waiting-closed': {
-        notifier.dismiss(notificationTag('waiting', `${event.sessionId}:${event.key}`))
+        const signal = `waiting:${event.sessionId}:${event.key}`
+        const tag = signalTags.get(signal)
+        if (tag === undefined) return
+        signalTags.delete(signal)
+        notifier.dismiss(tag)
         return
       }
       case 'finished': {
+        let played = false
+        let fallbackTried = false
+        const playFallback = (): void => {
+          if (stopped || played || fallbackTried) return
+          fallbackTried = true
+          const live = factsOf()
+          const audio = live.sound && live.hasAudio && live.audioUnlocked
+          if (engine.claimSound(audio)) {
+            played = true
+            sound.play()
+          }
+        }
+        if (event.channels.sound) {
+          played = true
+          sound.play()
+        }
         let posted = false
         if (event.channels.system) {
           if (event.sessionIds.length === 1) {
@@ -314,22 +340,24 @@ export function createRuntime(ctx: ClientContextLike, options: RuntimeOptions): 
             posted = notifier.finished(
               titleOf(sessionId),
               1,
-              notificationTag('finished', sessionId),
+              tagFor(`finished:${sessionId}`),
               () => open(sessionId),
+              playFallback,
             )
           } else {
             posted = notifier.finished(
               undefined,
               event.sessionIds.length,
-              notificationTag('summary', String(now())),
+              tagFor('summary'),
               focus,
+              playFallback,
             )
           }
         }
         // A short turn sounds only when the post did not carry it, so the
-        // adapter's result decides that half; the rate limit is shared.
-        const audio = facts.sound && facts.hasAudio && facts.audioUnlocked
-        if (event.channels.sound || (!posted && engine.claimSound(audio))) sound.play()
+        // adapter's synchronous or asynchronous result decides that half;
+        // the rate limit is shared and claimed at most once per event.
+        if (!posted) playFallback()
         return
       }
     }
@@ -359,8 +387,8 @@ export function createRuntime(ctx: ClientContextLike, options: RuntimeOptions): 
     // the page (site settings) between runs.
     permission.refresh()
     const facts = factsOf()
-    for (const event of engine.observe(observations, facts)) deliver(event, facts)
-    for (const event of engine.flush(facts)) deliver(event, facts)
+    for (const event of engine.observe(observations, facts)) deliver(event)
+    for (const event of engine.flush(facts)) deliver(event)
     title.update(engine.trace().count)
     schedule()
   }

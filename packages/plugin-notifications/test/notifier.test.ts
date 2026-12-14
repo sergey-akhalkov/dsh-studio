@@ -19,6 +19,7 @@ class FakeNotification {
     return FakeNotification.permission
   }
   onclick: (() => void) | null = null
+  onerror: (() => void) | null = null
   closed = false
   constructor(
     readonly title: string,
@@ -137,6 +138,35 @@ describe('system notification adapter', () => {
     const notifier = createNotifier(scope, t)
     await expect(notifier.request()).resolves.toBe('granted')
     expect(notifier.permission()).toBe('granted')
+  })
+
+  it('reports an asynchronous failure once and clears the active entry', () => {
+    reset()
+    const notifier = createNotifier(scope, t)
+    const onError = vi.fn()
+    expect(notifier.finished('Session 1', 1, 'tag', () => {}, onError)).toBe(true)
+    const notification = FakeNotification.instances[0]
+    expect(typeof notification?.onerror).toBe('function')
+    const handler = notification?.onerror
+    handler?.()
+    handler?.()
+    expect(onError).toHaveBeenCalledTimes(1)
+    notifier.dismiss('tag')
+    expect(notification?.closed).toBe(false)
+  })
+
+  it('ignores a replaced notification error and keeps the new active entry', () => {
+    reset()
+    const notifier = createNotifier(scope, t)
+    const onError = vi.fn()
+    notifier.finished('Session 1', 1, 'tag', () => {}, onError)
+    const stale = FakeNotification.instances[0]?.onerror
+    notifier.finished('Session 1', 1, 'tag', () => {}, onError)
+    stale?.()
+    expect(onError).not.toHaveBeenCalled()
+    notifier.dismiss('tag')
+    expect(FakeNotification.instances[0]?.closed).toBe(true)
+    expect(FakeNotification.instances[1]?.closed).toBe(true)
   })
 
   it('does not throw when constructing the notification fails', () => {

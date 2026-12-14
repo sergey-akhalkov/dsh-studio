@@ -25,6 +25,7 @@ class FakeNotification {
     return FakeNotification.permission
   }
   onclick: (() => void) | null = null
+  onerror: (() => void) | null = null
   closed = false
   constructor(
     readonly title: string,
@@ -98,6 +99,7 @@ function harness(options: HarnessOptions = {}) {
   FakeNotification.permission = options.permission ?? 'granted'
   FakeNotification.instances.length = 0
   const focused = { value: options.focused ?? false }
+  const visibility = { value: options.hidden === true ? 'hidden' : 'visible' }
   const panel = { value: options.panel ?? null }
   const unlocked = { value: options.audioUnlocked ?? false }
   const opened: string[] = []
@@ -176,7 +178,9 @@ function harness(options: HarnessOptions = {}) {
   const doc: DocumentLike = {
     title: options.title ?? 'Session — DeepSeek Product',
     hasFocus: () => focused.value,
-    visibilityState: options.hidden === true ? 'hidden' : 'visible',
+    get visibilityState() {
+      return visibility.value
+    },
     addEventListener: (type, listener) => listen(documentListeners, type, listener),
     removeEventListener: (type, listener) => unlisten(documentListeners, type, listener),
   }
@@ -244,6 +248,10 @@ function harness(options: HarnessOptions = {}) {
     setPanel(value: string | null): void {
       panel.value = value
       emit('panel')
+    },
+    setVisibility(state: 'hidden' | 'visible'): void {
+      visibility.value = state
+      fire(documentListeners, 'visibilitychange')
     },
     fireDocument(type: string): void {
       fire(documentListeners, type)
@@ -434,6 +442,40 @@ describe('runtime viewing rule', () => {
     expect(h.doc.title).toBe('(1) Session — DeepSeek Product')
   })
 
+  it('posts a new question when only the visible document becomes hidden', () => {
+    const h = harness({
+      withStatus: true,
+      rows: [['s1', { running: true, displayTitle: 'Session 1', retainedBy: { mainView: 1 } }]],
+      focused: true,
+      panel: null,
+      audioUnlocked: false,
+    })
+    h.setVisibility('hidden')
+    h.setStatus('s1', {
+      running: true,
+      pendingInteraction: { key: 'b', kind: 'question' },
+    })
+    expect(FakeNotification.instances).toHaveLength(1)
+    expect(FakeNotification.instances[0]?.title).toBe('Session 1')
+    expect(FakeNotification.instances[0]?.options.body).toBe('A question needs your answer')
+    expect(h.doc.title).toBe('(1) Session — DeepSeek Product')
+  })
+
+  it('posts a finished turn when only the visible document becomes hidden', () => {
+    const h = harness({
+      rows: [['s1', { running: true, displayTitle: 'Session 1', retainedBy: { mainView: 1 } }]],
+      focused: true,
+      panel: null,
+      audioUnlocked: false,
+    })
+    h.setVisibility('hidden')
+    h.setRow('s1', { running: false })
+    h.advance(7000)
+    expect(FakeNotification.instances).toHaveLength(1)
+    expect(FakeNotification.instances[0]?.title).toBe('Session 1')
+    expect(h.doc.title).toBe('(1) Session — DeepSeek Product')
+  })
+
   it('posts a finished turn when only focus differs from the watched case', () => {
     const h = harness({
       rows: [['s1', { running: true, displayTitle: 'Session 1', retainedBy: { mainView: 1 } }]],
@@ -589,6 +631,86 @@ describe('runtime delivery and sound', () => {
     expect(vi.mocked(h.sound.play).mock.calls).toHaveLength(2)
   })
 
+  it('plays one fallback sound when a successful toast post fails asynchronously', () => {
+    const h = harness({
+      rows: [['s1', { running: false, displayTitle: 'Session 1' }]],
+      audioUnlocked: true,
+    })
+    h.setRow('s1', { running: true })
+    h.setRow('s1', { running: false })
+    h.advance(7000)
+    expect(FakeNotification.instances).toHaveLength(1)
+    expect(vi.mocked(h.sound.play).mock.calls).toHaveLength(0)
+    const onError = FakeNotification.instances[0]?.onerror
+    onError?.()
+    expect(vi.mocked(h.sound.play).mock.calls).toHaveLength(1)
+    onError?.()
+    FakeNotification.instances[0]?.onerror?.()
+    expect(vi.mocked(h.sound.play).mock.calls).toHaveLength(1)
+    expect(h.doc.title).toBe('(1) Session — DeepSeek Product')
+  })
+
+  it('does not add a fallback sound on an asynchronous error for a long turn', () => {
+    const h = harness({
+      rows: [['s1', { running: true, displayTitle: 'Session 1' }]],
+      audioUnlocked: true,
+    })
+    h.setRow('s1', { running: false })
+    h.advance(7000)
+    expect(FakeNotification.instances).toHaveLength(1)
+    expect(vi.mocked(h.sound.play).mock.calls).toHaveLength(1)
+    FakeNotification.instances[0]?.onerror?.()
+    expect(vi.mocked(h.sound.play).mock.calls).toHaveLength(1)
+    expect(h.doc.title).toBe('(1) Session — DeepSeek Product')
+  })
+
+  it('does not play a fallback sound on an asynchronous error inside the rate limit', () => {
+    const h = harness({
+      withStatus: true,
+      rows: [
+        ['s1', { running: true, displayTitle: 'A' }],
+        ['s2', { running: true, displayTitle: 'B' }],
+      ],
+      audioUnlocked: true,
+    })
+    h.setRow('s2', { running: false })
+    h.advance(2000)
+    h.advance(1)
+    h.setStatus('s1', questions('approval'))
+    expect(vi.mocked(h.sound.play).mock.calls).toHaveLength(1)
+    h.advance(4999)
+    expect(FakeNotification.instances).toHaveLength(2)
+    FakeNotification.instances.at(-1)?.onerror?.()
+    expect(vi.mocked(h.sound.play).mock.calls).toHaveLength(1)
+    expect(h.doc.title).toBe('(2) Session — DeepSeek Product')
+  })
+
+  it('does not play a fallback sound when audio is locked or the sound switch is off', () => {
+    const locked = harness({
+      rows: [['s1', { running: false, displayTitle: 'Session 1' }]],
+      audioUnlocked: false,
+    })
+    locked.setRow('s1', { running: true })
+    locked.setRow('s1', { running: false })
+    locked.advance(7000)
+    expect(FakeNotification.instances).toHaveLength(1)
+    FakeNotification.instances[0]?.onerror?.()
+    expect(vi.mocked(locked.sound.play).mock.calls).toHaveLength(0)
+
+    const muted = harness({
+      rows: [['s1', { running: false, displayTitle: 'Session 1' }]],
+      audioUnlocked: true,
+    })
+    muted.runtime.setPreference('sound', false)
+    muted.setRow('s1', { running: true })
+    muted.setRow('s1', { running: false })
+    muted.advance(7000)
+    expect(FakeNotification.instances).toHaveLength(1)
+    FakeNotification.instances[0]?.onerror?.()
+    expect(vi.mocked(muted.sound.play).mock.calls).toHaveLength(0)
+    expect(muted.doc.title).toBe('(1) Session — DeepSeek Product')
+  })
+
   it('carries the signal on the title alone when the Notification interface is absent', () => {
     const h = harness({
       withNotification: false,
@@ -629,6 +751,53 @@ describe('runtime delivery and sound', () => {
     expect(FakeNotification.instances).toHaveLength(0)
     expect(vi.mocked(h.sound.play).mock.calls).toHaveLength(0)
     expect(h.doc.title).toBe('(1) Session — DeepSeek Product')
+  })
+
+  it('keeps session ids and interaction keys out of notification options and tags', () => {
+    const sessionId = 'session-secret-4f8c'
+    const key = 'interaction-secret-9a2e'
+    const h = harness({
+      withStatus: true,
+      rows: [[sessionId, { running: true, displayTitle: 'Fix the parser' }]],
+      status: [[sessionId, { running: true, pendingInteraction: { key, kind: 'question' } }]],
+      audioUnlocked: false,
+    })
+    expect(FakeNotification.instances).toHaveLength(1)
+    const waiting = FakeNotification.instances[0]
+    expect(waiting?.options.tag).toEqual(expect.any(String))
+    const waitingOptions = JSON.stringify(waiting?.options)
+    expect(waitingOptions).not.toContain(sessionId)
+    expect(waitingOptions).not.toContain(key)
+    h.setStatus(sessionId, undefined)
+    h.setRow(sessionId, { running: false })
+    h.advance(7000)
+    expect(FakeNotification.instances).toHaveLength(2)
+    const finished = FakeNotification.instances[1]
+    expect(finished?.title).toBe('Fix the parser')
+    expect(finished?.options.tag).toEqual(expect.any(String))
+    const finishedOptions = JSON.stringify(finished?.options)
+    expect(finishedOptions).not.toContain(sessionId)
+    expect(finishedOptions).not.toContain(key)
+    expect(finished?.options.tag).not.toBe(waiting?.options.tag)
+    expect(waiting?.closed).toBe(true)
+  })
+
+  it('closes the previous single-session finish toast on a new finish', () => {
+    const h = harness({
+      rows: [['s1', { running: false, displayTitle: 'Session 1' }]],
+      audioUnlocked: false,
+    })
+    h.setRow('s1', { running: true })
+    h.setRow('s1', { running: false })
+    h.advance(7000)
+    expect(FakeNotification.instances).toHaveLength(1)
+    h.setRow('s1', { running: true })
+    h.setRow('s1', { running: false })
+    h.advance(7000)
+    expect(FakeNotification.instances).toHaveLength(2)
+    expect(FakeNotification.instances[0]?.closed).toBe(true)
+    expect(FakeNotification.instances[1]?.closed).toBe(false)
+    expect(FakeNotification.instances[1]?.title).toBe('Session 1')
   })
 
   it('does not post a second OS notification for the same waiting signal', () => {
