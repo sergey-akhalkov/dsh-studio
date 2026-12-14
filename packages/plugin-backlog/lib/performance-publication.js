@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { isAppLogin } from './github.js';
 import { PERFORMANCE_JOB, PERFORMANCE_LABEL, } from './performance-contract.js';
 import { rankMeasurementGaps } from './performance-ranking.js';
 import { readPerformanceWindowRecords } from './performance-window.js';
@@ -66,6 +67,38 @@ export function publicationDigests(input) {
         bodyDigest: publicationBodyDigest(input.body),
         metadataDigest: publicationMetadataDigest(input),
     };
+}
+function ownerRefusal(record, input) {
+    const owner = record.owner;
+    if (owner === undefined) {
+        return 'the pending performance window has no active owner; claim it again before publishing';
+    }
+    const now = input.now ?? Date.now();
+    if ((owner.sessionId !== undefined || input.callerSessionId !== undefined) &&
+        (record.leaseExpiresAt ?? 0) <= now) {
+        return 'the performance window claim lease expired; claim the window again to take over its frozen intent before publishing';
+    }
+    if (input.callerSessionId !== undefined &&
+        owner.sessionId !== undefined &&
+        owner.sessionId !== input.callerSessionId) {
+        return 'the performance window is owned by another session; claim it after the lease expires to replay the frozen intent';
+    }
+    const selection = record.selection;
+    if (input.logicalRunId !== undefined &&
+        selection !== undefined &&
+        input.logicalRunId !== selection.runId) {
+        return 'the publication logical run id does not match the frozen performance decision';
+    }
+    return undefined;
+}
+/** The stored label order of the unique matching pending intent, when present. */
+export async function performanceFrozenLabels(input) {
+    if (input.jobId !== PERFORMANCE_JOB)
+        return undefined;
+    const located = await locateFrozenIntent(input);
+    if (!located.ok || located.located.matches.length !== 1)
+        return undefined;
+    return located.located.matches[0]?.selection?.labels;
 }
 /** The shared approval-label collision remedy for the enabled performance job. */
 export function performanceLabelConflict(config) {
@@ -162,8 +195,10 @@ export async function performancePublishGuard(input) {
     if (!located.ok)
         return refuse(located.reason);
     const { pending, matches } = located.located;
-    if (matches.length === 1)
-        return undefined;
+    if (matches.length === 1) {
+        const refusal = ownerRefusal(matches[0], input);
+        return refusal === undefined ? undefined : refuse(refusal);
+    }
     if (matches.length > 1) {
         return refuse('more than one pending performance window matches this intent; reconcile the journal before publishing');
     }
@@ -198,6 +233,9 @@ export async function performanceOperationGuard(input) {
     const intent = matches[0]?.selection;
     if (intent === undefined)
         return refuse('the frozen intent is unreadable');
+    const ownershipRefusal = ownerRefusal(matches[0], input);
+    if (ownershipRefusal !== undefined)
+        return refuse(ownershipRefusal);
     if (!(ALLOWED_OPERATIONS[intent.intent] ?? []).includes(input.operation)) {
         return refuse(`the frozen publication intent is "${intent.intent}", which does not allow the concrete "${input.operation}" operation`);
     }
@@ -212,6 +250,21 @@ function mentions(text, part) {
     const normalizedText = normalizeIdentityPart(text);
     const normalizedPart = normalizeIdentityPart(part);
     return normalizedPart !== '' && normalizedText.includes(normalizedPart);
+}
+/** Token-boundary match so interval 7d never matches 17d. */
+function mentionsInterval(text, interval) {
+    const normalizedText = normalizeIdentityPart(text);
+    const normalizedInterval = normalizeIdentityPart(interval);
+    if (normalizedInterval === '')
+        return false;
+    const escaped = normalizedInterval.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
+    return new RegExp(`(?<![a-z0-9])${escaped}(?![a-z0-9])`, 'u').test(normalizedText);
+}
+function issueAppOwned(issue, existing) {
+    return (issue.appAuthor === true ||
+        (existing.appLogin !== undefined &&
+            issue.author !== undefined &&
+            isAppLogin(issue.author, existing.appLogin)));
 }
 function parseCanonicalTitle(title) {
     const match = /^\[Performance\]\[(Optimize|Measure)\] (.+) - (.+)$/u.exec(title.trim());
@@ -290,14 +343,22 @@ function criteriaMatch(entry, candidate) {
  * wildcard when the candidate states criteria.
  */
 function criteriaConfirmed(entry, candidate, text) {
-    if (!criteriaMatch(entry, candidate))
+    const entryAcceptance = entry.acceptance === undefined || entry.acceptance.length === 0 ? undefined : entry.acceptance;
+    const normalizedEntry = {
+        ...entry,
+        ...(entryAcceptance === undefined
+            ? { acceptance: undefined }
+            : { acceptance: entryAcceptance }),
+    };
+    const entryInterval = entry.interval?.trim() === '' ? undefined : entry.interval;
+    if (!criteriaMatch({ ...normalizedEntry, interval: entryInterval }, candidate))
         return false;
-    if (entry.interval === undefined && candidate.interval !== undefined) {
-        if (text === undefined || !mentions(text, candidate.interval))
+    if (entryInterval === undefined && candidate.interval !== undefined) {
+        if (text === undefined || !mentionsInterval(text, candidate.interval))
             return false;
     }
     const acceptance = candidate.acceptance ?? candidate.gap?.acceptance;
-    if (entry.acceptance === undefined && acceptance !== undefined && acceptance.length > 0) {
+    if (entryAcceptance === undefined && acceptance !== undefined && acceptance.length > 0) {
         if (text === undefined)
             return false;
         if (!acceptance.every((criterion) => mentions(text, criterion)))
@@ -381,8 +442,7 @@ export function reconcilePerformanceCandidate(candidate, existing) {
             continue;
         if (criteriaConfirmed(issue, candidate, `${issue.title}\n${issue.body ?? ''}`))
             continue;
-        const appOwned = issue.appAuthor === true ||
-            (existing.appLogin !== undefined && issue.author === existing.appLogin);
+        const appOwned = issueAppOwned(issue, existing);
         return {
             candidateId: candidate.id,
             identity,
@@ -414,8 +474,7 @@ export function reconcilePerformanceCandidate(candidate, existing) {
                 ...relatedFields,
             };
         }
-        const appOwned = issue.appAuthor === true ||
-            (existing.appLogin !== undefined && issue.author === existing.appLogin);
+        const appOwned = issueAppOwned(issue, existing);
         if (!appOwned) {
             return {
                 candidateId: candidate.id,

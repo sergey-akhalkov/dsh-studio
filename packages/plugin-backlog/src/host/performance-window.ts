@@ -314,7 +314,8 @@ function sameIntent(left: FrozenPublicationIntent, right: FrozenPublicationInten
     left.bodyDigest === right.bodyDigest &&
     left.metadataDigest === right.metadataDigest &&
     left.body === right.body &&
-    JSON.stringify(left.labels) === JSON.stringify(right.labels)
+    JSON.stringify([...new Set(left.labels)].sort()) ===
+      JSON.stringify([...new Set(right.labels)].sort())
   )
 }
 
@@ -748,7 +749,8 @@ async function recoverWindows(
     )
   }
   const step = auth.recurrence.intervalMs
-  const days = Math.floor((context.now - auth.recurrence.first) / step)
+  const recoveryStart = context.runStart ?? context.now
+  const days = Math.floor((recoveryStart - auth.recurrence.first) / step)
   if (days < 0) {
     return failure(
       'window-not-due',

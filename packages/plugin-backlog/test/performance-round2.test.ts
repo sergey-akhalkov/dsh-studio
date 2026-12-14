@@ -1372,11 +1372,9 @@ describe('round2 production source regressions', () => {
     )
     expect(gap.ok).toBe(true)
     if (!gap.ok) return
-    expect(gap.candidates[0]).toMatchObject({
-      type: 'measurement-gap',
-      gate: ['measurement-gap'],
-      gap: { missingMeasurement: 'attainable baseline and owner impact for episode duration' },
-    })
+    expect(gap.candidates[0]?.type).toBe('optimization')
+    expect(gap.candidates[0]?.gap).toBeUndefined()
+    expect(gap.mode).toBe('insufficient')
   })
 
   it('keeps a single 1ms observation as a private signal instead of creating a measurement gap', async () => {

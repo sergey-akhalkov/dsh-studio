@@ -66,7 +66,12 @@ export interface PerformancePublishGuardInput {
     readonly labels?: readonly string[];
     readonly occurrence?: string;
     readonly runId?: string;
+    readonly logicalRunId?: string;
+    readonly callerSessionId?: string;
+    readonly now?: number;
 }
+/** The stored label order of the unique matching pending intent, when present. */
+export declare function performanceFrozenLabels(input: PerformancePublishGuardInput): Promise<readonly string[] | undefined>;
 /** The shared approval-label collision remedy for the enabled performance job. */
 export declare function performanceLabelConflict(config: BacklogConfig): string | undefined;
 /**
