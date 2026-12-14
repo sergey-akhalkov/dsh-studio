@@ -209,6 +209,8 @@ export interface DispatchInput {
     readonly lanes: readonly string[];
     /** The run that owns the claim; only its live, confirmed claim may dispatch. */
     readonly runId: string;
+    /** The workflows receipt check: dispatch re-verifies the selected revision. */
+    readonly receipts: AutomationReceiptApi;
     readonly signal?: AbortSignal;
     readonly now?: number;
 }
@@ -284,6 +286,9 @@ export interface ImplementationPullRequestInput {
     readonly body?: string;
     /** The workflows task-review coverage every checked task must pass. */
     readonly reviews: ReviewStatusApi;
+    /** The run that holds the checkout lock; a lost lock publishes nothing. */
+    readonly runId: string;
+    readonly now?: number;
     readonly signal?: AbortSignal;
 }
 export interface OpenedPullRequest {
@@ -388,6 +393,8 @@ export interface ReleasePullRequestInput extends ReleaseInput {
     readonly config: BacklogConfig;
     readonly version: string;
     readonly body: string;
+    /** The run that holds the checkout lock; a lost lock publishes nothing. */
+    readonly runId: string;
 }
 /** Open the one app-authored release pull request; the owner merges it. */
 export declare function openReleasePullRequest(input: ReleasePullRequestInput): Promise<{
