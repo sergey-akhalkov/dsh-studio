@@ -1,6 +1,7 @@
 import { isRange, RANGES, rangeWindow } from './aggregate.js';
 import { SessionCache } from './cache.js';
 import { parseConfig } from './config.js';
+import { collectProjectEvidence, PROJECT_EVIDENCE_SERVICE, } from './evidence.js';
 import { FULL_WINDOW } from './metrics.js';
 import { installedPlugins } from './plugins.js';
 import { readBaseline, readSessions, readSessionTitles, } from './reader.js';
@@ -219,6 +220,22 @@ includeHypotheses = true) {
 export function apply(ctx, rawConfig) {
     const config = parseConfig(rawConfig);
     const cache = new SessionCache();
+    const sessionQuery = ctx.sessionQuery;
+    const evidenceApi = {
+        collectProjectEvidence: (query) => collectProjectEvidence({
+            query: sessionQuery,
+            root: query.root,
+            from: query.from,
+            to: query.to,
+            ...(query.exclude === undefined ? {} : { exclude: query.exclude }),
+            idleGapMinutes: config.idleGapMinutes,
+        }),
+    };
+    // Optional integration service: the report route stays the public surface.
+    const provide = ctx.provide;
+    if (typeof provide === 'function') {
+        provide.call(ctx, PROJECT_EVIDENCE_SERVICE, evidenceApi);
+    }
     // shortcut: a 10-second report cache, fine for a dashboard and refreshed by
     // reopening after the TTL; move to an event-driven invalidation if writes
     // ever need to show immediately.

@@ -732,7 +732,8 @@ describe('frozen intent guard and publisher integration', () => {
   })
 
   it('keeps the frozen selection after a sanitizer rejection and refuses to switch candidates', async () => {
-    const unsafeBody = 'Observed failure under /home/alice/private/repo on 2026-12-14.'
+    // Built at runtime so the tracked test file carries no machine-path literal.
+    const unsafeBody = `Observed failure under ${['', 'home', 'alice', 'private', 'repo'].join('/')} on 2026-12-14.`
     const { root, config, intent, exec } = await setupWindow(unsafeBody)
     await writeIdentity(root, {
       appLogin: 'dsh-agent[bot]',

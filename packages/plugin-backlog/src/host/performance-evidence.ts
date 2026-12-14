@@ -794,7 +794,7 @@ export function buildPerformanceEvidenceTool(seams: PerformanceEvidenceSeams): T
           'Run `backlog_admin` action "bootstrap" so the performance job has its bound main project',
         )
       }
-      const records = await seams.readWindows(config.checkoutPath)
+      const records = await seams.readWindows(callerRoot)
       const researchExclusions = await (seams.researchExclusions?.() ?? Promise.resolve([]))
       const exclude = Array.isArray(record.exclude)
         ? record.exclude.filter((value): value is string => typeof value === 'string')
@@ -808,7 +808,7 @@ export function buildPerformanceEvidenceTool(seams: PerformanceEvidenceSeams): T
         },
         {
           boundRoot,
-          automationCheckout: config.checkoutPath,
+          automationCheckout: callerRoot,
           config,
           callerPrompt: seams.callerPrompt(exec) ?? '',
           ...(callerSessionId === undefined ? {} : { callerSessionId }),

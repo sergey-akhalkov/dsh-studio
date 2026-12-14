@@ -1025,7 +1025,6 @@ export function buildPublishTool(deps) {
             // The tracker is checked before the token or any call: an unsupported
             // tracker would otherwise mint a token and write through the wrong path.
             assertSupportedTracker(config);
-            const token = await deps.token(root, exec.signal);
             const labels = Array.isArray(record.labels)
                 ? record.labels.filter((label) => typeof label === 'string')
                 : undefined;
@@ -1033,14 +1032,34 @@ export function buildPublishTool(deps) {
             // would otherwise open a fresh cap for every finding of the same run.
             const runId = sessionRunId(exec) ??
                 (typeof record.runId === 'string' && record.runId.trim() !== '' ? record.runId : undefined);
+            const jobId = typeof record.job === 'string' ? record.job : '';
+            const title = typeof record.title === 'string' ? record.title : '';
+            const body = typeof record.body === 'string' ? record.body : '';
+            const occurrence = typeof record.occurrence === 'string' ? record.occurrence : undefined;
+            // The job authorization runs before any token or GitHub call.
+            if (deps.guard !== undefined) {
+                const refusal = await deps.guard({
+                    root,
+                    config,
+                    jobId,
+                    title,
+                    body,
+                    ...(labels === undefined ? {} : { labels }),
+                    ...(occurrence === undefined ? {} : { occurrence }),
+                    ...(runId === undefined ? {} : { runId }),
+                }, exec);
+                if (refusal !== undefined)
+                    throw new Error(refusal);
+            }
+            const token = await deps.token(root, exec.signal);
             return publishDraft({
                 root,
                 config,
-                jobId: typeof record.job === 'string' ? record.job : '',
-                title: typeof record.title === 'string' ? record.title : '',
-                body: typeof record.body === 'string' ? record.body : '',
+                jobId,
+                title,
+                body,
                 ...(labels === undefined ? {} : { labels }),
-                ...(typeof record.occurrence === 'string' ? { occurrence: record.occurrence } : {}),
+                ...(occurrence === undefined ? {} : { occurrence }),
                 ...(runId === undefined ? {} : { runId }),
                 ...(typeof record.cap === 'number' ? { cap: record.cap } : {}),
                 token,

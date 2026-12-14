@@ -16,6 +16,17 @@ export declare function stateDirectory(root: string): string;
 export declare function ensureStateDirectory(root: string): Promise<string>;
 /** Write one state file atomically (temp file + rename). */
 export declare function writeJsonFile(file: string, value: unknown): Promise<void>;
+/**
+ * Run one read-check-write state operation exclusively. The guard file is
+ * created with `wx`, so two runs can never both recover the same lease or
+ * checkout lock. Recovering a stale guard is itself exclusive through a
+ * recovery guard, and it re-checks the exact instance it removes; the release
+ * removes only the guard instance this operation created. A long operation
+ * passes a longer stale bound so its live guard is never recovered as dead.
+ */
+export declare function withStateLock<T>(file: string, action: () => Promise<T>, options?: {
+    readonly staleMs?: number;
+}): Promise<T>;
 /** The ownership pair one fact or record belongs to. */
 export interface Owner {
     readonly job: string;
@@ -297,6 +308,8 @@ export interface BatchRecord {
 /** The scheduled tasks one main checkout owns, keyed by registry job id. */
 export interface TaskBinding {
     readonly checkout: string;
+    /** The main checkout whose registry and evidence the scheduled jobs are bound to. */
+    readonly mainRoot?: string;
     readonly jobs: Readonly<Record<string, string>>;
 }
 /** The persisted task binding of the main checkout that ran bootstrap or sync. */

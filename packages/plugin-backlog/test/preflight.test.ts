@@ -359,6 +359,151 @@ describe('backlog preflight', () => {
     expect(result).toMatchObject({ ok: true, repository: 'owner/name' })
   })
 
+  it('accepts an enabled performance job with its label, tools, skills, and non-colliding approval label', async () => {
+    const { value } = input()
+    const config = parseBacklogConfig(
+      JSON.stringify({
+        app: { appId: '12345', installationId: '67890' },
+        jobs: [{ id: 'performance-tuning', enabled: true }],
+      }),
+      'checkout',
+    )
+    const { runner: gh } = fakeRunner({
+      ...GH_COMMANDS,
+      'gh label list --limit 100 --json name': {
+        stdout: JSON.stringify([
+          { name: 'approved for work' },
+          { name: 'automation' },
+          { name: 'exploratory testing' },
+          { name: 'refactoring' },
+          { name: 'performance-optimization' },
+        ]),
+      },
+    })
+    const { api } = fakeApi()
+    const tools = new Set(['performance_evidence', 'performance_window', 'backlog_publish'])
+    const result = await runPreflight({
+      ...value,
+      config,
+      gh,
+      api,
+      tools: { get: (name) => (tools.has(name) ? {} : undefined) },
+      skills: {
+        list: () =>
+          Promise.resolve([{ name: 'backlog-performance-tuning' }, { name: 'openspec-explore' }]),
+      },
+    })
+    expect(result.ok).toBe(true)
+  })
+
+  it('stops an enabled performance job when the label, tools, or exploration skill is missing', async () => {
+    const { value } = input()
+    const config = parseBacklogConfig(
+      JSON.stringify({
+        app: { appId: '12345', installationId: '67890' },
+        jobs: [{ id: 'performance-tuning', enabled: true }],
+      }),
+      'checkout',
+    )
+    const { api } = fakeApi()
+    const missingLabel = await runPreflight({ ...value, config, api })
+    expect(missingLabel.ok).toBe(false)
+    if (!missingLabel.ok) {
+      expect(missingLabel.remedy).toContain('performance-optimization')
+    }
+    const { runner: gh } = fakeRunner({
+      ...GH_COMMANDS,
+      'gh label list --limit 100 --json name': {
+        stdout: JSON.stringify([
+          { name: 'approved for work' },
+          { name: 'automation' },
+          { name: 'exploratory testing' },
+          { name: 'refactoring' },
+          { name: 'performance-optimization' },
+        ]),
+      },
+    })
+    const missingTools = await runPreflight({
+      ...value,
+      config,
+      gh,
+      api,
+      tools: { get: () => undefined },
+      skills: {
+        list: () =>
+          Promise.resolve([{ name: 'backlog-performance-tuning' }, { name: 'openspec-explore' }]),
+      },
+    })
+    expect(missingTools.ok).toBe(false)
+    if (!missingTools.ok) {
+      expect(missingTools.remedy).toContain('performance_evidence')
+      expect(missingTools.remedy).toContain('performance_window')
+      expect(missingTools.remedy).toContain('backlog_publish')
+    }
+    const missingSkill = await runPreflight({
+      ...value,
+      config,
+      gh,
+      api,
+      tools: {
+        get: (name) =>
+          ['performance_evidence', 'performance_window', 'backlog_publish'].includes(name)
+            ? {}
+            : undefined,
+      },
+      skills: { list: () => Promise.resolve([{ name: 'backlog-performance-tuning' }]) },
+    })
+    expect(missingSkill.ok).toBe(false)
+    if (!missingSkill.ok) expect(missingSkill.remedy).toContain('openspec-explore')
+  })
+
+  it('stops an enabled performance job when the approval label collides case-insensitively', async () => {
+    const { value } = input()
+    const config = parseBacklogConfig(
+      JSON.stringify({
+        app: { appId: '12345', installationId: '67890' },
+        labels: { approval: 'Performance-Optimization' },
+        jobs: [{ id: 'performance-tuning', enabled: true }],
+      }),
+      'checkout',
+    )
+    const { runner: gh } = fakeRunner({
+      ...GH_COMMANDS,
+      'gh label list --limit 100 --json name': {
+        stdout: JSON.stringify([
+          { name: 'Performance-Optimization' },
+          { name: 'automation' },
+          { name: 'exploratory testing' },
+          { name: 'refactoring' },
+          { name: 'performance-optimization' },
+        ]),
+      },
+    })
+    const { api } = fakeApi()
+    const result = await runPreflight({
+      ...value,
+      config,
+      gh,
+      api,
+      tools: {
+        get: (name) =>
+          ['performance_evidence', 'performance_window', 'backlog_publish'].includes(name)
+            ? {}
+            : undefined,
+      },
+      skills: {
+        list: () =>
+          Promise.resolve([{ name: 'backlog-performance-tuning' }, { name: 'openspec-explore' }]),
+      },
+    })
+    expect(result.ok).toBe(false)
+    if (!result.ok) {
+      expect(result.remedy).toContain('.dsh/backlog.json')
+      expect(result.remedy).toContain('labels.approval')
+      expect(result.remedy).toContain('performance-optimization')
+    }
+  })
+
   it('stops on a missing OpenSpec root', async () => {
     const { value } = input()
     const { runner: gh } = fakeRunner(GH_COMMANDS)

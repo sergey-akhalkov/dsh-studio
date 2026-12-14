@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
+import { RANKING_POLICY } from '../src/host/performance-ranking.ts'
 
 const packageDir = fileURLToPath(new URL('..', import.meta.url))
 const repoRoot = fileURLToPath(new URL('../../..', import.meta.url))
@@ -164,5 +165,27 @@ describe('backlog operating guide and plugin documentation', () => {
     expect(pluginsDoc).toContain('package downgrade')
     expect(pluginsDoc).toContain('live reviews')
     expect(pluginsDoc).toContain('never auto-closes an issue or grants approval')
+    expect(pluginsDoc).toContain('Calibration status')
+    expect(pluginsDoc).toContain(
+      'representative independent workload samples are not yet available',
+    )
+  })
+
+  it('keeps the documented calibration values in sync with RANKING_POLICY', () => {
+    expect(pluginsDoc).toContain(`${RANKING_POLICY.currentObservations} current observation`)
+    expect(pluginsDoc).toContain(
+      `${RANKING_POLICY.directSamples} independent direct observations within seven days`,
+    )
+    expect(pluginsDoc).toContain(
+      `${RANKING_POLICY.comparativePerSide} per side for comparative claims`,
+    )
+    expect(pluginsDoc).toContain(
+      `${RANKING_POLICY.statisticalPerSide} per side for statistical claims`,
+    )
+    expect(pluginsDoc).toContain(`${Math.round(RANKING_POLICY.coverage * 100)}% coverage`)
+    expect(pluginsDoc).toContain(
+      `${Math.round(RANKING_POLICY.uncertainty * 100)}% relative uncertainty`,
+    )
+    expect(pluginsDoc).toContain(`\`Q\`/\`A\` of at least ${RANKING_POLICY.minimumQuality}`)
   })
 })

@@ -68,6 +68,14 @@ export const DEFAULT_JOBS = [
         cap: 3,
     },
     {
+        id: 'performance-tuning',
+        kind: 'discovery',
+        skill: 'backlog-performance-tuning',
+        enabled: false,
+        rrule: 'DTSTART:20260101T030000Z\nRRULE:FREQ=DAILY',
+        cap: 1,
+    },
+    {
         id: 'implementation',
         kind: 'implementation',
         skill: 'backlog-implementation',

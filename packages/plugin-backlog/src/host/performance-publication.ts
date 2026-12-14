@@ -156,7 +156,7 @@ export async function performancePublishGuard(
   }
   let records: readonly PerformanceWindowRecord[]
   try {
-    records = await readPerformanceWindowRecords(input.config.checkoutPath)
+    records = await readPerformanceWindowRecords(input.root)
   } catch (error) {
     return refuse(
       `the performance window journal could not be read (${error instanceof Error ? error.message : String(error)})`,

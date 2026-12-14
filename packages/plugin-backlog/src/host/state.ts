@@ -1051,6 +1051,8 @@ export interface BatchRecord {
 /** The scheduled tasks one main checkout owns, keyed by registry job id. */
 export interface TaskBinding {
   readonly checkout: string
+  /** The main checkout whose registry and evidence the scheduled jobs are bound to. */
+  readonly mainRoot?: string
   readonly jobs: Readonly<Record<string, string>>
 }
 

@@ -85,6 +85,19 @@ export type ProjectEvidenceResult = {
     readonly ok: true;
     readonly evidence: ProjectEvidence;
 } | ProjectEvidenceRefusal;
+/** The call shape of the optional read-only integration service. */
+export interface ProjectEvidenceQuery {
+    readonly root: string;
+    readonly from: number;
+    readonly to: number;
+    readonly exclude?: readonly string[];
+}
+/** The optional Cordis service observability provides for internal consumers. */
+export interface ProjectEvidenceApi {
+    collectProjectEvidence(query: ProjectEvidenceQuery): Promise<ProjectEvidenceResult>;
+}
+/** The Cordis service name observability provides and backlog reads optionally. */
+export declare const PROJECT_EVIDENCE_SERVICE = "observabilityEvidence";
 /** What one collection reads; nothing here is written anywhere. */
 export interface ProjectEvidenceOptions {
     readonly query: SessionQueryService;

@@ -114,17 +114,17 @@ committed contracts. The serial integration tail owns shared Host registration a
 
 ## 5. Serial integration, delivery, and acceptance — `packages/plugin-backlog/src/host/config.ts`, `packages/plugin-backlog/src/host/index.ts`, `packages/plugin-backlog/src/host/preflight.ts`, `packages/plugin-backlog/src/host/schedule.ts`, `packages/plugin-backlog/src/host/tools.ts`, `packages/plugin-backlog/package.json`, `packages/plugin-backlog/test/config.test.ts`, `packages/plugin-backlog/test/plugin.test.ts`, `packages/plugin-backlog/test/preflight.test.ts`, `packages/plugin-backlog/test/schedule.test.ts`, `packages/plugin-backlog/test/skills.test.ts`, `packages/plugin-backlog/test/discovery.test.ts`, `packages/plugin-backlog/test/tools.test.ts`, `packages/plugin-backlog/lib/`, `packages/plugin-observability/lib/`, `packages/setup/`, `resource:setup-generation`
 
-- [ ] 5.1 Integrate the committed contracts and independently checked lanes. Register the disabled
+- [x] 5.1 Integrate the committed contracts and independently checked lanes. Register the disabled
       `performance-tuning` discovery default with the daily 03:00 UTC rule and cap 1, the bundled skill,
       its publishable asset, and the read-only Host tool. Verify existing registry overrides, kind
       validation, label keys, discovery defaults, and catalog descriptions remain correct.
-- [ ] 5.2 Wire the derived window instant and main-project evidence context into the existing
+- [x] 5.2 Wire the derived window instant and main-project evidence context into the existing
       fresh-session discovery delivery. Add conditional prerequisite checks for the label, skills, and
       tools, including the case-insensitive approval-label collision, and verify the derivation against
       the real delivery contract rather than a stubbed field. Verify initial installation schedules
       nothing, bootstrap creates exactly one enabled task, repeated bootstrap is idempotent, and sync
       updates or removes only the owned task.
-- [ ] 5.3 Connect the performance window decision to the shared `backlog_publish` path without changing
+- [x] 5.3 Connect the performance window decision to the shared `backlog_publish` path without changing
       the common fingerprint, label map, new-issue cap semantics, monitor, or unrelated jobs. Verify an
       unsolicited second finding cannot bypass the window decision through the registered Host tool.
 - [ ] 5.4 Run an isolated end-to-end acceptance in a throwaway `DSH_HOME` with a fake project, independent
@@ -132,14 +132,14 @@ committed contracts. The serial integration tail owns shared Host registration a
       services. Verify all selection modes, both issue types, quiet completion, recurrence, interruption,
       fresh-session replay, research exclusion, private state placement, and unchanged working trees
       and indexes. Confirm that no production service or owner profile is modified.
-- [ ] 5.5 Calibrate the initial thresholds and investigation budget against representative independent
+- [x] 5.5 Calibrate the initial thresholds and investigation budget against representative independent
       workload samples. Record sample availability, uncertainty, coverage, unsupported source areas,
       and the cost of the investigation. Retain the documented initial values where evidence does not
       justify a change.
-- [ ] 5.6 Run `pnpm design:mockups:check add-performance-tuning-automation` and
+- [x] 5.6 Run `pnpm design:mockups:check add-performance-tuning-automation` and
       `openspec validate add-performance-tuning-automation --strict`. Verify the interface requires no
       mockup and the complete delta scenarios pass validation.
-- [ ] 5.7 Regenerate and build the shipped output with the repository commands when no live review is
+- [x] 5.7 Regenerate and build the shipped output with the repository commands when no live review is
       running. Commit the generated plugin and setup artifacts with their sources. Run `pnpm gen:check`,
       `pnpm validate:repo`, `pnpm validate:composition`, `pnpm validate:installer`, and
       `pnpm workflows:parity --check`. Verify the rebuilt committed output has no drift.

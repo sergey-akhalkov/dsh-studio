@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -7,8 +8,14 @@ import { readBacklogConfig } from './config.js';
 import { fetchGithubApi, mintInstallationToken, readPrivateKey, } from './github.js';
 import { buildImplementationTool } from './implementation.js';
 import { buildMonitorTool } from './monitor.js';
+import { PROJECT_EVIDENCE_SERVICE } from './performance-contract.js';
+import { buildPerformanceEvidenceTool } from './performance-evidence.js';
+import { performancePublishGuard } from './performance-publication.js';
+import { createPerformanceSources } from './performance-sources.js';
+import { buildPerformanceWindowTool, readPerformanceWindowRecords } from './performance-window.js';
 import { buildProposalTool } from './proposal.js';
 import { buildPublishTool } from './publisher.js';
+import { taskBindingFile } from './state.js';
 import { buildAdminTool, buildClaimTool, buildConfigTool, buildLockTool, } from './tools.js';
 /**
  * Backlog-automation plugin: registers the machine-local job registry and the
@@ -52,6 +59,11 @@ const SKILLS = [
         name: 'backlog-retro',
         directory: 'backlog-retro',
         description: 'Backlog retrospective job: run the existing session-retro method on the configured cadence from the owner main checkout. Use for the main-checkout evidence root, the preserved .dsh/session-retro publisher progress, the bundled session_retro_publish tool, and the migration from the old weekly task; it creates no change.',
+    },
+    {
+        name: 'backlog-performance-tuning',
+        directory: 'backlog-performance-tuning',
+        description: 'Backlog performance-tuning discovery job: run one bounded, read-only investigation of the engineering cycle from project evidence, rank recoverable bottlenecks, and publish at most one app-authored finding per observation window with the performance-optimization label. Use for the evidence collection, openspec-explore handoff, candidate register, owner gate, frozen publication intent, measurement gaps, and private report; it writes no code and opens no change.',
     },
     {
         name: 'backlog-implementation',
@@ -119,6 +131,51 @@ function workspaceOf(exec) {
     const cwd = agent?.session?.header?.cwd;
     return typeof cwd === 'string' && cwd.trim() !== '' ? cwd : process.cwd();
 }
+function isRecord(value) {
+    return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+/** The opening/user prompt text of the calling session, for the scheduled-job marker check. */
+function callerPromptOf(exec) {
+    const agent = exec.agent;
+    try {
+        const events = agent?.session?.snapshotEvents?.() ?? [];
+        const texts = [];
+        for (const event of events) {
+            if (!isRecord(event) || event.type !== 'user/message')
+                continue;
+            const data = event.data;
+            if (!isRecord(data) || !Array.isArray(data.content))
+                continue;
+            for (const part of data.content) {
+                if (isRecord(part) && typeof part.text === 'string')
+                    texts.push(part.text);
+            }
+        }
+        return texts.join('\n');
+    }
+    catch {
+        return '';
+    }
+}
+function callerSessionIdOf(exec) {
+    const agent = exec.agent;
+    const id = agent?.id ?? agent?.session?.header?.id;
+    return typeof id === 'string' && id.trim() !== '' ? id.trim() : undefined;
+}
+/** The bound main-project root stored by bootstrap/sync in the checkout binding. */
+function mainRootOf(checkoutRoot) {
+    try {
+        const parsed = JSON.parse(readFileSync(taskBindingFile(checkoutRoot), 'utf8'));
+        if (!isRecord(parsed))
+            return undefined;
+        return typeof parsed.mainRoot === 'string' && parsed.mainRoot.trim() !== ''
+            ? parsed.mainRoot.trim()
+            : undefined;
+    }
+    catch {
+        return undefined;
+    }
+}
 /** Register the on-demand skills and the shared Host tools; no scan runs at registration. */
 export function apply(ctx) {
     ctx.skills.registerProvider(() => createSkillProvider(skillAdapterNote()));
@@ -166,6 +223,29 @@ export function apply(ctx) {
             return undefined;
         }
     };
+    const evidenceService = () => {
+        try {
+            return ctx.get(PROJECT_EVIDENCE_SERVICE);
+        }
+        catch {
+            return undefined;
+        }
+    };
+    const projectEvidence = {
+        collectProjectEvidence: async (query) => {
+            const service = evidenceService();
+            if (service === undefined) {
+                return {
+                    ok: false,
+                    reason: 'observability evidence service is unavailable',
+                    remedy: 'Enable the observability row so its read-only evidence service is mounted, then retry',
+                };
+            }
+            return service.collectProjectEvidence(query);
+        },
+    };
+    const performanceSources = createPerformanceSources({ projectEvidence });
+    const boundMainRoot = (exec) => mainRootOf(workspaceOf(exec));
     const tools = [
         buildConfigTool(seams),
         buildAdminTool(seams),
@@ -177,7 +257,29 @@ export function apply(ctx) {
             token,
             readConfig,
         }),
-        buildPublishTool({ resolveRoot: workspaceOf, gh: defaultCommandRunner, token }),
+        buildPublishTool({
+            resolveRoot: workspaceOf,
+            gh: defaultCommandRunner,
+            token,
+            guard: (input) => performancePublishGuard(input),
+        }),
+        buildPerformanceEvidenceTool({
+            resolveRoot: workspaceOf,
+            readConfig,
+            mainRoot: boundMainRoot,
+            callerPrompt: callerPromptOf,
+            callerSessionId: callerSessionIdOf,
+            readWindows: (checkoutPath) => readPerformanceWindowRecords(checkoutPath),
+            sources: performanceSources,
+            now: () => Date.now(),
+        }),
+        buildPerformanceWindowTool({
+            resolveRoot: workspaceOf,
+            readConfig,
+            mainRoot: boundMainRoot,
+            callerPrompt: callerPromptOf,
+            now: () => Date.now(),
+        }),
         buildProposalTool({
             resolveRoot: workspaceOf,
             gh: defaultCommandRunner,

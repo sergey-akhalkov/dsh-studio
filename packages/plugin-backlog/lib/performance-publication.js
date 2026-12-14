@@ -1,0 +1,657 @@
+import { createHash } from 'node:crypto';
+import { PERFORMANCE_JOB, PERFORMANCE_LABEL, } from './performance-contract.js';
+import { rankMeasurementGaps } from './performance-ranking.js';
+import { readPerformanceWindowRecords } from './performance-window.js';
+import { fingerprintOf } from './publisher.js';
+/**
+ * Performance publication decisions: canonical identity and titles, the frozen
+ * intent guard, existing-work reconciliation, optimization-first selection,
+ * the ordered public body contract, recurrence comments, and private follow-up
+ * verification. The shared publisher remains free of performance ranking logic.
+ */
+export const OPTIMIZE_TITLE_PREFIX = '[Performance][Optimize] ';
+export const MEASURE_TITLE_PREFIX = '[Performance][Measure] ';
+/** Collapse whitespace and lowercase one identity part. */
+export function normalizeIdentityPart(value) {
+    return value.trim().replace(/\s+/gu, ' ').toLowerCase();
+}
+/** Collapse display whitespace without changing its case. */
+export function collapseWhitespace(value) {
+    return value.trim().replace(/\s+/gu, ' ');
+}
+/** Stable identity from finding type, component, and normalized mechanism or missing measurement. */
+export function canonicalFindingIdentity(input) {
+    const part = canonicalPartOf(input);
+    return `${input.type}:${normalizeIdentityPart(input.component)}:${normalizeIdentityPart(part)}`;
+}
+function canonicalPartOf(input) {
+    const part = input.type === 'optimization' ? input.mechanism : input.missingMeasurement;
+    if (part === undefined || part.trim() === '') {
+        throw new Error(`performance publication: a ${input.type} finding needs its ${input.type === 'optimization' ? 'mechanism' : 'missing measurement'}`);
+    }
+    return part;
+}
+/** Canonical title of both finding types; dates, counts, ranks, and versions never enter it. */
+export function canonicalTitleFor(input) {
+    const prefix = input.type === 'optimization' ? OPTIMIZE_TITLE_PREFIX : MEASURE_TITLE_PREFIX;
+    return `${prefix}${collapseWhitespace(input.component)} - ${collapseWhitespace(canonicalPartOf(input))}`;
+}
+/** The shared publisher fingerprint of one performance title. */
+export function performanceFingerprint(title) {
+    return fingerprintOf(PERFORMANCE_JOB, title);
+}
+/** SHA-256 hex digest of one text. */
+export function digestText(value) {
+    return createHash('sha256').update(value).digest('hex');
+}
+/** Digest of the body exactly as passed to the publisher (before the hidden marker). */
+export function publicationBodyDigest(body) {
+    return digestText(body.trim());
+}
+/** Canonical metadata string of one publication intent (session run ids stay outside it). */
+export function publicationMetadata(input) {
+    return JSON.stringify({
+        job: input.jobId ?? PERFORMANCE_JOB,
+        title: collapseWhitespace(input.title),
+        labels: [...new Set(input.labels ?? [])].sort(),
+        occurrence: input.occurrence,
+    });
+}
+/** Digest of the frozen metadata: job, canonical title, draft labels, occurrence. */
+export function publicationMetadataDigest(input) {
+    return digestText(publicationMetadata(input));
+}
+export function publicationDigests(input) {
+    return {
+        bodyDigest: publicationBodyDigest(input.body),
+        metadataDigest: publicationMetadataDigest(input),
+    };
+}
+/**
+ * Refuse a performance publication that does not match a pending frozen intent.
+ * Other jobs pass through untouched. The check reads only the private journal,
+ * before any token or GitHub call, and returns one reason string on refusal.
+ */
+export async function performancePublishGuard(input) {
+    if (input.jobId !== PERFORMANCE_JOB)
+        return undefined;
+    const refuse = (reason) => `backlog publish: ${reason}; nothing was sent`;
+    const occurrence = input.occurrence?.trim() || input.runId?.trim() || '';
+    if (occurrence === '') {
+        return refuse('a performance publication requires the frozen occurrence');
+    }
+    const labels = input.labels ?? [];
+    if (labels.every((label) => label.trim().toLowerCase() !== PERFORMANCE_LABEL)) {
+        return refuse(`a performance publication requires the "${PERFORMANCE_LABEL}" draft label`);
+    }
+    let records;
+    try {
+        records = await readPerformanceWindowRecords(input.root);
+    }
+    catch (error) {
+        return refuse(`the performance window journal could not be read (${error instanceof Error ? error.message : String(error)})`);
+    }
+    const fingerprint = fingerprintOf(PERFORMANCE_JOB, input.title);
+    const title = collapseWhitespace(input.title);
+    const bodyDigest = publicationBodyDigest(input.body);
+    const metadataDigest = publicationMetadataDigest({
+        jobId: PERFORMANCE_JOB,
+        title: input.title,
+        labels,
+        occurrence,
+    });
+    const pending = records.filter((record) => record.state === 'pending' && record.selection !== undefined);
+    const matches = pending.filter((record) => record.selection?.fingerprint === fingerprint &&
+        collapseWhitespace(record.selection.title) === title &&
+        record.selection.occurrence === occurrence &&
+        record.selection.bodyDigest === bodyDigest &&
+        record.selection.metadataDigest === metadataDigest);
+    if (matches.length === 1)
+        return undefined;
+    if (matches.length > 1) {
+        return refuse('more than one pending performance window matches this intent; reconcile the journal before publishing');
+    }
+    if (pending.length === 0) {
+        return refuse('no frozen performance publication intent exists; freeze the selected finding with performance_window action "freeze" before publishing');
+    }
+    return refuse('the draft does not match the frozen performance publication intent; retry the frozen intent or keep the rejection private');
+}
+function findingPart(candidate) {
+    return candidate.type === 'measurement-gap'
+        ? (candidate.gap?.missingMeasurement ?? candidate.mechanism)
+        : candidate.mechanism;
+}
+function mentions(text, part) {
+    const normalizedText = normalizeIdentityPart(text);
+    const normalizedPart = normalizeIdentityPart(part);
+    return normalizedPart !== '' && normalizedText.includes(normalizedPart);
+}
+function issueMentions(issue, component, mechanism) {
+    const text = `${issue.title}\n${issue.body ?? ''}`;
+    const titleOrBody = mentions(text, mechanism);
+    return (titleOrBody ||
+        (normalizeIdentityPart(issue.title).includes(normalizeIdentityPart(component)) &&
+            mentions(text, mechanism)));
+}
+/**
+ * Reconcile one candidate with existing issues, active changes, pull requests,
+ * and private records by component, mechanism, and acceptance criteria. Full
+ * coverage suppresses a duplicate; a proven uncovered remainder stays eligible.
+ */
+export function reconcilePerformanceCandidate(candidate, existing) {
+    const part = findingPart(candidate);
+    const identity = canonicalFindingIdentity({
+        type: candidate.type,
+        component: candidate.component,
+        ...(candidate.type === 'optimization'
+            ? { mechanism: candidate.mechanism }
+            : { missingMeasurement: part }),
+    });
+    const issues = (existing.issues ?? []).filter((issue) => issueMentions(issue, candidate.component, part));
+    for (const issue of issues) {
+        if (issue.association === 'uncertain') {
+            return {
+                candidateId: candidate.id,
+                identity,
+                status: 'uncertain',
+                action: 'none',
+                coverage: 'none',
+                reason: `association with issue #${String(issue.number)} is uncertain; keep the association private`,
+                references: [`issue:#${String(issue.number)}`],
+            };
+        }
+        const appOwned = issue.appAuthor === true ||
+            (existing.appLogin !== undefined && issue.author === existing.appLogin);
+        if (!appOwned) {
+            return {
+                candidateId: candidate.id,
+                identity,
+                status: 'foreign-equivalent',
+                action: 'none',
+                canonicalIssue: issue.number,
+                coverage: 'full',
+                reason: `equivalent issue #${String(issue.number)} is owned by another author; preserve it and suppress duplication`,
+                references: [`issue:#${String(issue.number)}`],
+            };
+        }
+        const closed = issue.state === 'CLOSED';
+        return {
+            candidateId: candidate.id,
+            identity,
+            status: 'eligible',
+            action: closed ? 'reopen' : 'comment',
+            canonicalIssue: issue.number,
+            coverage: 'full',
+            reason: closed
+                ? `canonical issue #${String(issue.number)} is closed; reopen it for a new unconfirmed occurrence`
+                : `canonical issue #${String(issue.number)} is open; add one new occurrence comment`,
+            references: [`issue:#${String(issue.number)}`],
+        };
+    }
+    const matchesChange = (entry) => (entry.component === undefined ||
+        normalizeIdentityPart(entry.component) === normalizeIdentityPart(candidate.component)) &&
+        (entry.mechanism === undefined ||
+            normalizeIdentityPart(entry.mechanism) === normalizeIdentityPart(part));
+    for (const change of existing.activeChanges ?? []) {
+        if (!matchesChange(change))
+            continue;
+        if (change.association === 'uncertain') {
+            return {
+                candidateId: candidate.id,
+                identity,
+                status: 'uncertain',
+                action: 'none',
+                coverage: 'none',
+                reason: `association with active change ${change.name} is uncertain; keep it private`,
+                references: [`change:${change.name}`],
+            };
+        }
+        if (change.coverage === 'full') {
+            return {
+                candidateId: candidate.id,
+                identity,
+                status: 'covered',
+                action: 'none',
+                coverage: 'full',
+                reason: `fully covered by active change ${change.name} without an eligible canonical issue; suppress the duplicate`,
+                references: [`change:${change.name}`],
+            };
+        }
+        const remainder = change.remainder;
+        if (remainder !== undefined &&
+            remainder.verified === true &&
+            remainder.mechanism.trim() !== '' &&
+            remainder.acceptance.length > 0) {
+            const remainderIdentity = canonicalFindingIdentity({
+                type: candidate.type,
+                component: candidate.component,
+                ...(candidate.type === 'optimization'
+                    ? { mechanism: remainder.mechanism }
+                    : { missingMeasurement: remainder.mechanism }),
+            });
+            return {
+                candidateId: candidate.id,
+                identity: remainderIdentity,
+                status: 'uncovered-remainder',
+                action: 'create',
+                coverage: 'partial',
+                reason: `active change ${change.name} covers part of the mechanism; publish the independently proven uncovered remainder`,
+                references: [`change:${change.name}`],
+                uncoveredRemainder: {
+                    mechanism: remainder.mechanism,
+                    acceptance: remainder.acceptance,
+                },
+            };
+        }
+        return {
+            candidateId: candidate.id,
+            identity,
+            status: 'covered',
+            action: 'none',
+            coverage: 'partial',
+            reason: `active change ${change.name} has partial coverage and no proven uncovered remainder; keep it private`,
+            references: [`change:${change.name}`],
+        };
+    }
+    for (const pull of existing.pullRequests ?? []) {
+        const text = `${pull.title}\n${pull.body ?? ''}`;
+        if (!mentions(text, part) || !mentions(text, candidate.component))
+            continue;
+        if (pull.association === 'uncertain') {
+            return {
+                candidateId: candidate.id,
+                identity,
+                status: 'uncertain',
+                action: 'none',
+                coverage: 'none',
+                reason: `association with pull request #${String(pull.number)} is uncertain; keep it private`,
+                references: [`pr:#${String(pull.number)}`],
+            };
+        }
+        return {
+            candidateId: candidate.id,
+            identity,
+            status: 'covered',
+            action: 'none',
+            coverage: 'full',
+            reason: `covered by pull request #${String(pull.number)} without an eligible canonical issue; suppress the duplicate`,
+            references: [`pr:#${String(pull.number)}`],
+        };
+    }
+    for (const record of existing.privateRecords ?? []) {
+        if (normalizeIdentityPart(record.component) !== normalizeIdentityPart(candidate.component) ||
+            normalizeIdentityPart(record.mechanism) !== normalizeIdentityPart(part)) {
+            continue;
+        }
+        if (record.association === 'uncertain') {
+            return {
+                candidateId: candidate.id,
+                identity,
+                status: 'uncertain',
+                action: 'none',
+                coverage: 'none',
+                reason: `association with private record ${record.id} is uncertain; keep it private`,
+                references: [`private:${record.id}`],
+            };
+        }
+        if ((record.coverage ?? 'full') === 'full') {
+            return {
+                candidateId: candidate.id,
+                identity,
+                status: 'covered',
+                action: 'none',
+                ...(record.issue === undefined ? {} : { canonicalIssue: record.issue }),
+                coverage: 'full',
+                reason: `already associated with private record ${record.id}; suppress the duplicate`,
+                references: [`private:${record.id}`],
+            };
+        }
+    }
+    return {
+        candidateId: candidate.id,
+        identity,
+        status: 'eligible',
+        action: 'create',
+        coverage: 'none',
+        reason: 'no existing work covers this finding',
+        references: [],
+    };
+}
+function publicAction(result) {
+    return ((result.status === 'eligible' || result.status === 'uncovered-remainder') &&
+        result.action !== 'none');
+}
+/**
+ * Select the highest-ranked eligible verified optimization, otherwise the
+ * highest-exposure qualifying measurement gap, otherwise quiet. Actual ranks
+ * are preserved when an earlier candidate has no eligible public action.
+ */
+export function selectPerformanceFinding(input) {
+    const reconciliationById = new Map(input.reconciliations.map((result) => [result.candidateId, result]));
+    const fallback = (candidate) => {
+        const part = findingPart(candidate);
+        return {
+            candidateId: candidate.id,
+            identity: canonicalFindingIdentity({
+                type: candidate.type,
+                component: candidate.component,
+                ...(candidate.type === 'optimization'
+                    ? { mechanism: candidate.mechanism }
+                    : { missingMeasurement: part }),
+            }),
+            status: 'eligible',
+            action: 'create',
+            coverage: 'none',
+            reason: 'no existing work covers this finding',
+            references: [],
+        };
+    };
+    const entryById = new Map(input.entries.map((entry) => [entry.candidate.id, entry]));
+    const order = input.ranking.order;
+    for (let index = 0; index < order.length; index += 1) {
+        const entry = order[index];
+        if (entry === undefined)
+            continue;
+        const candidate = entry.candidate;
+        if (candidate.type !== 'optimization')
+            continue;
+        if (entry.level !== 'verified' || entry.gate.length > 0)
+            continue;
+        const reconciled = reconciliationById.get(candidate.id) ?? fallback(candidate);
+        if (!publicAction(reconciled))
+            continue;
+        const mechanism = reconciled.uncoveredRemainder?.mechanism ?? candidate.mechanism;
+        const title = canonicalTitleFor({
+            type: 'optimization',
+            component: candidate.component,
+            mechanism,
+        });
+        return {
+            outcome: 'optimization',
+            type: 'optimization',
+            candidateId: candidate.id,
+            title,
+            fingerprint: performanceFingerprint(title),
+            identity: reconciled.identity,
+            action: reconciled.action === 'none' ? 'create' : reconciled.action,
+            rank: index + 1,
+            totalRanked: order.length,
+            reason: reconciled.reason,
+            references: reconciled.references,
+            candidate,
+        };
+    }
+    const gapCandidates = input.entries
+        .filter((entry) => entry.candidate.type === 'measurement-gap')
+        .map((entry) => entry.candidate);
+    const rankedGaps = rankMeasurementGaps(gapCandidates.flatMap((candidate) => (candidate.gap === undefined ? [] : [candidate.gap])));
+    const candidateByGap = new Map(gapCandidates.flatMap((candidate) => candidate.gap === undefined ? [] : [[candidate.gap.id, candidate]]));
+    for (let index = 0; index < rankedGaps.length; index += 1) {
+        const gap = rankedGaps[index];
+        if (gap === undefined)
+            continue;
+        const candidate = candidateByGap.get(gap.id);
+        if (candidate === undefined || candidate.gap === undefined)
+            continue;
+        if (entryById.get(candidate.id)?.level === 'verified')
+            continue;
+        const reconciled = reconciliationById.get(candidate.id) ?? fallback(candidate);
+        if (!publicAction(reconciled))
+            continue;
+        const missing = candidate.gap.missingMeasurement;
+        const title = canonicalTitleFor({
+            type: 'measurement-gap',
+            component: candidate.component,
+            missingMeasurement: missing,
+        });
+        return {
+            outcome: 'measurement-gap',
+            type: 'measurement-gap',
+            candidateId: candidate.id,
+            title,
+            fingerprint: performanceFingerprint(title),
+            identity: reconciled.identity,
+            action: reconciled.action === 'none' ? 'create' : reconciled.action,
+            rank: index + 1,
+            gapRank: index + 1,
+            totalRanked: rankedGaps.length,
+            reason: reconciled.reason,
+            references: reconciled.references,
+            candidate,
+            gap,
+        };
+    }
+    return {
+        outcome: 'quiet',
+        reason: 'no eligible verified optimization or qualifying measurement gap exists for this window',
+        references: [],
+    };
+}
+function display(value) {
+    if (value === undefined || value === null)
+        return 'unknown';
+    const text = String(value);
+    return text.trim() === '' ? 'unknown' : text;
+}
+function formatRange(range) {
+    if (range === undefined)
+        return 'unknown';
+    return `${String(range.lowerMs)}-${String(range.upperMs)} ms/day`;
+}
+function bullets(values, fallback = '- unknown') {
+    const present = values.filter((value) => value.trim() !== '');
+    return present.length === 0 ? fallback : present.map((value) => `- ${value}`).join('\n');
+}
+/** Format the ordered eight-section public body contract for either finding type. */
+export function formatPerformanceBody(input) {
+    const resources = input.impact.resources === undefined || input.impact.resources.length === 0
+        ? 'unknown'
+        : input.impact.resources
+            .map((resource) => `${resource.unit}: ${display(resource.saving)}`)
+            .join(', ');
+    const rank = input.impact.rank === undefined
+        ? 'unknown'
+        : `${String(input.impact.rank)}${input.impact.totalRanked === undefined ? '' : ` of ${String(input.impact.totalRanked)}`}`;
+    const comparison = input.selection.candidates.length === 0
+        ? '- unknown'
+        : [
+            '| Candidate | Finding | Supported impact |',
+            '| --- | --- | --- |',
+            ...input.selection.candidates.map((candidate) => `| ${display(candidate.label)} | ${display(candidate.summary)} | ${display(candidate.impact)} |`),
+        ].join('\n');
+    const relatedIssues = [...(input.related?.issues ?? [])];
+    if (input.related?.measurementIssue !== undefined) {
+        relatedIssues.push(input.related.measurementIssue);
+    }
+    const relatedLines = [
+        ...(relatedIssues.length === 0
+            ? []
+            : [
+                `- Issues: ${[...new Set(relatedIssues)].map((issue) => `#${String(issue)}`).join(', ')}`,
+            ]),
+        ...(input.related?.activeChanges?.length
+            ? [`- Active changes: ${input.related.activeChanges.join(', ')}`]
+            : []),
+    ];
+    const causeHeading = input.type === 'optimization'
+        ? '## 4. Root cause and reproduction'
+        : '## 4. Observed costly scenario and attribution gap';
+    const directionHeading = input.type === 'optimization' ? '## 5. Optimization direction' : '## 5. Required measurement';
+    const evidenceLines = [
+        `- Window: ${display(input.evidence.window.label)} [${display(input.evidence.window.from)}, ${display(input.evidence.window.to)})`,
+        `- Selection mode: ${display(input.evidence.mode)}`,
+        `- Occurrences: ${display(input.evidence.occurrences)}`,
+        `- Independent samples: ${display(input.evidence.independentSamples)}`,
+        `- Coverage: ${display(input.evidence.coverage)}`,
+        `- Baseline: ${display(input.evidence.baseline)}`,
+        `- Baseline source: ${display(input.evidence.baselineSource)}`,
+        `- Formula: ${display(input.evidence.formula)}`,
+        `- Substitution: ${display(input.evidence.substitution)}`,
+        ...(input.type === 'measurement-gap'
+            ? [`- Observed exposure: ${display(input.evidence.observedExposure)}`]
+            : []),
+        ...(input.evidence.limitations ?? []).map((line) => `- Limitation: ${line}`),
+    ];
+    return [
+        '## 1. Expected daily impact',
+        '',
+        '| Impact | Value |',
+        '| --- | --- |',
+        `| Confirmed owner time | ${formatRange(input.impact.ownerConfirmed)} |`,
+        `| Estimated owner time | ${formatRange(input.impact.ownerEstimated)} |`,
+        `| Engineering task-minutes | ${display(input.impact.engineeringMsPerDay)} |`,
+        `| Measured resources | ${resources} |`,
+        `| Rank | ${rank} |`,
+        `| Evidence quality Q | ${display(input.impact.quality)} |`,
+        `| Cause confidence A | ${display(input.impact.causeConfidence)} |`,
+        '',
+        '## 2. Selection rationale',
+        '',
+        display(input.selection.rationale),
+        '',
+        comparison,
+        '',
+        '## 3. Measurement evidence',
+        '',
+        ...evidenceLines,
+        '',
+        causeHeading,
+        '',
+        display(input.cause),
+        '',
+        directionHeading,
+        '',
+        display(input.direction),
+        '',
+        '## 6. Acceptance criteria',
+        '',
+        bullets(input.acceptance),
+        '',
+        '## 7. Correctness, verification, privacy, and resource guardrails',
+        '',
+        bullets(input.guardrails),
+        '',
+        '## 8. Related issues and active changes',
+        '',
+        bullets(relatedLines, '- None recorded'),
+        '',
+    ].join('\n');
+}
+/** Format a recurrence comment preserving the public section order with deltas. */
+export function formatRecurrenceComment(input) {
+    const rows = input.metrics.length === 0
+        ? [
+            '| Metric | Previous | Current | Delta |',
+            '| --- | --- | --- | --- |',
+            '| unknown | unknown | unknown | unknown |',
+        ]
+        : [
+            '| Metric | Previous | Current | Delta |',
+            '| --- | --- | --- | --- |',
+            ...input.metrics.map((row) => `| ${display(row.label)} | ${display(row.previous)} | ${display(row.current)} | ${display(row.delta)} |`),
+        ];
+    const affected = `Previous: ${display(input.affectedTasks.previous)}, current: ${display(input.affectedTasks.current)}, change: ${display(input.affectedTasks.delta)}`;
+    const direction = input.type === 'optimization' ? '## 5. Optimization direction' : '## 5. Required measurement';
+    return [
+        '## 1. Expected daily impact',
+        '',
+        ...rows,
+        '',
+        '## 2. Selection rationale',
+        '',
+        display(input.note ?? 'The same canonical finding recurred with fresh evidence.'),
+        '',
+        '## 3. Measurement evidence',
+        '',
+        `- Affected tasks: ${affected}`,
+        '',
+        '## 4. Root cause or attribution gap',
+        '',
+        'Unchanged from the canonical issue; the recurrence comment adds fresh observations only.',
+        '',
+        direction,
+        '',
+        'See the canonical issue for the recorded direction and criteria.',
+        '',
+        '## 6. Acceptance criteria',
+        '',
+        'Keep the recorded acceptance criteria on the canonical issue.',
+        '',
+        '## 7. Correctness, verification, privacy, and resource guardrails',
+        '',
+        'The existing correctness, privacy, and resource guardrails remain in force.',
+        '',
+        '## 8. Related issues and active changes',
+        '',
+        '- The canonical issue and its linked work remain unchanged.',
+        '',
+    ].join('\n');
+}
+/**
+ * Private follow-up verification against comparable observations and recorded
+ * criteria. Absence of observations or an inactive window stays pending, and a
+ * result never closes an issue or grants approval.
+ */
+export function verifyFollowUp(target, observation) {
+    const base = { autoClose: false, ownerApproval: false };
+    if (observation.inactive === true ||
+        !observation.comparable ||
+        observation.observedMs === undefined ||
+        observation.samples === 0 ||
+        !Number.isFinite(observation.observedMs)) {
+        return {
+            ...base,
+            status: 'pending',
+            reason: 'no comparable active observation is available yet; the issue stays unchanged',
+            stopRecurrence: false,
+        };
+    }
+    const observed = observation.observedMs;
+    const resourceRegression = (target.resources ?? []).find((baseline) => {
+        const current = observation.resources?.find((resource) => resource.unit === baseline.unit);
+        return current !== undefined && current.observed > baseline.optimized;
+    });
+    if (resourceRegression !== undefined) {
+        return {
+            ...base,
+            status: 'regressed',
+            reason: `measured resource guardrail regressed for ${resourceRegression.unit}`,
+            stopRecurrence: false,
+        };
+    }
+    if (observed > target.baselineMs) {
+        return {
+            ...base,
+            status: 'regressed',
+            remainingLossMs: Math.max(0, observed - target.targetMs),
+            reason: 'comparable observation is slower than the recorded pre-optimization baseline',
+            stopRecurrence: false,
+        };
+    }
+    if (observed > target.targetMs) {
+        return {
+            ...base,
+            status: 'missed-target',
+            remainingLossMs: observed - target.targetMs,
+            reason: 'comparable observation still misses the recorded target; the remaining loss stays eligible',
+            stopRecurrence: false,
+        };
+    }
+    return {
+        ...base,
+        status: 'improved',
+        improvementMs: Math.max(0, target.baselineMs - observed),
+        reason: 'comparable observation meets the recorded target without a guardrail regression',
+        stopRecurrence: true,
+    };
+}
+/** Acceptance criteria derived from a measurement gap; bounded, checkable statements. */
+export function gapAcceptance(gap) {
+    return gap.acceptance.length > 0
+        ? gap.acceptance
+        : [`Record ${gap.missingMeasurement} for the affected scenario over one comparable window`];
+}
+/** Baseline duration in one comparable observation; undefined when no baseline exists. */
+export function baselineDurationOf(baseline) {
+    return baseline === undefined ? undefined : baseline.durationMs;
+}

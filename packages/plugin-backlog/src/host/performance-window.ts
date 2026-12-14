@@ -835,7 +835,7 @@ export function buildPerformanceWindowTool(seams: PerformanceWindowSeams): ToolD
         )
       }
       const context: WindowContext = {
-        checkoutPath: config.checkoutPath,
+        checkoutPath: callerRoot,
         config,
         callerPrompt: seams.callerPrompt(exec) ?? '',
         boundRoot,

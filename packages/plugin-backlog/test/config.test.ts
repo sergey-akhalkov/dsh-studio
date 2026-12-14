@@ -69,6 +69,42 @@ describe('backlog registry', () => {
     expect(DEFAULT_LABELS.dependencies).toBe('dependencies-updates')
   })
 
+  it('ships the performance-tuning discovery job disabled with its daily 03:00 UTC rule', () => {
+    const resolved = config(undefined)
+    expect(resolved.jobs.filter((job) => job.id === 'performance-tuning')).toEqual([
+      {
+        id: 'performance-tuning',
+        kind: 'discovery',
+        skill: 'backlog-performance-tuning',
+        enabled: false,
+        rrule: 'DTSTART:20260101T030000Z\nRRULE:FREQ=DAILY',
+        cap: 1,
+      },
+    ])
+    expect(resolved.labels).toEqual(DEFAULT_LABELS)
+    expect(() =>
+      config(JSON.stringify({ labels: { performance: 'performance-optimization' } })),
+    ).toThrow(/unknown key "labels\.performance"/u)
+  })
+
+  it('lets a file entry enable the performance job and keeps the existing jobs intact', () => {
+    const resolved = config(
+      JSON.stringify({
+        jobs: [{ id: 'performance-tuning', enabled: true, cap: 2 }],
+      }),
+    )
+    expect(resolved.jobs.find((job) => job.id === 'performance-tuning')).toMatchObject({
+      kind: 'discovery',
+      skill: 'backlog-performance-tuning',
+      enabled: true,
+      cap: 2,
+      rrule: 'DTSTART:20260101T030000Z\nRRULE:FREQ=DAILY',
+    })
+    expect(resolved.jobs.find((job) => job.id === 'proposal')?.enabled).toBe(true)
+    expect(resolved.jobs.find((job) => job.id === 'monitor')?.kind).toBe('monitor')
+    expect(resolved.labels).toEqual(DEFAULT_LABELS)
+  })
+
   it('lets a file entry enable the dependency job and override its fields', () => {
     const resolved = config(
       JSON.stringify({

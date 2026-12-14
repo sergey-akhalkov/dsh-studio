@@ -370,7 +370,11 @@ comparison. Initial calibration values are 1 current observation, 3 independent 
 within seven days, 10 per side for comparative claims, 20 per side for statistical claims, 80%
 coverage, at most 25% relative uncertainty, and `Q`/`A` of at least 2 for an optimization
 publication. These values live in one tested policy constant; the job ships disabled so they can be
-calibrated on representative samples later. Only a verified optimization is published as an
+calibrated on representative samples later. Calibration status: representative independent workload
+samples are not yet available (only repository fixtures and synthetic measurements exist), so no
+threshold change is justified and the initial values stay; unavailable source areas such as builds,
+tests, CI timing, or interaction evidence remain explicitly unknown with their coverage limitation,
+and the private report records the investigation cost and uncertainty. Only a verified optimization is published as an
 optimization, preferring it over an actionable measurement gap; missing telemetry alone, an
 unsupported cause, or a failed evidence gate produces a quiet window with no issue.
 
