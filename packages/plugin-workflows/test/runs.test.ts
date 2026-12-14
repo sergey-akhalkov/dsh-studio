@@ -51,6 +51,7 @@ import {
   readAuthenticatedRun,
   readVerifiedSnapshot,
   requestStep,
+  resetReviewAttemptPhases,
   reviewContextWithinBound,
   runLimitExceeded,
   runPath,
@@ -60,6 +61,7 @@ import {
   sessionRunsFor,
   setRunStatus,
   settleStep,
+  stampReviewPhase,
   storedRuns,
   verifiedSnapshotPath,
   type WorkflowRun,
@@ -273,6 +275,64 @@ describe('run store', () => {
     const legacyRead = await readAuthenticatedRun(workspace, legacy.id, auth())
     expect(legacyRead).toEqual(legacy)
     expect(legacyRead?.steps[0]?.reviewMode).toBeUndefined()
+  })
+
+  it('carries bounded review-cycle phases and refuses a modified record', async () => {
+    const workspace = await tempWorkspace()
+    const complete = createRun({
+      definition: 'task-review',
+      trigger: 'turn.stopping',
+      session: 'session-1',
+      workspace,
+      context: { name: 'auth', taskId: 'aaaaaaaaaaaaaaaa' },
+      steps: ['review', 'complete-review'],
+      now: 1_000,
+    })
+    const phased = stampReviewPhase(complete, 'review', {
+      requestedAt: 900,
+      admittedAt: 1_000,
+      snapshotPreparedAt: 1_500,
+      activationAt: 2_000,
+      verdictAt: 9_000,
+    })
+    await writeRun(workspace, phased, auth())
+    const reloaded = await readAuthenticatedRun(workspace, phased.id, auth())
+    expect(reloaded?.steps[0]?.phases).toEqual({
+      requestedAt: 900,
+      admittedAt: 1_000,
+      snapshotPreparedAt: 1_500,
+      activationAt: 2_000,
+      verdictAt: 9_000,
+    })
+
+    // A partial record and a run written before the contract stay readable.
+    const partial = stampReviewPhase(complete, 'review', { requestedAt: 900, admittedAt: 1_000 })
+    expect(partial.steps[0]?.phases).toEqual({ requestedAt: 900, admittedAt: 1_000 })
+    const legacy = intakeRun(workspace, 'phases-legacy', 2_000)
+    await writeRun(workspace, legacy, auth())
+    expect(
+      (await readAuthenticatedRun(workspace, legacy.id, auth()))?.steps[0]?.phases,
+    ).toBeUndefined()
+
+    // A repeated observation keeps the established event time; a replacement
+    // attempt drops its own facts and keeps the cycle-level request/admission.
+    expect(stampReviewPhase(phased, 'review', { requestedAt: 5 }).steps[0]?.phases).toMatchObject({
+      requestedAt: 900,
+    })
+    expect(resetReviewAttemptPhases(phased, 'review').steps[0]?.phases).toEqual({
+      requestedAt: 900,
+      admittedAt: 1_000,
+      verdictAt: 9_000,
+    })
+
+    // The phase values are covered by the signature: a modified file is refused.
+    const file = runPath(workspace, phased.id)
+    const raw = JSON.parse(await readFile(file, 'utf8')) as {
+      steps: { phases: { verdictAt: number } }[]
+    }
+    raw.steps[0]!.phases.verdictAt = 1
+    await writeFile(file, `${JSON.stringify(raw)}\n`, 'utf8')
+    expect(await readAuthenticatedRun(workspace, phased.id, auth())).toBeUndefined()
   })
 
   it('prunes expired terminal runs first and keeps open runs and receipts', async () => {
