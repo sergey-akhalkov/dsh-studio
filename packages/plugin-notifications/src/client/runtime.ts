@@ -288,7 +288,7 @@ export function createRuntime(ctx: ClientContextLike, options: RuntimeOptions): 
     }
   }
 
-  const deliver = (event: AttentionEvent, facts: AttentionFacts): void => {
+  const deliver = (event: AttentionEvent): void => {
     switch (event.kind) {
       case 'waiting': {
         if (event.channels.system) {
@@ -307,6 +307,22 @@ export function createRuntime(ctx: ClientContextLike, options: RuntimeOptions): 
         return
       }
       case 'finished': {
+        let played = false
+        let fallbackTried = false
+        const playFallback = (): void => {
+          if (stopped || played || fallbackTried) return
+          fallbackTried = true
+          const live = factsOf()
+          const audio = live.sound && live.hasAudio && live.audioUnlocked
+          if (engine.claimSound(audio)) {
+            played = true
+            sound.play()
+          }
+        }
+        if (event.channels.sound) {
+          played = true
+          sound.play()
+        }
         let posted = false
         if (event.channels.system) {
           if (event.sessionIds.length === 1) {
@@ -316,6 +332,7 @@ export function createRuntime(ctx: ClientContextLike, options: RuntimeOptions): 
               1,
               notificationTag('finished', sessionId),
               () => open(sessionId),
+              playFallback,
             )
           } else {
             posted = notifier.finished(
@@ -323,13 +340,14 @@ export function createRuntime(ctx: ClientContextLike, options: RuntimeOptions): 
               event.sessionIds.length,
               notificationTag('summary', String(now())),
               focus,
+              playFallback,
             )
           }
         }
         // A short turn sounds only when the post did not carry it, so the
-        // adapter's result decides that half; the rate limit is shared.
-        const audio = facts.sound && facts.hasAudio && facts.audioUnlocked
-        if (event.channels.sound || (!posted && engine.claimSound(audio))) sound.play()
+        // adapter's synchronous or asynchronous result decides that half;
+        // the rate limit is shared and claimed at most once per event.
+        if (!posted) playFallback()
         return
       }
     }
@@ -359,8 +377,8 @@ export function createRuntime(ctx: ClientContextLike, options: RuntimeOptions): 
     // the page (site settings) between runs.
     permission.refresh()
     const facts = factsOf()
-    for (const event of engine.observe(observations, facts)) deliver(event, facts)
-    for (const event of engine.flush(facts)) deliver(event, facts)
+    for (const event of engine.observe(observations, facts)) deliver(event)
+    for (const event of engine.flush(facts)) deliver(event)
     title.update(engine.trace().count)
     schedule()
   }

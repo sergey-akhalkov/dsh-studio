@@ -25,6 +25,7 @@ class FakeNotification {
     return FakeNotification.permission
   }
   onclick: (() => void) | null = null
+  onerror: (() => void) | null = null
   closed = false
   constructor(
     readonly title: string,
@@ -628,6 +629,86 @@ describe('runtime delivery and sound', () => {
     expect(vi.mocked(h.sound.play).mock.calls).toHaveLength(1)
     h.advance(5000)
     expect(vi.mocked(h.sound.play).mock.calls).toHaveLength(2)
+  })
+
+  it('plays one fallback sound when a successful toast post fails asynchronously', () => {
+    const h = harness({
+      rows: [['s1', { running: false, displayTitle: 'Session 1' }]],
+      audioUnlocked: true,
+    })
+    h.setRow('s1', { running: true })
+    h.setRow('s1', { running: false })
+    h.advance(7000)
+    expect(FakeNotification.instances).toHaveLength(1)
+    expect(vi.mocked(h.sound.play).mock.calls).toHaveLength(0)
+    const onError = FakeNotification.instances[0]?.onerror
+    onError?.()
+    expect(vi.mocked(h.sound.play).mock.calls).toHaveLength(1)
+    onError?.()
+    FakeNotification.instances[0]?.onerror?.()
+    expect(vi.mocked(h.sound.play).mock.calls).toHaveLength(1)
+    expect(h.doc.title).toBe('(1) Session — DeepSeek Product')
+  })
+
+  it('does not add a fallback sound on an asynchronous error for a long turn', () => {
+    const h = harness({
+      rows: [['s1', { running: true, displayTitle: 'Session 1' }]],
+      audioUnlocked: true,
+    })
+    h.setRow('s1', { running: false })
+    h.advance(7000)
+    expect(FakeNotification.instances).toHaveLength(1)
+    expect(vi.mocked(h.sound.play).mock.calls).toHaveLength(1)
+    FakeNotification.instances[0]?.onerror?.()
+    expect(vi.mocked(h.sound.play).mock.calls).toHaveLength(1)
+    expect(h.doc.title).toBe('(1) Session — DeepSeek Product')
+  })
+
+  it('does not play a fallback sound on an asynchronous error inside the rate limit', () => {
+    const h = harness({
+      withStatus: true,
+      rows: [
+        ['s1', { running: true, displayTitle: 'A' }],
+        ['s2', { running: true, displayTitle: 'B' }],
+      ],
+      audioUnlocked: true,
+    })
+    h.setRow('s2', { running: false })
+    h.advance(2000)
+    h.advance(1)
+    h.setStatus('s1', questions('approval'))
+    expect(vi.mocked(h.sound.play).mock.calls).toHaveLength(1)
+    h.advance(4999)
+    expect(FakeNotification.instances).toHaveLength(2)
+    FakeNotification.instances.at(-1)?.onerror?.()
+    expect(vi.mocked(h.sound.play).mock.calls).toHaveLength(1)
+    expect(h.doc.title).toBe('(2) Session — DeepSeek Product')
+  })
+
+  it('does not play a fallback sound when audio is locked or the sound switch is off', () => {
+    const locked = harness({
+      rows: [['s1', { running: false, displayTitle: 'Session 1' }]],
+      audioUnlocked: false,
+    })
+    locked.setRow('s1', { running: true })
+    locked.setRow('s1', { running: false })
+    locked.advance(7000)
+    expect(FakeNotification.instances).toHaveLength(1)
+    FakeNotification.instances[0]?.onerror?.()
+    expect(vi.mocked(locked.sound.play).mock.calls).toHaveLength(0)
+
+    const muted = harness({
+      rows: [['s1', { running: false, displayTitle: 'Session 1' }]],
+      audioUnlocked: true,
+    })
+    muted.runtime.setPreference('sound', false)
+    muted.setRow('s1', { running: true })
+    muted.setRow('s1', { running: false })
+    muted.advance(7000)
+    expect(FakeNotification.instances).toHaveLength(1)
+    FakeNotification.instances[0]?.onerror?.()
+    expect(vi.mocked(muted.sound.play).mock.calls).toHaveLength(0)
+    expect(muted.doc.title).toBe('(1) Session — DeepSeek Product')
   })
 
   it('carries the signal on the title alone when the Notification interface is absent', () => {

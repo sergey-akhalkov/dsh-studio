@@ -366,13 +366,15 @@ window.__ModuleLoader__.load({
       if (Constructor === void 0) return UNSUPPORTED;
       const permission = () => notificationPermissionOf(scope);
       const active = /* @__PURE__ */ new Map();
-      const show = (title, options, activate) => {
+      const show = (title, options, activate, onError) => {
         if (permission() !== "granted") return false;
         const tag = options.tag;
         try {
           const previous = tag === void 0 ? void 0 : active.get(tag);
           if (tag !== void 0 && previous !== void 0) {
             active.delete(tag);
+            previous.onclick = null;
+            previous.onerror = null;
             try {
               previous.close();
             } catch {
@@ -380,16 +382,30 @@ window.__ModuleLoader__.load({
           }
           const notification = new Constructor(title, options);
           if (tag !== void 0) active.set(tag, notification);
+          let settled = false;
+          const current = () => tag === void 0 || active.get(tag) === notification;
           notification.onclick = () => {
+            if (settled || !current()) return;
             try {
               activate();
             } finally {
+              settled = true;
+              notification.onclick = null;
+              notification.onerror = null;
               try {
                 notification.close();
               } catch {
               }
               if (tag !== void 0 && active.get(tag) === notification) active.delete(tag);
             }
+          };
+          notification.onerror = () => {
+            if (settled || !current()) return;
+            settled = true;
+            notification.onclick = null;
+            notification.onerror = null;
+            if (tag !== void 0 && active.get(tag) === notification) active.delete(tag);
+            onError?.();
           };
           return true;
         } catch {
@@ -407,25 +423,29 @@ window.__ModuleLoader__.load({
           }
           return permission();
         },
-        waiting(title, kind, tag, activate) {
+        waiting(title, kind, tag, activate, onError) {
           return show(
             title,
             { body: t(bodyKey(kind)), tag, silent: true, requireInteraction: true },
-            activate
+            activate,
+            onError
           );
         },
-        finished(title, count, tag, activate) {
+        finished(title, count, tag, activate, onError) {
           const single = count === 1 && title !== void 0;
           return show(
             single ? title : t("os.summary", { count }),
             single ? { body: t("os.finished"), tag, silent: true } : { tag, silent: true },
-            activate
+            activate,
+            onError
           );
         },
         dismiss(tag) {
           const notification = active.get(tag);
           if (notification === void 0) return;
           active.delete(tag);
+          notification.onclick = null;
+          notification.onerror = null;
           try {
             notification.close();
           } catch {
@@ -742,7 +762,7 @@ window.__ModuleLoader__.load({
         } catch {
         }
       };
-      const deliver = (event, facts) => {
+      const deliver = (event) => {
         switch (event.kind) {
           case "waiting": {
             if (event.channels.system) {
@@ -761,6 +781,22 @@ window.__ModuleLoader__.load({
             return;
           }
           case "finished": {
+            let played = false;
+            let fallbackTried = false;
+            const playFallback = () => {
+              if (stopped || played || fallbackTried) return;
+              fallbackTried = true;
+              const live = factsOf();
+              const audio = live.sound && live.hasAudio && live.audioUnlocked;
+              if (engine.claimSound(audio)) {
+                played = true;
+                sound.play();
+              }
+            };
+            if (event.channels.sound) {
+              played = true;
+              sound.play();
+            }
             let posted = false;
             if (event.channels.system) {
               if (event.sessionIds.length === 1) {
@@ -769,19 +805,20 @@ window.__ModuleLoader__.load({
                   titleOf(sessionId),
                   1,
                   notificationTag("finished", sessionId),
-                  () => open(sessionId)
+                  () => open(sessionId),
+                  playFallback
                 );
               } else {
                 posted = notifier.finished(
                   void 0,
                   event.sessionIds.length,
                   notificationTag("summary", String(now())),
-                  focus
+                  focus,
+                  playFallback
                 );
               }
             }
-            const audio = facts.sound && facts.hasAudio && facts.audioUnlocked;
-            if (event.channels.sound || !posted && engine.claimSound(audio)) sound.play();
+            if (!posted) playFallback();
             return;
           }
         }
@@ -807,8 +844,8 @@ window.__ModuleLoader__.load({
         if (observations === void 0) return;
         permission.refresh();
         const facts = factsOf();
-        for (const event of engine.observe(observations, facts)) deliver(event, facts);
-        for (const event of engine.flush(facts)) deliver(event, facts);
+        for (const event of engine.observe(observations, facts)) deliver(event);
+        for (const event of engine.flush(facts)) deliver(event);
         title.update(engine.trace().count);
         schedule();
       };
