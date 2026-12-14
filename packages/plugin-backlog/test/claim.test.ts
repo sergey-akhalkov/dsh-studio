@@ -2,7 +2,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { activeClaim, claimRef, createClaim, releaseClaim } from '../src/host/claim.ts'
+import { activeClaim, claimRef, createClaim, releaseClaim, renewClaim } from '../src/host/claim.ts'
 import type { GithubApi } from '../src/host/github.ts'
 import { readClaimRecord, writeClaimRecord } from '../src/host/state.ts'
 
@@ -66,6 +66,79 @@ const created = (sha = SHA) => ({
 })
 
 describe('implementation claim', () => {
+  it('renews a live claim and releases it only after confirmed handoff', async () => {
+    const root = await tempRoot()
+    const { api, requests } = fakeApi((request) =>
+      request.method === 'DELETE' ? { status: 204, data: {} } : created(),
+    )
+    const claim = await createClaim({
+      root,
+      repository: REPOSITORY,
+      change: 'one',
+      sha: SHA,
+      runId: 'run-1',
+      ttlMs: 60_000,
+      token: 'app-token',
+      api,
+      now: 1_000,
+    })
+    expect(claim.created).toBe(true)
+    const renewed = await renewClaim({
+      root,
+      change: 'one',
+      runId: 'run-1',
+      ttlMs: 60_000,
+      now: 50_000,
+    })
+    expect(renewed.renewed).toBe(true)
+    if (renewed.renewed) expect(renewed.claim.expiresAt).toBe(110_000)
+    expect(
+      await renewClaim({
+        root,
+        change: 'one',
+        runId: 'run-2',
+        ttlMs: 60_000,
+        now: 50_000,
+      }),
+    ).toMatchObject({ renewed: false, reason: 'not-owner' })
+    expect(
+      await renewClaim({
+        root,
+        change: 'one',
+        runId: 'run-1',
+        ttlMs: 60_000,
+        now: 200_000,
+      }),
+    ).toMatchObject({ renewed: false, reason: 'expired' })
+    // Unconfirmed handoff keeps the ref and the claim record.
+    const unconfirmed = await releaseClaim({
+      root,
+      repository: REPOSITORY,
+      change: 'one',
+      token: 'app-token',
+      api,
+      runId: 'run-1',
+      now: 50_000,
+      confirmHandoff: () => Promise.resolve(false),
+    })
+    expect(unconfirmed).toEqual({ released: false, reason: 'unconfirmed' })
+    expect(requests).toHaveLength(1)
+    expect(await readClaimRecord(root, 'one')).toBeDefined()
+    const released = await releaseClaim({
+      root,
+      repository: REPOSITORY,
+      change: 'one',
+      token: 'app-token',
+      api,
+      runId: 'run-1',
+      now: 50_000,
+      confirmHandoff: () => Promise.resolve(true),
+    })
+    expect(released.released).toBe(true)
+    expect(requests.map((entry) => entry.method)).toEqual(['POST', 'DELETE'])
+    expect(await readClaimRecord(root, 'one')).toBeUndefined()
+  })
+
   it('records the run and lease before the create and reads the 201 response back', async () => {
     const root = await tempRoot()
     let sawPending = false
