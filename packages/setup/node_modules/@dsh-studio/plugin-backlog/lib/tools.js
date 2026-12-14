@@ -1,11 +1,11 @@
 import { existsSync } from 'node:fs';
 import { provisionAutomationCheckout, validateAutomationCheckout } from './checkout.js';
-import { activeClaim, createClaim, holdsOpenClaim, releaseClaim } from './claim.js';
+import { activeClaim, claimRef, createClaim, holdsOpenClaim, releaseClaim } from './claim.js';
 import { copyRegistryToCheckout } from './config.js';
 import { appTokenEnv, mintInstallationToken, readPrivateKey, } from './github.js';
 import { runPreflight } from './preflight.js';
 import { applyBacklogTasks, OLD_RETRO_REMEDY } from './schedule.js';
-import { acquireCheckoutLock, acquireLease, checkoutLockFile, ensureStateDirectory, holdCheckoutLock, readClaimRecord, releaseCheckoutLock, releaseLease, writeIdentity, } from './state.js';
+import { acquireCheckoutLock, acquireLease, appendJournalEntry, checkoutLockFile, ensureStateDirectory, holdCheckoutLock, readClaimRecord, releaseCheckoutLock, releaseLease, writeIdentity, } from './state.js';
 const JSON_OUTPUT = {
     schema: { type: 'object', additionalProperties: true },
     render: (_args, value) => [
@@ -271,35 +271,55 @@ export function buildClaimTool(seams) {
                     // The release call is also the cleanup path for a claim whose run is
                     // gone: once the stale lease expired, this run acquires it and deletes
                     // the ref the crashed run left behind.
-                    return {
-                        action,
-                        ...(await releaseClaim({
-                            root,
-                            repository,
-                            change,
-                            token,
-                            api: seams.api,
-                            runId,
-                            now: seams.now(),
-                            ...(exec.signal === undefined ? {} : { signal: exec.signal }),
-                        })),
-                    };
-                }
-                return {
-                    action,
-                    ...(await createClaim({
+                    const released = await releaseClaim({
                         root,
                         repository,
                         change,
-                        sha,
-                        runId,
-                        ttlMs: minutes * 60_000,
                         token,
                         api: seams.api,
+                        runId,
                         now: seams.now(),
                         ...(exec.signal === undefined ? {} : { signal: exec.signal }),
-                    })),
-                };
+                    });
+                    if (released.released) {
+                        await appendJournalEntry(root, {
+                            kind: 'claim',
+                            key: `${change}/${runId}`,
+                            phase: 'released',
+                            change,
+                            runId,
+                            data: { ref: claimRef(change) },
+                        });
+                    }
+                    return { action, ...released };
+                }
+                const created = await createClaim({
+                    root,
+                    repository,
+                    change,
+                    sha,
+                    runId,
+                    ttlMs: minutes * 60_000,
+                    token,
+                    api: seams.api,
+                    now: seams.now(),
+                    ...(exec.signal === undefined ? {} : { signal: exec.signal }),
+                });
+                if (created.created) {
+                    await appendJournalEntry(root, {
+                        kind: 'claim',
+                        key: `${change}/${runId}`,
+                        phase: 'confirmed',
+                        change,
+                        runId,
+                        data: {
+                            ref: created.claim.ref,
+                            sha: created.claim.sha,
+                            expiresAt: created.claim.expiresAt,
+                        },
+                    });
+                }
+                return { action, ...created };
             }
             finally {
                 // The lease covers the run's claims, not one call: a create that left
@@ -320,7 +340,7 @@ export function buildLockTool(seams) {
      * The timer is unref'd, so a dead Host still lets the lease expire.
      */
     const held = new Map();
-    const keyOf = (root, runId) => `${root}\u0000${runId}`;
+    const keyOf = (root, job, runId) => `${root}\u0000${job}\u0000${runId}`;
     return {
         name: 'backlog_lock',
         description: 'Acquire or release the one checkout lock over the automation checkout HEAD and index work for the proposal, implementation, or monitor session. After acquisition the current branch is checked and, when expectedRevision is given, the revision it names; a mismatch releases the lock. An expired lock is recovered. Release the lock before waiting for the owner. Lane worktrees never take this lock.',
@@ -365,10 +385,10 @@ export function buildLockTool(seams) {
                 throw new Error('backlog lock: a runId is required');
             const root = seams.resolveRoot(exec);
             if (action === 'release') {
-                const key = keyOf(root, runId);
+                const key = keyOf(root, job, runId);
                 held.get(key)?.();
                 held.delete(key);
-                const released = await releaseCheckoutLock(root, runId);
+                const released = await releaseCheckoutLock(root, runId, job);
                 return { action, released, lock: checkoutLockFile(root) };
             }
             const ttlSeconds = typeof record.ttlSeconds === 'number' && record.ttlSeconds > 0 ? record.ttlSeconds : 600;
@@ -395,14 +415,14 @@ export function buildLockTool(seams) {
                 // release the lock before any heartbeat renews it for an abandoned run.
                 const signal = exec.signal;
                 if (signal?.aborted) {
-                    await releaseCheckoutLock(root, runId);
+                    await releaseCheckoutLock(root, runId, job);
                     signal.throwIfAborted();
                 }
                 // Extend the lock on the tool's own path, where the protected operation
                 // outlives this call; withCheckoutLock's heartbeat covers the other path.
-                const key = keyOf(root, runId);
+                const key = keyOf(root, job, runId);
                 held.get(key)?.();
-                held.set(key, holdCheckoutLock(root, runId, ttlMs, seams.now, signal));
+                held.set(key, holdCheckoutLock(root, runId, job, ttlMs, seams.now, signal));
             }
             return { action, ...result };
         },
