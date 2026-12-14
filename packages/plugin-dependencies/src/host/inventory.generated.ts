@@ -15,11 +15,6 @@ export const INVENTORY: Inventory = {
       "command": "`uv` on `PATH`"
     },
     {
-      "id": "nuphus-mcp",
-      "document": "docs/install.md",
-      "command": "npm install -g @nuphus/nuphus-mcp"
-    },
-    {
       "id": "rtk",
       "document": "docs/rtk.md",
       "command": "rtk --version"
@@ -610,36 +605,6 @@ export const INVENTORY: Inventory = {
         "locations": [
           "path",
           "home-bin"
-        ]
-      }
-    },
-    {
-      "id": "nuphus-mcp",
-      "name": "Nuphus MCP",
-      "usedBy": "Browser tools",
-      "group": "runtime",
-      "shape": "presence",
-      "pinned": null,
-      "source": {
-        "kind": "npm",
-        "package": "@nuphus/nuphus-mcp"
-      },
-      "owner": {
-        "document": "docs/install.md",
-        "field": "MCP servers"
-      },
-      "update": {
-        "class": "machine",
-        "command": "npm install -g @nuphus/nuphus-mcp",
-        "followUp": [
-          "Restart the app so the lazy proxy spawns the new binary."
-        ]
-      },
-      "risk": "The setup launches whichever `nuphus-mcp` the PATH resolves; it pins neither the version nor the install.",
-      "presence": {
-        "command": "nuphus-mcp",
-        "locations": [
-          "path"
         ]
       }
     },

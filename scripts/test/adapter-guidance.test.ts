@@ -7,9 +7,9 @@ import { computeGenerated, parseDefaults } from '../lib/generate.ts'
 import type { DshVersions, PackageManifest, WorkspacePackage } from '../lib/workspace.ts'
 
 /**
- * The two MCP bundles ship guidance only: one enabled guidance row and no static
- * adapter row. The setup carries both servers in the lazy row, so a session
- * reaches them through mcp_tools/mcp_call.
+ * The Serena MCP bundle ships guidance only: one enabled guidance row and no
+ * static adapter row. The setup carries only serena in the lazy row, so a
+ * session reaches it through mcp_tools/mcp_call.
  */
 
 const repoRoot = fileURLToPath(new URL('../..', import.meta.url))
@@ -26,10 +26,7 @@ interface Fixture {
   guidanceRowId: string
 }
 
-const FIXTURES: Fixture[] = [
-  { slug: 'plugin-serena', guidanceRowId: 'dsh-studio-serena-guidance' },
-  { slug: 'plugin-nuphus-mcp', guidanceRowId: 'dsh-studio-nuphus-guidance' },
-]
+const FIXTURES: Fixture[] = [{ slug: 'plugin-serena', guidanceRowId: 'dsh-studio-serena-guidance' }]
 
 function readManifest(slug: string): PackageManifest {
   const path = join(repoRoot, 'packages', slug, 'package.json')
@@ -75,44 +72,78 @@ describe('setup lazy MCP configuration', () => {
     readFileSync(join(repoRoot, 'packages', 'setup', 'defaults.yml'), 'utf8'),
   )
 
-  it('configures both servers in the lazy row and retires both adapter rows', () => {
+  it('configures only serena with its full object and keeps its guidance signal', () => {
     const lazy = defaults.find((entry) => entry.id === 'dsh-studio-mcp-lazy')
     const servers = lazy?.config?.servers as Array<Record<string, unknown>> | undefined
-    expect(servers?.map((server) => server.serverName)).toEqual(['nuphus-mcp', 'serena'])
-    expect(servers?.[0]).toMatchObject({
-      transport: 'stdio',
-      command: 'nuphus-mcp',
-      args: ['--confirm-write'],
-      toolCallTimeoutMs: 120000,
-    })
-    expect(servers?.[1]).toMatchObject({
-      transport: 'stdio',
-      command: 'uvx',
-      args: [
-        '--from',
-        'serena-agent==1.7.0',
-        'serena',
-        'start-mcp-server',
-        '--context=vscode',
-        '--enable-web-dashboard=false',
-        '--enable-gui-log-window=false',
-      ],
-      toolCallTimeoutMs: 120000,
-    })
+    expect(servers).toEqual([
+      {
+        serverName: 'serena',
+        transport: 'stdio',
+        command: 'uvx',
+        args: [
+          '--from',
+          'serena-agent==1.7.0',
+          'serena',
+          'start-mcp-server',
+          '--context=vscode',
+          '--enable-web-dashboard=false',
+          '--enable-gui-log-window=false',
+        ],
+        toolCallTimeoutMs: 120000,
+      },
+    ])
+    expect(defaults.map((entry) => entry.id)).not.toContain('nuphus-mcp')
     expect(defaults.map((entry) => entry.id)).not.toContain('dsh-setup-nuphus-mcp')
     expect(defaults.map((entry) => entry.id)).not.toContain('dsh-setup-serena')
+    const observability = defaults.find((entry) => entry.id === 'dsh-studio-observability')
+    const rows = observability?.config?.rows as Array<{ id: string }> | undefined
+    expect(rows?.map((row) => row.id)).toContain('mcp-lazy')
+    expect(rows?.map((row) => row.id)).toContain('serena')
+    expect(rows?.map((row) => row.id)).not.toContain('nuphus-mcp')
   })
 
-  it('generates a setup patch with enabled guidance rows and no static adapter', () => {
+  it('generates a Serena-only patch with no removed row, static adapter, or CUA row', () => {
     const patch = readFileSync(join(repoRoot, 'packages', 'setup', 'cordis.patch.yml'), 'utf8')
     for (const { guidanceRowId } of FIXTURES) expect(patch).toContain(guidanceRowId)
     expect(patch).not.toContain('@deepseek-ai/dsh-mcp-client')
+    expect(patch).not.toContain('dsh-studio-nuphus-guidance')
+    expect(patch).not.toContain('@dsh-studio/plugin-nuphus-mcp')
+    expect(patch).not.toContain('nuphus-mcp')
+    expect(patch).not.toContain('ui-cua')
     // The telegram bridge, the opt-in session-retro row, and the backlog
     // automation row are the disabled rows.
     expect(patch).not.toContain('- id: dsh-studio-verification-gate')
     expect(patch.match(/disabled:/g)?.length).toBe(3)
-    expect(patch).toContain('serverName: nuphus-mcp')
     expect(patch).toContain('serverName: serena')
+  })
+
+  it('omits the removed package and Computer use from the generated setup manifest', () => {
+    const manifest = readFileSync(join(repoRoot, 'packages', 'setup', 'package.json'), 'utf8')
+    expect(manifest).not.toContain('@dsh-studio/plugin-nuphus-mcp')
+    expect(manifest).not.toContain('@deepseek-ai/dsh-cua-bundle')
+    expect(manifest).not.toContain('ui-cua')
+  })
+
+  it('describes only serena in the lazy MCP locale shipped by the setup', () => {
+    for (const path of [
+      join(repoRoot, 'packages', 'plugin-mcp-lazy', 'locale', 'en.json'),
+      join(
+        repoRoot,
+        'packages',
+        'setup',
+        'node_modules',
+        '@dsh-studio',
+        'plugin-mcp-lazy',
+        'locale',
+        'en.json',
+      ),
+    ]) {
+      const locale = JSON.parse(readFileSync(path, 'utf8')) as {
+        meta: { description: string }
+      }
+      expect(locale.meta.description).toContain('configures serena as its lazy server')
+      expect(locale.meta.description).not.toMatch(/nuphus/i)
+    }
   })
 })
 

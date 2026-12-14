@@ -56,7 +56,6 @@ function baseInventory(): Inventory {
     prerequisiteCoverage: [
       coverage('openspec-cli', 'docs/install.md', 'npm install -g @fission-ai/openspec@1.0.0'),
       coverage('uv', 'docs/install.md', '`uv` on `PATH`'),
-      coverage('nuphus-mcp', 'docs/install.md', 'npm install -g @nuphus/nuphus-mcp'),
       coverage('rtk', 'docs/rtk.md', 'rtk --version'),
       coverage('python', 'docs/install.md', 'python -m playwright install chromium'),
       coverage('playwright', 'docs/install.md', 'pip install playwright'),
@@ -193,13 +192,6 @@ function baseInventory(): Inventory {
         presence: { command: 'uv', locations: ['path'] },
       }),
       row({
-        id: 'nuphus-mcp',
-        shape: 'presence',
-        group: 'runtime',
-        source: { kind: 'npm', package: '@nuphus/nuphus-mcp' },
-        presence: { command: 'nuphus-mcp', locations: ['path'] },
-      }),
-      row({
         id: 'rtk',
         shape: 'presence',
         group: 'runtime',
@@ -310,7 +302,6 @@ function baseFiles(): Record<string, string> {
     'docs/install.md': [
       'npm install -g @fission-ai/openspec@1.0.0',
       '`uv` on `PATH`',
-      'npm install -g @nuphus/nuphus-mcp',
       'python -m playwright install chromium',
       'pip install playwright',
       'ffmpeg',
@@ -775,6 +766,8 @@ describe('dependency inventory agreement', { timeout: 180_000 }, () => {
   it('passes on the real repository inventory', () => {
     const inventory = loadInventory(readFileSync(join(rootDir, INVENTORY_PATH), 'utf8'))
     expect(checkDependencies(inventory, createFileRepo(rootDir))).toEqual([])
+    expect(inventory.rows.map((entry) => entry.id)).not.toContain('nuphus-mcp')
+    expect(inventory.prerequisiteCoverage.map((entry) => entry.id)).not.toContain('nuphus-mcp')
   })
 
   it('rejects a row with a blank usedBy', () => {
@@ -821,6 +814,12 @@ describe('dependency inventory agreement', { timeout: 180_000 }, () => {
           { recursive: true },
         )
       }
+      // validate-repo enumerates its reviewed tree with git.
+      const initialized = spawnSync('git', ['init', '--quiet'], {
+        cwd: workspace,
+        encoding: 'utf8',
+      })
+      expect(initialized.status, initialized.stderr?.toString()).toBe(0)
       const clean = run()
       expect(clean.status, clean.stderr?.toString()).toBe(0)
 

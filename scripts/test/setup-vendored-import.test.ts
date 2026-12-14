@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { describe, expect, it } from 'vitest'
@@ -27,7 +27,7 @@ describe('vendored setup imports', () => {
     expect(module.CALL_TOOL).toBe('mcp_call')
   })
 
-  it('refuses a lazy call when an enabled static adapter row exists', async () => {
+  it('refuses a lazy Serena call when an enabled static Serena adapter row exists', async () => {
     const entry = join(
       rootDir,
       'packages/setup/node_modules/@dsh-studio/plugin-mcp-lazy/lib/index.js',
@@ -55,9 +55,9 @@ describe('vendored setup imports', () => {
                 {
                   disabled: false,
                   options: {
-                    id: 'dsh-setup-nuphus-mcp',
+                    id: 'dsh-setup-serena',
                     name: '@deepseek-ai/dsh-mcp-client',
-                    config: { serverName: 'nuphus-mcp' },
+                    config: { serverName: 'serena' },
                   },
                 },
               ],
@@ -65,12 +65,12 @@ describe('vendored setup imports', () => {
           : undefined,
     }
     module.apply(ctx, {
-      servers: [{ serverName: 'nuphus-mcp', transport: 'stdio', command: 'nuphus-mcp' }],
+      servers: [{ serverName: 'serena', transport: 'stdio', command: 'uvx' }],
     })
     const tool = definitions.get('mcp_tools')
     expect(tool).toBeDefined()
     await expect(
-      tool?.execute({ server: 'nuphus-mcp' }, { signal: new AbortController().signal }),
+      tool?.execute({ server: 'serena' }, { signal: new AbortController().signal }),
     ).rejects.toThrow(/also mounted as a static adapter/)
   })
 
@@ -87,18 +87,20 @@ describe('vendored setup imports', () => {
     expect(module.inject).toEqual(['skills', 'systemPrompt'])
   })
 
-  it('ships the updated Nuphus guidance in the vendored setup', () => {
+  it('ships only the lazy-proxy Serena guidance and no removed vendored package', () => {
+    const removed = join(rootDir, 'packages/setup/node_modules/@dsh-studio/plugin-nuphus-mcp')
+    expect(existsSync(removed)).toBe(false)
     const skill = readFileSync(
       join(
         rootDir,
-        'packages/setup/node_modules/@dsh-studio/plugin-nuphus-mcp/assets/nuphus-discipline/SKILL.md',
+        'packages/setup/node_modules/@dsh-studio/plugin-serena/assets/serena-discipline/SKILL.md',
       ),
       'utf8',
     )
-    expect(skill).not.toContain('mcp__nuphus-mcp__')
     expect(skill).toContain('mcp_tools')
     expect(skill).toContain('mcp_call')
-    expect(skill).toContain('--confirm-write')
-    expect(skill).toContain('read_image')
+    const staticMentions = skill.split('\n').filter((line) => line.includes('mcp__serena__'))
+    expect(staticMentions).toHaveLength(1)
+    expect(staticMentions[0]).toContain('ships no static `mcp__serena__*` tools')
   })
 })

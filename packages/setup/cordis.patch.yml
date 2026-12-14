@@ -124,8 +124,6 @@
         servers: []
     - id: dsh-studio-notifications
       name: "@dsh-studio/plugin-notifications"
-    - id: dsh-studio-nuphus-guidance
-      name: "@dsh-studio/plugin-nuphus-mcp"
     - id: dsh-studio-observability
       name: "@dsh-studio/plugin-observability"
     - id: dsh-studio-openspec
@@ -196,12 +194,6 @@
 - id: dsh-studio-mcp-lazy
   config:
     servers:
-      - serverName: nuphus-mcp
-        transport: stdio
-        command: nuphus-mcp
-        args:
-          - --confirm-write
-        toolCallTimeoutMs: 120000
       - serverName: serena
         transport: stdio
         command: uvx
@@ -316,13 +308,6 @@
         mounted:
           section: dsh-studio:serena
           skill: serena-discipline
-      - id: nuphus-mcp
-        label: Nuphus MCP
-        kind: guidance
-        trigger: the nuphus-discipline skill is loaded
-        goal: browser work is verified after every navigation
-        mounted:
-          skill: nuphus-discipline
       - id: openspec
         label: OpenSpec
         kind: guidance
