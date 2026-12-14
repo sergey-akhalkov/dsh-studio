@@ -25,6 +25,7 @@ import {
   isInside,
   legacyBundles,
   PROFILE_COPY_FILES,
+  patchExplicitConfig,
   patchExplicitDisabled,
   patchRowIds,
   RETIRED_OWNER_ROWS,
@@ -215,6 +216,7 @@ function main(): number {
   const ownerPatchText = existsSync(ownerPatchPath) ? readFileSync(ownerPatchPath, 'utf8') : ''
   const ownerIds = patchRowIds(ownerPatchText)
   const ownerExplicitDisabled = patchExplicitDisabled(ownerPatchText)
+  const ownerExplicitConfig = patchExplicitConfig(ownerPatchText)
   const retiredNotice = retiredOwnerRowsNotice(ownerIds)
   if (retiredNotice.rows.length > 0) {
     console.log(`dogfood: retired owner rows in the owner patch: ${retiredNotice.rows.join(', ')}`)
@@ -398,6 +400,7 @@ function main(): number {
         installedDump,
         ownerExplicitDisabled,
         RETIRED_OWNER_ROWS,
+        ownerExplicitConfig,
       )
       if (problems.length > 0) throw new Error(problems.join('; '))
     })

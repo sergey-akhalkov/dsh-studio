@@ -29,6 +29,8 @@ export const SETUP_BUNDLE = '@dsh-studio/setup'
  */
 export const RETIRED_OWNER_ROWS: ReadonlySet<string> = new Set([
   'dsh-setup-nuphus-mcp',
+  'dsh-setup-nuphus-guidance',
+  'dsh-studio-nuphus-guidance',
   'dsh-setup-serena',
   'dsh-setup-delegation-rules',
   // The pre-rebrand id of dsh-studio-goal-continuity: accepted as retired, but
@@ -217,6 +219,16 @@ export function patchExplicitDisabled(patchText: string): Set<string> {
   return ids
 }
 
+/** Row ids whose owner patch entry sets the row `config` explicitly. */
+export function patchExplicitConfig(patchText: string): Set<string> {
+  const ids = new Set<string>()
+  for (const entry of patchEntries(patchText)) {
+    if (typeof entry.id !== 'string' || !Object.hasOwn(entry, 'config')) continue
+    ids.add(entry.id)
+  }
+  return ids
+}
+
 /**
  * Extract the composed dump block for one top-level row id.
  *
@@ -262,10 +274,12 @@ function quoteOrBare(value: string): string {
  * baseline; it only has to survive the installation.
  *
  * A setup migration may add a row-level `disabled: true` that the owner patch
- * did not set; that inherited state change alone is allowed. An explicit
- * owner `disabled` value, and every other field, must still survive unchanged.
- * A retired owner row may disappear (or be absent from both dumps): the
- * caller reports the retirement instead of treating it as a lost owner row.
+ * did not set; that inherited state change alone is allowed. For lazy MCP and
+ * observability, an owner patch that sets only `disabled` keeps that flag while
+ * the inherited setup `config` may change; an explicitly owner-set `config`
+ * stays strict. A retired owner row may disappear (or be absent from both
+ * dumps): the caller reports the retirement instead of treating it as a lost
+ * owner row.
  */
 export function checkOwnerRowsPreserved(
   ownerRows: readonly string[],
@@ -273,6 +287,7 @@ export function checkOwnerRowsPreserved(
   installedDump: string,
   explicitDisabled: ReadonlySet<string> = new Set(),
   retiredRows: ReadonlySet<string> = new Set(),
+  explicitConfig: ReadonlySet<string> = new Set(),
 ): string[] {
   const problems: string[] = []
   for (const row of ownerRows) {
@@ -287,12 +302,45 @@ export function checkOwnerRowsPreserved(
     if (after === undefined) {
       if (!retiredRows.has(row)) problems.push(`owner row "${row}" disappeared after installation`)
     } else if (before !== after) {
+      const ownerDisabledOnly =
+        explicitDisabled.has(row) &&
+        !explicitConfig.has(row) &&
+        OWNER_DISABLED_INHERITS_CONFIG.has(row)
+      const inheritedConfig = ownerDisabledOnly && sameRowExceptConfig(before, after)
       const inheritedDisable =
         !explicitDisabled.has(row) && withoutRowDisabled(before) === withoutRowDisabled(after)
-      if (!inheritedDisable) problems.push(`owner row "${row}" changed after installation`)
+      if (!inheritedConfig && !inheritedDisable) {
+        problems.push(`owner row "${row}" changed after installation`)
+      }
     }
   }
   return problems
+}
+
+/** Active rows whose owner-only `disabled` override inherits setup configuration. */
+const OWNER_DISABLED_INHERITS_CONFIG: ReadonlySet<string> = new Set([
+  'dsh-studio-mcp-lazy',
+  'dsh-studio-observability',
+])
+
+/** Compare all top-level row fields except the inherited `config` object. */
+function sameRowExceptConfig(left: string, right: string): boolean {
+  const parseRow = (block: string): Record<string, unknown> | undefined => {
+    const parsed = parseDumpBlock(block)
+    const entry = Array.isArray(parsed) ? parsed[0] : parsed
+    return typeof entry === 'object' && entry !== null && !Array.isArray(entry)
+      ? (entry as Record<string, unknown>)
+      : undefined
+  }
+  const leftRow = parseRow(left)
+  const rightRow = parseRow(right)
+  if (leftRow === undefined || rightRow === undefined) return false
+  const withoutConfig = (row: Record<string, unknown>): Record<string, unknown> => {
+    const copy = { ...row }
+    delete copy.config
+    return copy
+  }
+  return sameConfig(withoutConfig(leftRow), withoutConfig(rightRow))
 }
 
 /** The block without its row-level `disabled` line, for migration-only comparisons. */

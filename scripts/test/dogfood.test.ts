@@ -19,6 +19,7 @@ import {
   copyRetainedArchives,
   dumpEntryBlock,
   legacyBundles,
+  patchExplicitConfig,
   patchExplicitDisabled,
   patchRowIds,
   RETIRED_OWNER_ROWS,
@@ -210,9 +211,9 @@ describe('checkOwnerRowsPreserved', () => {
 
   it('allows a setup-added disable when the owner did not set it', () => {
     const before =
-      "- id: dsh-setup-adapter\n  name: '@deepseek-ai/dsh-mcp-client'\n  config:\n    serverName: nuphus-mcp\n"
+      "- id: dsh-setup-adapter\n  name: '@deepseek-ai/dsh-mcp-client'\n  config:\n    serverName: other\n"
     const after =
-      "- id: dsh-setup-adapter\n  name: '@deepseek-ai/dsh-mcp-client'\n  disabled: true\n  config:\n    serverName: nuphus-mcp\n"
+      "- id: dsh-setup-adapter\n  name: '@deepseek-ai/dsh-mcp-client'\n  disabled: true\n  config:\n    serverName: other\n"
     expect(checkOwnerRowsPreserved(['dsh-setup-adapter'], before, after)).toEqual([])
     expect(
       checkOwnerRowsPreserved(['dsh-setup-adapter'], before, after, new Set(['dsh-setup-adapter'])),
@@ -221,9 +222,77 @@ describe('checkOwnerRowsPreserved', () => {
       checkOwnerRowsPreserved(
         ['dsh-setup-adapter'],
         before,
-        after.replace('serverName: nuphus-mcp', 'serverName: other'),
+        after.replace('serverName: other', 'serverName: different'),
       ),
     ).toContain('owner row "dsh-setup-adapter" changed after installation')
+  })
+})
+
+describe('checkOwnerRowsPreserved owner-only disabled rows', () => {
+  const lazyBefore = [
+    '- id: dsh-studio-mcp-lazy',
+    "  name: '@dsh-studio/plugin-mcp-lazy'",
+    '  disabled: true',
+    '  config:',
+    '    servers:',
+    '      - serverName: nuphus-mcp',
+  ].join('\n')
+  const lazyAfter = lazyBefore.replace('serverName: nuphus-mcp', 'serverName: serena')
+  const observabilityBefore = [
+    '- id: dsh-studio-observability',
+    "  name: '@dsh-studio/plugin-observability'",
+    '  disabled: false',
+    '  config:',
+    '    rows:',
+    '      - id: nuphus-mcp',
+  ].join('\n')
+  const observabilityAfter = observabilityBefore.replace('- id: nuphus-mcp', '- id: serena')
+  const cases = [
+    { row: 'dsh-studio-mcp-lazy', before: lazyBefore, after: lazyAfter },
+    {
+      row: 'dsh-studio-observability',
+      before: observabilityBefore,
+      after: observabilityAfter,
+    },
+  ]
+
+  it('preserves the owner flag while allowing changed inherited config', () => {
+    for (const { row, before, after } of cases) {
+      expect(
+        checkOwnerRowsPreserved([row], before, after, new Set([row]), new Set(), new Set()),
+      ).toEqual([])
+    }
+  })
+
+  it('reports a changed owner disabled flag', () => {
+    expect(
+      checkOwnerRowsPreserved(
+        ['dsh-studio-mcp-lazy'],
+        lazyBefore,
+        lazyAfter.replace('disabled: true', 'disabled: false'),
+        new Set(['dsh-studio-mcp-lazy']),
+        new Set(),
+        new Set(),
+      ),
+    ).toEqual(['owner row "dsh-studio-mcp-lazy" changed after installation'])
+    expect(
+      checkOwnerRowsPreserved(
+        ['dsh-studio-observability'],
+        observabilityBefore,
+        observabilityAfter.replace('disabled: false', 'disabled: true'),
+        new Set(['dsh-studio-observability']),
+        new Set(),
+        new Set(),
+      ),
+    ).toEqual(['owner row "dsh-studio-observability" changed after installation'])
+  })
+
+  it('compares an explicitly owner-set config strictly', () => {
+    for (const { row, before, after } of cases) {
+      expect(
+        checkOwnerRowsPreserved([row], before, after, new Set([row]), new Set(), new Set([row])),
+      ).toEqual([`owner row "${row}" changed after installation`])
+    }
   })
 })
 
@@ -232,6 +301,10 @@ describe('checkOwnerRowsPreserved retired owner rows', () => {
     "- id: dsh-setup-nuphus-mcp\n  name: '@deepseek-ai/dsh-mcp-client'\n  config:\n    serverName: nuphus-mcp\n"
   const serenaRow =
     "- id: dsh-setup-serena\n  name: '@deepseek-ai/dsh-mcp-client'\n  config:\n    serverName: serena\n"
+  const legacyGuidanceRow =
+    "- id: dsh-setup-nuphus-guidance\n  name: '@dsh-studio/plugin-nuphus-mcp'\n  config:\n    alwaysOn: true\n"
+  const currentGuidanceRow =
+    "- id: dsh-studio-nuphus-guidance\n  name: '@dsh-studio/plugin-nuphus-mcp'\n  disabled: false\n"
 
   it('allows a retired adapter row to disappear after installation', () => {
     expect(
@@ -261,6 +334,51 @@ describe('checkOwnerRowsPreserved retired owner rows', () => {
         RETIRED_OWNER_ROWS,
       ),
     ).toEqual(['owner row "dsh-setup-serena" changed after installation'])
+  })
+
+  it('accepts both retired guidance overrides when they disappear or stay absent', () => {
+    const ids = ['dsh-setup-nuphus-guidance', 'dsh-studio-nuphus-guidance']
+    expect(
+      checkOwnerRowsPreserved(
+        ids,
+        `${legacyGuidanceRow}${currentGuidanceRow}`,
+        '',
+        new Set(),
+        RETIRED_OWNER_ROWS,
+      ),
+    ).toEqual([])
+    expect(checkOwnerRowsPreserved(ids, '', '', new Set(), RETIRED_OWNER_ROWS)).toEqual([])
+  })
+
+  it('still reports a changed guidance row that survives', () => {
+    expect(
+      checkOwnerRowsPreserved(
+        ['dsh-studio-nuphus-guidance'],
+        currentGuidanceRow,
+        currentGuidanceRow.replace('@dsh-studio/plugin-nuphus-mcp', '@dsh-studio/plugin-other'),
+        new Set(),
+        RETIRED_OWNER_ROWS,
+      ),
+    ).toEqual(['owner row "dsh-studio-nuphus-guidance" changed after installation'])
+  })
+
+  it('accepts combined retired adapter, guidance, and delegation overrides', () => {
+    const ids = [
+      'dsh-setup-nuphus-mcp',
+      'dsh-setup-nuphus-guidance',
+      'dsh-studio-nuphus-guidance',
+      'dsh-setup-delegation-rules',
+    ]
+    const baseline = `${nuphusRow}${legacyGuidanceRow}${currentGuidanceRow}- id: dsh-setup-delegation-rules\n  config:\n    reviewers: {}\n`
+    expect(
+      checkOwnerRowsPreserved(
+        ids,
+        baseline,
+        '',
+        new Set(['dsh-setup-nuphus-guidance', 'dsh-studio-nuphus-guidance']),
+        RETIRED_OWNER_ROWS,
+      ),
+    ).toEqual([])
   })
 
   it('still fails when a non-retired owner-patched row disappears', () => {
@@ -350,6 +468,54 @@ describe('retiredOwnerRowsNotice', () => {
   it('reports nothing when no retired rows are present', () => {
     expect(retiredOwnerRowsNotice(['ui-theme'])).toEqual({ rows: [] })
   })
+
+  it('reports both retired guidance identities found in the owner patch', () => {
+    const notice = retiredOwnerRowsNotice([
+      'ui-theme',
+      'dsh-setup-nuphus-mcp',
+      'dsh-setup-nuphus-guidance',
+      'dsh-studio-nuphus-guidance',
+    ])
+    expect(notice).toEqual({
+      rows: ['dsh-setup-nuphus-mcp', 'dsh-setup-nuphus-guidance', 'dsh-studio-nuphus-guidance'],
+    })
+  })
+})
+
+describe.skipIf(process.platform !== 'win32')('dogfood caller retired log', () => {
+  it('logs both retired guidance ids actually found in an isolated profile', () => {
+    const home = mkdtempSync(join(tmpdir(), 'dogfood-retired-log-'))
+    try {
+      const profile = join(home, 'profiles', 'retired-copy')
+      mkdirSync(profile, { recursive: true })
+      writeFileSync(join(profile, 'package.json'), '{"name":"owner-copy-test"}\n')
+      writeFileSync(
+        join(profile, 'cordis.patch.yml'),
+        '- id: dsh-setup-nuphus-guidance\n  config: {}\n- id: dsh-studio-nuphus-guidance\n  disabled: false\n',
+      )
+      const stub = join(home, 'dsh-stub.cmd')
+      writeFileSync(stub, '@exit /b 1\r\n')
+      const result = spawnSync(process.execPath, [join(rootDir, 'scripts', 'dogfood.ts')], {
+        cwd: rootDir,
+        env: {
+          ...process.env,
+          DSH_HOME: home,
+          DSH_PROFILE: 'retired-copy',
+          DSH_CLI: stub,
+        },
+        encoding: 'utf8',
+        timeout: 120_000,
+      })
+      const output = `${result.stdout}\n${result.stderr}`
+      expect(output).toContain(
+        'dogfood: retired owner rows in the owner patch: dsh-setup-nuphus-guidance, dsh-studio-nuphus-guidance',
+      )
+      const snapshot = /owner profile snapshot (\.tmp\/dogfood-snapshot-[^\s]+)/u.exec(output)?.[1]
+      if (snapshot !== undefined) rmSync(join(rootDir, snapshot), { recursive: true, force: true })
+    } finally {
+      rmSync(home, { recursive: true, force: true })
+    }
+  }, 120_000)
 })
 
 describe('legacyBundles', () => {
@@ -479,7 +645,7 @@ describe('copyRetainedArchives', () => {
 describe('patchExplicitDisabled', () => {
   it('finds only rows whose entry sets disabled', () => {
     const patch =
-      '- id: dsh-setup-adapter\n  config:\n    serverName: nuphus-mcp\n- id: dsh-setup-other\n  disabled: false\n'
+      '- id: dsh-setup-adapter\n  config:\n    serverName: other\n- id: dsh-setup-other\n  disabled: false\n'
     expect([...patchExplicitDisabled(patch)]).toEqual(['dsh-setup-other'])
   })
 
@@ -490,6 +656,24 @@ describe('patchExplicitDisabled', () => {
     expect([...patchExplicitDisabled('- disabled: false\n  id: reordered\n')]).toEqual([
       'reordered',
     ])
+  })
+})
+
+describe('patchExplicitConfig', () => {
+  it('finds only rows whose entry explicitly sets config', () => {
+    const patch = [
+      '- id: dsh-studio-mcp-lazy',
+      '  disabled: true',
+      '- id: dsh-studio-observability',
+      '  disabled: false',
+      '  config:',
+      '    rows: []',
+      '- id: flow-config',
+      '  config: {}',
+    ].join('\n')
+    expect([...patchExplicitConfig(patch)]).toEqual(['dsh-studio-observability', 'flow-config'])
+    expect([...patchExplicitConfig('- id: nested\n  config:\n    child: {}\n')]).toEqual(['nested'])
+    expect([...patchExplicitConfig('- id: commented # keep\n  disabled: true\n')]).toEqual([])
   })
 })
 
