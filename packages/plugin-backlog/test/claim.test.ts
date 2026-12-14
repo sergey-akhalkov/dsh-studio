@@ -582,4 +582,69 @@ describe('implementation claim', () => {
       }),
     ).rejects.toThrow(/owner\/name/u)
   })
+
+  it('distinguishes a takeover from a late release of the earlier attempt', async () => {
+    const root = await tempRoot()
+    let refSha: string | undefined
+    const { api } = fakeApi((request) => {
+      if (request.method === 'POST') {
+        refSha = (request.body as { sha?: string }).sha
+        return created(refSha)
+      }
+      if (request.method === 'DELETE') {
+        const existed = refSha !== undefined
+        refSha = undefined
+        return { status: existed ? 204 : 404, data: {} }
+      }
+      return { status: 500, data: {} }
+    })
+    const create = (runId: string, now: number) =>
+      createClaim({
+        root,
+        repository: REPOSITORY,
+        change: 'one',
+        sha: SHA,
+        runId,
+        ttlMs: 1_000,
+        token: 'app-token',
+        api,
+        now,
+      })
+    const first = await create('run-1', 1_000)
+    if (!first.created) throw new Error('the first claim was not created')
+    const second = await create('run-2', 3_000)
+    if (!second.created) throw new Error('the takeover was not created')
+    expect(second.claim.runId).toBe('run-2')
+    expect(second.claim.attempt).not.toBe(first.claim.attempt)
+    // The expired run's attempt never releases the record the takeover owns.
+    await expect(
+      releaseClaim({
+        root,
+        repository: REPOSITORY,
+        change: 'one',
+        token: 'app-token',
+        api,
+        runId: 'run-1',
+        attempt: first.claim.attempt,
+        now: 3_100,
+      }),
+    ).resolves.toEqual({ released: false, reason: 'not-owner' })
+    expect(await readClaimRecord(root, 'one')).toMatchObject({
+      runId: 'run-2',
+      attempt: second.claim.attempt,
+    })
+    await expect(
+      releaseClaim({
+        root,
+        repository: REPOSITORY,
+        change: 'one',
+        token: 'app-token',
+        api,
+        runId: 'run-2',
+        attempt: second.claim.attempt,
+        now: 3_100,
+      }),
+    ).resolves.toEqual({ released: true })
+    expect(await readClaimRecord(root, 'one')).toBeUndefined()
+  })
 })
