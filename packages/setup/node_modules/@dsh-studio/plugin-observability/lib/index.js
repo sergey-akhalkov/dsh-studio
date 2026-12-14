@@ -8,6 +8,9 @@ import { attachSessionTitles, buildReport, metricValuesFor } from './report.js';
 import { configuredArgumentFields } from './rows.js';
 /** Observability: signal counts derived from the session event logs. */
 export const name = '@dsh-studio/plugin-observability';
+// The project-scoped evidence source for internal integration: a read-only
+// boundary over the same reader and episode calculations the report uses.
+export * from './evidence.js';
 /** Services the report route reads through. */
 export const inject = ['sessionQuery', 'tools', 'webServer', 'connection'];
 /** Read-only report route used by the view. */

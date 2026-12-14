@@ -102,6 +102,13 @@ export declare const ARGUMENT_EXCERPT_LIMIT = 1500;
  * checkpoint id in the arguments; this metric does not, so it stays metadata.
  */
 export declare const WORKER_START_TOOLS: ReadonlySet<string>;
+/**
+ * Normalize one path: separators unified, dot segments resolved, case folded,
+ * and a root (`/` or drive) kept. Relative input is resolved first.
+ */
+export declare function normalizedPath(value: string): string;
+/** Whether one normalized path equals another or lies beneath it by path component. */
+export declare function pathIsWithin(path: string, root: string): boolean;
 /** The argument fields the configured predicates read, per tool. */
 export type ArgumentFieldMap = ReadonlyMap<string, ReadonlySet<string>>;
 /**

@@ -591,3 +591,30 @@ export function buildEpisodes(
   )
   return { episodes, unlinked }
 }
+
+/**
+ * The episode inputs a record corpus forms, joined to the header metadata its
+ * sessions were listed with. A session listed without records still contributes
+ * its header, so a child join does not depend on one in-window event.
+ */
+export function episodesOf(
+  records: readonly TraceRecord[],
+  sessions: readonly SessionMeta[] | undefined,
+): SessionInput[] {
+  const bySession = new Map<string, TraceRecord[]>()
+  for (const record of records) {
+    const list = bySession.get(record.sessionId) ?? []
+    list.push(record)
+    bySession.set(record.sessionId, list)
+  }
+  const metaById = new Map((sessions ?? []).map((meta) => [meta.id, meta]))
+  const inputs: SessionInput[] = [...bySession.entries()].map(([id, list]) => ({
+    id,
+    records: list,
+    meta: metaById.get(id) ?? { id },
+  }))
+  for (const meta of sessions ?? []) {
+    if (!bySession.has(meta.id)) inputs.push({ id: meta.id, records: [], meta })
+  }
+  return inputs
+}

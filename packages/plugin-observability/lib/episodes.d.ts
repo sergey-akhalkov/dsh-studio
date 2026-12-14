@@ -155,3 +155,9 @@ export declare function deriveEpisodes(session: SessionInput, idleGapMs: number)
  * overlaps no root episode, is reported as unlinked rather than dropped.
  */
 export declare function buildEpisodes(sessions: readonly SessionInput[], idleGapMs?: number): EpisodeIndex;
+/**
+ * The episode inputs a record corpus forms, joined to the header metadata its
+ * sessions were listed with. A session listed without records still contributes
+ * its header, so a child join does not depend on one in-window event.
+ */
+export declare function episodesOf(records: readonly TraceRecord[], sessions: readonly SessionMeta[] | undefined): SessionInput[];

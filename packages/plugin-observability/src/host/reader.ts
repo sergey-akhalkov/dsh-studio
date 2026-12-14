@@ -129,6 +129,12 @@ export interface ReadSessionsOptions {
   readonly window?: { readonly from: number; readonly to: number }
   /** Open session; scopes `session` ranges and the workspace of wider ranges. */
   readonly sessionId?: SessionId | undefined
+  /**
+   * A grounded population for a wider range. When present the read never falls
+   * back to every workspace: only these sessions and their in-scope ancestors
+   * are read, so an unresolved scope cannot broaden collection.
+   */
+  readonly scope?: ReadonlySet<SessionId>
   readonly concurrency?: number
   readonly cache?: SessionCache
   /** Argument fields the configured predicates read; nothing else is kept. */
@@ -164,7 +170,7 @@ async function readOne(
 }
 
 /** Add every descendant of the seed sessions through the parent links. */
-function addDescendants(records: readonly SessionRecord[], ids: Set<SessionId>): void {
+export function addDescendants(records: readonly SessionRecord[], ids: Set<SessionId>): void {
   for (let changed = true; changed; ) {
     changed = false
     for (const record of records) {
@@ -305,7 +311,17 @@ export async function readSessions(options: ReadSessionsOptions): Promise<Sessio
     // The open session is not in the corpus: do not guess a wider scope.
     return { records: [], sessions: [] }
   }
-  const workspace = current === undefined ? records : scopeRecords(records, byId, current)
+  const scope = options.scope
+  const workspace =
+    scope === undefined
+      ? current === undefined
+        ? records
+        : scopeRecords(records, byId, current)
+      : records.filter((record) => scope.has(record.header.id))
+  // Ancestors are only read for episode reconstruction; a grounded scope keeps
+  // them inside the same population.
+  const ancestorPool =
+    scope === undefined ? byId : new Map([...byId].filter(([id]) => scope.has(id)))
 
   const listed = await mapLimit(workspace, limit, async (record) => {
     const events = await query.listEvents(record.header.id)
@@ -315,7 +331,7 @@ export async function readSessions(options: ReadSessionsOptions): Promise<Sessio
   // A child can overlap the window while its parent does not; read the parent
   // chain too, or the human message that started the episode is unavailable.
   const selectedIds = new Set(selected.map((entry) => entry.record.header.id))
-  addAncestors(byId, selectedIds)
+  addAncestors(ancestorPool, selectedIds)
   for (const entry of selected) selectedIds.delete(entry.record.header.id)
   const listedById = new Map(listed.map((entry) => [entry.record.header.id, entry]))
   const fromWorkspace = [...selectedIds].flatMap((id) => {
@@ -325,7 +341,7 @@ export async function readSessions(options: ReadSessionsOptions): Promise<Sessio
   const outside = [...selectedIds]
     .filter((id) => !listedById.has(id))
     .flatMap((id) => {
-      const record = byId.get(id)
+      const record = ancestorPool.get(id)
       return record === undefined ? [] : [record]
     })
   const outsideListed = await mapLimit(outside, limit, async (record) => {

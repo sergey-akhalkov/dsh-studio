@@ -7,13 +7,13 @@ import type {
   EpisodeGoals,
   EpisodeInterval,
   EpisodeOutcome,
-  SessionInput,
 } from './episodes.js'
 import {
   addUsage,
   buildEpisodes,
   clipIntervals,
   type Episode,
+  episodesOf,
   intervalLength,
   laneIntervals,
   NO_USAGE,
@@ -509,29 +509,6 @@ function callOutcomes(
   return [...calls.entries()]
     .map(([tool, count]) => ({ tool, calls: count, failed: failed.get(tool) ?? 0 }))
     .sort((left, right) => right.calls - left.calls || left.tool.localeCompare(right.tool))
-}
-
-/** The episode inputs a record corpus forms, with its listed header metadata. */
-function episodesOf(
-  records: readonly TraceRecord[],
-  sessions: readonly SessionMeta[] | undefined,
-): SessionInput[] {
-  const bySession = new Map<string, TraceRecord[]>()
-  for (const record of records) {
-    const list = bySession.get(record.sessionId) ?? []
-    list.push(record)
-    bySession.set(record.sessionId, list)
-  }
-  const metaById = new Map((sessions ?? []).map((meta) => [meta.id, meta]))
-  const inputs: SessionInput[] = [...bySession.entries()].map(([id, list]) => ({
-    id,
-    records: list,
-    meta: metaById.get(id) ?? { id },
-  }))
-  for (const meta of sessions ?? []) {
-    if (!bySession.has(meta.id)) inputs.push({ id: meta.id, records: [], meta })
-  }
-  return inputs
 }
 
 /** Usage from the episode's start through the cutoff, including pre-window work. */
