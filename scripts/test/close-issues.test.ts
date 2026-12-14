@@ -3,16 +3,13 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
+import { applyPlan, type Command, type CommandResult, main } from '../close-issues.ts'
 import {
-  applyPlan,
   archivedChanges,
-  type Command,
-  type CommandResult,
   describePlan,
-  main,
   parseFixes,
   planFromChanges,
-} from '../close-issues.ts'
+} from '../lib/release-window.ts'
 
 const cleanups: Array<() => Promise<void>> = []
 

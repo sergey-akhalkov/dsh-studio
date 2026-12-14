@@ -1,0 +1,770 @@
+import { join } from 'node:path'
+import { type CommandRunner, defaultCommandRunner } from './command.js'
+import { appTokenEnv } from './github.js'
+import { IMPLEMENTATION_PREFIX, RELEASE_PREFIX, TARGET_BRANCH } from './implementation.js'
+
+/**
+ * The daily release window and version decision.
+ *
+ * The planner fixes one immutable window: the previous published stable GitHub
+ * Release tag and the pinned `origin/main` commit. It reads the commits, merged
+ * pull requests, archived changes, changed files, and completed issues inside
+ * that window, then selects patch, minor, or a blocker. It never writes: the
+ * preparation and publication guards live in their own modules.
+ */
+
+/** A version the repository releases; the shared root manifest is authoritative. */
+const VERSION_TEXT = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/u
+const STABLE_TAG = /^v(\d+\.\d+\.\d+)$/u
+const SHA = /^[0-9a-f]{40}$/u
+const CHANGE_NAME = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/u
+const ARCHIVED_PROPOSAL = /^openspec\/changes\/archive\/([^/]+)\/proposal\.md$/u
+
+/** Labels that exclude a completed issue from the eligible set. Keep in step with `scripts/lib/release-window.ts`. */
+const DECISION_LABELS = ['wontfix', 'invalid'] as const
+
+/** A window longer than this narrows its file summary instead of flooding its consumer. */
+const MAX_CHANGED_FILES = 500
+
+export type ReleaseBump = 'patch' | 'minor'
+export type ReleaseClassification = 'empty' | 'breaking' | 'feature' | 'maintenance'
+export type ReleaseDecision = 'no_changes' | 'planned' | 'blocked'
+export type ContributionPath = 'direct' | 'pull-request' | 'automation'
+
+/** The verified lower boundary of the release window. */
+export interface ReleaseBaseline {
+  readonly tag: string
+  readonly commit: string
+  readonly version: string
+}
+
+export interface ReleaseCommit {
+  readonly sha: string
+  readonly subject: string
+  readonly path: ContributionPath
+}
+
+export interface ReleasePullRequest {
+  readonly number: number
+  readonly title: string
+  /** The change an automation implementation pull request carries. */
+  readonly change?: string
+  readonly automation: boolean
+}
+
+/** One archived change the window adds, with the issues its proposal fixes. */
+export interface ReleaseChange {
+  readonly name: string
+  readonly directory: string
+  readonly issues: readonly number[]
+}
+
+export interface ReleaseWindowPlan {
+  readonly decision: ReleaseDecision
+  readonly reason: string
+  readonly classification: ReleaseClassification
+  readonly head: string
+  readonly baseline?: ReleaseBaseline
+  readonly commits: readonly ReleaseCommit[]
+  readonly pullRequests: readonly ReleasePullRequest[]
+  readonly changes: readonly ReleaseChange[]
+  readonly changedFiles: readonly string[]
+  readonly filesTruncated: boolean
+  readonly issues: readonly number[]
+  readonly excludedIssues: readonly number[]
+  readonly blockers: readonly string[]
+  /** A competing open release pull request defers publication, never the plan. */
+  readonly deferred: boolean
+  readonly competingReleasePullRequest?: number
+  readonly bump?: ReleaseBump
+  readonly version?: string
+}
+
+export interface ReleasePlannerInput {
+  readonly root: string
+  readonly git: CommandRunner
+  /** The GitHub CLI seam for published releases, pull requests, and issue labels. */
+  readonly gh?: CommandRunner
+  readonly token?: string
+  /** The repository script seam; the real command runner by default. */
+  readonly runner?: CommandRunner
+  /** Compatibility concerns the Host recorded for this window; each one blocks the release. */
+  readonly concerns?: readonly string[]
+  readonly signal?: AbortSignal
+}
+
+function fail(message: string): never {
+  throw new Error(`backlog release: ${message}`)
+}
+
+function firstLine(text: string): string {
+  return text.trim().split('\n')[0]?.trim() ?? ''
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function parseJson(text: string, what: string): unknown {
+  try {
+    return JSON.parse(text)
+  } catch {
+    return fail(`${what} returned unreadable JSON`)
+  }
+}
+
+/** The next version for a bump; a prerelease releases its own core version on a patch batch. */
+export function nextVersion(current: string, bump: ReleaseBump): string {
+  const match = VERSION_TEXT.exec(current.trim())
+  if (match === null) fail(`the root version "${current}" is not a semver version`)
+  const major = Number(match[1])
+  const minor = Number(match[2])
+  const patch = Number(match[3])
+  if (bump === 'minor') return `${String(major)}.${String(minor + 1)}.0`
+  // A prerelease resolves to its own core version on a patch batch.
+  return match[4] === undefined
+    ? `${String(major)}.${String(minor)}.${String(patch + 1)}`
+    : `${String(major)}.${String(minor)}.${String(patch)}`
+}
+
+/** The body of one heading's section, up to the next heading of the same or a higher level. */
+function headingSection(text: string, heading: string): string {
+  const lines = text.split(/\r?\n/u)
+  const start = lines.findIndex((line) => line.trim() === heading)
+  if (start === -1) return ''
+  const level = /^#+/u.exec(heading)?.[0].length ?? 3
+  const body: string[] = []
+  for (const line of lines.slice(start + 1)) {
+    const next = /^(#{1,6})\s+/u.exec(line)?.[1]?.length ?? 0
+    if (next !== 0 && next <= level) break
+    body.push(line)
+  }
+  return body.join('\n')
+}
+
+/** Whether a section carries any content at all; a blank or comment-only template does not. */
+function hasContent(text: string): boolean {
+  return text.split(/\r?\n/u).some((line) => line.trim() !== '' && !line.trim().startsWith('<!--'))
+}
+
+export interface ChangeClassification {
+  readonly addsCapability: boolean
+  /** The removed capability or requirement, when the change removes one. */
+  readonly removal?: string
+}
+
+/**
+ * Classify one completed change from its proposal and delta specs. An empty
+ * template section is not evidence; a removed capability or requirement is a
+ * major decision the owner makes.
+ */
+export function classifyChangeText(text: string): ChangeClassification {
+  const newCapabilities = headingSection(text, '### New Capabilities')
+  const removed = headingSection(text, '### Removed Capabilities')
+  const added = headingSection(text, '## ADDED Requirements')
+  const addsCapability = /^\s*-\s+\S/mu.test(newCapabilities) || hasContent(added)
+  const removal =
+    removed.trim() !== ''
+      ? 'a removed capability'
+      : /^#{2,}\s+REMOVED Requirements\s*$/mu.test(text)
+        ? 'a removed requirement'
+        : undefined
+  return {
+    addsCapability,
+    ...(removal === undefined ? {} : { removal }),
+  }
+}
+
+/**
+ * An explicit classification a commit message declares outside OpenSpec:
+ * conventional `feat:` describes a feature, and any `!` or `BREAKING CHANGE:`
+ * marker describes a breaking change.
+ */
+export function declaredClassification(
+  subject: string,
+  body: string,
+): 'breaking' | 'feature' | undefined {
+  const title = subject.trim()
+  const breaking =
+    /^[a-z]+(?:\([^)]*\))?!:?/iu.test(title) ||
+    /^(?:BREAKING[ -]CHANGE):/imu.test(`${title}\n${body}`)
+  if (breaking) return 'breaking'
+  return /^(?:feat|feature)(?:\([^)]*\))?:/iu.test(title) ? 'feature' : undefined
+}
+
+interface WindowState {
+  readonly head: string
+  baseline?: ReleaseBaseline
+  commits: ReleaseCommit[]
+  pullRequests: ReleasePullRequest[]
+  changes: ReleaseChange[]
+  changedFiles: string[]
+  filesTruncated: boolean
+  issues: number[]
+  excludedIssues: number[]
+  competingReleasePullRequest?: number
+}
+
+interface WindowOutcome {
+  readonly decision: ReleaseDecision
+  readonly reason: string
+  readonly classification: ReleaseClassification
+  readonly blockers?: readonly string[]
+  readonly bump?: ReleaseBump
+  readonly version?: string
+  readonly deferred?: boolean
+}
+
+function finishPlan(state: WindowState, outcome: WindowOutcome): ReleaseWindowPlan {
+  return {
+    decision: outcome.decision,
+    reason: outcome.reason,
+    classification: outcome.classification,
+    head: state.head,
+    ...(state.baseline === undefined ? {} : { baseline: state.baseline }),
+    commits: state.commits,
+    pullRequests: state.pullRequests,
+    changes: state.changes,
+    changedFiles: state.changedFiles,
+    filesTruncated: state.filesTruncated,
+    issues: state.issues,
+    excludedIssues: state.excludedIssues,
+    blockers: outcome.blockers ?? [],
+    deferred: outcome.deferred ?? false,
+    ...(state.competingReleasePullRequest === undefined
+      ? {}
+      : { competingReleasePullRequest: state.competingReleasePullRequest }),
+    ...(outcome.bump === undefined ? {} : { bump: outcome.bump }),
+    ...(outcome.version === undefined ? {} : { version: outcome.version }),
+  }
+}
+
+/** One commit log record: `%H%x1f%s%x1e` or `%H%x1f%b%x1e`. */
+function logRecords(text: string): Array<{ sha: string; text: string }> {
+  const records: Array<{ sha: string; text: string }> = []
+  for (const record of text.split('\u001e')) {
+    const trimmed = record.replace(/^\n+/u, '')
+    if (trimmed.trim() === '') continue
+    const separator = trimmed.indexOf('\u001f')
+    if (separator === -1) continue
+    records.push({ sha: trimmed.slice(0, separator), text: trimmed.slice(separator + 1) })
+  }
+  return records
+}
+
+function manifestVersion(text: string, what: string): string {
+  const parsed = parseJson(text, what)
+  if (!isRecord(parsed) || typeof parsed.version !== 'string' || parsed.version.trim() === '') {
+    fail(`${what} carries no package version`)
+  }
+  return parsed.version.trim()
+}
+
+interface PullRequestEntry {
+  readonly number: number
+  readonly headRefName: string
+  readonly title: string
+  readonly body: string
+  readonly mergeCommit?: string
+}
+
+function parsePullRequests(value: unknown, what: string): PullRequestEntry[] {
+  if (!Array.isArray(value)) fail(`${what} did not return a list`)
+  const entries: PullRequestEntry[] = []
+  for (const entry of value) {
+    if (!isRecord(entry)) continue
+    if (
+      typeof entry.number !== 'number' ||
+      typeof entry.headRefName !== 'string' ||
+      typeof entry.title !== 'string'
+    ) {
+      continue
+    }
+    const mergeCommit = isRecord(entry.mergeCommit) ? entry.mergeCommit.oid : undefined
+    entries.push({
+      number: entry.number,
+      headRefName: entry.headRefName,
+      title: entry.title,
+      body: typeof entry.body === 'string' ? entry.body : '',
+      ...(typeof mergeCommit === 'string' && SHA.test(mergeCommit) ? { mergeCommit } : {}),
+    })
+  }
+  return entries
+}
+
+/** The issues one pull request body names with a standalone `Refs` line. */
+function attributedIssues(body: string): number[] {
+  const found = new Set<number>()
+  for (const match of body.matchAll(/^Refs #(\d+)$/gmu)) {
+    const issue = match[1]
+    if (issue !== undefined) found.add(Number(issue))
+  }
+  return [...found]
+}
+
+/** The labels one issue carries, when the caller read them. */
+function decisionLabelOf(labels: readonly string[]): (typeof DECISION_LABELS)[number] | undefined {
+  return DECISION_LABELS.find((label) => labels.includes(label))
+}
+
+interface CanonicalWindow {
+  readonly changes: ReadonlyMap<string, readonly number[]>
+  readonly issues: readonly number[]
+}
+
+/**
+ * Read the canonical archived-proposal window through the repository script:
+ * the installed plugin never imports repository source outside its package.
+ */
+async function canonicalWindow(
+  input: ReleasePlannerInput,
+  baselineTag: string,
+  head: string,
+): Promise<{ ok: true; value: CanonicalWindow } | { ok: false; reason: string }> {
+  const runner = input.runner ?? defaultCommandRunner
+  const script = join(input.root, 'scripts', 'release-window.ts')
+  const result = await runner.run(
+    process.execPath,
+    [script, '--json', '--from', baselineTag, '--to', head],
+    {
+      cwd: input.root,
+      ...(input.signal === undefined ? {} : { signal: input.signal }),
+    },
+  )
+  if (result.exitCode !== 0) {
+    return {
+      ok: false,
+      reason: `the canonical release window could not be read: ${firstLine(result.stderr)}`,
+    }
+  }
+  const parsed = parseJson(result.stdout, 'the release-window script')
+  if (!isRecord(parsed) || !Array.isArray(parsed.changes) || !Array.isArray(parsed.issues)) {
+    return { ok: false, reason: 'the release-window script returned no window' }
+  }
+  const changes = new Map<string, readonly number[]>()
+  for (const entry of parsed.changes) {
+    if (!isRecord(entry) || typeof entry.name !== 'string' || !Array.isArray(entry.fixes)) continue
+    const fixes = entry.fixes.filter((issue): issue is number => typeof issue === 'number')
+    changes.set(entry.name, fixes)
+  }
+  const issues = new Set<number>()
+  for (const entry of parsed.issues) {
+    if (isRecord(entry) && typeof entry.issue === 'number') issues.add(entry.issue)
+  }
+  return { ok: true, value: { changes, issues: [...issues].sort((left, right) => left - right) } }
+}
+
+async function readRevisionFile(
+  git: CommandRunner,
+  revision: string,
+  what: string,
+  options: { readonly cwd: string; readonly signal?: AbortSignal },
+): Promise<string> {
+  const shown = await git.run('git', ['show', `${revision}:${what}`], options)
+  if (shown.exitCode !== 0)
+    fail(`${what} at ${revision} could not be read: ${firstLine(shown.stderr)}`)
+  return shown.stdout
+}
+
+/**
+ * The release plan for the pinned `origin/main` head.
+ *
+ * A command that cannot read its input fails loudly; a history that cannot
+ * establish a consistent baseline, a breaking change, and a missing attribution
+ * return a blocked plan, which preparation refuses.
+ */
+export async function planReleaseWindow(input: ReleasePlannerInput): Promise<ReleaseWindowPlan> {
+  const options = {
+    cwd: input.root,
+    ...(input.signal === undefined ? {} : { signal: input.signal }),
+  }
+  const tokenOptions =
+    input.token === undefined ? options : { ...options, env: appTokenEnv(input.token) }
+  const fetched = await input.git.run(
+    'git',
+    ['fetch', '--quiet', '--tags', 'origin', TARGET_BRANCH],
+    options,
+  )
+  if (fetched.exitCode !== 0) {
+    fail(`the remote ${TARGET_BRANCH} branch could not be fetched: ${firstLine(fetched.stderr)}`)
+  }
+  const headResult = await input.git.run('git', ['rev-parse', `origin/${TARGET_BRANCH}`], options)
+  if (headResult.exitCode !== 0) {
+    fail(`origin/${TARGET_BRANCH} could not be read: ${firstLine(headResult.stderr)}`)
+  }
+  const head = headResult.stdout.trim()
+  if (!SHA.test(head)) fail(`origin/${TARGET_BRANCH} did not resolve to a commit`)
+  const state: WindowState = {
+    head,
+    commits: [],
+    pullRequests: [],
+    changes: [],
+    changedFiles: [],
+    filesTruncated: false,
+    issues: [],
+    excludedIssues: [],
+  }
+
+  /** Every published stable release tag the checkout carries whose target is on `head` history. */
+  const applicableTags: Array<{ tag: string; version: string }> = []
+  if (input.gh === undefined) {
+    const listed = await input.git.run(
+      'git',
+      ['tag', '--merged', head, '--sort=-v:refname', '--list', 'v*'],
+      options,
+    )
+    if (listed.exitCode !== 0) {
+      fail(`the release tags could not be read: ${firstLine(listed.stderr)}`)
+    }
+    for (const line of listed.stdout.split(/\r?\n/u)) {
+      const version = STABLE_TAG.exec(line.trim())?.[1]
+      if (version !== undefined) applicableTags.push({ tag: `v${version}`, version })
+    }
+  } else {
+    // shortcut: 100 published releases; a repository with more history needs
+    // pagination before the applicable baseline can fall outside this page.
+    const releases = await input.gh.run(
+      'gh',
+      ['release', 'list', '--limit', '100', '--json', 'tagName,isDraft,isPrerelease,publishedAt'],
+      tokenOptions,
+    )
+    if (releases.exitCode !== 0) {
+      fail(`the published releases could not be read: ${firstLine(releases.stderr)}`)
+    }
+    const parsed = parseJson(releases.stdout, 'gh release list')
+    if (!Array.isArray(parsed)) fail('gh release list did not return a list')
+    const published: Array<{ tag: string; version: string; publishedAt: string }> = []
+    for (const entry of parsed) {
+      if (!isRecord(entry) || typeof entry.tagName !== 'string') continue
+      if (entry.isDraft === true || entry.isPrerelease === true) continue
+      const version = STABLE_TAG.exec(entry.tagName)?.[1]
+      if (version === undefined) continue
+      published.push({
+        tag: entry.tagName,
+        version,
+        publishedAt: typeof entry.publishedAt === 'string' ? entry.publishedAt : '',
+      })
+    }
+    published.sort((left, right) => right.publishedAt.localeCompare(left.publishedAt))
+    for (const release of published)
+      applicableTags.push({ tag: release.tag, version: release.version })
+  }
+
+  let baseline: ReleaseBaseline | undefined
+  for (const candidate of applicableTags) {
+    const resolved = await input.git.run(
+      'git',
+      ['rev-parse', `refs/tags/${candidate.tag}^{commit}`],
+      options,
+    )
+    const commit = resolved.stdout.trim()
+    if (resolved.exitCode !== 0 || !SHA.test(commit)) continue
+    const ancestor = await input.git.run(
+      'git',
+      ['merge-base', '--is-ancestor', commit, head],
+      options,
+    )
+    if (ancestor.exitCode !== 0) continue
+    baseline = { tag: candidate.tag, commit, version: candidate.version }
+    break
+  }
+  if (baseline === undefined) {
+    return finishPlan(state, {
+      decision: 'blocked',
+      classification: 'maintenance',
+      reason: `no published stable release is on the history of origin/${TARGET_BRANCH}; reconcile the release baseline before preparing a release`,
+    })
+  }
+  state.baseline = baseline
+
+  const tagVersion = manifestVersion(
+    await readRevisionFile(input.git, baseline.tag, 'package.json', options),
+    `${baseline.tag} package.json`,
+  )
+  if (tagVersion !== baseline.version) {
+    return finishPlan(state, {
+      decision: 'blocked',
+      classification: 'maintenance',
+      reason: `the release tag ${baseline.tag} points at package version ${tagVersion}; reconcile the published release before preparing another`,
+    })
+  }
+  const headVersion = manifestVersion(
+    await readRevisionFile(input.git, head, 'package.json', options),
+    `origin/${TARGET_BRANCH} package.json`,
+  )
+  const setupVersion = manifestVersion(
+    await readRevisionFile(input.git, head, 'packages/setup/package.json', options),
+    `origin/${TARGET_BRANCH} packages/setup/package.json`,
+  )
+  if (headVersion !== setupVersion) {
+    return finishPlan(state, {
+      decision: 'blocked',
+      classification: 'maintenance',
+      reason: `the root version ${headVersion} and the setup version ${setupVersion} disagree on origin/${TARGET_BRANCH}; reconcile the shared version first`,
+    })
+  }
+  if (head === baseline.commit) {
+    return finishPlan(state, {
+      decision: 'no_changes',
+      classification: 'empty',
+      reason: `origin/${TARGET_BRANCH} equals the published release ${baseline.tag}; no unpublished change is eligible`,
+    })
+  }
+  if (headVersion !== baseline.version) {
+    return finishPlan(state, {
+      decision: 'blocked',
+      classification: 'maintenance',
+      reason: `origin/${TARGET_BRANCH} already carries version ${headVersion} while the last published release is ${baseline.tag}; reconcile the unfinished release before preparing a new one`,
+    })
+  }
+
+  const range = `${baseline.tag}..${head}`
+  const log = await input.git.run('git', ['log', '--format=%H%x1f%s%x1e', range], options)
+  if (log.exitCode !== 0) fail(`the release commits could not be read: ${firstLine(log.stderr)}`)
+  const bodies = await input.git.run('git', ['log', '--format=%H%x1f%b%x1e', range], options)
+  const bodyByCommit = new Map<string, string>()
+  if (bodies.exitCode === 0) {
+    for (const record of logRecords(bodies.stdout)) bodyByCommit.set(record.sha, record.text)
+  }
+  const changes = await input.git.run(
+    'git',
+    [
+      'log',
+      '--diff-filter=A',
+      '--name-only',
+      '--format=',
+      range,
+      '--',
+      'openspec/changes/archive/',
+    ],
+    options,
+  )
+  if (changes.exitCode !== 0) {
+    fail(`the archived changes of the window could not be read: ${firstLine(changes.stderr)}`)
+  }
+  const archived = new Set<string>()
+  for (const line of changes.stdout.split(/\r?\n/u)) {
+    const directory = ARCHIVED_PROPOSAL.exec(line.trim())?.[1]
+    if (directory !== undefined) archived.add(`openspec/changes/archive/${directory}`)
+  }
+  const files = await input.git.run('git', ['diff', '--name-only', range], options)
+  if (files.exitCode !== 0) fail(`the changed files could not be read: ${firstLine(files.stderr)}`)
+  const changedFiles = files.stdout
+    .split(/\r?\n/u)
+    .map((line) => line.trim())
+    .filter((line) => line !== '')
+    .sort()
+  state.filesTruncated = changedFiles.length > MAX_CHANGED_FILES
+  state.changedFiles = changedFiles.slice(0, MAX_CHANGED_FILES)
+
+  const window = await canonicalWindow(input, baseline.tag, head)
+  if (!window.ok) {
+    return finishPlan(state, {
+      decision: 'blocked',
+      classification: 'maintenance',
+      reason: window.reason,
+    })
+  }
+  state.issues = [...window.value.issues]
+
+  const classifications = new Map<string, ChangeClassification>()
+  for (const directory of [...archived].sort()) {
+    const proposal = await readRevisionFile(input.git, head, `${directory}/proposal.md`, options)
+    const listed = await input.git.run(
+      'git',
+      ['ls-tree', '-r', '--name-only', head, '--', `${directory}/specs`],
+      options,
+    )
+    if (listed.exitCode !== 0) {
+      fail(`the delta specs of ${directory} could not be listed: ${firstLine(listed.stderr)}`)
+    }
+    const texts = [proposal]
+    for (const path of listed.stdout.split(/\r?\n/u).map((line) => line.trim())) {
+      if (!path.endsWith('/spec.md')) continue
+      const shown = await input.git.run('git', ['show', `${head}:${path}`], options)
+      if (shown.exitCode !== 0) {
+        // A listed delta that cannot be read must not classify as absent.
+        return finishPlan(state, {
+          decision: 'blocked',
+          classification: 'maintenance',
+          reason: `the delta spec ${path} of ${directory} could not be read from ${head}; the release class cannot be decided`,
+        })
+      }
+      texts.push(shown.stdout)
+    }
+    const name = directory.slice(directory.lastIndexOf('/') + 1).replace(/^\d{4}-\d{2}-\d{2}-/u, '')
+    classifications.set(name, classifyChangeText(texts.join('\n')))
+    state.changes.push({
+      name,
+      directory,
+      issues: window.value.changes.get(name) ?? [],
+    })
+  }
+
+  let mergedPullRequests: PullRequestEntry[] = []
+  if (input.gh !== undefined) {
+    // shortcut: 100 merged pull requests; a window with more merges classifies
+    // its older commits as direct commits, so paginate before a window can exceed that.
+    const merged = await input.gh.run(
+      'gh',
+      [
+        'pr',
+        'list',
+        '--state',
+        'merged',
+        '--limit',
+        '100',
+        '--json',
+        'number,headRefName,mergeCommit,title,body',
+      ],
+      tokenOptions,
+    )
+    if (merged.exitCode !== 0) {
+      fail(`the merged pull requests could not be read: ${firstLine(merged.stderr)}`)
+    }
+    mergedPullRequests = parsePullRequests(parseJson(merged.stdout, 'gh pr list'), 'gh pr list')
+    const open = await input.gh.run(
+      'gh',
+      ['pr', 'list', '--state', 'open', '--limit', '100', '--json', 'number,headRefName'],
+      tokenOptions,
+    )
+    if (open.exitCode !== 0) {
+      fail(`the open pull requests could not be read: ${firstLine(open.stderr)}`)
+    }
+    const openList = parseJson(open.stdout, 'gh pr list')
+    if (Array.isArray(openList)) {
+      for (const entry of openList) {
+        if (!isRecord(entry) || typeof entry.headRefName !== 'string') continue
+        if (!entry.headRefName.startsWith(RELEASE_PREFIX)) continue
+        if (typeof entry.number === 'number') state.competingReleasePullRequest = entry.number
+        break
+      }
+    }
+  }
+
+  const commitLog = logRecords(log.stdout)
+  const windowShas = new Set(commitLog.map((record) => record.sha))
+  const inWindow = mergedPullRequests.filter(
+    (entry) => entry.mergeCommit !== undefined && windowShas.has(entry.mergeCommit),
+  )
+  const mergedByCommit = new Map<string, PullRequestEntry>()
+  for (const entry of inWindow) {
+    if (entry.mergeCommit !== undefined) mergedByCommit.set(entry.mergeCommit, entry)
+  }
+  for (const record of commitLog) {
+    const entry = mergedByCommit.get(record.sha)
+    const path: ContributionPath =
+      entry === undefined
+        ? 'direct'
+        : entry.headRefName.startsWith(IMPLEMENTATION_PREFIX)
+          ? 'automation'
+          : 'pull-request'
+    state.commits.push({ sha: record.sha, subject: record.text.trim(), path })
+  }
+  state.pullRequests = inWindow
+    .map((entry) => {
+      const changeName = entry.headRefName.startsWith(IMPLEMENTATION_PREFIX)
+        ? entry.headRefName.slice(IMPLEMENTATION_PREFIX.length)
+        : ''
+      return {
+        number: entry.number,
+        title: entry.title,
+        automation: changeName !== '',
+        ...(CHANGE_NAME.test(changeName) ? { change: changeName } : {}),
+      }
+    })
+    .sort((left, right) => left.number - right.number)
+
+  // Eligibility: a completed issue the tracker closed as wontfix or invalid is
+  // not released content. The caller reads the labels; the Host owns the rule.
+  if (input.gh !== undefined && state.issues.length > 0) {
+    // shortcut: 200 issues; a completed set beyond one page leaves the extra
+    // labels unread, so paginate when a release can complete more issues.
+    const listedIssues = await input.gh.run(
+      'gh',
+      ['issue', 'list', '--state', 'all', '--limit', '200', '--json', 'number,labels'],
+      tokenOptions,
+    )
+    if (listedIssues.exitCode !== 0) {
+      fail(`the issue labels could not be read: ${firstLine(listedIssues.stderr)}`)
+    }
+    const parsed = parseJson(listedIssues.stdout, 'gh issue list')
+    const labels = new Map<number, string[]>()
+    if (Array.isArray(parsed)) {
+      for (const entry of parsed) {
+        if (!isRecord(entry) || typeof entry.number !== 'number') continue
+        const names = Array.isArray(entry.labels)
+          ? entry.labels
+              .map((label) => (isRecord(label) && typeof label.name === 'string' ? label.name : ''))
+              .filter((name) => name !== '')
+          : []
+        labels.set(entry.number, names)
+      }
+    }
+    const canonical = state.issues
+    state.issues = canonical.filter(
+      (issue) => decisionLabelOf(labels.get(issue) ?? []) === undefined,
+    )
+    state.excludedIssues = canonical.filter((issue) => !state.issues.includes(issue))
+  }
+
+  const canonicalIssues = new Set(window.value.issues)
+  const blockers: string[] = []
+  let feature = false
+  let breaking = false
+  for (const [name, classified] of classifications) {
+    if (classified.removal !== undefined) {
+      breaking = true
+      blockers.push(`the archived change ${name} removes ${classified.removal}`)
+    }
+    if (classified.addsCapability) feature = true
+  }
+  for (const entry of inWindow) {
+    if (!entry.headRefName.startsWith(IMPLEMENTATION_PREFIX)) continue
+    const missing = attributedIssues(entry.body).filter((issue) => !canonicalIssues.has(issue))
+    if (missing.length === 0) continue
+    blockers.push(
+      `the implementation pull request #${String(entry.number)} (${entry.headRefName.slice(IMPLEMENTATION_PREFIX.length)}) names ${missing
+        .map((issue) => `#${String(issue)}`)
+        .join(', ')} but the archived proposals carry no completion directive for it`,
+    )
+  }
+  for (const record of commitLog) {
+    const declared = declaredClassification(record.text.trim(), bodyByCommit.get(record.sha) ?? '')
+    if (declared === 'breaking') {
+      breaking = true
+      blockers.push(`the commit ${record.sha.slice(0, 12)} declares a breaking change`)
+    }
+    if (declared === 'feature') feature = true
+  }
+  for (const concern of input.concerns ?? []) {
+    if (concern.trim() === '') continue
+    breaking = true
+    blockers.push(`an unresolved compatibility concern: ${concern.trim()}`)
+  }
+
+  if (blockers.length > 0) {
+    return finishPlan(state, {
+      decision: 'blocked',
+      classification: breaking ? 'breaking' : feature ? 'feature' : 'maintenance',
+      reason: `${blockers.join('; ')}. Resolve each one before a release; a major version needs owner review`,
+      blockers,
+    })
+  }
+
+  const bump: ReleaseBump = feature ? 'minor' : 'patch'
+  const version = nextVersion(headVersion, bump)
+  const competing = state.competingReleasePullRequest
+  return finishPlan(state, {
+    decision: 'planned',
+    classification: feature ? 'feature' : 'maintenance',
+    reason:
+      `the window ${baseline.tag}..${head.slice(0, 12)} carries ${String(state.commits.length)} commit(s), ${String(state.changes.length)} archived change(s), and ${String(state.issues.length)} eligible completed issue(s); prepare the ${bump} release ${version}` +
+      (competing === undefined
+        ? ''
+        : `; the open release pull request #${String(competing)} defers publication`),
+    bump,
+    version,
+    ...(competing === undefined ? {} : { deferred: true }),
+  })
+}

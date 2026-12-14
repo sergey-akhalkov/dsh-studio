@@ -1,0 +1,710 @@
+import { join } from 'node:path'
+import { describe, expect, it } from 'vitest'
+import type { CommandResult, CommandRunner } from '../src/host/command.ts'
+import {
+  classifyChangeText,
+  declaredClassification,
+  nextVersion,
+  planReleaseWindow,
+} from '../src/host/release.ts'
+
+const TAG_COMMIT = 'a1'.repeat(20)
+const HEAD = 'b2'.repeat(20)
+const DIRECT = 'c3'.repeat(20)
+const ORDINARY = 'd4'.repeat(20)
+const AUTOMATION = 'e5'.repeat(20)
+const LOCAL = 'f6'.repeat(20)
+const ROOT = '/fixture/automation'
+const SCRIPT = join(ROOT, 'scripts', 'release-window.ts')
+
+function ok(stdout = ''): CommandResult {
+  return { exitCode: 0, stdout, stderr: '' }
+}
+
+function failed(stderr = 'stub failure'): CommandResult {
+  return { exitCode: 1, stdout: '', stderr }
+}
+
+interface RecordedCall {
+  readonly command: string
+  readonly args: readonly string[]
+  readonly env?: NodeJS.ProcessEnv
+}
+
+class Stub implements CommandRunner {
+  readonly calls: RecordedCall[] = []
+
+  constructor(
+    private readonly handle: (command: string, args: readonly string[]) => CommandResult,
+  ) {}
+
+  run(
+    command: string,
+    args: readonly string[],
+    options?: { readonly env?: NodeJS.ProcessEnv },
+  ): Promise<CommandResult> {
+    this.calls.push({
+      command,
+      args: [...args],
+      ...(options?.env === undefined ? {} : { env: options.env }),
+    })
+    return Promise.resolve(this.handle(command, args))
+  }
+}
+
+interface ArchivedFixture {
+  readonly directory: string
+  readonly proposal: string
+  readonly fixes?: readonly number[]
+  readonly specs?: Readonly<Record<string, string>>
+}
+
+interface Scenario {
+  readonly tag?: string
+  readonly tagVersion?: string
+  readonly headVersion?: string
+  readonly setupVersion?: string
+  readonly headEqualsTag?: boolean
+  readonly ancestor?: boolean
+  readonly commits?: ReadonlyArray<{ sha: string; subject: string; body?: string }>
+  readonly archived?: readonly ArchivedFixture[]
+  readonly files?: readonly string[]
+  readonly releases?: readonly unknown[]
+  readonly merged?: readonly unknown[]
+  readonly open?: readonly unknown[]
+  readonly labels?: readonly unknown[]
+  readonly concerns?: readonly string[]
+  readonly script?: CommandResult
+}
+
+function changeNameOf(directory: string): string {
+  const name = directory.split('/').pop() ?? directory
+  return name.replace(/^\d{4}-\d{2}-\d{2}-/u, '')
+}
+
+function scenarioFixture(input: Scenario): {
+  git: Stub
+  gh: Stub
+  runner: Stub
+  head: string
+  tag: string
+} {
+  const tag = input.tag ?? 'v6.1.0'
+  const head = input.headEqualsTag === true ? TAG_COMMIT : HEAD
+  const commits = input.commits ?? []
+  const archived = input.archived ?? []
+  const specPaths = archived.flatMap((entry) =>
+    Object.keys(entry.specs ?? {}).map((path) => `${entry.directory}/${path}`),
+  )
+  const git = new Stub((command, args) => {
+    if (command !== 'git') return failed(`unexpected command ${command}`)
+    const sub = args[0]
+    if (sub === 'fetch') return ok()
+    if (sub === 'rev-parse') {
+      if (args[1] === 'origin/main') return ok(`${head}\n`)
+      return /^refs\/tags\/.+\^\{commit\}$/u.test(args[1] ?? '') ? ok(`${TAG_COMMIT}\n`) : failed()
+    }
+    if (sub === 'merge-base') return input.ancestor === false ? failed() : ok()
+    if (sub === 'tag') return ok(`${tag}\n`)
+    if (sub === 'show') {
+      const spec = args[1] ?? ''
+      const separator = spec.indexOf(':')
+      const revision = spec.slice(0, separator)
+      const path = spec.slice(separator + 1)
+      if (path === 'package.json') {
+        const version =
+          revision === head ? (input.headVersion ?? '6.1.0') : (input.tagVersion ?? '6.1.0')
+        return ok(JSON.stringify({ version }))
+      }
+      if (path === 'packages/setup/package.json') {
+        return ok(JSON.stringify({ version: input.setupVersion ?? '6.1.0' }))
+      }
+      const proposal = archived.find((entry) => path === `${entry.directory}/proposal.md`)
+      if (proposal !== undefined) return ok(proposal.proposal)
+      for (const entry of archived) {
+        for (const [name, text] of Object.entries(entry.specs ?? {})) {
+          if (path === `${entry.directory}/${name}`) return ok(text)
+        }
+      }
+      return failed('no such path')
+    }
+    if (sub === 'ls-tree') {
+      const prefix = args.at(-1) ?? ''
+      return ok(
+        specPaths
+          .filter((path) => path.startsWith(prefix))
+          .map((path) => `${path}\n`)
+          .join(''),
+      )
+    }
+    if (sub === 'log') {
+      if (args.includes('--diff-filter=A')) {
+        return ok(archived.map((entry) => `\n${entry.directory}/proposal.md\n`).join(''))
+      }
+      const withBody = (args[1] ?? '').includes('%b')
+      return ok(
+        commits
+          .map(
+            (commit) =>
+              `${commit.sha}\u001f${withBody ? (commit.body ?? '') : commit.subject}\u001e\n`,
+          )
+          .join(''),
+      )
+    }
+    if (sub === 'diff') return ok(input.files?.map((file) => `${file}\n`).join('') ?? '')
+    return failed(`unexpected git ${sub ?? ''}`)
+  })
+  const gh = new Stub((command, args) => {
+    if (command !== 'gh') return failed(`unexpected command ${command}`)
+    if (args[0] === 'release' && args[1] === 'list') {
+      return ok(
+        JSON.stringify(
+          input.releases ?? [
+            {
+              tagName: tag,
+              isDraft: false,
+              isPrerelease: false,
+              publishedAt: '2026-12-01T00:00:00Z',
+            },
+          ],
+        ),
+      )
+    }
+    if (args[0] === 'pr' && args[1] === 'list') {
+      return ok(JSON.stringify(args.includes('merged') ? (input.merged ?? []) : (input.open ?? [])))
+    }
+    if (args[0] === 'issue' && args[1] === 'list') return ok(JSON.stringify(input.labels ?? []))
+    return failed(`unexpected gh ${args[0] ?? ''}`)
+  })
+  const windowIssues = [...new Set(archived.flatMap((entry) => entry.fixes ?? []))].sort(
+    (left, right) => left - right,
+  )
+  const window = {
+    from: tag,
+    to: head,
+    changes: archived.map((entry) => {
+      const name = changeNameOf(entry.directory)
+      return {
+        name,
+        date: '',
+        changePath: entry.directory,
+        fixes: entry.fixes ?? [],
+      }
+    }),
+    issues: windowIssues.map((issue) => {
+      const origin = archived.find((entry) => (entry.fixes ?? []).includes(issue))
+      return {
+        issue,
+        change: changeNameOf(origin?.directory ?? ''),
+        date: '',
+        changePath: origin?.directory ?? '',
+        alsoNamedBy: [],
+      }
+    }),
+  }
+  const runner = new Stub((command, args) => {
+    if (command !== process.execPath) return failed(`unexpected command ${command}`)
+    if (args[0] !== SCRIPT) return failed(`unexpected script ${args[0] ?? ''}`)
+    return input.script ?? ok(JSON.stringify(window))
+  })
+  return { git, gh, runner, head, tag }
+}
+
+/** A short window of one direct commit, for the cases that only vary one input. */
+const DIRECT_COMMIT = [{ sha: DIRECT, subject: 'docs: describe the release' }]
+
+describe('release window planning', () => {
+  it('returns no_changes when remote main equals the published release', async () => {
+    const fixture = scenarioFixture({ headEqualsTag: true })
+    const plan = await planReleaseWindow({
+      root: ROOT,
+      git: fixture.git,
+      gh: fixture.gh,
+      runner: fixture.runner,
+      token: 'token',
+    })
+    expect(plan.decision).toBe('no_changes')
+    expect(plan.classification).toBe('empty')
+    expect(plan.version).toBeUndefined()
+    expect(plan.commits).toEqual([])
+    expect(plan.issues).toEqual([])
+    expect(fixture.runner.calls).toEqual([])
+  })
+
+  it('selects a patch for documentation and internal-test changes', async () => {
+    const fixture = scenarioFixture({
+      commits: [
+        { sha: DIRECT, subject: 'docs: describe the release' },
+        { sha: 'f7'.repeat(20), subject: 'test: cover the release' },
+      ],
+      files: ['docs/releasing.md', 'scripts/test/close-issues.test.ts'],
+    })
+    const plan = await planReleaseWindow({
+      root: ROOT,
+      git: fixture.git,
+      gh: fixture.gh,
+      runner: fixture.runner,
+      token: 'token',
+    })
+    expect(plan.decision).toBe('planned')
+    expect(plan.classification).toBe('maintenance')
+    expect(plan.bump).toBe('patch')
+    expect(plan.version).toBe('6.1.1')
+    expect(plan.commits.map((commit) => commit.path)).toEqual(['direct', 'direct'])
+    expect(plan.changedFiles).toEqual(['docs/releasing.md', 'scripts/test/close-issues.test.ts'])
+    expect(fixture.runner.calls[0]?.args).toEqual([
+      SCRIPT,
+      '--json',
+      '--from',
+      'v6.1.0',
+      '--to',
+      HEAD,
+    ])
+  })
+
+  it('includes direct commits, ordinary merged pull requests, and automation implementations', async () => {
+    const fixture = scenarioFixture({
+      commits: [
+        { sha: DIRECT, subject: 'docs: describe the release' },
+        { sha: ORDINARY, subject: 'Add the ordinary pull request' },
+        { sha: AUTOMATION, subject: 'Implement alpha' },
+      ],
+      merged: [
+        {
+          number: 41,
+          headRefName: 'feature/ordinary',
+          mergeCommit: { oid: ORDINARY },
+          title: 'An ordinary pull request',
+          body: '',
+        },
+        {
+          number: 42,
+          headRefName: 'automation/impl/alpha',
+          mergeCommit: { oid: AUTOMATION },
+          title: 'Implement alpha',
+          body: 'Refs #7\n',
+        },
+      ],
+      archived: [
+        {
+          directory: 'openspec/changes/archive/2026-11-24-alpha',
+          proposal: '# Proposal\n\nFixes #7\n',
+          fixes: [7],
+          specs: { 'specs/core/spec.md': '## ADDED Requirements\n\n- a requirement\n' },
+        },
+      ],
+    })
+    const plan = await planReleaseWindow({
+      root: ROOT,
+      git: fixture.git,
+      gh: fixture.gh,
+      runner: fixture.runner,
+      token: 'token',
+    })
+    expect(plan.decision).toBe('planned')
+    expect(plan.commits.map((commit) => commit.path)).toEqual([
+      'direct',
+      'pull-request',
+      'automation',
+    ])
+    expect(plan.pullRequests).toEqual([
+      { number: 41, title: 'An ordinary pull request', automation: false },
+      { number: 42, title: 'Implement alpha', automation: true, change: 'alpha' },
+    ])
+    expect(plan.changes).toEqual([
+      {
+        name: 'alpha',
+        directory: 'openspec/changes/archive/2026-11-24-alpha',
+        issues: [7],
+      },
+    ])
+    expect(plan.issues).toEqual([7])
+    // The archived delta adds a requirement, so the window is a feature.
+    expect(plan.bump).toBe('minor')
+    expect(plan.version).toBe('6.2.0')
+  })
+
+  it('treats an empty capability template as maintenance', async () => {
+    const fixture = scenarioFixture({
+      commits: DIRECT_COMMIT,
+      archived: [
+        {
+          directory: 'openspec/changes/archive/2026-11-24-alpha',
+          proposal: '# Proposal\n\n### New Capabilities\n\n',
+          specs: { 'specs/core/spec.md': '## ADDED Requirements\n\n' },
+        },
+      ],
+    })
+    const plan = await planReleaseWindow({
+      root: ROOT,
+      git: fixture.git,
+      gh: fixture.gh,
+      runner: fixture.runner,
+      token: 'token',
+    })
+    expect(plan.decision).toBe('planned')
+    expect(plan.classification).toBe('maintenance')
+    expect(plan.version).toBe('6.1.1')
+  })
+
+  it('raises an explicit conventional feature to a minor release', async () => {
+    const fixture = scenarioFixture({
+      commits: [{ sha: DIRECT, subject: 'feat(release): prepare the notes automatically' }],
+    })
+    const plan = await planReleaseWindow({
+      root: ROOT,
+      git: fixture.git,
+      gh: fixture.gh,
+      runner: fixture.runner,
+      token: 'token',
+    })
+    expect(plan.classification).toBe('feature')
+    expect(plan.bump).toBe('minor')
+    expect(plan.version).toBe('6.2.0')
+  })
+
+  it.each([
+    [
+      'a removed capability in the proposal',
+      'openspec/changes/archive/2026-11-24-alpha',
+      {
+        proposal: '# Proposal\n\n### Removed Capabilities\n\n- the old one\n',
+        specs: {},
+      },
+    ],
+    [
+      'a removed requirement in the delta',
+      'openspec/changes/archive/2026-11-24-beta',
+      {
+        proposal: '# Proposal\n\nFixes #9\n',
+        specs: { 'specs/core/spec.md': '## REMOVED Requirements\n\n- the old one\n' },
+      },
+    ],
+  ])('blocks and recommends owner review for %s', async (_label, directory, content) => {
+    const fixture = scenarioFixture({
+      commits: DIRECT_COMMIT,
+      archived: [{ directory, ...content }],
+    })
+    const plan = await planReleaseWindow({
+      root: ROOT,
+      git: fixture.git,
+      gh: fixture.gh,
+      runner: fixture.runner,
+      token: 'token',
+    })
+    expect(plan.decision).toBe('blocked')
+    expect(plan.classification).toBe('breaking')
+    expect(plan.version).toBeUndefined()
+    expect(plan.bump).toBeUndefined()
+    expect(plan.reason).toContain('owner review')
+    expect(plan.blockers.length).toBeGreaterThan(0)
+  })
+
+  it.each([
+    ['a bang subject', 'feat!: drop the legacy flag', ''],
+    [
+      'a breaking-change footer',
+      'fix: adjust the flag',
+      'BREAKING CHANGE: the legacy flag is gone',
+    ],
+  ])('blocks a breaking declaration in %s', async (_label, subject, body) => {
+    const fixture = scenarioFixture({ commits: [{ sha: DIRECT, subject, body }] })
+    const plan = await planReleaseWindow({
+      root: ROOT,
+      git: fixture.git,
+      gh: fixture.gh,
+      runner: fixture.runner,
+      token: 'token',
+    })
+    expect(plan.decision).toBe('blocked')
+    expect(plan.classification).toBe('breaking')
+    expect(plan.blockers.join(' ')).toContain(DIRECT.slice(0, 12))
+  })
+
+  it('blocks while a compatibility concern is unresolved', async () => {
+    const fixture = scenarioFixture({ commits: DIRECT_COMMIT })
+    const plan = await planReleaseWindow({
+      root: ROOT,
+      git: fixture.git,
+      gh: fixture.gh,
+      runner: fixture.runner,
+      token: 'token',
+      concerns: ['the plugin API change is undecided'],
+    })
+    expect(plan.decision).toBe('blocked')
+    expect(plan.reason).toContain('the plugin API change is undecided')
+  })
+
+  const inconsistentBaselines: Array<[string, Partial<Scenario>, string]> = [
+    [
+      'the tag names another package version',
+      { tagVersion: '6.0.0' },
+      'points at package version 6.0.0',
+    ],
+    [
+      'the root and setup versions disagree',
+      { setupVersion: '6.2.0' },
+      'root version 6.1.0 and the setup version 6.2.0 disagree',
+    ],
+    [
+      'the remote head carries an unpublished version',
+      { headVersion: '6.2.0', setupVersion: '6.2.0' },
+      'already carries version 6.2.0',
+    ],
+  ]
+  it.each(inconsistentBaselines)('blocks when %s', async (_label, overrides, expected) => {
+    const fixture = scenarioFixture({ commits: DIRECT_COMMIT, ...overrides })
+    const plan = await planReleaseWindow({
+      root: ROOT,
+      git: fixture.git,
+      gh: fixture.gh,
+      runner: fixture.runner,
+      token: 'token',
+    })
+    expect(plan.decision).toBe('blocked')
+    expect(plan.reason).toContain(expected)
+    expect(plan.version).toBeUndefined()
+  })
+
+  it('blocks when the release tag is not on the remote history', async () => {
+    const fixture = scenarioFixture({ commits: DIRECT_COMMIT, ancestor: false })
+    const plan = await planReleaseWindow({
+      root: ROOT,
+      git: fixture.git,
+      gh: fixture.gh,
+      runner: fixture.runner,
+      token: 'token',
+    })
+    expect(plan.decision).toBe('blocked')
+    expect(plan.reason).toContain('no published stable release')
+  })
+
+  it('excludes a completed issue carrying wontfix or invalid', async () => {
+    const fixture = scenarioFixture({
+      commits: DIRECT_COMMIT,
+      archived: [
+        {
+          directory: 'openspec/changes/archive/2026-11-24-alpha',
+          proposal: '# Proposal\n\nFixes #7\nFixes #8\n',
+          fixes: [7, 8],
+          specs: { 'specs/core/spec.md': '## ADDED Requirements\n\n' },
+        },
+      ],
+      labels: [
+        { number: 7, labels: [{ name: 'automation' }] },
+        { number: 8, labels: [{ name: 'wontfix' }] },
+      ],
+    })
+    const plan = await planReleaseWindow({
+      root: ROOT,
+      git: fixture.git,
+      gh: fixture.gh,
+      runner: fixture.runner,
+      token: 'token',
+    })
+    expect(plan.issues).toEqual([7])
+    expect(plan.excludedIssues).toEqual([8])
+  })
+
+  it('blocks when a completed implementation lacks canonical attribution', async () => {
+    const fixture = scenarioFixture({
+      commits: [
+        { sha: AUTOMATION, subject: 'Implement alpha' },
+        { sha: DIRECT, subject: 'docs: describe the release' },
+      ],
+      merged: [
+        {
+          number: 42,
+          headRefName: 'automation/impl/alpha',
+          mergeCommit: { oid: AUTOMATION },
+          title: 'Implement alpha',
+          body: 'Refs #12\n',
+        },
+      ],
+      archived: [
+        {
+          directory: 'openspec/changes/archive/2026-11-24-alpha',
+          proposal: '# Proposal\n\nFixes #7\n',
+          fixes: [7],
+          specs: { 'specs/core/spec.md': '## ADDED Requirements\n\n' },
+        },
+      ],
+    })
+    const plan = await planReleaseWindow({
+      root: ROOT,
+      git: fixture.git,
+      gh: fixture.gh,
+      runner: fixture.runner,
+      token: 'token',
+    })
+    expect(plan.decision).toBe('blocked')
+    expect(plan.classification).toBe('maintenance')
+    expect(plan.blockers.join(' ')).toContain('#12')
+    expect(plan.blockers.join(' ')).toContain('no completion directive')
+  })
+
+  it('defers publication for an open competing release pull request only', async () => {
+    const fixture = scenarioFixture({
+      commits: DIRECT_COMMIT,
+      open: [
+        { number: 50, headRefName: 'feature/ordinary' },
+        { number: 51, headRefName: 'automation/impl/beta' },
+      ],
+    })
+    const pending = await planReleaseWindow({
+      root: ROOT,
+      git: fixture.git,
+      gh: fixture.gh,
+      runner: fixture.runner,
+      token: 'token',
+    })
+    expect(pending.decision).toBe('planned')
+    expect(pending.deferred).toBe(false)
+    expect(pending.competingReleasePullRequest).toBeUndefined()
+
+    const competing = scenarioFixture({
+      commits: DIRECT_COMMIT,
+      open: [{ number: 52, headRefName: 'automation/release/6.1.1' }],
+    })
+    const deferred = await planReleaseWindow({
+      root: ROOT,
+      git: competing.git,
+      gh: competing.gh,
+      runner: competing.runner,
+      token: 'token',
+    })
+    expect(deferred.decision).toBe('planned')
+    expect(deferred.deferred).toBe(true)
+    expect(deferred.competingReleasePullRequest).toBe(52)
+    expect(deferred.reason).toContain('defers publication')
+  })
+
+  it('reads only the published window and never a local commit or an open pull request', async () => {
+    const fixture = scenarioFixture({
+      commits: [{ sha: DIRECT, subject: 'docs: describe the release' }],
+      open: [{ number: 60, headRefName: 'automation/impl/beta' }],
+    })
+    const plan = await planReleaseWindow({
+      root: ROOT,
+      git: fixture.git,
+      gh: fixture.gh,
+      runner: fixture.runner,
+      token: 'token',
+    })
+    const logCall = fixture.git.calls.find(
+      (call) => call.args[0] === 'log' && !call.args.includes('--diff-filter=A'),
+    )
+    expect(logCall?.args).toContain(`v6.1.0..${HEAD}`)
+    expect(plan.commits.map((commit) => commit.sha)).toEqual([DIRECT])
+    expect(plan.commits.some((commit) => commit.sha === LOCAL)).toBe(false)
+    expect(plan.pullRequests).toEqual([])
+  })
+
+  it('plans without a GitHub CLI from the latest stable tag', async () => {
+    const fixture = scenarioFixture({ commits: DIRECT_COMMIT })
+    const plan = await planReleaseWindow({
+      root: ROOT,
+      git: fixture.git,
+      runner: fixture.runner,
+    })
+    expect(plan.decision).toBe('planned')
+    expect(
+      fixture.git.calls.some((call) => call.args[0] === 'tag' && call.args.includes('--merged')),
+    ).toBe(true)
+    expect(fixture.gh.calls).toEqual([])
+  })
+
+  it('blocks when the canonical release window cannot be read', async () => {
+    const fixture = scenarioFixture({
+      commits: DIRECT_COMMIT,
+      script: failed('scripts/release-window.ts is missing'),
+    })
+    const plan = await planReleaseWindow({
+      root: ROOT,
+      git: fixture.git,
+      gh: fixture.gh,
+      runner: fixture.runner,
+      token: 'token',
+    })
+    expect(plan.decision).toBe('blocked')
+    expect(plan.reason).toContain('canonical release window')
+  })
+
+  it('performs no mutating command during planning', async () => {
+    const fixture = scenarioFixture({
+      commits: DIRECT_COMMIT,
+      archived: [
+        {
+          directory: 'openspec/changes/archive/2026-11-24-alpha',
+          proposal: '# Proposal\n\nFixes #7\n',
+          fixes: [7],
+          specs: { 'specs/core/spec.md': '## ADDED Requirements\n\n' },
+        },
+      ],
+    })
+    await planReleaseWindow({
+      root: ROOT,
+      git: fixture.git,
+      gh: fixture.gh,
+      runner: fixture.runner,
+      token: 'token',
+    })
+    const allowed = new Set([
+      'fetch',
+      'rev-parse',
+      'merge-base',
+      'tag',
+      'show',
+      'ls-tree',
+      'log',
+      'diff',
+    ])
+    for (const call of fixture.git.calls) {
+      expect(allowed.has(call.args[0] ?? '')).toBe(true)
+    }
+    for (const call of fixture.gh.calls) {
+      expect(['release', 'pr', 'issue'].includes(call.args[0] ?? '')).toBe(true)
+      expect(call.args[1]).toBe('list')
+    }
+  })
+})
+
+describe('release version classification', () => {
+  it('defines the next release from a semver version and bump', () => {
+    expect(nextVersion('6.1.0', 'patch')).toBe('6.1.1')
+    expect(nextVersion('6.1.0', 'minor')).toBe('6.2.0')
+    expect(nextVersion('7.0.0-rc.1', 'patch')).toBe('7.0.0')
+    expect(nextVersion('7.0.0-rc.1', 'minor')).toBe('7.1.0')
+    expect(nextVersion('6.1.0+build.4', 'patch')).toBe('6.1.1')
+    expect(() => nextVersion('not a version', 'patch')).toThrow(/not a semver version/)
+  })
+
+  it('classifies a change from its proposal and delta sections only', () => {
+    expect(classifyChangeText('### New Capabilities\n\n- one\n')).toEqual({ addsCapability: true })
+    expect(classifyChangeText('### New Capabilities\n\n')).toEqual({ addsCapability: false })
+    expect(classifyChangeText('## ADDED Requirements\n\n- one\n')).toEqual({
+      addsCapability: true,
+    })
+    expect(classifyChangeText('### Removed Capabilities\n\n- the old one\n')).toEqual({
+      addsCapability: false,
+      removal: 'a removed capability',
+    })
+    expect(classifyChangeText('## REMOVED Requirements\n\n- the old one\n')).toEqual({
+      addsCapability: false,
+      removal: 'a removed requirement',
+    })
+  })
+
+  it('recognizes explicit feature and breaking declarations outside OpenSpec', () => {
+    expect(declaredClassification('feat: add a thing', '')).toBe('feature')
+    expect(declaredClassification('feature(scope): add a thing', '')).toBe('feature')
+    expect(declaredClassification('fix: correct a thing', '')).toBeUndefined()
+    expect(declaredClassification('docs: describe a thing', '')).toBeUndefined()
+    expect(declaredClassification('feat!: replace a thing', '')).toBe('breaking')
+    expect(declaredClassification('fix(api)!: replace a thing', '')).toBe('breaking')
+    expect(declaredClassification('fix: correct a thing', 'BREAKING CHANGE: the flag name')).toBe(
+      'breaking',
+    )
+    expect(declaredClassification('chore: bump', 'BREAKING-CHANGE: the flag name')).toBe('breaking')
+  })
+})

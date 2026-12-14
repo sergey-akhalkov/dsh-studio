@@ -38,7 +38,8 @@
     "hooks:install": "node scripts/install-hooks.ts",
     "validate": "pnpm check && pnpm gen:check && pnpm validate:repo",
     "generate:market": "node scripts/generate-market.ts",
-    "release:prepare": "node scripts/release-prepare.ts"
+    "release:prepare": "node scripts/release-prepare.ts",
+    "release:window": "node scripts/release-window.ts"
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.3",

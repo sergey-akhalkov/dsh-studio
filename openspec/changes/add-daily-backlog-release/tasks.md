@@ -12,26 +12,26 @@
 
 ## 2. Release window, semantic versioning, and issue attribution
 
-- [ ] 2.1 Implement the shared release planner in `packages/plugin-backlog/src/host/release.ts` using the previous published stable release and pinned `origin/main` head. Verify tag ancestry, root and setup version consistency, and empty-window behavior.
-- [ ] 2.2 Include direct commits, ordinary merged pull requests, and automation changes from the complete release range. Verify unpublished local commits and open implementation pull requests are excluded.
+- [x] 2.1 Implement the shared release planner in `packages/plugin-backlog/src/host/release.ts` using the previous published stable release and pinned `origin/main` head. Verify tag ancestry, root and setup version consistency, and empty-window behavior.
+- [x] 2.2 Include direct commits, ordinary merged pull requests, and automation changes from the complete release range. Verify unpublished local commits and open implementation pull requests are excluded.
 - [ ] 2.3 Refactor `backlog_implementation release` to use the shared planner. Verify both planning actions produce identical results for the same repository state.
 - [ ] 2.4 Reject `backlog_implementation open-release` while daily releases are enabled and defer daily initiation for an existing competing release pull request. Verify the existing owner-controlled path remains usable when daily releases are disabled.
-- [ ] 2.5 Extract and extend deterministic version classification for patch, minor, and blocked breaking changes. Verify classification precedence, empty templates, explicit feature declarations, compatibility concerns, and documentation-only and internal-test-only patch releases.
-- [ ] 2.6 Extract the canonical archived-proposal issue collector into `scripts/lib/` and expose machine-readable release-window output through the repository scripts. Verify deduplication and exclusion of reference-only mentions.
-- [ ] 2.7 Reuse the collector in `scripts/release-prepare.ts`, `scripts/close-issues.ts`, and the Host planner. Verify identical issue selection across all consumers and enforce eligibility for `wontfix` and `invalid`.
-- [ ] 2.8 Detect known completed implementations missing canonical issue attribution. Verify discrepancies block preparation while changes without associated issues remain releasable.
-- [ ] 2.9 Add focused release-planning and issue-attribution fixtures under `packages/plugin-backlog/test/` and `scripts/test/`. Run the affected Vitest suites against mixed contribution histories and inconsistent release baselines.
+- [x] 2.5 Extract and extend deterministic version classification for patch, minor, and blocked breaking changes. Verify classification precedence, empty templates, explicit feature declarations, compatibility concerns, and documentation-only and internal-test-only patch releases.
+- [x] 2.6 Extract the canonical archived-proposal issue collector into `scripts/lib/` and expose machine-readable release-window output through the repository scripts. Verify deduplication and exclusion of reference-only mentions.
+- [x] 2.7 Reuse the collector in `scripts/release-prepare.ts`, `scripts/close-issues.ts`, and the Host planner. Verify identical issue selection across all consumers and enforce eligibility for `wontfix` and `invalid`.
+- [x] 2.8 Detect known completed implementations missing canonical issue attribution. Verify discrepancies block preparation while changes without associated issues remain releasable.
+- [x] 2.9 Add focused release-planning and issue-attribution fixtures under `packages/plugin-backlog/test/` and `scripts/test/`. Run the affected Vitest suites against mixed contribution histories and inconsistent release baselines.
 - [ ] 2.10 Update `assets/backlog-implementation/SKILL.md` within `packages/plugin-backlog`, `docs/backlog-automation.md`, and `docs/releasing.md` with the shared planning contract and version policy. Run the Markdown formatter and verify the documented examples.
 
 ## 3. Release notes and prepared repository tree
 
-- [ ] 3.1 Build the structured release evidence supplied to the release skill from archived proposals, merged pull requests, direct commits, changed files, and eligible completed issues. Verify each contribution path is represented.
-- [ ] 3.2 Implement preparation of `docs/release-notes/v<V>.md` with an English change summary, verified issue links, and the full comparison link. Verify deterministic link generation and canonical issue coverage.
-- [ ] 3.3 Validate proposed summaries against the planned release evidence and enforce the Host-controlled issue set. Verify missing coverage and unexpected issue links are rejected or corrected.
-- [ ] 3.4 Treat repository and GitHub content as summary input only. Verify supplied content cannot modify version decisions, publication authority, or the permitted release file set.
-- [ ] 3.5 Integrate `pnpm release:prepare --version X.Y.Z` with the pinned automation checkout and notes preparation. Verify one consistent version across the root, packages, and setup.
-- [ ] 3.6 Define and validate the approved release output set covering package versions, generated artifacts, and the intended notes file. Verify unexpected tracked and untracked changes prevent acceptance.
-- [ ] 3.7 Add focused release-notes and prepared-tree tests under `packages/plugin-backlog/test/` and `scripts/test/`. Run the affected suites with mixed changes, empty issue sets, and unexpected output fixtures.
+- [x] 3.1 Build the structured release evidence supplied to the release skill from archived proposals, merged pull requests, direct commits, changed files, and eligible completed issues. Verify each contribution path is represented.
+- [x] 3.2 Implement preparation of `docs/release-notes/v<V>.md` with an English change summary, verified issue links, and the full comparison link. Verify deterministic link generation and canonical issue coverage.
+- [x] 3.3 Validate proposed summaries against the planned release evidence and enforce the Host-controlled issue set. Verify missing coverage and unexpected issue links are rejected or corrected.
+- [x] 3.4 Treat repository and GitHub content as summary input only. Verify supplied content cannot modify version decisions, publication authority, or the permitted release file set.
+- [x] 3.5 Integrate `pnpm release:prepare --version X.Y.Z` with the pinned automation checkout and notes preparation. Verify one consistent version across the root, packages, and setup.
+- [x] 3.6 Define and validate the approved release output set covering package versions, generated artifacts, and the intended notes file. Verify unexpected tracked and untracked changes prevent acceptance.
+- [x] 3.7 Add focused release-notes and prepared-tree tests under `packages/plugin-backlog/test/` and `scripts/test/`. Run the affected suites with mixed changes, empty issue sets, and unexpected output fixtures.
 - [ ] 3.8 Update the release skill and `docs/releasing.md` with the notes structure, issue attribution contract, and prepared-tree rules. Run the Markdown formatter and verify the documented paths.
 
 ## 4. Local release gate and guarded release commit

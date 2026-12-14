@@ -2,6 +2,12 @@ import { execFileSync } from 'node:child_process'
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { valid } from 'semver'
+import {
+  archivedChanges,
+  describePlan,
+  planFromChanges,
+  previousTag,
+} from './lib/release-window.ts'
 import { listPackages, type PackageManifest, rootDir, setupDir } from './lib/workspace.ts'
 
 /**
@@ -41,12 +47,9 @@ function main(): number {
 
   console.log(`release-prepare: all packages now at ${version}`)
   try {
-    const plan = execFileSync(process.execPath, [join(rootDir, 'scripts', 'close-issues.ts')], {
-      cwd: rootDir,
-      encoding: 'utf8',
-    })
+    const plan = planFromChanges(archivedChanges(rootDir, previousTag(rootDir, 'HEAD'), 'HEAD'))
     console.log('release closeout plan (previous tag .. HEAD):')
-    console.log(plan.trimEnd())
+    for (const line of describePlan(plan)) console.log(line)
   } catch (error) {
     console.warn(
       `release-prepare: the release closeout plan could not be computed (${error instanceof Error ? error.message : String(error)}); run pnpm issues:close`,
