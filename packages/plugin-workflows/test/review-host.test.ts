@@ -23,6 +23,7 @@ import {
   readAuthenticatedRun,
   setRunStatus,
   settleStep,
+  type WorkflowRun,
   writeRun,
 } from '../src/host/runs.ts'
 import { reviewOwnedPaths, sectionRecordId, sectionSelector, taskIdOf } from '../src/host/tasks.ts'
