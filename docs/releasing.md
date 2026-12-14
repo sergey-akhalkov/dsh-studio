@@ -159,17 +159,18 @@ Ponytail release. Refreshing it is a deliberate step before a normal release, ne
 2. Review the diff of all three vendored files and the lock together. The lock's SHA-256 values must
    change exactly with the files.
 
-3. Regenerate, rebuild, and validate before starting the release procedure above:
+3. Regenerate, rebuild, and check the provenance before starting the release procedure above:
 
    ```sh
    pnpm gen
    pnpm build
-   pnpm check
+   pnpm exec vitest run scripts/test/ponytail.test.ts scripts/test/ponytail-lock.test.ts
    ```
 
    The refresh belongs in the release commit, so a newer upstream prompt ships as a new set version.
-   `pnpm gen:check` keeps the setup bundle's vendored copy in step, and the provenance test fails if
-   the assets and the lock disagree.
+   The release procedure's `pnpm validate` on the prepared tree is the batch gate; `pnpm gen:check`
+   keeps the setup bundle's vendored copy in step, and the provenance test fails if the assets and
+   the lock disagree.
 
 ## Version accumulation
 

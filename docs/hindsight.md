@@ -673,10 +673,12 @@ The DSH plugin package is pinned at `@vectorize-io/hindsight-coding-agents@0.8.2
 pin validation treats `packages/plugin-hindsight/package.json` as the source of truth, requires the
 root and generated setup declarations to match, and rejects ranges, `latest`, mutable tags, and
 invalid SemVer. To update it, change the exact version in the plugin manifest and root
-`package.json`, run `pnpm install`, `pnpm gen`, and `pnpm build`, then run `pnpm validate` and the
-live retain/recall plus restart acceptance before publishing a new set release and tag. Do not
-hand-edit the generated setup manifest or vendored tree. The documented installer URL targets
-`main`, so a pinned-runtime change goes live only after the change is pushed.
+`package.json`, run `pnpm install`, `pnpm gen`, and `pnpm build`, then run scoped checks for the
+touched pin and generated tree and follow the [release procedure](releasing.md), where `pnpm validate`
+on the prepared tree is the batch gate; the live retain/recall plus restart acceptance remains an
+owner step before publishing a new set release and tag. Do not hand-edit the generated setup manifest
+or vendored tree. The documented installer URL targets `main`, so a pinned-runtime change goes live
+only after the change is pushed.
 
 ## Do not combine wiring routes
 

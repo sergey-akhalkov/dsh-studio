@@ -122,7 +122,7 @@ the owner explicitly asks for local scope.
 ## 7. Change DSH support
 
 Bump `enginesDsh` in `dsh.json`, `install.ps1`'s `$DshEngineRange`, every plugin's `engines.dsh`, and
-the client devDependencies together, then `pnpm gen`, `pnpm check`, and release. The range is the
+the client devDependencies together, then `pnpm gen`, scoped checks, and release. The range is the
 installer's only allowlist; CI tests only the newest published version matching it (stable or rc;
 never another prerelease), so a DSH update inside the range needs no `dsh.json`/`install.ps1` edit.
 

@@ -489,8 +489,9 @@ Update all of these together:
    `pnpm validate:repo` fails while they differ from `dsh.json`.
 3. `engines.dsh` in **every** plugin manifest (and the generated setup manifest via `pnpm gen`).
 4. Client devDependencies pinned to the new DSH client packages; refresh `pnpm-lock.yaml`.
-5. Run `pnpm gen`, `pnpm check`, and the full validation; release a new set version.
-   Never patch or reuse an already-published tag.
+5. Run `pnpm gen`, scoped checks for the touched paths and affected callers, and `pnpm validate:repo`.
+   A release runs `pnpm validate` on the prepared tree as the batch gate
+   ([releasing.md](releasing.md)); never patch or reuse an already-published tag.
 
 The CI matrix follows `dsh.json` -> `enginesDsh` at run time: `scripts/ci-versions.ts` selects only
 the newest published DSH version satisfying the range (stable or rc; other prereleases never enter),
