@@ -85,6 +85,8 @@ class FakeGitHub {
   lostCreateResponse = false
   failCreates = false
   apiFailure = false
+  repoViewFailure = false
+  labelListFailure = false
   authOk = true
   repoName = REPOSITORY
   changes: string[] = []
@@ -118,12 +120,14 @@ class FakeGitHub {
     if (program !== 'gh') return failed(`unsupported program ${program}`)
     const [group, action, ...rest] = args
     if (group === 'repo' && action === 'view') {
+      if (this.repoViewFailure) return failed('repo view unavailable')
       return ok(JSON.stringify({ nameWithOwner: this.repoName }))
     }
     if (group === 'auth' && action === 'status') {
       return this.authOk ? ok('Logged in') : failed('not logged in')
     }
     if (group === 'label' && action === 'list') {
+      if (this.labelListFailure) return failed('label list unavailable')
       return ok(JSON.stringify(this.labels.map((name) => ({ name }))))
     }
     if (group === 'api' && action === '--jq') {
@@ -2146,6 +2150,152 @@ describe('session-retro publication', () => {
     expect(committed.processed).toEqual({ a: 2, b: 2 })
     expect(existsSync(defaultPlanFile(root))).toBe(false)
     expect(existsSync(positions)).toBe(false)
+  })
+
+  it('saves the window-bound plan before the repeated repository check', async () => {
+    const root = await tempRepo()
+    const fake = new FakeGitHub()
+    const window = firstWindow()
+    const positions = join(root, '.dsh', 'session-retro', positionsFileName(window))
+    await mkdir(dirname(positions), { recursive: true })
+    await writeFile(
+      positions,
+      `${JSON.stringify({ from: window.from, to: window.to, processed: { session: 2 } })}\n`,
+      'utf8',
+    )
+    const tool = buildPublishTool({
+      resolveRoot: () => root,
+      command: fake.command,
+      now: () => NOW,
+      token: () => Promise.resolve(APP_TOKEN),
+    })
+    await tool.execute({ action: 'preflight', root }, {} as never)
+    await tool.execute({ action: 'inventory', root }, {} as never)
+    const candidate = safeCandidate('repo-check-loss-1', 1)
+
+    // The repeated identity read inside publish fails after a successful
+    // preflight and inventory; the Host consumes the staged copy, so only the
+    // saved plan can recover the candidate.
+    fake.repoViewFailure = true
+    await expect(
+      tool.execute(
+        { action: 'publish', root, plan: JSON.stringify(planFor(window, [candidate])) },
+        {} as never,
+      ),
+    ).rejects.toThrow(/repository identity/u)
+    expect(existsSync(defaultPlanFile(root))).toBe(true)
+    expect(loadProgress(progressFile(root)).pending).toEqual(window)
+
+    // The session resumes past the window and the re-collection is empty.
+    fake.repoViewFailure = false
+    const resumed = (await tool.execute(
+      { action: 'publish', root, plan: JSON.stringify(planFor(window, [])) },
+      {} as never,
+    )) as { created: number[] }
+    expect(resumed.created).toHaveLength(1)
+    expect(fake.issues).toHaveLength(1)
+    expect(fake.issues[0]?.body).toContain('<!-- dsh-studio:retro-key=repo-check-loss-1 -->')
+    const committed = loadProgress(progressFile(root))
+    expect(committed.pending).toBeUndefined()
+    expect(committed.processed).toEqual({ session: 2 })
+    expect(existsSync(defaultPlanFile(root))).toBe(false)
+    expect(existsSync(positions)).toBe(false)
+  })
+
+  it('saves the window-bound plan before the repeated label check', async () => {
+    const root = await tempRepo()
+    const fake = new FakeGitHub()
+    const window = firstWindow()
+    const positions = join(root, '.dsh', 'session-retro', positionsFileName(window))
+    await mkdir(dirname(positions), { recursive: true })
+    await writeFile(
+      positions,
+      `${JSON.stringify({ from: window.from, to: window.to, processed: { session: 3 } })}\n`,
+      'utf8',
+    )
+    const tool = buildPublishTool({
+      resolveRoot: () => root,
+      command: fake.command,
+      now: () => NOW,
+      token: () => Promise.resolve(APP_TOKEN),
+    })
+    await tool.execute({ action: 'preflight', root }, {} as never)
+    await tool.execute({ action: 'inventory', root }, {} as never)
+    const candidate = safeCandidate('label-check-loss-1', 1)
+
+    // The repeated label read inside publish fails after a successful preflight
+    // and inventory; the staged copy is consumed, so only the saved plan can
+    // recover the candidate.
+    fake.labelListFailure = true
+    await expect(
+      tool.execute(
+        { action: 'publish', root, plan: JSON.stringify(planFor(window, [candidate])) },
+        {} as never,
+      ),
+    ).rejects.toThrow(/missing retro labels/u)
+    expect(existsSync(defaultPlanFile(root))).toBe(true)
+    expect(loadProgress(progressFile(root)).pending).toEqual(window)
+
+    // The session resumes past the window and the re-collection is empty.
+    fake.labelListFailure = false
+    const resumed = (await tool.execute(
+      { action: 'publish', root, plan: JSON.stringify(planFor(window, [])) },
+      {} as never,
+    )) as { created: number[] }
+    expect(resumed.created).toHaveLength(1)
+    expect(fake.issues).toHaveLength(1)
+    expect(fake.issues[0]?.body).toContain('<!-- dsh-studio:retro-key=label-check-loss-1 -->')
+    const committed = loadProgress(progressFile(root))
+    expect(committed.pending).toBeUndefined()
+    expect(committed.processed).toEqual({ session: 3 })
+    expect(existsSync(defaultPlanFile(root))).toBe(false)
+    expect(existsSync(positions)).toBe(false)
+  })
+
+  it('restores the previous saved plan when the incoming plan is rejected', async () => {
+    const root = await tempRepo()
+    const fake = new FakeGitHub()
+    const window = firstWindow()
+    const tool = buildPublishTool({
+      resolveRoot: () => root,
+      command: fake.command,
+      now: () => NOW,
+      token: () => Promise.resolve(APP_TOKEN),
+    })
+    await tool.execute({ action: 'preflight', root }, {} as never)
+
+    // A refused create leaves the first plan saved for the recovery retry.
+    fake.failCreates = true
+    const firstPlan = `${JSON.stringify(planFor(window, [safeCandidate('saved-plan-0001', 1)]))}\n`
+    await expect(
+      tool.execute({ action: 'publish', root, plan: firstPlan }, {} as never),
+    ).rejects.toThrow(/create refused/u)
+    expect(readFileSync(defaultPlanFile(root), 'utf8')).toBe(firstPlan)
+
+    // The re-collection adds a candidate the sanitizer rejects; the saved copy
+    // must stay the previous one, not the rejected re-collection.
+    fake.failCreates = false
+    const sessionId = ['123e4567', 'e89b', '12d3', 'a456', '426614174000'].join('-')
+    const rejected = safeCandidate('saved-plan-0002', 2)
+    const rejectedPlan = `${JSON.stringify(
+      planFor(window, [
+        { ...rejected, body: `${rejected.body ?? ''}\n\n<!-- note ${sessionId} -->` },
+      ]),
+    )}\n`
+    await expect(
+      tool.execute({ action: 'publish', root, plan: rejectedPlan }, {} as never),
+    ).rejects.toThrow(/session identifier/u)
+    expect(readFileSync(defaultPlanFile(root), 'utf8')).toBe(firstPlan)
+    expect(fake.issues).toEqual([])
+
+    // The restored plan is still the one the next empty re-collection applies.
+    const resumed = (await tool.execute(
+      { action: 'publish', root, plan: JSON.stringify(planFor(window, [])) },
+      {} as never,
+    )) as { created: number[] }
+    expect(resumed.created).toHaveLength(1)
+    expect(fake.issues).toHaveLength(1)
+    expect(fake.issues[0]?.body).toContain('<!-- dsh-studio:retro-key=saved-plan-0001 -->')
   })
 })
 

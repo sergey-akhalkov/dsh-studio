@@ -160,12 +160,6 @@ export type PreflightResult = {
 };
 /** Verify the prerequisites and freeze the window under the publisher lock. */
 export declare function preflight(command: Command, root: string, now: number): PreflightResult;
-/** Run preflight for publication; the caller already holds the publisher lock. */
-export declare function prepareWindow(command: Command, root: string, now: number): {
-    window: PendingWindow;
-    progress: Progress;
-    repository: string;
-};
 /** One issue with the fields publication reads. */
 export interface Issue {
     readonly number: number;
