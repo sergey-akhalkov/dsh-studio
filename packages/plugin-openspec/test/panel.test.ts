@@ -408,6 +408,7 @@ const NO_DELTAS: ChangeDetail = { ...FULL, deltas: [], specs: [] }
 const NO_DESIGN: ChangeDetail = {
   ...FULL,
   artifacts: { proposal: '# Why', design: null, tasks: '## Group\n- [ ] task' },
+  presence: { ...FULL.presence!, design: false },
 }
 
 /** A pre-redesign response body: deltas only as raw Markdown. */
@@ -5749,6 +5750,91 @@ describe('OpenSpec panel snapshot paint', () => {
     await settle()
     body.render()
     expect(labels()).toEqual(['Changes 1', 'Specs 0', 'Archive 3'])
+    body.destroy()
+  })
+
+  it('keeps a present Design available and loads it independently of the held bodies read', async () => {
+    const bodies = deferred<Response>()
+    const design = deferred<Response>()
+    const header = (requested: string): unknown => ({
+      change: {
+        name: 'add-auth',
+        status: 'in-progress',
+        completedTasks: 1,
+        totalTasks: 2,
+        artifacts: {
+          proposal: requested === 'design' ? null : '# Why',
+          design: requested === 'design' ? '# Design loaded' : null,
+          tasks: null,
+        },
+        specs: [],
+        modified: '2026-11-05T14:03:00',
+        presence: { proposal: true, design: true, tasks: true, specs: 1 },
+        initial: requested === 'design' ? 'design' : 'proposal',
+      },
+      pending: ['bodies', 'deltas', 'tasks', 'commit'],
+      parts: true,
+      workspace: 'w',
+      version: 0,
+    })
+    const fetchMock = vi.fn((url: string) => {
+      const target = String(url)
+      if (target.includes('part=bodies')) return bodies.promise
+      if (target.includes('part=commit')) return Promise.resolve(response({ commit: null }))
+      if (target.includes('fast=1') && target.includes('artifact=design')) return design.promise
+      return Promise.resolve(response(header('auto')))
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const tab = fakeTab(changeAddress('add-auth'))
+    const body = mount(ChangeBody as never, changeProps({ tab: tab.tab }) as never)
+    const view = (): unknown => ChangeView(viewProps(body.tree, ChangeView) as never)
+    body.render()
+    await settle()
+    body.render()
+    const options = (): Array<{ value: string; label: string; disabled?: boolean }> =>
+      tabControl(view()).props.options as Array<{
+        value: string
+        label: string
+        disabled?: boolean
+      }>
+    const designOption = options().find((option) => option.value === 'design')
+    expect(designOption?.disabled).toBe(false)
+    expect(options().find((option) => option.value === 'specs')?.label).toBe('Specs (1)')
+    expect(typed(view(), 'MarkdownText')[0]?.props.text).toBe('# Why')
+
+    // Selecting Design starts its own fast artifact request while bodies is held.
+    ;(tabControl(view()).props.onChange as (next: string) => void)('design')
+    body.render()
+    await settle()
+    body.render()
+    expect(
+      fetchMock.mock.calls.some(([url]) => {
+        const target = String(url)
+        return target.includes('fast=1') && target.includes('artifact=design')
+      }),
+    ).toBe(true)
+    expect(textOf(view())).toContain('Loading…')
+
+    design.resolve(response(header('design')))
+    await settle()
+    body.render()
+    expect(typed(view(), 'MarkdownText')[0]?.props.text).toBe('# Design loaded')
+
+    // A failed bodies peer keeps Design usable and offers Retry.
+    bodies.resolve(response({ error: 'the bodies read failed' }, false))
+    await settle()
+    body.render()
+    expect(typed(view(), 'MarkdownText')[0]?.props.text).toBe('# Design loaded')
+    expect(textOf(body.tree)).toContain('the bodies read failed')
+    expect(options().find((option) => option.value === 'design')?.disabled).toBe(false)
+    click(buttonByText(body.tree, 'Retry') as Found)
+    await settle()
+    expect(
+      fetchMock.mock.calls.some(([url]) => {
+        const target = String(url)
+        return target.includes('fresh=1') && target.includes('artifact=design')
+      }),
+    ).toBe(true)
     body.destroy()
   })
 })

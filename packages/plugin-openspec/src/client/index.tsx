@@ -1219,7 +1219,7 @@ type ChangePart = 'bodies' | 'deltas' | 'tasks' | 'commit'
 
 interface ChangeReadOptions {
   readonly sessionId?: string
-  readonly fast: (fresh: ReadFreshness) => Promise<ChangeHeaderResponse>
+  readonly fast: (fresh: ReadFreshness, artifact?: ArtifactKind) => Promise<ChangeHeaderResponse>
   /** The older single extra read, used when the Host does not serve parts. */
   readonly rest: () => Promise<ChangeExtraResponse>
   readonly bodies: () => Promise<PartRead<ChangeBodies>>
@@ -1262,8 +1262,9 @@ function useChangeRead(options: ChangeReadOptions): ReadHandle<ChangeDetail> & {
   const base = useRef<ChangeDetail | undefined>(undefined)
   const parts = useRef<ChangeParts>({})
   const requested = useRef(new Set<ChangePart>())
+  const artifactRequests = useRef(new Set<ArtifactKind>())
   const due = useRef(new Set<ChangePart>())
-  const failures = useRef(new Map<ChangePart, string>())
+  const failures = useRef(new Map<string, string>())
   // Only a Host that advertised parts is asked for them; an older one uses rest.
   const servesParts = useRef(false)
   // The binding the retained parts and the painted header describe. A part from
@@ -1285,6 +1286,7 @@ function useChangeRead(options: ChangeReadOptions): ReadHandle<ChangeDetail> & {
     parts.current = {}
     binding.current = {}
     requested.current.clear()
+    artifactRequests.current.clear()
     due.current.clear()
     failures.current.clear()
     busy.current = false
@@ -1382,12 +1384,68 @@ function useChangeRead(options: ChangeReadOptions): ReadHandle<ChangeDetail> & {
     for (const part of changePartsFor(base.current, artifact, base.current.archived === true)) {
       requestPart(part)
     }
+    if (artifact === undefined || artifact === 'specs') return
+    const effective = mergeChangeParts(base.current, parts.current)
+    if (
+      effective.artifacts[artifact] !== null ||
+      !hasArtifact(effective, artifact) ||
+      !(effective.pending ?? []).includes('bodies') ||
+      artifactRequests.current.has(artifact)
+    ) {
+      return
+    }
+    // The fast header confirmed this artifact exists but deferred its body:
+    // read it on demand so a held or failed bodies peer cannot hide it.
+    artifactRequests.current.add(artifact)
+    const current = sequence.current
+    const readArtifact = options.fast(false, artifact)
+    void readArtifact.then(
+      (response) => {
+        if (sequence.current !== current) return
+        const next = response.change
+        const bound = binding.current
+        if (
+          (next.workspace !== undefined &&
+            bound.workspace !== undefined &&
+            next.workspace !== bound.workspace) ||
+          (next.version !== undefined &&
+            bound.version !== undefined &&
+            next.version < bound.version)
+        ) {
+          return
+        }
+        const body = next.artifacts[artifact]
+        if (body === null || base.current === undefined) return
+        base.current = {
+          ...base.current,
+          artifacts: { ...base.current.artifacts, [artifact]: body },
+          ...(next.modified === null ? {} : { modified: next.modified }),
+        }
+        failures.current.delete(`artifact:${artifact}`)
+        setFailure(
+          failures.current.size === 0 ? undefined : [...failures.current.values()].join(' '),
+        )
+        publish()
+      },
+      (error: unknown) => {
+        if (sequence.current !== current) return
+        if (error instanceof StaleBindingError) return
+        if (error instanceof SessionLostError) {
+          fail(error)
+          return
+        }
+        const message = error instanceof Error ? error.message : String(error)
+        failures.current.set(`artifact:${artifact}`, message)
+        setFailure([...failures.current.values()].join(' '))
+      },
+    )
   }
   const reload = (fresh: ReadFreshness = false): void => {
     const current = sequence.current + 1
     sequence.current = current
     started.current = true
     busy.current = true
+    artifactRequests.current.clear()
     if (shown.current === undefined) setState(LOADING)
     else setRefreshing(true)
     options.fast(fresh).then(
@@ -1481,6 +1539,7 @@ function useChangeRead(options: ChangeReadOptions): ReadHandle<ChangeDetail> & {
     parts.current = {}
     binding.current = {}
     requested.current.clear()
+    artifactRequests.current.clear()
     due.current.clear()
     failures.current.clear()
     busy.current = false
@@ -2094,8 +2153,8 @@ export function ChangeBody(props: ChangeBodyProps): ReactNode {
   selected.current = artifact ?? props.initialArtifact
   const read = useChangeRead({
     sessionId,
-    fast: (fresh) =>
-      requestChangeFast(sessionId, name, archived, fresh, selected.current ?? 'auto'),
+    fast: (fresh, requested) =>
+      requestChangeFast(sessionId, name, archived, fresh, requested ?? selected.current ?? 'auto'),
     rest: () => requestChangeRest(sessionId, name, archived),
     bodies: () => requestChangeBodies(sessionId, name, archived),
     deltas: () => requestChangeDeltas(sessionId, name, archived),
@@ -3464,7 +3523,9 @@ function capabilityList(change: ChangeDetail): string[] {
 /** Tab label: the shared word, with the delta count where it matters. */
 function artifactLabel(kind: ArtifactKind, change: ChangeDetail, t: Translate): string {
   if (kind !== 'specs') return t(`artifact.${kind}`)
-  return `${t('artifact.specs')} (${String(capabilityList(change).length)})`
+  const listed = capabilityList(change).length
+  const count = listed > 0 ? listed : (change.presence?.specs ?? 0)
+  return `${t('artifact.specs')} (${String(count)})`
 }
 
 /** Whether the header's file facts state that this artifact exists. */
@@ -3507,6 +3568,15 @@ function artifactBody(
     })
   }
   if (artifact === 'tasks') {
+    if (
+      deferred &&
+      artifactKnown(change, 'tasks') &&
+      change.artifacts.tasks === null &&
+      (change.taskFiles?.length ?? 0) === 0 &&
+      (change.taskFilePaths?.length ?? 0) === 0
+    ) {
+      return <p className="dsh-openspec-state">{t('state.loading')}</p>
+    }
     return TaskChecklist({
       content: change.artifacts.tasks,
       files: change.taskFiles,

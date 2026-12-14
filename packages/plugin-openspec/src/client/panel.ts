@@ -1161,10 +1161,11 @@ export function hasArtifact(change: ChangeDetail, kind: ArtifactKind): boolean {
       change.artifacts.tasks !== null ||
       (change.taskFiles?.length ?? 0) > 0 ||
       (change.taskFilePaths?.length ?? 0) > 0 ||
+      change.presence?.tasks === true ||
       (change.archived !== true && change.totalTasks > 0)
     )
   }
-  return change.artifacts[kind] !== null
+  return change.artifacts[kind] !== null || change.presence?.[kind] === true
 }
 
 /** Distinct capabilities a delta list touches, in order. */
