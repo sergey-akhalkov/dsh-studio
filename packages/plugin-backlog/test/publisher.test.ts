@@ -823,6 +823,47 @@ describe('issue publisher', () => {
     expect(record?.pendingEvents).toBeUndefined()
   })
 
+  it('confirms a delivered event across a priority change instead of reopening for it', async () => {
+    const { root, github, config } = await setup()
+    const title = 'Slow checkout'
+    const fingerprint = fingerprintOf('exploratory', title)
+    const publish = (occurrence: string, labels: string[]): ReturnType<typeof publishDraft> =>
+      publishDraft(
+        input(root, github, config, {
+          occurrence,
+          labels,
+          body: `The checkout is slow in ${occurrence}.`,
+        }),
+      )
+    expect(await publish('window-1', ['priority:P2'])).toMatchObject({ action: 'created' })
+    // The w2 comment lands under its priority label, then its read-back fails.
+    github.failAfterComment = true
+    await expect(publish('window-2', ['priority:P1'])).rejects.toThrow(/transient read failure/u)
+    // The next event changes the priority. Its own required labels must not
+    // describe w2: the labels the issue actually carries prove w2 was delivered.
+    expect(await publish('window-3', ['priority:P2'])).toMatchObject({
+      action: 'commented',
+      issue: 1,
+    })
+    // The owner closes the issue: a repeat of w2 is finished work, so it neither
+    // reopens the issue nor sends its comment a second time.
+    const issue = github.issues[0]
+    if (issue === undefined) throw new Error('the first issue is missing')
+    issue.state = 'CLOSED'
+    expect(await publish('window-2', ['priority:P1'])).toMatchObject({
+      action: 'unchanged',
+      issue: 1,
+    })
+    expect(issue.state).toBe('CLOSED')
+    expect(callsOf(github, 'issue', 'reopen')).toHaveLength(0)
+    expect(issue.comments).toHaveLength(2)
+    // The delivered w2 is history, confirmed by the labels the issue carries.
+    const record = await readPublication(root, 'exploratory')
+    expect(record?.findings[fingerprint]?.occurrences).toEqual(['window-1', 'window-2', 'window-3'])
+    expect(record?.pendingEvents).toBeUndefined()
+    expect(record?.findings[fingerprint]?.lastOccurrence).toBe('window-3')
+  })
+
   it('never exceeds the registry cap through the public tool', async () => {
     const root = await tempRoot()
     await writeIdentity(root, IDENTITY)
