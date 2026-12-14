@@ -188,6 +188,7 @@ export interface PublicationSelection {
     readonly candidate?: Candidate;
     readonly gap?: RankedMeasurementGap;
     readonly missingMeasurement?: string;
+    readonly mechanism?: string;
     readonly acceptance?: readonly string[];
 }
 /**

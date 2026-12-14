@@ -1453,6 +1453,8 @@ describe('review regressions', () => {
           id: 'private-partial',
           component: 'workflows',
           mechanism: 'admission wait',
+          interval: '7d',
+          acceptance: ['admission below 2 minutes'],
           coverage: 'partial',
         },
       ],
@@ -1464,6 +1466,8 @@ describe('review regressions', () => {
           id: 'private-partial',
           component: 'workflows',
           mechanism: 'admission wait',
+          interval: '7d',
+          acceptance: ['admission below 2 minutes'],
           coverage: 'partial',
           remainder: {
             mechanism: 'queue scheduling wait',

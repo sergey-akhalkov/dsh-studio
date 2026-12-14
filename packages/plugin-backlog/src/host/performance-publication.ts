@@ -14,7 +14,7 @@ import {
 } from './performance-contract.js'
 import { type RankedMeasurementGap, rankMeasurementGaps } from './performance-ranking.js'
 import { readPerformanceWindowRecords } from './performance-window.js'
-import { fingerprintOf } from './publisher.js'
+import { fingerprintOf, publishableLabelConflict } from './publisher.js'
 
 /**
  * Performance publication decisions: canonical identity and titles, the frozen
@@ -209,6 +209,10 @@ export function performanceDraftLabelsConflict(
   if (conflict !== undefined) return conflict
   if (rawLabels.some((label) => label.trim() === '' || label !== label.trim())) {
     return 'draft labels must be non-empty trimmed strings'
+  }
+  for (const label of rawLabels) {
+    const conflict = publishableLabelConflict(label, config.labels.approval)
+    if (conflict !== undefined) return conflict
   }
   if (!rawLabels.includes(PERFORMANCE_LABEL)) {
     const variant = rawLabels.some((label) => label.trim().toLowerCase() === PERFORMANCE_LABEL)
@@ -485,6 +489,31 @@ function criteriaMatch(
   return true
 }
 
+/**
+ * Criteria are confirmed either by structured fields or, for content-bearing
+ * records (issues and PRs), by the text itself. Missing fields never act as a
+ * wildcard when the candidate states criteria.
+ */
+function criteriaConfirmed(
+  entry: {
+    readonly interval?: string
+    readonly acceptance?: readonly string[]
+  },
+  candidate: Candidate,
+  text: string | undefined,
+): boolean {
+  if (!criteriaMatch(entry, candidate)) return false
+  if (entry.interval === undefined && candidate.interval !== undefined) {
+    if (text === undefined || !mentions(text, candidate.interval)) return false
+  }
+  const acceptance = candidate.acceptance ?? candidate.gap?.acceptance
+  if (entry.acceptance === undefined && acceptance !== undefined && acceptance.length > 0) {
+    if (text === undefined) return false
+    if (!acceptance.every((criterion) => mentions(text, criterion))) return false
+  }
+  return true
+}
+
 function issueMatches(candidate: Candidate, issue: ExistingIssue): boolean {
   const parsed = parseCanonicalTitle(issue.title)
   const component = normalizeIdentityPart(candidate.component)
@@ -498,7 +527,7 @@ function issueMatches(candidate: Candidate, issue: ExistingIssue): boolean {
       return false
     }
     if (issue.type !== undefined && issue.type !== candidate.type) return false
-    return criteriaMatch(issue, candidate)
+    return criteriaConfirmed(issue, candidate, `${issue.title}\n${issue.body ?? ''}`)
   }
   const text = `${issue.title}\n${issue.body ?? ''}`
   if (!mentions(text, candidate.component) || !mentions(text, part)) return false
@@ -514,7 +543,7 @@ function issueMatches(candidate: Candidate, issue: ExistingIssue): boolean {
   if (candidate.type === 'measurement-gap' && normalizedText.includes('[performance][optimize]')) {
     return false
   }
-  return criteriaMatch(issue, candidate)
+  return criteriaConfirmed(issue, candidate, text)
 }
 
 /**
@@ -566,7 +595,7 @@ export function reconcilePerformanceCandidate(
   for (const issue of allIssues) {
     if (parseCanonicalTitle(issue.title) === undefined) continue
     if (performanceFingerprint(issue.title) !== candidateFingerprint) continue
-    if (criteriaMatch(issue, candidate)) continue
+    if (criteriaConfirmed(issue, candidate, `${issue.title}\n${issue.body ?? ''}`)) continue
     const appOwned =
       issue.appAuthor === true ||
       (existing.appLogin !== undefined && issue.author === existing.appLogin)
@@ -620,6 +649,18 @@ export function reconcilePerformanceCandidate(
         ...relatedFields,
       }
     }
+    if (parseCanonicalTitle(issue.title) === undefined) {
+      return {
+        candidateId: candidate.id,
+        identity,
+        status: 'covered',
+        action: 'none',
+        coverage: 'full',
+        reason: `app-authored equivalent issue #${String(issue.number)} is not a canonical performance title; keep the association private and do not comment or reopen it`,
+        references: linkReferences,
+        ...relatedFields,
+      }
+    }
     const closed = issue.state === 'CLOSED'
     return {
       candidateId: candidate.id,
@@ -639,11 +680,19 @@ export function reconcilePerformanceCandidate(
   }
   const matchesChange = (entry: ExistingChange): boolean =>
     (entry.type === undefined || entry.type === candidate.type) &&
-    (entry.component === undefined || normalizeIdentityPart(entry.component) === component) &&
-    (entry.mechanism === undefined || normalizeIdentityPart(entry.mechanism) === normalizedPart) &&
-    criteriaMatch(entry, candidate)
-  for (const change of existing.activeChanges ?? []) {
-    if (!matchesChange(change)) continue
+    entry.component !== undefined &&
+    normalizeIdentityPart(entry.component) === component &&
+    entry.mechanism !== undefined &&
+    mechanismsEquivalent(normalizeIdentityPart(entry.mechanism), normalizedPart) &&
+    criteriaConfirmed(entry, candidate, undefined)
+  const matchedChanges = (existing.activeChanges ?? [])
+    .filter(matchesChange)
+    .sort(
+      (left, right) =>
+        (left.coverage === right.coverage ? 0 : left.coverage === 'full' ? -1 : 1) ||
+        left.name.localeCompare(right.name),
+    )
+  for (const change of matchedChanges) {
     if (change.association === 'uncertain') {
       return {
         candidateId: candidate.id,
@@ -739,22 +788,7 @@ export function reconcilePerformanceCandidate(
     if (pullMechanism === undefined || !mechanismsEquivalent(pullMechanism, normalizedPart)) {
       continue
     }
-    if (!criteriaMatch(pull, candidate)) continue
-    if (
-      pull.interval === undefined &&
-      candidate.interval !== undefined &&
-      !mentions(text, candidate.interval)
-    ) {
-      continue
-    }
-    const acceptance = candidate.acceptance ?? candidate.gap?.acceptance
-    if (
-      pull.acceptance === undefined &&
-      acceptance !== undefined &&
-      !acceptance.every((criterion) => mentions(text, criterion))
-    ) {
-      continue
-    }
+    if (!criteriaConfirmed(pull, candidate, text)) continue
     if (pull.association === 'uncertain') {
       return {
         candidateId: candidate.id,
@@ -783,7 +817,7 @@ export function reconcilePerformanceCandidate(
       (record.type === undefined || record.type === candidate.type) &&
       normalizeIdentityPart(record.component) === component &&
       normalizeIdentityPart(record.mechanism) === normalizedPart &&
-      criteriaMatch(record, candidate)
+      criteriaConfirmed(record, candidate, undefined)
     ) {
       if (record.association === 'uncertain') {
         return {
@@ -880,6 +914,7 @@ export interface PublicationSelection {
   readonly candidate?: Candidate
   readonly gap?: RankedMeasurementGap
   readonly missingMeasurement?: string
+  readonly mechanism?: string
   readonly acceptance?: readonly string[]
 }
 
@@ -935,6 +970,7 @@ export function selectPerformanceFinding(input: {
     const reconciled = reconciliationById.get(candidate.id) ?? fallback(candidate)
     if (!publicAction(reconciled)) continue
     const mechanism = reconciled.uncoveredRemainder?.mechanism ?? candidate.mechanism
+    const acceptance = reconciled.uncoveredRemainder?.acceptance ?? candidate.acceptance
     const title =
       reconciled.uncoveredRemainder === undefined && reconciled.canonicalTitle !== undefined
         ? reconciled.canonicalTitle
@@ -965,6 +1001,8 @@ export function selectPerformanceFinding(input: {
       totalRanked: order.length,
       reason: reconciled.reason,
       references: reconciled.references,
+      mechanism,
+      ...(acceptance === undefined ? {} : { acceptance }),
       candidate,
     }
   }
@@ -1021,6 +1059,7 @@ export function selectPerformanceFinding(input: {
       candidate,
       gap: adjustedGap,
       missingMeasurement: missing,
+      mechanism: reconciled.uncoveredRemainder?.mechanism ?? candidate.mechanism,
       acceptance,
     }
   }
@@ -1320,32 +1359,50 @@ function acceptanceMinimumSamples(acceptance: readonly string[] | undefined): nu
   const nouns = '(?:observations?|samples?|runs?|measurements?|trials?|forms?)'
   const modifiers = '(?:[a-z0-9-]+\\s+){0,4}?'
   const numeric = new RegExp(
-    `(?:minimum(?:\\s+of)?|at\\s+least|min\\.?|>=|≥|no\\s+fewer\\s+than|not\\s+less\\s+than)\\s+(\\d+)\\s+${modifiers}${nouns}\\b`,
+    `(?:minimum(?:\\s+of)?|at\\s+least|min\\.?|>=|no\\s+fewer\\s+than|not\\s+less\\s+than)\\s*(\\d+)\\s+${modifiers}${nouns}\\b`,
     'giu',
   )
   const wordPattern = new RegExp(
-    `(?:minimum(?:\\s+of)?|at\\s+least|min\\.?)\\s+([a-z]+)\\s+${modifiers}${nouns}\\b`,
+    `(?:minimum(?:\\s+of)?|at\\s+least|min\\.?)\\s*([a-z]+)\\s+${modifiers}${nouns}\\b`,
     'giu',
   )
   const reverseNumeric = new RegExp(
-    `(\\d+)\\s+${modifiers}${nouns}\\s+(?:or\\s+more|minimum)\\b`,
+    `(\\d+)\\s*\\+?\\s+${modifiers}${nouns}\\s+(?:or\\s+more|minimum)\\b`,
+    'giu',
+  )
+  const plusNumeric = new RegExp(`(\\d+)\\s*\\+\\s*${nouns}\\b`, 'giu')
+  const leadingOrMoreNumeric = new RegExp(
+    `(\\d+)\\s*(?:\\+|or\\s+more)\\s+${modifiers}${nouns}\\b`,
+    'giu',
+  )
+  const trailingOperatorNumeric = new RegExp(
+    `${nouns}\\s*(?:>=|minimum(?:\\s+of)?|at\\s+least|min\\.?)\\s*(\\d+)\\b`,
     'giu',
   )
   const reverseWord = new RegExp(
     `([a-z]+)\\s+${modifiers}${nouns}\\s+(?:or\\s+more|minimum)\\b`,
     'giu',
   )
+  const leadingOrMoreWord = new RegExp(`([a-z]+)\\s+or\\s+more\\s+${modifiers}${nouns}\\b`, 'giu')
+  const trailingOperatorWord = new RegExp(
+    `${nouns}\\s*(?:minimum(?:\\s+of)?|at\\s+least|min\\.?)\\s*([a-z]+)\\b`,
+    'giu',
+  )
   for (const criterion of acceptance ?? []) {
-    const text = criterion.trim().toLowerCase()
-    for (const match of text.matchAll(numeric)) {
-      const value = Number(match[1])
-      if (Number.isFinite(value) && value > 0) required = Math.max(required ?? 0, value)
+    const text = criterion.trim().toLowerCase().replaceAll('≥', '>=').replaceAll('≤', '<=')
+    for (const pattern of [
+      numeric,
+      reverseNumeric,
+      plusNumeric,
+      leadingOrMoreNumeric,
+      trailingOperatorNumeric,
+    ]) {
+      for (const match of text.matchAll(pattern)) {
+        const value = Number(match[1])
+        if (Number.isFinite(value) && value > 0) required = Math.max(required ?? 0, value)
+      }
     }
-    for (const match of text.matchAll(reverseNumeric)) {
-      const value = Number(match[1])
-      if (Number.isFinite(value) && value > 0) required = Math.max(required ?? 0, value)
-    }
-    for (const pattern of [wordPattern, reverseWord]) {
+    for (const pattern of [wordPattern, reverseWord, leadingOrMoreWord, trailingOperatorWord]) {
       for (const match of text.matchAll(pattern)) {
         const word = match[1]
         const value = word === undefined ? undefined : NUMBER_WORDS[word]

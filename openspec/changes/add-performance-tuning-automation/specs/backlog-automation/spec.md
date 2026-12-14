@@ -24,10 +24,11 @@ of three issues.
 The registry SHALL include `performance-tuning` of kind `discovery` with skill
 `backlog-performance-tuning`, disabled by default, with recurrence
 `DTSTART:20260101T030000Z\nRRULE:FREQ=DAILY` and cap 1. Its one-finding-per-window rule SHALL remain
-effective independently of the configured new-issue cap. Its recurrence accepts `FREQ=DAILY` with optional
-positive `INTERVAL` calculated from DTSTART; unsupported RRULE parameters are refused before any schedule
-create or update. Completed windows before a changed DTSTART remain valid history and the active grid
-derives recovery.
+effective independently of the configured new-issue cap. Its recurrence is validated by one shared parser at registry load before any
+copy or sync: one UTC `DTSTART:...Z` line plus `FREQ=DAILY` with at most one optional positive `INTERVAL`;
+a non-UTC DTSTART, duplicate parameter, or unsupported RRULE is refused while the old registry and
+schedule remain unchanged. Completed windows store their active schedule membership, so a changed DTSTART
+or INTERVAL keeps old completed windows valid history and recovery uses the active grid only.
 
 The performance discovery job SHALL pass `performance-optimization` as a draft label. The existing
 registry label map SHALL remain unchanged. An enabled performance job SHALL require that label and its
@@ -93,6 +94,16 @@ ownership records and MUST NOT require an entry in the configured job registry.
 - **WHEN** the owner changes the performance recurrence or disables the job and runs sync
 - **THEN** sync updates or removes its owned task without changing persistent issue tasks or other
   schedules
+
+#### Scenario: Performance RRULE is invalid before copy or sync
+
+- **WHEN** the registry sets a non-UTC DTSTART, duplicate INTERVAL, or unsupported performance RRULE parameter
+- **THEN** loading refuses it before any registry copy or schedule create/update and the previous configuration remains intact
+
+#### Scenario: Only INTERVAL changes with the same DTSTART
+
+- **WHEN** the owner syncs FREQ=DAILY;INTERVAL=2 with the previous DTSTART while a completed window already exists
+- **THEN** the old window remains valid history and claim/recover proceed on the new two-day grid
 
 #### Scenario: A performance prerequisite is missing
 
@@ -202,7 +213,10 @@ comment. A closed recurrence SHALL reopen the canonical issue.
 The publisher SHALL read open and closed records through the labelled scope, verify a saved canonical
 issue number first by number (author, marker, labels), and before proving absence perform a complete
 unlabelled marker-only search, because the label is only a scope hint. A bounded full list never proves
-absence. The publisher SHALL enforce the configured deterministic publication cap per discovery job. It
+absence. Missing/incomplete author data SHALL be distinguished from a confirmed foreign author: an
+unlabelled marker with incomplete author stops publication and preserves the unfinished-create note
+instead of clearing it or creating a duplicate; a confirmed foreign author does not count as the app's
+publication. The publisher SHALL enforce the configured deterministic publication cap per discovery job. It
 MUST NOT delete an issue, edit an existing issue description, apply an owner request or approval label,
 or publish secrets, machine paths, session quotations, session identifiers, or private operational data.
 The dedicated Host operation for the public issue session marker SHALL remain the sole exception for a
@@ -276,6 +290,11 @@ clear the record under the publication lock; an indeterminate result without tha
 
 - **WHEN** the create record is still pending and a complete unlabelled marker-only list proves the issue absent
 - **THEN** the note is cleared under the lock and the next attempt creates normally with no stale record blocking it
+
+#### Scenario: An unlabelled marker has incomplete author data
+
+- **WHEN** a lost-create retry finds an unlabelled issue carrying the finding's marker but the list response omits its author
+- **THEN** publication stops with a private diagnostic, the pending note is preserved, and no second issue is created
 
 #### Scenario: A marker is lost after an accepted create
 

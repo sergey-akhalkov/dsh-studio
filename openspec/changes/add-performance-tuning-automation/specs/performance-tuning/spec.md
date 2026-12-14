@@ -141,6 +141,11 @@ The Host SHALL provide `recover` on `performance_window` for a bound caller with
   missed instants on the new grid exist
 - **THEN** old completed windows remain valid history and only missed instants on the new grid receive `discarded` marks
 
+#### Scenario: INTERVAL changes with the same DTSTART
+
+- **WHEN** a daily window completed before sync and the owner changes only `INTERVAL` to 2 with the same DTSTART
+- **THEN** the old record stays valid history, missed new-grid instants are discarded, and the next claim resolves on the new grid
+
 #### Scenario: An unbound caller requests recovery
 
 - **WHEN** a caller not bound to the enabled performance job requests `recover`
@@ -172,6 +177,16 @@ require a caller bound to the scheduled performance job and SHALL refuse an unbo
 
 - **WHEN** the requested root does not match the authorized main project
 - **THEN** the tool returns `ok: false` with a reason and remedy and reads no unrelated session population
+
+#### Scenario: Bound project has no recorded sessions
+
+- **WHEN** the bound project root is valid but no session ran under it
+- **THEN** the full tool remedy names the bound project without exposing an absolute machine path
+
+#### Scenario: Research sessions are retained across lease handoff
+
+- **WHEN** a claim lease expires and a different session takes over or completes the window
+- **THEN** every session that attempted the research is excluded from later evidence windows
 
 ### Requirement: Research activity is excluded
 
@@ -210,17 +225,22 @@ A successful response SHALL contain `window` with `from`, `to`, and `label`, `mo
 
 ### Requirement: Source-to-candidate assessment
 
-Before ranking, the Host SHALL assess raw production observations. Repeated comparable raw durations with at least three independent samples and positive excess over the fastest attained comparable run SHALL yield an estimated optimization with that run as the `comparable` attainable baseline; otherwise raw observations SHALL yield a bounded measurement gap. No baseline, factor, owner impact, or calibration value may be invented.
+Before ranking, the Host SHALL assess raw production observations. Repeated raw durations may record measured excess over the fastest attained comparable run as a baseline signal, but MUST NOT become verified without evidence of comparability, mechanism, critical-path impact, and verification. Missing-baseline observations stay private unless every D8 condition is demonstrated; no baseline, factor, impact, or calibration value is invented.
 
-#### Scenario: Raw repeated timings select an optimization
+#### Scenario: Raw repeated timings alone do not prove an optimization
 
-- **WHEN** three independent comparable raw runs show a repeatable positive excess over the fastest attained run
-- **THEN** the registered evidence tool returns a verified estimated optimization with its comparable baseline and evidence references
+- **WHEN** three raw runs of one phase differ in duration but have no identified dependencies, critical path, mechanism confirmation, or owner impact
+- **THEN** the registered evidence tool returns at most a measured/signal candidate and no verified optimization or public selection
 
-#### Scenario: Raw timings lack an attainable baseline
+#### Scenario: An insubstantial measurement deficiency stays quiet
 
-- **WHEN** aggregate percentiles or raw timings do not establish a comparable baseline and owner impact
-- **THEN** the registered tool returns a qualifying measurement gap with bounded acceptance criteria rather than a fabricated optimization
+- **WHEN** the only raw observation is a single 1ms phase with no baseline or demonstrated costly blocked decision
+- **THEN** the candidate stays private and selection is quiet with no measurement-gap request
+
+#### Scenario: A substantial unbounded cost may justify a measurement gap
+
+- **WHEN** observed exposure is material, the missing measurement blocks a concrete decision, existing sources do not supply it, and bounded acceptance criteria exist
+- **THEN** the registered tool may return a qualifying measurement gap with bounded acceptance criteria rather than a fabricated optimization
 
 #### Scenario: A required source fails
 
@@ -331,16 +351,18 @@ independently and MUST NOT combine them into a weighted score.
 
 ### Requirement: Impact units
 
-Owner impact SHALL be recoverable minutes per day over merged intervals, engineering impact SHALL be
-recoverable task-minutes per day summed across independent results, and resource impact SHALL preserve
-native measured units. Observed duration without an applied optimization contributes no recoverable
-impact.
+Owner impact SHALL be recoverable minutes per day over merged intervals, engineering impact SHALL be recoverable task-minutes per day summed across independent results, and resource impact SHALL preserve native measured units. Each observation and candidate SHALL carry its native `unit`; only millisecond durations may enter latency ranking, while tokens and tool calls stay separate resource measurements. Observed duration without an applied optimization contributes no recoverable impact.
 
 #### Scenario: Two partially overlapping tasks
 
 - **WHEN** two twenty-minute tasks overlap by ten minutes and no optimization is applied
 - **THEN** the observed work is forty task-minutes, the merged owner window is thirty minutes, and both
   recoverable impacts are zero
+
+#### Scenario: Mixed resource and duration measurements
+
+- **WHEN** one session episode has 60,000ms duration and 100,000 tokens while a verified duration candidate exists
+- **THEN** only the millisecond candidate enters latency ranking, and tokens/tool calls remain separate resource observations with unknown optimized savings
 
 ### Requirement: Ranking mode
 
@@ -591,6 +613,16 @@ The job SHALL reconcile candidates against issues, active changes, PRs, and priv
 - **WHEN** a private record partially covers a measurement gap and proves an uncovered remainder
 - **THEN** selection uses the remainder as the missing measurement, with the remainder's title, fingerprint, and acceptance criteria
 
+#### Scenario: Conflicting criteria appear only in issue or PR body text
+
+- **WHEN** a same-fingerprint canonical issue or related PR has no structured interval/acceptance fields but its body states a different interval or target
+- **THEN** the text does not confirm the candidate criteria and suppresses the public action
+
+#### Scenario: An active change or private record has no confirmed link
+
+- **WHEN** an active change or private record omits component, mechanism, interval, or acceptance fields needed to confirm the candidate's criteria
+- **THEN** it does not suppress the unrelated candidate
+
 #### Scenario: A closed problem returns
 
 - **WHEN** fresh evidence establishes a new unconfirmed occurrence of a previously closed canonical
@@ -836,6 +868,11 @@ The job SHALL compare subsequent supported measurements with the recorded baseli
 
 - **WHEN** comparable follow-up evidence meets the recorded target without an observed guardrail regression
 - **THEN** the private report records the measured improvement and stops routine recurrence comments
+
+#### Scenario: Equivalent numeric minima use the largest requirement
+
+- **WHEN** acceptance criteria use `at least 3 samples` with `≥5 runs`, `>=5 runs`, `5+ samples`, or word-number/`or more` forms
+- **THEN** verification remains pending below five observations and improves only when all criteria and guardrails are met
 
 #### Scenario: No comparable workload occurred
 
