@@ -8,11 +8,11 @@ import { readBacklogConfig } from './config.js';
 import { fetchGithubApi, mintInstallationToken, readPrivateKey, } from './github.js';
 import { buildImplementationTool } from './implementation.js';
 import { buildMonitorTool } from './monitor.js';
-import { PROJECT_EVIDENCE_SERVICE } from './performance-contract.js';
+import { PERFORMANCE_JOB, PROJECT_EVIDENCE_SERVICE, } from './performance-contract.js';
 import { buildPerformanceEvidenceTool } from './performance-evidence.js';
 import { performanceOperationGuard, performancePublishGuard } from './performance-publication.js';
-import { createPerformanceSources, readProjectReviewRecords, readWorkflowPhaseRecords, } from './performance-sources.js';
-import { buildPerformanceWindowTool, readPerformanceWindowRecords } from './performance-window.js';
+import { createPerformanceSources, readProjectReviewEvidence, readVitestMeasurements, readWorkflowPhaseEvidence, } from './performance-sources.js';
+import { buildPerformanceWindowTool, readPerformanceWindowRecords, recordPerformanceRejection, } from './performance-window.js';
 import { buildProposalTool } from './proposal.js';
 import { buildPublishTool } from './publisher.js';
 import { taskBindingFile } from './state.js';
@@ -267,10 +267,45 @@ export function apply(ctx) {
             return service.collectProjectEvidence(query);
         },
     };
+    const expandExclusions = async (query) => {
+        if (query.exclude.length === 0)
+            return query;
+        try {
+            const service = ctx.get('sessionQuery');
+            if (service?.listSessions === undefined)
+                return query;
+            const listed = await service.listSessions();
+            const parentOf = new Map();
+            for (const record of listed) {
+                if (!isRecord(record) || !isRecord(record.header))
+                    continue;
+                const header = record.header;
+                if (typeof header.id !== 'string')
+                    continue;
+                parentOf.set(header.id, typeof header.parentSession === 'string' ? header.parentSession : undefined);
+            }
+            const excluded = new Set(query.exclude);
+            let changed = true;
+            while (changed) {
+                changed = false;
+                for (const [id, parent] of parentOf) {
+                    if (parent !== undefined && excluded.has(parent) && !excluded.has(id)) {
+                        excluded.add(id);
+                        changed = true;
+                    }
+                }
+            }
+            return { ...query, exclude: [...excluded] };
+        }
+        catch {
+            return query;
+        }
+    };
     const performanceSources = createPerformanceSources({
         projectEvidence,
-        workflowPhases: readWorkflowPhaseRecords,
-        reviewRecords: readProjectReviewRecords,
+        workflowPhases: async (query) => readWorkflowPhaseEvidence(await expandExclusions(query)),
+        reviewRecords: async (query) => readProjectReviewEvidence(await expandExclusions(query)),
+        testMeasurements: readVitestMeasurements,
     });
     const boundMainRoot = (exec) => mainRootOf(workspaceOf(exec));
     const sessions = () => {
@@ -329,6 +364,16 @@ export function apply(ctx) {
                 }
                 return performanceOperationGuard(input);
             },
+            onRejected: async (rejected) => {
+                if (rejected.jobId !== PERFORMANCE_JOB)
+                    return;
+                await recordPerformanceRejection({
+                    checkoutPath: rejected.root,
+                    ...(rejected.occurrence === undefined ? {} : { occurrence: rejected.occurrence }),
+                    ...(rejected.runId === undefined ? {} : { runId: rejected.runId }),
+                    reason: `sanitizer rejected the frozen draft: ${rejected.rule}`,
+                });
+            },
         }),
         buildPerformanceEvidenceTool({
             resolveRoot: workspaceOf,
@@ -338,6 +383,13 @@ export function apply(ctx) {
             callerSessionId: callerSessionIdOf,
             readWindows: (checkoutPath) => readPerformanceWindowRecords(checkoutPath),
             sources: performanceSources,
+            researchExclusions: async (exec) => {
+                const root = workspaceOf(exec);
+                const records = await readPerformanceWindowRecords(root);
+                return [
+                    ...new Set(records.flatMap((record) => record.owner?.sessionId === undefined ? [] : [record.owner.sessionId])),
+                ];
+            },
             now: () => Date.now(),
             runStart: sessionStartOf,
         }),
@@ -348,6 +400,7 @@ export function apply(ctx) {
             callerPrompt: callerPromptOf,
             now: () => Date.now(),
             runStart: sessionStartOf,
+            callerSessionId: callerSessionIdOf,
         }),
         buildProposalTool({
             resolveRoot: workspaceOf,

@@ -31,6 +31,15 @@ export const CONFIG: BacklogConfig = {
     exploratory: 'exploratory testing',
     refactoring: 'refactoring',
     priorityPrefix: 'priority:',
+    explore: 'openspec-explore',
+    exploreDone: 'openspec-explore-done',
+    propose: 'openspec-propose',
+    proposeDone: 'openspec-propose-done',
+    changeProposal: 'openspec-change-proposal',
+    applyReady: 'openspec-apply-ready',
+    apply: 'openspec-apply',
+    changeApplying: 'openspec-change-applying',
+    applyDone: 'openspec-apply-done',
   },
   jobs: [
     {

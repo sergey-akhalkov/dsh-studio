@@ -208,8 +208,7 @@ export function selectRankingMode(entries) {
     if (contenders.length === 0)
         return 'insufficient';
     const maxLower = Math.max(...contenders.map((entry) => entry.bounds.lower ?? 0));
-    const material = contenders.filter((entry) => (entry.bounds.upper ?? 0) >= maxLower ||
-        entry.entry.candidate.impact?.confirmed !== undefined);
+    const material = contenders.filter((entry) => (entry.bounds.upper ?? 0) >= maxLower);
     if (material.every((entry) => entry.entry.candidate.impact?.confirmed !== undefined)) {
         return 'confirmed';
     }

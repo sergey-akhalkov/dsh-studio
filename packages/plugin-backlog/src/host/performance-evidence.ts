@@ -78,10 +78,33 @@ export function windowBounds(instant: number, label: WindowLabel): WindowBounds 
 
 const DTSTART = /^DTSTART:(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/mu
 
-/** Parse the registry rrule into its first instant and fixed daily step. */
+/** Parse the registry rrule into its first instant and supported DAILY step. */
 export function recurrenceOf(rrule: string): Recurrence | undefined {
-  const match = DTSTART.exec(rrule)
-  if (match === null || !rrule.includes('FREQ=DAILY')) return undefined
+  const lines = rrule
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line !== '')
+  if (lines.length !== 2) return undefined
+  const start = lines.find((line) => line.startsWith('DTSTART:'))
+  const rule = lines.find((line) => line.startsWith('RRULE:'))
+  if (start === undefined || rule === undefined) return undefined
+  const match = DTSTART.exec(start)
+  if (match === null) return undefined
+  const params = new Map<string, string>()
+  for (const part of rule.slice('RRULE:'.length).split(';')) {
+    const separator = part.indexOf('=')
+    if (separator <= 0) return undefined
+    const key = part.slice(0, separator).toUpperCase()
+    const value = part.slice(separator + 1).toUpperCase()
+    if (params.has(key)) return undefined
+    params.set(key, value)
+  }
+  if (params.get('FREQ') !== 'DAILY') return undefined
+  if ([...params.keys()].some((key) => key !== 'FREQ' && key !== 'INTERVAL')) return undefined
+  const intervalText = params.get('INTERVAL') ?? '1'
+  if (!/^[1-9]\d{0,2}$/u.test(intervalText)) return undefined
+  const interval = Number(intervalText)
+  if (!Number.isSafeInteger(interval) || interval < 1) return undefined
   const [, year, month, day, hour, minute, second] = match
   if (
     year === undefined ||
@@ -101,7 +124,7 @@ export function recurrenceOf(rrule: string): Recurrence | undefined {
     Number(minute),
     Number(second),
   )
-  return Number.isFinite(first) ? { first, intervalMs: DAY_MS } : undefined
+  return Number.isFinite(first) ? { first, intervalMs: DAY_MS * interval } : undefined
 }
 
 const AMBIGUOUS_REMEDY =
@@ -110,7 +133,7 @@ const NOT_DUE_REMEDY =
   'Check the performance job recurrence rule: no recurrence has started at or before this run'
 
 function isTerminal(record: PerformanceWindowRecord): boolean {
-  return record.state === 'published' || record.state === 'quiet'
+  return record.state === 'published' || record.state === 'quiet' || record.state === 'rejected'
 }
 
 function isCursor(record: PerformanceWindowRecord): boolean {
@@ -139,7 +162,11 @@ export function resolveWindowInstant(input: {
     return { status: 'not-due', instant: input.recurrence.first, remedy: NOT_DUE_REMEDY }
   }
   const latest = input.recurrence.first + days * step
-  const cursors = records.filter(isCursor)
+  // Completed windows before a new DTSTART stay in the journal as history of
+  // the previous schedule and do not count as a missed period of the new grid.
+  const cursors = records.filter(
+    (record) => isCursor(record) && record.instant >= input.recurrence.first,
+  )
   const last = cursors.at(-1)
   if (last === undefined) return { status: 'first', instant: latest }
   if (latest <= last.instant) {
@@ -167,7 +194,7 @@ export function reviewCompletionObservation(record: ReviewRecord): PerformanceOb
     durations: completed ? [record.completedAt - record.requestedAt] : [],
     ...(record.runId === undefined ? {} : { runId: record.runId }),
     ...(record.limitations === undefined ? {} : { limitations: record.limitations }),
-    ...(completed ? {} : { coverage: 0 }),
+    coverage: completed ? 1 : 0,
     refs: [
       ...(record.refs ?? []),
       'reviews:requested',
@@ -520,15 +547,67 @@ function scaledRange(
 function candidateOf(merged: MergedObservation, windowDays: number): Candidate {
   const { first } = merged
   const perDay = 1 / windowDays
-  const baseline = selectBaseline(merged.baselines)
+  let baseline = selectBaseline(merged.baselines)
   const percentiles = merged.percentiles ?? percentilesOf(merged.durations)
   const engineering = engineeringOf(merged.taskGraphs, first.id)
   const observedConfirmed = ownerImpactRange(
     merged.ownerWaits.filter((wait) => wait.basis === 'confirmed'),
   )
-  const observedEstimated = ownerImpactRange(
+  let observedEstimated = ownerImpactRange(
     merged.ownerWaits.filter((wait) => wait.basis === 'estimated'),
   )
+  // Convert raw production observations into either an evidence-backed
+  // optimization (only when repeated comparable runs show a measured excess
+  // over the fastest attained comparable execution) or a bounded measurement
+  // gap. No missing baseline, owner impact, or factor is invented here.
+  const rawOnly =
+    merged.baselines.length === 0 &&
+    merged.ownerWaits.length === 0 &&
+    merged.taskGraphs.length === 0 &&
+    merged.gap === undefined &&
+    merged.ownerImpact === undefined &&
+    Object.keys(merged.factors).length === 0
+  let factors = merged.factors
+  let verification = merged.verification
+  let coverage = merged.coverage
+  const positiveDurations = merged.durations.filter(
+    (duration) => Number.isFinite(duration) && duration > 0,
+  )
+  if (rawOnly && percentiles !== undefined) {
+    const fastest = Math.min(...positiveDurations)
+    if (
+      positiveDurations.length >= 2 &&
+      merged.samples >= 3 &&
+      Number.isFinite(fastest) &&
+      fastest < percentiles.p50
+    ) {
+      const excess = percentiles.p50 - fastest
+      baseline = {
+        durationMs: fastest,
+        source: 'comparable',
+        attainable: true,
+        samples: merged.samples,
+        conditions: ['observed comparable execution in the same window'],
+      }
+      observedEstimated = { lowerMs: excess, upperMs: excess }
+      coverage = coverage ?? 1
+      factors = {
+        Q: {
+          score: (coverage ?? 0) >= 0.8 ? 2 : 1,
+          evidence: `measured coverage ${String(coverage ?? 0)} with ${String(merged.samples)} independent samples`,
+        },
+        A: {
+          score: 2,
+          evidence: `direct ${first.source} measurements identify ${first.mechanism}`,
+        },
+        S: {
+          score: merged.samples >= 3 ? 2 : 1,
+          evidence: `${String(merged.samples)} independent comparable samples`,
+        },
+      }
+      verification = `Compare ${first.mechanism} duration in the next comparable window`
+    }
+  }
   const confirmed = merged.conflictConfirmed
     ? undefined
     : scaledRange(observedConfirmed ?? merged.ownerImpact?.confirmed, perDay)
@@ -560,6 +639,44 @@ function candidateOf(merged: MergedObservation, windowDays: number): Candidate {
     percentiles === undefined || baseline === undefined
       ? undefined
       : percentiles.p50 - baseline.durationMs
+  if (rawOnly && percentiles !== undefined && baseline === undefined) {
+    const exposureMs = percentiles.p50 * Math.max(1, merged.occurrences)
+    const acceptance = [
+      `Record at least 3 independent comparable observations of ${first.mechanism}`,
+      `Report an attainable baseline and owner impact for ${first.mechanism}`,
+    ]
+    return {
+      id: first.id,
+      type: 'measurement-gap',
+      component: first.component,
+      lossClass: first.lossClass,
+      mechanism: `measure ${first.mechanism}`,
+      claim: merged.claim,
+      occurrences: merged.occurrences,
+      samples: merged.samples,
+      tasks: merged.tasks,
+      sources: merged.sources,
+      ...(percentiles === undefined ? {} : { percentiles }),
+      impact,
+      factors,
+      ...(coverage === undefined ? {} : { coverage }),
+      refs: [...merged.refs, 'assessment:measurement-gap'],
+      ...(merged.sharedMechanisms.length === 0
+        ? {}
+        : { sharedMechanisms: merged.sharedMechanisms }),
+      ...(first.interval === undefined ? {} : { interval: first.interval }),
+      ...(first.acceptance === undefined ? {} : { acceptance: first.acceptance }),
+      gap: {
+        id: `${first.id}:gap`,
+        exposureMs,
+        knownDurationsMs: exposureMs,
+        blockedDecision: `decide whether to optimize ${first.mechanism}`,
+        missingMeasurement: `attainable baseline and owner impact for ${first.mechanism}`,
+        checkedSources: [...merged.sources, 'performance_evidence'],
+        acceptance,
+      },
+    }
+  }
   const type: FindingType = merged.gap === undefined ? 'optimization' : 'measurement-gap'
   return {
     id: first.id,
@@ -577,10 +694,10 @@ function candidateOf(merged: MergedObservation, windowDays: number): Candidate {
     ...(measuredExcessMs === undefined ? {} : { measuredExcessMs }),
     ...(baseline === undefined ? {} : { baseline }),
     impact,
-    factors: merged.factors,
-    ...(merged.coverage === undefined ? {} : { coverage: merged.coverage }),
+    factors,
+    ...(coverage === undefined ? {} : { coverage }),
     refs: merged.refs,
-    ...(merged.verification === undefined ? {} : { verification: merged.verification }),
+    ...(verification === undefined ? {} : { verification }),
     ...(merged.sharedMechanisms.length === 0 ? {} : { sharedMechanisms: merged.sharedMechanisms }),
     ...(first.interval === undefined ? {} : { interval: first.interval }),
     ...(first.acceptance === undefined ? {} : { acceptance: first.acceptance }),
@@ -660,6 +777,15 @@ function failure(reason: string, remedy: string): PerformanceEvidenceFailure {
   return { ok: false, reason, remedy }
 }
 
+/** The one serialization used for both the response size check and the model-facing text. */
+export function renderPerformanceEvidence(value: unknown): string {
+  return JSON.stringify(value)
+}
+
+function evidenceBytes(value: unknown): number {
+  return Buffer.byteLength(renderPerformanceEvidence(value), 'utf8')
+}
+
 /**
  * Collect one bounded evidence bundle for one derived window. Validation runs
  * before any source read; a failed required source returns one remedy and no
@@ -715,10 +841,10 @@ export async function collectPerformanceEvidence(
   let records: readonly PerformanceWindowRecord[]
   try {
     records = deps.loadRecords ? await deps.loadRecords() : (deps.records ?? [])
-  } catch (error) {
+  } catch {
     return failure(
       'window-journal',
-      `The performance window journal could not be read (${error instanceof Error ? error.message : String(error)}); inspect .dsh/backlog/performance/ in the automation checkout and retry`,
+      'The performance window journal could not be read; inspect .dsh/backlog/performance/ in the automation checkout and retry',
     )
   }
   const derivation = resolveWindowInstant({
@@ -734,10 +860,10 @@ export async function collectPerformanceEvidence(
     researchExclusions = deps.loadResearchExclusions
       ? await deps.loadResearchExclusions()
       : (deps.researchExclusions ?? [])
-  } catch (error) {
+  } catch {
     return failure(
       'research-exclusions',
-      `The research exclusion list could not be read (${error instanceof Error ? error.message : String(error)}); retry after restoring the read-only exclusion source`,
+      'The research exclusion list could not be read; retry after restoring the read-only exclusion source',
     )
   }
   const bounds = windowBounds(derivation.instant, label)
@@ -805,15 +931,23 @@ export async function collectPerformanceEvidence(
         missing.push({ area: name, reason: read.reason })
         continue
       }
-      const limitations = unique(
-        read.observations.flatMap((observation) => observation.limitations ?? []),
-      )
+      const limitations = unique([
+        ...(read.limitations ?? []),
+        ...read.observations.flatMap((observation) => observation.limitations ?? []),
+      ])
       sources.push({ source: name, status: 'read', observations: read.observations.length })
       coverage.push({
         area: name,
         covered: true,
-        ...(limitations.length === 0 ? {} : { note: limitations.join('; ') }),
+        ...(limitations.length === 0 ? {} : { note: limitations.join('; ').slice(0, 400) }),
       })
+      for (const diagnostic of read.diagnostics ?? []) {
+        coverage.push({ area: diagnostic.area, covered: false, note: diagnostic.reason })
+        missing.push({
+          area: diagnostic.area,
+          reason: diagnostic.reason.slice(0, 300),
+        })
+      }
       observations.push(...read.observations)
     }
     return { ok: true, observations }
@@ -829,7 +963,7 @@ export async function collectPerformanceEvidence(
   }
   // The current daily ranking keeps today's frequency and impact while taking
   // independent direct repeatability samples from the seven-day window.
-  const repeatSamples = new Map<string, number>()
+  const repeatGroups = new Map<string, readonly PerformanceObservation[]>()
   if (label === 'current') {
     const recent = windowBounds(derivation.instant, 'recent')
     const savedSources = [...sources]
@@ -852,19 +986,31 @@ export async function collectPerformanceEvidence(
         if (group === undefined) repeated.set(observation.id, [observation])
         else group.push(observation)
       }
-      for (const [id, group] of repeated) {
-        repeatSamples.set(id, mergeObservations(group).samples)
-      }
+      for (const [id, group] of repeated) repeatGroups.set(id, group)
     }
+  }
+  const comparableBaseline = (left: Baseline | undefined, right: Baseline | undefined): boolean => {
+    if (left === undefined || right === undefined) return left === right
+    return (
+      left.source === right.source &&
+      left.durationMs === right.durationMs &&
+      left.attainable === right.attainable &&
+      JSON.stringify(left.conditions ?? []) === JSON.stringify(right.conditions ?? [])
+    )
   }
   const candidates = [...grouped.entries()]
     .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
     .map(([id, group]) => {
       const candidate = candidateOf(mergeObservations(group), windowDays)
-      const repeatSampleCount = repeatSamples.get(id)
-      return repeatSampleCount === undefined
-        ? candidate
-        : { ...candidate, samples: repeatSampleCount }
+      if (candidate.claim !== 'direct') return candidate
+      const repeated = repeatGroups.get(id) ?? []
+      const comparable = repeated.filter(
+        (observation) =>
+          (observation.claim ?? 'direct') === 'direct' &&
+          comparableBaseline(observation.baseline, candidate.baseline),
+      )
+      if (comparable.length === 0) return candidate
+      return { ...candidate, samples: mergeObservations(comparable).samples }
     })
   const entries = new Map(register(candidates).map((entry) => [entry.candidate.id, entry] as const))
   const mode = selectRankingMode([...entries.values()])
@@ -922,18 +1068,60 @@ export async function collectPerformanceEvidence(
     if (candidate === undefined) continue
     const trial = [...kept, candidate]
     const trialBundle = bundleWith(trial, enriched.length - trial.length)
-    if (Buffer.byteLength(JSON.stringify(trialBundle), 'utf8') <= maxBytes) {
+    if (evidenceBytes(trialBundle) <= maxBytes) {
       kept = trial
     } else {
       break
     }
   }
   let result = bundleWith(kept, enriched.length - kept.length)
-  while (Buffer.byteLength(JSON.stringify(result), 'utf8') > maxBytes && kept.length > 0) {
+  while (evidenceBytes(result) > maxBytes && kept.length > 0) {
     kept = kept.slice(0, -1)
     result = bundleWith(kept, enriched.length - kept.length)
   }
-  return result
+  if (evidenceBytes(result) <= maxBytes) return result
+  // No candidate fits, or the diagnostics alone exceed the cap: shorten them,
+  // then fall back to the minimal diagnostic shape that still names the cap.
+  const omitted = enriched.length
+  const compact: PerformanceEvidenceBundle = {
+    ...result,
+    sources: sources.map((entry) => ({
+      source: entry.source,
+      status: entry.status,
+      observations: entry.observations,
+      ...(entry.reason === undefined ? {} : { reason: entry.reason.slice(0, 80) }),
+    })),
+    coverage: result.coverage.map((entry) => ({
+      area: entry.area,
+      covered: entry.covered,
+      ...(entry.note === undefined ? {} : { note: entry.note.slice(0, 80) }),
+    })),
+    missing: result.missing.map((entry) => ({
+      area: entry.area,
+      reason: entry.reason.slice(0, 80),
+    })),
+  }
+  if (evidenceBytes(compact) <= maxBytes) return compact
+  const minimal: PerformanceEvidenceBundle = {
+    ok: true,
+    window: result.window,
+    occurrence: result.occurrence,
+    mode: result.mode,
+    candidates: [],
+    sources: [],
+    coverage: [],
+    missing: [
+      {
+        area: omitted > 0 ? 'candidate-bundle' : 'response-size',
+        reason:
+          omitted > 0
+            ? `${String(omitted)} candidate(s) omitted at the size cap`
+            : 'response exceeded the size cap',
+      },
+    ],
+    ...(omitted === 0 ? {} : { omitted: { candidates: omitted } }),
+  }
+  return minimal
 }
 
 /** The Host seams the registered tool is wired to; tests replace them. */
@@ -945,7 +1133,7 @@ export interface PerformanceEvidenceSeams {
   readonly callerSessionId?: (exec: ToolRunContext) => string | undefined
   readonly readWindows: (checkoutPath: string) => Promise<readonly PerformanceWindowRecord[]>
   readonly sources: readonly PerformanceSource[]
-  readonly researchExclusions?: () => Promise<readonly string[]>
+  readonly researchExclusions?: (exec: ToolRunContext) => Promise<readonly string[]>
   readonly now: () => number
   /** Session start time for window derivation; defaults to now(). */
   readonly runStart?: (exec: ToolRunContext) => number
@@ -956,7 +1144,7 @@ export interface PerformanceEvidenceSeams {
 const JSON_OUTPUT = {
   schema: { type: 'object', additionalProperties: true },
   render: (_args: unknown, value: unknown) => [
-    { type: 'text' as const, text: JSON.stringify(value, null, 2) },
+    { type: 'text' as const, text: renderPerformanceEvidence(value) },
   ],
 } satisfies ToolDefinition['output']
 
@@ -1032,16 +1220,19 @@ export function buildPerformanceEvidenceTool(seams: PerformanceEvidenceSeams): T
             loadRecords: () => seams.readWindows(callerRoot),
             ...(seams.researchExclusions === undefined
               ? {}
-              : { loadResearchExclusions: seams.researchExclusions }),
+              : {
+                  loadResearchExclusions: () =>
+                    seams.researchExclusions?.(exec) ?? Promise.resolve([]),
+                }),
             sources: seams.sources,
             ...(seams.maxBytes === undefined ? {} : { maxBytes: seams.maxBytes }),
             ...(seams.isDirectory === undefined ? {} : { isDirectory: seams.isDirectory }),
           },
         )
-      } catch (error) {
+      } catch {
         return failure(
           'host-input',
-          `The performance evidence inputs could not be read (${error instanceof Error ? error.message : String(error)}); restore the Host configuration and retry`,
+          'The performance evidence inputs could not be read; restore the Host configuration and retry',
         )
       }
     },

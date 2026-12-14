@@ -355,9 +355,11 @@ The `performance-tuning` discovery job ships **disabled** by default with skill
 `backlog-performance-tuning`, rrule `DTSTART:20260101T030000Z\nRRULE:FREQ=DAILY`, and cap `1`.
 Enabling it requires the `performance-optimization` label, the installed `openspec-explore` method,
 and the `performance_evidence`, `performance_window`, and `backlog_publish` tools; the existing
-registry label map is unchanged and the label is passed as a draft label. If the configured approval
-label equals `performance-optimization` case-insensitively, the enabled job stops with the
-configuration as the remedy instead of publishing without its required label. Install adds no task;
+registry label map is unchanged and the label is passed as a draft label. The required label is the
+exact lower-case `performance-optimization`; preflight reports a case variant as a rename. If
+`labels.approval`, `labels.explore`, `labels.propose`, or `labels.apply` equals it case-insensitively,
+the enabled job stops with the configuration as the remedy before any token or label inventory call,
+and a draft carrying an owner label is refused. Install adds no task;
 bootstrap creates exactly one `Backlog: performance-tuning` task in the automation checkout and sync
 updates or removes only its owned task.
 
@@ -393,8 +395,11 @@ first write the Host freezes the full selection, occurrence bound to the window 
 fingerprint, and exact body/metadata digests; `backlog_publish` checks that frozen intent and the
 concrete operation kind before any token or GitHub call. Enabling the job also fails when
 `labels.approval` equals `performance-optimization` case-insensitively, before any label inventory
-or publication call. The draft passes the existing sanitizer; a rejected draft stays associated
-with its frozen selection and no alternative candidate is selected. One occurrence comment is added
+or publication call. Freezing atomically stores the verified safe body and labels with the digests so
+a fresh session can replay the exact draft; a trailing-space title is refused. The draft passes the
+existing sanitizer; a pre-write sanitizer refusal moves the window to terminal `rejected`, keeps the
+selection and reason privately, sends nothing, and lets the next scheduled window proceed. The next
+window also proceeds after a criteria conflict with an existing same-fingerprint issue. One occurrence comment is added
 only for a new unconfirmed occurrence; a confirmed occurrence or reconciled lost create adds none.
 A confirmed `published` window and a `quiet` window are terminal; an uncertain GitHub result stays
 `pending` and retries the same frozen intent. Claiming an unfinished window resumes it: `claimed`

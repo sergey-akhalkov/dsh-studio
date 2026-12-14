@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import { resolve } from 'node:path'
 import type { BacklogConfig, JobConfig } from './config.js'
+import { recurrenceOf } from './performance-evidence.js'
 import { readTaskBinding, writeTaskBinding } from './state.js'
 
 /**
@@ -283,6 +284,13 @@ export async function applyBacklogTasks(input: TaskPlanInput): Promise<TaskPlan>
     return Object.entries(binding?.jobs ?? {}).find(([, id]) => id === task.id)?.[0]
   }
 
+  for (const job of enabledJobs.values()) {
+    if (job.id === 'performance-tuning' && recurrenceOf(job.rrule) === undefined) {
+      throw new Error(
+        '"jobs.performance-tuning.rrule" supports only FREQ=DAILY with optional positive INTERVAL; fix the registry before syncing the performance task',
+      )
+    }
+  }
   const created: string[] = []
   const updated: string[] = []
   const removed: string[] = []

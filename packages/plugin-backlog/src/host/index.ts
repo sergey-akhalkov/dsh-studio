@@ -17,15 +17,25 @@ import {
 import { type AutomationReceiptApi, buildImplementationTool } from './implementation.js'
 import type { IssueSessionApi } from './issue-delivery.js'
 import { buildMonitorTool } from './monitor.js'
-import { PROJECT_EVIDENCE_SERVICE, type ProjectEvidenceApi } from './performance-contract.js'
+import {
+  type EvidenceQuery,
+  PERFORMANCE_JOB,
+  PROJECT_EVIDENCE_SERVICE,
+  type ProjectEvidenceApi,
+} from './performance-contract.js'
 import { buildPerformanceEvidenceTool } from './performance-evidence.js'
 import { performanceOperationGuard, performancePublishGuard } from './performance-publication.js'
 import {
   createPerformanceSources,
-  readProjectReviewRecords,
-  readWorkflowPhaseRecords,
+  readProjectReviewEvidence,
+  readVitestMeasurements,
+  readWorkflowPhaseEvidence,
 } from './performance-sources.js'
-import { buildPerformanceWindowTool, readPerformanceWindowRecords } from './performance-window.js'
+import {
+  buildPerformanceWindowTool,
+  readPerformanceWindowRecords,
+  recordPerformanceRejection,
+} from './performance-window.js'
 import { buildProposalTool, type ReviewStatusApi } from './proposal.js'
 import { buildPublishTool } from './publisher.js'
 import type { ScheduleApi } from './schedule.js'
@@ -327,10 +337,45 @@ export function apply(ctx: Context): void {
       return service.collectProjectEvidence(query)
     },
   }
+  const expandExclusions = async (query: EvidenceQuery): Promise<EvidenceQuery> => {
+    if (query.exclude.length === 0) return query
+    try {
+      const service = ctx.get('sessionQuery') as
+        | { readonly listSessions?: () => Promise<readonly unknown[]> }
+        | undefined
+      if (service?.listSessions === undefined) return query
+      const listed = await service.listSessions()
+      const parentOf = new Map<string, string | undefined>()
+      for (const record of listed) {
+        if (!isRecord(record) || !isRecord(record.header)) continue
+        const header = record.header
+        if (typeof header.id !== 'string') continue
+        parentOf.set(
+          header.id,
+          typeof header.parentSession === 'string' ? header.parentSession : undefined,
+        )
+      }
+      const excluded = new Set(query.exclude)
+      let changed = true
+      while (changed) {
+        changed = false
+        for (const [id, parent] of parentOf) {
+          if (parent !== undefined && excluded.has(parent) && !excluded.has(id)) {
+            excluded.add(id)
+            changed = true
+          }
+        }
+      }
+      return { ...query, exclude: [...excluded] }
+    } catch {
+      return query
+    }
+  }
   const performanceSources = createPerformanceSources({
     projectEvidence,
-    workflowPhases: readWorkflowPhaseRecords,
-    reviewRecords: readProjectReviewRecords,
+    workflowPhases: async (query) => readWorkflowPhaseEvidence(await expandExclusions(query)),
+    reviewRecords: async (query) => readProjectReviewEvidence(await expandExclusions(query)),
+    testMeasurements: readVitestMeasurements,
   })
   const boundMainRoot = (exec: ToolRunContext): string | undefined => mainRootOf(workspaceOf(exec))
   const sessions = (): IssueSessionApi | undefined => {
@@ -405,6 +450,15 @@ export function apply(ctx: Context): void {
         }
         return performanceOperationGuard(input)
       },
+      onRejected: async (rejected) => {
+        if (rejected.jobId !== PERFORMANCE_JOB) return
+        await recordPerformanceRejection({
+          checkoutPath: rejected.root,
+          ...(rejected.occurrence === undefined ? {} : { occurrence: rejected.occurrence }),
+          ...(rejected.runId === undefined ? {} : { runId: rejected.runId }),
+          reason: `sanitizer rejected the frozen draft: ${rejected.rule}`,
+        })
+      },
     }),
     buildPerformanceEvidenceTool({
       resolveRoot: workspaceOf,
@@ -414,6 +468,17 @@ export function apply(ctx: Context): void {
       callerSessionId: callerSessionIdOf,
       readWindows: (checkoutPath) => readPerformanceWindowRecords(checkoutPath),
       sources: performanceSources,
+      researchExclusions: async (exec) => {
+        const root = workspaceOf(exec)
+        const records = await readPerformanceWindowRecords(root)
+        return [
+          ...new Set(
+            records.flatMap((record) =>
+              record.owner?.sessionId === undefined ? [] : [record.owner.sessionId],
+            ),
+          ),
+        ]
+      },
       now: () => Date.now(),
       runStart: sessionStartOf,
     }),
@@ -424,6 +489,7 @@ export function apply(ctx: Context): void {
       callerPrompt: callerPromptOf,
       now: () => Date.now(),
       runStart: sessionStartOf,
+      callerSessionId: callerSessionIdOf,
     }),
     buildProposalTool({
       resolveRoot: workspaceOf,

@@ -86,9 +86,13 @@ committed contracts. The serial integration tail owns shared Host registration a
       criteria. Verify measured improvement, a missed target, pending verification after an inactive
       window, and supported regression without automatic issue closure or owner approval.
 - [x] 3.7 Keep the unfinished-create record on an indeterminate publisher result and let the existing
-      reconciliation confirm it on retry: an accepted-but-unanswered create counts once and adds no second
-      comment, while a complete labelled absence proof clears the record. Verify the lost-answer case,
-      the complete-absence-check case, one counter increment, zero second comments, the note preserved
+      reconciliation confirm it on retry: a saved canonical issue number is verified first by author,
+      marker, and labels; without it the publisher searches labelled issues and then performs a complete
+      unlabelled marker-only search before proving absence, because the label is only a scope hint. An
+      accepted-but-unanswered create counts once and adds no second comment, while a complete unlabelled
+      absence proof clears the record under the lock. Verify the lost-answer case, the marker-loss case
+      after an accepted create (known number and marker-only search), the complete-absence-check case,
+      one counter increment, zero second comments, the note preserved
       across an indeterminate result, and unchanged fingerprint, label, cap, and read-back behavior.
 - [x] 3.8 Add one comment only for a new unconfirmed occurrence of a canonical issue: a new occurrence on
       an open or closed canonical issue adds exactly one comment (reopening a closed issue), while a
@@ -129,8 +133,12 @@ committed contracts. The serial integration tail owns shared Host registration a
       unsolicited second finding cannot bypass the window decision through the registered Host tool.
 - [ ] 5.4 Run an isolated end-to-end acceptance in a throwaway `DSH_HOME` with a fake project, independent
       automation checkout, synthetic session and workflow history, and stubbed schedule and GitHub
-      services. Verify all selection modes, both issue types, quiet completion, recurrence, interruption,
-      fresh-session replay, research exclusion, private state placement, and unchanged working trees
+      services. Verify all selection modes, both issue types from raw production observations through the
+      registered evidence tool, quiet completion, recurrence (including DAILY INTERVAL and a changed
+      DTSTART/sync with existing completed windows), interruption, fresh-session replay from the stored
+      frozen body/labels alone, terminal sanitizer rejection and the next window, research exclusion
+      across all sources with descendants, exact/owner-label collision refusal before tokens, private
+      state placement, and unchanged working trees
       and indexes. Confirm that no production service or owner profile is modified.
 - [ ] 5.5 Calibrate the initial thresholds and investigation budget against representative independent
       workload samples. Record sample availability, uncertainty, coverage, unsupported source areas,

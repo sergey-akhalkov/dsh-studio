@@ -1408,7 +1408,8 @@ describe('review regressions', () => {
         },
       ],
     })
-    expect(differentInterval).toMatchObject({ status: 'eligible', action: 'create' })
+    expect(differentInterval).toMatchObject({ status: 'covered', action: 'none' })
+    expect(differentInterval.reason).toContain('different interval or acceptance criteria')
     const differentAcceptance = reconcilePerformanceCandidate(candidate, {
       issues: [
         {
@@ -1422,7 +1423,8 @@ describe('review regressions', () => {
         },
       ],
     })
-    expect(differentAcceptance).toMatchObject({ status: 'eligible', action: 'create' })
+    expect(differentAcceptance).toMatchObject({ status: 'covered', action: 'none' })
+    expect(differentAcceptance.reason).toContain('different interval or acceptance criteria')
     const matching = reconcilePerformanceCandidate(candidate, {
       issues: [
         {

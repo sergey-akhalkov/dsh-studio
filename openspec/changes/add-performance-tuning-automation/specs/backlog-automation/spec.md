@@ -24,12 +24,15 @@ of three issues.
 The registry SHALL include `performance-tuning` of kind `discovery` with skill
 `backlog-performance-tuning`, disabled by default, with recurrence
 `DTSTART:20260101T030000Z\nRRULE:FREQ=DAILY` and cap 1. Its one-finding-per-window rule SHALL remain
-effective independently of the configured new-issue cap.
+effective independently of the configured new-issue cap. Its recurrence accepts `FREQ=DAILY` with optional
+positive `INTERVAL` calculated from DTSTART; unsupported RRULE parameters are refused before any schedule
+create or update. Completed windows before a changed DTSTART remain valid history and the active grid
+derives recovery.
 
 The performance discovery job SHALL pass `performance-optimization` as a draft label. The existing
 registry label map SHALL remain unchanged. An enabled performance job SHALL require that label and its
 investigation tools before publication, and SHALL stop with the configuration as the remedy when the
-configured approval label equals the required label. A missing prerequisite SHALL identify the remedy
+configured approval, explore, propose, or apply label equals the required label case-insensitively. The required label is the exact lower-case `performance-optimization` in preflight and publisher checks; a case variant is refused and preflight reports the rename. A draft carrying an owner request label is refused before any token or write. A missing prerequisite SHALL identify the remedy
 without preventing unrelated disabled jobs from remaining inactive.
 
 The registry SHALL accept existing configurations containing proposal or implementation `cap` values
@@ -191,26 +194,41 @@ gates SHALL remain in effect for the fix phase.
 ### Requirement: Issue publication and deduplication
 
 The Host publisher SHALL create or update issues with the configured labels, a hidden stable marker, and a
-stable fingerprint, authored by the app. Before a create it SHALL read open and closed issues with the
-label, and on a match for a new unconfirmed occurrence it SHALL add one comment instead of creating a
-duplicate. A confirmed occurrence and the reconciliation of a lost create MUST NOT add a comment. It SHALL
-keep a deterministic cap per job, MUST NOT edit issue bodies or delete issues, and SHALL reject secrets,
-machine paths, session quotes, and session identifiers in public content.
+stable finding fingerprint, authored by the app. Before creating an issue it SHALL read matching open and
+closed issues and verify the canonical app-authored marker. A repeat of a new unconfirmed occurrence SHALL
+add one occurrence comment; a confirmed occurrence and the reconciliation of a lost create MUST NOT add a
+comment. A closed recurrence SHALL reopen the canonical issue.
+
+The publisher SHALL read open and closed records through the labelled scope, verify a saved canonical
+issue number first by number (author, marker, labels), and before proving absence perform a complete
+unlabelled marker-only search, because the label is only a scope hint. A bounded full list never proves
+absence. The publisher SHALL enforce the configured deterministic publication cap per discovery job. It
+MUST NOT delete an issue, edit an existing issue description, apply an owner request or approval label,
+or publish secrets, machine paths, session quotations, session identifiers, or private operational data.
+The dedicated Host operation for the public issue session marker SHALL remain the sole exception for a
+session identifier and issue-body maintenance.
+
+The Host SHALL record a publication intent before an external write and record its confirmed result after
+read-back. An uncertain publication SHALL remain pending until reconciliation finds the expected
+app-authored resource or establishes that a retry is necessary. A successful command exit alone MUST NOT
+establish publication. The same confirmation discipline SHALL apply to reports, pull requests, review
+replies, links, and label transitions.
 
 The publisher SHALL record an unfinished create before the external write and SHALL keep that record when
 the outcome is indeterminate, so a retry reconciles the accepted create instead of duplicating a comment.
-Only confirmation of the create or a complete labelled list that proves the issue absent SHALL clear the
-record; an indeterminate result without that proof keeps it.
+Only confirmation of the create or a complete unlabelled marker search that proves the issue absent SHALL
+clear the record under the publication lock; an indeterminate result without that proof keeps it.
 
 #### Scenario: A new finding creates one issue
 
-- **WHEN** no issue carries the finding fingerprint
-- **THEN** the publisher creates one app-authored issue with the configured label and marker
+- **WHEN** no matching open or closed issue carries the finding fingerprint and verified app marker
+- **THEN** the publisher creates one app-authored issue with the configured label and marker and confirms
+  the resulting issue
 
-#### Scenario: A new occurrence updates the canonical issue
+#### Scenario: A repeat updates the canonical issue
 
-- **WHEN** a new unconfirmed occurrence matches an open issue with the same fingerprint
-- **THEN** the publisher adds one comment and creates no second issue
+- **WHEN** an open canonical issue carries the same fingerprint and a new unconfirmed occurrence arrives
+- **THEN** the publisher adds one occurrence comment and creates no second issue
 
 #### Scenario: A confirmed occurrence is not commented again
 
@@ -219,12 +237,33 @@ record; an indeterminate result without that proof keeps it.
 
 #### Scenario: A closed recurrence reopens
 
-- **WHEN** the canonical issue is closed and a new unconfirmed occurrence of the finding recurs
-- **THEN** the publisher reopens it with one comment
+- **WHEN** the canonical issue is closed and the finding recurs
+- **THEN** the publisher reopens it with one confirmed occurrence comment
+
+#### Scenario: A replay creates no second occurrence
+
+- **WHEN** the same finding occurrence is delivered again after its comment was confirmed
+- **THEN** the publisher recognizes the completed occurrence and creates no additional comment
+
+#### Scenario: A publication result is uncertain
+
+- **WHEN** the GitHub operation returns without sufficient evidence of the resulting issue or comment
+- **THEN** the Host leaves the intent pending and reconciles the expected resource before retrying
+
+#### Scenario: A command succeeds without the expected resource
+
+- **WHEN** a publication command exits successfully but read-back cannot establish the expected author,
+  marker, or resource association
+- **THEN** the Host does not record a confirmed publication
+
+#### Scenario: A canonical issue description is preserved
+
+- **WHEN** a discovery finding recurs on an issue whose description the owner has edited
+- **THEN** the publisher preserves the description and records the occurrence through a comment
 
 #### Scenario: Private content blocks publication
 
-- **WHEN** a draft contains a session identifier or an absolute machine path
+- **WHEN** a draft contains a secret, session identifier, session quotation, or absolute machine path
 - **THEN** no issue or comment is sent and the private report names the failed rule
 
 #### Scenario: A lost answer is reconciled
@@ -235,5 +274,11 @@ record; an indeterminate result without that proof keeps it.
 
 #### Scenario: A complete absence check clears the note
 
-- **WHEN** the create record is still pending and a complete labelled list proves the issue absent
-- **THEN** the note is cleared and the next attempt creates normally with no stale record blocking it
+- **WHEN** the create record is still pending and a complete unlabelled marker-only list proves the issue absent
+- **THEN** the note is cleared under the lock and the next attempt creates normally with no stale record blocking it
+
+#### Scenario: A marker is lost after an accepted create
+
+- **WHEN** the saved canonical issue lost its label or marker after an accepted create
+- **THEN** the publisher verifies the known number by author/marker/labels or the complete marker-only search rather than creating a duplicate, and stops with a private diagnostic when the recorded identity cannot be confirmed
+

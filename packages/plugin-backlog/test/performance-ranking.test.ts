@@ -284,7 +284,7 @@ describe('performance ranking', () => {
     expect(ranking.winner).toBeUndefined()
   })
 
-  it('does not promote a better-instrumented cheap candidate around a missing measurement', () => {
+  it('uses the supported bounds symmetrically when one candidate cannot affect the winner', () => {
     const measured = candidate({ id: 'measured', impact: { confirmed: range(3, 3) } })
     const cheap = candidate({
       id: 'cheap',
@@ -300,8 +300,21 @@ describe('performance ranking', () => {
       },
     })
     const ranking = rankCandidates(register([measured, cheap]))
-    expect(ranking.mode).toBe('insufficient')
-    expect(ranking.winner).toBeUndefined()
+    expect(ranking.mode).toBe('estimated')
+    expect(ranking.winner?.candidate.id).toBe('cheap')
+  })
+
+  it('does not let a weak confirmed-only candidate block the mode of comparable leaders', () => {
+    const both = candidate({
+      id: 'both',
+      impact: { confirmed: range(20, 20), estimated: range(20, 20) },
+    })
+    const estimatedLeader = candidate({ id: 'estimated', impact: { estimated: range(20, 20) } })
+    const weak = candidate({ id: 'weak', impact: { confirmed: range(1, 1) } })
+    const ranking = rankCandidates(register([both, estimatedLeader, weak]))
+    expect(ranking.mode).toBe('estimated')
+    expect(ranking.winner?.candidate.id).toBe('both')
+    expect(ranking.order.map((entry) => entry.candidate.id)).not.toContain('weak')
   })
 
   it('ignores an immaterial estimated-only candidate when direct evidence covers the material leader', () => {
