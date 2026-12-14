@@ -324,6 +324,12 @@ reduction in subscription payments.
 - **WHEN** complete billing-period consumption is missing or zero
 - **THEN** the allocation remains unknown and available native quota measurements remain visible
 
+#### Scenario: The allocation basis or billing period is incomplete
+
+- **WHEN** a tariff supplies a fixed subscription amount and positive consumption but omits
+  `allocationBasis`, `billingPeriodFrom`, or `billingPeriodTo`, or covers only part of the period
+- **THEN** the allocation remains unknown and available native quota measurements remain visible
+
 #### Scenario: Consumption falls under a fixed subscription
 
 - **WHEN** measured quota consumption decreases while the fixed payment remains unchanged
@@ -790,8 +796,9 @@ and performance findings before selecting a public action.
 
 The Host SHALL claim each occurrence before ranking and atomically freeze the selected intent before
 the first public write under `.dsh/backlog/tokenomics/` in the automation checkout. Only the claim
-holder SHALL freeze or complete the decision. `quiet` and `published` SHALL be terminal. `pending`
-SHALL preserve the same intent until reconciliation.
+holder SHALL freeze or complete the decision. `quiet`, `published`, and `withheld` SHALL be terminal.
+Only a definitive pre-send sanitizer or commercial disclosure rejection SHALL yield `withheld`.
+An uncertain external write SHALL remain `pending` with the same intent until reconciliation.
 
 #### Scenario: Two deliveries compete
 
@@ -822,8 +829,15 @@ SHALL preserve the same intent until reconciliation.
 
 #### Scenario: A draft is rejected
 
-- **WHEN** the publisher rejects the selected draft
-- **THEN** the rejection remains associated with the frozen candidate and no substitute finding is sent
+- **WHEN** the sanitizer definitively rejects the selected draft before transmission
+- **THEN** the Host records `withheld`, preserves the frozen candidate and diagnostics privately,
+  and permits neither a retry of the rejected text nor a substitute finding for that occurrence
+
+#### Scenario: A withheld window permits the next occurrence
+
+- **WHEN** the commercial disclosure check definitively refuses the frozen text before transmission
+- **THEN** the window terminates as `withheld`, no GitHub write occurs, and the next daily
+  occurrence may start
 
 #### Scenario: A quiet window is replayed
 
@@ -899,6 +913,14 @@ supported operating costs.
 - **WHEN** some investigation activity lacks supported consumption measurements
 - **THEN** research coverage remains explicitly partial and the investigation makes no unsupported
   claim of net savings
+
+#### Scenario: A late investigation generates activity after the scheduled boundary
+
+- **WHEN** a late run and its descendants generate activity after `T` and collection occurs while
+  the investigation is running
+- **THEN** the separate research sample includes activity attributed through the confirmed run binding
+  up to its own collection cutoff, carries a partial-coverage flag, and leaves every workload window
+  and its measurements unchanged
 
 #### Scenario: Operating costs use incompatible units
 

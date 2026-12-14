@@ -5,8 +5,9 @@
 ### Requirement: Job registry
 
 The machine-local `.dsh/backlog.json` registry SHALL define each job by its id, kind (`proposal`,
-`discovery`, `implementation`, or `monitor`), skill, enabled flag, recurrence rule, and applicable
-publication or execution limits. The registry SHALL contain exactly one entry of kind `monitor`.
+`discovery`, `implementation`, `monitor`, or `dependency-update`), skill, enabled flag, recurrence
+rule, and applicable publication or execution limits. The registry SHALL contain exactly one entry
+of kind `monitor`.
 A new job SHALL require one configuration entry and one skill. The scheduler, publisher, and monitor
 MUST NOT require changes for each new job of a supported kind.
 
@@ -57,9 +58,14 @@ separate ownership records and MUST NOT require an entry in the configured job r
 - **WHEN** the owner changes the recurrence rule of an existing job and omits the other jobs
 - **THEN** the configured job uses the new recurrence rule and the omitted jobs retain their defaults
 
+#### Scenario: A dependency job is a configuration entry
+
+- **WHEN** the owner enables the existing `dependency-update` job with its skill and cap
+- **THEN** the bootstrap creates its task and the other jobs are unchanged
+
 #### Scenario: An unknown kind is refused
 
-- **WHEN** the configuration names a kind outside the four supported kinds
+- **WHEN** the configuration names a kind outside the five supported kinds
 - **THEN** the loader stops with the offending key and the accepted kinds
 
 #### Scenario: The registry requires one monitor entry
@@ -272,7 +278,9 @@ user gates SHALL remain in effect for the fix phase.
 The Host publisher SHALL create or update issues with the configured labels, a hidden stable marker,
 and a stable finding fingerprint, authored by the app. Before creating an issue it SHALL read matching
 open and closed issues and verify the canonical app-authored marker. A repeat SHALL add one confirmed
-occurrence comment. A closed recurrence SHALL reopen the canonical issue.
+occurrence comment. A comment confirms publication only when the app authored it, and a comment
+carrying the marker from another author MUST NOT confirm publication. A closed recurrence SHALL
+reopen the canonical issue.
 
 The publisher SHALL enforce the configured deterministic publication cap per discovery job. It MUST
 NOT delete an issue, edit an existing issue description, apply an owner request or approval label,
@@ -296,8 +304,8 @@ identity, and required `tokenomics` label for that window.
 
 A confirmed tokenomics create, occurrence comment, or reopen with its occurrence comment SHALL
 consume one window allowance. An uncertain outcome SHALL retain the selected intent for reconciliation.
-A terminal `quiet` or `published` decision MUST NOT permit another tokenomics publication for the
-same occurrence.
+A terminal `quiet`, `published`, or `withheld` decision MUST NOT permit another tokenomics publication
+for the same occurrence.
 
 The tokenomics publication path SHALL apply its commercial disclosure checks before the existing
 publisher sanitizer. It MUST NOT publish private tariff configuration, billing records, subscription

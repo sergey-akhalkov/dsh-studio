@@ -299,6 +299,10 @@ interval.
 | `outputPerMillion` | Optional non-negative output rate |
 | `subscriptionAmount` | Optional non-negative fixed subscription amount |
 | `quotaUnit` | Optional provider-defined consumption unit |
+| `allocationBasis` | Optional owner-supplied allocation unit, such as task-minutes or verified results |
+| `billingPeriodFrom` | Optional inclusive ISO timestamp for the billing period start |
+| `billingPeriodTo` | Optional exclusive ISO timestamp for the billing period end |
+| `billingPeriodQuotaUnits` | Optional confirmed consumption for the complete billing period in allocation units |
 
 Resolve the tariff using the supported provider, model, and consumption timestamp. Require valid
 intervals, finite non-negative monetary values, and a currency for monetary calculations. Reject
@@ -310,13 +314,15 @@ the affected monetary calculation. Never substitute another route's price, infer
 model name, or interpret a missing rate as free usage.
 
 For a fixed subscription, report measured quota consumption and confirmed additional charges
-independently. When the owner supplies an allocation basis and complete billing-period consumption
-is available, a private allocation may be calculated as:
+independently. A private allocation requires the fixed subscription amount, `allocationBasis`,
+`billingPeriodFrom`, `billingPeriodTo`, and confirmed `billingPeriodQuotaUnits > 0` for the complete
+period `[billingPeriodFrom, billingPeriodTo)`. Measure task and period consumption on the same basis.
 
 `AllocatedCost = SubscriptionAmount * TaskQuotaUnits / BillingPeriodQuotaUnits`
 
-A missing or zero denominator leaves the allocation unknown. This allocation describes a share of
-a fixed expense. A reduction in allocated consumption does not establish a lower subscription payment.
+Missing inputs, incomplete period coverage, or a non-positive denominator leave the allocation
+unknown. This allocation describes a share of a fixed expense. A reduction in allocated consumption
+does not establish a lower subscription payment.
 
 Keep applicable commercial calculations and their provenance private. Neither the skill prompt nor
 the aggregate evidence response contains the owner's tariff table.
@@ -710,17 +716,22 @@ for every public finding.
 | --- | --- |
 | `quiet` | Investigation completed without an eligible public finding |
 | `published` | The selected publication was confirmed by read-back |
+| `withheld` | The sanitizer or commercial disclosure check definitively rejected the frozen text before transmission |
 | `pending` | The selected publication requires reconciliation or completion |
 
 A confirmed create consumes the window allowance. A canonical comment consumes the same allowance.
 A reopen with its occurrence comment constitutes one public finding.
 
-A quiet completion records its outcome without a publisher call. A confirmed or quiet window is
-terminal. A replay must not reconsider its selection.
+A quiet completion records its outcome without a publisher call. `quiet`, `published`, and `withheld`
+are terminal. A replay must not reconsider its selection.
 
-Preserve a rejected draft with its selected candidate. An uncertain GitHub result remains pending
-until read-back reconciliation establishes whether the external write succeeded. Retry the same
-intent after interruption. Never replace a frozen candidate because an external operation failed.
+Record `withheld` only when the sanitizer or commercial disclosure check definitively rejects the
+frozen text before any GitHub write. Preserve the selected candidate, rejected draft, and diagnostics
+privately. Never resend that text or select a substitute. The next daily occurrence may start.
+
+An uncertain GitHub result remains `pending` until read-back reconciliation establishes whether the
+external write succeeded. Retry the same intent after interruption. Never replace a frozen candidate
+because an external operation failed.
 
 Coordinate the shared publisher's unfinished-create durability behavior with the parent backlog and
 performance changes. The implementation must preserve the existing fingerprint, label, cap, author,
@@ -751,9 +762,13 @@ or approves work.
 When reproduction requires intervention, retain the limitation and evaluate the applicable finding
 contract. A timeout ends further investigation with the evidence collected so far.
 
-Account for the scheduled investigation, its descendants, and its experiment activity separately.
-The private report records their measured usage, supported monetary cost, and applicable coverage.
-An incomplete research measurement remains explicitly partial.
+Collect a separate research sample containing the current investigation sessions, their descendants,
+and their experiment activity identified through the confirmed run binding. Use the collection time
+as its own cutoff, including activity after the scheduled boundary `T`. Exclude this sample from
+every workload window and preserve all workload bounds.
+
+The private report records research usage, supported monetary cost, cutoff, and coverage. Mark the
+sample explicitly partial while the investigation is running or its coverage is incomplete.
 
 Keep potential workload savings and investigation expenditure visible independently. A claim about
 net economic benefit requires compatible units, comparable periods, and supported operating costs.

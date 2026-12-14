@@ -80,9 +80,12 @@ owns shared Host registration, package delivery, and generated output.
       confirmed additional subscription charges, and resource-only operation. Assert incompatible
       populations cannot produce a fabricated monetary total.
 - [ ] 2.7 Implement conditional private subscription allocation in `tokenomics-accounting.ts`. Test
-      an explicit owner allocation basis with complete billing-period consumption, absent or zero
-      denominators, incomplete quota observations, and unchanged fixed payments after a quota reduction.
-      Verify allocated cost cannot establish a confirmed payment saving.
+      the path from loading `.dsh/tokenomics.json` in `tokenomics-tariffs.ts` through the allocation
+      result with `allocationBasis`, `billingPeriodFrom`, `billingPeriodTo`, and positive confirmed
+      `billingPeriodQuotaUnits`. Verify unknown allocation for each missing field, a zero denominator,
+      an incomplete billing period, or incompatible allocation units. Test incomplete quota observations
+      and unchanged fixed payments after a quota reduction. Verify allocated cost cannot establish a
+      confirmed payment saving.
 - [ ] 2.8 Implement exactly-once consumption accounting for attributable failed attempts, retries,
       cancellations, rework, and child sessions using the committed evidence representation. Exercise
       the `assistant/attempt` fixtures from lane 1, copied prefixes, separately recorded child totals,
@@ -100,9 +103,11 @@ owns shared Host registration, package delivery, and generated output.
       credentials, or private machine paths.
 - [ ] 2.11 Implement separate research consumption accounting through the authorized evidence source.
       Test investigation descendants, isolated experiment activity, incomplete research coverage, and
-      incompatible operating-cost units. Assert normal workload measurements exclude research and no
-      unsupported net saving is returned. Run all three tokenomics evidence, tariff, and accounting
-      suites.
+      incompatible operating-cost units. Simulate a late run with activity after `T` and verify the
+      confirmed run binding selects its research sessions and descendants through the collection
+      cutoff with a partial-coverage flag. Assert all workload bounds and measurements remain unchanged,
+      research is excluded from every workload window, and no unsupported net saving is returned.
+      Run all three tokenomics evidence, tariff, and accounting suites.
 
 ## 3. Ranking, window ownership, and publication — `packages/plugin-backlog/src/host/tokenomics-ranking.ts`, `packages/plugin-backlog/src/host/tokenomics-window.ts`, `packages/plugin-backlog/src/host/tokenomics-publication.ts`, `packages/plugin-backlog/src/host/publisher.ts`, `packages/plugin-backlog/test/tokenomics-ranking.test.ts`, `packages/plugin-backlog/test/tokenomics-window.test.ts`, `packages/plugin-backlog/test/tokenomics-publication.test.ts`, `packages/plugin-backlog/test/publisher.test.ts`
 
@@ -151,18 +156,24 @@ owns shared Host registration, package delivery, and generated output.
       using the coordinated shared lease and atomic record mechanisms under
       `.dsh/backlog/tokenomics/`. Test competing holders, expired ownership, interrupted selection,
       frozen occurrence and run identity, private report association, `quiet`, `pending`, `published`,
-      and replay in a fresh session. Verify only the claim holder can freeze or complete a decision.
+      `withheld`, and replay in a fresh session. Verify only the claim holder can freeze or complete
+      a decision. Assert a terminal `withheld` window permits the next daily occurrence to start.
 - [ ] 3.10 Enforce the frozen selection in `tokenomics-publication.ts` before the shared publisher
       accepts a tokenomics draft. Test creates, canonical comments, reopens with occurrence comments,
-      terminal quiet windows, increased registry caps, changed titles or run identities, sanitizer
-      rejection, and an attempted second candidate. Assert every accepted public action consumes
-      at most one finding allowance per window.
+      terminal quiet windows, increased registry caps, changed titles or run identities, and an
+      attempted second candidate. Test definitive pre-send sanitizer and commercial disclosure
+      rejections. Assert `withheld`, private retention of the candidate and diagnostics, no GitHub
+      write, no retry of the rejected text, and no substitute candidate. Verify uncertain external
+      writes remain `pending`. Assert every accepted public action consumes at most one finding
+      allowance per window.
 - [ ] 3.11 Verify the unfinished-create durability contract in `publisher.ts` and
       `publisher.test.ts` against the parent backlog and performance changes. Reuse their fix where
       present and supply any missing behavior once in the shared path. Stub an accepted create with a
       lost GitHub response, a proven never-sent request, an authoritative absence, and an inconclusive
       lookup. Assert one confirmed create, one cap increment, no duplicate occurrence comment, and
-      retention of unresolved intent.
+      retention of unresolved intent. Test comment read-back and reconciliation with a matching
+      marker but a missing or mismatched comment author. Assert the intent remains `pending` in
+      both cases.
 - [ ] 3.12 Implement the public evidence and commercial disclosure checks in
       `tokenomics-publication.ts`. Test the ordered issue sections, safe relative or native values,
       direct and reconstructible tariff disclosure, private identifiers, machine paths, session
