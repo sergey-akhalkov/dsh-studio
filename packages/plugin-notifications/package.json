@@ -49,6 +49,7 @@
       "immediately": true,
       "inject": [
         "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-ui-session-status",
         "@deepseek-ai/dsh-client-ui-settings-general"
       ],
       "external": []

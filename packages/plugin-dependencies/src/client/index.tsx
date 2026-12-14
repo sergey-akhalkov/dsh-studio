@@ -253,7 +253,7 @@ const PANEL_SERVICES = ['sidebarRightTabs', 'slots', 'locale', 'sidebarRight', '
  * @param ctx - the client plugin context.
  * @param options - the request seam used by tests.
  */
-export function apply(
+export function activate(
   ctx: ClientContext,
   options: { readonly request?: SnapshotRequest } = {},
 ): void {
@@ -330,4 +330,12 @@ export function apply(
     return
   }
   if (typeof ctx.inject === 'function') ctx.inject(PANEL_SERVICES, registerPanel)
+}
+
+/**
+ * Cordis client entry. Its second argument is synced plugin configuration, not
+ * the request seam, so it is ignored entirely.
+ */
+export function apply(ctx: ClientContext): void {
+  activate(ctx)
 }

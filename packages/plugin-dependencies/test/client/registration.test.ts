@@ -57,7 +57,13 @@ vi.mock('@deepseek-ai/dsh-client-ui-primitives', () => ({
   Pill: 'Pill',
 }))
 
-import { apply, EN, PANEL_COMMAND_ID, runningRuntimeVersion } from '../../src/client/index.tsx'
+import {
+  activate,
+  apply,
+  EN,
+  PANEL_COMMAND_ID,
+  runningRuntimeVersion,
+} from '../../src/client/index.tsx'
 import type { Translate } from '../../src/client/page.tsx'
 import type { WireRow } from '../../src/client/wire.ts'
 
@@ -319,7 +325,7 @@ function findButton(tree: unknown, label: string): Element | undefined {
 describe('right-sidebar registration', () => {
   it('registers the tab type with its guide, root address, and command', () => {
     const fake = fakeContext()
-    apply(fake.ctx, { request: async () => payload })
+    activate(fake.ctx, { request: async () => payload })
     const tab = tabRegistration(fake)
     expect(tab.options.id).toBe('@dsh-studio/plugin-dependencies/panel')
     expect(tab.options.kind).toBe('dependencies')
@@ -341,7 +347,7 @@ describe('right-sidebar registration', () => {
 
   it('registers the panel command that opens the tab address', () => {
     const fake = fakeContext()
-    apply(fake.ctx, { request: async () => payload })
+    activate(fake.ctx, { request: async () => payload })
     expect(fake.commands).toHaveLength(1)
     const command = fake.commands[0]
     if (command === undefined) throw new Error('panel command missing')
@@ -354,7 +360,7 @@ describe('right-sidebar registration', () => {
 
   it('registers the body under the same panel id and locale namespace', () => {
     const fake = fakeContext()
-    apply(fake.ctx, { request: async () => payload })
+    activate(fake.ctx, { request: async () => payload })
     expect(fake.injections).toContain('sidebar.right.pane.tab')
     const body = bodyRegistration(fake)
     expect(body.options.name).toBe('sidebar.right.pane.tab')
@@ -364,7 +370,7 @@ describe('right-sidebar registration', () => {
 
   it('registers no Settings section or icon', () => {
     const fake = fakeContext()
-    apply(fake.ctx, { request: async () => payload })
+    activate(fake.ctx, { request: async () => payload })
     expect(fake.registrations.some((entry) => entry.key === 'settings.section')).toBe(false)
     expect(fake.registrations.some((entry) => entry.key === 'settings.section.icon')).toBe(false)
     expect(fake.injections).not.toContain('settings.section')
@@ -374,7 +380,7 @@ describe('right-sidebar registration', () => {
   it('runs the check before the panel appears and registers when the services arrive', () => {
     const fake = fakeContext({ deferred: true })
     const request = vi.fn(async (_refresh: boolean) => payload)
-    apply(fake.ctx, { request })
+    activate(fake.ctx, { request })
     expect(request).toHaveBeenCalledTimes(1)
     expect(fake.registrations).toHaveLength(0)
     expect(fake.serviceInjections).toEqual([
@@ -386,9 +392,45 @@ describe('right-sidebar registration', () => {
     expect(request).toHaveBeenCalledTimes(1)
   })
 
+  it('ignores synced plugin config passed as the second apply argument', async () => {
+    const fake = fakeContext()
+    const syncedConfig = new Proxy(
+      {},
+      {
+        get: () => ({
+          get: () => undefined,
+          subscribe: () => () => {},
+        }),
+      },
+    )
+    const fetchMock = vi
+      .spyOn(globalThis, 'fetch')
+      .mockResolvedValue(new Response(JSON.stringify(payload), { status: 200 }))
+    try {
+      Reflect.apply(apply, undefined, [fake.ctx, syncedConfig])
+      await vi.waitFor(() => {
+        expect(fetchMock).toHaveBeenCalledTimes(1)
+      })
+      expect(fetchMock.mock.calls[0]?.[0]).toBe(
+        'api/plugins/dsh-studio-dependencies/list?dsh=0.2.2-rc.2',
+      )
+      const body = bodyRegistration(fake)
+      await vi.waitFor(() => {
+        const tree = body.component({
+          sessionId: 's1',
+          t: fake.locale.bind('dsh-studio-dependencies'),
+        })
+        expect(textOf(tree)).toContain('Update')
+        expect(textOf(tree)).toContain('Hindsight')
+      })
+    } finally {
+      fetchMock.mockRestore()
+    }
+  })
+
   it('keeps the locale keys for the table, Environment, prompt, and states, and drops the plan keys', () => {
     const fake = fakeContext()
-    apply(fake.ctx, { request: async () => payload })
+    activate(fake.ctx, { request: async () => payload })
     const dictionary = fake.dictionaries.find(
       (entry) => entry.namespace === 'dsh-studio-dependencies',
     )?.dictionary
@@ -430,7 +472,7 @@ describe('tab body', () => {
   it('renders the ready snapshot and its check action', async () => {
     const fake = fakeContext()
     const request = vi.fn(async (_refresh: boolean) => payload)
-    apply(fake.ctx, { request })
+    activate(fake.ctx, { request })
     await vi.waitFor(() => {
       expect(request).toHaveBeenCalledTimes(1)
     })
@@ -462,7 +504,7 @@ describe('tab body', () => {
           settle = resolve
         }),
     )
-    apply(fake.ctx, { request })
+    activate(fake.ctx, { request })
     const body = bodyRegistration(fake)
     const props = {
       sessionId: 's1',
@@ -488,7 +530,7 @@ describe('tab body', () => {
 
   it('renders the no-session reason and keeps the prompt copyable', async () => {
     const fake = fakeContext({ liveSession: false })
-    apply(fake.ctx, { request: async () => payload })
+    activate(fake.ctx, { request: async () => payload })
     // Let the shared check settle so the body reads a ready snapshot.
     await new Promise((resolve) => {
       setTimeout(resolve, 0)
