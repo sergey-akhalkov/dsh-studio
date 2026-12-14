@@ -278,6 +278,7 @@ type AppServerMode =
   | 'unauthorized'
   | 'crash'
   | 'active'
+  | 'progress'
 
 interface FakeAppServer {
   handle: FakeHandle
@@ -313,6 +314,8 @@ interface FakeAppServerOptions {
   usageTotals?: readonly number[]
   /** Usage notifications sent before the `turn/start` response, as a resume replays them. */
   earlyUsageReplay?: readonly { turnId: string; counts: FakeUsageCounts }[]
+  /** Server approval requests replayed before the `turn/start` response. */
+  earlyApprovalReplay?: readonly { turnId: string }[]
   /** A previous-turn `turn/started` sent before the `turn/start` response, as a resume replays it. */
   earlyTurnStartedReplay?: readonly { turnId: string }[]
   /** Scripted completed items; when set, they replace the default final answer. */
@@ -494,6 +497,19 @@ function createAppServer(mode: AppServerMode, options: FakeAppServerOptions = {}
       for (const replay of options.earlyUsageReplay ?? []) {
         sendUsageAt(replay.turnId, replay.counts)
       }
+      for (const [index, replay] of (options.earlyApprovalReplay ?? []).entries()) {
+        send({
+          jsonrpc: '2.0',
+          id: 9001 + index,
+          method: 'item/commandExecution/requestApproval',
+          params: {
+            threadId: activeThreadId,
+            turnId: replay.turnId,
+            itemId: 'replayed-command',
+            availableDecisions: ['decline', 'cancel'],
+          },
+        })
+      }
       send({ jsonrpc: '2.0', id: request.id, result: { turn: { id: 'turn-1' } } })
       if (mode === 'active') {
         turnHeld = true
@@ -503,6 +519,31 @@ function createAppServer(mode: AppServerMode, options: FakeAppServerOptions = {}
           params: { threadId: activeThreadId, turn: { id: 'turn-1' } },
         })
         sendAssistantDeltas()
+        // Let the adapter commit the turn id before the test can abort it.
+        setTimeout(resolveTurnActive, 0)
+        return
+      }
+      if (mode === 'progress') {
+        turnHeld = true
+        send({
+          jsonrpc: '2.0',
+          method: 'turn/started',
+          params: { threadId: activeThreadId, turn: { id: 'turn-1' } },
+        })
+        const deltas = options.assistantDeltas ?? [
+          { itemId: 'message-live', delta: 'live ' },
+          { itemId: 'message-live', delta: 'progress' },
+        ]
+        deltas.forEach(({ itemId, delta }, index) => {
+          setTimeout(() => {
+            if (!turnHeld) return
+            send({
+              jsonrpc: '2.0',
+              method: 'item/agentMessage/delta',
+              params: { threadId: activeThreadId, turnId: 'turn-1', itemId, delta },
+            })
+          }, index * 25)
+        })
         // Let the adapter commit the turn id before the test can abort it.
         setTimeout(resolveTurnActive, 0)
         return
@@ -2031,6 +2072,55 @@ describe('codex-cli LLM adapter stream', () => {
     expect(chunks).toContainEqual({ type: 'usage', usage: ADAPTER_USAGE })
   })
 
+  it('ignores a replayed previous-turn approval request before the turn/start response', async () => {
+    const childCwd = temporaryDirectory()
+    const first = await adapterFor(
+      ['success'],
+      { threadId: 'thread-cold-previous' },
+      {},
+      { childCwd },
+    )
+    const firstChunks = await collectAdapterChunks(first.adapter.stream(createAdapterRequest()))
+    expect(finishOf(firstChunks).reason).toEqual({ kind: 'stop' })
+
+    const second = await adapterFor(
+      ['success'],
+      {
+        threadId: 'thread-cold-previous',
+        usage: false,
+        earlyApprovalReplay: [{ turnId: 'turn-previous' }],
+        earlyUsageReplay: [
+          {
+            turnId: 'turn-previous',
+            counts: {
+              totalTokens: 999,
+              inputTokens: 100,
+              cachedInputTokens: 0,
+              cacheWriteInputTokens: 0,
+              outputTokens: 1,
+              reasoningOutputTokens: 0,
+            },
+          },
+        ],
+      },
+      {},
+      { childCwd },
+    )
+    const chunks = await collectAdapterChunks(second.adapter.stream(createAdapterRequest()))
+
+    expect(finishOf(chunks).reason).toEqual({ kind: 'stop' })
+    // The replayed previous-turn usage and approval diagnostic are foreign to the committed turn.
+    expect(chunks.some((chunk) => (chunk as { type: string }).type === 'usage')).toBe(false)
+    expect(chunks).toContainEqual({ type: 'text-delta', index: 1, text: 'review passed' })
+    expect(
+      second.spawn.appServers[0]?.requests.find((request) => request.method === 'thread/resume')
+        ?.params,
+    ).toMatchObject({ threadId: 'thread-cold-previous' })
+    expect(
+      second.spawn.appServers[0]?.requests.filter((request) => request.method === 'turn/start'),
+    ).toHaveLength(1)
+  })
+
   it('buffers a replayed previous-turn turn/started before the turn/start response', async () => {
     const { adapter } = await adapterFor(['success'], {
       earlyTurnStartedReplay: [{ turnId: 'turn-previous' }],
@@ -2495,6 +2585,66 @@ describe('codex-cli LLM adapter stream', () => {
     ).toMatchObject({ cwd: childCwd })
   })
 
+  it('starts an ephemeral auxiliary thread without touching the stored child thread', async () => {
+    const childCwd = temporaryDirectory()
+    const statePath = join(childCwd, '.dsh', 'delegation', 'codex-visible-threads.json')
+    const { adapter, spawn } = await adapterFor(
+      ['success', 'success', 'success'],
+      (index) => ({ threadId: index === 1 ? 'thread-title-aux' : 'thread-1' }),
+      {},
+      { childCwd },
+    )
+    const first = await collectAdapterChunks(adapter.stream(createAdapterRequest()))
+    expect(finishOf(first).reason).toEqual({ kind: 'stop' })
+    const storeAfterFirst = readFileSync(statePath, 'utf8')
+
+    // DSH 0.2.2's session-title producer sends the auxiliary purpose `session-title`.
+    const auxiliary = await collectAdapterChunks(
+      adapter.stream(
+        createAdapterRequest({
+          purpose: 'session-title',
+          reasoningEffort: 'low',
+        }),
+      ),
+    )
+    expect(finishOf(auxiliary).reason).toEqual({ kind: 'stop' })
+    expect(spawn.appServers).toHaveLength(2)
+    const auxiliaryServer = spawn.appServers[1]
+    if (auxiliaryServer === undefined) throw new Error('auxiliary app-server missing')
+    expect(auxiliaryServer.requests.some((request) => request.method === 'thread/resume')).toBe(
+      false,
+    )
+    expect(
+      auxiliaryServer.requests.find((request) => request.method === 'thread/start')?.params,
+    ).toMatchObject({
+      cwd: childCwd,
+      ephemeral: true,
+      sandbox: 'read-only',
+      approvalPolicy: 'on-request',
+      approvalsReviewer: 'auto_review',
+      model: 'gpt-6.2-astra',
+      config: { model_reasoning_effort: 'low' },
+    })
+    expect(
+      auxiliaryServer.requests.find((request) => request.method === 'turn/start')?.params,
+    ).toMatchObject({ threadId: 'thread-title-aux' })
+    expect(readFileSync(statePath, 'utf8')).toBe(storeAfterFirst)
+
+    const followUp = await collectAdapterChunks(adapter.stream(createAdapterRequest()))
+    expect(finishOf(followUp).reason).toEqual({ kind: 'stop' })
+    expect(spawn.appServers).toHaveLength(3)
+    const followUpServer = spawn.appServers[2]
+    if (followUpServer === undefined) throw new Error('follow-up app-server missing')
+    expect(followUpServer.requests.some((request) => request.method === 'thread/start')).toBe(false)
+    expect(
+      followUpServer.requests.find((request) => request.method === 'thread/resume')?.params,
+    ).toMatchObject({ threadId: 'thread-1', cwd: childCwd })
+    expect(
+      followUpServer.requests.find((request) => request.method === 'turn/start')?.params,
+    ).toMatchObject({ threadId: 'thread-1' })
+    expect(readFileSync(statePath, 'utf8')).toBe(storeAfterFirst)
+  })
+
   it('starts a fresh thread when the stored cwd, sandbox, model, or effort does not match', async () => {
     const childCwd = temporaryDirectory()
     const otherCwd = temporaryDirectory()
@@ -2699,6 +2849,70 @@ describe('codex-cli LLM adapter stream', () => {
     expect(appServer.handle.stdout.writableEnded).toBe(true)
     expect(spawn.specs.filter((spec) => spec.argv.includes('app-server'))).toHaveLength(1)
     expect(appServer.requests.filter((request) => request.method === 'turn/start')).toHaveLength(1)
+  })
+
+  it('publishes live reasoning deltas before Stop, once each, and closes one reasoning block', async () => {
+    const controller = new AbortController()
+    const { adapter, spawn } = await adapterFor(['progress'], {
+      assistantDeltas: [
+        { itemId: 'message-live', delta: 'live ' },
+        { itemId: 'message-live', delta: 'progress' },
+      ],
+    })
+    const chunks: Array<Record<string, unknown>> = []
+    let firstReasoningBeforeAbort = false
+    let aborted = false
+    const stream = adapter.stream(createAdapterRequest({ signal: controller.signal }))
+    const collector = (async () => {
+      for await (const raw of stream) {
+        const chunk = raw as Record<string, unknown>
+        chunks.push(chunk)
+        if (chunk.type === 'reasoning-delta') {
+          if (!aborted) {
+            firstReasoningBeforeAbort =
+              !chunks.some((entry) => entry.type === 'finish') &&
+              spawn.appServers[0]?.terminated() === false
+          }
+          if (String(chunk.text).includes('progress')) {
+            aborted = true
+            controller.abort(new Error('stop requested'))
+          }
+        }
+      }
+    })()
+    await waitFor(() => spawn.appServers.length === 1, 'one app-server')
+    const appServer = spawn.appServers[0]
+    if (appServer === undefined) throw new Error('app-server missing')
+    await appServer.turnActive
+    await new Promise((resolve) => setTimeout(resolve, 150))
+    if (!aborted) {
+      aborted = true
+      controller.abort(new Error('stop requested'))
+    }
+    await collector
+
+    const finish = finishOf(chunks)
+    const reasoning = chunks.filter((chunk) => chunk.type === 'reasoning-delta')
+    const blockStarts = chunks.filter((chunk) => chunk.type === 'block-start')
+    const blockEnds = chunks.filter((chunk) => chunk.type === 'block-end')
+    expect(firstReasoningBeforeAbort).toBe(true)
+    expect(finish.reason).toMatchObject({ kind: 'aborted', failure: { code: 'ABORTED' } })
+    expect(reasoning).toEqual([
+      { type: 'reasoning-delta', index: 0, text: 'live ' },
+      { type: 'reasoning-delta', index: 0, text: 'progress' },
+    ])
+    expect(blockStarts).toEqual([{ type: 'block-start', index: 0, blockType: 'reasoning' }])
+    expect(blockEnds).toEqual([
+      {
+        type: 'block-end',
+        index: 0,
+        block: { type: 'reasoning', text: 'live progress' },
+      },
+    ])
+    expect(chunks.some((chunk) => chunk.type === 'text-delta')).toBe(false)
+    expect(
+      appServer.requests.find((request) => request.method === 'turn/interrupt')?.params,
+    ).toEqual({ threadId: appServer.threadId(), turnId: 'turn-1' })
   })
 
   it('emits retained in-progress assistant text once in the reasoning transcript before an aborted finish', async () => {

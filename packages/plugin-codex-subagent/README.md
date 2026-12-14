@@ -216,9 +216,12 @@ tests plus the live acceptance.
   `codex --version` validation (`lib/index.js` resolve region), `CODEX_HOME`
   unset, login diagnostics, Windows `ComSpec` spawning, the fixed read-only
   sandbox, the `codex_subagent_status` tool, the hidden `codex-cli` LLM adapter
-  (empty public catalog, exact route, transcript-as-reasoning and
-  answer-as-text projection, conditional usage, zero-retry policy, cold-resume
-  turn-id bookkeeping, latest-actionable user or relayed agent message task
+  (empty public catalog, exact route, transcript-as-reasoning with live
+  progress deltas closed once and answer-as-text projection, conditional usage,
+  zero-retry policy, single-source `turn/start` turn-id ownership with
+  pre-response replayed requests/diagnostics/usage filtered against it,
+  auxiliary purpose requests on a private ephemeral thread that never touches
+  the child thread store, latest-actionable user or relayed agent message task
   selection) with its child-keyed thread store, the native visible
   `codex_subagent` tool, `Config` fields (`codexPath`, `model`,
   `reasoningEffort`, no `providerName`/`permissionMode`), the `llm`, `sessions`,
