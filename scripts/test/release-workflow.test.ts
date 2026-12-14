@@ -4,6 +4,8 @@ import { describe, expect, it } from 'vitest'
 import { parse } from 'yaml'
 
 interface Step {
+  id?: string
+  name?: string
   uses?: string
   with?: Record<string, unknown>
   run?: string
@@ -66,6 +68,50 @@ describe('release workflow', () => {
     expect(runOf('publish', 'git diff --exit-code')).toBe('')
     expect(runOf('publish', 'workflows:parity')).toBe('')
     expect(jobs.publish?.steps?.some((step) => step.uses === 'actions/deploy-pages@v4')).toBe(true)
+  })
+
+  it('reuses the single Pages artifact, waits for visibility, and deploys last without artifact writes', () => {
+    expect(jobs.publish?.permissions).toMatchObject({
+      actions: 'read',
+      contents: 'read',
+      pages: 'write',
+      'id-token': 'write',
+    })
+    const steps = jobs.publish?.steps ?? []
+    const indexOf = (predicate: (step: Step) => boolean): number => steps.findIndex(predicate)
+    const selectIndex = indexOf((step) => step.run?.includes('pages-artifact.ts select') === true)
+    const uploadIndex = indexOf((step) => step.uses === 'actions/upload-pages-artifact@v3')
+    const waitIndex = indexOf((step) => step.run?.includes('pages-artifact.ts wait') === true)
+    const configureIndex = indexOf((step) => step.uses === 'actions/configure-pages@v5')
+    const deployIndex = indexOf((step) => step.uses === 'actions/deploy-pages@v4')
+    expect(selectIndex).toBeGreaterThanOrEqual(0)
+    expect(selectIndex).toBeLessThan(uploadIndex)
+    expect(uploadIndex).toBeLessThan(waitIndex)
+    expect(waitIndex).toBeLessThan(configureIndex)
+    expect(configureIndex).toBeLessThan(deployIndex)
+    expect(deployIndex).toBe(steps.length - 1)
+
+    const select = steps[selectIndex]
+    expect(select?.id).toBe('artifact')
+    expect(select?.env?.GITHUB_TOKEN).toContain('github.token')
+
+    const upload = steps[uploadIndex]
+    expect(upload?.id).toBe('upload')
+    expect(upload?.if).toContain('steps.artifact.outputs.exists')
+    expect(upload?.with?.path).toBe('market')
+
+    const wait = steps[waitIndex]
+    expect(wait?.env?.GITHUB_TOKEN).toContain('github.token')
+    expect(wait?.env?.ARTIFACT_ID).toContain('steps.artifact.outputs.artifact_id')
+    expect(wait?.env?.ARTIFACT_ID).toContain('steps.upload.outputs.artifact_id')
+
+    expect(jobs.publish?.permissions?.actions).toBe('read')
+    expect(readFileSync(join(workflowDir, 'release.yml'), 'utf8')).not.toMatch(/actions:\s*write/u)
+    expect(
+      steps.every(
+        (step) => !/delete/iu.test(step.uses ?? '') && !/\bDELETE\b/u.test(step.run ?? ''),
+      ),
+    ).toBe(true)
   })
 
   it('tags the validated commit and creates the Release only after publication', () => {

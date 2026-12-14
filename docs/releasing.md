@@ -12,8 +12,8 @@ is pinned to that commit. The release also publishes the one-command installer a
 ## Prerequisites
 
 - The repository's **Settings → Pages** source is **GitHub Actions**.
-- Repository Actions permissions allow the workflow to deploy Pages (`pages: write`, `id-token:
-  write` are declared in the workflow).
+- Repository Actions permissions allow the workflow to deploy Pages and list this run's artifacts
+  (`actions: read`, `pages: write`, `id-token: write` are declared in the workflow).
 - The `github-pages` environment's deployment branch and tag rules allow the `main` branch and tags
   matching `v*`. Without that rule the deploy step is rejected before it starts.
 - The release workflow tests the newest published DSH version satisfying the `enginesDsh` range at
@@ -78,16 +78,21 @@ not to a lower worker cap.
    deploys Pages, creates the GitHub Release, and closes the fixed issues. Do not push a tag by hand.
 
 6. Read the release workflow result. The run that validated the commit publishes it, so there is no
-   second gate. The publish job fetches
-   the previously published index, merges the new version into it, generates the market directory,
-   and deploys that directory. The deployment step is last: any earlier failure leaves the
-   previously published index untouched. The `release` job then creates the GitHub Release for the
-   tag, after the deployed index, with notes GitHub generates from repository history; the release
-   job's only permission is `contents: write`, and a rerun for an existing Release leaves it
-   unchanged. Only after both jobs succeeded the `close-issues` job closes every issue the release
-   fixed, commenting the tag, the Release URL, and the archived change. A failed publication or a
-   missing Release therefore closes nothing; if the closeout job itself fails, re-run that job — it
-   posts no second comment and never moves the tag.
+   second gate. The publish job fetches the previously published index, merges the new version into
+   it, generates the market directory, and deploys that directory. Before uploading, it lists the
+   non-expired `github-pages` artifacts of the current run: a single artifact from an earlier failed
+   publish attempt is reused without a second upload, no artifact uploads a new one, and more than
+   one fails with a manual-cleanup message (the workflow never deletes artifacts). After the upload
+   or reuse, it polls the run's artifacts for up to 60 seconds until exactly the expected artifact
+   id is visible, and only then deploys. A rerun after a failed publish therefore needs no manual
+   artifact cleanup. The deployment step is last: any earlier failure leaves the previously
+   published index untouched. The `release` job then creates the GitHub Release for the tag, after
+   the deployed index, with notes GitHub generates from repository history; the release job's only
+   permission is `contents: write`, and a rerun for an existing Release leaves it unchanged. Only
+   after both jobs succeeded the `close-issues` job closes every issue the release fixed, commenting
+   the tag, the Release URL, and the archived change. A failed publication or a missing Release
+   therefore closes nothing; if the closeout job itself fails, re-run that job — it posts no second
+   comment and never moves the tag.
 7. Verify the published index responds with a direct `200` over HTTPS, lists the setup bundle and
    the plugin bundles, and retains the previous versions:
 
