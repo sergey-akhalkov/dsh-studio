@@ -21,6 +21,12 @@ import { parse, parseDocument } from 'yaml'
 /** The setup bundle name appended last by the installer. */
 export const SETUP_BUNDLE = '@dsh-studio/setup'
 
+/** The independently installable guidance package whose row setup no longer ships. */
+export const NUPHUS_STANDALONE_PACKAGE = '@dsh-studio/plugin-nuphus-mcp'
+
+/** The current row id that an independently selected Nuphus guidance package still provides. */
+export const NUPHUS_GUIDANCE_ROW = 'dsh-studio-nuphus-guidance'
+
 /**
  * Rows the setup retired: a profile that still targets one may compose without
  * the row, and the owner-row check reports that retirement instead of failing
@@ -50,8 +56,11 @@ export interface RetiredOwnerRowsNotice {
  * Notice for retired owner-patch rows: list every retired id, and warn that the
  * legacy goal-continuity override is not migrated automatically.
  */
-export function retiredOwnerRowsNotice(ownerIds: readonly string[]): RetiredOwnerRowsNotice {
-  const rows = ownerIds.filter((id) => RETIRED_OWNER_ROWS.has(id))
+export function retiredOwnerRowsNotice(
+  ownerIds: readonly string[],
+  retiredRows: ReadonlySet<string> = RETIRED_OWNER_ROWS,
+): RetiredOwnerRowsNotice {
+  const rows = ownerIds.filter((id) => retiredRows.has(id))
   if (!rows.includes(LEGACY_GOAL_CONTINUITY_ROW)) return { rows }
   return {
     rows,
@@ -74,6 +83,20 @@ export interface DogfoodProfileManifest {
 /** Bundle selection recorded in a profile manifest. */
 export function readBundles(manifest: DogfoodProfileManifest): string[] {
   return [...(manifest.dsh?.profile?.bundles ?? [])]
+}
+
+/**
+ * Keep the current guidance row active while an independently selected Nuphus
+ * package still provides it; only the absent package makes that row retired.
+ */
+export function retiredOwnerRowsForProfile(
+  manifest: DogfoodProfileManifest,
+  retiredRows: ReadonlySet<string> = RETIRED_OWNER_ROWS,
+): ReadonlySet<string> {
+  if (!readBundles(manifest).includes(NUPHUS_STANDALONE_PACKAGE)) return retiredRows
+  const rows = new Set(retiredRows)
+  rows.delete(NUPHUS_GUIDANCE_ROW)
+  return rows
 }
 
 function isLegacyBundle(name: string): boolean {
@@ -385,8 +408,10 @@ function sameConfig(left: unknown, right: unknown): boolean {
  * Check that setup defaults still take effect where the owner patch does not
  * override the row. The composed config is parsed and compared structurally to
  * the shipped config, so a changed tool name or a predicate moved to another
- * row fails. An owner patched row replaces the whole setup config, so it is the
- * owner's block, not this check, that proves precedence there.
+ * row fails. An owner patched row with its own config replaces the whole setup
+ * config, so it is the owner's block, not this check, that proves precedence
+ * there. For the two rows whose owner patch sets only `disabled`, the inherited
+ * config still has to match the new shipped defaults.
  */
 export function checkSetupDefaults(
   defaults: ReadonlyArray<{
@@ -396,11 +421,18 @@ export function checkSetupDefaults(
   }>,
   ownerRows: readonly string[],
   installedDump: string,
+  explicitDisabled: ReadonlySet<string> = new Set(),
+  explicitConfig: ReadonlySet<string> = new Set(),
 ): string[] {
   const ownerRowSet = new Set(ownerRows)
   const problems: string[] = []
   for (const entry of defaults) {
-    if (ownerRowSet.has(entry.id)) continue
+    const ownerPatched = ownerRowSet.has(entry.id)
+    const inheritsChangedDefaults =
+      OWNER_DISABLED_INHERITS_CONFIG.has(entry.id) &&
+      explicitDisabled.has(entry.id) &&
+      !explicitConfig.has(entry.id)
+    if (ownerPatched && !inheritsChangedDefaults) continue
     const block = dumpEntryBlock(installedDump, entry.id)
     if (block === undefined) {
       problems.push(`setup default row "${entry.id}" is missing from the composed profile`)
@@ -475,6 +507,31 @@ export function checkBundleSelection(
 
   for (const name of installBundles) {
     if (!after.includes(name)) problems.push(`installer bundle "${name}" is not selected`)
+  }
+  return problems
+}
+
+/**
+ * Check that every owner-recorded direct dependency survives installation in
+ * its original field. Installer-owned packages may legitimately be updated or
+ * moved, so callers can exclude their names along with the setup bundle.
+ */
+export function checkOwnerDependenciesPreserved(
+  ownerManifest: DogfoodProfileManifest,
+  installedManifest: DogfoodProfileManifest,
+  installerOwned: readonly string[] = [SETUP_BUNDLE],
+): string[] {
+  const ignored = new Set([SETUP_BUNDLE, ...installerOwned])
+  const problems: string[] = []
+  for (const field of ['dependencies', 'optionalDependencies', 'devDependencies'] as const) {
+    for (const [name, spec] of Object.entries(ownerManifest[field] ?? {})) {
+      if (ignored.has(name)) continue
+      if (installedManifest[field]?.[name] !== spec) {
+        problems.push(
+          `owner dependency "${name}" in ${field} changed or disappeared after installation`,
+        )
+      }
+    }
   }
   return problems
 }

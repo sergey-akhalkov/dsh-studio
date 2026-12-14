@@ -372,14 +372,28 @@ export async function runDev(options: DevRunOptions): Promise<number> {
 
   const manifest = readJson<{
     dependencies?: Record<string, string>
+    optionalDependencies?: Record<string, string>
+    devDependencies?: Record<string, string>
     dsh?: { profile?: { bundles?: string[] } }
   }>(paths.manifestPath)
   const plan = reconcilePlan(
-    manifest.dependencies,
+    manifest,
     manifest.dsh?.profile?.bundles,
     target.name,
     managedNames(plugins),
   )
+  if (plan.bundleRemovals.length > 0) {
+    for (const name of plan.bundleRemovals) {
+      log(`dropping ${name} from the ${DEV_PROFILE} profile bundles`)
+    }
+    const dropped = new Set(plan.bundleRemovals)
+    manifest.dsh = manifest.dsh ?? {}
+    manifest.dsh.profile = manifest.dsh.profile ?? {}
+    manifest.dsh.profile.bundles = (manifest.dsh.profile.bundles ?? []).filter(
+      (name) => !dropped.has(name),
+    )
+    writeFileSync(paths.manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8')
+  }
   for (const name of plan.removals) {
     log(`removing ${name} from the ${DEV_PROFILE} profile`)
     const removal = runCommand(cliSpawnLine(cli, removeArgs(DEV_PROFILE, name)), cwd, env)

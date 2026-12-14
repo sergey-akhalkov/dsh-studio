@@ -133,12 +133,18 @@ export interface PublishInput {
     readonly identity?: IdentityRecord;
     readonly now?: string;
     readonly signal?: AbortSignal;
+    /** Authorize the concrete write against any frozen publication intent. */
+    readonly authorizeOperation?: (input: PublishGuardInput & {
+        readonly operation: PublishOperationKind;
+        readonly issue?: number;
+    }) => Promise<string | undefined> | string | undefined;
 }
 export interface PublishResult {
     readonly action: 'created' | 'commented' | 'reopened' | 'unchanged' | 'capped';
     readonly issue?: number;
     readonly fingerprint: string;
 }
+export type PublishOperationKind = 'create' | 'comment' | 'reopen' | 'confirm-create';
 /**
  * Publish one draft: sanitize, deduplicate, create or comment, read back, and
  * only then commit the local publication record. One job's publication holds
@@ -167,6 +173,11 @@ export interface PublishToolDeps {
      * the publication before any token or GitHub call; undefined allows it.
      */
     readonly guard?: (input: PublishGuardInput, exec: ToolRunContext) => Promise<string | undefined> | string | undefined;
+    /** Optional authorization of the concrete write operation, before it runs. */
+    readonly authorizeOperation?: (input: PublishGuardInput & {
+        readonly operation: PublishOperationKind;
+        readonly issue?: number;
+    }, exec: ToolRunContext) => Promise<string | undefined> | string | undefined;
 }
 /** The publication tool; the only Host path that creates issues or comments. */
 export declare function buildPublishTool(deps: PublishToolDeps): ToolDefinition;

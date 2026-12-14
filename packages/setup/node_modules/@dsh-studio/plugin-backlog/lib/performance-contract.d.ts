@@ -95,6 +95,12 @@ export interface PerformanceObservation {
     readonly mechanism: string;
     readonly source: SourceName;
     readonly durations: readonly number[];
+    /** Full-distribution percentiles when the source provides aggregates only. */
+    readonly percentiles?: Percentiles;
+    /** Independent run identity; repeated records of one run count one sample. */
+    readonly runId?: string;
+    /** Source/sample limitations surfaced as coverage notes. */
+    readonly limitations?: readonly string[];
     readonly occurrences?: number;
     readonly samples?: number;
     readonly baselineSamples?: number;
@@ -109,6 +115,8 @@ export interface PerformanceObservation {
     readonly refs?: readonly string[];
     readonly verification?: string;
     readonly sharedMechanisms?: readonly string[];
+    readonly interval?: string;
+    readonly acceptance?: readonly string[];
     readonly ownerImpact?: {
         readonly confirmed?: SupportedRange;
         readonly estimated?: SupportedRange;
@@ -137,6 +145,8 @@ export interface ReviewRecord {
     readonly requestedAt: number;
     readonly publishedAt?: number;
     readonly completedAt?: number;
+    readonly runId?: string;
+    readonly limitations?: readonly string[];
     readonly refs?: readonly string[];
 }
 export type FactorName = 'Q' | 'A' | 'S' | 'G' | 'E' | 'R' | 'F';
@@ -161,6 +171,8 @@ export interface Baseline {
     readonly durationMs: number;
     readonly source: BaselineSource;
     readonly attainable?: boolean;
+    /** Independent samples actually supporting this baseline measure. */
+    readonly samples?: number;
     readonly conditions?: readonly string[];
 }
 /** Supported lower and upper impact bounds. */
@@ -173,6 +185,8 @@ export interface ResourceImpact {
     readonly unit: string;
     readonly observed: number;
     readonly optimized: number;
+    /** Supported observed minus optimized consumption in native units. */
+    readonly saving?: number;
 }
 /** The three independent impacts; none is folded into a blended score. */
 export interface CandidateImpact {
@@ -210,6 +224,8 @@ export interface Candidate {
     readonly refs: readonly string[];
     readonly verification?: string;
     readonly sharedMechanisms?: readonly string[];
+    readonly interval?: string;
+    readonly acceptance?: readonly string[];
     readonly gap?: MeasurementGap;
 }
 /** One register row: the candidate, its level, and why it is not higher. */
@@ -232,6 +248,8 @@ export interface Ranking {
     readonly mode: RankingMode;
     readonly band: readonly string[];
     readonly order: readonly RankedEntry[];
+    /** Full deterministic order of every measured/verified candidate beyond the contender band. */
+    readonly fullOrder: readonly RankedEntry[];
     readonly throughput: readonly RankedEntry[];
     readonly winner?: RankedEntry;
     readonly throughputWinner?: RankedEntry;

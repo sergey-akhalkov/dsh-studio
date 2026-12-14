@@ -18,8 +18,11 @@ grants approval or applies an owner request or approval label.
 
 Read `.dsh/backlog.json` through `backlog_config` first. The `performance-tuning` job is a
 `discovery` job shipped disabled, with rrule `DTSTART:20260101T030000Z\nRRULE:FREQ=DAILY` and cap
-`1`. The evidence root and publisher progress stay in the main checkout; all private state and the
-publication journal stay in the automation checkout's git-ignored `.dsh/backlog/performance/`.
+`1`. The bound main project is only the read-only measurement source. Every private record —
+the window and discarded-cursor journal in the automation checkout's git-ignored
+`.dsh/backlog/performance/` and the shared publisher record
+`.dsh/backlog/publications/performance-tuning.json` — lives in the automation checkout, never in
+the main checkout.
 
 ## Investigation order
 
@@ -28,7 +31,15 @@ publication journal stay in the automation checkout's git-ignored `.dsh/backlog/
    the clock; never derive `T` from your surroundings or from the model's description. If the
    derivation reports an ambiguous missed period, stop and report it; the bound owner can run
    `performance_window` action `recover` to record `discarded` cursor marks for missed periods, then
-   retry. `discarded` moves only the recurrence cursor and publishes nothing.
+   retry. `discarded` moves only the recurrence cursor and publishes nothing. Pass a `leaseTtlMs`
+   that covers the 30-minute investigation plus publication (for example 2400000 ms; the Host
+   default is 2700000 ms) and keep the returned `attempt`. If the lease expires, claim again to
+   reconcile and continue with the newly returned `attempt`; a pending window keeps its frozen
+   selection. Claiming an unfinished window resumes it: a `claimed` window continues, while a
+   `pending` window replays its exact frozen intent and same candidate draft with the same
+   occurrence, without calling `recover` or selecting again. A `published` or `quiet` window is
+   terminal: report the stored outcome and publish nothing. Use `recover` only for missed recurrence
+   periods when no claimed or pending window exists; it refuses while one exists.
 2. Collect evidence with the bounded, read-only `performance_evidence` tool using window
    selectors `current` (`[T-24h, T)`), `previous` (`[T-48h, T-24h)`), `recent` (`[T-7d, T)`), or
    `historical` (`[T-30d, T)`). Pass the bound main project as `root`; the caller marker and enabled
@@ -57,7 +68,15 @@ publication journal stay in the automation checkout's git-ignored `.dsh/backlog/
    fingerprint, stable occurrence, logical run identity, publication intent
    (`create`/`comment`/`reopen`), and body/metadata digests. Freezing is idempotent for the same
    digest and refuses a different one. Never select a replacement candidate after a freeze,
-   sanitizer rejection, or uncertain GitHub result.
+   sanitizer rejection, or uncertain GitHub result. The stable occurrence is the UTC window key
+   `YYYYMMDDTHHMMSSZ` of the derived instant, and a frozen selection is valid only for that window.
+   The fingerprint is `fingerprintOf("performance-tuning", title)`: the first 16 hex characters of
+   SHA-256 over `performance-tuning\n` plus the whitespace-collapsed lowercase title. The body
+   digest is SHA-256 hex of the exact body text passed to `backlog_publish` before its hidden
+   marker (never trimmed). The metadata digest is SHA-256 hex of
+   `JSON.stringify({job:"performance-tuning", title: title.trim(), labels: sortedUniqueDraftLabels, occurrence})`.
+   Use the shared `publicationDigests` and `performanceFingerprint` helpers rather than
+   hand-normalizing.
 7. Publish through the Host `backlog_publish` tool with job `performance-tuning`, the canonical
    title, sanitized body, draft label `performance-optimization`, stable occurrence, and logical run
    identity. Its guard checks the matching frozen intent before any token or GitHub call. After the
@@ -160,9 +179,12 @@ The public body has these eight sections in this exact order:
    resources, ranks, evidence quality, and cause confidence.
 2. Selection rationale and a short anonymized candidate comparison (labels such as Candidate A/B,
    never private ids, paths, session references, or quotations).
-3. Measurement evidence: observed window, independent samples, occurrences, coverage, baseline
-   provenance, and the applicable formula with substituted values. Unknown values stay explicitly
-   `unknown`; a measurement finding labels observed exposure separately from unknown savings.
+3. Measurement evidence: observed window, independent samples, occurrences, coverage, the
+   selection mode, baseline provenance, and the applicable formula with substituted values. State
+   the measured coverage share (for example 85% measured and 15% unmeasured), name every
+   unmeasured area, and list source limitations; never hide an unmeasured remainder behind one
+   aggregate percentage. Unknown values stay explicitly `unknown`; a measurement finding labels
+   observed exposure separately from unknown savings.
 4. Root cause and reproduction, or the observed costly scenario and exact attribution gap.
 5. Optimization direction, or the required measurement with its blocked decision.
 6. Checkable acceptance criteria.

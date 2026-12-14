@@ -204,6 +204,22 @@ describe('performance evidence thresholds', () => {
     expect(background.gate).toContain('owner-unmeasured')
   })
 
+  it('requires non-empty evidence for every factor value', () => {
+    const emptyCause = evaluateCandidate(
+      candidate({
+        id: 'empty-cause',
+        factors: { ...FULL_FACTORS, A: { score: 3, evidence: '   ' } },
+      }),
+    )
+    expect(emptyCause.gate).toContain('cause-confidence')
+    expect(emptyCause.level).not.toBe('verified')
+    const emptyCost = candidate({
+      id: 'empty-cost',
+      factors: { ...FULL_FACTORS, E: { score: 1, evidence: '' } },
+    })
+    expect(costOf(emptyCost)).toBeUndefined()
+  })
+
   it('counts a shared mechanism once and keeps the rejected symptom', () => {
     const low = candidate({ id: 'low', mechanism: 'shared', impact: { confirmed: range(2, 2) } })
     const high = candidate({ id: 'high', mechanism: 'shared', impact: { confirmed: range(9, 9) } })
@@ -286,6 +302,46 @@ describe('performance ranking', () => {
     const ranking = rankCandidates(register([measured, cheap]))
     expect(ranking.mode).toBe('insufficient')
     expect(ranking.winner).toBeUndefined()
+  })
+
+  it('ignores an immaterial estimated-only candidate when direct evidence covers the material leader', () => {
+    const leader = candidate({
+      id: 'leader',
+      impact: { confirmed: range(20, 20), estimated: range(20, 20) },
+    })
+    const minor = candidate({ id: 'minor', impact: { estimated: range(1, 1) } })
+    const ranking = rankCandidates(register([leader, minor]))
+    expect(ranking.mode).toBe('confirmed')
+    expect(ranking.winner?.candidate.id).toBe('leader')
+    const directLeader = candidate({
+      id: 'direct-leader',
+      impact: { confirmed: range(20, 20) },
+    })
+    const directRanking = rankCandidates(register([directLeader, minor]))
+    expect(directRanking.mode).toBe('confirmed')
+    expect(directRanking.winner?.candidate.id).toBe('direct-leader')
+  })
+
+  it('keeps every measured candidate in a full deterministic order beyond the band', () => {
+    const leader = candidate({ id: 'leader', impact: { confirmed: range(20, 20) } })
+    const second = candidate({ id: 'second', impact: { confirmed: range(5, 5) } })
+    const ranking = rankCandidates(register([second, leader]))
+    expect(ranking.band).toEqual(['leader'])
+    expect(ranking.fullOrder.map((entry) => entry.candidate.id)).toEqual(['leader', 'second'])
+  })
+
+  it('refuses an optimization when the selected estimated range breaks the uncertainty gate', () => {
+    const wide = candidate({
+      id: 'wide',
+      impact: { confirmed: range(10, 10), estimated: range(10, 110) },
+    })
+    const narrow = candidate({ id: 'narrow', impact: { estimated: range(9, 11) } })
+    const entries = register([wide, narrow])
+    const ranking = rankCandidates(entries)
+    expect(ranking.mode).toBe('estimated')
+    const wideEntry = ranking.fullOrder.find((entry) => entry.candidate.id === 'wide')
+    expect(wideEntry?.level).toBe('measured')
+    expect(wideEntry?.gate).toContain('uncertainty')
   })
 
   it('separates the owner ordering from the throughput ordering', () => {

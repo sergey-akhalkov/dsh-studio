@@ -44,15 +44,15 @@ export function performanceFingerprint(title) {
 export function digestText(value) {
     return createHash('sha256').update(value).digest('hex');
 }
-/** Digest of the body exactly as passed to the publisher (before the hidden marker). */
+/** Digest of the exact body text passed to the publisher (before its hidden marker). */
 export function publicationBodyDigest(body) {
-    return digestText(body.trim());
+    return digestText(body);
 }
 /** Canonical metadata string of one publication intent (session run ids stay outside it). */
 export function publicationMetadata(input) {
     return JSON.stringify({
         job: input.jobId ?? PERFORMANCE_JOB,
-        title: collapseWhitespace(input.title),
+        title: input.title.trim(),
         labels: [...new Set(input.labels ?? [])].sort(),
         occurrence: input.occurrence,
     });
@@ -67,6 +67,47 @@ export function publicationDigests(input) {
         metadataDigest: publicationMetadataDigest(input),
     };
 }
+/** The shared approval-label collision remedy for the enabled performance job. */
+export function performanceLabelConflict(config) {
+    const performance = config.jobs.find((job) => job.id === PERFORMANCE_JOB);
+    if (performance?.enabled === true &&
+        config.labels.approval.trim().toLowerCase() === PERFORMANCE_LABEL) {
+        return `Set labels.approval in .dsh/backlog.json to a label other than "${PERFORMANCE_LABEL}"; the enabled performance-tuning job requires "${PERFORMANCE_LABEL}" as its draft label, and the publisher drops a draft label equal to the approval label`;
+    }
+    return undefined;
+}
+async function locateFrozenIntent(input) {
+    const occurrence = input.occurrence?.trim() || input.runId?.trim() || '';
+    if (occurrence === '') {
+        return { ok: false, reason: 'a performance publication requires the frozen occurrence' };
+    }
+    let records;
+    try {
+        records = await readPerformanceWindowRecords(input.root);
+    }
+    catch (error) {
+        return {
+            ok: false,
+            reason: `the performance window journal could not be read (${error instanceof Error ? error.message : String(error)})`,
+        };
+    }
+    const fingerprint = fingerprintOf(PERFORMANCE_JOB, input.title);
+    const title = input.title.trim();
+    const bodyDigest = publicationBodyDigest(input.body);
+    const metadataDigest = publicationMetadataDigest({
+        jobId: PERFORMANCE_JOB,
+        title: input.title,
+        labels: input.labels ?? [],
+        occurrence,
+    });
+    const pending = records.filter((record) => record.state === 'pending' && record.selection !== undefined);
+    const matches = pending.filter((record) => record.selection?.fingerprint === fingerprint &&
+        record.selection.title === title &&
+        record.selection.occurrence === occurrence &&
+        record.selection.bodyDigest === bodyDigest &&
+        record.selection.metadataDigest === metadataDigest);
+    return { ok: true, located: { pending, matches } };
+}
 /**
  * Refuse a performance publication that does not match a pending frozen intent.
  * Other jobs pass through untouched. The check reads only the private journal,
@@ -76,36 +117,17 @@ export async function performancePublishGuard(input) {
     if (input.jobId !== PERFORMANCE_JOB)
         return undefined;
     const refuse = (reason) => `backlog publish: ${reason}; nothing was sent`;
-    const occurrence = input.occurrence?.trim() || input.runId?.trim() || '';
-    if (occurrence === '') {
-        return refuse('a performance publication requires the frozen occurrence');
-    }
+    const conflict = performanceLabelConflict(input.config);
+    if (conflict !== undefined)
+        return refuse(conflict);
     const labels = input.labels ?? [];
     if (labels.every((label) => label.trim().toLowerCase() !== PERFORMANCE_LABEL)) {
         return refuse(`a performance publication requires the "${PERFORMANCE_LABEL}" draft label`);
     }
-    let records;
-    try {
-        records = await readPerformanceWindowRecords(input.root);
-    }
-    catch (error) {
-        return refuse(`the performance window journal could not be read (${error instanceof Error ? error.message : String(error)})`);
-    }
-    const fingerprint = fingerprintOf(PERFORMANCE_JOB, input.title);
-    const title = collapseWhitespace(input.title);
-    const bodyDigest = publicationBodyDigest(input.body);
-    const metadataDigest = publicationMetadataDigest({
-        jobId: PERFORMANCE_JOB,
-        title: input.title,
-        labels,
-        occurrence,
-    });
-    const pending = records.filter((record) => record.state === 'pending' && record.selection !== undefined);
-    const matches = pending.filter((record) => record.selection?.fingerprint === fingerprint &&
-        collapseWhitespace(record.selection.title) === title &&
-        record.selection.occurrence === occurrence &&
-        record.selection.bodyDigest === bodyDigest &&
-        record.selection.metadataDigest === metadataDigest);
+    const located = await locateFrozenIntent(input);
+    if (!located.ok)
+        return refuse(located.reason);
+    const { pending, matches } = located.located;
     if (matches.length === 1)
         return undefined;
     if (matches.length > 1) {
@@ -115,6 +137,37 @@ export async function performancePublishGuard(input) {
         return refuse('no frozen performance publication intent exists; freeze the selected finding with performance_window action "freeze" before publishing');
     }
     return refuse('the draft does not match the frozen performance publication intent; retry the frozen intent or keep the rejection private');
+}
+const ALLOWED_OPERATIONS = {
+    create: ['create', 'confirm-create'],
+    comment: ['comment'],
+    reopen: ['reopen', 'comment'],
+};
+/** Refuse an actual publisher operation that contradicts the frozen intent kind. */
+export async function performanceOperationGuard(input) {
+    if (input.jobId !== PERFORMANCE_JOB)
+        return undefined;
+    const refuse = (reason) => `backlog publish: ${reason}; nothing was sent`;
+    const conflict = performanceLabelConflict(input.config);
+    if (conflict !== undefined)
+        return refuse(conflict);
+    const located = await locateFrozenIntent(input);
+    if (!located.ok)
+        return refuse(located.reason);
+    const { pending, matches } = located.located;
+    if (matches.length !== 1) {
+        if (pending.length === 0) {
+            return refuse('no frozen performance publication intent exists for this operation');
+        }
+        return refuse('the concrete publication operation does not match one frozen intent');
+    }
+    const intent = matches[0]?.selection;
+    if (intent === undefined)
+        return refuse('the frozen intent is unreadable');
+    if (!(ALLOWED_OPERATIONS[intent.intent] ?? []).includes(input.operation)) {
+        return refuse(`the frozen publication intent is "${intent.intent}", which does not allow the concrete "${input.operation}" operation`);
+    }
+    return undefined;
 }
 function findingPart(candidate) {
     return candidate.type === 'measurement-gap'
@@ -126,17 +179,106 @@ function mentions(text, part) {
     const normalizedPart = normalizeIdentityPart(part);
     return normalizedPart !== '' && normalizedText.includes(normalizedPart);
 }
-function issueMentions(issue, component, mechanism) {
+function parseCanonicalTitle(title) {
+    const match = /^\[Performance\]\[(Optimize|Measure)\] (.+) - (.+)$/u.exec(title.trim());
+    if (match === null)
+        return undefined;
+    const [, kind, component, mechanism] = match;
+    if (kind === undefined || component === undefined || mechanism === undefined)
+        return undefined;
+    return {
+        type: kind === 'Optimize' ? 'optimization' : 'measurement-gap',
+        component: normalizeIdentityPart(component),
+        mechanism: normalizeIdentityPart(mechanism),
+    };
+}
+const MECHANISM_STOP_WORDS = new Set([
+    'a',
+    'an',
+    'and',
+    'the',
+    'of',
+    'to',
+    'in',
+    'for',
+    'measure',
+    'reduce',
+    'eliminate',
+    'fix',
+    'optimize',
+]);
+/** Whether two mechanism phrases name the same significant words. */
+function mechanismAffinity(left, right) {
+    if (left === right || left.includes(right) || right.includes(left))
+        return true;
+    const words = (value) => normalizeIdentityPart(value)
+        .split(/[^a-z0-9]+/u)
+        .filter((word) => word.length > 1 && !MECHANISM_STOP_WORDS.has(word));
+    const leftWords = new Set(words(left));
+    const rightWords = new Set(words(right));
+    if (leftWords.size === 0 || rightWords.size === 0)
+        return false;
+    let shared = 0;
+    for (const word of leftWords)
+        if (rightWords.has(word))
+            shared += 1;
+    return shared >= Math.min(2, leftWords.size, rightWords.size);
+}
+function canonicalTitleOfCandidate(candidate) {
+    const part = findingPart(candidate);
+    return canonicalTitleFor({
+        type: candidate.type,
+        component: candidate.component,
+        ...(candidate.type === 'optimization'
+            ? { mechanism: candidate.mechanism }
+            : { missingMeasurement: part }),
+    });
+}
+function criteriaMatch(entry, candidate) {
+    if (entry.interval !== undefined) {
+        if (candidate.interval === undefined ||
+            normalizeIdentityPart(entry.interval) !== normalizeIdentityPart(candidate.interval)) {
+            return false;
+        }
+    }
+    if (entry.acceptance !== undefined && entry.acceptance.length > 0) {
+        const acceptance = candidate.acceptance ?? candidate.gap?.acceptance;
+        if (acceptance === undefined)
+            return false;
+        const left = entry.acceptance.map(normalizeIdentityPart).sort();
+        const right = [...acceptance].map(normalizeIdentityPart).sort();
+        if (left.length !== right.length || left.some((value, index) => value !== right[index])) {
+            return false;
+        }
+    }
+    return true;
+}
+function issueMatches(candidate, issue) {
+    const parsed = parseCanonicalTitle(issue.title);
+    const component = normalizeIdentityPart(candidate.component);
+    const part = normalizeIdentityPart(findingPart(candidate));
+    if (parsed !== undefined) {
+        if (parsed.type !== candidate.type ||
+            parsed.component !== component ||
+            !mechanismAffinity(parsed.mechanism, part)) {
+            return false;
+        }
+        if (issue.type !== undefined && issue.type !== candidate.type)
+            return false;
+        return criteriaMatch(issue, candidate);
+    }
     const text = `${issue.title}\n${issue.body ?? ''}`;
-    const titleOrBody = mentions(text, mechanism);
-    return (titleOrBody ||
-        (normalizeIdentityPart(issue.title).includes(normalizeIdentityPart(component)) &&
-            mentions(text, mechanism)));
+    if (!text.includes(canonicalTitleOfCandidate(candidate)))
+        return false;
+    if (issue.type !== undefined && issue.type !== candidate.type)
+        return false;
+    return criteriaMatch(issue, candidate);
 }
 /**
  * Reconcile one candidate with existing issues, active changes, pull requests,
- * and private records by component, mechanism, and acceptance criteria. Full
- * coverage suppresses a duplicate; a proven uncovered remainder stays eligible.
+ * and private records by type, component, interval, mechanism, and acceptance
+ * criteria. Full coverage suppresses a duplicate; a proven uncovered remainder
+ * stays eligible.
  */
 export function reconcilePerformanceCandidate(candidate, existing) {
     const part = findingPart(candidate);
@@ -147,8 +289,30 @@ export function reconcilePerformanceCandidate(candidate, existing) {
             ? { mechanism: candidate.mechanism }
             : { missingMeasurement: part }),
     });
-    const issues = (existing.issues ?? []).filter((issue) => issueMentions(issue, candidate.component, part));
+    const component = normalizeIdentityPart(candidate.component);
+    const normalizedPart = normalizeIdentityPart(part);
+    const allIssues = existing.issues ?? [];
+    const relatedMeasurement = candidate.type === 'optimization'
+        ? allIssues.find((issue) => {
+            const parsed = parseCanonicalTitle(issue.title);
+            return (parsed !== undefined &&
+                parsed.type === 'measurement-gap' &&
+                parsed.component === component &&
+                normalizedPart !== '' &&
+                mechanismAffinity(parsed.mechanism, normalizedPart));
+        })
+        : undefined;
+    const relatedFields = relatedMeasurement === undefined
+        ? {}
+        : {
+            relatedMeasurementIssue: relatedMeasurement.number,
+            references: [`measurement:#${String(relatedMeasurement.number)}`],
+        };
+    const issues = allIssues.filter((issue) => issueMatches(candidate, issue));
     for (const issue of issues) {
+        const linkReferences = relatedMeasurement === undefined
+            ? [`issue:#${String(issue.number)}`]
+            : [`issue:#${String(issue.number)}`, `measurement:#${String(relatedMeasurement.number)}`];
         if (issue.association === 'uncertain') {
             return {
                 candidateId: candidate.id,
@@ -157,7 +321,8 @@ export function reconcilePerformanceCandidate(candidate, existing) {
                 action: 'none',
                 coverage: 'none',
                 reason: `association with issue #${String(issue.number)} is uncertain; keep the association private`,
-                references: [`issue:#${String(issue.number)}`],
+                references: linkReferences,
+                ...relatedFields,
             };
         }
         const appOwned = issue.appAuthor === true ||
@@ -169,9 +334,12 @@ export function reconcilePerformanceCandidate(candidate, existing) {
                 status: 'foreign-equivalent',
                 action: 'none',
                 canonicalIssue: issue.number,
+                canonicalTitle: issue.title,
+                canonicalFingerprint: performanceFingerprint(issue.title),
                 coverage: 'full',
                 reason: `equivalent issue #${String(issue.number)} is owned by another author; preserve it and suppress duplication`,
                 references: [`issue:#${String(issue.number)}`],
+                ...relatedFields,
             };
         }
         const closed = issue.state === 'CLOSED';
@@ -181,17 +349,20 @@ export function reconcilePerformanceCandidate(candidate, existing) {
             status: 'eligible',
             action: closed ? 'reopen' : 'comment',
             canonicalIssue: issue.number,
+            canonicalTitle: issue.title,
+            canonicalFingerprint: performanceFingerprint(issue.title),
             coverage: 'full',
             reason: closed
                 ? `canonical issue #${String(issue.number)} is closed; reopen it for a new unconfirmed occurrence`
                 : `canonical issue #${String(issue.number)} is open; add one new occurrence comment`,
-            references: [`issue:#${String(issue.number)}`],
+            references: linkReferences,
+            ...relatedFields,
         };
     }
-    const matchesChange = (entry) => (entry.component === undefined ||
-        normalizeIdentityPart(entry.component) === normalizeIdentityPart(candidate.component)) &&
-        (entry.mechanism === undefined ||
-            normalizeIdentityPart(entry.mechanism) === normalizeIdentityPart(part));
+    const matchesChange = (entry) => (entry.type === undefined || entry.type === candidate.type) &&
+        (entry.component === undefined || normalizeIdentityPart(entry.component) === component) &&
+        (entry.mechanism === undefined || normalizeIdentityPart(entry.mechanism) === normalizedPart) &&
+        criteriaMatch(entry, candidate);
     for (const change of existing.activeChanges ?? []) {
         if (!matchesChange(change))
             continue;
@@ -204,6 +375,7 @@ export function reconcilePerformanceCandidate(candidate, existing) {
                 coverage: 'none',
                 reason: `association with active change ${change.name} is uncertain; keep it private`,
                 references: [`change:${change.name}`],
+                ...relatedFields,
             };
         }
         if (change.coverage === 'full') {
@@ -215,6 +387,7 @@ export function reconcilePerformanceCandidate(candidate, existing) {
                 coverage: 'full',
                 reason: `fully covered by active change ${change.name} without an eligible canonical issue; suppress the duplicate`,
                 references: [`change:${change.name}`],
+                ...relatedFields,
             };
         }
         const remainder = change.remainder;
@@ -237,6 +410,7 @@ export function reconcilePerformanceCandidate(candidate, existing) {
                 coverage: 'partial',
                 reason: `active change ${change.name} covers part of the mechanism; publish the independently proven uncovered remainder`,
                 references: [`change:${change.name}`],
+                ...relatedFields,
                 uncoveredRemainder: {
                     mechanism: remainder.mechanism,
                     acceptance: remainder.acceptance,
@@ -251,11 +425,28 @@ export function reconcilePerformanceCandidate(candidate, existing) {
             coverage: 'partial',
             reason: `active change ${change.name} has partial coverage and no proven uncovered remainder; keep it private`,
             references: [`change:${change.name}`],
+            ...relatedFields,
         };
     }
     for (const pull of existing.pullRequests ?? []) {
         const text = `${pull.title}\n${pull.body ?? ''}`;
-        if (!mentions(text, part) || !mentions(text, candidate.component))
+        const parsed = parseCanonicalTitle(pull.title);
+        const matchesPull = parsed !== undefined
+            ? parsed.type === candidate.type &&
+                parsed.component === component &&
+                parsed.mechanism === normalizedPart &&
+                criteriaMatch(pull, candidate) &&
+                (pull.type === undefined || pull.type === candidate.type)
+            : pull.type !== undefined || pull.component !== undefined || pull.mechanism !== undefined
+                ? (pull.type === undefined || pull.type === candidate.type) &&
+                    (pull.component === undefined || normalizeIdentityPart(pull.component) === component) &&
+                    (pull.mechanism === undefined ||
+                        normalizeIdentityPart(pull.mechanism) === normalizedPart) &&
+                    criteriaMatch(pull, candidate)
+                : mentions(text, part) &&
+                    mentions(text, candidate.component) &&
+                    (candidate.type === 'optimization' ? /optimi[sz]/iu.test(text) : /measur/iu.test(text));
+        if (!matchesPull)
             continue;
         if (pull.association === 'uncertain') {
             return {
@@ -266,6 +457,7 @@ export function reconcilePerformanceCandidate(candidate, existing) {
                 coverage: 'none',
                 reason: `association with pull request #${String(pull.number)} is uncertain; keep it private`,
                 references: [`pr:#${String(pull.number)}`],
+                ...relatedFields,
             };
         }
         return {
@@ -276,34 +468,74 @@ export function reconcilePerformanceCandidate(candidate, existing) {
             coverage: 'full',
             reason: `covered by pull request #${String(pull.number)} without an eligible canonical issue; suppress the duplicate`,
             references: [`pr:#${String(pull.number)}`],
+            ...relatedFields,
         };
     }
     for (const record of existing.privateRecords ?? []) {
-        if (normalizeIdentityPart(record.component) !== normalizeIdentityPart(candidate.component) ||
-            normalizeIdentityPart(record.mechanism) !== normalizeIdentityPart(part)) {
-            continue;
-        }
-        if (record.association === 'uncertain') {
-            return {
-                candidateId: candidate.id,
-                identity,
-                status: 'uncertain',
-                action: 'none',
-                coverage: 'none',
-                reason: `association with private record ${record.id} is uncertain; keep it private`,
-                references: [`private:${record.id}`],
-            };
-        }
-        if ((record.coverage ?? 'full') === 'full') {
+        if ((record.type === undefined || record.type === candidate.type) &&
+            normalizeIdentityPart(record.component) === component &&
+            normalizeIdentityPart(record.mechanism) === normalizedPart &&
+            criteriaMatch(record, candidate)) {
+            if (record.association === 'uncertain') {
+                return {
+                    candidateId: candidate.id,
+                    identity,
+                    status: 'uncertain',
+                    action: 'none',
+                    coverage: 'none',
+                    reason: `association with private record ${record.id} is uncertain; keep it private`,
+                    references: [`private:${record.id}`],
+                    ...relatedFields,
+                };
+            }
+            if ((record.coverage ?? 'full') === 'full') {
+                return {
+                    candidateId: candidate.id,
+                    identity,
+                    status: 'covered',
+                    action: 'none',
+                    ...(record.issue === undefined ? {} : { canonicalIssue: record.issue }),
+                    coverage: 'full',
+                    reason: `already associated with private record ${record.id}; suppress the duplicate`,
+                    references: [`private:${record.id}`],
+                    ...relatedFields,
+                };
+            }
+            if (record.remainder !== undefined &&
+                record.remainder.verified === true &&
+                record.remainder.mechanism.trim() !== '' &&
+                record.remainder.acceptance.length > 0) {
+                const remainderIdentity = canonicalFindingIdentity({
+                    type: candidate.type,
+                    component: candidate.component,
+                    ...(candidate.type === 'optimization'
+                        ? { mechanism: record.remainder.mechanism }
+                        : { missingMeasurement: record.remainder.mechanism }),
+                });
+                return {
+                    candidateId: candidate.id,
+                    identity: remainderIdentity,
+                    status: 'uncovered-remainder',
+                    action: 'create',
+                    coverage: 'partial',
+                    reason: `private record ${record.id} covers part of the mechanism; publish the independently proven uncovered remainder`,
+                    references: [`private:${record.id}`],
+                    ...relatedFields,
+                    uncoveredRemainder: {
+                        mechanism: record.remainder.mechanism,
+                        acceptance: record.remainder.acceptance,
+                    },
+                };
+            }
             return {
                 candidateId: candidate.id,
                 identity,
                 status: 'covered',
                 action: 'none',
-                ...(record.issue === undefined ? {} : { canonicalIssue: record.issue }),
-                coverage: 'full',
-                reason: `already associated with private record ${record.id}; suppress the duplicate`,
+                coverage: 'partial',
+                reason: `private record ${record.id} has partial coverage and no proven uncovered remainder; keep it private`,
                 references: [`private:${record.id}`],
+                ...relatedFields,
             };
         }
     }
@@ -315,6 +547,7 @@ export function reconcilePerformanceCandidate(candidate, existing) {
         coverage: 'none',
         reason: 'no existing work covers this finding',
         references: [],
+        ...relatedFields,
     };
 }
 function publicAction(result) {
@@ -347,7 +580,9 @@ export function selectPerformanceFinding(input) {
         };
     };
     const entryById = new Map(input.entries.map((entry) => [entry.candidate.id, entry]));
-    const order = input.ranking.order;
+    const order = input.ranking.fullOrder !== undefined && input.ranking.fullOrder.length > 0
+        ? input.ranking.fullOrder
+        : input.ranking.order;
     for (let index = 0; index < order.length; index += 1) {
         const entry = order[index];
         if (entry === undefined)
@@ -361,19 +596,30 @@ export function selectPerformanceFinding(input) {
         if (!publicAction(reconciled))
             continue;
         const mechanism = reconciled.uncoveredRemainder?.mechanism ?? candidate.mechanism;
-        const title = canonicalTitleFor({
-            type: 'optimization',
-            component: candidate.component,
-            mechanism,
-        });
+        const title = reconciled.uncoveredRemainder === undefined && reconciled.canonicalTitle !== undefined
+            ? reconciled.canonicalTitle
+            : canonicalTitleFor({
+                type: 'optimization',
+                component: candidate.component,
+                mechanism,
+            });
+        const fingerprint = reconciled.uncoveredRemainder === undefined && reconciled.canonicalFingerprint !== undefined
+            ? reconciled.canonicalFingerprint
+            : performanceFingerprint(title);
         return {
             outcome: 'optimization',
             type: 'optimization',
             candidateId: candidate.id,
             title,
-            fingerprint: performanceFingerprint(title),
+            fingerprint,
             identity: reconciled.identity,
             action: reconciled.action === 'none' ? 'create' : reconciled.action,
+            ...(reconciled.canonicalIssue === undefined
+                ? {}
+                : { canonicalIssue: reconciled.canonicalIssue }),
+            ...(reconciled.relatedMeasurementIssue === undefined
+                ? {}
+                : { relatedMeasurementIssue: reconciled.relatedMeasurementIssue }),
             rank: index + 1,
             totalRanked: order.length,
             reason: reconciled.reason,
@@ -399,19 +645,27 @@ export function selectPerformanceFinding(input) {
         if (!publicAction(reconciled))
             continue;
         const missing = candidate.gap.missingMeasurement;
-        const title = canonicalTitleFor({
-            type: 'measurement-gap',
-            component: candidate.component,
-            missingMeasurement: missing,
-        });
+        const title = reconciled.uncoveredRemainder === undefined && reconciled.canonicalTitle !== undefined
+            ? reconciled.canonicalTitle
+            : canonicalTitleFor({
+                type: 'measurement-gap',
+                component: candidate.component,
+                missingMeasurement: missing,
+            });
+        const fingerprint = reconciled.uncoveredRemainder === undefined && reconciled.canonicalFingerprint !== undefined
+            ? reconciled.canonicalFingerprint
+            : performanceFingerprint(title);
         return {
             outcome: 'measurement-gap',
             type: 'measurement-gap',
             candidateId: candidate.id,
             title,
-            fingerprint: performanceFingerprint(title),
+            fingerprint,
             identity: reconciled.identity,
             action: reconciled.action === 'none' ? 'create' : reconciled.action,
+            ...(reconciled.canonicalIssue === undefined
+                ? {}
+                : { canonicalIssue: reconciled.canonicalIssue }),
             rank: index + 1,
             gapRank: index + 1,
             totalRanked: rankedGaps.length,
@@ -436,7 +690,7 @@ function display(value) {
 function formatRange(range) {
     if (range === undefined)
         return 'unknown';
-    return `${String(range.lowerMs)}-${String(range.upperMs)} ms/day`;
+    return `${String(range.lowerMs / 60_000)}-${String(range.upperMs / 60_000)} min/day`;
 }
 function bullets(values, fallback = '- unknown') {
     const present = values.filter((value) => value.trim() !== '');
@@ -499,7 +753,7 @@ export function formatPerformanceBody(input) {
         '| --- | --- |',
         `| Confirmed owner time | ${formatRange(input.impact.ownerConfirmed)} |`,
         `| Estimated owner time | ${formatRange(input.impact.ownerEstimated)} |`,
-        `| Engineering task-minutes | ${display(input.impact.engineeringMsPerDay)} |`,
+        `| Engineering task-minutes | ${display(input.impact.engineeringMsPerDay === undefined ? undefined : input.impact.engineeringMsPerDay / 60_000)} |`,
         `| Measured resources | ${resources} |`,
         `| Rank | ${rank} |`,
         `| Evidence quality Q | ${display(input.impact.quality)} |`,
@@ -592,6 +846,35 @@ export function formatRecurrenceComment(input) {
  * criteria. Absence of observations or an inactive window stays pending, and a
  * result never closes an issue or grants approval.
  */
+const NUMBER_WORDS = {
+    one: 1,
+    two: 2,
+    three: 3,
+    four: 4,
+    five: 5,
+    six: 6,
+    seven: 7,
+    eight: 8,
+    nine: 9,
+    ten: 10,
+};
+/** The minimum independent sample count stated by acceptance criteria, when any. */
+function acceptanceMinimumSamples(acceptance) {
+    for (const criterion of acceptance ?? []) {
+        const text = criterion.trim().toLowerCase();
+        const numeric = /(?:minimum|at least|min\.?|>=|≥)\s*(\d+)\s+(?:independent\s+)?(?:observations?|samples?|runs?)/iu.exec(text);
+        if (numeric?.[1] !== undefined) {
+            const value = Number(numeric[1]);
+            if (Number.isFinite(value) && value > 0)
+                return value;
+        }
+        const words = /(?:minimum|at least|min\.?)\s+([a-z]+)\s+(?:independent\s+)?(?:observations?|samples?|runs?)/iu.exec(text);
+        const word = words?.[1];
+        if (word !== undefined && NUMBER_WORDS[word] !== undefined)
+            return NUMBER_WORDS[word];
+    }
+    return undefined;
+}
 export function verifyFollowUp(target, observation) {
     const base = { autoClose: false, ownerApproval: false };
     if (observation.inactive === true ||
@@ -606,8 +889,28 @@ export function verifyFollowUp(target, observation) {
             stopRecurrence: false,
         };
     }
+    const minimumSamples = acceptanceMinimumSamples(target.acceptance);
+    if (minimumSamples !== undefined && observation.samples < minimumSamples) {
+        return {
+            ...base,
+            status: 'pending',
+            reason: `acceptance criteria require at least ${String(minimumSamples)} independent samples; ${String(observation.samples)} observed`,
+            stopRecurrence: false,
+        };
+    }
+    const requiredResources = target.resources ?? [];
+    const missingResource = requiredResources.find((baseline) => observation.resources === undefined ||
+        !observation.resources.some((resource) => resource.unit === baseline.unit));
+    if (missingResource !== undefined) {
+        return {
+            ...base,
+            status: 'pending',
+            reason: `measured resource is missing for required limit unit ${missingResource.unit}`,
+            stopRecurrence: false,
+        };
+    }
     const observed = observation.observedMs;
-    const resourceRegression = (target.resources ?? []).find((baseline) => {
+    const resourceRegression = requiredResources.find((baseline) => {
         const current = observation.resources?.find((resource) => resource.unit === baseline.unit);
         return current !== undefined && current.observed > baseline.optimized;
     });

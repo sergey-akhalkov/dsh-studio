@@ -82,7 +82,9 @@ function compareKnownAscending(a: number | undefined, b: number | undefined): nu
 }
 
 function factorScore(candidate: Candidate, name: FactorName): number | undefined {
-  return candidate.factors[name]?.score
+  const factor = candidate.factors[name]
+  if (factor === undefined || factor.evidence.trim() === '') return undefined
+  return factor.score
 }
 
 /** The supported owner impact in one mode, or undefined when ungrounded. */
@@ -226,19 +228,69 @@ function rankable(entry: CandidateEntry): boolean {
   return entry.representative && (entry.level === 'measured' || entry.level === 'verified')
 }
 
-/** The whole comparison's owner basis: one mode, never mixed. */
-export function selectRankingMode(entries: readonly CandidateEntry[]): RankingMode {
-  const contenders = entries.filter(
-    (entry) => rankable(entry) && primaryRange(entry.candidate) !== undefined,
+function supportedBounds(candidate: Candidate): {
+  readonly lower?: number
+  readonly upper?: number
+} {
+  const ranges = [candidate.impact?.confirmed, candidate.impact?.estimated].filter(
+    (range): range is SupportedRange => range !== undefined,
   )
+  if (ranges.length === 0) return {}
+  return {
+    lower: Math.min(...ranges.map((range) => range.lowerMs)),
+    upper: Math.max(...ranges.map((range) => range.upperMs)),
+  }
+}
+
+/** The whole comparison's owner basis: one mode over the material contenders only. */
+export function selectRankingMode(entries: readonly CandidateEntry[]): RankingMode {
+  const contenders = entries
+    .filter(rankable)
+    .map((entry) => ({ entry, bounds: supportedBounds(entry.candidate) }))
+    .filter((entry) => entry.bounds.upper !== undefined)
   if (contenders.length === 0) return 'insufficient'
-  if (contenders.every((entry) => entry.candidate.impact?.confirmed !== undefined)) {
+  const maxLower = Math.max(...contenders.map((entry) => entry.bounds.lower ?? 0))
+  const material = contenders.filter(
+    (entry) =>
+      (entry.bounds.upper ?? 0) >= maxLower ||
+      entry.entry.candidate.impact?.confirmed !== undefined,
+  )
+  if (material.every((entry) => entry.entry.candidate.impact?.confirmed !== undefined)) {
     return 'confirmed'
   }
-  if (contenders.every((entry) => entry.candidate.impact?.estimated !== undefined)) {
+  if (material.every((entry) => entry.entry.candidate.impact?.estimated !== undefined)) {
     return 'estimated'
   }
   return 'insufficient'
+}
+
+const MODE_GATES: ReadonlySet<string> = new Set([
+  'owner-unmeasured',
+  'uncertainty',
+  'no-positive-impact',
+])
+
+/** Recompute the publication gates against the mode actually selected for the comparison. */
+export function gateForMode(entry: CandidateEntry, mode: RankingMode): CandidateEntry {
+  if (mode === 'insufficient' || entry.candidate.type === 'measurement-gap') return entry
+  if (entry.gate.some((reason) => !MODE_GATES.has(reason))) return entry
+  const range = ownerRange(entry.candidate, mode)
+  const gate: string[] = []
+  if (range === undefined) gate.push('owner-unmeasured')
+  const estimate = range === undefined ? undefined : estimateImpact(range)
+  if (estimate === undefined || estimate.uncertainty > RANKING_POLICY.uncertainty) {
+    gate.push('uncertainty')
+  }
+  if ((range?.upperMs ?? 0) <= 0) gate.push('no-positive-impact')
+  return { ...entry, level: gate.length === 0 ? 'verified' : 'measured', gate }
+}
+
+/** Apply one comparison mode's gates to the whole register. */
+export function applyModeGates(
+  entries: readonly CandidateEntry[],
+  mode: RankingMode,
+): readonly CandidateEntry[] {
+  return entries.map((entry) => gateForMode(entry, mode))
 }
 
 /** The owner order's transitive criteria; the identity makes ties reproducible. */
@@ -274,10 +326,12 @@ function ranked(entry: CandidateEntry, basis: ImpactBasis): RankedEntry {
 export function rankCandidates(entries: readonly CandidateEntry[]): Ranking {
   const eligible = entries.filter(rankable)
   const mode = selectRankingMode(eligible)
+  const effective = entries.map((entry) => gateForMode(entry, mode))
   const measured =
     mode === 'insufficient'
       ? []
-      : eligible
+      : effective
+          .filter(rankable)
           .map((entry) => ({ entry, owner: ownerRange(entry.candidate, mode) }))
           .filter(
             (measuredEntry): measuredEntry is { entry: CandidateEntry; owner: SupportedRange } =>
@@ -297,7 +351,16 @@ export function rankCandidates(entries: readonly CandidateEntry[]): Ranking {
           .map((entry) => ranked(entry, mode))
           .filter((entry) => entry.owner !== undefined)
           .sort(compareBasis)
-  const throughput = entries
+  const bandIds = new Set(order.map((entry) => entry.candidate.id))
+  const allRanked =
+    mode === 'insufficient'
+      ? []
+      : effective
+          .filter(rankable)
+          .map((entry) => ranked(entry, mode))
+          .sort(compareBasis)
+  const fullOrder = [...order, ...allRanked.filter((entry) => !bandIds.has(entry.candidate.id))]
+  const throughput = effective
     .filter((entry) => rankable(entry) && entry.candidate.impact?.engineeringMs !== undefined)
     .map((entry) => ranked(entry, mode === 'insufficient' ? 'estimated' : mode))
     .sort((a, b) => {
@@ -317,6 +380,7 @@ export function rankCandidates(entries: readonly CandidateEntry[]): Ranking {
     mode,
     band: order.map((entry) => entry.candidate.id),
     order,
+    fullOrder,
     throughput,
     ...(order[0] === undefined ? {} : { winner: order[0] }),
     ...(throughput[0] === undefined ? {} : { throughputWinner: throughput[0] }),

@@ -45,7 +45,10 @@ function compareKnownAscending(a, b) {
     return a - b;
 }
 function factorScore(candidate, name) {
-    return candidate.factors[name]?.score;
+    const factor = candidate.factors[name];
+    if (factor === undefined || factor.evidence.trim() === '')
+        return undefined;
+    return factor.score;
 }
 /** The supported owner impact in one mode, or undefined when ungrounded. */
 export function ownerRange(candidate, basis) {
@@ -187,18 +190,60 @@ export function register(candidates) {
 function rankable(entry) {
     return entry.representative && (entry.level === 'measured' || entry.level === 'verified');
 }
-/** The whole comparison's owner basis: one mode, never mixed. */
+function supportedBounds(candidate) {
+    const ranges = [candidate.impact?.confirmed, candidate.impact?.estimated].filter((range) => range !== undefined);
+    if (ranges.length === 0)
+        return {};
+    return {
+        lower: Math.min(...ranges.map((range) => range.lowerMs)),
+        upper: Math.max(...ranges.map((range) => range.upperMs)),
+    };
+}
+/** The whole comparison's owner basis: one mode over the material contenders only. */
 export function selectRankingMode(entries) {
-    const contenders = entries.filter((entry) => rankable(entry) && primaryRange(entry.candidate) !== undefined);
+    const contenders = entries
+        .filter(rankable)
+        .map((entry) => ({ entry, bounds: supportedBounds(entry.candidate) }))
+        .filter((entry) => entry.bounds.upper !== undefined);
     if (contenders.length === 0)
         return 'insufficient';
-    if (contenders.every((entry) => entry.candidate.impact?.confirmed !== undefined)) {
+    const maxLower = Math.max(...contenders.map((entry) => entry.bounds.lower ?? 0));
+    const material = contenders.filter((entry) => (entry.bounds.upper ?? 0) >= maxLower ||
+        entry.entry.candidate.impact?.confirmed !== undefined);
+    if (material.every((entry) => entry.entry.candidate.impact?.confirmed !== undefined)) {
         return 'confirmed';
     }
-    if (contenders.every((entry) => entry.candidate.impact?.estimated !== undefined)) {
+    if (material.every((entry) => entry.entry.candidate.impact?.estimated !== undefined)) {
         return 'estimated';
     }
     return 'insufficient';
+}
+const MODE_GATES = new Set([
+    'owner-unmeasured',
+    'uncertainty',
+    'no-positive-impact',
+]);
+/** Recompute the publication gates against the mode actually selected for the comparison. */
+export function gateForMode(entry, mode) {
+    if (mode === 'insufficient' || entry.candidate.type === 'measurement-gap')
+        return entry;
+    if (entry.gate.some((reason) => !MODE_GATES.has(reason)))
+        return entry;
+    const range = ownerRange(entry.candidate, mode);
+    const gate = [];
+    if (range === undefined)
+        gate.push('owner-unmeasured');
+    const estimate = range === undefined ? undefined : estimateImpact(range);
+    if (estimate === undefined || estimate.uncertainty > RANKING_POLICY.uncertainty) {
+        gate.push('uncertainty');
+    }
+    if ((range?.upperMs ?? 0) <= 0)
+        gate.push('no-positive-impact');
+    return { ...entry, level: gate.length === 0 ? 'verified' : 'measured', gate };
+}
+/** Apply one comparison mode's gates to the whole register. */
+export function applyModeGates(entries, mode) {
+    return entries.map((entry) => gateForMode(entry, mode));
 }
 /** The owner order's transitive criteria; the identity makes ties reproducible. */
 function compareBasis(a, b) {
@@ -229,9 +274,11 @@ function ranked(entry, basis) {
 export function rankCandidates(entries) {
     const eligible = entries.filter(rankable);
     const mode = selectRankingMode(eligible);
+    const effective = entries.map((entry) => gateForMode(entry, mode));
     const measured = mode === 'insufficient'
         ? []
-        : eligible
+        : effective
+            .filter(rankable)
             .map((entry) => ({ entry, owner: ownerRange(entry.candidate, mode) }))
             .filter((measuredEntry) => measuredEntry.owner !== undefined);
     const maxLower = measured.length === 0
@@ -246,7 +293,15 @@ export function rankCandidates(entries) {
             .map((entry) => ranked(entry, mode))
             .filter((entry) => entry.owner !== undefined)
             .sort(compareBasis);
-    const throughput = entries
+    const bandIds = new Set(order.map((entry) => entry.candidate.id));
+    const allRanked = mode === 'insufficient'
+        ? []
+        : effective
+            .filter(rankable)
+            .map((entry) => ranked(entry, mode))
+            .sort(compareBasis);
+    const fullOrder = [...order, ...allRanked.filter((entry) => !bandIds.has(entry.candidate.id))];
+    const throughput = effective
         .filter((entry) => rankable(entry) && entry.candidate.impact?.engineeringMs !== undefined)
         .map((entry) => ranked(entry, mode === 'insufficient' ? 'estimated' : mode))
         .sort((a, b) => {
@@ -264,6 +319,7 @@ export function rankCandidates(entries) {
         mode,
         band: order.map((entry) => entry.candidate.id),
         order,
+        fullOrder,
         throughput,
         ...(order[0] === undefined ? {} : { winner: order[0] }),
         ...(throughput[0] === undefined ? {} : { throughputWinner: throughput[0] }),

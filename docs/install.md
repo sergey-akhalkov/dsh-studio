@@ -289,11 +289,12 @@ The owner-row check accepts the retired legacy row ids (`dsh-setup-nuphus-mcp`,
 `dsh-setup-nuphus-guidance`, `dsh-studio-nuphus-guidance`, `dsh-setup-serena`,
 `dsh-setup-delegation-rules`, and the pre-rebrand `dsh-setup-goal-continuity`) as absentable
 no-ops only when the installed composition omits those rows; every active owner-patched row must
-still keep its effective config. A surviving owner row whose patch sets only `disabled` keeps that
-owner flag while its inherited setup config may change; an explicitly owner-set `config` is
-compared strictly. Accepting `dsh-setup-goal-continuity` as retired does not migrate its owner
-config to `dsh-studio-goal-continuity`: the installer never edits the profile patch, so dogfood
-warns about the unmigrated config, and
+still keep its effective config. Only for a surviving owner row whose patch sets just `disabled` on
+`dsh-studio-mcp-lazy` or `dsh-studio-observability` may the inherited setup config change while
+the owner flag is preserved; every other surviving owner row keeps strict comparison, and an
+explicitly owner-set `config` is compared strictly. Accepting `dsh-setup-goal-continuity` as
+retired does not migrate its owner config to `dsh-studio-goal-continuity`: the installer never
+edits the profile patch, so dogfood warns about the unmigrated config, and
 [Retarget profile-patch overrides](#retarget-profile-patch-overrides) remains the manual source.
 
 The running app is never stopped or restarted and the live profile is never written, so the command is
@@ -388,11 +389,14 @@ Harness for every profile-writing step and run the installer from an external Po
    dsh plugin --profile migration-rehearsal remove @dsh-setup/plugin-<name>
    ```
 
-   Repeat the second command for every legacy plugin the refusal named. The full setup and
-   standalone `@dsh-studio/plugin-*` bundles must not be combined, so remove what the chosen
-   replacement would duplicate. For the full setup, remove any already-selected standalone
-   `@dsh-studio/plugin-*` counterpart. For a standalone choice, remove any selected
-   `@dsh-studio/setup` first, because the full setup already mounts the same rows:
+   Repeat the second command for every legacy plugin the refusal named. The full setup and a
+   standalone `@dsh-studio/plugin-*` bundle must not be combined when the package's rows are also
+   part of the current setup, so remove only what the chosen replacement would duplicate. For the
+   full setup, remove already-selected standalone packages whose rows the current setup includes.
+   A retired package whose rows the current setup no longer ships, such as the old Nuphus guidance
+   integration, is not a duplicate and its removal is voluntary; see
+   [Retired Nuphus integration](#retired-nuphus-integration). For a standalone choice, remove any
+   selected `@dsh-studio/setup` first, because the full setup already mounts the same rows:
 
    ```powershell
    dsh plugin --profile migration-rehearsal remove @dsh-studio/setup
@@ -426,11 +430,15 @@ Harness for every profile-writing step and run the installer from an external Po
    ```
 
    Repeat for every bundle the refusal named — a standalone legacy plugin is refused even when no
-   legacy setup is installed. Then remove what the chosen replacement would duplicate. If you plan to
-   install the full new setup and `dsh.profile.bundles` already selects a standalone
-   `@dsh-studio/plugin-*`, remove that too; the full setup mounts the same rows. If you choose
-   standalone plugins instead, remove any selected `@dsh-studio/setup` first, because the full setup
-   mounts the same rows:
+   legacy setup is installed. Then remove only what the chosen replacement would duplicate. If you
+   plan to install the full new setup and `dsh.profile.bundles` selects standalone
+   `@dsh-studio/plugin-*` packages whose rows are part of the current setup, remove those packages
+   first; the full setup mounts those same rows. Do not remove a retired package merely because it
+   is standalone: `@dsh-studio/plugin-nuphus-mcp` provides guidance that the current setup no
+   longer ships, so removing it is voluntary under
+   [Retired Nuphus integration](#retired-nuphus-integration). If you choose standalone plugins
+   instead, remove any selected `@dsh-studio/setup` first, because the full setup mounts the same
+   rows:
 
    ```powershell
    dsh plugin --profile desktop remove @dsh-studio/setup
@@ -439,12 +447,15 @@ Harness for every profile-writing step and run the installer from an external Po
 
 5. **Choose one replacement.** Install either the full `@dsh-studio/setup` or, for each standalone
    legacy plugin you want to keep on its own, the matching `@dsh-studio/plugin-*` bundle. Never install
-   both for the same plugin: the full setup already mounts every plugin row, and a second standalone
-   selection duplicates it. Before installing standalone plugins, remove a selected full setup as
-   step 4 describes; before installing the full setup, remove selected standalone
-   `@dsh-studio/plugin-*` bundles. A Discover/market installation and a direct `dsh plugin add` bypass the
-   installer and its legacy guard, so remove every legacy bundle before installing anything; otherwise
-   nothing stops the profile from carrying both identities.
+   both for the same plugin: the full setup already mounts every plugin row that belongs to the
+   current setup, and a second standalone selection of such a package duplicates it. Before
+   installing standalone plugins, remove a selected full setup as step 4 describes; before
+   installing the full setup, remove selected standalone packages whose rows the current setup
+   includes. Leave the independently selected retired Nuphus package in place if you still want its
+   guidance, or remove it voluntarily as described under
+   [Retired Nuphus integration](#retired-nuphus-integration). A Discover/market installation and a
+   direct `dsh plugin add` bypass the installer and its legacy guard, so remove every legacy bundle
+   before installing anything; otherwise nothing stops the profile from carrying both identities.
 
 ### Retarget profile-patch overrides
 

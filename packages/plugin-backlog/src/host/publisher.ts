@@ -967,6 +967,13 @@ export interface PublishInput {
   readonly identity?: IdentityRecord
   readonly now?: string
   readonly signal?: AbortSignal
+  /** Authorize the concrete write against any frozen publication intent. */
+  readonly authorizeOperation?: (
+    input: PublishGuardInput & {
+      readonly operation: PublishOperationKind
+      readonly issue?: number
+    },
+  ) => Promise<string | undefined> | string | undefined
 }
 
 export interface PublishResult {
@@ -1253,6 +1260,31 @@ interface PublicationContext {
   readonly record: PublicationRecord
 }
 
+export type PublishOperationKind = 'create' | 'comment' | 'reopen' | 'confirm-create'
+
+/** Authorize the concrete operation about to write, before any external call. */
+async function authorizeWrite(
+  context: PublicationContext,
+  operation: PublishOperationKind,
+  issue?: number,
+): Promise<void> {
+  const authorize = context.input.authorizeOperation
+  if (authorize === undefined) return
+  const refusal = await authorize({
+    root: context.input.root,
+    config: context.input.config,
+    jobId: context.jobId,
+    title: context.title,
+    body: context.input.body,
+    ...(context.input.labels === undefined ? {} : { labels: context.input.labels }),
+    occurrence: context.occurrence,
+    runId: context.runId,
+    operation,
+    ...(issue === undefined ? {} : { issue }),
+  })
+  if (refusal !== undefined) throw new Error(refusal)
+}
+
 /**
  * One publication record with its optional notes, dropping an emptied note so a
  * cleared record does not keep an empty field.
@@ -1425,6 +1457,7 @@ async function createDraft(context: PublicationContext): Promise<PublishResult> 
   // The final public content is checked as it will be sent, not just its parts.
   const rejection = sanitizePublicContent(`${title}\n${body}`)
   if (!rejection.ok) throw new PublicationRejectedError(rejection.rule)
+  await authorizeWrite(context, 'create')
   // Persist the unfinished create before the external write: a read-back
   // failure then reconciles on retry and counts the create exactly once. Every
   // other unfinished create is kept: one finding's retry must never erase
@@ -1562,6 +1595,7 @@ async function updateDraft(
   const pending =
     active.findings[fingerprint] === undefined ? active.pending?.[fingerprint] : undefined
   if (pending !== undefined) {
+    await authorizeWrite(context, 'confirm-create', number)
     active = await confirmCreate(context, pending, canonical)
     if (pending.runId === context.runId && pending.occurrence === occurrence) {
       return { action: 'created', issue: number, fingerprint }
@@ -1593,6 +1627,9 @@ async function updateDraft(
     now,
   )
   await writePublication(input.root, jobId, intent.record)
+  // The concrete external operation is checked against any frozen intent
+  // before the reopen, label edit, or comment can reach the tracker.
+  await authorizeWrite(context, current.state !== 'OPEN' ? 'reopen' : 'comment', number)
   let reopened = false
   if (current.state !== 'OPEN') {
     const reopenedResult = await ghResult(
@@ -1773,6 +1810,9 @@ export async function publishDraft(input: PublishInput): Promise<PublishResult> 
           )
         }
         record = withoutAbsentMarker(record, job.id, all.issues, identity)
+        // The cleared note is persisted under the publication lock before any
+        // early return (for example a capped run) can drop the change.
+        await writePublication(input.root, job.id, record)
         // A surviving unfinished create of this finding is not confirmed from
         // the search: its own labels cannot be read back, so it stops the
         // publication below instead of being adopted.
@@ -1832,6 +1872,14 @@ export interface PublishToolDeps {
    */
   readonly guard?: (
     input: PublishGuardInput,
+    exec: ToolRunContext,
+  ) => Promise<string | undefined> | string | undefined
+  /** Optional authorization of the concrete write operation, before it runs. */
+  readonly authorizeOperation?: (
+    input: PublishGuardInput & {
+      readonly operation: PublishOperationKind
+      readonly issue?: number
+    },
     exec: ToolRunContext,
   ) => Promise<string | undefined> | string | undefined
 }
@@ -1968,6 +2016,12 @@ export function buildPublishTool(deps: PublishToolDeps): ToolDefinition {
         token,
         gh: deps.gh,
         ...(exec.signal === undefined ? {} : { signal: exec.signal }),
+        ...(deps.authorizeOperation === undefined
+          ? {}
+          : {
+              authorizeOperation: (operationInput) =>
+                deps.authorizeOperation?.(operationInput, exec),
+            }),
       })
     },
   }

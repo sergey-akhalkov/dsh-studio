@@ -16,6 +16,7 @@ import {
   formatPerformanceBody,
   formatRecurrenceComment,
   performanceFingerprint,
+  performanceOperationGuard,
   performancePublishGuard,
   publicationDigests,
   reconcilePerformanceCandidate,
@@ -23,7 +24,7 @@ import {
   verifyFollowUp,
 } from '../src/host/performance-publication.ts'
 import { rankCandidates, rankMeasurementGaps, register } from '../src/host/performance-ranking.ts'
-import { executePerformanceWindow } from '../src/host/performance-window.ts'
+import { executePerformanceWindow, performanceWindowKey } from '../src/host/performance-window.ts'
 import {
   buildPublishTool,
   fingerprintOf,
@@ -34,6 +35,7 @@ import { backlogTaskMarker, registryIdOf } from '../src/host/schedule.ts'
 import { readPublication, writeIdentity } from '../src/host/state.ts'
 import {
   BOUND_ROOT,
+  DAY,
   frozenIntent,
   HOUR,
   MINUTE,
@@ -362,8 +364,8 @@ describe('existing-work reconciliation', () => {
       issues: [
         {
           number: 9,
-          title: 'Slow reviews',
-          body: 'mechanism mechanism-candidate-1 in workflows',
+          title: '[Performance][Optimize] Workflows - mechanism-candidate-1',
+          body: 'The same mechanism.',
           author: 'owner',
           state: 'OPEN',
         },
@@ -409,7 +411,7 @@ describe('existing-work reconciliation', () => {
       issues: [
         {
           number: 3,
-          title: 'mechanism-candidate-1',
+          title: '[Performance][Optimize] Workflows - mechanism-candidate-1',
           body: 'workflows',
           author: 'app-bot',
           appAuthor: true,
@@ -467,8 +469,8 @@ describe('existing-work reconciliation', () => {
           issues: [
             {
               number: 11,
-              title: middle.mechanism,
-              body: 'workflows',
+              title: `[Performance][Optimize] Workflows - ${middle.mechanism}`,
+              body: 'Foreign equivalent issue.',
               author: 'owner',
               state: 'OPEN',
             },
@@ -606,7 +608,10 @@ describe('frozen intent guard and publisher integration', () => {
   const BODY = '## 1. Expected daily impact\n\nA safe body with aggregate numbers.'
   const LABELS = ['performance-optimization']
 
-  async function setupWindow(body = BODY): Promise<{
+  async function setupWindow(
+    body = BODY,
+    intentOverrides: Partial<FrozenPublicationIntent> = {},
+  ): Promise<{
     root: string
     config: ReturnType<typeof parseBacklogConfig>
     intent: FrozenPublicationIntent
@@ -641,6 +646,7 @@ describe('frozen intent guard and publisher integration', () => {
       occurrence: '20261214T030000Z',
       runId: 'run-1',
       ...digests,
+      ...intentOverrides,
     })
     const context = {
       checkoutPath: root,
@@ -685,6 +691,7 @@ describe('frozen intent guard and publisher integration', () => {
       },
       readConfig: () => config,
       guard: (input) => performancePublishGuard(input),
+      authorizeOperation: (input) => performanceOperationGuard(input),
     })
     const exec = { signal: new AbortController().signal } as unknown as ToolRunContext
     await expect(
@@ -731,6 +738,343 @@ describe('frozen intent guard and publisher integration', () => {
     ).resolves.toBeUndefined()
   })
 
+  it('refuses a body that differs only by untrimmed whitespace from the frozen digest', async () => {
+    const { root, config } = await setupWindow()
+    const base = {
+      root,
+      config,
+      jobId: 'performance-tuning',
+      title: TITLE,
+      labels: LABELS,
+      occurrence: '20261214T030000Z',
+      runId: 'run-1',
+    }
+    await expect(performancePublishGuard({ ...base, body: BODY })).resolves.toBeUndefined()
+    await expect(performancePublishGuard({ ...base, body: ` ${BODY}` })).resolves.toMatch(
+      /does not match/u,
+    )
+  })
+
+  it('refuses publication on an approval-label collision before any token or GitHub call', async () => {
+    const root = await tempRoot()
+    const config = parseBacklogConfig(
+      JSON.stringify({
+        labels: { approval: 'Performance-Optimization' },
+        jobs: [
+          {
+            id: 'performance-tuning',
+            kind: 'discovery',
+            skill: 'backlog-performance-tuning',
+            enabled: true,
+            rrule: 'DTSTART:20260101T030000Z\nRRULE:FREQ=DAILY',
+            cap: 1,
+          },
+        ],
+      }),
+      root,
+    )
+    const fixedConfig = { ...config, checkoutPath: root }
+    const digests = publicationDigests({
+      title: TITLE,
+      body: BODY,
+      labels: LABELS,
+      occurrence: '20261214T030000Z',
+    })
+    const intent = frozenIntent({
+      title: TITLE,
+      fingerprint: performanceFingerprint(TITLE),
+      occurrence: '20261214T030000Z',
+      ...digests,
+    })
+    const context = {
+      checkoutPath: root,
+      config: fixedConfig,
+      callerPrompt: `Task marker: ${backlogTaskMarker('performance-tuning', root, registryIdOf(BOUND_ROOT))}.`,
+      boundRoot: BOUND_ROOT,
+      now: T + 17 * MINUTE,
+    }
+    await executePerformanceWindow({ action: 'claim', runId: 'run-1', attempt: 'a1' }, context)
+    await executePerformanceWindow(
+      { action: 'freeze', runId: 'run-1', attempt: 'a1', intent },
+      context,
+    )
+    let tokenCalls = 0
+    const ghCalls: string[] = []
+    const tool = buildPublishTool({
+      resolveRoot: () => root,
+      gh: {
+        run: (command, args) => {
+          ghCalls.push(`${command} ${args.join(' ')}`)
+          return Promise.resolve({ exitCode: 0, stdout: '[]', stderr: '' })
+        },
+      },
+      token: () => {
+        tokenCalls += 1
+        return Promise.reject(new Error('token must not be minted'))
+      },
+      readConfig: () => fixedConfig,
+      guard: (input) => performancePublishGuard(input),
+      authorizeOperation: (input) => performanceOperationGuard(input),
+    })
+    await expect(
+      tool.execute(
+        {
+          job: 'performance-tuning',
+          title: TITLE,
+          body: BODY,
+          labels: LABELS,
+          occurrence: '20261214T030000Z',
+          runId: 'run-1',
+        },
+        { signal: new AbortController().signal } as unknown as ToolRunContext,
+      ),
+    ).rejects.toThrow(/labels\.approval/u)
+    expect(tokenCalls).toBe(0)
+    expect(ghCalls).toEqual([])
+  })
+
+  it('checks the concrete operation against the frozen intent kind and allows confirmation', async () => {
+    const created = await setupWindow()
+    const base = {
+      root: created.root,
+      config: created.config,
+      jobId: 'performance-tuning',
+      title: TITLE,
+      body: BODY,
+      labels: LABELS,
+      occurrence: '20261214T030000Z',
+      runId: 'run-1',
+    }
+    await expect(performanceOperationGuard({ ...base, operation: 'comment' })).resolves.toMatch(
+      /does not allow the concrete "comment" operation/u,
+    )
+    await expect(
+      performanceOperationGuard({ ...base, operation: 'create' }),
+    ).resolves.toBeUndefined()
+    await expect(
+      performanceOperationGuard({ ...base, operation: 'confirm-create' }),
+    ).resolves.toBeUndefined()
+    const commented = await setupWindow(BODY, { intent: 'comment' })
+    const commentBase = {
+      root: commented.root,
+      config: commented.config,
+      jobId: 'performance-tuning',
+      title: TITLE,
+      body: BODY,
+      labels: LABELS,
+      occurrence: '20261214T030000Z',
+      runId: 'run-1',
+    }
+    await expect(
+      performanceOperationGuard({ ...commentBase, operation: 'create' }),
+    ).resolves.toMatch(/does not allow the concrete "create" operation/u)
+    await expect(
+      performanceOperationGuard({ ...commentBase, operation: 'reopen' }),
+    ).resolves.toMatch(/does not allow the concrete "reopen" operation/u)
+    await expect(
+      performanceOperationGuard({ ...commentBase, operation: 'comment' }),
+    ).resolves.toBeUndefined()
+    const reopened = await setupWindow(BODY, { intent: 'reopen' })
+    const reopenBase = {
+      root: reopened.root,
+      config: reopened.config,
+      jobId: 'performance-tuning',
+      title: TITLE,
+      body: BODY,
+      labels: LABELS,
+      occurrence: '20261214T030000Z',
+      runId: 'run-2',
+    }
+    await expect(
+      performanceOperationGuard({ ...reopenBase, operation: 'reopen' }),
+    ).resolves.toBeUndefined()
+    // The retry continuation after a successful reopen comments on the open issue.
+    await expect(
+      performanceOperationGuard({
+        ...reopenBase,
+        occurrence: '20261214T030000Z',
+        operation: 'comment',
+      }),
+    ).resolves.toBeUndefined()
+    await expect(
+      performanceOperationGuard({ ...reopenBase, operation: 'create' }),
+    ).resolves.toMatch(/does not allow the concrete "create" operation/u)
+  })
+
+  it('blocks the actual create when the frozen intent is a comment and touches no GitHub write', async () => {
+    const { root, config, intent, exec } = await setupWindow(BODY, { intent: 'comment' })
+    await writeIdentity(root, {
+      appLogin: 'dsh-agent[bot]',
+      ownerLogin: 'owner',
+      monitorLogin: 'dsh-agent[bot]',
+    })
+    const github = new MinimalGithub()
+    const tool = buildPublishTool({
+      resolveRoot: () => root,
+      gh: github.runner,
+      token: () => Promise.resolve('ghs_app'),
+      readConfig: () => config,
+      guard: (input) => performancePublishGuard(input),
+      authorizeOperation: (input) => performanceOperationGuard(input),
+    })
+    await expect(
+      tool.execute(
+        {
+          job: 'performance-tuning',
+          title: TITLE,
+          body: BODY,
+          labels: LABELS,
+          occurrence: intent.occurrence,
+          runId: 'run-1',
+        },
+        exec,
+      ),
+    ).rejects.toThrow(/does not allow the concrete "create" operation/u)
+    expect(github.issues).toHaveLength(0)
+    expect(github.calls.some((args) => args[1] === 'create')).toBe(false)
+  })
+
+  it('comments on an existing issue and refuses a reopen that contradicts a comment intent', async () => {
+    const { root, config, intent, exec } = await setupWindow()
+    await writeIdentity(root, {
+      appLogin: 'dsh-agent[bot]',
+      ownerLogin: 'owner',
+      monitorLogin: 'dsh-agent[bot]',
+    })
+    const github = new MinimalGithub()
+    const tool = buildPublishTool({
+      resolveRoot: () => root,
+      gh: github.runner,
+      token: () => Promise.resolve('ghs_app'),
+      readConfig: () => config,
+      guard: (input) => performancePublishGuard(input),
+      authorizeOperation: (input) => performanceOperationGuard(input),
+    })
+    const created = await tool.execute(
+      {
+        job: 'performance-tuning',
+        title: TITLE,
+        body: BODY,
+        labels: LABELS,
+        occurrence: intent.occurrence,
+        runId: 'run-1',
+      },
+      exec,
+    )
+    expect(created).toMatchObject({ action: 'created', issue: 1 })
+    const context = (now: number) => ({
+      checkoutPath: root,
+      config,
+      callerPrompt: `Task marker: ${backlogTaskMarker('performance-tuning', root, registryIdOf(BOUND_ROOT))}.`,
+      boundRoot: BOUND_ROOT,
+      now,
+    })
+    const completed = await executePerformanceWindow(
+      { action: 'complete', runId: 'run-1', attempt: 'a1', outcome: 'published' },
+      context(T + 18 * MINUTE),
+    )
+    expect(completed).toMatchObject({ ok: true })
+
+    const nextInstant = T + DAY
+    const nextKey = performanceWindowKey(nextInstant)
+    const nextBody = '## 1. Expected daily impact\n\nFresh recurrence body.'
+    const nextDigests = publicationDigests({
+      title: TITLE,
+      body: nextBody,
+      labels: LABELS,
+      occurrence: nextKey,
+    })
+    const nextIntent: FrozenPublicationIntent = frozenIntent({
+      window: { instant: nextInstant, from: T, to: nextInstant, label: 'current' },
+      title: TITLE,
+      fingerprint: performanceFingerprint(TITLE),
+      occurrence: nextKey,
+      runId: 'run-2',
+      intent: 'comment',
+      ...nextDigests,
+    })
+    expect(
+      await executePerformanceWindow(
+        { action: 'claim', runId: 'run-2', attempt: 'b1', leaseTtlMs: 60 * 60_000 },
+        context(nextInstant + 17 * MINUTE),
+      ),
+    ).toMatchObject({ ok: true, record: { instant: nextInstant, state: 'claimed' } })
+    expect(
+      await executePerformanceWindow(
+        { action: 'freeze', runId: 'run-2', attempt: 'b1', intent: nextIntent },
+        context(nextInstant + 17 * MINUTE),
+      ),
+    ).toMatchObject({ ok: true, record: { state: 'pending' } })
+    const commented = await tool.execute(
+      {
+        job: 'performance-tuning',
+        title: TITLE,
+        body: nextBody,
+        labels: LABELS,
+        occurrence: nextKey,
+        runId: 'run-2',
+      },
+      exec,
+    )
+    expect(commented).toMatchObject({ action: 'commented', issue: 1 })
+    expect(github.issues).toHaveLength(1)
+    expect(github.issues[0]?.comments).toHaveLength(1)
+    // Close the issue: a frozen comment intent must not silently reopen it.
+    const issue = github.issues[0]
+    if (issue === undefined) return
+    issue.state = 'CLOSED'
+    expect(
+      await executePerformanceWindow(
+        { action: 'complete', runId: 'run-2', attempt: 'b1', outcome: 'published' },
+        context(nextInstant + 18 * MINUTE),
+      ),
+    ).toMatchObject({ ok: true })
+    const thirdInstant = T + 2 * DAY
+    const thirdKey = performanceWindowKey(thirdInstant)
+    const thirdBody = '## 1. Expected daily impact\n\nThird occurrence body.'
+    const thirdIntent = frozenIntent({
+      window: { instant: thirdInstant, from: nextInstant, to: thirdInstant, label: 'current' },
+      title: TITLE,
+      fingerprint: performanceFingerprint(TITLE),
+      occurrence: thirdKey,
+      runId: 'run-3',
+      intent: 'comment',
+      ...publicationDigests({
+        title: TITLE,
+        body: thirdBody,
+        labels: LABELS,
+        occurrence: thirdKey,
+      }),
+    })
+    expect(
+      await executePerformanceWindow(
+        { action: 'claim', runId: 'run-3', attempt: 'c1', leaseTtlMs: 60 * 60_000 },
+        context(thirdInstant + 17 * MINUTE),
+      ),
+    ).toMatchObject({ ok: true, record: { instant: thirdInstant } })
+    expect(
+      await executePerformanceWindow(
+        { action: 'freeze', runId: 'run-3', attempt: 'c1', intent: thirdIntent },
+        context(thirdInstant + 17 * MINUTE),
+      ),
+    ).toMatchObject({ ok: true, record: { state: 'pending' } })
+    await expect(
+      tool.execute(
+        {
+          job: 'performance-tuning',
+          title: TITLE,
+          body: thirdBody,
+          labels: LABELS,
+          occurrence: thirdKey,
+          runId: 'run-3',
+        },
+        exec,
+      ),
+    ).rejects.toThrow(/does not allow the concrete "reopen" operation/u)
+    expect(issue.state).toBe('CLOSED')
+    expect(issue.comments).toHaveLength(1)
+  })
+
   it('keeps the frozen selection after a sanitizer rejection and refuses to switch candidates', async () => {
     // Built at runtime so the tracked test file carries no machine-path literal.
     const unsafeBody = `Observed failure under ${['', 'home', 'alice', 'private', 'repo'].join('/')} on 2026-12-14.`
@@ -747,6 +1091,7 @@ describe('frozen intent guard and publisher integration', () => {
       token: () => Promise.resolve('ghs_app'),
       readConfig: () => config,
       guard: (input) => performancePublishGuard(input),
+      authorizeOperation: (input) => performanceOperationGuard(input),
     })
     await expect(
       tool.execute(
@@ -806,6 +1151,7 @@ describe('frozen intent guard and publisher integration', () => {
       },
       readConfig: () => config,
       guard: (input) => performancePublishGuard(input),
+      authorizeOperation: (input) => performanceOperationGuard(input),
     })
     const created = await tool.execute(
       {
@@ -893,6 +1239,7 @@ describe('frozen intent guard and publisher integration', () => {
       token: () => Promise.resolve('ghs_app'),
       readConfig: () => config,
       guard: (input) => performancePublishGuard(input),
+      authorizeOperation: (input) => performanceOperationGuard(input),
     })
     const args = {
       job: 'performance-tuning',
@@ -958,6 +1305,284 @@ describe('frozen intent guard and publisher integration', () => {
   })
 })
 
+describe('review regressions', () => {
+  it('uses the matched canonical issue title and fingerprint and links prior measurement work', () => {
+    const candidate = performanceCandidate({
+      id: 'cand',
+      component: 'workflows',
+      mechanism: 'review admission',
+    })
+    const existing = {
+      appLogin: 'app-bot',
+      issues: [
+        {
+          number: 1,
+          title: '[Performance][Optimize] Workflows - reduce review admission latency',
+          author: 'app-bot',
+          state: 'OPEN' as const,
+        },
+        {
+          number: 2,
+          title: '[Performance][Measure] Workflows - measure review admission latency',
+          author: 'app-bot',
+          state: 'OPEN' as const,
+        },
+      ],
+    }
+    const reconciled = reconcilePerformanceCandidate(candidate, existing)
+    expect(reconciled).toMatchObject({
+      status: 'eligible',
+      action: 'comment',
+      canonicalIssue: 1,
+      canonicalTitle: '[Performance][Optimize] Workflows - reduce review admission latency',
+      canonicalFingerprint: performanceFingerprint(
+        '[Performance][Optimize] Workflows - reduce review admission latency',
+      ),
+      relatedMeasurementIssue: 2,
+    })
+    expect(reconciled.canonicalFingerprint).not.toBe(
+      performanceFingerprint(
+        canonicalTitleFor({
+          type: 'optimization',
+          component: 'workflows',
+          mechanism: 'review admission',
+        }),
+      ),
+    )
+    const { entries, ranking } = ranked([candidate])
+    const selected = selectPerformanceFinding({
+      entries,
+      ranking,
+      reconciliations: [reconciled],
+    })
+    expect(selected).toMatchObject({
+      outcome: 'optimization',
+      action: 'comment',
+      canonicalIssue: 1,
+      relatedMeasurementIssue: 2,
+      title: '[Performance][Optimize] Workflows - reduce review admission latency',
+      fingerprint: reconciled.canonicalFingerprint,
+    })
+  })
+
+  it('matches type, component, interval, and acceptance criteria strictly', () => {
+    const candidate = verified('strict', 11, {
+      component: 'workflows',
+      mechanism: 'admission wait',
+      interval: '7d',
+      acceptance: ['admission below 2 minutes'],
+    })
+    const differentComponent = reconcilePerformanceCandidate(candidate, {
+      issues: [
+        {
+          number: 1,
+          title: '[Performance][Optimize] Testing - admission wait',
+          author: 'app-bot',
+          appAuthor: true,
+          state: 'OPEN',
+        },
+      ],
+    })
+    expect(differentComponent).toMatchObject({ status: 'eligible', action: 'create' })
+    const differentType = reconcilePerformanceCandidate(candidate, {
+      issues: [
+        {
+          number: 2,
+          title: '[Performance][Measure] Workflows - admission wait',
+          author: 'app-bot',
+          appAuthor: true,
+          state: 'OPEN',
+        },
+      ],
+    })
+    expect(differentType).toMatchObject({ status: 'eligible', action: 'create' })
+    const differentInterval = reconcilePerformanceCandidate(candidate, {
+      issues: [
+        {
+          number: 3,
+          title: '[Performance][Optimize] Workflows - admission wait',
+          author: 'app-bot',
+          appAuthor: true,
+          state: 'OPEN',
+          interval: '30d',
+        },
+      ],
+    })
+    expect(differentInterval).toMatchObject({ status: 'eligible', action: 'create' })
+    const differentAcceptance = reconcilePerformanceCandidate(candidate, {
+      issues: [
+        {
+          number: 4,
+          title: '[Performance][Optimize] Workflows - admission wait',
+          author: 'app-bot',
+          appAuthor: true,
+          state: 'OPEN',
+          interval: '7d',
+          acceptance: ['admission below 5 minutes'],
+        },
+      ],
+    })
+    expect(differentAcceptance).toMatchObject({ status: 'eligible', action: 'create' })
+    const matching = reconcilePerformanceCandidate(candidate, {
+      issues: [
+        {
+          number: 5,
+          title: '[Performance][Optimize] Workflows - admission wait',
+          author: 'app-bot',
+          appAuthor: true,
+          state: 'OPEN',
+          interval: '7d',
+          acceptance: ['Admission below 2 minutes'],
+        },
+      ],
+    })
+    expect(matching).toMatchObject({ status: 'eligible', action: 'comment', canonicalIssue: 5 })
+    const partialPrivate = reconcilePerformanceCandidate(candidate, {
+      privateRecords: [
+        {
+          id: 'private-partial',
+          component: 'workflows',
+          mechanism: 'admission wait',
+          coverage: 'partial',
+        },
+      ],
+    })
+    expect(partialPrivate).toMatchObject({ status: 'covered', action: 'none', coverage: 'partial' })
+    const provenPrivate = reconcilePerformanceCandidate(candidate, {
+      privateRecords: [
+        {
+          id: 'private-partial',
+          component: 'workflows',
+          mechanism: 'admission wait',
+          coverage: 'partial',
+          remainder: {
+            mechanism: 'queue scheduling wait',
+            acceptance: ['queue wait below 1 minute'],
+            verified: true,
+          },
+        },
+      ],
+    })
+    expect(provenPrivate).toMatchObject({ status: 'uncovered-remainder', action: 'create' })
+  })
+
+  it('selects the next eligible optimization beyond the contender band with its real rank', () => {
+    const leader = verified('leader', 20)
+    const second = verified('second', 5)
+    const { entries, ranking } = ranked([leader, second])
+    expect(ranking.order.map((entry) => entry.candidate.id)).toEqual(['leader'])
+    expect(ranking.fullOrder.map((entry) => entry.candidate.id)).toEqual(['leader', 'second'])
+    const selected = selectPerformanceFinding({
+      entries,
+      ranking,
+      reconciliations: [
+        reconcilePerformanceCandidate(leader, {
+          activeChanges: [
+            {
+              name: 'active-leader',
+              component: 'workflows',
+              mechanism: leader.mechanism,
+              coverage: 'full',
+            },
+          ],
+        }),
+        reconcilePerformanceCandidate(second, {}),
+      ],
+    })
+    expect(selected).toMatchObject({
+      outcome: 'optimization',
+      candidateId: 'second',
+      rank: 2,
+      totalRanked: 2,
+    })
+  })
+
+  it('does not select a wide estimated range that breaks the selected-mode uncertainty gate', () => {
+    const wide = performanceCandidate({
+      id: 'wide',
+      component: 'workflows',
+      mechanism: 'wide-mechanism',
+      impact: {
+        confirmed: { lowerMs: 10 * MINUTE, upperMs: 10 * MINUTE },
+        estimated: { lowerMs: 10 * MINUTE, upperMs: 110 * MINUTE },
+        engineeringMs: 100 * MINUTE,
+      },
+    })
+    const narrow = performanceCandidate({
+      id: 'narrow',
+      component: 'workflows',
+      mechanism: 'narrow-mechanism',
+      impact: {
+        estimated: { lowerMs: 9 * MINUTE, upperMs: 11 * MINUTE },
+        engineeringMs: 100 * MINUTE,
+      },
+    })
+    const { entries, ranking } = ranked([wide, narrow])
+    expect(ranking.mode).toBe('estimated')
+    const selected = selectPerformanceFinding({
+      entries,
+      ranking,
+      reconciliations: [
+        reconcilePerformanceCandidate(wide, {}),
+        reconcilePerformanceCandidate(narrow, {}),
+      ],
+    })
+    expect(selected.outcome).toBe('optimization')
+    expect(selected.candidateId).toBe('narrow')
+  })
+
+  it('prints owner time and engineering task-minutes in minutes in the public table', () => {
+    const body = formatPerformanceBody({
+      type: 'optimization',
+      impact: {
+        ownerConfirmed: { lowerMs: 60_000, upperMs: 60_000 },
+        engineeringMsPerDay: 60_000,
+      },
+      selection: { rationale: 'One minute each.', candidates: [] },
+      evidence: { window: { from: 'a', to: 'b', label: 'current' }, mode: 'confirmed' },
+      cause: 'Safe cause',
+      direction: 'Safe direction',
+      acceptance: ['Safe criterion'],
+      guardrails: ['Safe guardrail'],
+    })
+    expect(body).toContain('| Confirmed owner time | 1-1 min/day |')
+    expect(body).toContain('| Engineering task-minutes | 1 |')
+  })
+
+  it('keeps follow-up pending for insufficient acceptance samples or missing required resource', () => {
+    const target = {
+      candidateId: 'candidate-1',
+      baselineMs: 12 * MINUTE,
+      targetMs: 6 * MINUTE,
+      resources: [{ unit: 'cpu-seconds', observed: 100, optimized: 80 }],
+      acceptance: ['minimum 3 independent observations', 'review completes within 6 minutes'],
+    }
+    expect(
+      verifyFollowUp(target, {
+        comparable: true,
+        observedMs: 5 * MINUTE,
+        samples: 1,
+        resources: [{ unit: 'cpu-seconds', observed: 75, optimized: 80 }],
+      }),
+    ).toMatchObject({ status: 'pending', stopRecurrence: false })
+    expect(
+      verifyFollowUp(target, {
+        comparable: true,
+        observedMs: 5 * MINUTE,
+        samples: 4,
+      }),
+    ).toMatchObject({ status: 'pending', stopRecurrence: false })
+    expect(
+      verifyFollowUp(target, {
+        comparable: true,
+        observedMs: 5 * MINUTE,
+        samples: 4,
+        resources: [{ unit: 'cpu-seconds', observed: 75, optimized: 80 }],
+      }),
+    ).toMatchObject({ status: 'improved', stopRecurrence: true })
+  })
+})
+
 describe('private follow-up verification', () => {
   const target = {
     candidateId: 'candidate-1',
@@ -998,10 +1623,12 @@ describe('private follow-up verification', () => {
   })
 
   it('reports a missed target as remaining loss and a supported regression privately', () => {
+    const measuredResources = [{ unit: 'cpu-seconds', observed: 75, optimized: 80 }]
     const missed = verifyFollowUp(target, {
       comparable: true,
       observedMs: 9 * MINUTE,
       samples: 5,
+      resources: measuredResources,
     })
     expect(missed).toMatchObject({
       status: 'missed-target',
@@ -1013,6 +1640,7 @@ describe('private follow-up verification', () => {
       comparable: true,
       observedMs: 13 * MINUTE,
       samples: 3,
+      resources: measuredResources,
     })
     expect(regressed).toMatchObject({
       status: 'regressed',

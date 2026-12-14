@@ -1,9 +1,11 @@
-# Acceptance evidence — Lane C code
+# Acceptance evidence — Lane C code and runtime
 
-This lane covers issue #54 P1 items 1–8 and spec-review gaps S1–S5. Directory probe
-(3.1), Windows measurements (2.8, 3.6), `docs/plugins.md` updates (1.5, 2.8, 3.6)
-and generated/shipped output (3.7) belong to the separate docs/generated/tail lanes.
-No p95, probe or release evidence is claimed here.
+This record covers issue #54 P1 items 1–8, spec-review gaps S1–S5, the supported-Host
+observation probe (3.1), and Windows measurements for 2.8/3.6. The `docs/plugins.md`
+updates (1.5, 2.8, 3.6), generated/shipped output and full integration gate (3.7)
+belong to the separate docs/generated/tail lanes. Runtime probe and measurements ran
+on 2026-12-14 in an isolated throwaway `DSH_HOME` and fixture workspace under the
+worktree's gitignored `.tmp`; no live or Desktop profile was read or modified.
 
 ## Narrow checks (green)
 
@@ -108,3 +110,122 @@ AssertionError: expected +0 to be 1
 ```
 
 After restoring the current sources, all 425 `plugin-openspec` tests pass.
+
+## Runtime probe 3.1 — native observation on the supported Host
+
+Environment: Windows, supported installed Host `0.3.0-rc.1`, Node `v24.18.1`,
+OpenSpec CLI `1.16.0`, built plugin from merged `main` (`4dc981d4e`), a throwaway
+`DSH_HOME` with a fresh `probe` profile installed from the local setup bundle, and a
+disposable git workspace (`openspec/changes/probe-change` with a nested
+`specs/alpha/spec.md`, `openspec/changes/probe-rename`, one accepted spec `alpha`,
+empty archive tree). Two distinct sessions ran in two separate headless Chromium
+(Edge 159) browser profiles against the same Host and both displayed the OpenSpec
+Changes root; the panel's `FileWatch` React hook state exposed each resource's
+`useResource` result (`status`, version, live/settled).
+
+Initial subscriptions in **both** sessions: 7 regular-file paths reported
+`status: live` with a version string; 3 directory paths (`openspec/changes`,
+`openspec/changes/probe-change/specs`, `openspec/changes/probe-rename/specs`)
+reported `status: failed`, `version: null`, `live: false`. The directory resources
+never became live and produced no version events during any operation.
+
+| Operation | Observed resource result in both sessions | Automatic delivery? | Fallback / manual result |
+| --- | --- | --- | --- |
+| Atomic temp-file rename of `openspec/changes/probe-change/proposal.md` | File watch `live`; version changed in both sessions (2 versions observed each) | Yes, both rows updated to `Atomic renamed summary.` | Not needed |
+| New active change directory `probe-new` | `openspec/changes` stayed `failed`, no version | No; both sessions kept the 2 old rows after 9 s | Native Refresh (`Ctrl+Alt+R`) in each session updated both to 3 rows including `probe-new` in 4.1 s |
+| Rename `probe-rename` → `probe-renamed` | `openspec/changes` stayed `failed`, no version | Rows updated in both (~5.2 s) via disappearance of the old watched files, not a directory event | Native Refresh remains the fallback |
+| Nested delta create `probe-change/specs/beta/spec.md` | `.../probe-change/specs` stayed `failed`, no version | Isolated rerun: No; directory-only change left rows unchanged after 9 s (the full sequence showed it after a pending read from the previous fallback) | Native Refresh in each session updated both rows with `deltaCapabilities: ['alpha','beta']` (specs 2) in 2.7 s |
+| Nested delta delete of `beta` | `.../probe-change/specs` stayed `failed`, no version | Rows dropped `beta` in both (~3.5 s) via disappearance of the watched `beta/spec.md`, not a directory event | Native Refresh remains the fallback |
+| Accepted spec creation `openspec/specs/gamma/spec.md` (both sessions on Specs) | `openspec/specs` stayed `failed`, no version | No; both sessions still showed only `alpha` after 9 s | Native Refresh in each session updated both capability lists to `['alpha','gamma']` in 2.6 s |
+| External move of active `probe-new` to `openspec/changes/archive/2026-12-14-probe-new` | `openspec/changes` stayed `failed`, no version | Active row removed in both (~2.7 s) via disappearance of its watched files; Archive total stayed `0` until refresh/return | Native Refresh / hidden-to-visible return is the fallback for membership/archive totals |
+
+Conclusion for 3.1: the supported Host's client `file` provider delivers regular-file
+access, versions and cross-session updates (atomic replacement and file disappearance
+work), but it does **not** provide directory access/events: directory paths report
+`failed` with no version. Directory discovery (new change, nested delta creation,
+accepted spec creation, archive membership) must not be claimed; it requires the
+documented fallback: native Refresh or hidden-to-visible return rechecks the selected
+source and family membership. That fallback is implemented in
+`ChangeListObservation`/`DirectoryObservation`/visible-return logic and was verified
+on the real Host via native Refresh in both sessions above. No code correction was
+needed beyond the existing fallback; the directory-interface gap from the earlier
+spec review is confirmed as a supported-Host limitation, not an assumed capability.
+
+## Windows measurements 2.8 / 3.6
+
+Environment: Windows, Node `v24.18.1`, OpenSpec CLI `1.16.0`, supported Host
+`0.3.0-rc.1`, built plugin from merged `main` (`4dc981d4e`), isolated throwaway
+`DSH_HOME`/profile installed from the local setup bundle. Workload: disposable git
+workspace with **5 active changes, 154 archived changes, 35 accepted specs, and 2,694
+files under `openspec/changes/archive`** (verified with `openspec list --all --json`,
+`openspec list --specs --json`, and a recursive file count). Headless Edge 159 was
+driven through the browser DevTools Protocol; timings were taken with
+`performance.now()` (open metrics, in page) and Node's monotonic clock immediately
+before file writes (save metrics) until the visible DOM condition. **30 independent
+samples per metric**; p95 is nearest-rank (`ceil(0.95*n)-1`, the 29th ordered value for
+n=30). Baseline files were restored after the save runs.
+
+- **Warm second-session open**: first session settled (Changes rows and Archive
+  total loaded, Host warm); each sample used a fresh page context for the second
+  session on the same workspace and measured from clicking the sidebar's OpenSpec
+  entry to 5 usable active rows, including the Host identity-confirmation round
+  trip.
+- **Cold open**: each sample used a fresh Host process (empty Host snapshots) and a
+  fresh page context; from clicking OpenSpec to 5 usable active rows.
+- **Save → visible known-file text**: both the Changes root tab and a change detail
+  tab (`prepare-epsilon-release`) open in the right sidebar; atomic temp-file rename
+  of the known `proposal.md`; from rename completion to the new marker visible in the
+  open detail.
+- **Task save → CLI-confirmed counts**: same two open tabs, detail on Tasks; write
+  `tasks.md` toggling task 2; from write completion to the header progress label
+  backing CLI-confirmed count (`2/8 tasks` / `1/8 tasks`), not the local checklist.
+
+| Metric | Threshold | n | min | p50 | p95 | max | Result |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| Warm second-session open incl. identity confirmation | ≤ 250 ms | 30 | 93.8 ms | 132.8 ms | **200.1 ms** | 215.2 ms | Pass |
+| Cold open, fresh Host + fresh page context | ≤ 3,500 ms | 30 | 1,788.7 ms | 2,245.9 ms | **3,934.7 ms** | 3,988.6 ms | **Miss** by 434.7 ms (2 of 30 samples >3.5 s; median passes) |
+| Save → visible known-file text | ≤ 1,000 ms | 30 | 341.6 ms | 360.8 ms | **433.2 ms** | 444.5 ms | Pass |
+| Task save → CLI-confirmed counts | ≤ 3,500 ms | 30 | 1,883.9 ms | 2,274.9 ms | **3,346.3 ms** | 4,274.2 ms | Pass |
+
+Raw samples (ms, in run order):
+
+- Warm: `[179.9, 171.6, 151, 110, 123.7, 200.1, 215.2, 166.2, 158.7, 141.7, 122.6, 148.1, 143, 100.9, 118.9, 107.6, 93.8, 123, 131, 101.8, 112, 137.5, 148.4, 129, 132.8, 100.3, 101.3, 151.3, 154.6, 193.4]`
+- Cold: `[3310, 2119.9, 2649.5, 1886.8, 2997.9, 2854.1, 1986.2, 3988.6, 3477.3, 2085.2, 2167.3, 2887.6, 3934.7, 2592.5, 1866.1, 2125.8, 2139.7, 2118.2, 1827.8, 2356.2, 1788.7, 1959.1, 1888.3, 2349.7, 2377.7, 2416, 2245.9, 2675.2, 3278.9, 1902.5]`
+- Save text: `[377.3, 444.5, 374.4, 362.2, 350.5, 346.9, 348.9, 344.1, 361.1, 360.8, 369, 345.5, 345, 354, 356.6, 366.8, 409.2, 353.2, 389.9, 341.6, 342.6, 347.4, 351.4, 348.7, 389.3, 369.3, 372.9, 433.2, 389.6, 382.1]`
+- Task progress: `[2956.1, 3110, 2860.8, 2589.9, 3346.3, 4274.2, 2247.7, 2413, 2296.3, 2446.4, 2076.5, 2274.9, 2451.4, 2024.5, 2222.7, 2583.1, 2140.8, 2283.3, 2015.7, 2225.6, 2068.7, 3109, 2368.5, 2701.8, 1912.6, 1895.3, 2097.7, 2237.8, 1968.7, 1883.9]`
+
+Result: warm second-session open, save-to-visible text and task-save-to-CLI-counts
+meet their targets. Cold open **misses** its ≤3.5 s p95 target at 3,934.7 ms
+(nearest-rank n=30; median 2,245.9 ms; only 2 of 30 samples exceed 3.5 s). This needs
+an owner-accepted documented exception or a scope/optimization change; it is not
+ticked silently. 2.8 and 3.6 are not ticked here; the docs updates and full
+integration gate remain with the tail lane. No measurement was taken against the
+live/Desktop profile or the dev host.
+
+### Cold-open profiling (2026-12-14)
+
+Instrumented five fresh Host + fresh page cold opens with browser CDP network/DOM
+timestamps and a throwaway Host preload tracing child-process spawns (no repo files
+changed for the trace):
+
+- Client click → panel mounted and active-list request started: **44.5–55.5 ms**.
+- Host `openspec list --json` child process (`cmd.exe /d /s /c "openspec ..."`):
+  **1,887.5–2,978.9 ms** (direct CLI runs on the same fixture were ~1.0–2.0 s).
+- Request duration: **1,709–2,410 ms** in the normal samples; 5 rows became visible
+  **20–55 ms** after the response.
+- Post-CLI Host work (active-row file facts + review summaries + response): roughly
+  **100–170 ms** typical (one loaded sample ~420 ms). Totals requests start after
+  the rows response, not on the critical path.
+- No separate identity wait exists: workspace identity and version are returned in
+  the same active-list response.
+
+The dominant cost is the required cold Windows CLI process startup, and the fresh
+Host simultaneously runs unrelated setup background commands (`gh api`, `glab`,
+git worktree checks) that add CPU contention (machine load observed at 42–84% from
+other sessions/antivirus during profiling). A small safe Host overlap of review
+summaries with file enrichment would only address part of the ~100–170 ms post-CLI
+slice and cannot reliably remove the multi-second CLI tail while preserving the
+required one `list --json` read before paint and empty cold snapshots. Options are
+a clean quiet-machine re-measurement of the same fixed harness, an owner-accepted
+exception for the documented cold p95, or an explicit scope change (prewarm/cache
+or non-CLI membership); 2.8 and 3.6 remain open.

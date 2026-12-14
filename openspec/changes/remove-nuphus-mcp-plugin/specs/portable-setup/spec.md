@@ -4,7 +4,7 @@
 
 ### Requirement: Non-destructive owner-profile verification
 
-The repository SHALL provide a dogfood command that verifies installation on a throwaway Desktop copy without writing the live profile, disturbing another Harness home, or stopping or restarting the Harness. The installer MUST refuse to close the Harness hosting the calling shell. Dogfood MUST refuse legacy copies, copy retained archives before composition, and preserve effective owner settings except for missing explicitly retired rows. For a surviving owner-patched row that specifies only `disabled`, dogfood SHALL preserve the owner's flag while allowing the inherited non-owner `config` to change; when the owner explicitly sets `config`, dogfood SHALL compare that config strictly.
+The repository SHALL provide a dogfood command that verifies installation on a throwaway Desktop copy without writing the live profile, disturbing another Harness home, or stopping or restarting the Harness. The installer MUST refuse to close the Harness hosting the calling shell. Dogfood MUST refuse legacy copies, copy retained archives before composition, and preserve effective owner settings except for missing explicitly retired rows. For a surviving owner-patched row that specifies only `disabled` on `dsh-studio-mcp-lazy` or `dsh-studio-observability`, dogfood SHALL preserve the owner's flag while allowing the inherited non-owner `config` to change; every other surviving owner-patched row keeps strict comparison, and when the owner explicitly sets `config`, dogfood SHALL compare that config strictly.
 
 #### Scenario: Dogfood on the owner's machine
 

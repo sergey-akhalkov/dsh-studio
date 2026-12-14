@@ -599,6 +599,243 @@ describe('separate impacts', () => {
   })
 })
 
+describe('review regressions', () => {
+  function verifiedObservation(
+    overrides: Partial<PerformanceObservation> = {},
+  ): PerformanceObservation {
+    return observation({
+      occurrences: 1,
+      samples: 1,
+      runId: 'run-1',
+      ...overrides,
+    })
+  }
+
+  it('uses seven-day independent samples while keeping current frequency and impact', async () => {
+    const source: PerformanceSource = {
+      name: 'sessions',
+      required: true,
+      read: (query) => {
+        if (query.from === T - DAY) {
+          return Promise.resolve({ ok: true, observations: [verifiedObservation()] })
+        }
+        if (query.from === T - 7 * DAY) {
+          return Promise.resolve({
+            ok: true,
+            observations: [1, 2, 3].map((index) =>
+              verifiedObservation({ runId: `run-${String(index)}` }),
+            ),
+          })
+        }
+        return Promise.resolve({ ok: false, reason: 'unexpected window' })
+      },
+    }
+    const result = await collectPerformanceEvidence(
+      { window: 'current' },
+      deps({ sources: [source] }),
+    )
+    expect(result.ok).toBe(true)
+    if (!result.ok) return
+    const candidate = result.candidates[0]
+    expect(candidate?.samples).toBe(3)
+    expect(candidate?.occurrences).toBe(1)
+    expect(candidate?.impact?.confirmed).toEqual({ lowerMs: 2 * MINUTE, upperMs: 2 * MINUTE })
+    expect(candidate?.level).toBe('verified')
+  })
+
+  it('deduplicates repeated records of one run and one task graph', async () => {
+    const repeated = verifiedObservation({ occurrences: 1 })
+    const result = await collectPerformanceEvidence(
+      { window: 'previous' },
+      deps({ sources: [sessionSource([repeated, repeated, repeated])] }),
+    )
+    expect(result.ok).toBe(true)
+    if (!result.ok) return
+    const candidate = result.candidates[0]
+    expect(candidate?.occurrences).toBe(3)
+    expect(candidate?.samples).toBe(1)
+    expect(candidate?.impact?.engineeringMs).toBe(6 * MINUTE)
+  })
+
+  it('includes a computed negative resource saving in the candidate register', async () => {
+    const result = await collectPerformanceEvidence(
+      { window: 'previous' },
+      deps({
+        sources: [
+          sessionSource([
+            verifiedObservation({
+              resources: [{ unit: 'cpu-seconds', observed: 100, optimized: 120 }],
+            }),
+          ]),
+        ],
+      }),
+    )
+    expect(result.ok).toBe(true)
+    if (!result.ok) return
+    expect(result.candidates[0]?.impact?.resources).toEqual([
+      { unit: 'cpu-seconds', observed: 100, optimized: 120, saving: -20 },
+    ])
+  })
+
+  it('keeps conflicting owner ranges unknown independent of input order', async () => {
+    const ranges = [
+      [1, 1],
+      [2, 2],
+      [3, 3],
+    ] as const
+    const make = (order: readonly (readonly [number, number])[]) =>
+      order.map(([minutes]) =>
+        verifiedObservation({
+          ownerImpact: {
+            confirmed: { lowerMs: minutes * MINUTE, upperMs: minutes * MINUTE },
+          },
+        }),
+      )
+    const forward = await collectPerformanceEvidence(
+      { window: 'previous' },
+      deps({ sources: [sessionSource(make(ranges))] }),
+    )
+    const reverse = await collectPerformanceEvidence(
+      { window: 'previous' },
+      deps({ sources: [sessionSource(make([...ranges].reverse()))] }),
+    )
+    expect(forward.ok && reverse.ok).toBe(true)
+    if (!forward.ok || !reverse.ok) return
+    for (const result of [forward, reverse]) {
+      const candidate = result.candidates[0]
+      expect(candidate?.impact?.confirmed).toBeUndefined()
+      expect(candidate?.impact?.unknown).toContain('owner-impact-conflict:confirmed')
+      expect(candidate?.level).not.toBe('verified')
+    }
+    expect(forward.candidates[0]?.impact?.unknown).toEqual(reverse.candidates[0]?.impact?.unknown)
+  })
+
+  it('ties baseline samples and claim kind to the selected baseline independent of record order', async () => {
+    const controlled = verifiedObservation({
+      claim: 'comparative',
+      samples: 10,
+      baseline: { durationMs: 8 * MINUTE, source: 'controlled', samples: 6 },
+      baselineSamples: 6,
+    })
+    const historical = verifiedObservation({
+      claim: 'direct',
+      samples: 10,
+      baseline: { durationMs: 5 * MINUTE, source: 'historical', samples: 20 },
+      baselineSamples: 20,
+    })
+    const results = []
+    for (const order of [
+      [controlled, historical],
+      [historical, controlled],
+    ]) {
+      results.push(
+        await collectPerformanceEvidence(
+          { window: 'previous' },
+          deps({ sources: [sessionSource(order)] }),
+        ),
+      )
+    }
+    const candidates = results.map((result) => (result.ok ? result.candidates[0] : undefined))
+    for (const candidate of candidates) {
+      expect(candidate?.baseline?.source).toBe('controlled')
+      expect(candidate?.baselineSamples).toBe(6)
+      expect(candidate?.claim).toBe('comparative')
+      expect(candidate?.gate).toContain('insufficient-baseline-samples')
+    }
+    expect(candidates[0]).toEqual(candidates[1])
+  })
+
+  it('clips owner-wait recoverable parts to the half-open window before merging', async () => {
+    const result = await collectPerformanceEvidence(
+      { window: 'current' },
+      deps({
+        sources: [
+          sessionSource([
+            verifiedObservation({
+              ownerWaits: [
+                {
+                  from: T - 5 * MINUTE,
+                  to: T + 5 * MINUTE,
+                  recoverableMs: 5 * MINUTE,
+                  basis: 'confirmed',
+                },
+              ],
+            }),
+          ]),
+        ],
+      }),
+    )
+    expect(result.ok).toBe(true)
+    if (!result.ok) return
+    expect(result.candidates[0]?.impact?.confirmed).toEqual({ lowerMs: 0, upperMs: 0 })
+  })
+
+  it('returns ok:false for journal or exclusion read errors and validates the caller first', async () => {
+    const exec = { signal: new AbortController().signal } as unknown as ToolRunContext
+    const base = {
+      resolveRoot: () => '/automation',
+      readConfig: () => CONFIG,
+      mainRoot: () => '/main',
+      callerPrompt: () => `Task marker: ${marker()}.`,
+      sources: [sessionSource([verifiedObservation()])],
+      now: () => T + 17 * MINUTE,
+      isDirectory: () => true,
+    }
+    const journalFailure = await buildPerformanceEvidenceTool({
+      ...base,
+      readWindows: () => Promise.reject(new Error('disk unreadable')),
+    }).execute({ window: 'current' }, exec)
+    expect(journalFailure).toMatchObject({ ok: false, reason: 'window-journal' })
+    const exclusionFailure = await buildPerformanceEvidenceTool({
+      ...base,
+      readWindows: () => Promise.resolve([]),
+      researchExclusions: () => Promise.reject(new Error('exclusions unreadable')),
+    }).execute({ window: 'current' }, exec)
+    expect(exclusionFailure).toMatchObject({ ok: false, reason: 'research-exclusions' })
+    let journalReads = 0
+    const unbound = await buildPerformanceEvidenceTool({
+      ...base,
+      callerPrompt: () => 'ordinary session without marker',
+      readWindows: () => {
+        journalReads += 1
+        return Promise.resolve([])
+      },
+    }).execute({ window: 'current' }, exec)
+    expect(unbound).toMatchObject({ ok: false, reason: 'caller' })
+    expect(journalReads).toBe(0)
+  })
+
+  it('reports a conflict when a selected estimated range breaks the uncertainty gate', async () => {
+    const wide = verifiedObservation({
+      ownerWaits: [],
+      ownerImpact: {
+        confirmed: { lowerMs: 10 * MINUTE, upperMs: 10 * MINUTE },
+        estimated: { lowerMs: 10 * MINUTE, upperMs: 110 * MINUTE },
+      },
+      samples: 3,
+      runId: undefined,
+    })
+    const narrow = verifiedObservation({
+      id: 'candidate-2',
+      mechanism: 'other-mechanism',
+      ownerWaits: [],
+      ownerImpact: { estimated: { lowerMs: 9 * MINUTE, upperMs: 11 * MINUTE } },
+      samples: 3,
+      runId: undefined,
+    })
+    const result = await collectPerformanceEvidence(
+      { window: 'previous' },
+      deps({ sources: [sessionSource([wide, narrow])] }),
+    )
+    expect(result.ok).toBe(true)
+    if (!result.ok) return
+    expect(result.mode).toBe('estimated')
+    const wideCandidate = result.candidates.find((candidate) => candidate.id === 'candidate-1')
+    expect(wideCandidate?.level).toBe('measured')
+    expect(wideCandidate?.gate).toContain('uncertainty')
+  })
+})
+
 describe('performance evidence tool registration', () => {
   const exec = { signal: new AbortController().signal } as unknown as ToolRunContext
 

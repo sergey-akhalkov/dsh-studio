@@ -16,6 +16,7 @@ import { parse } from 'yaml'
 import { resolveDshCli } from './lib/cli.ts'
 import {
   checkBundleSelection,
+  checkOwnerDependenciesPreserved,
   checkOwnerRowsPreserved,
   checkSetupDefaults,
   checkSetupRows,
@@ -28,8 +29,8 @@ import {
   patchExplicitConfig,
   patchExplicitDisabled,
   patchRowIds,
-  RETIRED_OWNER_ROWS,
   readBundles,
+  retiredOwnerRowsForProfile,
   retiredOwnerRowsNotice,
   SETUP_BUNDLE,
 } from './lib/dogfood.ts'
@@ -217,7 +218,8 @@ function main(): number {
   const ownerIds = patchRowIds(ownerPatchText)
   const ownerExplicitDisabled = patchExplicitDisabled(ownerPatchText)
   const ownerExplicitConfig = patchExplicitConfig(ownerPatchText)
-  const retiredNotice = retiredOwnerRowsNotice(ownerIds)
+  const retiredRows = retiredOwnerRowsForProfile(ownerManifest)
+  const retiredNotice = retiredOwnerRowsNotice(ownerIds, retiredRows)
   if (retiredNotice.rows.length > 0) {
     console.log(`dogfood: retired owner rows in the owner patch: ${retiredNotice.rows.join(', ')}`)
   }
@@ -353,7 +355,7 @@ function main(): number {
       // The installer selects only the shipped bundles this DSH version
       // provides, every declared registry bundle, and the pinned git bundles,
       // whose package name is the one the profile recorded.
-      const expected = [
+      const installerOwned = [
         ...availableBundles(
           [...versions.installBundles.shipped, ...versions.installBundles.registry],
           versions.runtime,
@@ -361,7 +363,10 @@ function main(): number {
         ),
         ...gitSelection.names,
       ]
-      const problems = checkBundleSelection(ownerBundles, selectedBundles, expected)
+      const problems = [
+        ...checkBundleSelection(ownerBundles, selectedBundles, installerOwned),
+        ...checkOwnerDependenciesPreserved(ownerManifest, installedManifest, installerOwned),
+      ]
       for (const spec of gitSelection.missing) {
         problems.push(`git bundle "${spec}" was not installed from its pin`)
       }
@@ -386,7 +391,13 @@ function main(): number {
       installedDump = dump()
       const problems = [
         ...checkSetupRows(setupRows, installedDump),
-        ...checkSetupDefaults(setupDefaults, ownerIds, installedDump),
+        ...checkSetupDefaults(
+          setupDefaults,
+          ownerIds,
+          installedDump,
+          ownerExplicitDisabled,
+          ownerExplicitConfig,
+        ),
       ]
       if (problems.length > 0) throw new Error(problems.join('; '))
     })
@@ -399,7 +410,7 @@ function main(): number {
         baselineDump,
         installedDump,
         ownerExplicitDisabled,
-        RETIRED_OWNER_ROWS,
+        retiredRows,
         ownerExplicitConfig,
       )
       if (problems.length > 0) throw new Error(problems.join('; '))

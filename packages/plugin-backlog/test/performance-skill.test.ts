@@ -171,6 +171,42 @@ describe('backlog operating guide and plugin documentation', () => {
     )
   })
 
+  it('documents publication state placement, lease and resume semantics, digests, coverage template, and shared modes', () => {
+    expect(performance).toContain('The bound main project is only the read-only measurement source')
+    expect(performance).toContain('.dsh/backlog/performance/')
+    expect(performance).toContain('.dsh/backlog/publications/performance-tuning.json')
+    expect(performance).toContain('never in the main checkout')
+    expect(performance).toContain('leaseTtlMs')
+    expect(performance).toContain('newly returned `attempt`')
+    expect(performance).toContain('pending` window replays its exact frozen intent')
+    expect(performance).toContain('without calling `recover`')
+    expect(performance).toContain(
+      'Use `recover` only for missed recurrence periods when no claimed or pending window exists',
+    )
+    expect(performance).toContain('YYYYMMDDTHHMMSSZ')
+    expect(performance).toContain('fingerprintOf("performance-tuning", title)')
+    expect(performance).toContain('first 16 hex characters')
+    expect(performance).toContain('body digest is SHA-256 hex of the exact body text')
+    expect(performance).toContain('metadata digest is SHA-256 hex')
+    expect(performance).toContain('selection mode')
+    expect(performance).toContain('measured coverage share')
+    expect(performance).toContain('name every unmeasured area')
+    expect(performance).toContain('source limitations')
+    expect(backlog).toContain('.dsh/backlog/publications/performance-tuning.json')
+    expect(backlog).toContain('automation checkout')
+    expect(backlog).toContain('Ranking selects one owner mode')
+    expect(backlog).toMatch(/`confirmed`, `estimated`, or `insufficient`/u)
+    expect(backlog).toContain('Initial calibration is 1 current observation')
+    expect(backlog).toContain('80% coverage')
+    expect(backlog).toContain('Sources without evidence stay explicitly unknown')
+    expect(backlog).toContain(
+      'existing issues, publication records, and window history are preserved',
+    )
+    expect(backlog).toContain(
+      '`recover` applies only to missed periods when no claimed or pending window exists',
+    )
+  })
+
   it('keeps the documented calibration values in sync with RANKING_POLICY', () => {
     expect(pluginsDoc).toContain(`${RANKING_POLICY.currentObservations} current observation`)
     expect(pluginsDoc).toContain(

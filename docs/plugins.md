@@ -386,17 +386,22 @@ optimization, preferring it over an actionable measurement gap; missing telemetr
 unsupported cause, or a failed evidence gate produces a quiet window with no issue.
 
 At most one public finding is published per observation window through the Host publisher with the
-`performance-optimization` label. Before the first write the Host freezes the full selection and
-body/metadata digests in the private journal `.dsh/backlog/performance/<UTC>.json` under the
-automation checkout; `backlog_publish` checks that frozen intent before any token or GitHub call.
-The draft passes the existing sanitizer; a rejected draft stays associated with its frozen selection
-and no alternative candidate is selected. One occurrence comment is added only for a new
-unconfirmed occurrence; a confirmed occurrence or reconciled lost create adds none. A confirmed
-`published` window and a `quiet` window are terminal; an uncertain GitHub result stays `pending` and
-retries the same frozen intent; an interrupted or missed period is handled with the explicit
-`recover` action, which writes `discarded` cursor marks for missed periods without touching
-existing outcomes or publishing. Follow-up verification compares comparable subsequent observations
-and never auto-closes an issue or grants approval.
+`performance-optimization` label. The bound main project is only the read-only measurement source:
+the window journal `.dsh/backlog/performance/<UTC>.json` and the shared publisher record
+`.dsh/backlog/publications/performance-tuning.json` live in the automation checkout. Before the
+first write the Host freezes the full selection, occurrence bound to the window key, canonical
+fingerprint, and exact body/metadata digests; `backlog_publish` checks that frozen intent and the
+concrete operation kind before any token or GitHub call. Enabling the job also fails when
+`labels.approval` equals `performance-optimization` case-insensitively, before any label inventory
+or publication call. The draft passes the existing sanitizer; a rejected draft stays associated
+with its frozen selection and no alternative candidate is selected. One occurrence comment is added
+only for a new unconfirmed occurrence; a confirmed occurrence or reconciled lost create adds none.
+A confirmed `published` window and a `quiet` window are terminal; an uncertain GitHub result stays
+`pending` and retries the same frozen intent. Claiming an unfinished window resumes it: `claimed`
+continues with the owner attempt, `pending` replays the same frozen intent, while the explicit
+`recover` action is only for missed recurrence periods when no claimed or pending window exists and
+writes `discarded` cursor marks atomically without touching existing outcomes or publishing. Follow-up verification
+compares comparable subsequent observations and never auto-closes an issue or grants approval.
 
 To stop the job, disable `performance-tuning` in `.dsh/backlog.json` and run `sync`; this removes its
 owned task while historical issues, private window records, and unrelated schedules remain. A

@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
 import {
+  checkInstalledBundleSelection,
   FIXTURE_SERVER_SCRIPT,
   parseFixturePort,
   readFixtureOrigin,
@@ -129,5 +130,42 @@ describe('loopback fixture server port handoff', () => {
       /did not start/u,
     )
     expect(Date.now() - started).toBeLessThan(10_000)
+  })
+})
+
+describe('installed bundle selection check', () => {
+  const initial = ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-web-app']
+  const shipped = ['shipped-a']
+  const registry = ['registry-a']
+  const git = ['git-a']
+  const clean = [...initial, ...shipped, ...registry, ...git, '@dsh-studio/setup']
+
+  it('accepts exactly the original bundles plus available installs with setup last', () => {
+    expect(checkInstalledBundleSelection(initial, clean, shipped, registry, git)).toEqual([])
+  })
+
+  it('rejects an extra package the installer did not own', () => {
+    const extra = [...clean.slice(0, -1), '@deepseek-ai/dsh-cua-bundle', '@dsh-studio/setup']
+    expect(checkInstalledBundleSelection(initial, extra, shipped, registry, git)).toContain(
+      'unexpected bundle selection(s): @deepseek-ai/dsh-cua-bundle',
+    )
+  })
+
+  it('rejects a duplicate required package', () => {
+    const duplicate = [...clean.slice(0, 3), 'shipped-a', ...clean.slice(3)]
+    expect(checkInstalledBundleSelection(initial, duplicate, shipped, registry, git)).toContain(
+      'duplicate bundle selection(s): shipped-a',
+    )
+  })
+
+  it('rejects a missing original bundle and a setup selection that is not last', () => {
+    const missingOriginal = clean.filter((name) => name !== '@deepseek-ai/dsh-base')
+    expect(
+      checkInstalledBundleSelection(initial, missingOriginal, shipped, registry, git),
+    ).toContain('missing bundle selection(s): @deepseek-ai/dsh-base')
+    const reordered = ['@dsh-studio/setup', ...clean.slice(0, -1)]
+    expect(checkInstalledBundleSelection(initial, reordered, shipped, registry, git)).toContain(
+      'the setup bundle is not last: git-a',
+    )
   })
 })

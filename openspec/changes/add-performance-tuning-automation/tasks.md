@@ -132,7 +132,7 @@ committed contracts. The serial integration tail owns shared Host registration a
       services. Verify all selection modes, both issue types, quiet completion, recurrence, interruption,
       fresh-session replay, research exclusion, private state placement, and unchanged working trees
       and indexes. Confirm that no production service or owner profile is modified.
-- [x] 5.5 Calibrate the initial thresholds and investigation budget against representative independent
+- [ ] 5.5 Calibrate the initial thresholds and investigation budget against representative independent
       workload samples. Record sample availability, uncertainty, coverage, unsupported source areas,
       and the cost of the investigation. Retain the documented initial values where evidence does not
       justify a change.
