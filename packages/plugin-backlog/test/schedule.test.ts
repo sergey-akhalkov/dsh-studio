@@ -877,6 +877,13 @@ describe('persistent issue sessions', () => {
     let activeIssue7 = 0
     let maxIssue7 = 0
     const gates: Array<() => void> = []
+    const waitFor = async (predicate: () => boolean, timeoutMs = 15_000): Promise<void> => {
+      const deadline = Date.now() + timeoutMs
+      while (!predicate()) {
+        if (Date.now() > deadline) throw new Error('timed out waiting for deliveries')
+        await new Promise((resolve) => setTimeout(resolve, 10))
+      }
+    }
     const session: IssueSessionApi = {
       prompt: (request) => {
         const issue = request.sessionId === 'session-issue-7' ? 7 : 8
@@ -903,6 +910,9 @@ describe('persistent issue sessions', () => {
       prompt: 'first',
       session,
     })
+    // Make the order deterministic: the second issue-7 delivery is queued only
+    // after the first has acquired the active delivery slot.
+    await waitFor(() => order.some((entry) => entry.startsWith('start-7-explore')))
     const second7 = deliverIssueWork({
       root: checkout,
       repository,
@@ -921,22 +931,27 @@ describe('persistent issue sessions', () => {
       prompt: 'other issue',
       session,
     })
-    for (let attempt = 0; attempt < 200 && gates.length < 2; attempt += 1) {
-      await new Promise((resolve) => setTimeout(resolve, 5))
-    }
-    // Issue 7 has one active delivery; the independent issue started in parallel.
-    expect(order.some((entry) => entry.startsWith('start-7'))).toBe(true)
-    expect(order.some((entry) => entry.startsWith('start-8'))).toBe(true)
-    expect(maxIssue7).toBe(1)
+    const all = Promise.allSettled([first, second7, independent])
     let settled = false
-    const all = Promise.all([first, second7, independent]).then(() => {
+    void all.then(() => {
       settled = true
     })
-    for (let attempt = 0; attempt < 2000 && !settled; attempt += 1) {
+    try {
+      await waitFor(() => gates.length >= 2)
+      // Issue 7 has one active delivery; the independent issue started in parallel.
+      expect(order.some((entry) => entry.startsWith('start-7'))).toBe(true)
+      expect(order.some((entry) => entry.startsWith('start-8'))).toBe(true)
+      expect(maxIssue7).toBe(1)
+      await waitFor(() => {
+        while (gates.length > 0) gates.shift()?.()
+        return settled
+      }, 15_000)
+    } finally {
       while (gates.length > 0) gates.shift()?.()
-      await new Promise((resolve) => setTimeout(resolve, 5))
+      await all
     }
-    await all
+    const results = await all
+    expect(results.every((result) => result.status === 'fulfilled')).toBe(true)
     // The second issue-7 delivery started only after the first finished.
     const startA = order.findIndex((entry) => entry.startsWith('start-7-explore'))
     const endA = order.findIndex((entry) => entry.startsWith('end-7-explore'))

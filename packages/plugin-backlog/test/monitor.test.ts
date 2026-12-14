@@ -1212,6 +1212,71 @@ describe('monitor reconciliation and protection', () => {
     expect((await readIssueBinding(current.root, 8))?.deliveries).toHaveLength(0)
     expect((await readIssueBinding(current.root, 8))?.coordinator).toBe('session-7')
   })
+
+  it('leaves readiness labels pending after a failed merge or unconfirmed merged plan on the target', async () => {
+    const failed = await harness({
+      headRefName: 'automation/change/auth',
+      mergeFailure: 'server error 500',
+    })
+    await writePresentation(failed.root, 5, {
+      headSha: HEAD,
+      presentedAt: PRESENTED_AT,
+      commentId: 1,
+    })
+    await writeApproval(failed.root, 5, {
+      reviewId: 5,
+      commitSha: HEAD,
+      approvedAt: APPROVED_AT,
+    })
+    await writeMonitorRecord(failed.root, 5, { processedReviews: [5] })
+    await expect(failed.tool.execute({ action: 'merge', pullRequest: 5 }, EXEC)).rejects.toThrow(
+      /could not be merged: server error 500/u,
+    )
+    expect(
+      failed.gh.calls.some((call) => call.args[0] === 'issue' && call.args[1] === 'edit'),
+    ).toBe(false)
+    expect((await readMonitorRecord(failed.root, 5))?.mergedAt).toBeUndefined()
+
+    const pending = await harness({ headRefName: 'automation/change/auth' })
+    await writePresentation(pending.root, 5, {
+      headSha: HEAD,
+      presentedAt: PRESENTED_AT,
+      commentId: 1,
+    })
+    await writeApproval(pending.root, 5, {
+      reviewId: 5,
+      commitSha: HEAD,
+      approvedAt: APPROVED_AT,
+    })
+    await writeMonitorRecord(pending.root, 5, { processedReviews: [5] })
+    const tool = buildMonitorTool({
+      resolveRoot: () => pending.root,
+      gh: pending.gh,
+      git: new Stub((command, args) =>
+        command === 'git' && args[0] === 'cat-file'
+          ? { exitCode: 1, stdout: '', stderr: 'missing' }
+          : ok(),
+      ),
+      token: () => Promise.resolve('app-token'),
+      api: pending.api,
+      receipts: () => pending.receipts,
+      reviews: () => pending.reviews,
+      readConfig: () => ({
+        ...parseBacklogConfig(undefined, pending.root),
+        repository: 'owner/repo',
+      }),
+      now: () => NOW,
+    })
+    const result = (await tool.execute({ action: 'merge', pullRequest: 5 }, EXEC)) as {
+      ok: boolean
+      reason?: string
+    }
+    expect(result.ok).toBe(false)
+    expect(result.reason).toMatch(/readiness labels stay pending/u)
+    expect(
+      pending.gh.calls.some((call) => call.args[0] === 'issue' && call.args[1] === 'edit'),
+    ).toBe(false)
+  })
 })
 
 describe('monitor decisions', () => {

@@ -152,11 +152,11 @@ and runs last. Keep shared registration, generated output, and repository-wide c
 
 ## 9. Documentation, setup, and worktree reuse — `docs/`, `packages/setup/`
 
-- [ ] 9.4 Update `docs/plugins.md` with the configured retrospective cadence, disabled default, bundled
+- [x] 9.4 Update `docs/plugins.md` with the configured retrospective cadence, disabled default, bundled
       publisher, checkout-derived repository, main-checkout progress, required row and tools, and retirement
       of the weekly task before enabling the new cadence; verify the guidance against
       `packages/plugin-session-retro/` and run `pnpm exec biome check --write docs/plugins.md`.
-- [ ] 9.1 Update `docs/backlog-automation.md` and the backlog entry in `docs/plugins.md` for the GitHub App
+- [x] 9.1 Update `docs/backlog-automation.md` and the backlog entry in `docs/plugins.md` for the GitHub App
       permissions and secret, single scheduling machine, registry and explicit bootstrap, nine labels,
       owner-only requests, configurable polling, persistent issue sessions and public marker, grouped changes,
       nightly coexistence, direct application, review replies, single-approval archive, board, release stops,
@@ -204,7 +204,7 @@ and runs last. Keep shared registration, generated output, and repository-wide c
       completing the label transition; verify `schedule.test.ts` and `publisher.test.ts` cover an uncertain
       write, recovery without a duplicate report, no change or implementation, no discovery-budget charge,
       and no implicit proposal.
-- [ ] 11.5 Implement shared-change coordination in `proposal.ts` and `schedule.ts`. Persist the complete
+- [x] 11.5 Implement shared-change coordination in `proposal.ts` and `schedule.ts`. Persist the complete
       compatible issue set, stable change name, coordinating original issue session, separate bindings and
       stage histories, and delivery of shared decisions and results to affected sessions; verify
       `proposal.test.ts` and `schedule.test.ts` cover restart with the same coordinator, one branch and pull
@@ -244,7 +244,7 @@ and runs last. Keep shared registration, generated output, and repository-wide c
       completion, and reconcile edited remarks as new revisions; verify `monitor.test.ts` covers equal
       timestamps, multiple pages, edits, interrupted replies, grouped issues, ignored app and foreign
       messages, and outstanding feedback taking precedence over approval.
-- [ ] 12.4 Implement live approval and proposal merge decisions in `approval.ts` and `monitor.ts`. Record
+- [x] 12.4 Implement live approval and proposal merge decisions in `approval.ts` and `monitor.ts`. Record
       the app's presentation comment, time, and head separately from the owner's review identity, account,
       commit, and submission time. Require the exact live post-presentation `APPROVED` review, complete
       discussion, strict validation, current whole-spec evidence, green checks, and an issued and verified
@@ -273,13 +273,13 @@ and runs last. Keep shared registration, generated output, and repository-wide c
 
 ## 13. Implementation selection, execution, and publication — `packages/plugin-backlog/src/host/implementation.ts`, `packages/plugin-backlog/src/host/claim.ts`
 
-- [ ] 13.1 Remove implementation selection and batch change-count limits in `implementation.ts`. Retain
+- [x] 13.1 Remove implementation selection and batch change-count limits in `implementation.ts`. Retain
       every eligible candidate in a resumable queue ordered by `.openspec.yaml` creation date and change
       name, exclude shared packages and capabilities from the same batch, and dispatch successive groups
       of at most four concurrent lanes. Preserve discovery publication caps; verify `implementation.test.ts`
       covers legacy caps, inventories beyond existing read limits, equal dates, overlapping changes, a
       change with more than four lanes, and queued work advancing as capacity becomes available.
-- [ ] 13.2 Implement shared merged-plan eligibility and renewable claims in `implementation.ts` and
+- [x] 13.2 Implement shared merged-plan eligibility and renewable claims in `implementation.ts` and
       `claim.ts`. Select the exact fetched target tree, require complete artifacts, unchecked tasks, strict
       validation, current read-only receipt verification, and authorization for every participating
       label-driven issue. Reconcile open pull requests, pending publications, claims, and skipped reasons,
@@ -301,7 +301,7 @@ and runs last. Keep shared registration, generated output, and repository-wide c
       before retrying creation or starting a worker; verify `implementation.test.ts` covers interruption
       immediately after worktree creation, partial multi-lane dispatch, existing matching worktrees,
       mismatched ownership or revision, preserved local work, and exactly one tagged worker per assignment.
-- [ ] 13.5 Bind lane review waits in `implementation.ts` to the recorded dispatch and `workflows` run.
+- [x] 13.5 Bind lane review waits in `implementation.ts` to the recorded dispatch and `workflows` run.
       Start all due independent units together after their assigned work and focused checks, retain
       individual units outside sections, and require authoritative coverage of the complete current checked
       section including every assigned task. Integrate reviewed branches and repeat affected reviews after
@@ -406,14 +406,14 @@ and runs last. Keep shared registration, generated output, and repository-wide c
       revision, and lock ownership before dependent operations; verify `state.test.ts`, `checkout.test.ts`,
       and `tools.test.ts` cover competing runs, restart, lock loss, resumed sessions, independent parallel
       work, and release of the checkout lock while waiting for the owner.
-- [ ] 16.2 Wire the registry jobs, issue-task scheduling, existing-session delivery, stage methods, GitHub
+- [x] 16.2 Wire the registry jobs, issue-task scheduling, existing-session delivery, stage methods, GitHub
       operations, and `workflows` services through `index.ts` and `tools.ts`. Keep installation and row
       activation idle, retain one configurable monitor and separately owned issue tasks, and stop affected
       operations with one remedy when prerequisites or the configured tracker adapter are unavailable;
       verify `plugin.test.ts`, `tools.test.ts`, `schedule.test.ts`, and `preflight.test.ts` cover first
       bootstrap, sync and disable, unchanged unrelated schedules, the supported tracker boundary, and
       delivery to the original issue session from both monitor and nightly jobs.
-- [ ] 16.3 Implement the per-issue read-only board in `board.ts` using the reconciled journal and verified
+- [x] 16.3 Implement the per-issue read-only board in `board.ts` using the reconciled journal and verified
       GitHub resources. Show every participating issue's stage, linked change, applicable pull requests,
       review and check status, H1 approval, archive progress, blocked reason, and next owner action; verify
       `board.test.ts` covers exploration-only issues, explicit apply waits, direct entry, every issue in a
@@ -435,7 +435,7 @@ and runs last. Keep shared registration, generated output, and repository-wide c
       single-approval archiving, release updates, and recovery; verify `skills.test.ts` and
       `discovery.test.ts` reject obsolete change quotas and H2 approval instructions while retaining
       discovery limits, read-only discovery, and the existing retrospective boundaries.
-- [ ] 16.6 Complete the operator documentation in 9.1 and 9.4 and verify the activation and rollback
+- [x] 16.6 Complete the operator documentation in 9.1 and 9.4 and verify the activation and rollback
       instructions against `packages/setup/defaults.yml`, `packages/plugin-backlog/`,
       `packages/plugin-session-retro/`, and `packages/plugin-worktrees/`. Confirm the backlog row remains
       disabled, installation creates no schedules, the nine workflow labels are checked before use, the
