@@ -85,6 +85,12 @@ export interface ReviewLiveEntry {
     readonly fallbackReason?: SnapshotFallbackCategory;
     /** Measured or unknown review-cycle intervals; absent without diagnostics. */
     readonly durations?: ReviewDurationsView;
+    /** Report-only age of the projected attempt at the host read, in milliseconds. */
+    readonly ageMs?: number;
+    /** Report-only expiry: this projection has no active executor or admission. */
+    readonly expired?: boolean;
+    /** Bounded reason for an expired projection. */
+    readonly expiryReason?: string;
 }
 /** One repeated finding class and its count on a settled record. */
 export interface ReviewFindingClassCount {
@@ -230,6 +236,10 @@ export interface ReviewLiveSource {
     digestFor?(runId: string): string | undefined;
     /** The scoped worktree digest the current attempt bound, for whole-scope identity. */
     scopeDigestFor?(runId: string): string | undefined;
+    /** Read time for the report-only expiry age; absent omits expiry fields. */
+    readonly now?: number;
+    /** Include overdue orphaned projections as expired report-only rows. */
+    readonly includeExpired?: boolean;
 }
 /** The host service a feature plugin reads as `workflowsReviewStatus`. */
 export interface WorkflowsReviewStatusService {
@@ -250,6 +260,8 @@ export interface WorkflowsReviewStatusService {
     /** Assignment-aware read-only status bound to the dispatch worktree and inputs. */
     assignmentStatus?(workspace: string, request: AssignmentReviewRequest): Promise<AssignmentReviewStatus>;
 }
+/** Report-only age after which an executor-less projection is reported expired. */
+export declare const REVIEW_LIVE_EXPIRY_MS: number;
 /** The documented bound on retained settlements in the review feed. */
 export declare const MAX_RETAINED_REVIEWS = 200;
 /**

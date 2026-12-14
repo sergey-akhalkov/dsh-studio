@@ -2822,6 +2822,148 @@ describe('retro fresh checkpoint', () => {
     expect(staleSteers.filter((text) => text.includes('UNCHECKED')).length).toBe(1)
     expect(staleSteers.length).toBeLessThanOrEqual(4)
   })
+
+  it('settles a valid continue checkpoint across turns without a second retro obligation', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await tempWorkspace()
+    const host = fakeHost(workspace)
+    apply(host.ctx as never)
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    const preStep = async (turn: number): Promise<void> => {
+      await host.emit(
+        'agent/pre-step',
+        {
+          agent: host.agent,
+          turn,
+          step: 1,
+          messages: [],
+          signal: new AbortController().signal,
+          modelSelection: { provider: 'p', model: 'm' },
+        },
+        async () => ({ kind: 'continue' }),
+      )
+    }
+    const progress = async (turn: number): Promise<void> => {
+      for (const [index, name] of ['read', 'read', 'read', 'read', 'write'].entries()) {
+        await host.emit(
+          'tools/result',
+          {
+            agent: host.agent,
+            callId: `call-${String(turn)}-${String(index)}`,
+            name,
+            arguments: name === 'write' ? { file_path: 'src/app.ts' } : {},
+          },
+          { isError: false, content: [{ type: 'text', text: 'ok' }] },
+        )
+      }
+      await host.emit(
+        'tools/result',
+        {
+          agent: host.agent,
+          callId: `checkpoint-call-${String(turn)}`,
+          name: 'work_checkpoint',
+          arguments: {},
+        },
+        { isError: false, content: [{ type: 'text', text: 'checkpoint recorded' }] },
+      )
+    }
+    const runs = await import('../src/host/runs.ts')
+    const { HostAuth } = await import('../src/host/host-auth.ts')
+    const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+    const retroFor = async (
+      turn: number,
+    ): Promise<{ id: string; context: Record<string, unknown> } | undefined> => {
+      let found: { id: string; context: Record<string, unknown> } | undefined
+      await waitFor(async () => {
+        found = (await runs.listAuthenticatedRuns(workspace, auth)).find(
+          (entry) =>
+            entry.definition.id === 'retro' &&
+            String(entry.context.checkpoint ?? '').endsWith(`/${String(turn)}.json`),
+        ) as typeof found
+        return found !== undefined
+      })
+      return found
+    }
+    const validRecord = (turn: number, target: string): string =>
+      JSON.stringify({
+        checkpoint: `checkpoint-${String(turn)}-aaaaaaaa`,
+        outcome: 'continue',
+        turn,
+        lanes: [],
+        next: 'continue the work',
+        bottleneckAge: 0,
+        bottleneck: {
+          id: `guard-${String(turn)}`,
+          owner: 'lead',
+          action: 'lead_action',
+          blockingLanes: ['edit'],
+          targets: [target],
+        },
+      })
+    const remedy = async (turn: number, target: string): Promise<void> => {
+      await host.emit(
+        'tools/result',
+        {
+          agent: host.agent,
+          callId: `remedy-call-${String(turn)}`,
+          name: 'edit',
+          arguments: { file_path: target },
+        },
+        { isError: false, content: [{ type: 'text', text: 'ok' }] },
+      )
+    }
+    const sessionKey = createHash('sha256').update('session-1').digest('hex').slice(0, 16)
+    const writeRecord = async (turn: number, target: string): Promise<void> => {
+      const path = join(workspace, '.dsh', 'work-checkpoints', sessionKey, `${String(turn)}.json`)
+      await mkdir(dirname(path), { recursive: true })
+      await writeFile(path, validRecord(turn, target), 'utf8')
+    }
+    // Turn 1: a valid continue record and its executed remedy exist before the close.
+    await preStep(1)
+    await progress(1)
+    await remedy(1, 'src/app.ts')
+    await writeRecord(1, 'src/app.ts')
+    await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
+    const first = await retroFor(1)
+    await waitFor(async () => {
+      const stored = await runs.readAuthenticatedRun(workspace, first?.id ?? '', auth)
+      return stored?.status === 'completed'
+    })
+    const settled = await runs.readAuthenticatedRun(workspace, first?.id ?? '', auth)
+    expect(settled?.steps.map((step) => step.state)).toEqual(['done', 'done'])
+    const steersAfterFirst = host.steers.length
+    expect(
+      host.steers
+        .map((message) =>
+          ((message as { content?: Array<{ text?: string }> }).content ?? [])
+            .map((block) => block.text ?? '')
+            .join(''),
+        )
+        .filter((text) =>
+          /older than the configured step interval|survived|does not match/u.test(text),
+        ),
+    ).toEqual([])
+
+    // Turn 2: a fresh checkpoint settles its own run, leaving no second open retro.
+    await preStep(2)
+    await progress(2)
+    await remedy(2, 'src/next.ts')
+    await writeRecord(2, 'src/next.ts')
+    await host.emit('agent/turn-stopping', { agent: host.agent, turn: 2 })
+    const second = await retroFor(2)
+    await waitFor(async () => {
+      const stored = await runs.readAuthenticatedRun(workspace, second?.id ?? '', auth)
+      return stored?.status === 'completed'
+    })
+    // A further close of the same turn adds no second retro obligation.
+    await host.emit('agent/turn-stopping', { agent: host.agent, turn: 2 })
+    const all = await runs.listAuthenticatedRuns(workspace, auth)
+    const retro = all.filter((entry) => entry.definition.id === 'retro')
+    expect(
+      retro.filter((entry) => entry.status === 'running' || entry.status === 'blocked'),
+    ).toEqual([])
+    expect(host.steers.slice(steersAfterFirst), JSON.stringify(host.steers)).toEqual([])
+  })
 })
 
 describe('verify auto-start', () => {
@@ -13613,6 +13755,100 @@ const CONDITION_WIRING_DEFINITIONS: readonly unknown[] = [
     ],
   },
 ]
+
+describe('archive gate path data', () => {
+  const name = ['archive', 'guard', 'vcs', 'paths'].join('-')
+  const gateHost = async (): Promise<ReturnType<typeof fakeHost>> => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const workspace = await tempWorkspace()
+    const host = fakeHost(workspace)
+    apply(host.ctx as never)
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    return host
+  }
+  const gate = async (
+    host: ReturnType<typeof fakeHost>,
+    command: string,
+    agentTool = 'pwsh',
+  ): Promise<{ kind?: string; reason?: string; nextCalled: boolean }> => {
+    let nextCalled = false
+    const decision = (await host.emit(
+      'tools/pre-execute',
+      { agent: host.agent, callId: 'path-data', name: agentTool, arguments: { command } },
+      async () => {
+        nextCalled = true
+        return { kind: 'continue' }
+      },
+    )) as { kind?: string; reason?: string } | undefined
+    return { kind: decision?.kind, reason: decision?.reason, nextCalled }
+  }
+
+  it('allows ordinary VCS commands that name an archived path', async () => {
+    const host = await gateHost()
+    for (const agentTool of ['pwsh', 'bash']) {
+      for (const command of [
+        `git add -- openspec/changes/archive/${name}`,
+        `git restore --staged -- openspec/changes/${name}`,
+        `git status -- openspec/changes/archive/${name}`,
+        `git log --oneline -- openspec/changes/archive/${name}`,
+        `git rm --cached openspec/changes/archive/${name}/proposal.md`,
+        'git add -- openspec/changes/archive/mv-note.md',
+      ]) {
+        const result = await gate(host, command, agentTool)
+        expect(result.kind, `${agentTool}: ${command}`).toBe('continue')
+        expect(result.nextCalled, `${agentTool}: ${command}`).toBe(true)
+      }
+    }
+  })
+
+  it('allows a rename wholly inside the archive without archive evidence', async () => {
+    const host = await gateHost()
+    for (const command of [
+      `Rename-Item -Path openspec/changes/archive/${name} -NewName 2026-12-01-${name}`,
+      `git mv openspec/changes/archive/${name} openspec/changes/archive/2026-12-01-${name}`,
+      `mv openspec/changes/archive/${name} openspec/changes/archive/2026-12-01-${name}`,
+      `Move-Item -Path openspec/changes/archive/${name} -Destination openspec/changes/archive/2026-12-01-${name}`,
+    ]) {
+      const result = await gate(host, command)
+      expect(result.kind, command).toBe('continue')
+      expect(result.nextCalled, command).toBe(true)
+    }
+  })
+
+  it('keeps archive invocations and moves gated with the existing reasons', async () => {
+    const host = await gateHost()
+    for (const [command, reason] of [
+      [`git status; openspec archive ${name}`, /the archive command could not be parsed safely/u],
+      [`bash -c "openspec archive ${name}"`, /the archive command could not be parsed safely/u],
+      [
+        `Write-Output "openspec archive ${name}"`,
+        /the archive command could not be parsed safely/u,
+      ],
+      [`openspec "archive" ${name}`, /the archive command could not be parsed safely/u],
+      [
+        `git status; git mv openspec/changes/${name} "openspec/changes/archive"`,
+        /the archive move could not be parsed safely/u,
+      ],
+      [
+        `git mv openspec/changes/archive/${name} openspec/changes/${name}`,
+        /the archive move could not be parsed safely/u,
+      ],
+      [
+        `mv -t openspec/changes openspec/changes/archive/${name}`,
+        /the archive move could not be parsed safely/u,
+      ],
+      [
+        'git status -- openspec/changes/archive; git mv docs/a.md docs/b.md',
+        /the archive move could not be parsed safely/u,
+      ],
+    ] as const) {
+      const result = await gate(host, command)
+      expect(result.kind, command).toBe('deny')
+      expect(result.reason, command).toMatch(reason)
+      expect(result.nextCalled, command).toBe(false)
+    }
+  })
+})
 
 describe('turn-close condition wiring', () => {
   async function conditionRows(

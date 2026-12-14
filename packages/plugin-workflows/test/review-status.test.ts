@@ -23,6 +23,7 @@ import {
   live,
   MAX_RETAINED_REVIEWS,
   mergeSettledReviews,
+  REVIEW_LIVE_EXPIRY_MS,
   type ReviewDueEntry,
   type ReviewFeed,
   type ReviewLiveCandidate,
@@ -1210,6 +1211,82 @@ describe('live reviews', () => {
     const waitingEntry = entries.find((entry) => entry.runId === waiting.id)
     expect(waitingEntry?.state).toBe('waiting')
     expect(waitingEntry).not.toHaveProperty('prompt')
+  })
+
+  it('reports an overdue orphan as expired without touching its run or gate coverage', () => {
+    const createdAt = 1_762_500_000_000
+    const now = createdAt + REVIEW_LIVE_EXPIRY_MS + 1
+    const orphan = reviewRun({ definition: 'spec-review', session: 'session-4', now: createdAt })
+    const entries = live('/workspace', {
+      ...source([candidate(orphan, { state: 'orphaned', reason: 'the host restarted' })]),
+      now,
+      includeExpired: true,
+    })
+    expect(entries).toHaveLength(1)
+    expect(entries[0]).toMatchObject({
+      session: 'session-4',
+      runId: orphan.id,
+      state: 'live',
+      expired: true,
+      ageMs: now - createdAt,
+    })
+    expect(entries[0]?.expiryReason).toBeTruthy()
+    expect((entries[0]?.expiryReason ?? '').length).toBeLessThanOrEqual(200)
+    // The projection is report-only: the authenticated run stays untouched.
+    expect(orphan.status).toBe('running')
+    expect(orphan.steps[0]?.state).toBe('open')
+    // An expired entry never covers a due obligation.
+    const due: ReviewDueEntry = {
+      session: 'session-4',
+      change: CHANGE,
+      definition: 'spec-review',
+      unit: 'spec',
+      digest: 'd'.repeat(64),
+      command: reviewStartCommand(CHANGE, 'spec-review'),
+    }
+    const expired = { ...entries[0], digest: 'd'.repeat(64) }
+    expect(uncoveredDueReviews([due], [expired], [])).toEqual([due])
+    // The default projection still omits an orphan entirely.
+    expect(
+      live(
+        '/workspace',
+        source([candidate(orphan, { state: 'orphaned', reason: 'the host restarted' })]),
+      ),
+    ).toEqual([])
+  })
+
+  it('never expires an active admitted attempt or a pending thread-held waiter', () => {
+    const createdAt = 1_762_500_000_000
+    const now = createdAt + REVIEW_LIVE_EXPIRY_MS * 100
+    const admitted = reviewRun({
+      definition: 'spec-review',
+      session: 'session-2',
+      now: createdAt,
+    })
+    const waiting = withStep(reviewRun({ definition: 'task-review', now: createdAt }), {
+      requestedAt: createdAt,
+    })
+    const entries = live('/workspace', {
+      ...source([
+        candidate(admitted, { state: 'live', attempt: 2 }),
+        candidate(waiting, { state: 'waiting', waitingOn: admitted.id }),
+      ]),
+      now,
+      includeExpired: true,
+    })
+    expect(entries).toHaveLength(2)
+    expect(entries[0]).toMatchObject({
+      runId: admitted.id,
+      state: 'live',
+      ageMs: now - createdAt,
+    })
+    expect(entries[0]?.expired).toBeUndefined()
+    expect(entries[1]).toMatchObject({
+      runId: waiting.id,
+      state: 'waiting',
+      ageMs: now - createdAt,
+    })
+    expect(entries[1]?.expired).toBeUndefined()
   })
 })
 
