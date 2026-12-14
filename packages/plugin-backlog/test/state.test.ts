@@ -6,23 +6,33 @@ import type { CommandRunner } from '../src/host/command.ts'
 import { defaultCommandRunner } from '../src/host/command.ts'
 import {
   acquireCheckoutLock,
+  acquireIssueDispatch,
   acquireLease,
+  appendJournalEntry,
   checkoutLockFile,
   clearClaimRecord,
+  consumeReviewEvidence,
   emptyPublication,
   ensureStateDirectory,
+  type JournalInput,
+  journalFile,
   leaseFile,
   readApproval,
   readBatch,
   readClaimRecord,
   readIdentity,
+  readIssueDispatch,
+  readJournal,
   readLease,
   readPresentation,
   readPublication,
   readRunReport,
+  reconcileExpiration,
   releaseCheckoutLock,
+  releaseIssueDispatch,
   releaseLease,
   stateDirectory,
+  verifyCheckoutLock,
   withCheckoutLock,
   writeApproval,
   writeBatch,
@@ -51,12 +61,13 @@ async function tempRoot(): Promise<string> {
   return root
 }
 
-function fakeGit(branch = 'automation/change/A') {
+function fakeGit(branch = 'automation/change/A', revision = 'revision-1') {
   const calls: string[][] = []
   const runner: CommandRunner = {
     run(command, args) {
       calls.push([command, ...args])
-      return Promise.resolve({ exitCode: 0, stdout: `${branch}\n`, stderr: '' })
+      const head = args[0] === 'rev-parse' && args[1] === 'HEAD' ? revision : branch
+      return Promise.resolve({ exitCode: 0, stdout: `${head}\n`, stderr: '' })
     },
   }
   return { calls, runner }
@@ -487,5 +498,566 @@ describe('checkout lock', () => {
       waitMs: 0,
     })
     expect(after.acquired).toBe(true)
+  })
+
+  it('verifies the expected revision and releases the lock on a mismatch', async () => {
+    const root = await tempRoot()
+    const git = fakeGit('automation/change/A', 'revision-2')
+    const refused = await acquireCheckoutLock({
+      root,
+      job: 'monitor',
+      runId: 'run-1',
+      git: git.runner,
+      ttlMs: 60_000,
+      waitMs: 0,
+      expectedBranch: 'automation/change/A',
+      expectedRevision: 'revision-1',
+    })
+    expect(refused).toMatchObject({
+      acquired: false,
+      reason: 'revision',
+      expected: 'revision-1',
+      revision: 'revision-2',
+    })
+    // The mismatch released the lock instead of protecting a moved checkout.
+    expect(await readFile(checkoutLockFile(root), 'utf8').catch(() => 'absent')).toBe('absent')
+    const accepted = await acquireCheckoutLock({
+      root,
+      job: 'monitor',
+      runId: 'run-2',
+      git: git.runner,
+      ttlMs: 60_000,
+      waitMs: 0,
+      expectedRevision: 'revision-2',
+    })
+    expect(accepted).toMatchObject({
+      acquired: true,
+      branch: 'automation/change/A',
+      revision: 'revision-2',
+    })
+  })
+
+  it('refuses a dependent operation after the lock was lost', async () => {
+    const root = await tempRoot()
+    const git = fakeGit('automation/change/A', 'revision-2')
+    await acquireCheckoutLock({
+      root,
+      job: 'proposal',
+      runId: 'run-1',
+      git: git.runner,
+      ttlMs: 1_000,
+      waitMs: 0,
+      now: () => 1_000,
+    })
+    const held = await verifyCheckoutLock({
+      root,
+      runId: 'run-1',
+      git: git.runner,
+      now: 1_500,
+      expectedBranch: 'automation/change/A',
+    })
+    expect(held).toMatchObject({ owned: true, branch: 'automation/change/A' })
+    const moved = await verifyCheckoutLock({
+      root,
+      runId: 'run-1',
+      git: git.runner,
+      now: 1_500,
+      expectedRevision: 'revision-1',
+    })
+    expect(moved).toMatchObject({
+      owned: false,
+      reason: 'revision',
+      expected: 'revision-1',
+      actual: 'revision-2',
+    })
+    // The next run recovers our expired lock while the owner was away.
+    const recovered = await acquireCheckoutLock({
+      root,
+      job: 'proposal',
+      runId: 'run-2',
+      git: git.runner,
+      ttlMs: 60_000,
+      waitMs: 0,
+      now: () => 3_000,
+    })
+    expect(recovered.acquired).toBe(true)
+    await expect(
+      verifyCheckoutLock({ root, runId: 'run-1', git: git.runner, now: 3_000 }),
+    ).resolves.toMatchObject({ owned: false, reason: 'foreign', holder: { runId: 'run-2' } })
+    await expect(
+      verifyCheckoutLock({ root, runId: 'run-2', git: git.runner, now: 3_000 }),
+    ).resolves.toMatchObject({ owned: true })
+    await releaseCheckoutLock(root, 'run-2')
+    await expect(
+      verifyCheckoutLock({ root, runId: 'run-1', git: git.runner, now: 3_000 }),
+    ).resolves.toMatchObject({ owned: false, reason: 'missing' })
+    // A lock of ours that expired but nobody recovered is reported as expired.
+    await acquireCheckoutLock({
+      root,
+      job: 'proposal',
+      runId: 'run-3',
+      git: git.runner,
+      ttlMs: 1_000,
+      waitMs: 0,
+      now: () => 3_000,
+    })
+    await expect(
+      verifyCheckoutLock({ root, runId: 'run-3', git: git.runner, now: 5_000 }),
+    ).resolves.toMatchObject({ owned: false, reason: 'expired', holder: { runId: 'run-3' } })
+    await releaseCheckoutLock(root, 'run-3')
+  })
+})
+
+describe('issue dispatch', () => {
+  it('takes one dispatch per issue, refuses a live second run, and recovers an expired one', async () => {
+    const root = await tempRoot()
+    const first = await acquireIssueDispatch({
+      root,
+      issue: 7,
+      runId: 'run-1',
+      stage: 'openspec-apply',
+      ttlMs: 60_000,
+      taskId: 'task-7',
+      now: 1_000,
+    })
+    expect(first.acquired).toBe(true)
+    expect(await readIssueDispatch(root, 7, 1_000)).toMatchObject({ active: true })
+    // The one persistent conversation of this issue has one live dispatch.
+    const refused = await acquireIssueDispatch({
+      root,
+      issue: 7,
+      runId: 'run-2',
+      stage: 'openspec-propose',
+      ttlMs: 60_000,
+      now: 1_000,
+    })
+    expect(refused).toMatchObject({ acquired: false, dispatch: { runId: 'run-1' } })
+    expect(await releaseIssueDispatch(root, 7, 'run-2')).toBe(false)
+    expect(await releaseIssueDispatch(root, 7, 'run-1')).toBe(true)
+
+    await acquireIssueDispatch({
+      root,
+      issue: 7,
+      runId: 'run-1',
+      stage: 'openspec-apply',
+      ttlMs: 1_000,
+      now: 2_000,
+    })
+    const recovered = await acquireIssueDispatch({
+      root,
+      issue: 7,
+      runId: 'run-2',
+      stage: 'openspec-apply',
+      ttlMs: 60_000,
+      now: 4_000,
+    })
+    expect(recovered).toMatchObject({ acquired: true, dispatch: { runId: 'run-2' } })
+  })
+
+  it('recovers one expired dispatch for exactly one of two concurrent runs', async () => {
+    const root = await tempRoot()
+    await acquireIssueDispatch({
+      root,
+      issue: 9,
+      runId: 'run-0',
+      stage: 'explore',
+      ttlMs: 600,
+      now: 0,
+    })
+    const [first, second] = await Promise.all([
+      acquireIssueDispatch({
+        root,
+        issue: 9,
+        runId: 'run-1',
+        stage: 'explore',
+        ttlMs: 60_000,
+        now: 1_000,
+      }),
+      acquireIssueDispatch({
+        root,
+        issue: 9,
+        runId: 'run-2',
+        stage: 'explore',
+        ttlMs: 60_000,
+        now: 1_000,
+      }),
+    ])
+    expect([first.acquired, second.acquired].filter(Boolean)).toHaveLength(1)
+    const winner = first.acquired ? 'run-1' : 'run-2'
+    expect((await readIssueDispatch(root, 9, 1_000))?.dispatch.runId).toBe(winner)
+  })
+})
+
+describe('durable journal', () => {
+  const facts: JournalInput[] = [
+    {
+      kind: 'reservation',
+      key: '7',
+      phase: 'confirmed',
+      issue: 7,
+      runId: 'run-1',
+      at: '2026-12-14T01:00:00Z',
+      data: { taskId: 'task-7' },
+    },
+    {
+      kind: 'delivery',
+      key: '7/openspec-apply/event-1',
+      phase: 'attempted',
+      issue: 7,
+      runId: 'run-1',
+      at: '2026-12-14T01:01:00Z',
+      data: { stage: 'openspec-apply', sessionId: 'session-7' },
+    },
+    {
+      kind: 'participation',
+      key: '7',
+      phase: 'confirmed',
+      issue: 7,
+      at: '2026-12-14T01:02:00Z',
+      data: { mode: 'explicit', stage: 'openspec-apply' },
+    },
+    {
+      kind: 'publication',
+      key: '7/fingerprint',
+      phase: 'attempted',
+      issue: 7,
+      runId: 'run-1',
+      at: '2026-12-14T01:03:00Z',
+      data: { fingerprint: 'fingerprint', labels: ['automation'] },
+    },
+    {
+      kind: 'publication',
+      key: '7/fingerprint',
+      phase: 'confirmed',
+      issue: 7,
+      runId: 'run-1',
+      at: '2026-12-14T01:04:00Z',
+      data: { issue: 7, commentId: 11 },
+    },
+    {
+      kind: 'claim',
+      key: 'add-x',
+      phase: 'confirmed',
+      change: 'add-x',
+      runId: 'run-1',
+      at: '2026-12-14T01:05:00Z',
+      data: { ref: 'refs/heads/automation/claim/add-x', sha: 'a'.repeat(40) },
+    },
+    {
+      kind: 'batch',
+      key: 'batch-1',
+      phase: 'confirmed',
+      runId: 'run-1',
+      at: '2026-12-14T01:06:00Z',
+      data: { changes: ['add-x'], lanes: ['add-x#1'] },
+    },
+    {
+      kind: 'assignment',
+      key: 'add-x/2/2',
+      phase: 'confirmed',
+      change: 'add-x',
+      runId: 'run-1',
+      at: '2026-12-14T01:07:00Z',
+      data: {
+        section: 2,
+        heading: 'Lane implementation',
+        worktree: 'wt-lane-1',
+        tasks: ['2.1', '2.2'],
+        revision: 'a'.repeat(40),
+      },
+    },
+    {
+      kind: 'review',
+      key: 'review-1',
+      phase: 'consumed',
+      change: 'add-x',
+      runId: 'run-1',
+      at: '2026-12-14T01:08:00Z',
+      data: { assignment: 'add-x/2/2', coverage: ['2.1', '2.2'], result: 'PASS' },
+    },
+    {
+      kind: 'archive',
+      key: 'add-x/12',
+      phase: 'confirmed',
+      change: 'add-x',
+      runId: 'run-1',
+      at: '2026-12-14T01:09:00Z',
+      data: { pullRequest: 12, h1: 'b'.repeat(40), h2: 'c'.repeat(40) },
+    },
+    {
+      kind: 'merge',
+      key: '12',
+      phase: 'confirmed',
+      change: 'add-x',
+      at: '2026-12-14T01:10:00Z',
+      data: { pullRequest: 12, head: 'c'.repeat(40), base: 'main' },
+    },
+    {
+      kind: 'release',
+      key: '6.2.0',
+      phase: 'confirmed',
+      at: '2026-12-14T01:11:00Z',
+      data: { version: '6.2.0', changes: ['add-x'] },
+    },
+    {
+      kind: 'incident',
+      key: '12/checks',
+      phase: 'confirmed',
+      at: '2026-12-14T01:12:00Z',
+      data: { pullRequest: 12, reason: 'checks still red', escalatedAt: '2026-12-14T02:00:00Z' },
+    },
+  ]
+
+  it('persists every retained fact once and reads it back in append order', async () => {
+    const root = await tempRoot()
+    for (const fact of facts) {
+      await expect(appendJournalEntry(root, fact)).resolves.toMatchObject({ appended: true })
+    }
+    const journal = await readJournal(root)
+    expect(journal?.version).toBe(1)
+    expect(journal?.entries.map((entry) => entry.seq)).toEqual(
+      facts.map((_fact, index) => index + 1),
+    )
+    expect(journal?.entries.map((entry) => entry.kind)).toEqual(facts.map((fact) => fact.kind))
+    expect(journal?.entries.find((entry) => entry.kind === 'delivery')).toMatchObject({
+      runId: 'run-1',
+      issue: 7,
+      data: { stage: 'openspec-apply', sessionId: 'session-7' },
+    })
+    // A publication is one intent and its confirmation, never a rewrite.
+    expect(
+      journal?.entries.filter((entry) => entry.kind === 'publication').map((entry) => entry.phase),
+    ).toEqual(['attempted', 'confirmed'])
+    // A retried fact is recovered, not appended twice.
+    const first = facts[0] as JournalInput
+    await expect(appendJournalEntry(root, first)).resolves.toMatchObject({
+      appended: false,
+      entry: { seq: 1 },
+    })
+    expect((await readJournal(root))?.entries).toHaveLength(facts.length)
+    expect(JSON.parse(await readFile(journalFile(root), 'utf8'))).toMatchObject({ version: 1 })
+  })
+
+  it.each([
+    ['an unknown version', { version: 2, entries: [] }, /journal version is 2, not 1/u],
+    ['a malformed version', { version: '1', entries: [] }, /journal version is "1", not 1/u],
+    [
+      'a malformed entry',
+      { version: 1, entries: [{ seq: 1, at: '2026-12-14T00:00:00Z', kind: 'claim', key: 'x' }] },
+      /phase "undefined" is unknown/u,
+    ],
+    [
+      'a foreign kind',
+      {
+        version: 1,
+        entries: [
+          { seq: 1, at: '2026-12-14T00:00:00Z', kind: 'foreign', key: 'x', phase: 'confirmed' },
+        ],
+      },
+      /kind "foreign" is unknown/u,
+    ],
+  ])('fails closed on %s and never resets the journal', async (_label, value, message) => {
+    const root = await tempRoot()
+    const file = journalFile(root)
+    await writeJsonFile(file, value)
+    const stored = await readFile(file, 'utf8')
+    await expect(readJournal(root)).rejects.toThrow(message)
+    await expect(
+      appendJournalEntry(root, { kind: 'claim', key: 'x', phase: 'confirmed' }),
+    ).rejects.toThrow(message)
+    expect(await readFile(file, 'utf8')).toBe(stored)
+  })
+
+  it('fails closed on unreadable journal JSON', async () => {
+    const root = await tempRoot()
+    await ensureStateDirectory(root)
+    const file = journalFile(root)
+    await writeFile(file, '{broken', 'utf8')
+    await expect(readJournal(root)).rejects.toThrow(/not valid JSON/u)
+    await expect(
+      appendJournalEntry(root, { kind: 'claim', key: 'x', phase: 'confirmed' }),
+    ).rejects.toThrow(/not valid JSON/u)
+    expect(await readFile(file, 'utf8')).toBe('{broken')
+  })
+
+  it('refuses an old PASS that does not cover the dispatched assignment', async () => {
+    const root = await tempRoot()
+    await appendJournalEntry(root, {
+      kind: 'assignment',
+      key: 'add-x/2/2',
+      phase: 'confirmed',
+      change: 'add-x',
+      runId: 'run-1',
+      at: '2026-12-14T03:00:00Z',
+      data: { section: 2, tasks: ['2.1', '2.2', '2.3'] },
+    })
+    const old = await consumeReviewEvidence(root, {
+      runId: 'run-1',
+      reviewId: 'review-old',
+      assignment: 'add-x/2/2',
+      coverage: ['2.1', '2.2', '2.3'],
+      result: 'PASS',
+      at: '2026-12-14T03:10:00Z',
+    })
+    expect(old.consumed).toBe(true)
+    // The section is dispatched again with one more task assigned.
+    await appendJournalEntry(root, {
+      kind: 'assignment',
+      key: 'add-x/2/3',
+      phase: 'confirmed',
+      change: 'add-x',
+      runId: 'run-1',
+      at: '2026-12-14T04:00:00Z',
+      data: { section: 2, tasks: ['2.1', '2.2', '2.3', '2.4'] },
+    })
+    // The old PASS is consumed once; it cannot complete the new assignment.
+    await expect(
+      consumeReviewEvidence(root, {
+        runId: 'run-1',
+        reviewId: 'review-old',
+        assignment: 'add-x/2/3',
+        coverage: ['2.1', '2.2', '2.3', '2.4'],
+        result: 'PASS',
+      }),
+    ).resolves.toMatchObject({ consumed: false, reason: 'review' })
+    // A fresh review that omits the newly dispatched task is refused too.
+    const partial = await consumeReviewEvidence(root, {
+      runId: 'run-1',
+      reviewId: 'review-partial',
+      assignment: 'add-x/2/3',
+      coverage: ['2.1', '2.2', '2.3'],
+      result: 'PASS',
+    })
+    expect(partial).toMatchObject({ consumed: false, reason: 'coverage' })
+    expect((partial as { readonly detail: string }).detail).toContain('2.4')
+    // FINDINGS never consumes a lane, and another run owns no assignment here.
+    await expect(
+      consumeReviewEvidence(root, {
+        runId: 'run-1',
+        reviewId: 'review-findings',
+        assignment: 'add-x/2/3',
+        coverage: ['2.1', '2.2', '2.3', '2.4'],
+        result: 'FINDINGS',
+      }),
+    ).resolves.toMatchObject({ consumed: false, reason: 'result' })
+    await expect(
+      consumeReviewEvidence(root, {
+        runId: 'run-2',
+        reviewId: 'review-other',
+        assignment: 'add-x/2/3',
+        coverage: ['2.1', '2.2', '2.3', '2.4'],
+        result: 'PASS',
+      }),
+    ).resolves.toMatchObject({ consumed: false, reason: 'owner' })
+    // A complete current PASS is consumed exactly once.
+    const fresh = await consumeReviewEvidence(root, {
+      runId: 'run-1',
+      reviewId: 'review-fresh',
+      assignment: 'add-x/2/3',
+      coverage: ['2.1', '2.2', '2.3', '2.4'],
+      result: 'PASS',
+      at: '2026-12-14T05:00:00Z',
+    })
+    expect(fresh.consumed).toBe(true)
+    await expect(
+      consumeReviewEvidence(root, {
+        runId: 'run-1',
+        reviewId: 'review-fresh',
+        assignment: 'add-x/2/3',
+        coverage: ['2.1', '2.2', '2.3', '2.4'],
+        result: 'PASS',
+      }),
+    ).resolves.toMatchObject({ consumed: false, reason: 'review' })
+  })
+
+  it('reconciles an expired lease and issue dispatch on restart', async () => {
+    const root = await tempRoot()
+    await acquireLease({
+      root,
+      job: 'implementation',
+      runId: 'run-1',
+      ttlMs: 1_000,
+      now: 1_000,
+    })
+    await acquireIssueDispatch({
+      root,
+      issue: 7,
+      runId: 'run-7',
+      stage: 'openspec-apply',
+      ttlMs: 1_000,
+      now: 1_000,
+    })
+    const expired = await reconcileExpiration(root, 5_000)
+    expect(expired.leases).toMatchObject([{ job: 'implementation', runId: 'run-1' }])
+    expect(expired.dispatches).toMatchObject([
+      { issue: 7, runId: 'run-7', stage: 'openspec-apply' },
+    ])
+    expect((await readJournal(root))?.entries).toMatchObject([
+      { kind: 'lease', key: 'implementation/run-1', phase: 'expired', runId: 'run-1' },
+      { kind: 'dispatch', key: '7/run-7', phase: 'expired', runId: 'run-7', issue: 7 },
+    ])
+    // A second restart journals nothing new; the facts are already recorded.
+    await reconcileExpiration(root, 6_000)
+    expect((await readJournal(root))?.entries).toHaveLength(2)
+    // The next runs recover both authorities.
+    await expect(
+      acquireLease({ root, job: 'implementation', runId: 'run-2', ttlMs: 60_000, now: 6_000 }),
+    ).resolves.toMatchObject({ acquired: true })
+    await expect(
+      acquireIssueDispatch({
+        root,
+        issue: 7,
+        runId: 'run-8',
+        stage: 'openspec-apply',
+        ttlMs: 60_000,
+        now: 6_000,
+      }),
+    ).resolves.toMatchObject({ acquired: true, dispatch: { runId: 'run-8' } })
+  })
+
+  it('lets independent jobs, issues, and facts proceed in parallel', async () => {
+    const root = await tempRoot()
+    const [proposal, implementation] = await Promise.all([
+      acquireLease({ root, job: 'proposal', runId: 'run-p', ttlMs: 60_000, now: 1_000 }),
+      acquireLease({ root, job: 'implementation', runId: 'run-i', ttlMs: 60_000, now: 1_000 }),
+    ])
+    expect([proposal.acquired, implementation.acquired]).toEqual([true, true])
+    const [first, second] = await Promise.all([
+      acquireIssueDispatch({
+        root,
+        issue: 1,
+        runId: 'run-a',
+        stage: 'explore',
+        ttlMs: 60_000,
+        now: 1_000,
+      }),
+      acquireIssueDispatch({
+        root,
+        issue: 2,
+        runId: 'run-b',
+        stage: 'openspec-propose',
+        ttlMs: 60_000,
+        now: 1_000,
+      }),
+    ])
+    expect([first.acquired, second.acquired]).toEqual([true, true])
+    const [left, right] = await Promise.all([
+      appendJournalEntry(root, {
+        kind: 'reservation',
+        key: '1',
+        phase: 'confirmed',
+        issue: 1,
+        at: '2026-12-14T06:00:00Z',
+      }),
+      appendJournalEntry(root, {
+        kind: 'reservation',
+        key: '2',
+        phase: 'confirmed',
+        issue: 2,
+        at: '2026-12-14T06:00:00Z',
+      }),
+    ])
+    expect([left.appended, right.appended]).toEqual([true, true])
+    expect((await readJournal(root))?.entries.map((entry) => entry.seq)).toEqual([1, 2])
   })
 })

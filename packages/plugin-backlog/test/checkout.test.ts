@@ -2,7 +2,11 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { provisionAutomationCheckout, validateAutomationCheckout } from '../src/host/checkout.ts'
+import {
+  provisionAutomationCheckout,
+  readCheckoutHead,
+  validateAutomationCheckout,
+} from '../src/host/checkout.ts'
 import { type CommandRunner, defaultCommandRunner } from '../src/host/command.ts'
 
 const cleanups: Array<() => Promise<void>> = []
@@ -227,5 +231,27 @@ describe('automation checkout', () => {
         expect(call).not.toContain(forbidden)
       }
     }
+  })
+
+  it('reads the branch and revision a resumed session verifies', async () => {
+    const root = await tempRoot()
+    const { main } = await repository(root)
+    const first = await readCheckoutHead({ root: main, git: defaultCommandRunner })
+    expect(first.branch).toBe('main')
+    expect(first.revision).toBe((await git(['rev-parse', 'HEAD'], main)).trim())
+
+    // Another session committed while the owner was away: the shared checkout
+    // moved, so a resumed operation can no longer match the revision it selected.
+    await writeFile(join(main, 'README.md'), '# moved\n', 'utf8')
+    await git(['add', 'README.md'], main)
+    await git(['commit', '--quiet', '-m', 'moved'], main)
+    const resumed = await readCheckoutHead({ root: main, git: defaultCommandRunner })
+    expect(resumed.branch).toBe('main')
+    expect(resumed.revision).not.toBe(first.revision)
+    expect(resumed.revision).toBe((await git(['rev-parse', 'HEAD'], main)).trim())
+
+    await expect(
+      readCheckoutHead({ root: join(root, 'missing'), git: defaultCommandRunner }),
+    ).rejects.toThrow(/cannot read the automation checkout branch/u)
   })
 })
