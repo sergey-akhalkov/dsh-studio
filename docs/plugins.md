@@ -342,6 +342,56 @@ from the current `PASS`, and the merge waits for a second approval of the archiv
 read-only owner board lists both pull requests of a change, its state and the next owner action. Full
 setup, limits and rollback are in [backlog-automation.md](backlog-automation.md).
 
+### Performance tuning
+
+The `performance-tuning` discovery job ships **disabled** by default with skill
+`backlog-performance-tuning`, rrule `DTSTART:20260101T030000Z\nRRULE:FREQ=DAILY`, and cap `1`.
+Enabling it requires the `performance-optimization` label, the installed `openspec-explore` method,
+and the `performance_evidence`, `performance_window`, and `backlog_publish` tools; the existing
+registry label map is unchanged and the label is passed as a draft label. If the configured approval
+label equals `performance-optimization` case-insensitively, the enabled job stops with the
+configuration as the remedy instead of publishing without its required label. Install adds no task;
+bootstrap creates exactly one `Backlog: performance-tuning` task in the automation checkout and sync
+updates or removes only its owned task.
+
+Each run claims its derived daily UTC window and collects one bounded, read-only evidence bundle
+from the bound main project through the observability evidence service; the caller must carry the
+scheduled-job marker and the job must be enabled. The seven read-only sources are sessions,
+workflows, reviews, builds, tests, CI, and interactions. Available sources preserve provenance;
+missing or unavailable sources remain explicitly `unknown` rather than zero, and no transcript,
+session id, path, or quote enters a public finding. Investigation is read-only, uses passive
+analysis or re-analysis, and permits at most one isolated reproduction of the selected candidate
+with up to three repetitions and a five-minute experiment budget inside the 30-minute investigation
+budget, using a throwaway environment and never disturbing live reviews or production services.
+
+Ranking keeps confirmed and estimated owner wait, engineering task-minutes, and native resource
+impacts separate and selects one mode (`confirmed`, `estimated`, or `insufficient`) for the whole
+comparison. Initial calibration values are 1 current observation, 3 independent direct observations
+within seven days, 10 per side for comparative claims, 20 per side for statistical claims, 80%
+coverage, at most 25% relative uncertainty, and `Q`/`A` of at least 2 for an optimization
+publication. These values live in one tested policy constant; the job ships disabled so they can be
+calibrated on representative samples later. Only a verified optimization is published as an
+optimization, preferring it over an actionable measurement gap; missing telemetry alone, an
+unsupported cause, or a failed evidence gate produces a quiet window with no issue.
+
+At most one public finding is published per observation window through the Host publisher with the
+`performance-optimization` label. Before the first write the Host freezes the full selection and
+body/metadata digests in the private journal `.dsh/backlog/performance/<UTC>.json` under the
+automation checkout; `backlog_publish` checks that frozen intent before any token or GitHub call.
+The draft passes the existing sanitizer; a rejected draft stays associated with its frozen selection
+and no alternative candidate is selected. One occurrence comment is added only for a new
+unconfirmed occurrence; a confirmed occurrence or reconciled lost create adds none. A confirmed
+`published` window and a `quiet` window are terminal; an uncertain GitHub result stays `pending` and
+retries the same frozen intent; an interrupted or missed period is handled with the explicit
+`recover` action, which writes `discarded` cursor marks for missed periods without touching
+existing outcomes or publishing. Follow-up verification compares comparable subsequent observations
+and never auto-closes an issue or grants approval.
+
+To stop the job, disable `performance-tuning` in `.dsh/backlog.json` and run `sync`; this removes its
+owned task while historical issues, private window records, and unrelated schedules remain. A
+package downgrade follows the setup's existing rollback procedure. Enabling the job in a real
+profile, creating the label, and the first production-publishing run remain owner decisions.
+
 ## Goal continuity
 
 [`packages/plugin-goal-continuity`](../packages/plugin-goal-continuity) is the Host-only supervisor

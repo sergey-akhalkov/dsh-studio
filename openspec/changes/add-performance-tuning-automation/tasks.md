@@ -97,17 +97,17 @@ committed contracts. The serial integration tail owns shared Host registration a
 
 ## 4. Investigation skill and operating guide — `packages/plugin-backlog/assets/backlog-performance-tuning/`, `packages/plugin-backlog/assets/backlog/SKILL.md`, `docs/plugins.md`
 
-- [ ] 4.1 Author `backlog-performance-tuning/SKILL.md` with the investigation order, installed
+- [x] 4.1 Author `backlog-performance-tuning/SKILL.md` with the investigation order, installed
       `openspec-explore` handoff, bounded evidence use, alternative-cause checks, candidate register,
       owner gate, publication selection, and private report. Verify the skill never delegates a public
       write to the exploration method.
-- [ ] 4.2 Define the passive, re-analysis, and isolated reproduction boundaries. Cover the 30-minute
+- [x] 4.2 Define the passive, re-analysis, and isolated reproduction boundaries. Cover the 30-minute
       investigation budget, one experiment, three repetitions, five-minute experiment budget, live-review
       protection, throwaway environment, and prohibited interventions.
-- [ ] 4.3 Document both stable title forms, the ordered public body sections, recurrence metrics,
+- [x] 4.3 Document both stable title forms, the ordered public body sections, recurrence metrics,
       anonymized comparison, missing measurement contract, and confidentiality rules. Verify examples
       contain no machine paths, session content, private identifiers, or approval labels.
-- [ ] 4.4 Update the backlog skill and `docs/plugins.md` with the disabled default, label prerequisite,
+- [x] 4.4 Update the backlog skill and `docs/plugins.md` with the disabled default, label prerequisite,
       bootstrap and sync behavior, measurement modes, initial calibration policy, source limitations,
       private state, retry behavior, and rollback. Run `pnpm exec biome check --write` on the edited
       Markdown files and verify the resulting changes.

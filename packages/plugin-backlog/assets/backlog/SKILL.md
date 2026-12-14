@@ -28,9 +28,12 @@ started with.
 | `backlog_board`     | Read-only owner board: both pull requests, state, and the next owner action per change.        |
 | `backlog_proposal`  | `select`, `prepare`, or `open` the proposal job's change and pull request.                     |
 | `backlog_publish`   | Sanitize and publish one finding as an app-authored issue, or comment on the canonical one.   |
+| `performance_evidence` | Read-only bounded evidence bundle for one derived performance observation window.          |
+| `performance_window` | `claim`, `freeze`, `complete`, `recover`, or `read` the private performance window journal.  |
 
-The job skills are `backlog-proposal`, `backlog-exploratory`, `backlog-refactoring`, and
-`backlog-retro`; the implementation and monitor jobs ship their own skills.
+The job skills are `backlog-proposal`, `backlog-exploratory`, `backlog-refactoring`,
+`backlog-performance-tuning`, and `backlog-retro`; the implementation and monitor jobs ship their
+own skills.
 
 ## Activation
 
@@ -46,6 +49,17 @@ The job skills are `backlog-proposal`, `backlog-exploratory`, `backlog-refactori
    task in place and deletes the task of a disabled job; it never creates a second task.
 
 The setup creates no task at install. A task title is `Backlog: <job id>`; the sync relies on it.
+
+The `performance-tuning` discovery job ships disabled by default with the daily 03:00 UTC rule
+(`DTSTART:20260101T030000Z\nRRULE:FREQ=DAILY`) and cap 1. Enabling it requires the
+`performance-optimization` label, the `backlog-performance-tuning` skill, the installed
+`openspec-explore` skill, and the `performance_evidence`, `performance_window`, and
+`backlog_publish` tools. Bootstrap creates exactly one `Backlog: performance-tuning` task with
+`target: new` in the automation checkout and the private main-project context; repeated bootstrap is
+idempotent, and sync updates or removes only its owned task. The approval label must not equal
+`performance-optimization` case-insensitively: the publisher drops a draft label that equals the
+approval label, so an enabled job stops with the configuration as the remedy instead of publishing
+without its required label.
 
 ## The registry
 
@@ -83,8 +97,14 @@ Every read and write uses the app's installation token minted for the run: `gh` 
 automation write with the owner's `gh` credentials, and never print the private key or a token.
 
 The state lives in the automation checkout's git-ignored `.dsh/backlog/`: one lease per job, the
-checkout lock, batch journal, presentations, approvals, identities, claims, and publication
-fingerprints. The main checkout and its index stay untouched.
+checkout lock, batch journal, presentations, approvals, identities, claims, publication
+fingerprints, and the performance window journal under `.dsh/backlog/performance/`. The main
+checkout and its index stay untouched. A performance window record is keyed by the UTC scheduled
+instant (for example `20261214T030000Z.json`) and moves `claimed -> pending (frozen) -> published`
+or `claimed -> quiet`; an expired claim is reconciled before another attempt owns it, `pending`
+stays replayable with the same frozen intent, and `complete(published)` requires a confirmed
+publisher result. `recover` is the bound-caller-only action that marks missed recurrence periods as
+`discarded` cursor marks without touching `published`, `quiet`, or `pending`, and publishes nothing.
 
 Before changing HEAD or the index, acquire the checkout lock with `backlog_lock`. Check the branch
 after acquisition; release it in a `finally`-equivalent path. Lane worktrees are independent and do
@@ -100,9 +120,14 @@ live claim.
 `backlog_publish` is the only issue writer. It runs the sanitizer first: a draft containing a secret,
 an absolute machine path, a session identifier, or a session quote is refused and reported privately
 by rule; nothing is sent. A new finding creates one issue with the configured labels and a hidden
-marker plus a stable fingerprint. A repeat adds one comment to the canonical issue; a closed
-recurrence is reopened first; a replay of the same occurrence sends nothing. The per-job cap counts
-new issues per run. Never edit an issue body, delete an issue, or set the approval label.
+marker plus a stable fingerprint. A new unconfirmed occurrence adds one comment to the canonical
+issue; a closed recurrence is reopened first for a new unconfirmed occurrence; a confirmed
+occurrence and the replay of the same occurrence send nothing, and a lost-answer create reconciles
+without a second comment. The per-job cap counts new issues per run. For `performance-tuning`,
+`backlog_publish` requires a matching frozen intent from `performance_window` before any token or
+GitHub call; a sanitizer rejection or uncertain result keeps the frozen selection and forbids
+substituting another candidate. Never edit an issue body, delete an issue, or set the approval
+label.
 
 The public write scope is the app-authored issues, comments, labels, and the automation pull
 requests; everything else stays private in the run report.
