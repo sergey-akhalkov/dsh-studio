@@ -1,12 +1,17 @@
 import { randomUUID } from 'node:crypto'
-import { access, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { access, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { basename, dirname, join } from 'node:path'
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { samePath } from './checkout.js'
 import { type CommandRunner, commandInvocation } from './command.js'
 import { type BacklogConfig, readBacklogConfig } from './config.js'
 import { appTokenEnv, isAppLogin } from './github.js'
-import { CLOSING_KEYWORD, githubHttpsUrl } from './proposal.js'
+import {
+  CLOSING_KEYWORD,
+  githubHttpsUrl,
+  type IssueDiscussionComment,
+  readIssueDiscussion,
+} from './proposal.js'
 import {
   type ArchiveRecord,
   appendJournalEntry,
@@ -452,7 +457,16 @@ function selectionKey(runId: string, change: string, sha: string): string {
 async function openImplementationPullRequests(input: SelectionInput): Promise<Map<string, number>> {
   const listed = await input.gh.run(
     'gh',
-    ['pr', 'list', '--state', 'open', '--limit', String(MAX_PR), '--json', 'number,headRefName'],
+    [
+      'pr',
+      'list',
+      '--state',
+      'open',
+      '--limit',
+      String(MAX_PR),
+      '--json',
+      'number,headRefName,author',
+    ],
     {
       cwd: input.root,
       env: appTokenEnv(input.token),
@@ -465,9 +479,17 @@ async function openImplementationPullRequests(input: SelectionInput): Promise<Ma
   const parsed = parseJson(listed.stdout, 'gh pr list')
   const open = new Map<string, number>()
   if (!Array.isArray(parsed)) return open
+  const identity = await readIdentity(input.root)
   for (const entry of parsed) {
     if (!isRecord(entry) || typeof entry.headRefName !== 'string') continue
     if (!entry.headRefName.startsWith(IMPLEMENTATION_PREFIX)) continue
+    const author =
+      isRecord(entry.author) && typeof entry.author.login === 'string'
+        ? entry.author.login
+        : undefined
+    if (author !== undefined && identity !== undefined && !isAppLogin(author, identity.appLogin)) {
+      continue
+    }
     if (typeof entry.number !== 'number') continue
     const change = entry.headRefName.slice(IMPLEMENTATION_PREFIX.length)
     if (change !== '') open.set(change, entry.number)
@@ -724,6 +746,8 @@ export async function startDirectImplementation(input: DirectImplementationInput
   readonly change?: string
   readonly issues?: readonly number[]
   readonly events?: Readonly<Record<string, string>>
+  readonly branch?: string
+  readonly discussions?: Readonly<Record<string, readonly IssueDiscussionComment[]>>
 }> {
   if (!CHANGE_NAME.test(input.change)) {
     return { ok: false, reason: `"${input.change}" is not a change name` }
@@ -769,6 +793,7 @@ export async function startDirectImplementation(input: DirectImplementationInput
     }
   }
   const events: Record<string, string> = {}
+  const discussions: Record<string, readonly IssueDiscussionComment[]> = {}
   for (const issue of [...new Set(input.issues)]) {
     const listed = await input.gh.run(
       'gh',
@@ -810,6 +835,56 @@ export async function startDirectImplementation(input: DirectImplementationInput
       }
     }
     events[String(issue)] = activeEvent
+    try {
+      discussions[String(issue)] = await readIssueDiscussion({
+        root: input.root,
+        gh: input.gh,
+        token: input.token,
+        issue,
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+      })
+    } catch (error) {
+      return {
+        ok: false,
+        reason: `the complete discussion of issue #${String(issue)} could not be read: ${error instanceof Error ? error.message : String(error)}`,
+      }
+    }
+  }
+  const branch = implementationBranch(input.change)
+  const existingBranch = await input.git.run(
+    'git',
+    ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`],
+    options,
+  )
+  const switched =
+    existingBranch.exitCode === 0
+      ? await input.git.run('git', ['switch', branch], options)
+      : await input.git.run('git', ['switch', '-c', branch, sha], options)
+  if (switched.exitCode !== 0) {
+    return {
+      ok: false,
+      reason: `the direct implementation branch ${branch} could not be prepared: ${firstLine(switched.stderr)}`,
+    }
+  }
+  const changeDirectory = join(input.root, 'openspec', 'changes', input.change)
+  await mkdir(changeDirectory, { recursive: true })
+  const metadataFile = join(changeDirectory, '.openspec.yaml')
+  const metadataExists = await access(metadataFile).then(
+    () => true,
+    () => false,
+  )
+  if (!metadataExists) {
+    const created = new Date((input.now ?? Date.now)()).toISOString().slice(0, 10)
+    await writeFile(metadataFile, `schema: spec-driven\ncreated: ${created}\n`, 'utf8')
+  }
+  const proposalFile = join(changeDirectory, 'proposal.md')
+  const proposalExists = await access(proposalFile).then(
+    () => true,
+    () => false,
+  )
+  if (!proposalExists) {
+    const fixes = [...new Set(input.issues)].map((issue) => `Fixes #${String(issue)}`).join('\n')
+    await writeFile(proposalFile, `## Why\n\n${fixes}\n`, 'utf8')
   }
   await appendJournalEntry(input.root, {
     kind: 'reservation',
@@ -823,6 +898,17 @@ export async function startDirectImplementation(input: DirectImplementationInput
       change: input.change,
       issues: [...new Set(input.issues)],
       events,
+      discussions: Object.fromEntries(
+        Object.entries(discussions).map(([issue, comments]) => [
+          issue,
+          comments.map((comment) => ({
+            id: String(comment.id),
+            author: comment.author,
+            body: comment.body,
+          })),
+        ]),
+      ),
+      branch,
       authorizedBy: owner,
       targetBranch: TARGET_BRANCH,
       authorizedAt: new Date((input.now ?? Date.now)()).toISOString(),
@@ -834,6 +920,8 @@ export async function startDirectImplementation(input: DirectImplementationInput
     change: input.change,
     issues: [...new Set(input.issues)],
     events,
+    branch,
+    discussions,
   }
 }
 
@@ -1135,7 +1223,16 @@ export async function dispatchLanes(input: DispatchInput): Promise<LaneDispatch[
       phase: 'confirmed',
       runId: input.runId,
       change: input.change,
-      data: { section: lane, heading: title, worktree, tasks, revision: input.sha },
+      data: {
+        section: lane,
+        heading: title,
+        worktree,
+        tasks,
+        revision: input.sha,
+        branch: laneBranchName,
+        worker: `lane-${input.change}-${String(lane)}`,
+        tag: `${input.change}#${String(lane)}`,
+      },
     })
     assignments.push({ lane, key })
     dispatches.push({
@@ -1870,7 +1967,13 @@ export async function openImplementationPullRequest(
   ): Promise<{ number: number; url: string }> => {
     const viewed = await input.gh.run(
       'gh',
-      ['pr', 'view', String(number), '--json', 'number,headRefName,baseRefName,body,state,url'],
+      [
+        'pr',
+        'view',
+        String(number),
+        '--json',
+        'number,headRefName,baseRefName,body,state,url,labels,author',
+      ],
       {
         cwd: input.root,
         env: appTokenEnv(input.token),
@@ -1896,6 +1999,27 @@ export async function openImplementationPullRequest(
     const readBody = typeof read.body === 'string' ? read.body : ''
     if (CLOSING_KEYWORD.test(readBody)) {
       fail('the created implementation pull request read back with a GitHub issue-closing keyword')
+    }
+    if (
+      Array.isArray(read.labels) &&
+      !read.labels.some(
+        (label) =>
+          typeof label === 'object' &&
+          label !== null &&
+          (label as { name?: unknown }).name === input.config.labels.changeApplying,
+      )
+    ) {
+      fail(
+        `the implementation pull request is missing the "${input.config.labels.changeApplying}" label`,
+      )
+    }
+    if (isRecord(read.author) && typeof read.author.login === 'string') {
+      const identity = await readIdentity(input.root)
+      if (identity !== undefined && !isAppLogin(read.author.login, identity.appLogin)) {
+        fail(
+          `the implementation pull request was not authored by the app ${identity.appLogin}; refusing the foreign resource`,
+        )
+      }
     }
     for (const issue of issues) {
       const exactRef = readBody
@@ -2117,6 +2241,8 @@ export async function openImplementationPullRequest(
       pullRequestBody,
       '--label',
       input.config.labels.automation,
+      '--label',
+      input.config.labels.changeApplying,
     ],
     {
       cwd: input.root,
@@ -2175,6 +2301,12 @@ export interface ArchiveIo {
   readonly now?: number
   /** The live clock every pre-write lock check reads; never the pinned `now`. */
   readonly clock?: Clock
+  /** Required checks on H1 for an adoption issuance when verification is missing. */
+  readonly checks?: readonly {
+    readonly name: string
+    readonly status: string
+    readonly conclusion: string | null
+  }[]
   readonly signal?: AbortSignal
 }
 
@@ -2268,7 +2400,8 @@ async function checkoutImplementationBranch(input: ArchiveIo): Promise<string> {
 async function confirmArchiveHead(
   input: ArchiveIo & { readonly h1: string },
 ): Promise<
-  { readonly ok: true; readonly head: string } | { readonly ok: false; readonly reason: string }
+  | { readonly ok: true; readonly head: string; readonly issued?: boolean }
+  | { readonly ok: false; readonly reason: string }
 > {
   const approval = await readApproval(input.root, input.pullRequest)
   const presentation = await readPresentation(input.root, input.pullRequest)
@@ -2388,7 +2521,42 @@ async function confirmArchiveHead(
     ...(input.signal === undefined ? {} : { signal: input.signal }),
   })
   if (!receipt.ok) {
-    return { ok: false, reason: `the archive-time receipt check refused: ${receipt.reason}` }
+    // Directly introduced and revised implementation plans obtain their first
+    // adoption receipt at H1 through the workflows Host; only the live owner
+    // review on the presented H1 and its checks are supplied, never a digest.
+    const issued = await input.receipts.issue({
+      workspace: input.root,
+      change: input.change,
+      presentation: {
+        headSha: input.h1,
+        presentedAt: presentation.presentedAt,
+      },
+      reviews,
+      checks: input.checks ?? [],
+      ownerLogin: identity.ownerLogin,
+      appLogin: identity.appLogin,
+      ...(input.signal === undefined ? {} : { signal: input.signal }),
+    })
+    if (!issued.ok) {
+      return {
+        ok: false,
+        reason: `the archive-time receipt check refused: ${receipt.reason}; adoption issuance refused: ${issued.reason}`,
+      }
+    }
+    await appendJournalEntry(input.root, {
+      kind: 'archive',
+      key: `adoption/${input.change}/${input.h1}`,
+      phase: 'confirmed',
+      change: input.change,
+      data: {
+        head: input.h1,
+        digest: issued.digest,
+        kind: issued.kind,
+        source: 'issued-at-h1',
+        runId: input.runId,
+      },
+    })
+    return { ok: true, head: input.h1, issued: true }
   }
   return { ok: true, head: input.h1 }
 }
@@ -2422,6 +2590,55 @@ export async function prepareArchive(input: ArchiveIo): Promise<{
   if (!confirmed.ok) return confirmed
   const integration = await requireIntegrationPass(input)
   if (!integration.ok) return integration
+  // Committed task-review evidence: every checked task in the approved commit
+  // must be covered by a current PASS before archive publication.
+  const shownTasks = await input.git.run(
+    'git',
+    ['show', `HEAD:openspec/changes/${input.change}/tasks.md`],
+    { cwd: input.root },
+  )
+  const tasksText =
+    shownTasks.exitCode === 0
+      ? shownTasks.stdout
+      : await readFile(
+          join(input.root, 'openspec', 'changes', input.change, 'tasks.md'),
+          'utf8',
+        ).catch(() => '')
+  const checkedTasks = tasksText
+    .split(/\r?\n/u)
+    .filter((line) => /^\s*[-*+]\s*\[[xX]\]/u.test(line))
+  if (checkedTasks.length > 0) {
+    if (input.reviews !== undefined) {
+      const summary = await input.reviews.summaries(input.root, [input.change])
+      const coverage = isRecord(summary[input.change])
+        ? (summary[input.change] as { readonly tasks?: unknown }).tasks
+        : undefined
+      if (
+        !isRecord(coverage) ||
+        typeof coverage.checked !== 'number' ||
+        typeof coverage.passed !== 'number' ||
+        !Array.isArray(coverage.missing) ||
+        coverage.missing.length > 0 ||
+        coverage.checked !== coverage.passed ||
+        coverage.checked < checkedTasks.length
+      ) {
+        return {
+          ok: false,
+          reason: `the committed task-review evidence of "${input.change}" is missing or not a current PASS for every checked task`,
+        }
+      }
+    } else {
+      const reviews = await readdir(
+        join(input.root, 'openspec', 'changes', input.change, 'reviews'),
+      ).catch(() => [])
+      if (reviews.filter((name) => name.endsWith('.json')).length === 0) {
+        return {
+          ok: false,
+          reason: `the committed task-review evidence of "${input.change}" is missing for its checked tasks`,
+        }
+      }
+    }
+  }
   // The issue closeout plan names every issue the change resolves; archive
   // publication is withheld until that plan is complete and readable.
   const shown = await input.git.run(
@@ -3022,7 +3239,7 @@ export async function planRelease(input: ReleaseInput): Promise<ReleasePlan> {
       '--limit',
       '100',
       '--json',
-      'number,headRefName,mergedAt,title',
+      'number,headRefName,mergedAt,title,author',
     ],
     { ...options, env: appTokenEnv(input.token) },
   )
@@ -3030,6 +3247,7 @@ export async function planRelease(input: ReleaseInput): Promise<ReleasePlan> {
     fail(`the merged pull-request list could not be read: ${firstLine(listed.stderr)}`)
   const parsed = parseJson(listed.stdout, 'gh pr list')
   const merged: MergedPullRequest[] = []
+  const identity = await readIdentity(input.root)
   if (Array.isArray(parsed)) {
     for (const entry of parsed) {
       if (!isRecord(entry)) continue
@@ -3037,6 +3255,17 @@ export async function planRelease(input: ReleaseInput): Promise<ReleasePlan> {
         typeof entry.number !== 'number' ||
         typeof entry.headRefName !== 'string' ||
         typeof entry.mergedAt !== 'string'
+      ) {
+        continue
+      }
+      const author =
+        isRecord(entry.author) && typeof entry.author.login === 'string'
+          ? entry.author.login
+          : undefined
+      if (
+        author !== undefined &&
+        identity !== undefined &&
+        !isAppLogin(author, identity.appLogin)
       ) {
         continue
       }

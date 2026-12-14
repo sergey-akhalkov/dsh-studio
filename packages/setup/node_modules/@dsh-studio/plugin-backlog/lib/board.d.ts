@@ -16,6 +16,7 @@ export interface PullRequestInfo {
     readonly headRefOid?: string;
     readonly mergedAt?: string | null;
     readonly url?: string;
+    readonly author?: string;
 }
 export interface BoardRecords {
     /** The accepted owner approval by pull-request number. */

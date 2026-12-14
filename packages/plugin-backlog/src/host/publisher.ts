@@ -541,9 +541,7 @@ export interface StageReportInput {
  * intent and read-back verification. A retry locates the existing report by
  * its marker instead of posting a duplicate.
  */
-export async function publishStageReport(
-  input: StageReportInput,
-): Promise<{
+export async function publishStageReport(input: StageReportInput): Promise<{
   readonly action: 'commented' | 'unchanged'
   readonly marker: string
   readonly commentId?: number

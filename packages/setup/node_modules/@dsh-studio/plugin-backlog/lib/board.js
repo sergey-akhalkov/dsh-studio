@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs';
 import { readBacklogConfig } from './config.js';
-import { appTokenEnv } from './github.js';
-import { listClaimRecords, listIssueBindings, readApproval, readMonitorRecord, } from './state.js';
+import { appTokenEnv, isAppLogin } from './github.js';
+import { listClaimRecords, listIssueBindings, readApproval, readIdentity, readMonitorRecord, } from './state.js';
 const PROPOSAL_PREFIX = 'automation/change/';
 const IMPLEMENTATION_PREFIX = 'automation/impl/';
 const STATE_RANK = {
@@ -261,7 +261,7 @@ export function buildBoardTool(deps) {
                 '--limit',
                 '100',
                 '--json',
-                'number,headRefName,state,headRefOid,mergedAt,url',
+                'number,headRefName,state,headRefOid,mergedAt,url,author',
             ], { cwd: stateRoot, env: appTokenEnv(token), signal: exec.signal });
             if (listed.exitCode !== 0) {
                 throw new Error(`backlog: the owner board could not list pull requests (gh exit ${String(listed.exitCode)}): ${listed.stderr.trim().slice(0, 300)}`);
@@ -274,6 +274,7 @@ export function buildBoardTool(deps) {
                 throw new Error('backlog: the owner board received an unreadable pull-request list');
             }
             const pullRequests = [];
+            const identity = await readIdentity(stateRoot);
             if (Array.isArray(parsed)) {
                 for (const entry of parsed) {
                     if (typeof entry !== 'object' || entry === null)
@@ -285,6 +286,16 @@ export function buildBoardTool(deps) {
                         (state !== 'OPEN' && state !== 'CLOSED' && state !== 'MERGED')) {
                         continue;
                     }
+                    const author = typeof record.author === 'object' &&
+                        record.author !== null &&
+                        typeof record.author.login === 'string'
+                        ? record.author.login
+                        : undefined;
+                    if (author !== undefined &&
+                        identity !== undefined &&
+                        !isAppLogin(author, identity.appLogin)) {
+                        continue;
+                    }
                     pullRequests.push({
                         number: record.number,
                         headRefName: record.headRefName,
@@ -294,6 +305,7 @@ export function buildBoardTool(deps) {
                             ? { mergedAt: record.mergedAt }
                             : {}),
                         ...(typeof record.url === 'string' ? { url: record.url } : {}),
+                        ...(author === undefined ? {} : { author }),
                     });
                 }
             }

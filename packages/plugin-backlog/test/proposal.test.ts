@@ -488,6 +488,61 @@ describe('proposal selection', () => {
     ])
   })
 
+  it('ignores open proposals authored by a foreign account and keeps app-authored ones as live owners', async () => {
+    const directory = await tempRoot()
+    await holdLock(directory)
+    await writeIdentity(directory, {
+      appLogin: 'dsh-agent[bot]',
+      ownerLogin: 'owner',
+      monitorLogin: 'dsh-agent[bot]',
+    })
+    const stubWith = (author: string) =>
+      new Stub((command, args) => {
+        if (command === 'gh' && args[0] === 'issue' && args[1] === 'list') {
+          return ok(JSON.stringify([issue(7, 'Seven', ['approved for work'])]))
+        }
+        if (command === 'gh' && args[0] === 'issue' && args[1] === 'view') return approvedView()
+        if (command === 'gh' && args[0] === 'pr' && args[1] === 'list') {
+          return ok(
+            JSON.stringify([
+              {
+                number: 40,
+                headRefName: 'automation/change/other',
+                body: 'Refs #7\n',
+                author: { login: author },
+              },
+            ]),
+          )
+        }
+        if (command === 'git' && args[0] === 'fetch') return ok()
+        if (command === 'git' && args[0] === 'ls-tree') return ok('')
+        return failed()
+      })
+    const select = async (author: string) => {
+      const stub = stubWith(author)
+      return selectProposalCandidates({
+        root: directory,
+        config: configAt(directory),
+        gh: stub,
+        git: stub,
+        token: 'token',
+        runId: 'run-1',
+        now: () => NOW,
+      })
+    }
+    const foreign = await select('stranger')
+    expect(foreign.candidates.map((candidate) => candidate.issue)).toEqual([7])
+    expect(foreign.skipped).toEqual([])
+    const own = await select('app/dsh-agent')
+    expect(own.candidates).toEqual([])
+    expect(own.skipped).toContainEqual({
+      issue: 7,
+      title: 'Seven',
+      reason: 'live proposal',
+      detail: '#40',
+    })
+  })
+
   it('bounds only the proposal paths, not every file in the change tree', async () => {
     const directory = await tempRoot()
     await holdLock(directory)
@@ -998,8 +1053,11 @@ function openRunner(overrides: {
   readonly issues?: unknown
   readonly target?: readonly { readonly path: string; readonly body: string }[]
   readonly approval?: () => boolean
+  readonly issueLabels?: string[]
 }): Stub {
   const validation = commandInvocation('openspec', ['validate', 'add-thing', '--strict'])
+  let currentBody = overrides.postedBody ?? 'Plan summary\n\nRefs #7\n'
+  let currentLabels = overrides.issueLabels ?? []
   return new Stub((command, args) => {
     if (command === 'git' && args[0] === 'rev-parse') return ok('automation/change/add-thing\n')
     if (command === 'git' && args[0] === 'status') return ok(overrides.status ?? '')
@@ -1034,9 +1092,27 @@ function openRunner(overrides: {
       return ok(JSON.stringify(overrides.issues ?? []))
     }
     if (command === 'gh' && args[0] === 'issue' && args[1] === 'view') {
+      if (overrides.issueLabels !== undefined) {
+        return ok(
+          JSON.stringify({
+            number: Number(args[2]),
+            state: 'OPEN',
+            labels: currentLabels.map((name) => ({ name })),
+          }),
+        )
+      }
       return overrides.approval?.() === false
         ? ok(JSON.stringify({ state: 'OPEN', labels: [] }))
         : approvedView()
+    }
+    if (command === 'gh' && args[0] === 'issue' && args[1] === 'edit') {
+      for (let index = 0; index < args.length; index += 1) {
+        if (args[index] === '--add-label') currentLabels.push(args[index + 1] ?? '')
+        if (args[index] === '--remove-label') {
+          currentLabels = currentLabels.filter((label) => label !== args[index + 1])
+        }
+      }
+      return ok()
     }
     if (command === 'gh' && args[0] === 'pr' && args[1] === 'list') {
       // The branch check scopes to `--head`; the live-proposal read lists them all.
@@ -1055,12 +1131,16 @@ function openRunner(overrides: {
           url: 'https://github.com/owner/repo/pull/12\n',
           headRefName: 'automation/change/add-thing',
           baseRefName: 'main',
-          body: overrides.postedBody ?? 'Plan summary\n\nRefs #7\n',
+          body: currentBody,
           labels: [{ name: 'automation' }, { name: 'openspec-change-proposal' }],
           author: { login: overrides.author ?? 'app/dsh-agent' },
           state: 'OPEN',
         }),
       )
+    }
+    if (command === 'gh' && args[0] === 'pr' && args[1] === 'edit') {
+      currentBody = args[args.indexOf('--body') + 1] ?? currentBody
+      return ok()
     }
     return failed(`unsupported ${command} ${args.join(' ')}`)
   })
@@ -1198,6 +1278,39 @@ describe('proposal pull request', () => {
     await expect(openFixture(stub, { reviews: passReviews() })).rejects.toThrow(
       /read back without "Refs #7"/u,
     )
+  })
+
+  it('repairs a wholly missing issue backlink inside the open flow before completion', async () => {
+    const stub = openRunner({ postedBody: 'Plan summary\n' })
+    const opened = (await openFixture(stub, { reviews: passReviews(), issues: [7] })) as {
+      number: number
+    }
+    expect(opened.number).toBe(12)
+    expect(stub.calls.some((call) => call.args[0] === 'pr' && call.args[1] === 'edit')).toBe(true)
+  })
+
+  it('replaces openspec-propose with openspec-propose-done after the proposal pull request is confirmed', async () => {
+    const stub = openRunner({
+      issueLabels: ['approved for work', 'openspec-propose', 'unrelated'],
+    })
+    await openFixture(stub, { reviews: passReviews(), issues: [7] })
+    const edits = stub.calls.filter((call) => call.args[0] === 'issue' && call.args[1] === 'edit')
+    expect(edits.length).toBeGreaterThanOrEqual(2)
+    const added = stub.calls.some(
+      (call) => call.args[0] === 'issue' && call.args.includes('openspec-propose-done'),
+    )
+    const removed = stub.calls.some(
+      (call) =>
+        call.args[0] === 'issue' &&
+        call.args.includes('--remove-label') &&
+        call.args.includes('openspec-propose'),
+    )
+    expect(added).toBe(true)
+    expect(removed).toBe(true)
+    const labelsEdit = stub.calls.filter(
+      (call) => call.args[0] === 'issue' && call.args[1] === 'edit',
+    )
+    expect(labelsEdit.some((call) => call.args.includes('unrelated'))).toBe(false)
   })
 
   it('refuses every GitHub closing keyword in the extra body', async () => {

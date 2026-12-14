@@ -666,6 +666,30 @@ export function readMonitorRecord(root, pullRequest) {
 export function writeMonitorRecord(root, pullRequest, record) {
     return writeJsonFile(recordFile(root, 'monitor', String(pullRequest)), record);
 }
+/** All tracked per-pull-request monitor records, ordered by pull request number. */
+export async function listMonitorRecords(root) {
+    let names;
+    try {
+        names = await readdir(join(stateDirectory(root), 'monitor'));
+    }
+    catch (error) {
+        if (error.code === 'ENOENT')
+            return [];
+        throw error;
+    }
+    const records = [];
+    for (const name of names.sort()) {
+        if (!name.endsWith('.json'))
+            continue;
+        const pullRequest = Number(name.slice(0, -5));
+        if (!Number.isSafeInteger(pullRequest) || pullRequest <= 0)
+            continue;
+        const record = await readJsonFile(join(stateDirectory(root), 'monitor', name));
+        if (record !== undefined)
+            records.push({ pullRequest, record });
+    }
+    return records.sort((left, right) => left.pullRequest - right.pullRequest);
+}
 /** The one selection record; the checkout lock serializes proposal runs. */
 export function selectionFile(root) {
     return join(stateDirectory(root), 'proposal-selection.json');
