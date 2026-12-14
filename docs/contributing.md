@@ -86,8 +86,10 @@ green run verifies only that commit. A failed gate leaves the batch unverified, 
 reports the failing step, uses the narrow checks to tell an individual regression from an
 interaction, then obtains one full pass on the corrected revision. A code or shipped-asset change
 after a passing gate needs the applicable check again; a verdict-only round changes neither and runs
-nothing. A session asked about the same pinned commit reuses the running job handle instead of
-starting another gate.
+nothing. Only the session that launched a background verification job holds its handle and observes
+or reuses that run; another session cannot obtain the handle. A session without the handle relies on
+a recorded outcome naming the pinned commit, command, and result, and otherwise leaves the batch
+unverified until the owning session reports that outcome.
 
 `.github/workflows/release.yml` runs only on a push to `main`, a pull request, or manual dispatch, so
 a lane branch without a pull request gets no run and its local checks are its authority: the narrow
