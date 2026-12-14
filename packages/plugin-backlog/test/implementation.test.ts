@@ -31,6 +31,7 @@ import {
   type ReviewStatusApi,
   selectEligibleChanges,
   startDirectImplementation,
+  unarchiveChange,
   writeCloseoutPlan,
 } from '../src/host/implementation.ts'
 import {
@@ -2018,7 +2019,13 @@ describe('implementation pull request', () => {
 // ---------------------------------------------------------------------------
 
 describe('archive path', () => {
-  async function archivedWorkspace(options: { readonly tasks?: string } = {}): Promise<{
+  async function archivedWorkspace(
+    options: {
+      readonly tasks?: string
+      readonly pushFailures?: number
+      readonly cleanAfterCommit?: boolean
+    } = {},
+  ): Promise<{
     root: string
     git: Stub
     gh: Stub
@@ -2059,6 +2066,7 @@ describe('archive path', () => {
         },
       ] as Array<Record<string, unknown>>,
     }
+    let pushAttempts = 0
     const git = new Stub((command, args) => {
       if (command === 'git' && args[0] === 'rev-parse' && args[1] === '--abbrev-ref') {
         return ok('automation/impl/auth\n')
@@ -2079,11 +2087,15 @@ describe('archive path', () => {
         return ok('https://github.com/owner/repo.git\n')
       }
       if (command === 'git' && args[0] === 'status') {
+        if (state.committed && options.cleanAfterCommit === true) return ok('')
         return ok(
           ' D openspec/changes/auth/proposal.md\n?? openspec/changes/archive/2026-01-01-auth/proposal.md\n',
         )
       }
-      if (command === 'git' && args[0] === 'push') return ok()
+      if (command === 'git' && args[0] === 'push') {
+        pushAttempts += 1
+        return pushAttempts <= (options.pushFailures ?? 0) ? failed('network lost') : ok()
+      }
       if (command === 'git' && args[0] === 'diff') {
         return ok(
           'diff --git a/openspec/specs/core/spec.md b/openspec/specs/core/spec.md\n--- a/openspec/specs/core/spec.md\n+++ b/openspec/specs/core/spec.md\n@@ -1 +1 @@\n-before\n+archived\n',
@@ -2938,6 +2950,181 @@ describe('archive path', () => {
     // The saved archive relationship stays so a later run can resume.
     expect((await readMonitorRecord(root, 5))?.archive?.h2).toBe(H2)
   })
+
+  it('recovers an uncertain archive push without creating a second archive commit', async () => {
+    const { root, git, gh, receipts, state } = await archivedWorkspace({
+      pushFailures: 1,
+      cleanAfterCommit: true,
+    })
+    const prepared = await prepareArchive({
+      root,
+      change: 'auth',
+      pullRequest: 5,
+      git,
+      gh,
+      receipts,
+      runId: 'run-1',
+      token: 'token',
+      now: NOW,
+      clock: CLOCK,
+    })
+    expect(prepared).toMatchObject({ ok: true, h1: H1 })
+    await mkdir(join(root, 'openspec', 'changes', 'archive', '2026-01-01-auth'), {
+      recursive: true,
+    })
+    await writeFile(
+      join(root, 'openspec', 'changes', 'archive', '2026-01-01-auth', 'proposal.md'),
+      'Fixes #7\n',
+      'utf8',
+    )
+    state.phase = 'commit'
+    const first = await commitArchive({
+      root,
+      change: 'auth',
+      pullRequest: 5,
+      git,
+      gh,
+      receipts,
+      runId: 'run-1',
+      token: 'token',
+      h1: H1,
+      now: NOW,
+      clock: CLOCK,
+    })
+    expect(first.ok).toBe(false)
+    expect(first.reason).toMatch(/could not be pushed: network lost/u)
+    expect(git.calls.filter((call) => call.args[0] === 'commit')).toHaveLength(1)
+    const retried = await commitArchive({
+      root,
+      change: 'auth',
+      pullRequest: 5,
+      git,
+      gh,
+      receipts,
+      runId: 'run-1',
+      token: 'token',
+      h1: H1,
+      now: NOW,
+      clock: CLOCK,
+    })
+    expect(retried).toMatchObject({ ok: true, h2: H2 })
+    // The retry reused the exact local H2 commit instead of creating another.
+    expect(git.calls.filter((call) => call.args[0] === 'commit')).toHaveLength(1)
+    expect((await readMonitorRecord(root, 5))?.archive).toMatchObject({
+      change: 'auth',
+      h1: H1,
+      h2: H2,
+    })
+    // The remote already carries H2 after an uncertain push: the recovery
+    // confirms the journal without pushing again.
+    const remote = await archivedWorkspace({ pushFailures: 1, cleanAfterCommit: true })
+    await prepareArchive({
+      root: remote.root,
+      change: 'auth',
+      pullRequest: 5,
+      git: remote.git,
+      gh: remote.gh,
+      receipts: remote.receipts,
+      runId: 'run-1',
+      token: 'token',
+      now: NOW,
+      clock: CLOCK,
+    })
+    await mkdir(join(remote.root, 'openspec', 'changes', 'archive', '2026-01-01-auth'), {
+      recursive: true,
+    })
+    await writeFile(
+      join(remote.root, 'openspec', 'changes', 'archive', '2026-01-01-auth', 'proposal.md'),
+      'Fixes #7\n',
+      'utf8',
+    )
+    remote.state.phase = 'commit'
+    expect(
+      (
+        await commitArchive({
+          root: remote.root,
+          change: 'auth',
+          pullRequest: 5,
+          git: remote.git,
+          gh: remote.gh,
+          receipts: remote.receipts,
+          runId: 'run-1',
+          token: 'token',
+          h1: H1,
+          now: NOW,
+          clock: CLOCK,
+        })
+      ).ok,
+    ).toBe(false)
+    remote.state.remoteHead = H2
+    const pushesBefore = remote.git.calls.filter((call) => call.args[0] === 'push').length
+    const confirmed = await commitArchive({
+      root: remote.root,
+      change: 'auth',
+      pullRequest: 5,
+      git: remote.git,
+      gh: remote.gh,
+      receipts: remote.receipts,
+      runId: 'run-1',
+      token: 'token',
+      h1: H1,
+      now: NOW,
+      clock: CLOCK,
+    })
+    expect(confirmed).toMatchObject({ ok: true, h2: H2 })
+    expect(remote.git.calls.filter((call) => call.args[0] === 'push')).toHaveLength(pushesBefore)
+    expect(remote.git.calls.filter((call) => call.args[0] === 'commit')).toHaveLength(1)
+  })
+
+  it('resumes a committed restoration after restart without creating another commit', async () => {
+    const { root, git, gh, receipts, state } = await archivedWorkspace({
+      pushFailures: 1,
+      cleanAfterCommit: true,
+    })
+    const { writeMonitorRecord } = await import('../src/host/state.ts')
+    await writeMonitorRecord(root, 5, {
+      archive: {
+        change: 'auth',
+        pullRequest: 5,
+        h1: H1,
+        h2: H2,
+        archivedAt: new Date(NOW).toISOString(),
+      },
+    })
+    await mkdir(join(root, 'openspec', 'changes', 'auth'), { recursive: true })
+    await writeFile(join(root, 'openspec', 'changes', 'auth', 'proposal.md'), 'Fixes #7\n', 'utf8')
+    state.committed = true
+    state.phase = 'commit'
+    const first = await unarchiveChange({
+      root,
+      change: 'auth',
+      pullRequest: 5,
+      git,
+      gh,
+      receipts,
+      runId: 'run-1',
+      token: 'token',
+      now: NOW,
+      clock: CLOCK,
+    })
+    expect(first.ok).toBe(false)
+    expect(first.reason).toMatch(/could not be pushed: network lost/u)
+    const resumed = await unarchiveChange({
+      root,
+      change: 'auth',
+      pullRequest: 5,
+      git,
+      gh,
+      receipts,
+      runId: 'run-1',
+      token: 'token',
+      now: NOW,
+      clock: CLOCK,
+    })
+    expect(resumed).toMatchObject({ ok: true, head: H2, resumed: true })
+    expect(git.calls.filter((call) => call.args[0] === 'commit')).toHaveLength(0)
+    expect((await readMonitorRecord(root, 5))?.archive).toBeUndefined()
+  })
 })
 
 // ---------------------------------------------------------------------------
@@ -3334,6 +3521,128 @@ describe('release planning', () => {
     expect(
       await planRelease({ root, git: foreign, gh: foreign, token: 'token', now: NOW }),
     ).toMatchObject({ action: 'none' })
+  })
+
+  it('prepares the release version through scripts/release-prepare.ts and commits generated setup before publication', async () => {
+    const root = await tempRoot()
+    await acquireRunLock(root, 'run-1')
+    await writeIdentity(root, {
+      appLogin: 'dsh-agent[bot]',
+      ownerLogin: 'owner',
+      monitorLogin: 'dsh-agent[bot]',
+    })
+    let prepared = false
+    let dirty = false
+    const commits: string[][] = []
+    const scriptCalls: string[][] = []
+    const stub = new Stub((command, args) => {
+      if (command === process.execPath) {
+        scriptCalls.push([...args])
+        prepared = true
+        dirty = true
+        return ok()
+      }
+      if (command === 'gh' && args[0] === 'pr' && args[1] === 'list') {
+        return ok(JSON.stringify(args.includes('merged') ? RELEASE_MERGED : []))
+      }
+      if (command === 'gh' && args[0] === 'pr' && args[1] === 'create') {
+        return ok('https://github.com/owner/repo/pull/88\n')
+      }
+      if (command === 'git' && args[0] === 'remote' && args[1] === 'get-url') {
+        return ok('https://github.com/owner/repo.git\n')
+      }
+      if (command === 'git' && args[0] === 'fetch') return ok()
+      if (command === 'git' && args[0] === 'rev-parse' && args[1] === '--abbrev-ref') {
+        return ok('automation/release/1.2.4\n')
+      }
+      if (command === 'git' && args[0] === 'rev-parse') return ok(`${SHA}\n`)
+      if (command === 'git' && args[0] === 'status') {
+        return ok(dirty ? ' M package.json\n M packages/setup/package.json\n' : '')
+      }
+      if (command === 'git' && args[0] === 'add') return ok()
+      if (command === 'git' && args[0] === 'commit') {
+        commits.push([...args])
+        dirty = false
+        return ok()
+      }
+      if (command === 'git' && args[0] === 'push') return ok()
+      if (command === 'git' && args[0] === 'ls-tree') {
+        const path = args.at(-1) ?? ''
+        if (path === 'openspec/changes/archive') return ok('')
+        return ok(`${path}/proposal.md\n${path}/specs/core/spec.md\n`)
+      }
+      if (command === 'git' && args[0] === 'show' && args[1]?.endsWith('package.json') === true) {
+        return ok('{"version":"1.2.3"}')
+      }
+      if (command === 'git' && args[0] === 'show') return ok('A fix.\n')
+      if (command === 'git' && args[0] === 'grep') return failed()
+      return ok()
+    })
+    const opened = await openReleasePullRequest({
+      root,
+      config: configAt(root),
+      version: '1.2.4',
+      body: 'Release batch',
+      git: stub,
+      gh: stub,
+      token: 'token',
+      runId: 'run-1',
+      now: NOW,
+      clock: CLOCK,
+    })
+    expect(opened).toMatchObject({ ok: true, number: 88 })
+    expect(prepared).toBe(true)
+    expect(scriptCalls).toHaveLength(1)
+    expect(scriptCalls[0]?.[0]?.replaceAll('\\', '/')).toMatch(/scripts\/release-prepare\.ts$/u)
+    expect(scriptCalls[0]).toEqual([
+      join(root, 'scripts', 'release-prepare.ts'),
+      '--version',
+      '1.2.4',
+    ])
+    expect(commits).toHaveLength(1)
+    expect(commits[0]).toEqual(['commit', '-m', 'Release v1.2.4'])
+    expect(dirty).toBe(false)
+    expect(
+      stub.calls.filter((call) => call.args[0] === 'pr' && call.args[1] === 'create'),
+    ).toHaveLength(1)
+    expect(stub.calls.filter((call) => call.args[0] === 'push')).toHaveLength(1)
+  })
+
+  it('refuses release publication when scripts/release-prepare.ts fails', async () => {
+    const root = await tempRoot()
+    await acquireRunLock(root, 'run-1')
+    const stub = new Stub((command, args) => {
+      if (command === process.execPath) return failed('release-prepare: invalid workspace state')
+      if (command === 'git' && args[0] === 'fetch') return ok()
+      if (command === 'git' && args[0] === 'rev-parse') return ok(`${SHA}\n`)
+      if (command === 'git' && args[0] === 'remote')
+        return ok('https://github.com/owner/repo.git\n')
+      if (command === 'gh' && args[0] === 'pr' && args[1] === 'list') {
+        return ok(JSON.stringify(args.includes('merged') ? RELEASE_MERGED : []))
+      }
+      if (command === 'git' && args[0] === 'status') return ok('')
+      return ok()
+    })
+    const opened = await openReleasePullRequest({
+      root,
+      config: configAt(root),
+      version: '1.2.4',
+      body: 'Release batch',
+      git: stub,
+      gh: stub,
+      token: 'token',
+      runId: 'run-1',
+      now: NOW,
+      clock: CLOCK,
+    })
+    expect(opened.ok).toBe(false)
+    expect(opened.reason).toMatch(
+      /release preparation failed: release-prepare: invalid workspace state/u,
+    )
+    expect(stub.calls.some((call) => call.args[0] === 'push')).toBe(false)
+    expect(stub.calls.some((call) => call.args[0] === 'pr' && call.args[1] === 'create')).toBe(
+      false,
+    )
   })
 
   it('stops for the owner when the merged set removes a capability', async () => {
