@@ -659,7 +659,89 @@ describe('runtime delivery and sound', () => {
     h.advance(7000)
     expect(FakeNotification.instances).toHaveLength(1)
     expect(vi.mocked(h.sound.play).mock.calls).toHaveLength(1)
+    h.advance(5000)
     FakeNotification.instances[0]?.onerror?.()
+    expect(vi.mocked(h.sound.play).mock.calls).toHaveLength(1)
+    expect(h.doc.title).toBe('(1) Session — DeepSeek Product')
+  })
+
+  it('does not play a fallback sound on an asynchronous error after the master switch is off', () => {
+    const h = harness({
+      rows: [['s1', { running: false, displayTitle: 'Session 1' }]],
+      audioUnlocked: true,
+    })
+    h.setRow('s1', { running: true })
+    h.setRow('s1', { running: false })
+    h.advance(7000)
+    expect(FakeNotification.instances).toHaveLength(1)
+    const onError = FakeNotification.instances[0]?.onerror
+    h.runtime.setPreference('enabled', false)
+    onError?.()
+    expect(vi.mocked(h.sound.play).mock.calls).toHaveLength(0)
+    expect(h.doc.title).toBe('Session — DeepSeek Product')
+  })
+
+  it('does not play a fallback sound on an asynchronous error after the finished session is viewed', () => {
+    const h = harness({
+      rows: [['s1', { running: false, displayTitle: 'Session 1' }]],
+      audioUnlocked: true,
+    })
+    h.setRow('s1', { running: true })
+    h.setRow('s1', { running: false })
+    h.advance(7000)
+    expect(FakeNotification.instances).toHaveLength(1)
+    const onError = FakeNotification.instances[0]?.onerror
+    h.runtime.open('s1')
+    expect(h.doc.title).toBe('Session — DeepSeek Product')
+    onError?.()
+    expect(vi.mocked(h.sound.play).mock.calls).toHaveLength(0)
+    expect(h.doc.title).toBe('Session — DeepSeek Product')
+  })
+
+  it('does not play a fallback sound on an asynchronous summary error after every finished session is viewed', () => {
+    const h = harness({
+      rows: [
+        ['a', { running: false, displayTitle: 'A' }],
+        ['b', { running: false, displayTitle: 'B' }],
+      ],
+      audioUnlocked: true,
+    })
+    h.setRow('a', { running: true })
+    h.setRow('b', { running: true })
+    h.setRow('a', { running: false })
+    h.setRow('b', { running: false })
+    h.advance(7000)
+    expect(FakeNotification.instances).toHaveLength(1)
+    expect(FakeNotification.instances[0]?.title).toBe('2 sessions finished')
+    const onError = FakeNotification.instances[0]?.onerror
+    h.runtime.open('a')
+    h.runtime.open('b')
+    expect(h.doc.title).toBe('Session — DeepSeek Product')
+    onError?.()
+    expect(vi.mocked(h.sound.play).mock.calls).toHaveLength(0)
+    expect(h.doc.title).toBe('Session — DeepSeek Product')
+  })
+
+  it('plays one fallback sound on an asynchronous summary error while any finished session is unseen', () => {
+    const h = harness({
+      rows: [
+        ['a', { running: false, displayTitle: 'A' }],
+        ['b', { running: false, displayTitle: 'B' }],
+      ],
+      audioUnlocked: true,
+    })
+    h.setRow('a', { running: true })
+    h.setRow('b', { running: true })
+    h.setRow('a', { running: false })
+    h.setRow('b', { running: false })
+    h.advance(7000)
+    expect(FakeNotification.instances).toHaveLength(1)
+    const onError = FakeNotification.instances[0]?.onerror
+    h.runtime.open('a')
+    expect(h.doc.title).toBe('(1) Session — DeepSeek Product')
+    onError?.()
+    expect(vi.mocked(h.sound.play).mock.calls).toHaveLength(1)
+    onError?.()
     expect(vi.mocked(h.sound.play).mock.calls).toHaveLength(1)
     expect(h.doc.title).toBe('(1) Session — DeepSeek Product')
   })

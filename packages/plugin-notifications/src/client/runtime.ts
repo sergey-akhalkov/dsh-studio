@@ -323,6 +323,8 @@ export function createRuntime(ctx: ClientContextLike, options: RuntimeOptions): 
           if (stopped || played || fallbackTried) return
           fallbackTried = true
           const live = factsOf()
+          if (!live.enabled) return
+          if (!engine.hasUnseenFinished(event.sessionIds)) return
           const audio = live.sound && live.hasAudio && live.audioUnlocked
           if (engine.claimSound(audio)) {
             played = true
