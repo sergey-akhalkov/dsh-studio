@@ -398,7 +398,7 @@ and runs last. Keep shared registration, generated output, and repository-wide c
 
 ## 16. Host integration, recovery, and operator guidance (serial) — `packages/plugin-backlog/src/host/`, `packages/plugin-backlog/assets/`, `packages/plugin-backlog/test/`
 
-- [ ] 16.1 Implement the shared durable journal and checkout coordination in `state.ts`, `checkout.ts`,
+- [x] 16.1 Implement the shared durable journal and checkout coordination in `state.ts`, `checkout.ts`,
       `tools.ts`, and `index.ts`. Persist issue reservations, deliveries, participation, publication intents
       and confirmations, claims, batches, assignments, consumed review identities, archive relationships,
       merges, release membership, and incidents in the automation checkout's private state. Enforce one live
