@@ -9433,6 +9433,41 @@ export function apply(ctx, config = {}, observers) {
                         return undefined;
                     }
                 };
+                /** One answer batch parsed the way the goal host hashes it. */
+                const answerDigestOfText = (text) => {
+                    try {
+                        const value = JSON.parse(text);
+                        if (!isRecord(value) || !Array.isArray(value.answers)) {
+                            return undefined;
+                        }
+                        const answers = [];
+                        for (const raw of value.answers) {
+                            if (!isRecord(raw) || typeof raw.id !== 'string')
+                                return undefined;
+                            const selected = Array.isArray(raw.selected)
+                                ? raw.selected.filter((entry) => typeof entry === 'string')
+                                : [];
+                            answers.push({
+                                id: raw.id,
+                                selected,
+                                custom: typeof raw.custom === 'string' ? raw.custom : '',
+                            });
+                        }
+                        return createHash('sha256')
+                            .update(JSON.stringify([...answers]
+                            .map((answer) => ({
+                            id: answer.id,
+                            selected: [...answer.selected],
+                            custom: answer.custom,
+                        }))
+                            .sort((left, right) => left.id.localeCompare(right.id))))
+                            .digest('hex')
+                            .slice(0, 32);
+                    }
+                    catch {
+                        return undefined;
+                    }
+                };
                 /** The question ids one sent `ask_user_question` arguments value names. */
                 const askedIdsOf = (raw) => {
                     try {
@@ -9477,10 +9512,15 @@ export function apply(ctx, config = {}, observers) {
                                 const raw = typeof event.data.arguments === 'string'
                                     ? JSON.parse(event.data.arguments)
                                     : event.data.arguments;
-                                if (isRecord(raw) && isRecord(raw.bottleneck)) {
-                                    const action = typeof raw.bottleneck.action === 'string' ? raw.bottleneck.action : undefined;
-                                    const id = typeof raw.bottleneck.id === 'string' ? raw.bottleneck.id : undefined;
+                                if (isRecord(raw)) {
                                     const outcome = typeof raw.outcome === 'string' ? raw.outcome : undefined;
+                                    const bottleneck = isRecord(raw.bottleneck) ? raw.bottleneck : undefined;
+                                    const action = bottleneck !== undefined && typeof bottleneck.action === 'string'
+                                        ? bottleneck.action
+                                        : undefined;
+                                    const id = bottleneck !== undefined && typeof bottleneck.id === 'string'
+                                        ? bottleneck.id
+                                        : undefined;
                                     if (action !== undefined || id !== undefined || outcome === 'done') {
                                         checkpointPlanCalls.set(callId, {
                                             ...(action === undefined ? {} : { action }),
@@ -9526,21 +9566,24 @@ export function apply(ctx, config = {}, observers) {
                             continue;
                         if (event.data?.message?.isError === true || !askCalls.has(callId))
                             continue;
-                        const answered = answerIdsOf(textOf(event.data?.message?.content));
+                        const contentText = textOf(event.data?.message?.content);
+                        const answered = answerIdsOf(contentText);
                         if (answered !== undefined) {
                             pendingAskCalls.delete(callId);
+                            const answerDigest = answerDigestOfText(contentText);
                             replies.push({
                                 askCallId: callId,
                                 order: index,
-                                ...(typeof event.seq === 'number'
-                                    ? { seq: event.seq }
-                                    : {}),
+                                seq: typeof event.seq === 'number'
+                                    ? event.seq
+                                    : index,
                                 questionIds: askQuestionIdsByCall.get(callId) ?? answered,
-                                answeredIds: selectedIdsOf(textOf(event.data?.message?.content)) ?? [],
+                                answeredIds: selectedIdsOf(contentText) ?? [],
+                                ...(answerDigest === undefined ? {} : { answerDigest }),
                                 turn,
                             });
                         }
-                        else if (/pending/iu.test(textOf(event.data?.message?.content))) {
+                        else if (/pending/iu.test(contentText)) {
                             pendingAskCalls.add(callId);
                         }
                         continue;
@@ -9561,20 +9604,17 @@ export function apply(ctx, config = {}, observers) {
                     pendingAskCalls.delete(source.callId);
                     // The reply carries its own answer batch: its question ids prove
                     // which questions it actually answered.
+                    const replyText = typeof event.data?.text === 'string' ? event.data.text : textOf(event.data?.content);
+                    const replyDigest = answerDigestOfText(replyText);
                     replies.push({
                         askCallId: source.callId,
                         order: index,
-                        ...(typeof event.seq === 'number'
-                            ? { seq: event.seq }
-                            : {}),
-                        questionIds: askQuestionIdsByCall.get(source.callId) ??
-                            answerIdsOf(typeof event.data?.text === 'string'
-                                ? event.data.text
-                                : textOf(event.data?.content)) ??
-                            [],
-                        answeredIds: selectedIdsOf(typeof event.data?.text === 'string'
-                            ? event.data.text
-                            : textOf(event.data?.content)) ?? [],
+                        seq: typeof event.seq === 'number'
+                            ? event.seq
+                            : index,
+                        questionIds: askQuestionIdsByCall.get(source.callId) ?? answerIdsOf(replyText) ?? [],
+                        answeredIds: selectedIdsOf(replyText) ?? [],
+                        ...(replyDigest === undefined ? {} : { answerDigest: replyDigest }),
                         turn,
                     });
                 }
@@ -9601,28 +9641,32 @@ export function apply(ctx, config = {}, observers) {
                             record.digest === expected.digest &&
                             checkpointRecordDigest(record) === expected.digest &&
                             Array.isArray(record.decisions)) {
-                            const keys = new Set();
-                            const decisionKeys = Array.isArray(record.decisionKeys) ? record.decisionKeys : [];
-                            // A keyed record matches only its full ask+question pair; the
-                            // display ids are clipped and redacted and can collide.
-                            const keyed = Array.isArray(record.decisionKeys);
-                            for (const [position, entry] of record.decisions.entries()) {
-                                if (!isRecord(entry) || entry.kind !== 'answered')
-                                    continue;
-                                if (typeof entry.askCallId !== 'string' || typeof entry.id !== 'string')
-                                    continue;
-                                if (keyed) {
+                            const answers = new Map();
+                            if (Array.isArray(record.decisionKeys)) {
+                                const decisionKeys = record.decisionKeys;
+                                for (const [position, entry] of record.decisions.entries()) {
+                                    if (!isRecord(entry) || entry.kind !== 'answered')
+                                        continue;
+                                    if (typeof entry.askCallId !== 'string' || typeof entry.id !== 'string') {
+                                        continue;
+                                    }
                                     const key = decisionKeys[position];
                                     if (isRecord(key) &&
                                         typeof key.id === 'string' &&
-                                        typeof key.askCallId === 'string') {
-                                        keys.add(`${key.askCallId}\u0000${key.id}`);
+                                        typeof key.askCallId === 'string' &&
+                                        typeof key.answerSeq === 'number' &&
+                                        Number.isSafeInteger(key.answerSeq) &&
+                                        typeof key.answerDigest === 'string' &&
+                                        /^[a-f0-9]{32}$/u.test(key.answerDigest)) {
+                                        answers.set(`${key.askCallId}\u0000${key.id}`, {
+                                            answerSeq: key.answerSeq,
+                                            answerDigest: key.answerDigest,
+                                        });
                                     }
-                                    continue;
                                 }
-                                keys.add(`${entry.askCallId}\u0000${entry.id}`);
                             }
-                            saved = { keys, order: expected.order };
+                            if (answers.size > 0)
+                                saved = { answers, order: expected.order };
                         }
                     }
                     catch {
@@ -9695,14 +9739,22 @@ export function apply(ctx, config = {}, observers) {
                     })) {
                         return true;
                     }
+                    if (reply.answerDigest === undefined)
+                        return false;
+                    const answerSeq = reply.seq;
+                    const answerDigest = reply.answerDigest;
                     for (let turn = reply.turn; turn <= payload.turn; turn += 1) {
                         const saved = savedAnswerKeys(turn);
                         // An earlier checkpoint cannot settle a later answer event.
                         if (saved === undefined || saved.order <= reply.order)
                             continue;
                         const calls = linkedCalls(reply.askCallId);
-                        if (reply.questionIds.every((id) => calls.some((call) => saved.keys.has(`${call}\u0000${id}`) ||
-                            saved.keys.has(`${identity(call)}\u0000${identity(id)}`)))) {
+                        if (reply.questionIds.every((id) => calls.some((call) => {
+                            const pair = saved.answers.get(`${identity(call)}\u0000${identity(id)}`);
+                            return (pair !== undefined &&
+                                pair.answerSeq === answerSeq &&
+                                pair.answerDigest === answerDigest);
+                        }))) {
                             return true;
                         }
                     }
