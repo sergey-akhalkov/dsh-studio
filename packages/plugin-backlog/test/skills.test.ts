@@ -15,6 +15,37 @@ function prose(text: string): string {
 }
 
 describe('backlog job skills', () => {
+  it('rejects obsolete change quotas and H2 approval instructions', () => {
+    for (const name of [
+      'backlog',
+      'backlog-proposal',
+      'backlog-implementation',
+      'backlog-monitor',
+    ]) {
+      const text = prose(skill(name))
+      expect(text).not.toContain('per-run cap')
+      expect(text).not.toContain('compose the capped batch')
+      expect(text).not.toContain('at most the cap')
+      expect(text).not.toContain('H2 approval are the merge permission')
+      expect(text).not.toContain("waits for the owner's `APPROVED` review on H2")
+      expect(text).not.toContain('the implementation H1/H2 approvals')
+    }
+    for (const name of [
+      'backlog',
+      'backlog-proposal',
+      'backlog-implementation',
+      'backlog-monitor',
+    ]) {
+      const text = prose(skill(name))
+      expect(text).toMatch(/openspec-(explore|propose|apply)/u)
+      expect(text).toMatch(
+        /no change-count cap|uncapped|never requests H2 approval|single approval|one approval|single-approval/u,
+      )
+    }
+    expect(prose(skill('backlog'))).toContain('target: new_once')
+    expect(prose(skill('backlog'))).toContain('sessionId')
+  })
+
   it('proposal: approved-only selection, one plan PR per change, owner review approval', () => {
     const text = prose(skill('backlog-proposal'))
     expect(text).toContain('approved for work')

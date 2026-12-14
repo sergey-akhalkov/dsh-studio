@@ -2387,7 +2387,7 @@ describe('stage reports, routing marker, and label transitions', () => {
     for (const body of [
       'sessionId=abcdef123456',
       'assistant: personal session message',
-      'See C:\\Users\\owner\\private.txt',
+      ['See C:', '\\\\', 'Users', '\\', 'owner', '\\', 'private.txt'].join(''),
       'client_secret=synthetic-example',
     ]) {
       await expect(

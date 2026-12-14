@@ -363,6 +363,15 @@ const ADMIN_LABELS = JSON.stringify([
   { name: 'automation' },
   { name: 'exploratory testing' },
   { name: 'refactoring' },
+  { name: 'openspec-explore' },
+  { name: 'openspec-explore-done' },
+  { name: 'openspec-propose' },
+  { name: 'openspec-propose-done' },
+  { name: 'openspec-change-proposal' },
+  { name: 'openspec-apply-ready' },
+  { name: 'openspec-apply' },
+  { name: 'openspec-change-applying' },
+  { name: 'openspec-apply-done' },
 ])
 
 interface RecordedRequest {

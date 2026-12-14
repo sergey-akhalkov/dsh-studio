@@ -1111,6 +1111,67 @@ describe('persistent issue sessions', () => {
       }),
     ).rejects.toThrow(/already participates in change "shared-change"/u)
   })
+
+  it('registry sync preserves issue tasks and installation creates no schedules', async () => {
+    const schedule = new FakeSchedule()
+    const checkout = await tempCheckout()
+    const issue = await ensureIssueTask({
+      root: checkout,
+      registryRoot: ROOT,
+      repository,
+      issue: 7,
+      schedule,
+    })
+    expect(schedule.creates).toHaveLength(1)
+    expect(schedule.creates[0]?.targetKind).toBe('new_once')
+    const config = parseBacklogConfig(
+      JSON.stringify({
+        jobs: [
+          { id: 'proposal', enabled: true },
+          { id: 'exploratory', enabled: false },
+          { id: 'refactoring', enabled: false },
+          { id: 'implementation', enabled: false },
+          { id: 'monitor', enabled: true },
+        ],
+      }),
+      ROOT,
+    )
+    const first = await applyBacklogTasks({
+      config,
+      checkoutPath: checkout,
+      registryRoot: ROOT,
+      schedule,
+    })
+    expect(first.created.sort()).toEqual(['monitor', 'proposal'])
+    expect(schedule.tasks.some((task) => task.id === issue.taskId)).toBe(true)
+    expect((await readIssueBinding(checkout, 7))?.taskId).toBe(issue.taskId)
+    const disabled = parseBacklogConfig(
+      JSON.stringify({
+        jobs: [
+          { id: 'proposal', enabled: false },
+          { id: 'exploratory', enabled: false },
+          { id: 'refactoring', enabled: false },
+          { id: 'implementation', enabled: false },
+          { id: 'monitor', enabled: false },
+        ],
+      }),
+      ROOT,
+    )
+    const removed = await applyBacklogTasks({
+      config: disabled,
+      checkoutPath: checkout,
+      registryRoot: ROOT,
+      schedule,
+    })
+    expect(removed.removed.sort()).toEqual(['monitor', 'proposal'])
+    expect(schedule.tasks.map((task) => task.id)).toEqual([issue.taskId])
+    // Disabling registry jobs preserves the issue binding and session for recovery.
+    expect(await readIssueBinding(checkout, 7)).toMatchObject({
+      taskId: issue.taskId,
+      repository,
+      issue: 7,
+    })
+  })
 })
 
 describe('performance-tuning task delivery', () => {
