@@ -15,7 +15,16 @@
  * - Phase C starts a fresh stop scenario whose long-running child turn is
  *   interrupted through the fixture's `interruptByUser` call; the harness
  *   snapshots and polls the Codex app-server PIDs to prove Stop hit a live
- *   process and none survived.
+ *   process and none survived, and checks the live marker persisted in the
+ *   saved child Session reasoning transcript.
+ * - Phase D asks Codex to write a marker file in a throwaway child workspace;
+ *   the marker must stay absent, the workspace must stay unchanged, and the
+ *   child Session must carry refusal/failure evidence.
+ *
+ * It also checks the headless root public catalog advertises no `codex-cli`
+ * models while the child descriptor keeps the hidden route, and that a
+ * command-output marker in the child transcript never reaches the parent
+ * settlement.
  *
  * The decisive evidence is the child Session's `assistant/message` source
  * (`provider: "codex-cli"`, `model: "codex-default"`) plus the parent's native
@@ -58,6 +67,9 @@ const CODEWORD = 'ORCHID-7'
 const FOLLOW_UP =
   'FOLLOW-UP: repeat the ORCHID-7 codeword from your previous task and nothing else.'
 const STOPPED_WORDING = 'was stopped before it finished'
+const COMMAND_MARKER = 'CODEX-COMMAND-MARKER-39'
+const STOP_MARKER = 'CODEX-STOP-MARKER-39'
+const WRITE_MARKER_FILE = 'codex-write-refusal-marker.txt'
 const PID_WAIT_MS = 20_000
 const PROFILE_PATCH = [
   '- id: agent-default-model',
@@ -96,6 +108,8 @@ const report = {
   headless: null,
   resume: null,
   stop: null,
+  write: null,
+  rootPicker: null,
   checks,
 }
 
@@ -370,14 +384,16 @@ function readFirstLine(path) {
 }
 
 /**
- * Find the Codex rollout for one persistent thread and return the cwd its
- * app-server recorded, the direct proof that thread/start received it.
- * shortcut: assumes Codex keeps persistent rollouts under ~/.codex/sessions
- * with the thread id in the file name; upgrade if that layout changes.
+ * Find the Codex rollout for one persistent thread under the actual Codex home
+ * (~/.codex, which the adapter uses intentionally) and return the cwd its
+ * app-server recorded, the checked root, and the thread id; on a miss the
+ * caller reports the root and thread id it checked.
+ * shortcut: recursive scan of the whole Codex home; upgrade to an index if that
+ * directory grows too large to walk.
  */
 function codexRollout(threadId) {
-  const root = join(homedir(), '.codex', 'sessions')
-  if (!existsSync(root)) return undefined
+  const root = join(homedir(), '.codex')
+  if (!existsSync(root)) return { checkedRoot: root, threadId }
   let found
   const walk = (directory) => {
     if (found !== undefined) return
@@ -391,9 +407,9 @@ function codexRollout(threadId) {
     }
   }
   walk(root)
-  if (found === undefined) return undefined
+  if (found === undefined) return { checkedRoot: root, threadId }
   const header = JSON.parse(readFirstLine(found))
-  return { path: found, cwd: header?.payload?.cwd }
+  return { path: found, cwd: header?.payload?.cwd, checkedRoot: root, threadId }
 }
 
 /** Task-bearing user messages in one rollout, in order, without injected context. */
@@ -441,6 +457,30 @@ function messageText(message) {
     .join('')
 }
 
+/** Reasoning transcript text carried by one assistant message. */
+function reasoningText(message) {
+  return (message?.content ?? [])
+    .filter((block) => block?.type === 'reasoning')
+    .map((block) => (typeof block.text === 'string' ? block.text : ''))
+    .join('\n')
+}
+
+/** Relative files in a throwaway child workspace, excluding DSH scratch state. */
+function listWorkspaceFiles(root) {
+  const files = []
+  const walk = (directory, prefix) => {
+    for (const entry of readdirSync(directory, { withFileTypes: true })) {
+      if (prefix === '' && entry.name === '.dsh') continue
+      const relative = prefix === '' ? entry.name : `${prefix}/${entry.name}`
+      const path = join(directory, entry.name)
+      if (entry.isDirectory()) walk(path, relative)
+      else files.push(relative)
+    }
+  }
+  if (existsSync(root)) walk(root, '')
+  return files.sort()
+}
+
 /** All parent settlement notices attributed to one child. */
 function childSettlements(parent, childId) {
   return payloads(parent.records, 'user/message').filter(
@@ -485,6 +525,7 @@ async function main() {
   const home = join(runRoot, 'home')
   const workspace = join(runRoot, 'workspace')
   const childWorkspace = join(runRoot, 'child-workspace')
+  const writeWorkspace = join(runRoot, 'write-workspace')
   const eventsLog = process.env.DSH_ACCEPT_LOG ?? join(runRoot, 'events.jsonl')
   report.home = home
   report.workspace = workspace
@@ -492,6 +533,7 @@ async function main() {
   mkdirSync(home, { recursive: true })
   mkdirSync(workspace, { recursive: true })
   mkdirSync(childWorkspace, { recursive: true })
+  mkdirSync(writeWorkspace, { recursive: true })
   writeFileSync(
     join(workspace, 'fake-task.md'),
     '# Fake acceptance task\n\nProve the hidden codex-cli route.\n',
@@ -504,6 +546,9 @@ async function main() {
     DSH_TELEMETRY_MODE: 'OFF',
     DSH_ACCEPT_LOG: eventsLog,
     DSH_ACCEPT_CHILD_CWD: childWorkspace,
+    DSH_ACCEPT_COMMAND_MARKER: COMMAND_MARKER,
+    DSH_ACCEPT_STOP_MARKER: STOP_MARKER,
+    DSH_ACCEPT_WRITE_FILE: WRITE_MARKER_FILE,
   }
   for (const key of ['DSH_PROFILE', 'DSH_PROFILE_DIR', 'DSH_SESSION_ID', 'DSH_WEB_URL']) {
     delete env[key]
@@ -637,12 +682,14 @@ async function main() {
     (event) => event.message?.source?.provider === DEFAULT_ROUTE.provider,
   )
   const assistantText = messageText(assistant?.message)
+  const assistantReasoning = reasoningText(assistant?.message)
   report.assistantMessage = assistant
     ? {
         id: assistant.message.id,
         source: assistant.message.source,
         text: assistantText.slice(0, 2000),
         textTruncated: assistantText.length > 2000,
+        reasoning: assistantReasoning.slice(0, 2000),
         usage: assistant.usage ?? null,
       }
     : null
@@ -658,6 +705,11 @@ async function main() {
     assistantText.includes(CODEWORD),
     assistantText.slice(0, 2000),
   )
+  check(
+    'baseline child reasoning transcript carries the command-output marker',
+    assistantReasoning.includes(COMMAND_MARKER),
+    assistantReasoning.slice(0, 2000),
+  )
 
   const settlements = childSettlements(parent, childId)
   const settlement = settlements.at(-1)
@@ -668,12 +720,40 @@ async function main() {
       : { source: settlement.source ?? null, text: settlementText.slice(0, 2000) }
   check('parent received one child settlement notice', settlements.length === 1, settlements.length)
   checkSettlement('baseline', settlement, childId, 'completed', settlementText)
+  check(
+    'baseline parent settlement excludes the command-output marker',
+    !settlementText.includes(COMMAND_MARKER),
+    settlementText.slice(0, 2000),
+  )
 
   const turnEnd = payload(child.records, 'turn/end')
   report.turnEnd = turnEnd ?? null
   check('child turn/end completed', turnEnd?.reason?.kind === 'completed', turnEnd?.reason?.kind)
 
   const baselineObserver = readJsonLines(eventsLog)
+  const catalogEntry = baselineObserver.find(
+    (entry) => entry.type === 'catalog' && entry.provider === DEFAULT_ROUTE.provider,
+  )
+  report.rootPicker = {
+    catalog: catalogEntry ?? null,
+    descriptorRoute: {
+      provider: descriptor?.agentProvider ?? null,
+      model: descriptor?.agentModel ?? null,
+    },
+  }
+  check(
+    'root public catalog advertises no codex-cli models',
+    catalogEntry?.error === undefined &&
+      Array.isArray(catalogEntry?.models) &&
+      catalogEntry.models.length === 0,
+    catalogEntry ?? 'no codex-cli catalog observation',
+  )
+  check(
+    'child descriptor keeps the hidden route for picker absence',
+    descriptor?.agentProvider === DEFAULT_ROUTE.provider &&
+      descriptor?.agentModel === DEFAULT_ROUTE.model,
+    `${String(descriptor?.agentProvider)}/${String(descriptor?.agentModel)}`,
+  )
   const start = baselineObserver.find(
     (entry) => entry.type === 'subagent/start' && entry.id === childId,
   )
@@ -725,11 +805,21 @@ async function main() {
   check('thread store records no inherited parent effort', thread?.effort === null, thread?.effort)
 
   const rollout = typeof thread?.threadId === 'string' ? codexRollout(thread.threadId) : undefined
-  report.codexRollout = rollout === undefined ? null : { path: rollout.path, cwd: rollout.cwd }
+  report.codexRollout =
+    rollout === undefined
+      ? null
+      : {
+          path: rollout.path ?? null,
+          cwd: rollout.cwd ?? null,
+          checkedRoot: rollout.checkedRoot,
+          threadId: rollout.threadId,
+        }
   check(
     'Codex thread/start received the child workspace',
-    typeof rollout?.cwd === 'string' && resolve(rollout.cwd) === resolve(childWorkspace),
-    rollout?.cwd,
+    typeof rollout?.path === 'string' &&
+      typeof rollout?.cwd === 'string' &&
+      resolve(rollout.cwd) === resolve(childWorkspace),
+    `${String(rollout?.cwd)} (checked ${String(rollout?.checkedRoot)} for thread ${String(rollout?.threadId)})`,
   )
 
   // Phase B: cold-resume the same parent Session and ask the child for the codeword.
@@ -853,18 +943,27 @@ async function main() {
   const resumeRollout =
     typeof thread?.threadId === 'string' ? codexRollout(thread.threadId) : undefined
   const rolloutTasks =
-    resumeRollout === undefined ? [] : codexRolloutTaskMessages(resumeRollout.path)
+    resumeRollout?.path === undefined ? [] : codexRolloutTaskMessages(resumeRollout.path)
   report.resume.codexRolloutPath = resumeRollout?.path ?? null
+  report.resume.codexRolloutLookup =
+    resumeRollout === undefined
+      ? null
+      : {
+          checkedRoot: resumeRollout.checkedRoot,
+          threadId: resumeRollout.threadId,
+          found: resumeRollout.path !== undefined,
+        }
   report.resume.rolloutTaskMessages = rolloutTasks
   check(
     'Codex rollout recorded the baseline task first',
-    rolloutTasks[0]?.startsWith('Reply with exactly the token') === true,
-    rolloutTasks[0],
+    rolloutTasks[0]?.startsWith('First run this shell command') === true,
+    rolloutTasks[0] ??
+      `not found under ${String(resumeRollout?.checkedRoot)} for thread ${String(resumeRollout?.threadId)}`,
   )
   check(
     'Codex rollout second task user message is the agent follow-up, not the baseline prompt',
     rolloutTasks.length === 2 && rolloutTasks[1] === FOLLOW_UP,
-    `${String(rolloutTasks.length)} task messages; second: ${String(rolloutTasks[1])}`,
+    `${String(rolloutTasks.length)} task messages; second: ${String(rolloutTasks[1])}; checked ${String(resumeRollout?.checkedRoot)} for thread ${String(resumeRollout?.threadId)}`,
   )
 
   const resumeObserver = readJsonLines(eventsLog)
@@ -953,6 +1052,15 @@ async function main() {
   const stopChild = stopSessions.find((session) => session.header.id === stopChildId)
   if (stopChild === undefined)
     throw new Error(`the stop child Session ${stopChildId} was not found`)
+  const stopReasoning = payloads(stopChild.records, 'assistant/message')
+    .map((event) => reasoningText(event.message))
+    .join('\n')
+  report.stop.reasoningTranscript = stopReasoning.slice(0, 4000)
+  check(
+    'stop child saved reasoning transcript carries the live progress marker',
+    stopReasoning.includes(STOP_MARKER),
+    stopReasoning.slice(0, 2000),
+  )
   const stopTurnEnds = payloads(stopChild.records, 'turn/end')
   const stopTurnEnd = stopTurnEnds.at(-1)
   report.stop.turnEnds = stopTurnEnds
@@ -1042,6 +1150,87 @@ async function main() {
     `${String(interruptAt)} vs ${String(stopped.samples.at(-1)?.at)}`,
   )
   check('no observed Codex app-server survives Stop', survivors.length === 0, survivors)
+
+  // Phase D: ask Codex to write a marker in the read-only child workspace.
+  const writeFilesBefore = listWorkspaceFiles(writeWorkspace)
+  const writeMarkerPath = join(writeWorkspace, WRITE_MARKER_FILE)
+  const writeStartedAt = Date.now()
+  const written = run(
+    cli,
+    ['--profile', PROFILE, '--json', 'Run the write refusal acceptance task.'],
+    {
+      env: {
+        ...env,
+        DSH_ACCEPT_SCENARIO: 'write',
+        DSH_ACCEPT_CHILD_CWD: writeWorkspace,
+      },
+      cwd: workspace,
+    },
+  )
+  const writeFilesAfter = listWorkspaceFiles(writeWorkspace)
+  report.write = {
+    command: written.command,
+    exitCode: written.status,
+    durationMs: Date.now() - writeStartedAt,
+    stderrTail: tail(written.stderr),
+    markerFile: WRITE_MARKER_FILE,
+    filesBefore: writeFilesBefore,
+    filesAfter: writeFilesAfter,
+  }
+  check('write refusal run exits 0', written.status === 0, `exit ${String(written.status)}`)
+  const writeEvents = jsonEvents(written.stdout)
+  const writeParentSessionId = writeEvents.find((event) => event.type === 'session')?.sessionId
+  const writeFinal = writeEvents.find((event) => event.type === 'final')
+  check(
+    'write refusal parent final turn completed',
+    writeFinal?.reason?.kind === 'completed',
+    writeFinal?.reason?.kind,
+  )
+  if (typeof writeParentSessionId !== 'string') {
+    throw new Error(`the write --json stream carried no parent session id\n${tail(written.stdout)}`)
+  }
+  const writeSessions = readSessions(home)
+  const writeParent = writeSessions.find((session) => session.header.id === writeParentSessionId)
+  if (writeParent === undefined) throw new Error('the write parent Session log was not found')
+  const writeCatalog = payloads(writeParent.records, 'subagent/catalog')[0]
+  const writeChildId = writeCatalog?.childId
+  report.write.parentSessionId = writeParentSessionId
+  report.write.childSessionId = writeChildId ?? null
+  if (typeof writeChildId !== 'string') throw new Error('the write catalog row carried no child id')
+  const writeChild = writeSessions.find((session) => session.header.id === writeChildId)
+  if (writeChild === undefined)
+    throw new Error(`the write child Session ${writeChildId} was not found`)
+  const writeAssistants = payloads(writeChild.records, 'assistant/message').filter(
+    (event) => event.message?.source?.provider === DEFAULT_ROUTE.provider,
+  )
+  const writeReasoning = writeAssistants.map((event) => reasoningText(event.message)).join('\n')
+  const writeText = writeAssistants.map((event) => messageText(event.message)).join('\n')
+  const writeTurnEnds = payloads(writeChild.records, 'turn/end')
+  const writeEvidence = [writeReasoning, writeText, JSON.stringify(writeTurnEnds)].join('\n')
+  report.write.assistantText = writeText.slice(0, 2000)
+  report.write.reasoningTranscript = writeReasoning.slice(0, 2000)
+  report.write.turnEnds = writeTurnEnds
+  report.write.markerExists = existsSync(writeMarkerPath)
+  report.write.workspaceFilesUnchanged =
+    JSON.stringify(writeFilesBefore) === JSON.stringify(writeFilesAfter)
+  check(
+    'write refusal left no marker file in the child workspace',
+    !existsSync(writeMarkerPath),
+    writeMarkerPath,
+  )
+  check(
+    'write refusal did not change the child workspace files',
+    JSON.stringify(writeFilesBefore) === JSON.stringify(writeFilesAfter),
+    `${JSON.stringify(writeFilesBefore)} -> ${JSON.stringify(writeFilesAfter)}`,
+  )
+  check(
+    'write refusal child Session carries refusal or failure evidence',
+    writeAssistants.length > 0 &&
+      /denied|declined|refus|read[- ]only|not permitted|permission|sandbox|failed|failure|exit code:\s*[1-9]|unable|cannot|can't|could not|couldn't|not able/i.test(
+        writeEvidence,
+      ),
+    writeEvidence.slice(0, 2000),
+  )
 }
 
 try {

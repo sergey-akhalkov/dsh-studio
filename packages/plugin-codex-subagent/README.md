@@ -56,8 +56,13 @@ child on the hidden `codex-cli` route:
 
 The route advertises no public model, so Codex never appears in the root Session
 model picker or `/model`; only the visible child pins the exact internal route.
-The child runs in Codex's fixed read-only sandbox with non-interactive
-approvals, and the bundle registers no write route.
+The child and review children run on the single active adapter path with the
+local permission mode `approve-for-me`, which sends `approvalPolicy: 'on-request'`,
+`approvalsReviewer: 'auto_review'`, and `sandbox: 'read-only'` on every
+`thread/start` and `thread/resume` (never `approvalPolicy: 'never'`), and the
+bundle registers no write route. Interactive server requests are declined or
+cancelled, permission grants denied, user input answered empty, and MCP
+elicitations declined by the adapter.
 
 ## Target model and reasoning effort
 
@@ -109,7 +114,9 @@ shows token usage when the Codex app-server reports it, delivers the native sett
 accepts Stop, and supports cold resume. The tool returns the child name immediately; the final
 answer arrives later as the settlement notice that starts a new turn. Use `send_message` to steer
 the child while it runs or continue its conversation after it finishes; Stop from its row aborts the
-active Codex turn and disposes the app-server.
+active Codex turn and disposes the app-server. Completed transcript items and assistant deltas
+stream into one reasoning block while the turn is active, with a monotonic cursor and one block
+close, so progress already received before Stop remains in the child Session transcript.
 
 Parameters: `prompt` (required, the complete self-contained task), `description` (required, the
 short task label shown in the row), `name` (optional child name), and `cwd` (optional initial
@@ -133,11 +140,17 @@ cwd/model/effort match values (no prompt text, credentials, or tokens). A follow
 thread when those values match; a missing, corrupt, or mismatched record starts a fresh persistent
 thread. A live resume or protocol failure fails the turn. The store is scratch: deleting it loses
 follow-up continuity, not the child Session or its transcript. One DSH model request maps to at most
-one Codex turn; automatic retries are disabled.
+one Codex turn; automatic retries are disabled. A request carrying a DSH `purpose` (for example
+`session-title`) is auxiliary: it starts a private `ephemeral: true` thread in the same child cwd
+with the same route and never looks up, resumes, or writes the child thread store.
 
-The visible child runs Codex in the fixed read-only sandbox. The durable transcript can contain
-command output, file content, or diffs Codex read, so it is as sensitive as any native tool
-transcript; the adapter adds no credentials and writes none to the thread store or logs.
+The visible child and review children share the fixed permission wire above: `approve-for-me`
+maps to `approvalPolicy: 'on-request'`, `approvalsReviewer: 'auto_review'`, and
+`sandbox: 'read-only'`, and the adapter never sends `approvalPolicy: 'never'` on the active path.
+Interactive Codex requests get declined/cancelled, denied, or empty unattended responses. The
+durable transcript can contain command output, file content, or diffs Codex read, so it is as
+sensitive as any native tool transcript; the adapter adds no credentials and writes none to the
+thread store or logs.
 
 ## Configuration
 
@@ -161,8 +174,9 @@ Example with explicit defaults:
 ```
 
 The model and effort belong to this row or the review reviewer's `agentOptions`; subscription,
-auth, sandbox defaults, MCP servers, and skills come from the bundled CLI and the
-user's Codex home. The visible child uses `codex-default` when the row leaves
+auth, MCP servers, and skills come from the bundled CLI and the
+user's Codex home. Sandbox and approval wire fields are fixed by the active adapter path as above,
+not read from the user's Codex config. The visible child uses `codex-default` when the row leaves
 `model` unset. The same row registers the internal adapter, the status tool, and
 the visible tool; a profile patch replaces the whole `config` object. The adapter passes no
 `mcp_servers.*` override: an MCP server configured in `~/.codex` runs with its own approvals
@@ -174,10 +188,11 @@ operations.
 The visible child starts one app-server per model request and runs one turn on its
 persisted thread, so each follow-up costs another Codex request. Reviews are slow
 by nature and occupy a native reviewer child; the rules engine's task progress
-note is the cheap alternative. The user's Codex sandbox and config govern the
-child's permissions; the fork adds no approval UI and grants nothing
-interactively. The visible child is read-only; no write route is registered, so
-no Codex turn edits files. Child `stderr` is drained and never forwarded, so
+note is the cheap alternative. The active path fixes Codex to the read-only
+sandbox with `approve-for-me` → `approvalPolicy: 'on-request'` and
+`approvalsReviewer: 'auto_review'`; the fork adds no approval UI, declines or
+cancels interactive requests, and grants nothing interactively. No write route
+is registered, so no Codex turn edits files. Child `stderr` is drained and never forwarded, so
 credential-bearing CLI diagnostics stay out of the Harness process logs; failures
 report structured stage/category facts and the login remedy only. Spawn argv is
 fixed; prompt text only travels over stdin. The thread store holds no prompt text
@@ -194,9 +209,13 @@ and effort, `turn/start` with text input, the `agentMessage` `final_answer`
 notification, and `turn/completed` all worked; the app-server accepted the
 `app-server --stdio` argument list with no MCP override. The hidden `codex-cli`
 adapter uses the same discovery, `--version` validation, argument list, and
-`~/.codex` login, one app-server per model request; it maps the turn
-notifications to a reasoning transcript block, the selected final answer as a
-text block, optional usage, and a terminal finish, and fails the turn
+`~/.codex` login, one app-server per model request; it streams the turn
+notifications and completed items into a reasoning transcript block with one
+monotonic cursor and one block close, emits the selected final answer as a
+text block, optional usage, and a terminal finish, filters replayed
+previous-turn requests/usage/diagnostics against the committed `turn/start`
+id, and starts auxiliary purpose requests on a private ephemeral thread. It
+fails the turn
 instead of retrying or falling back. A signed-out run is
 reported as a non-completed run with HTTP 401
 and the login next action. If a future bundled Codex version changes the
