@@ -26,13 +26,15 @@
  * Recovery
  * --------
  * A failure leaves the pending window and the plan in place; fix the cause and
- * rerun `publish`. A retry of the window resumes that saved plan, so a
- * re-collected plan cannot replace a recovery copy it did not fulfill. Inventory
- * markers reconcile a created issue whose response was lost, a comment posted
- * before a label or state update, and a label or state changed before its
- * comment. A publisher lock means another invocation is live: wait for it, or
- * after confirming no publisher is running, remove the lock file the diagnostic
- * names and retry.
+ * rerun `publish`. A retry of the window resumes that saved plan and reconciles
+ * it with the plan a re-collection submits for the same window: the recovered
+ * actions still have to land, the re-collection's new evidence and matching
+ * facts join them, and a disagreement about a published field stops the window
+ * with both copies intact. Inventory markers reconcile a created issue whose
+ * response was lost, a comment posted before a label or state update, and a
+ * label or state changed before its comment. A publisher lock means another
+ * invocation is live: wait for it, or after confirming no publisher is running,
+ * remove the lock file the diagnostic names and retry.
  *
  * Identity
  * --------
@@ -277,6 +279,63 @@ function readRecoveryPlan(file) {
     catch (error) {
         throw new RetroError(`the saved recovery plan is unusable: ${file} (${messageOf(error)}); remove it and rerun the collection`);
     }
+}
+/** One published field two plan copies must agree on before a resume merges them. */
+function agreedField(label, field, saved, current) {
+    if (saved !== undefined && current !== undefined && saved !== current) {
+        throw new RetroError(`the saved recovery plan and the re-collected plan disagree about the ${field} of ${label}; the publication is stopped with the pending window and both plans intact`);
+    }
+    return current ?? saved;
+}
+/** Merge one candidate present in both plans; a published field must agree. */
+function mergeCandidate(saved, current, position) {
+    const label = `candidate #${String(position)}`;
+    const title = agreedField(label, '"title"', saved.title, current.title);
+    const body = agreedField(label, '"body"', saved.body, current.body);
+    const comment = agreedField(label, '"comment"', saved.comment, current.comment);
+    const match = agreedField(label, '"match"', saved.match, current.match);
+    const owningChange = agreedField(label, '"owningChange"', saved.owningChange, current.owningChange);
+    const creates = title !== undefined && body !== undefined;
+    if (!creates && comment === undefined) {
+        throw new RetroError(`the saved recovery plan and the re-collected plan leave ${label} with nothing to publish; the publication is stopped with the pending window and both plans intact`);
+    }
+    if ((match !== undefined || owningChange !== undefined) && comment === undefined) {
+        throw new RetroError(`the saved recovery plan and the re-collected plan leave ${label} matched without a comment; the publication is stopped with the pending window and both plans intact`);
+    }
+    return {
+        key: saved.key,
+        rank: saved.rank,
+        ...(title === undefined ? {} : { title }),
+        ...(body === undefined ? {} : { body }),
+        ...(comment === undefined ? {} : { comment }),
+        ...(match === undefined ? {} : { match }),
+        ...(owningChange === undefined ? {} : { owningChange }),
+    };
+}
+/**
+ * Reconcile the saved recovery plan with the plan a re-collection submits for
+ * the same window. A candidate is identified by its stable key: the recovered
+ * action is still owed, while the re-collection may add new evidence and the
+ * match or owning change it found. A disagreement about a published field stops
+ * the publication before any public write or progress change.
+ */
+function reconcilePlans(recovered, current) {
+    const merged = new Map();
+    for (const candidate of recovered.candidates)
+        merged.set(candidate.key, candidate);
+    current.candidates.forEach((candidate, position) => {
+        const saved = merged.get(candidate.key);
+        merged.set(candidate.key, saved === undefined ? candidate : mergeCandidate(saved, candidate, position + 1));
+    });
+    const withheld = [...new Set([...(current.withheld ?? []), ...(recovered.withheld ?? [])])];
+    return {
+        window: current.window,
+        // The re-collection is the newest observation of the same window.
+        fullyObserved: current.fullyObserved,
+        ...(current.processed === undefined ? {} : { processed: current.processed }),
+        candidates: [...merged.values()],
+        withheld,
+    };
 }
 /** Read private progress; malformed state is reported, never silently reset. */
 export function loadProgress(file) {
@@ -1394,7 +1453,9 @@ export function publishPlan(options) {
         const consumedPlan = savedPlan;
         // A retry of a pending window resumes the plan saved for that very window:
         // a re-collection that lost the original evidence must not apply an
-        // incompatible plan and consume the recovery copy. A saved plan for
+        // incompatible plan and consume the recovery copy. The re-collection may
+        // also carry evidence the saved copy never saw, so its new candidates and
+        // matching facts are reconciled in rather than dropped. A saved plan for
         // another window is stale, not this window's recovery copy.
         const recovery = progress.pending === undefined || !existsSync(savedPlan)
             ? undefined
@@ -1402,7 +1463,7 @@ export function publishPlan(options) {
         if (recovery !== undefined &&
             recovery.window.from === window.from &&
             recovery.window.to === window.to) {
-            plan = recovery;
+            plan = reconcilePlans(recovery, plan);
         }
         const cap = retroJobCap(options.root);
         const storedPositions = readStoredPositions(options.root, window, options.readPositionsFile);
