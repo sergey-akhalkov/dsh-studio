@@ -37,8 +37,12 @@ export declare function costOf(candidate: Candidate): number | undefined;
 export declare function evaluateCandidate(candidate: Candidate): CandidateEntry;
 /** The register: every candidate gated, with shared causes counted once. */
 export declare function register(candidates: readonly Candidate[]): readonly CandidateEntry[];
-/** The whole comparison's owner basis: one mode, never mixed. */
+/** The whole comparison's owner basis: one mode over the material contenders only. */
 export declare function selectRankingMode(entries: readonly CandidateEntry[]): RankingMode;
+/** Recompute the publication gates against the mode actually selected for the comparison. */
+export declare function gateForMode(entry: CandidateEntry, mode: RankingMode): CandidateEntry;
+/** Apply one comparison mode's gates to the whole register. */
+export declare function applyModeGates(entries: readonly CandidateEntry[], mode: RankingMode): readonly CandidateEntry[];
 /** Order the register: the band winner by owner impact, plus a throughput order. */
 export declare function rankCandidates(entries: readonly CandidateEntry[]): Ranking;
 /** A gap needs observed cost, the missing measurement, and a bounded check. */

@@ -1,5 +1,5 @@
 import { buildEpisodes, clipIntervals, DEFAULT_IDLE_GAP_MINUTES, episodesOf, intervalLength, } from './episodes.js';
-import { distribution, episodeWork, overlapsWindow, percentile, usageCoverage } from './metrics.js';
+import { distribution, episodeWork, percentile, usageCoverage } from './metrics.js';
 import { addDescendants, readSessions } from './reader.js';
 import { normalizedPath, pathIsWithin } from './records.js';
 /**
@@ -57,6 +57,11 @@ function resolveProjectScope(listed, rootInput, exclude) {
     if (rootInput.trim() === '') {
         return refusal('invalid root', 'Pass the absolute main-project root the backlog registry binds.');
     }
+    // A drive-relative Windows path such as "D:" is not absolute; normalizedPath
+    // would turn it into a root-like form and broaden the population.
+    if (/^[A-Za-z]:(?:$|[^\\/])/u.test(rootInput.trim())) {
+        return refusal('invalid root', 'Extend the root to an absolute path with its separators.');
+    }
     const root = normalizedPath(rootInput);
     if (!root.startsWith('/')) {
         return refusal('invalid root', 'Extend the root to an absolute path.');
@@ -110,16 +115,34 @@ export async function collectProjectEvidence(options) {
     });
     const index = buildEpisodes(episodesOf(read.records, read.sessions), (options.idleGapMinutes ?? DEFAULT_IDLE_GAP_MINUTES) * 60_000);
     const window = { from, to };
-    const work = index.episodes
-        .map((episode) => episodeWork(episode, window))
-        .filter((entry) => overlapsWindow(entry.episode, window))
+    const allWork = index.episodes.map((episode) => episodeWork(episode, window));
+    // Keep attributed child work inside the window even when the parent episode
+    // ended before it; drop episodes that merely touch the window boundary with
+    // only closing events and no active interval, child span, or child work.
+    const boundaryClosers = new Set([
+        'step/end',
+        'turn/end',
+        'tool/result',
+        'turn/start',
+    ]);
+    const hasInWindowWork = (entry) => {
+        if (clippedSpanMs(entry.episode, window) > 0)
+            return true;
+        if (entry.activeMs > 0 || entry.childRecords.length > 0 || entry.children.length > 0) {
+            return true;
+        }
+        return entry.ownRecords.some((record) => record.time > from || !boundaryClosers.has(record.eventType));
+    };
+    const work = allWork
+        .filter(hasInWindowWork)
         .sort((left, right) => right.episode.start - left.episode.start);
     const sessions = new Set();
     for (const record of read.records) {
         if (record.time >= from && record.time < to)
             sessions.add(record.sessionId);
     }
-    const attributed = work.flatMap((entry) => [...entry.ownRecords, ...entry.childRecords]);
+    const attributed = allWork.flatMap((entry) => [...entry.ownRecords, ...entry.childRecords]);
+    const measuredUsage = work.filter((entry) => [...entry.ownRecords, ...entry.childRecords].some((record) => record.usage !== undefined));
     const evidence = {
         root: scope.root,
         window,
@@ -143,8 +166,10 @@ export async function collectProjectEvidence(options) {
         })),
         omittedEpisodes: Math.max(0, work.length - EVIDENCE_EPISODE_LIMIT),
         activeMinutes: evidenceDistribution(work.map((entry) => entry.activeMs / 60_000)),
-        durationMinutes: evidenceDistribution(work.map((entry) => clippedSpanMs(entry.episode, window) / 60_000)),
-        tokensPerEpisode: evidenceDistribution(work.map((entry) => entry.usage.total)),
+        durationMinutes: evidenceDistribution(work
+            .filter((entry) => clippedSpanMs(entry.episode, window) > 0)
+            .map((entry) => clippedSpanMs(entry.episode, window) / 60_000)),
+        tokensPerEpisode: evidenceDistribution(measuredUsage.map((entry) => entry.usage.total)),
         toolCallsPerEpisode: evidenceDistribution(work.map((entry) => entry.toolCalls)),
         coverage: usageCoverage(attributed, window),
     };

@@ -61,6 +61,20 @@ idempotent, and sync updates or removes only its owned task. The approval label 
 approval label, so an enabled job stops with the configuration as the remedy instead of publishing
 without its required label.
 
+The bound main checkout is only the read-only measurement source; the window and discarded-cursor
+journal `.dsh/backlog/performance/` and the shared publisher record
+`.dsh/backlog/publications/performance-tuning.json` both live in the automation checkout. Ranking
+selects one owner mode (`confirmed`, `estimated`, or `insufficient`) across the material contenders.
+Initial calibration is 1 current observation, 3 independent direct samples within seven days, 10 per
+side for comparative claims, 20 per side for statistical claims, 80% coverage, at most 25% relative
+uncertainty, and `Q`/`A` of at least 2 for an optimization publication. Sources without evidence
+stay explicitly unknown and unavailable build, test, CI, or interaction evidence is never a zero.
+Claiming an unfinished window resumes it: `claimed` continues with its owner attempt, `pending`
+replays the same frozen intent and candidate draft, and `published`/`quiet` are terminal; `recover`
+applies only to missed periods when no claimed or pending window exists. To stop safely, disable the
+job and run `sync`: its task is removed while existing issues, publication records, and window
+history are preserved.
+
 ## The registry
 
 ```json

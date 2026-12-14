@@ -2133,6 +2133,35 @@ describe('issue publisher', () => {
     expect(record?.findings[fingerprint]).toMatchObject({ occurrences: ['window-1'] })
   })
 
+  it('persists the cleared pending note under the lock even when the retry is capped', async () => {
+    const { root, github, config } = await setup()
+    const first = input(root, github, config, { occurrence: 'window-a', cap: 1 })
+    expect(await publishDraft(first)).toMatchObject({ action: 'created', issue: 1 })
+    const pendingCall = input(root, github, config, {
+      title: 'Second finding',
+      body: 'A finding whose create response was lost.',
+      occurrence: 'window-b',
+      runId: 'run-2',
+    })
+    const secondFingerprint = fingerprintOf('exploratory', 'Second finding')
+    github.loseCreate = true
+    await expect(publishDraft(pendingCall)).rejects.toThrow(/creating the issue failed/u)
+    expect((await readPublication(root, 'exploratory'))?.pending?.[secondFingerprint]).toBeDefined()
+    // Simulate a request that never reached the tracker: the complete list is absent.
+    github.issues = github.issues.filter((issue) => issue.number !== 2)
+    const cappedRetry = await publishDraft(
+      input(root, github, config, {
+        title: 'Second finding',
+        body: 'A finding whose create response was lost.',
+        occurrence: 'window-b',
+        runId: 'run-1',
+        cap: 1,
+      }),
+    )
+    expect(cappedRetry).toMatchObject({ action: 'capped' })
+    expect((await readPublication(root, 'exploratory'))?.pending).toBeUndefined()
+  })
+
   it('adds one comment for a new unconfirmed occurrence and none for its replay', async () => {
     const { root, github, config } = await setup()
     const first = await publishDraft(input(root, github, config, { occurrence: 'window-1' }))

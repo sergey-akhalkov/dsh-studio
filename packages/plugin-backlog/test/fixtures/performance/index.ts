@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import type { BacklogConfig } from '../../../src/host/config.ts'
 import type {
   Candidate,
@@ -141,13 +142,19 @@ export function performanceGap(overrides: Partial<MeasurementGap> = {}): Measure
 export function frozenIntent(
   overrides: Partial<FrozenPublicationIntent> = {},
 ): FrozenPublicationIntent {
+  const title =
+    overrides.title ?? '[Performance][Optimize] Workflows - eliminate repeated history verification'
+  const fingerprint = createHash('sha256')
+    .update(`performance-tuning\n${title.trim().replace(/\s+/gu, ' ').toLowerCase()}`)
+    .digest('hex')
+    .slice(0, 16)
   return {
     window: { instant: T, from: T - DAY, to: T, label: 'current' },
     mode: 'confirmed',
     type: 'optimization',
     candidateId: 'candidate-1',
-    title: '[Performance][Optimize] Workflows - eliminate repeated history verification',
-    fingerprint: '0f1e2d3c4b5a6978',
+    title,
+    fingerprint,
     occurrence: '20261214T030000Z',
     runId: 'run-1',
     intent: 'create',

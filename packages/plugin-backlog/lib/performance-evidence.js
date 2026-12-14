@@ -1,7 +1,8 @@
 import { statSync } from 'node:fs';
-import { isAbsolute, resolve } from 'node:path';
+import { isAbsolute } from 'node:path';
+import { samePath } from './checkout.js';
 import { DAY_MS, PERFORMANCE_JOB, SOURCE_NAMES, WINDOW_LABELS, } from './performance-contract.js';
-import { register, selectBaseline, selectRankingMode } from './performance-ranking.js';
+import { applyModeGates, register, selectBaseline, selectRankingMode, } from './performance-ranking.js';
 import { backlogTaskMarker, registryIdOf } from './schedule.js';
 export * from './performance-contract.js';
 /**
@@ -96,6 +97,8 @@ export function reviewCompletionObservation(record) {
         mechanism: record.mechanism,
         source: 'reviews',
         durations: completed ? [record.completedAt - record.requestedAt] : [],
+        ...(record.runId === undefined ? {} : { runId: record.runId }),
+        ...(record.limitations === undefined ? {} : { limitations: record.limitations }),
         ...(completed ? {} : { coverage: 0 }),
         refs: [
             ...(record.refs ?? []),
@@ -238,15 +241,19 @@ export function percentilesOf(durations) {
 function unique(values) {
     return [...new Set(values)];
 }
-function intersectRange(a, b) {
-    if (a === undefined)
-        return b;
+/** Order-independent range intersection with an explicit conflict state. */
+function intersectRange(a, b, conflicted) {
+    if (conflicted)
+        return { conflict: true };
     if (b === undefined)
-        return a;
+        return { ...(a === undefined ? {} : { range: a }), conflict: false };
+    if (a === undefined)
+        return { range: b, conflict: false };
     const lowerMs = Math.max(a.lowerMs, b.lowerMs);
     const upperMs = Math.min(a.upperMs, b.upperMs);
-    return upperMs >= lowerMs ? { lowerMs, upperMs } : undefined;
+    return upperMs >= lowerMs ? { range: { lowerMs, upperMs }, conflict: false } : { conflict: true };
 }
+const CLAIM_PRECEDENCE = ['direct', 'comparative', 'statistical'];
 function mergeObservations(group) {
     const first = group[0];
     if (first === undefined)
@@ -254,39 +261,60 @@ function mergeObservations(group) {
     const durations = [];
     const tasks = [];
     const ownerWaits = [];
-    const taskGraphs = [];
+    const taskGraphs = new Map();
     const baselines = [];
     const resources = [];
     const refs = [];
     const sharedMechanisms = [];
     const sources = [];
     const factors = {};
+    const runIds = new Set();
+    let fallbackSamples = 0;
     let occurrences = 0;
-    let samples = 0;
-    let baselineSamples;
+    let percentiles;
     let coverage;
     let verification;
     let gap;
     let confirmed;
     let estimated;
+    let conflictConfirmed = false;
+    let conflictEstimated = false;
+    let claim = 'direct';
     for (const observation of group) {
         sources.push(observation.source);
         durations.push(...observation.durations);
+        if (percentiles === undefined && observation.percentiles !== undefined) {
+            percentiles = observation.percentiles;
+        }
         occurrences += observation.occurrences ?? observation.durations.length;
-        samples += observation.samples ?? 1;
+        if (observation.runId !== undefined)
+            runIds.add(observation.runId);
+        else
+            fallbackSamples += observation.samples ?? 1;
+        const observationClaim = observation.claim ?? 'direct';
+        if (CLAIM_PRECEDENCE.indexOf(observationClaim) > CLAIM_PRECEDENCE.indexOf(claim)) {
+            claim = observationClaim;
+        }
         tasks.push(...(observation.tasks ?? []));
         ownerWaits.push(...(observation.ownerWaits ?? []));
-        taskGraphs.push(...(observation.taskGraphs ?? []));
-        baselines.push(...(observation.baseline === undefined ? [] : [observation.baseline]));
+        for (const graph of observation.taskGraphs ?? []) {
+            if (!taskGraphs.has(graph.id))
+                taskGraphs.set(graph.id, graph);
+        }
+        if (observation.baseline !== undefined) {
+            baselines.push({
+                ...observation.baseline,
+                ...(observation.baseline.samples === undefined && observation.baselineSamples !== undefined
+                    ? { samples: observation.baselineSamples }
+                    : {}),
+            });
+        }
         resources.push(...(observation.resources ?? []));
         refs.push(...(observation.refs ?? []));
         sharedMechanisms.push(...(observation.sharedMechanisms ?? []));
         for (const [name, factor] of Object.entries(observation.factors ?? {})) {
             if (factor !== undefined && factors[name] === undefined)
                 factors[name] = factor;
-        }
-        if (observation.baselineSamples !== undefined) {
-            baselineSamples = Math.max(baselineSamples ?? 0, observation.baselineSamples);
         }
         if (observation.coverage !== undefined) {
             coverage = Math.min(coverage ?? 1, observation.coverage);
@@ -295,30 +323,35 @@ function mergeObservations(group) {
             verification ??= observation.verification;
         if (observation.gap !== undefined)
             gap ??= observation.gap;
-        confirmed = intersectRange(confirmed, observation.ownerImpact?.confirmed);
-        estimated = intersectRange(estimated, observation.ownerImpact?.estimated);
+        const nextConfirmed = intersectRange(confirmed, observation.ownerImpact?.confirmed, conflictConfirmed);
+        conflictConfirmed = nextConfirmed.conflict;
+        confirmed = nextConfirmed.range;
+        const nextEstimated = intersectRange(estimated, observation.ownerImpact?.estimated, conflictEstimated);
+        conflictEstimated = nextEstimated.conflict;
+        estimated = nextEstimated.range;
     }
     const grouped = new Map();
     for (const resource of resources) {
         const existing = grouped.get(resource.unit);
         grouped.set(resource.unit, existing === undefined
-            ? resource
+            ? { ...resource }
             : {
                 unit: resource.unit,
                 observed: existing.observed + resource.observed,
                 optimized: existing.optimized + resource.optimized,
             });
     }
+    const samples = runIds.size + fallbackSamples;
     return {
         first,
         sources: unique(sources),
         durations,
+        ...(percentiles === undefined ? {} : { percentiles }),
         occurrences,
         samples,
-        ...(baselineSamples === undefined ? {} : { baselineSamples }),
         tasks: unique(tasks),
         ownerWaits,
-        taskGraphs,
+        taskGraphs: [...taskGraphs.values()],
         baselines,
         resources: [...grouped.values()],
         factors: factors,
@@ -335,6 +368,9 @@ function mergeObservations(group) {
                 },
             }),
         ...(gap === undefined ? {} : { gap }),
+        claim,
+        conflictConfirmed,
+        conflictEstimated,
     };
 }
 function engineeringOf(taskGraphs, candidateId) {
@@ -363,20 +399,36 @@ function candidateOf(merged, windowDays) {
     const { first } = merged;
     const perDay = 1 / windowDays;
     const baseline = selectBaseline(merged.baselines);
-    const percentiles = percentilesOf(merged.durations);
+    const percentiles = merged.percentiles ?? percentilesOf(merged.durations);
     const engineering = engineeringOf(merged.taskGraphs, first.id);
     const observedConfirmed = ownerImpactRange(merged.ownerWaits.filter((wait) => wait.basis === 'confirmed'));
     const observedEstimated = ownerImpactRange(merged.ownerWaits.filter((wait) => wait.basis === 'estimated'));
-    const confirmed = scaledRange(observedConfirmed ?? merged.ownerImpact?.confirmed, perDay);
-    const estimated = scaledRange(observedEstimated ?? merged.ownerImpact?.estimated, perDay);
+    const confirmed = merged.conflictConfirmed
+        ? undefined
+        : scaledRange(observedConfirmed ?? merged.ownerImpact?.confirmed, perDay);
+    const estimated = merged.conflictEstimated
+        ? undefined
+        : scaledRange(observedEstimated ?? merged.ownerImpact?.estimated, perDay);
+    const unknown = [
+        ...engineering.unknown,
+        ...(merged.conflictConfirmed ? ['owner-impact-conflict:confirmed'] : []),
+        ...(merged.conflictEstimated ? ['owner-impact-conflict:estimated'] : []),
+    ];
     const impact = {
         ...(confirmed === undefined ? {} : { confirmed }),
         ...(estimated === undefined ? {} : { estimated }),
         ...(engineering.engineeringMs === undefined
             ? {}
             : { engineeringMs: engineering.engineeringMs * perDay }),
-        ...(merged.resources.length === 0 ? {} : { resources: merged.resources }),
-        ...(engineering.unknown.length === 0 ? {} : { unknown: engineering.unknown }),
+        ...(merged.resources.length === 0
+            ? {}
+            : {
+                resources: merged.resources.map((resource) => ({
+                    ...resource,
+                    saving: resource.observed - resource.optimized,
+                })),
+            }),
+        ...(unknown.length === 0 ? {} : { unknown }),
     };
     const measuredExcessMs = percentiles === undefined || baseline === undefined
         ? undefined
@@ -388,10 +440,10 @@ function candidateOf(merged, windowDays) {
         component: first.component,
         lossClass: first.lossClass,
         mechanism: first.mechanism,
-        claim: first.claim ?? 'direct',
+        claim: merged.claim,
         occurrences: merged.occurrences,
         samples: merged.samples,
-        ...(merged.baselineSamples === undefined ? {} : { baselineSamples: merged.baselineSamples }),
+        ...(baseline?.samples === undefined ? {} : { baselineSamples: baseline.samples }),
         tasks: merged.tasks,
         sources: merged.sources,
         ...(percentiles === undefined ? {} : { percentiles }),
@@ -403,7 +455,40 @@ function candidateOf(merged, windowDays) {
         refs: merged.refs,
         ...(merged.verification === undefined ? {} : { verification: merged.verification }),
         ...(merged.sharedMechanisms.length === 0 ? {} : { sharedMechanisms: merged.sharedMechanisms }),
+        ...(first.interval === undefined ? {} : { interval: first.interval }),
+        ...(first.acceptance === undefined ? {} : { acceptance: first.acceptance }),
         ...(merged.gap === undefined ? {} : { gap: merged.gap }),
+    };
+}
+/** Clip an owner-wait interval and its tail-recoverable part to the window. */
+function clipOwnerWait(wait, bounds) {
+    const from = Math.max(wait.from, bounds.from);
+    const to = Math.min(wait.to, bounds.to);
+    if (to <= from)
+        return undefined;
+    const clipLength = to - from;
+    const cutFromEnd = Math.max(0, wait.to - bounds.to);
+    const clipRecoverable = (ms) => Math.max(0, Math.min(clipLength, ms - Math.min(ms, cutFromEnd)));
+    const recoverableMs = clipRecoverable(wait.recoverableMs);
+    return {
+        ...wait,
+        from,
+        to,
+        recoverableMs,
+        ...(wait.lowerMs === undefined ? {} : { lowerMs: clipRecoverable(wait.lowerMs) }),
+        ...(wait.upperMs === undefined ? {} : { upperMs: clipRecoverable(wait.upperMs) }),
+    };
+}
+/** Clip observation intervals to the observation window before aggregation. */
+function clipObservation(observation, bounds) {
+    if (observation.ownerWaits === undefined)
+        return observation;
+    return {
+        ...observation,
+        ownerWaits: observation.ownerWaits.flatMap((wait) => {
+            const clipped = clipOwnerWait(wait, bounds);
+            return clipped === undefined ? [] : [clipped];
+        }),
     };
 }
 const DEFAULT_MAX_BYTES = 64 * 1024;
@@ -436,7 +521,7 @@ export async function collectPerformanceEvidence(request, deps) {
         return failure('root', 'Pass the absolute path of the bound main project as "root"');
     }
     const root = providedRoot === undefined ? deps.boundRoot : providedRoot;
-    if (resolve(root) !== resolve(deps.boundRoot)) {
+    if (!samePath(root, deps.boundRoot)) {
         return failure('unrelated-root', 'Use the main project bound to the performance job; another checkout is not its evidence source');
     }
     if (!(deps.isDirectory ?? isDirectory)(root)) {
@@ -454,19 +539,35 @@ export async function collectPerformanceEvidence(request, deps) {
     if (recurrence === undefined) {
         return failure('recurrence', 'Use a daily UTC recurrence rule for the performance job');
     }
+    let records;
+    try {
+        records = deps.loadRecords ? await deps.loadRecords() : (deps.records ?? []);
+    }
+    catch (error) {
+        return failure('window-journal', `The performance window journal could not be read (${error instanceof Error ? error.message : String(error)}); inspect .dsh/backlog/performance/ in the automation checkout and retry`);
+    }
     const derivation = resolveWindowInstant({
-        runStart: deps.now,
+        runStart: deps.runStart ?? deps.now,
         recurrence,
-        records: deps.records,
+        records,
     });
     if (derivation.status === 'ambiguous' || derivation.status === 'not-due') {
         return failure(`window-${derivation.status}`, derivation.remedy ?? NOT_DUE_REMEDY);
+    }
+    let researchExclusions;
+    try {
+        researchExclusions = deps.loadResearchExclusions
+            ? await deps.loadResearchExclusions()
+            : (deps.researchExclusions ?? []);
+    }
+    catch (error) {
+        return failure('research-exclusions', `The research exclusion list could not be read (${error instanceof Error ? error.message : String(error)}); retry after restoring the read-only exclusion source`);
     }
     const bounds = windowBounds(derivation.instant, label);
     const windowDays = (bounds.to - bounds.from) / DAY_MS;
     const exclude = unique([
         ...(request.exclude ?? []),
-        ...(deps.researchExclusions ?? []),
+        ...researchExclusions,
         ...(deps.callerSessionId === undefined ? [] : [deps.callerSessionId]),
     ]);
     const query = {
@@ -479,101 +580,169 @@ export async function collectPerformanceEvidence(request, deps) {
     const sources = [];
     const coverage = [];
     const missing = [];
-    const observations = [];
-    for (const name of SOURCE_NAMES) {
-        const source = configured.get(name);
-        if (source === undefined) {
-            if (name === 'sessions') {
-                return failure('required-source', 'Configure the project session source for the performance evidence tool');
+    const readSources = async (evidenceQuery) => {
+        const observations = [];
+        for (const name of SOURCE_NAMES) {
+            const source = configured.get(name);
+            if (source === undefined) {
+                if (name === 'sessions') {
+                    return failure('required-source', 'Configure the project session source for the performance evidence tool');
+                }
+                sources.push({
+                    source: name,
+                    status: 'unavailable',
+                    observations: 0,
+                    reason: 'source not configured',
+                });
+                coverage.push({ area: name, covered: false, note: 'source not configured' });
+                missing.push({
+                    area: name,
+                    reason: 'source not configured; its measurements remain unknown',
+                });
+                continue;
             }
-            sources.push({
-                source: name,
-                status: 'unavailable',
-                observations: 0,
-                reason: 'source not configured',
+            let read;
+            try {
+                read = await source.read(evidenceQuery);
+            }
+            catch (error) {
+                read = { ok: false, reason: error instanceof Error ? error.message : String(error) };
+            }
+            if (!read.ok) {
+                if (name === 'sessions' || source.required) {
+                    return failure('required-source', read.remedy ??
+                        `Restore the required "${name}" source and retry; the bundle is never built from a failed required source`);
+                }
+                sources.push({ source: name, status: 'unavailable', observations: 0, reason: read.reason });
+                coverage.push({ area: name, covered: false, note: read.reason });
+                missing.push({ area: name, reason: read.reason });
+                continue;
+            }
+            const limitations = unique(read.observations.flatMap((observation) => observation.limitations ?? []));
+            sources.push({ source: name, status: 'read', observations: read.observations.length });
+            coverage.push({
+                area: name,
+                covered: true,
+                ...(limitations.length === 0 ? {} : { note: limitations.join('; ') }),
             });
-            coverage.push({ area: name, covered: false, note: 'source not configured' });
-            missing.push({ area: name, reason: 'source not configured; its measurements remain unknown' });
-            continue;
+            observations.push(...read.observations);
         }
-        let read;
-        try {
-            read = await source.read(query);
-        }
-        catch (error) {
-            read = { ok: false, reason: error instanceof Error ? error.message : String(error) };
-        }
-        if (!read.ok) {
-            if (name === 'sessions' || source.required) {
-                return failure('required-source', read.remedy ??
-                    `Restore the required "${name}" source and retry; the bundle is never built from a failed required source`);
-            }
-            sources.push({ source: name, status: 'unavailable', observations: 0, reason: read.reason });
-            coverage.push({ area: name, covered: false, note: read.reason });
-            missing.push({ area: name, reason: read.reason });
-            continue;
-        }
-        sources.push({ source: name, status: 'read', observations: read.observations.length });
-        coverage.push({ area: name, covered: true });
-        observations.push(...read.observations);
-    }
+        return { ok: true, observations };
+    };
+    const primary = await readSources(query);
+    if (!primary.ok)
+        return primary;
     const grouped = new Map();
-    for (const observation of observations) {
+    for (const rawObservation of primary.observations) {
+        const observation = clipObservation(rawObservation, bounds);
         const group = grouped.get(observation.id);
         if (group === undefined)
             grouped.set(observation.id, [observation]);
         else
             group.push(observation);
     }
+    // The current daily ranking keeps today's frequency and impact while taking
+    // independent direct repeatability samples from the seven-day window.
+    const repeatSamples = new Map();
+    if (label === 'current') {
+        const recent = windowBounds(derivation.instant, 'recent');
+        const savedSources = [...sources];
+        const savedCoverage = [...coverage];
+        const savedMissing = [...missing];
+        sources.length = 0;
+        coverage.length = 0;
+        missing.length = 0;
+        const repeat = await readSources({ ...query, from: recent.from, to: recent.to });
+        sources.length = 0;
+        coverage.length = 0;
+        missing.length = 0;
+        sources.push(...savedSources);
+        coverage.push(...savedCoverage);
+        missing.push(...savedMissing);
+        if (repeat.ok) {
+            const repeated = new Map();
+            for (const observation of repeat.observations) {
+                const group = repeated.get(observation.id);
+                if (group === undefined)
+                    repeated.set(observation.id, [observation]);
+                else
+                    group.push(observation);
+            }
+            for (const [id, group] of repeated) {
+                repeatSamples.set(id, mergeObservations(group).samples);
+            }
+        }
+    }
     const candidates = [...grouped.entries()]
         .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
-        .map(([, group]) => candidateOf(mergeObservations(group), windowDays));
+        .map(([id, group]) => {
+        const candidate = candidateOf(mergeObservations(group), windowDays);
+        const repeatSampleCount = repeatSamples.get(id);
+        return repeatSampleCount === undefined
+            ? candidate
+            : { ...candidate, samples: repeatSampleCount };
+    });
     const entries = new Map(register(candidates).map((entry) => [entry.candidate.id, entry]));
     const mode = selectRankingMode([...entries.values()]);
+    const gated = new Map(applyModeGates([...entries.values()], mode).map((entry) => [entry.candidate.id, entry]));
     const enriched = candidates.map((candidate) => {
-        const entry = entries.get(candidate.id);
+        const entry = gated.get(candidate.id);
         return { ...candidate, level: entry?.level ?? 'signal', gate: entry?.gate ?? [] };
     });
-    for (const candidate of enriched) {
-        if (candidate.percentiles === undefined) {
-            missing.push({ area: `percentiles:${candidate.id}`, reason: 'no usable sample' });
+    const baseCoverage = [...coverage];
+    const baseMissing = [...missing];
+    const bundleWith = (keptCandidates, omitted) => {
+        const bundleCoverage = [...baseCoverage];
+        const bundleMissing = [
+            ...baseMissing,
+            ...keptCandidates.flatMap((candidate) => candidate.percentiles === undefined
+                ? [{ area: `percentiles:${candidate.id}`, reason: 'no usable sample' }]
+                : []),
+        ];
+        if (omitted > 0) {
+            bundleCoverage.push({
+                area: 'candidate-bundle',
+                covered: false,
+                note: `${String(omitted)} candidate(s) omitted at the response size cap`,
+            });
+            bundleMissing.push({
+                area: 'candidate-bundle',
+                reason: `${String(omitted)} candidate(s) omitted at the response size cap`,
+            });
         }
-    }
+        return {
+            ok: true,
+            window: { from: bounds.from, to: bounds.to, label },
+            occurrence: { instant: derivation.instant, status: derivation.status },
+            mode,
+            candidates: keptCandidates,
+            sources,
+            coverage: bundleCoverage,
+            missing: bundleMissing,
+            ...(omitted === 0 ? {} : { omitted: { candidates: omitted } }),
+        };
+    };
     const maxBytes = deps.maxBytes ?? DEFAULT_MAX_BYTES;
-    const kept = [];
-    let bytes = 0;
-    let omitted = 0;
-    for (const candidate of enriched) {
-        const size = Buffer.byteLength(JSON.stringify(candidate), 'utf8') + 1;
-        if (bytes + size > maxBytes) {
-            omitted = enriched.length - kept.length;
+    let kept = [];
+    for (let index = 0; index < enriched.length; index += 1) {
+        const candidate = enriched[index];
+        if (candidate === undefined)
+            continue;
+        const trial = [...kept, candidate];
+        const trialBundle = bundleWith(trial, enriched.length - trial.length);
+        if (Buffer.byteLength(JSON.stringify(trialBundle), 'utf8') <= maxBytes) {
+            kept = trial;
+        }
+        else {
             break;
         }
-        kept.push(candidate);
-        bytes += size;
     }
-    if (omitted > 0) {
-        coverage.push({
-            area: 'candidate-bundle',
-            covered: false,
-            note: `${String(omitted)} candidate(s) omitted at the response size cap`,
-        });
-        missing.push({
-            area: 'candidate-bundle',
-            reason: `${String(omitted)} candidate(s) omitted at the response size cap`,
-        });
+    let result = bundleWith(kept, enriched.length - kept.length);
+    while (Buffer.byteLength(JSON.stringify(result), 'utf8') > maxBytes && kept.length > 0) {
+        kept = kept.slice(0, -1);
+        result = bundleWith(kept, enriched.length - kept.length);
     }
-    return {
-        ok: true,
-        window: { from: bounds.from, to: bounds.to, label },
-        occurrence: { instant: derivation.instant, status: derivation.status },
-        mode,
-        candidates: kept,
-        sources,
-        coverage,
-        missing,
-        ...(omitted === 0 ? {} : { omitted: { candidates: omitted } }),
-    };
+    return result;
 }
 const JSON_OUTPUT = {
     schema: { type: 'object', additionalProperties: true },
@@ -594,53 +763,64 @@ export function buildPerformanceEvidenceTool(seams) {
         name: 'performance_evidence',
         description: 'Collect the bounded, read-only performance evidence bundle for one observation window of the bound main project. Returns the derived window, the ranking mode, candidate measurements with their impacts and evidence references, source coverage, and explicit unknowns. It reads no transcript, never writes, and refuses a caller that is not the scheduled performance-tuning job. Omit "root" to use the bound main project.',
         parameters: {
-            window: {
-                type: 'string',
-                enum: [...WINDOW_LABELS],
-                description: 'Observation window anchored to the scheduled occurrence: current, previous, recent, or historical.',
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+                window: {
+                    type: 'string',
+                    enum: [...WINDOW_LABELS],
+                    description: 'Observation window anchored to the scheduled occurrence: current, previous, recent, or historical.',
+                },
+                root: {
+                    type: 'string',
+                    description: 'Absolute path of the bound main project. Omit in the scheduled job; the bound project is used.',
+                },
+                exclude: {
+                    type: 'array',
+                    items: { type: 'string' },
+                    description: 'Additional session ids to exclude; exclusions can only narrow the population.',
+                },
             },
-            root: {
-                type: 'string',
-                description: 'Absolute path of the bound main project. Omit in the scheduled job; the bound project is used.',
-            },
-            exclude: {
-                type: 'array',
-                items: { type: 'string' },
-                description: 'Additional session ids to exclude; exclusions can only narrow the population.',
-            },
+            required: [],
         },
         output: JSON_OUTPUT,
         async execute(args, exec) {
             const record = argumentRecord(args);
-            const callerRoot = seams.resolveRoot(exec);
-            const config = seams.readConfig(callerRoot);
-            const boundRoot = seams.mainRoot(exec);
-            if (boundRoot === undefined) {
-                return failure('unbound-project', 'Run `backlog_admin` action "bootstrap" so the performance job has its bound main project');
+            try {
+                const callerRoot = seams.resolveRoot(exec);
+                const config = seams.readConfig(callerRoot);
+                const boundRoot = seams.mainRoot(exec);
+                if (boundRoot === undefined) {
+                    return failure('unbound-project', 'Run `backlog_admin` action "bootstrap" so the performance job has its bound main project');
+                }
+                const exclude = Array.isArray(record.exclude)
+                    ? record.exclude.filter((value) => typeof value === 'string')
+                    : undefined;
+                const callerSessionId = seams.callerSessionId?.(exec);
+                return await collectPerformanceEvidence({
+                    ...(typeof record.window === 'string' ? { window: record.window } : {}),
+                    ...(typeof record.root === 'string' ? { root: record.root } : {}),
+                    ...(exclude === undefined ? {} : { exclude }),
+                }, {
+                    boundRoot,
+                    automationCheckout: callerRoot,
+                    config,
+                    callerPrompt: seams.callerPrompt(exec) ?? '',
+                    ...(callerSessionId === undefined ? {} : { callerSessionId }),
+                    now: seams.now(),
+                    ...(seams.runStart === undefined ? {} : { runStart: seams.runStart(exec) }),
+                    loadRecords: () => seams.readWindows(callerRoot),
+                    ...(seams.researchExclusions === undefined
+                        ? {}
+                        : { loadResearchExclusions: seams.researchExclusions }),
+                    sources: seams.sources,
+                    ...(seams.maxBytes === undefined ? {} : { maxBytes: seams.maxBytes }),
+                    ...(seams.isDirectory === undefined ? {} : { isDirectory: seams.isDirectory }),
+                });
             }
-            const records = await seams.readWindows(callerRoot);
-            const researchExclusions = await (seams.researchExclusions?.() ?? Promise.resolve([]));
-            const exclude = Array.isArray(record.exclude)
-                ? record.exclude.filter((value) => typeof value === 'string')
-                : undefined;
-            const callerSessionId = seams.callerSessionId?.(exec);
-            return collectPerformanceEvidence({
-                ...(typeof record.window === 'string' ? { window: record.window } : {}),
-                ...(typeof record.root === 'string' ? { root: record.root } : {}),
-                ...(exclude === undefined ? {} : { exclude }),
-            }, {
-                boundRoot,
-                automationCheckout: callerRoot,
-                config,
-                callerPrompt: seams.callerPrompt(exec) ?? '',
-                ...(callerSessionId === undefined ? {} : { callerSessionId }),
-                now: seams.now(),
-                records,
-                sources: seams.sources,
-                researchExclusions,
-                ...(seams.maxBytes === undefined ? {} : { maxBytes: seams.maxBytes }),
-                ...(seams.isDirectory === undefined ? {} : { isDirectory: seams.isDirectory }),
-            });
+            catch (error) {
+                return failure('host-input', `The performance evidence inputs could not be read (${error instanceof Error ? error.message : String(error)}); restore the Host configuration and retry`);
+            }
         },
     };
 }

@@ -1,4 +1,4 @@
-import type { EvidenceQuery, PerformanceObservation, PerformanceSource, ProjectEvidenceApi, ReviewRecord } from './performance-contract.js';
+import type { EvidenceQuery, Percentiles, PerformanceObservation, PerformanceSource, ProjectEvidenceApi, ReviewRecord } from './performance-contract.js';
 /**
  * The seven production read-only source adapters of performance evidence.
  * Each adapter reads through an injected API and never writes, never reads a
@@ -12,6 +12,9 @@ export interface WorkflowPhaseRecord {
     readonly lossClass?: string;
     readonly startedAt?: number;
     readonly completedAt?: number;
+    readonly runId?: string;
+    readonly percentiles?: Percentiles;
+    readonly limitations?: readonly string[];
     readonly occurrences?: number;
     readonly samples?: number;
     readonly baselineSamples?: number;
@@ -46,3 +49,15 @@ export interface PerformanceSourceApis {
 }
 /** Build the seven read-only adapters from injected production APIs. */
 export declare function createPerformanceSources(apis: PerformanceSourceApis): readonly PerformanceSource[];
+/**
+ * Read measured workflow phases from the project's read-only Workflows journal
+ * (`.dsh/workflows/events/*.jsonl`). Only paired phase spans are used; no
+ * transcript or event payload enters the observation.
+ */
+export declare function readWorkflowPhaseRecords(query: EvidenceQuery): Promise<readonly WorkflowPhaseRecord[]>;
+/**
+ * Read review records from the project's read-only Workflows records
+ * (`.dsh/workflows/records/**`). Completion uses the recorded settle time, not
+ * a publication time; an unfinished record contributes no duration.
+ */
+export declare function readProjectReviewRecords(query: EvidenceQuery): Promise<readonly ReviewRecord[]>;

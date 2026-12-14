@@ -1,8 +1,10 @@
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools';
 import type { BacklogConfig } from './config.js';
 import { type FrozenPublicationIntent, type PerformanceWindowRecord, type PerformanceWindowRequest, type WindowResult } from './performance-contract.js';
-/** Default lease of one performance window claim. */
+/** Default lease of one performance window claim (covers the 30-minute investigation budget). */
 export declare const DEFAULT_WINDOW_LEASE_MS: number;
+/** The single atomically replaced file carrying every discarded cursor mark. */
+export declare function performanceDiscardFile(root: string): string;
 /** The private directory of the performance window journal. */
 export declare function performanceWindowDirectory(root: string): string;
 /** The filesystem-safe UTC key of one scheduled instant (`20261214T030000Z`). */
@@ -17,6 +19,8 @@ interface WindowContext {
     readonly callerPrompt: string;
     readonly boundRoot: string;
     readonly now: number;
+    /** Session start time for window derivation; defaults to now. */
+    readonly runStart?: number;
     readonly confirmed?: (intent: FrozenPublicationIntent) => Promise<boolean>;
 }
 /** Execute one `performance_window` action against the private window journal. */
@@ -28,6 +32,8 @@ export interface PerformanceWindowSeams {
     readonly mainRoot: (exec: ToolRunContext) => string | undefined;
     readonly callerPrompt: (exec: ToolRunContext) => string | undefined;
     readonly now: () => number;
+    /** Session start time for window derivation; defaults to now(). */
+    readonly runStart?: (exec: ToolRunContext) => number;
     readonly confirmed?: (intent: FrozenPublicationIntent) => Promise<boolean>;
 }
 /**

@@ -18,8 +18,12 @@ import { type AutomationReceiptApi, buildImplementationTool } from './implementa
 import { buildMonitorTool } from './monitor.js'
 import { PROJECT_EVIDENCE_SERVICE, type ProjectEvidenceApi } from './performance-contract.js'
 import { buildPerformanceEvidenceTool } from './performance-evidence.js'
-import { performancePublishGuard } from './performance-publication.js'
-import { createPerformanceSources } from './performance-sources.js'
+import { performanceOperationGuard, performancePublishGuard } from './performance-publication.js'
+import {
+  createPerformanceSources,
+  readProjectReviewRecords,
+  readWorkflowPhaseRecords,
+} from './performance-sources.js'
 import { buildPerformanceWindowTool, readPerformanceWindowRecords } from './performance-window.js'
 import { buildProposalTool, type ReviewStatusApi } from './proposal.js'
 import { buildPublishTool } from './publisher.js'
@@ -177,26 +181,57 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-/** The opening/user prompt text of the calling session, for the scheduled-job marker check. */
+/**
+ * The opening (first non-context) user message of the calling session only.
+ * A later message never grants scheduled-job access.
+ */
 function callerPromptOf(exec: ToolRunContext): string {
   const agent = exec.agent as unknown as
     | { session?: { snapshotEvents?: () => readonly unknown[] } }
     | undefined
   try {
     const events = agent?.session?.snapshotEvents?.() ?? []
-    const texts: string[] = []
     for (const event of events) {
       if (!isRecord(event) || event.type !== 'user/message') continue
       const data = event.data
       if (!isRecord(data) || !Array.isArray(data.content)) continue
+      const source = isRecord(data.source) ? data.source : undefined
+      if (
+        source !== undefined &&
+        (source.kind === 'runtime-context' ||
+          source.kind === 'notification' ||
+          source.kind === 'subagent-settlement')
+      ) {
+        continue
+      }
+      const texts: string[] = []
       for (const part of data.content) {
         if (isRecord(part) && typeof part.text === 'string') texts.push(part.text)
       }
+      return texts.join('\n')
     }
-    return texts.join('\n')
+    return ''
   } catch {
     return ''
   }
+}
+
+const BACKLOG_TASK_MARKER =
+  /\[dsh-studio:backlog-task registry=[0-9a-f]{16} job=([a-z][a-z0-9-]*) checkout=[^\]\s]+\]/u
+
+/** The backlog job to which the calling scheduled session is bound, when its opening prompt names one. */
+function callerJobOf(exec: ToolRunContext): string | undefined {
+  const match = BACKLOG_TASK_MARKER.exec(callerPromptOf(exec))
+  return match?.[1]
+}
+
+/** The fresh session's start time for window derivation (not the tool call time). */
+function sessionStartOf(exec: ToolRunContext): number {
+  const agent = exec.agent as unknown as
+    | { session?: { header?: { createdAt?: unknown } } }
+    | undefined
+  const createdAt = agent?.session?.header?.createdAt
+  return typeof createdAt === 'number' && Number.isFinite(createdAt) ? createdAt : Date.now()
 }
 
 function callerSessionIdOf(exec: ToolRunContext): string | undefined {
@@ -291,7 +326,11 @@ export function apply(ctx: Context): void {
       return service.collectProjectEvidence(query)
     },
   }
-  const performanceSources = createPerformanceSources({ projectEvidence })
+  const performanceSources = createPerformanceSources({
+    projectEvidence,
+    workflowPhases: readWorkflowPhaseRecords,
+    reviewRecords: readProjectReviewRecords,
+  })
   const boundMainRoot = (exec: ToolRunContext): string | undefined => mainRootOf(workspaceOf(exec))
 
   const tools: ToolDefinition[] = [
@@ -309,7 +348,20 @@ export function apply(ctx: Context): void {
       resolveRoot: workspaceOf,
       gh: defaultCommandRunner,
       token,
-      guard: (input) => performancePublishGuard(input),
+      guard: async (input, exec) => {
+        const callerJob = callerJobOf(exec)
+        if (callerJob !== undefined && callerJob !== input.jobId) {
+          return `backlog publish: this scheduled session is bound to the backlog job "${callerJob}", not "${input.jobId}"; nothing was sent`
+        }
+        return performancePublishGuard(input)
+      },
+      authorizeOperation: (input, exec) => {
+        const callerJob = callerJobOf(exec)
+        if (callerJob !== undefined && callerJob !== input.jobId) {
+          return `backlog publish: this scheduled session is bound to the backlog job "${callerJob}", not "${input.jobId}"; nothing was sent`
+        }
+        return performanceOperationGuard(input)
+      },
     }),
     buildPerformanceEvidenceTool({
       resolveRoot: workspaceOf,
@@ -320,6 +372,7 @@ export function apply(ctx: Context): void {
       readWindows: (checkoutPath) => readPerformanceWindowRecords(checkoutPath),
       sources: performanceSources,
       now: () => Date.now(),
+      runStart: sessionStartOf,
     }),
     buildPerformanceWindowTool({
       resolveRoot: workspaceOf,
@@ -327,6 +380,7 @@ export function apply(ctx: Context): void {
       mainRoot: boundMainRoot,
       callerPrompt: callerPromptOf,
       now: () => Date.now(),
+      runStart: sessionStartOf,
     }),
     buildProposalTool({
       resolveRoot: workspaceOf,
