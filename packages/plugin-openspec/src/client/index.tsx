@@ -1553,6 +1553,14 @@ function useChangeRead(options: ChangeReadOptions): ReadHandle<ChangeDetail> & {
       reset()
       reload()
     },
+    invalidated() {
+      if (!started.current) return
+      // Another view archived or changed this workspace: drop retained parts
+      // and recheck active-family membership, so a removed change shows its
+      // refusal instead of a stale card and Archive action.
+      reset()
+      reload(true)
+    },
   })
   return {
     state,

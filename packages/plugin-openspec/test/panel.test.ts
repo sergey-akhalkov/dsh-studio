@@ -5837,6 +5837,124 @@ describe('OpenSpec panel snapshot paint', () => {
     ).toBe(true)
     body.destroy()
   })
+
+  it('clears a sibling session’s open change after a workspace archive invalidation', async () => {
+    let archived = false
+    const fetchMock = vi.fn(async (url: string, init?: { method?: string }) => {
+      if (init?.method === 'POST') {
+        archived = true
+        return response({ ok: true, name: '2026-12-14-add-auth', version: 1 })
+      }
+      const target = String(url)
+      if (archived && target.includes('session=s2')) {
+        return response(
+          { error: 'The change "add-auth" is not reported for this workspace.' },
+          false,
+          400,
+        )
+      }
+      return response({ change: COMPLETE, workspace: 'w', version: archived ? 1 : 0 })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const firstTab = fakeTab(changeAddress('add-auth'))
+    const first = mount(
+      ChangeBody as never,
+      changeProps({ sessionId: 's1', tab: firstTab.tab }) as never,
+    )
+    const secondTab = fakeTab(changeAddress('add-auth'))
+    const second = mount(
+      ChangeBody as never,
+      changeProps({ sessionId: 's2', tab: secondTab.tab }) as never,
+    )
+    first.render()
+    second.render()
+    await settle()
+    first.render()
+    second.render()
+    expect(nodes(second.tree).some((node) => node.type === ChangeView)).toBe(true)
+    expect(
+      buttonByText(ChangeView(viewProps(second.tree, ChangeView) as never), 'Archive'),
+    ).toBeDefined()
+
+    // Session one archives the change; session two is merely observing.
+    click(buttonByText(ChangeView(viewProps(first.tree, ChangeView) as never), 'Archive') as Found)
+    await settle()
+    first.render()
+    second.render()
+    await settle()
+    second.render()
+    expect(nodes(second.tree).some((node) => node.type === ChangeView)).toBe(false)
+    expect(textOf(second.tree)).toContain('not reported for this workspace')
+    expect(typed(second.tree, 'Button').some((node) => node.props.children === 'Archive')).toBe(
+      false,
+    )
+    expect(buttonByText(second.tree, 'Retry')).toBeDefined()
+    first.destroy()
+    second.destroy()
+  })
+
+  it('repaints a still-active open change after a workspace invalidation', async () => {
+    let archivedElsewhere = false
+    const fetchMock = vi.fn(async (url: string, init?: { method?: string }) => {
+      if (init?.method === 'POST') {
+        return response({ ok: true, name: '2026-12-14-other', version: 1 })
+      }
+      const target = String(url)
+      if (target.includes('session=s2') && target.includes('fresh=1')) archivedElsewhere = true
+      if (target.includes('session=s1')) {
+        return response({
+          change: { ...COMPLETE, name: 'other', version: archivedElsewhere ? 1 : 0 },
+          workspace: 'w',
+          version: archivedElsewhere ? 1 : 0,
+        })
+      }
+      return response({
+        change: archivedElsewhere
+          ? { ...FULL, artifacts: { ...FULL.artifacts, proposal: '# Why repainted' }, version: 1 }
+          : FULL,
+        workspace: 'w',
+        version: archivedElsewhere ? 1 : 0,
+      })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    // The first session writes another change in the same workspace.
+    const writerTab = fakeTab(changeAddress('other'))
+    const writer = mount(
+      ChangeBody as never,
+      changeProps({ sessionId: 's1', name: 'other', tab: writerTab.tab }) as never,
+    )
+    const readerTab = fakeTab(changeAddress('add-auth'))
+    const reader = mount(
+      ChangeBody as never,
+      changeProps({ sessionId: 's2', name: 'add-auth', tab: readerTab.tab }) as never,
+    )
+    writer.render()
+    reader.render()
+    await settle()
+    writer.render()
+    reader.render()
+    expect(
+      typed(ChangeView(viewProps(reader.tree, ChangeView) as never), 'MarkdownText')[0]?.props.text,
+    ).toBe('# Why')
+
+    // The writer session archives another change in the same workspace.
+    click(buttonByText(ChangeView(viewProps(writer.tree, ChangeView) as never), 'Archive') as Found)
+    await settle()
+    writer.render()
+    reader.render()
+    await settle()
+    reader.render()
+    expect(
+      typed(ChangeView(viewProps(reader.tree, ChangeView) as never), 'MarkdownText')[0]?.props.text,
+    ).toBe('# Why repainted')
+    expect(
+      fetchMock.mock.calls.some(
+        ([url]) => String(url).includes('session=s2') && String(url).includes('fresh=1'),
+      ),
+    ).toBe(true)
+    writer.destroy()
+    reader.destroy()
+  })
 })
 
 describe('OpenSpec change view', () => {
