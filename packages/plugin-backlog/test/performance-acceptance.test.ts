@@ -225,7 +225,8 @@ describe('performance tuning acceptance in a throwaway workspace', () => {
       expect(result.sources.find((entry) => entry.source === 'ci')?.status).toBe('unavailable')
       expect(result.missing.some((entry) => entry.area === 'ci')).toBe(true)
     }
-    expect(queries.length).toBe(4)
+    // current also collects the seven-day repeatability pass, so it reads twice.
+    expect(queries.length).toBe(5)
     for (const query of queries) {
       expect(query).toMatchObject({
         root: project,

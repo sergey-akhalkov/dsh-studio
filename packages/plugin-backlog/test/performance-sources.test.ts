@@ -1,3 +1,6 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { describe, expect, it } from 'vitest'
 import type {
@@ -17,6 +20,8 @@ import {
   createPerformanceSources,
   type MeasurementRecord,
   type PerformanceSourceApis,
+  readProjectReviewRecords,
+  readWorkflowPhaseRecords,
   type WorkflowPhaseRecord,
 } from '../src/host/performance-sources.ts'
 import {
@@ -266,6 +271,8 @@ describe('production performance source adapters', () => {
     expect(result.candidates.map((candidate) => candidate.id).sort()).toEqual([
       'sessions:episode-active',
       'sessions:episode-duration',
+      'sessions:episode-tokens',
+      'sessions:episode-tool-calls',
     ])
     expect(result.candidates.every((candidate) => (candidate.percentiles?.p50 ?? 0) > 0)).toBe(true)
   })
@@ -365,6 +372,129 @@ describe('production performance source adapters', () => {
       ),
     ).toBe(true)
     expect(JSON.stringify(read)).not.toContain('"events"')
+  })
+
+  it('uses full source distributions and reports the bounded episode sample limitation', async () => {
+    const full = projectEvidence()
+    const truncated: ProjectEvidenceMeasurement = {
+      ...full,
+      episodes: full.episodes.slice(0, 1),
+      omittedEpisodes: 39,
+      durationMinutes: { n: 40, p50: 5, p90: 20, p95: 30 },
+    }
+    const project: ProjectEvidenceApi = {
+      collectProjectEvidence: () => Promise.resolve({ ok: true, evidence: truncated }),
+    }
+    const result = await collectPerformanceEvidence(
+      { window: 'previous' },
+      deps({ sources: createPerformanceSources({ projectEvidence: project }) }),
+    )
+    expect(result.ok).toBe(true)
+    if (!result.ok) return
+    const duration = result.candidates.find(
+      (candidate) => candidate.id === 'sessions:episode-duration',
+    )
+    expect(duration?.percentiles).toEqual({
+      p50: 5 * MINUTE,
+      p90: 20 * MINUTE,
+      p95: 30 * MINUTE,
+    })
+    expect(duration?.occurrences).toBe(40)
+    expect(result.coverage.find((entry) => entry.area === 'sessions')?.note).toContain(
+      '39 episode sample(s) omitted',
+    )
+  })
+
+  it('clips workflow phase and review intervals to the observation window', async () => {
+    const sources = createPerformanceSources({
+      workflowPhases: () =>
+        Promise.resolve([
+          {
+            id: 'workflows:phase:tool',
+            component: 'workflows',
+            mechanism: 'tool',
+            startedAt: T - 2 * MINUTE,
+            completedAt: T + MINUTE,
+          },
+        ]),
+      reviewRecords: () =>
+        Promise.resolve([
+          {
+            id: 'reviews:task-review:whole',
+            component: 'workflows',
+            mechanism: 'task-review-completion',
+            requestedAt: T - 2 * MINUTE,
+            completedAt: T + MINUTE,
+            publishedAt: T + 5 * MINUTE,
+          },
+        ]),
+    })
+    const query = { root: BOUND_ROOT, from: T - DAY, to: T, exclude: [] }
+    const workflow = await sources.find((source) => source.name === 'workflows')?.read(query)
+    expect(workflow).toMatchObject({ ok: true })
+    if (workflow?.ok === true) {
+      expect(workflow.observations[0]?.durations).toEqual([2 * MINUTE])
+      expect(workflow.observations[0]?.refs).toContain('workflows:clipped-to-window')
+    }
+    const reviews = await sources.find((source) => source.name === 'reviews')?.read(query)
+    expect(reviews).toMatchObject({ ok: true })
+    if (reviews?.ok === true) {
+      expect(reviews.observations[0]?.durations).toEqual([2 * MINUTE])
+    }
+  })
+
+  it('reads real read-only workflow phase and review records from the project', async () => {
+    const project = mkdtempSync(join(tmpdir(), 'performance-sources-'))
+    try {
+      mkdirSync(join(project, '.dsh', 'workflows', 'events'), { recursive: true })
+      mkdirSync(join(project, '.dsh', 'workflows', 'records', 'task-review', 'change'), {
+        recursive: true,
+      })
+      writeFileSync(
+        join(project, '.dsh', 'workflows', 'events', 'session-1.jsonl'),
+        `${JSON.stringify({
+          v: 1,
+          at: T - 10 * MINUTE,
+          session: 'session-1',
+          kind: 'agent/step-phases',
+          phases: [
+            { phase: 'tool:read', start: T - 5 * MINUTE, end: T - MINUTE },
+            { phase: 'model', start: T - MINUTE },
+          ],
+        })}\n`,
+      )
+      writeFileSync(
+        join(project, '.dsh', 'workflows', 'records', 'task-review', 'change', 'record.json'),
+        JSON.stringify({
+          definition: 'task-review',
+          change: 'change',
+          phase: 'task',
+          time: new Date(T - 10 * MINUTE).toISOString(),
+          settledAt: new Date(T - 4 * MINUTE).toISOString(),
+          verdict: 'PASS',
+          session: 'session-1',
+        }),
+      )
+      const query = { root: project, from: T - DAY, to: T, exclude: [] }
+      const phases = await readWorkflowPhaseRecords(query)
+      expect(phases).toHaveLength(1)
+      expect(phases[0]).toMatchObject({
+        id: 'workflows:phase:tool:read',
+        startedAt: T - 5 * MINUTE,
+        completedAt: T - MINUTE,
+        runId: 'session-1',
+      })
+      const reviews = await readProjectReviewRecords(query)
+      expect(reviews).toHaveLength(1)
+      expect(reviews[0]).toMatchObject({
+        id: 'reviews:task-review:task',
+        requestedAt: T - 10 * MINUTE,
+        completedAt: T - 4 * MINUTE,
+        runId: 'session-1',
+      })
+    } finally {
+      rmSync(project, { recursive: true, force: true })
+    }
   })
 
   it('registers the read-only tool with the production source set', async () => {

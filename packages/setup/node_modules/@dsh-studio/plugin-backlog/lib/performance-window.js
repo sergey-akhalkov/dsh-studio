@@ -3,10 +3,16 @@ import { readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { PERFORMANCE_JOB, WINDOW_LABELS, } from './performance-contract.js';
 import { recurrenceOf, resolveWindowInstant, windowBounds, } from './performance-evidence.js';
+import { fingerprintOf } from './publisher.js';
 import { backlogTaskMarker, registryIdOf } from './schedule.js';
 import { readPublication, stateDirectory, withStateLock, writeJsonFile } from './state.js';
-/** Default lease of one performance window claim. */
-export const DEFAULT_WINDOW_LEASE_MS = 15 * 60_000;
+/** Default lease of one performance window claim (covers the 30-minute investigation budget). */
+export const DEFAULT_WINDOW_LEASE_MS = 45 * 60_000;
+/** The single atomically replaced file carrying every discarded cursor mark. */
+export function performanceDiscardFile(root) {
+    return join(performanceWindowDirectory(root), 'discarded.json');
+}
+const DISCARD_FILE = 'discarded.json';
 /** The private directory of the performance window journal. */
 export function performanceWindowDirectory(root) {
     return join(stateDirectory(root), 'performance');
@@ -69,7 +75,7 @@ export async function readPerformanceWindowRecords(root) {
     }
     const records = [];
     for (const name of names.sort()) {
-        if (!name.endsWith('.json'))
+        if (!name.endsWith('.json') || name === DISCARD_FILE)
             continue;
         const file = join(performanceWindowDirectory(root), name);
         let text;
@@ -89,6 +95,35 @@ export async function readPerformanceWindowRecords(root) {
             throw new Error(`performance window record "${file}" is not valid JSON`);
         }
         records.push(parseWindowRecord(parsed, file));
+    }
+    const discardFile = performanceDiscardFile(root);
+    let discardText;
+    try {
+        discardText = await readFile(discardFile, 'utf8');
+    }
+    catch (error) {
+        if (error.code !== 'ENOENT')
+            throw error;
+    }
+    if (discardText !== undefined) {
+        let parsed;
+        try {
+            parsed = JSON.parse(discardText);
+        }
+        catch {
+            throw new Error(`performance window record "${discardFile}" is not valid JSON`);
+        }
+        if (!isRecord(parsed) || parsed.version !== 1 || !Array.isArray(parsed.records)) {
+            throw new Error(`performance window discard index "${discardFile}" is unreadable`);
+        }
+        for (const entry of parsed.records) {
+            const mark = parseWindowRecord(entry, discardFile);
+            if (mark.state !== 'discarded') {
+                throw new Error(`performance window discard index "${discardFile}" is unreadable`);
+            }
+            if (!records.some((record) => record.instant === mark.instant))
+                records.push(mark);
+        }
     }
     return records.sort((left, right) => left.instant - right.instant);
 }
@@ -156,7 +191,27 @@ function isValidIntent(value) {
             return false;
     }
     const expectedPrefix = value.type === 'optimization' ? '[Performance][Optimize] ' : '[Performance][Measure] ';
-    return typeof value.title === 'string' && value.title.startsWith(expectedPrefix);
+    const title = value.title;
+    const occurrence = value.occurrence;
+    const fingerprint = value.fingerprint;
+    const bodyDigest = value.bodyDigest;
+    const metadataDigest = value.metadataDigest;
+    if (typeof title !== 'string' || !title.startsWith(expectedPrefix))
+        return false;
+    if (occurrence !== performanceWindowKey(window.instant))
+        return false;
+    if (typeof fingerprint !== 'string' || !/^[0-9a-f]{16}$/u.test(fingerprint))
+        return false;
+    if (fingerprint !== fingerprintOf(PERFORMANCE_JOB, title))
+        return false;
+    if (typeof bodyDigest !== 'string' || !/^[0-9a-f]{64}$/u.test(bodyDigest))
+        return false;
+    if (typeof metadataDigest !== 'string' || !/^[0-9a-f]{64}$/u.test(metadataDigest))
+        return false;
+    return true;
+}
+function selectionBelongsToWindow(selection, instant) {
+    return selection !== undefined && selection.window.instant === instant && isValidIntent(selection);
 }
 function sameIntent(left, right) {
     return (left.window.instant === right.window.instant &&
@@ -203,7 +258,7 @@ async function claimWindow(request, context, auth, records) {
         return failure('lease', 'Pass a positive finite lease lifetime');
     }
     const derivation = resolveWindowInstant({
-        runStart: context.now,
+        runStart: context.runStart ?? context.now,
         recurrence: auth.recurrence,
         records,
     });
@@ -246,7 +301,8 @@ async function claimWindow(request, context, auth, records) {
         }
         // An expired lease is reconciled before any new attempt can own the window.
         if (existing.state === 'pending' && existing.selection !== undefined) {
-            if (await confirmedOf(context, existing.selection)) {
+            if (selectionBelongsToWindow(existing.selection, instant) &&
+                (await confirmedOf(context, existing.selection))) {
                 const published = {
                     ...existing,
                     state: 'published',
@@ -390,6 +446,9 @@ async function completeWindow(request, context, records) {
     if (record.state !== 'pending' || record.selection === undefined) {
         return failure('transition', 'complete(published) is allowed only from a pending window with a frozen publication intent');
     }
+    if (!selectionBelongsToWindow(record.selection, record.instant)) {
+        return failure('intent', 'The frozen publication intent does not belong to this window occurrence, title, fingerprint, or format; the window stays pending');
+    }
     if (!(await confirmedOf(context, record.selection))) {
         return failure('unconfirmed', 'The publisher has not confirmed this frozen intent; the window stays pending and the same intent must be replayed');
     }
@@ -443,16 +502,18 @@ async function recoverWindows(context, auth, records) {
         missed.push(instant);
     }
     const nowIso = new Date(context.now).toISOString();
-    const added = [];
-    for (const instant of missed) {
-        const mark = {
-            instant,
-            state: 'discarded',
-            updatedAt: nowIso,
-        };
-        await writeJsonFile(performanceWindowFile(context.checkoutPath, instant), mark);
-        added.push(mark);
-    }
+    const added = missed.map((instant) => ({
+        instant,
+        state: 'discarded',
+        updatedAt: nowIso,
+    }));
+    // All discard marks are replaced in one atomic file write, so a failed write
+    // never leaves a partially advanced recurrence cursor for readers.
+    const discardMarks = [...records.filter((record) => record.state === 'discarded'), ...added].sort((left, right) => left.instant - right.instant);
+    await writeJsonFile(performanceDiscardFile(context.checkoutPath), {
+        version: 1,
+        records: discardMarks,
+    });
     return {
         ok: true,
         action: 'recover',
@@ -604,26 +665,30 @@ export function buildPerformanceWindowTool(seams) {
         name: 'performance_window',
         description: 'Manage the private performance observation window before and after publication. Actions: claim the derived scheduled window, freeze the complete publication intent atomically (idempotent for the same digest, refuses a different one), complete as quiet from claimed or published from a confirmed pending window, recover missed recurrence periods as discarded cursor marks, or read the journal without writing. Only the scheduled performance job may call it.',
         parameters: {
-            action: {
-                type: 'string',
-                required: true,
-                enum: ['claim', 'freeze', 'complete', 'recover', 'read'],
-                description: 'Window action to perform.',
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+                action: {
+                    type: 'string',
+                    enum: ['claim', 'freeze', 'complete', 'recover', 'read'],
+                    description: 'Window action to perform.',
+                },
+                runId: { type: 'string', description: 'Logical run identity of the caller.' },
+                attempt: { type: 'string', description: 'Owner attempt returned by claim.' },
+                leaseTtlMs: { type: 'number', description: 'Optional positive claim lease lifetime.' },
+                report: { type: 'string', description: 'Private report reference.' },
+                instant: {
+                    type: 'number',
+                    description: 'Optional scheduled UTC instant for complete when more than one window is unfinished.',
+                },
+                outcome: {
+                    type: 'string',
+                    enum: ['published', 'quiet'],
+                    description: 'Completion outcome: quiet from claimed, published from confirmed pending.',
+                },
+                intent: INTENT_SCHEMA,
             },
-            runId: { type: 'string', description: 'Logical run identity of the caller.' },
-            attempt: { type: 'string', description: 'Owner attempt returned by claim.' },
-            leaseTtlMs: { type: 'number', description: 'Optional positive claim lease lifetime.' },
-            report: { type: 'string', description: 'Private report reference.' },
-            instant: {
-                type: 'number',
-                description: 'Optional scheduled UTC instant for complete when more than one window is unfinished.',
-            },
-            outcome: {
-                type: 'string',
-                enum: ['published', 'quiet'],
-                description: 'Completion outcome: quiet from claimed, published from confirmed pending.',
-            },
-            intent: INTENT_SCHEMA,
+            required: ['action'],
         },
         output: JSON_OUTPUT,
         async execute(args, exec) {
@@ -631,21 +696,27 @@ export function buildPerformanceWindowTool(seams) {
             if (request === undefined) {
                 return failure('arguments', 'Pass a valid performance_window action with its required fields: claim(runId), freeze(runId, attempt, intent), complete(runId, attempt, outcome), recover, or read');
             }
-            const callerRoot = seams.resolveRoot(exec);
-            const config = seams.readConfig(callerRoot);
-            const boundRoot = seams.mainRoot(exec);
-            if (boundRoot === undefined) {
-                return failure('unbound-project', 'Run `backlog_admin` action "bootstrap" so the performance job has its bound main project');
+            try {
+                const callerRoot = seams.resolveRoot(exec);
+                const config = seams.readConfig(callerRoot);
+                const boundRoot = seams.mainRoot(exec);
+                if (boundRoot === undefined) {
+                    return failure('unbound-project', 'Run `backlog_admin` action "bootstrap" so the performance job has its bound main project');
+                }
+                const context = {
+                    checkoutPath: callerRoot,
+                    config,
+                    callerPrompt: seams.callerPrompt(exec) ?? '',
+                    boundRoot,
+                    now: seams.now(),
+                    ...(seams.runStart === undefined ? {} : { runStart: seams.runStart(exec) }),
+                    ...(seams.confirmed === undefined ? {} : { confirmed: seams.confirmed }),
+                };
+                return await executePerformanceWindow(request, context);
             }
-            const context = {
-                checkoutPath: callerRoot,
-                config,
-                callerPrompt: seams.callerPrompt(exec) ?? '',
-                boundRoot,
-                now: seams.now(),
-                ...(seams.confirmed === undefined ? {} : { confirmed: seams.confirmed }),
-            };
-            return executePerformanceWindow(request, context);
+            catch (error) {
+                return failure('host-input', `The performance window inputs could not be read (${error instanceof Error ? error.message : String(error)}); restore the Host configuration and retry`);
+            }
         },
     };
 }

@@ -568,6 +568,43 @@ describe('backlog preflight', () => {
     }
   })
 
+  it('detects the approval-label collision before any gh call even with only a lowercase label', async () => {
+    const { value } = input()
+    const config = parseBacklogConfig(
+      JSON.stringify({
+        app: { appId: '12345', installationId: '67890' },
+        labels: { approval: 'performance-optimization' },
+        jobs: [{ id: 'performance-tuning', enabled: true }],
+      }),
+      'checkout',
+    )
+    const { runner: gh, calls } = fakeRunner({})
+    const { api } = fakeApi()
+    const result = await runPreflight({
+      ...value,
+      config,
+      gh,
+      api,
+      tools: {
+        get: (name) =>
+          ['performance_evidence', 'performance_window', 'backlog_publish'].includes(name)
+            ? {}
+            : undefined,
+      },
+      skills: {
+        list: () =>
+          Promise.resolve([{ name: 'backlog-performance-tuning' }, { name: 'openspec-explore' }]),
+      },
+    })
+    expect(result.ok).toBe(false)
+    if (!result.ok) {
+      expect(result.remedy).toContain('.dsh/backlog.json')
+      expect(result.remedy).toContain('labels.approval')
+      expect(result.remedy).not.toContain('Create the missing label')
+    }
+    expect(calls).toEqual([])
+  })
+
   it('stops on a missing OpenSpec root', async () => {
     const { value } = input()
     const { runner: gh } = fakeRunner(GH_COMMANDS)

@@ -20,11 +20,19 @@ import {
   resolveWindowInstant,
   windowBounds,
 } from './performance-evidence.js'
+import { fingerprintOf } from './publisher.js'
 import { backlogTaskMarker, registryIdOf } from './schedule.js'
 import { readPublication, stateDirectory, withStateLock, writeJsonFile } from './state.js'
 
-/** Default lease of one performance window claim. */
-export const DEFAULT_WINDOW_LEASE_MS = 15 * 60_000
+/** Default lease of one performance window claim (covers the 30-minute investigation budget). */
+export const DEFAULT_WINDOW_LEASE_MS = 45 * 60_000
+
+/** The single atomically replaced file carrying every discarded cursor mark. */
+export function performanceDiscardFile(root: string): string {
+  return join(performanceWindowDirectory(root), 'discarded.json')
+}
+
+const DISCARD_FILE = 'discarded.json'
 
 /** The private directory of the performance window journal. */
 export function performanceWindowDirectory(root: string): string {
@@ -96,7 +104,7 @@ export async function readPerformanceWindowRecords(
   }
   const records: PerformanceWindowRecord[] = []
   for (const name of names.sort()) {
-    if (!name.endsWith('.json')) continue
+    if (!name.endsWith('.json') || name === DISCARD_FILE) continue
     const file = join(performanceWindowDirectory(root), name)
     let text: string
     try {
@@ -113,6 +121,31 @@ export async function readPerformanceWindowRecords(
     }
     records.push(parseWindowRecord(parsed, file))
   }
+  const discardFile = performanceDiscardFile(root)
+  let discardText: string | undefined
+  try {
+    discardText = await readFile(discardFile, 'utf8')
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+  }
+  if (discardText !== undefined) {
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(discardText)
+    } catch {
+      throw new Error(`performance window record "${discardFile}" is not valid JSON`)
+    }
+    if (!isRecord(parsed) || parsed.version !== 1 || !Array.isArray(parsed.records)) {
+      throw new Error(`performance window discard index "${discardFile}" is unreadable`)
+    }
+    for (const entry of parsed.records) {
+      const mark = parseWindowRecord(entry, discardFile)
+      if (mark.state !== 'discarded') {
+        throw new Error(`performance window discard index "${discardFile}" is unreadable`)
+      }
+      if (!records.some((record) => record.instant === mark.instant)) records.push(mark)
+    }
+  }
   return records.sort((left, right) => left.instant - right.instant)
 }
 
@@ -126,6 +159,8 @@ interface WindowContext {
   readonly callerPrompt: string
   readonly boundRoot: string
   readonly now: number
+  /** Session start time for window derivation; defaults to now. */
+  readonly runStart?: number
   readonly confirmed?: (intent: FrozenPublicationIntent) => Promise<boolean>
 }
 
@@ -207,7 +242,25 @@ function isValidIntent(value: unknown): value is FrozenPublicationIntent {
   }
   const expectedPrefix =
     value.type === 'optimization' ? '[Performance][Optimize] ' : '[Performance][Measure] '
-  return typeof value.title === 'string' && value.title.startsWith(expectedPrefix)
+  const title = value.title
+  const occurrence = value.occurrence
+  const fingerprint = value.fingerprint
+  const bodyDigest = value.bodyDigest
+  const metadataDigest = value.metadataDigest
+  if (typeof title !== 'string' || !title.startsWith(expectedPrefix)) return false
+  if (occurrence !== performanceWindowKey(window.instant)) return false
+  if (typeof fingerprint !== 'string' || !/^[0-9a-f]{16}$/u.test(fingerprint)) return false
+  if (fingerprint !== fingerprintOf(PERFORMANCE_JOB, title)) return false
+  if (typeof bodyDigest !== 'string' || !/^[0-9a-f]{64}$/u.test(bodyDigest)) return false
+  if (typeof metadataDigest !== 'string' || !/^[0-9a-f]{64}$/u.test(metadataDigest)) return false
+  return true
+}
+
+function selectionBelongsToWindow(
+  selection: FrozenPublicationIntent | undefined,
+  instant: number,
+): selection is FrozenPublicationIntent {
+  return selection !== undefined && selection.window.instant === instant && isValidIntent(selection)
 }
 
 function sameIntent(left: FrozenPublicationIntent, right: FrozenPublicationIntent): boolean {
@@ -275,7 +328,7 @@ async function claimWindow(
     return failure('lease', 'Pass a positive finite lease lifetime')
   }
   const derivation = resolveWindowInstant({
-    runStart: context.now,
+    runStart: context.runStart ?? context.now,
     recurrence: auth.recurrence,
     records,
   })
@@ -333,7 +386,10 @@ async function claimWindow(
     }
     // An expired lease is reconciled before any new attempt can own the window.
     if (existing.state === 'pending' && existing.selection !== undefined) {
-      if (await confirmedOf(context, existing.selection)) {
+      if (
+        selectionBelongsToWindow(existing.selection, instant) &&
+        (await confirmedOf(context, existing.selection))
+      ) {
         const published: PerformanceWindowRecord = {
           ...existing,
           state: 'published',
@@ -529,6 +585,12 @@ async function completeWindow(
       'complete(published) is allowed only from a pending window with a frozen publication intent',
     )
   }
+  if (!selectionBelongsToWindow(record.selection, record.instant)) {
+    return failure(
+      'intent',
+      'The frozen publication intent does not belong to this window occurrence, title, fingerprint, or format; the window stays pending',
+    )
+  }
   if (!(await confirmedOf(context, record.selection))) {
     return failure(
       'unconfirmed',
@@ -610,16 +672,20 @@ async function recoverWindows(
     missed.push(instant)
   }
   const nowIso = new Date(context.now).toISOString()
-  const added: PerformanceWindowRecord[] = []
-  for (const instant of missed) {
-    const mark: PerformanceWindowRecord = {
-      instant,
-      state: 'discarded',
-      updatedAt: nowIso,
-    }
-    await writeJsonFile(performanceWindowFile(context.checkoutPath, instant), mark)
-    added.push(mark)
-  }
+  const added: PerformanceWindowRecord[] = missed.map((instant) => ({
+    instant,
+    state: 'discarded',
+    updatedAt: nowIso,
+  }))
+  // All discard marks are replaced in one atomic file write, so a failed write
+  // never leaves a partially advanced recurrence cursor for readers.
+  const discardMarks = [...records.filter((record) => record.state === 'discarded'), ...added].sort(
+    (left, right) => left.instant - right.instant,
+  )
+  await writeJsonFile(performanceDiscardFile(context.checkoutPath), {
+    version: 1,
+    records: discardMarks,
+  })
   return {
     ok: true,
     action: 'recover',
@@ -682,6 +748,8 @@ export interface PerformanceWindowSeams {
   readonly mainRoot: (exec: ToolRunContext) => string | undefined
   readonly callerPrompt: (exec: ToolRunContext) => string | undefined
   readonly now: () => number
+  /** Session start time for window derivation; defaults to now(). */
+  readonly runStart?: (exec: ToolRunContext) => number
   readonly confirmed?: (intent: FrozenPublicationIntent) => Promise<boolean>
 }
 
@@ -794,27 +862,31 @@ export function buildPerformanceWindowTool(seams: PerformanceWindowSeams): ToolD
     description:
       'Manage the private performance observation window before and after publication. Actions: claim the derived scheduled window, freeze the complete publication intent atomically (idempotent for the same digest, refuses a different one), complete as quiet from claimed or published from a confirmed pending window, recover missed recurrence periods as discarded cursor marks, or read the journal without writing. Only the scheduled performance job may call it.',
     parameters: {
-      action: {
-        type: 'string',
-        required: true,
-        enum: ['claim', 'freeze', 'complete', 'recover', 'read'],
-        description: 'Window action to perform.',
+      type: 'object',
+      additionalProperties: false,
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['claim', 'freeze', 'complete', 'recover', 'read'],
+          description: 'Window action to perform.',
+        },
+        runId: { type: 'string', description: 'Logical run identity of the caller.' },
+        attempt: { type: 'string', description: 'Owner attempt returned by claim.' },
+        leaseTtlMs: { type: 'number', description: 'Optional positive claim lease lifetime.' },
+        report: { type: 'string', description: 'Private report reference.' },
+        instant: {
+          type: 'number',
+          description:
+            'Optional scheduled UTC instant for complete when more than one window is unfinished.',
+        },
+        outcome: {
+          type: 'string',
+          enum: ['published', 'quiet'],
+          description: 'Completion outcome: quiet from claimed, published from confirmed pending.',
+        },
+        intent: INTENT_SCHEMA,
       },
-      runId: { type: 'string', description: 'Logical run identity of the caller.' },
-      attempt: { type: 'string', description: 'Owner attempt returned by claim.' },
-      leaseTtlMs: { type: 'number', description: 'Optional positive claim lease lifetime.' },
-      report: { type: 'string', description: 'Private report reference.' },
-      instant: {
-        type: 'number',
-        description:
-          'Optional scheduled UTC instant for complete when more than one window is unfinished.',
-      },
-      outcome: {
-        type: 'string',
-        enum: ['published', 'quiet'],
-        description: 'Completion outcome: quiet from claimed, published from confirmed pending.',
-      },
-      intent: INTENT_SCHEMA as unknown as ToolDefinition['parameters'][string],
+      required: ['action'],
     },
     output: JSON_OUTPUT,
     async execute(args, exec) {
@@ -825,24 +897,32 @@ export function buildPerformanceWindowTool(seams: PerformanceWindowSeams): ToolD
           'Pass a valid performance_window action with its required fields: claim(runId), freeze(runId, attempt, intent), complete(runId, attempt, outcome), recover, or read',
         )
       }
-      const callerRoot = seams.resolveRoot(exec)
-      const config = seams.readConfig(callerRoot)
-      const boundRoot = seams.mainRoot(exec)
-      if (boundRoot === undefined) {
+      try {
+        const callerRoot = seams.resolveRoot(exec)
+        const config = seams.readConfig(callerRoot)
+        const boundRoot = seams.mainRoot(exec)
+        if (boundRoot === undefined) {
+          return failure(
+            'unbound-project',
+            'Run `backlog_admin` action "bootstrap" so the performance job has its bound main project',
+          )
+        }
+        const context: WindowContext = {
+          checkoutPath: callerRoot,
+          config,
+          callerPrompt: seams.callerPrompt(exec) ?? '',
+          boundRoot,
+          now: seams.now(),
+          ...(seams.runStart === undefined ? {} : { runStart: seams.runStart(exec) }),
+          ...(seams.confirmed === undefined ? {} : { confirmed: seams.confirmed }),
+        }
+        return await executePerformanceWindow(request, context)
+      } catch (error) {
         return failure(
-          'unbound-project',
-          'Run `backlog_admin` action "bootstrap" so the performance job has its bound main project',
+          'host-input',
+          `The performance window inputs could not be read (${error instanceof Error ? error.message : String(error)}); restore the Host configuration and retry`,
         )
       }
-      const context: WindowContext = {
-        checkoutPath: callerRoot,
-        config,
-        callerPrompt: seams.callerPrompt(exec) ?? '',
-        boundRoot,
-        now: seams.now(),
-        ...(seams.confirmed === undefined ? {} : { confirmed: seams.confirmed }),
-      }
-      return executePerformanceWindow(request, context)
     },
   }
 }

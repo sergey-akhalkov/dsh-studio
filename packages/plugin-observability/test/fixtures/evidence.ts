@@ -50,6 +50,31 @@ export function closer(kind: string, at: number, turn = 1): SessionEvent {
   return event('turn/end', { turn, reason: { kind } }, at)
 }
 
+/** One assistant message carrying recorded usage for the given step. */
+export function assistantMessage(
+  at: number,
+  total: number,
+  turn = 1,
+  stepNumber = 1,
+): SessionEvent {
+  return event(
+    'assistant/message',
+    {
+      turn,
+      step: stepNumber,
+      content: [],
+      usage: {
+        inputTokens: total,
+        outputTokens: 0,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        totalTokens: total,
+      },
+    },
+    at,
+  )
+}
+
 /** One synthetic session: its listing header and the event log it owns. */
 export interface FixtureSession {
   readonly id: string

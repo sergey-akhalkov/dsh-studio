@@ -1,5 +1,5 @@
 import { mkdtempSync, readdirSync, rmSync } from 'node:fs'
-import { mkdir, writeFile } from 'node:fs/promises'
+import { mkdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { ToolRunContext } from '@deepseek-ai/dsh-tools'
@@ -11,7 +11,9 @@ import type {
 } from '../src/host/performance-contract.ts'
 import {
   buildPerformanceWindowTool,
+  DEFAULT_WINDOW_LEASE_MS,
   executePerformanceWindow,
+  performanceDiscardFile,
   performanceWindowFile,
   performanceWindowKey,
   readPerformanceWindowRecords,
@@ -371,6 +373,142 @@ describe('missed-period recovery', () => {
     )
     expect(disabled).toMatchObject({ ok: false, reason: 'disabled' })
     expect(await readPerformanceWindowRecords(root)).toEqual([])
+  })
+})
+
+describe('review regressions', () => {
+  it('binds occurrence to the derived window and refuses a reused occurrence next day', async () => {
+    await claim('run-a', 'a1')
+    await executePerformanceWindow(
+      { action: 'freeze', runId: 'run-a', attempt: 'a1', intent: intent() },
+      context(),
+    )
+    const published = await executePerformanceWindow(
+      { action: 'complete', runId: 'run-a', attempt: 'a1', outcome: 'published' },
+      context({ confirmed: () => Promise.resolve(true) }),
+    )
+    expect(published).toMatchObject({ ok: true, record: { state: 'published' } })
+    now = T + DAY + 17 * MINUTE
+    const next = await executePerformanceWindow(
+      { action: 'claim', runId: 'run-b', attempt: 'b1', leaseTtlMs: 60_000 },
+      context(),
+    )
+    expect(next).toMatchObject({ ok: true, record: { instant: T + DAY, state: 'claimed' } })
+    const nextWindow = { instant: T + DAY, from: T, to: T + DAY, label: 'current' as const }
+    const staleOccurrence = intent({
+      window: nextWindow,
+      occurrence: performanceWindowKey(T),
+    })
+    const refused = await executePerformanceWindow(
+      { action: 'freeze', runId: 'run-b', attempt: 'b1', intent: staleOccurrence },
+      context(),
+    )
+    expect(refused).toMatchObject({ ok: false, reason: 'intent' })
+    expect(
+      (await readPerformanceWindowRecords(root)).find((record) => record.instant === T + DAY),
+    ).toMatchObject({ state: 'claimed' })
+    const fresh = intent({
+      window: nextWindow,
+      occurrence: performanceWindowKey(T + DAY),
+    })
+    const accepted = await executePerformanceWindow(
+      { action: 'freeze', runId: 'run-b', attempt: 'b1', intent: fresh },
+      context(),
+    )
+    expect(accepted).toMatchObject({ ok: true, record: { state: 'pending' } })
+  })
+
+  it('validates fingerprint and digest formats and leaves the window claimed on error', async () => {
+    await claim('run-a', 'a1')
+    const badFingerprint = await executePerformanceWindow(
+      { action: 'freeze', runId: 'run-a', attempt: 'a1', intent: intent({ fingerprint: 'bad' }) },
+      context(),
+    )
+    expect(badFingerprint).toMatchObject({ ok: false, reason: 'intent' })
+    expect((await readPerformanceWindowRecords(root))[0]?.state).toBe('claimed')
+    const wrongFingerprint = await executePerformanceWindow(
+      {
+        action: 'freeze',
+        runId: 'run-a',
+        attempt: 'a1',
+        intent: intent({ fingerprint: '0'.repeat(16) }),
+      },
+      context(),
+    )
+    expect(wrongFingerprint).toMatchObject({ ok: false, reason: 'intent' })
+    const badDigest = await executePerformanceWindow(
+      { action: 'freeze', runId: 'run-a', attempt: 'a1', intent: intent({ bodyDigest: 'xyz' }) },
+      context(),
+    )
+    expect(badDigest).toMatchObject({ ok: false, reason: 'intent' })
+    expect((await readPerformanceWindowRecords(root))[0]?.state).toBe('claimed')
+    const accepted = await executePerformanceWindow(
+      { action: 'freeze', runId: 'run-a', attempt: 'a1', intent: intent() },
+      context(),
+    )
+    expect(accepted).toMatchObject({ ok: true, record: { state: 'pending' } })
+  })
+
+  it('defaults the lease long enough for the investigation and rejects a foreign frozen selection', async () => {
+    expect(DEFAULT_WINDOW_LEASE_MS).toBeGreaterThanOrEqual(30 * 60_000)
+    const claimed = await executePerformanceWindow(
+      { action: 'claim', runId: 'run-a', attempt: 'a1' },
+      context(),
+    )
+    expect(claimed).toMatchObject({ ok: true })
+    const later = await executePerformanceWindow(
+      { action: 'freeze', runId: 'run-a', attempt: 'a1', intent: intent() },
+      context({ now: T + 47 * MINUTE }),
+    )
+    expect(later).toMatchObject({ ok: true, record: { state: 'pending' } })
+
+    root = mkdtempSync(join(tmpdir(), 'performance-window-'))
+    now = T + 17 * MINUTE
+    await mkdir(join(root, '.dsh', 'backlog', 'performance'), { recursive: true })
+    const foreign = intent({
+      window: { instant: T, from: T - DAY, to: T, label: 'current' },
+      occurrence: performanceWindowKey(T - DAY),
+    })
+    await writeFile(
+      performanceWindowFile(root, T),
+      `${JSON.stringify({
+        instant: T,
+        state: 'pending',
+        owner: { runId: 'run-a', attempt: 'a1' },
+        leaseExpiresAt: now - 1,
+        selection: foreign,
+      })}\n`,
+    )
+    const takeover = await executePerformanceWindow(
+      { action: 'claim', runId: 'run-b', attempt: 'b1', leaseTtlMs: 60_000 },
+      context({ confirmed: () => Promise.resolve(true) }),
+    )
+    expect(takeover).toMatchObject({
+      ok: true,
+      replayed: false,
+      record: { state: 'pending', owner: { runId: 'run-b', attempt: 'b1' } },
+    })
+    const refused = await executePerformanceWindow(
+      { action: 'complete', runId: 'run-b', attempt: 'b1', outcome: 'published' },
+      context({ confirmed: () => Promise.resolve(true) }),
+    )
+    expect(refused).toMatchObject({ ok: false, reason: 'intent' })
+  })
+
+  it('writes all missed-period marks in one atomic file and leaves the journal unchanged on failure', async () => {
+    await mkdir(join(root, '.dsh', 'backlog', 'performance'), { recursive: true })
+    await writeFile(
+      performanceWindowFile(root, T - 3 * DAY),
+      `${JSON.stringify({ instant: T - 3 * DAY, state: 'published', outcome: 'published' })}\n`,
+    )
+    // Make the single discard index path a directory so the atomic rename fails.
+    await mkdir(performanceDiscardFile(root), { recursive: true })
+    const failed = await executePerformanceWindow({ action: 'recover' }, context())
+    expect(failed).toMatchObject({ ok: false, reason: 'journal' })
+    await rm(performanceDiscardFile(root), { recursive: true, force: true })
+    const records = await readPerformanceWindowRecords(root)
+    expect(records.filter((record) => record.state === 'discarded')).toEqual([])
+    expect(records).toHaveLength(1)
   })
 })
 

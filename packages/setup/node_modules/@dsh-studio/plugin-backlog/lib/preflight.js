@@ -2,6 +2,7 @@ import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { commandInvocation } from './command.js';
 import { appAccountOf, appTokenEnv, mintInstallationToken, readPrivateKey, } from './github.js';
+import { performanceLabelConflict } from './performance-publication.js';
 function failure(remedy) {
     return { ok: false, remedy };
 }
@@ -27,6 +28,11 @@ export async function runPreflight(input) {
     if (input.config.tracker !== 'github') {
         return failure(`Configure tracker "github" in .dsh/backlog.json; no adapter exists for "${input.config.tracker}"`);
     }
+    // The approval-label collision is a configuration error: fail before any gh
+    // inventory call or label suggestion.
+    const labelConflict = performanceLabelConflict(input.config);
+    if (labelConflict !== undefined)
+        return failure(labelConflict);
     const auth = await input.gh.run('gh', ['auth', 'status'], { signal });
     if (auth.exitCode !== 0) {
         return failure(`Run \`gh auth login\` as the repository owner; \`gh auth status\` failed: ${firstLine(auth.stderr)}`);
@@ -203,10 +209,7 @@ export async function runPreflight(input) {
     const performance = input.config.jobs.find((job) => job.id === 'performance-tuning');
     if (performance?.enabled === true) {
         const requiredLabel = 'performance-optimization';
-        if (input.config.labels.approval.trim().toLowerCase() === requiredLabel) {
-            return failure(`Set labels.approval in .dsh/backlog.json to a label other than "${requiredLabel}"; the enabled performance-tuning job requires "${requiredLabel}" as its draft label, and the publisher drops a draft label equal to the approval label`);
-        }
-        if (!labelNames.includes(requiredLabel)) {
+        if (!labelNames.some((name) => name.toLowerCase() === requiredLabel)) {
             return failure(`Create the missing label "${requiredLabel}" with \`gh label create "${requiredLabel}"\``);
         }
         const missing = ['performance_evidence', 'performance_window', 'backlog_publish'].filter((name) => input.tools?.get(name) === undefined);

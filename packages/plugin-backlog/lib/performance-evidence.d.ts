@@ -60,9 +60,13 @@ export interface PerformanceEvidenceDeps {
     readonly callerPrompt: string;
     readonly callerSessionId?: string;
     readonly now: number;
-    readonly records: readonly PerformanceWindowRecord[];
+    /** Session start time for window derivation; defaults to now. */
+    readonly runStart?: number;
+    readonly records?: readonly PerformanceWindowRecord[];
+    readonly loadRecords?: () => Promise<readonly PerformanceWindowRecord[]>;
     readonly sources: readonly PerformanceSource[];
     readonly researchExclusions?: readonly string[];
+    readonly loadResearchExclusions?: () => Promise<readonly string[]>;
     readonly maxBytes?: number;
     readonly isDirectory?: (path: string) => boolean;
 }
@@ -83,6 +87,8 @@ export interface PerformanceEvidenceSeams {
     readonly sources: readonly PerformanceSource[];
     readonly researchExclusions?: () => Promise<readonly string[]>;
     readonly now: () => number;
+    /** Session start time for window derivation; defaults to now(). */
+    readonly runStart?: (exec: ToolRunContext) => number;
     readonly maxBytes?: number;
     readonly isDirectory?: (path: string) => boolean;
 }

@@ -1,0 +1,332 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { assertObjectJsonSchema, projectToolSchema } from '@deepseek-ai/dsh-tools'
+import { afterEach, describe, expect, it } from 'vitest'
+import { apply } from '../src/host/index.ts'
+import type {
+  ProjectEvidenceApi,
+  ProjectEvidenceMeasurement,
+} from '../src/host/performance-contract.ts'
+import { backlogTaskMarker, registryIdOf } from '../src/host/schedule.ts'
+import { taskBindingFile } from '../src/host/state.ts'
+import { DAY, HOUR, MINUTE, T } from './fixtures/performance/index.ts'
+
+interface ToolShape {
+  name: string
+  parameters: Record<string, unknown>
+  execute: (args: unknown, exec: unknown) => Promise<unknown>
+}
+
+const cleanups: Array<() => void> = []
+
+afterEach(() => {
+  while (cleanups.length > 0) cleanups.pop()?.()
+})
+
+function tempDir(prefix: string): string {
+  const directory = mkdtempSync(join(tmpdir(), prefix))
+  cleanups.push(() => rmSync(directory, { recursive: true, force: true }))
+  return directory
+}
+
+function evidenceMeasurement(root: string): ProjectEvidenceMeasurement {
+  return {
+    root,
+    window: { from: T - DAY, to: T },
+    sessions: 1,
+    excluded: 0,
+    unlinkedChildren: 0,
+    episodes: [
+      {
+        id: 'episode-1',
+        sessionId: 'owner-session',
+        start: T - 2 * HOUR,
+        end: T - HOUR,
+        durationMs: HOUR,
+        activeMs: 30 * MINUTE,
+        steps: 2,
+        toolCalls: 4,
+        tokens: 150,
+        children: 0,
+        outcome: 'completed',
+        verified: true,
+        failures: 0,
+      },
+    ],
+    omittedEpisodes: 0,
+    activeMinutes: { n: 1, p50: 30, p90: 30, p95: 30 },
+    durationMinutes: { n: 1, p50: 60, p90: 60, p95: 60 },
+    tokensPerEpisode: { n: 1, p50: 150, p90: 150, p95: 150 },
+    toolCallsPerEpisode: { n: 1, p50: 4, p90: 4, p95: 4 },
+    coverage: {
+      steps: 2,
+      stepsWithUsage: 2,
+      messages: 2,
+      messagesWithUsage: 1,
+      stepCoverage: 1,
+      messageCoverage: 0.5,
+      coverage: 0.5,
+    },
+  }
+}
+
+function makeHarness(projectEvidence?: ProjectEvidenceApi): {
+  tools: Map<string, ToolShape>
+  credentials: { calls: number }
+} {
+  const tools = new Map<string, ToolShape>()
+  const credentials = {
+    calls: 0,
+    readRecord: () => {
+      credentials.calls += 1
+      return Promise.resolve(undefined)
+    },
+  }
+  const ctx = {
+    credentials,
+    skills: { registerProvider: () => undefined },
+    tools: {
+      register: (tool: ToolShape) => {
+        tools.set(tool.name, tool)
+        return () => undefined
+      },
+      get: () => undefined,
+    },
+    get: (service: string) => {
+      if (service === 'credentials') return credentials
+      if (service === 'observabilityEvidence') return projectEvidence
+      return undefined
+    },
+  }
+  apply(ctx as never)
+  return { tools, credentials }
+}
+
+function workspace(project: string): string {
+  const root = tempDir('performance-host-')
+  mkdirSync(join(root, '.dsh'), { recursive: true })
+  writeFileSync(
+    join(root, '.dsh', 'backlog.json'),
+    JSON.stringify({
+      checkout: root,
+      repository: 'owner/name',
+      jobs: [{ id: 'performance-tuning', enabled: true }],
+    }),
+  )
+  mkdirSync(join(root, '.dsh', 'backlog'), { recursive: true })
+  writeFileSync(
+    taskBindingFile(root),
+    `${JSON.stringify({
+      checkout: root,
+      mainRoot: project,
+      jobs: { 'performance-tuning': 'task-1' },
+    })}\n`,
+  )
+  return root
+}
+
+function execFor(
+  root: string,
+  prompt: string,
+  options: { readonly later?: string; readonly createdAt?: number; readonly id?: string } = {},
+): unknown {
+  const events = [
+    {
+      type: 'user/message',
+      data: {
+        role: 'user',
+        content: [{ type: 'text', text: prompt }],
+        source: { kind: 'user' },
+      },
+    },
+    ...(options.later === undefined
+      ? []
+      : [
+          {
+            type: 'user/message',
+            data: {
+              role: 'user',
+              content: [{ type: 'text', text: options.later }],
+              source: { kind: 'user' },
+            },
+          },
+        ]),
+  ]
+  return {
+    signal: new AbortController().signal,
+    agent: {
+      id: options.id ?? 'session-1',
+      session: {
+        header: {
+          cwd: root,
+          createdAt: options.createdAt ?? T + 17 * MINUTE,
+          id: options.id ?? 'session-1',
+        },
+        snapshotEvents: () => events,
+      },
+    },
+  }
+}
+
+function markerFor(root: string, project: string): string {
+  return `Task marker: ${backlogTaskMarker('performance-tuning', root, registryIdOf(project))}.`
+}
+
+describe('performance host integration review regressions', () => {
+  it('checks only the opening message for both tools and touches no project source on later markers', async () => {
+    const project = tempDir('performance-host-project-')
+    const root = workspace(project)
+    let projectCalls = 0
+    const evidence: ProjectEvidenceApi = {
+      collectProjectEvidence: () => {
+        projectCalls += 1
+        return Promise.resolve({ ok: true, evidence: evidenceMeasurement(project) })
+      },
+    }
+    const { tools } = makeHarness(evidence)
+    const exec = execFor(root, 'hello, ordinary session', {
+      later: markerFor(root, project),
+    })
+    const evidenceResult = await tools
+      .get('performance_evidence')
+      ?.execute({ window: 'current' }, exec)
+    expect(evidenceResult).toMatchObject({ ok: false, reason: 'caller' })
+    const windowResult = await tools
+      .get('performance_window')
+      ?.execute({ action: 'claim', runId: 'run-1' }, exec)
+    expect(windowResult).toMatchObject({ ok: false, reason: 'caller' })
+    expect(projectCalls).toBe(0)
+    // The same marker in the opening message grants the scheduled session.
+    const allowedExec = execFor(root, markerFor(root, project))
+    const allowed = await tools
+      .get('performance_evidence')
+      ?.execute({ window: 'previous' }, allowedExec)
+    expect(allowed).toMatchObject({ ok: true })
+    expect(projectCalls).toBeGreaterThan(0)
+  })
+
+  it('refuses a publish job that differs from the calling scheduled session before a token', async () => {
+    const project = tempDir('performance-host-project-')
+    const root = workspace(project)
+    const { tools, credentials } = makeHarness()
+    const exec = execFor(root, markerFor(root, project), { createdAt: T + 17 * MINUTE })
+    const claim = (await tools
+      .get('performance_window')
+      ?.execute({ action: 'claim', runId: 'run-1', attempt: 'a1' }, exec)) as
+      | { readonly ok: boolean }
+      | undefined
+    expect(claim).toMatchObject({ ok: true })
+    const complete = await tools
+      .get('performance_window')
+      ?.execute({ action: 'complete', runId: 'run-1', attempt: 'a1', outcome: 'quiet' }, exec)
+    expect(complete).toMatchObject({ ok: true })
+    await expect(
+      tools.get('backlog_publish')?.execute(
+        {
+          job: 'refactoring',
+          title: '[Performance][Optimize] Workflows - other finding',
+          body: 'A second finding after the quiet window.',
+          labels: ['performance-optimization'],
+          occurrence: '20261214T030000Z',
+          runId: 'run-1',
+        },
+        exec,
+      ),
+    ).rejects.toThrow(/bound to the backlog job "performance-tuning", not "refactoring"/u)
+    expect(credentials.calls).toBe(0)
+  })
+
+  it('registers object JSON schemas accepted by the installed DSH validator', () => {
+    const { tools } = makeHarness()
+    for (const name of ['performance_evidence', 'performance_window']) {
+      const tool = tools.get(name)
+      expect(tool).toBeDefined()
+      if (tool === undefined) continue
+      const projected = projectToolSchema(tool as never, true)
+      expect(projected.parameters).toMatchObject({ type: 'object' })
+      expect(() => assertObjectJsonSchema(projected.parameters)).not.toThrow()
+    }
+  })
+
+  it('derives the window from the session start across a daily boundary', async () => {
+    const project = tempDir('performance-host-project-')
+    const beforeBoundary = workspace(project)
+    const { tools } = makeHarness()
+    // 02:59 UTC start: the 03:00 recurrence has not occurred at run start yet.
+    const early = await tools.get('performance_window')?.execute(
+      { action: 'claim', runId: 'run-early', attempt: 'e1' },
+      execFor(beforeBoundary, markerFor(beforeBoundary, project), {
+        createdAt: T - MINUTE,
+      }),
+    )
+    expect(early).toMatchObject({ ok: true, record: { instant: T - DAY } })
+    const afterBoundary = workspace(project)
+    const late = await tools.get('performance_window')?.execute(
+      { action: 'claim', runId: 'run-late', attempt: 'l1' },
+      execFor(afterBoundary, markerFor(afterBoundary, project), {
+        createdAt: T + MINUTE,
+      }),
+    )
+    expect(late).toMatchObject({ ok: true, record: { instant: T } })
+  })
+
+  it('feeds real workflow phase and review records through the registered evidence tool', async () => {
+    const project = tempDir('performance-host-project-')
+    mkdirSync(join(project, '.dsh', 'workflows', 'events'), { recursive: true })
+    mkdirSync(join(project, '.dsh', 'workflows', 'records', 'task-review', 'change'), {
+      recursive: true,
+    })
+    writeFileSync(
+      join(project, '.dsh', 'workflows', 'events', 'session-1.jsonl'),
+      `${JSON.stringify({
+        v: 1,
+        at: T - 10 * MINUTE,
+        session: 'session-1',
+        kind: 'agent/step-phases',
+        phases: [{ phase: 'tool:read', start: T - 5 * MINUTE, end: T - MINUTE }],
+      })}\n`,
+    )
+    writeFileSync(
+      join(project, '.dsh', 'workflows', 'records', 'task-review', 'change', 'record.json'),
+      JSON.stringify({
+        definition: 'task-review',
+        change: 'change',
+        phase: 'task',
+        time: new Date(T - 10 * MINUTE).toISOString(),
+        settledAt: new Date(T - 4 * MINUTE).toISOString(),
+        verdict: 'PASS',
+        session: 'session-1',
+      }),
+    )
+    const root = workspace(project)
+    const evidence: ProjectEvidenceApi = {
+      collectProjectEvidence: () =>
+        Promise.resolve({ ok: true, evidence: evidenceMeasurement(project) }),
+    }
+    const { tools } = makeHarness(evidence)
+    const result = await tools
+      .get('performance_evidence')
+      ?.execute({ window: 'previous' }, execFor(root, markerFor(root, project)))
+    // Previous window has no workflow/review records; the current window does.
+    void result
+    const current = await tools
+      .get('performance_evidence')
+      ?.execute({ window: 'current' }, execFor(root, markerFor(root, project)))
+    expect(current).toMatchObject({
+      ok: true,
+      sources: expect.arrayContaining([
+        expect.objectContaining({ source: 'workflows', status: 'read' }),
+        expect.objectContaining({ source: 'reviews', status: 'read' }),
+        expect.objectContaining({ source: 'ci', status: 'unavailable' }),
+      ]),
+    })
+    if (current !== null && typeof current === 'object' && 'candidates' in current) {
+      const ids = (current as { candidates: { id: string }[] }).candidates.map(
+        (candidate) => candidate.id,
+      )
+      expect(ids.some((id) => id.startsWith('workflows:phase:'))).toBe(true)
+      expect(ids.some((id) => id.startsWith('reviews:'))).toBe(true)
+    }
+  })
+})
