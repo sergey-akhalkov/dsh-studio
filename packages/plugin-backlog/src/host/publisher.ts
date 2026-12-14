@@ -830,9 +830,8 @@ function withoutAbsentMarker(
 }
 
 /**
- * The record after one confirmed event, with every earlier event kept. Every
- * journaled event of this finding was confirmed by the caller's read-back, so
- * its notes are dropped here.
+ * The record after one confirmed event: the events this read confirmed move
+ * into the history, while every note it did not confirm stays journaled.
  */
 function nextFindingRecord(
   record: PublicationRecord,
@@ -850,7 +849,10 @@ function nextFindingRecord(
     updatedAt: now,
     occurrences: [...new Set([...events, ...sent, occurrence])],
   }
-  const pendingEvents = record.pendingEvents?.filter((entry) => entry.fingerprint !== fingerprint)
+  const confirmed = new Set([...sent, occurrence])
+  const pendingEvents = record.pendingEvents?.filter(
+    (entry) => entry.fingerprint !== fingerprint || !confirmed.has(entry.occurrence),
+  )
   return withoutPending(
     publicationRecord(
       { ...record.findings, [fingerprint]: finding },
@@ -864,15 +866,19 @@ function nextFindingRecord(
 
 /**
  * The record after journaling one occurrence comment before its first external
- * write. A journaled note whose app-authored marker this read shows was sent and
- * is returned for recording; one whose marker is absent was never sent, so its
- * note is dropped. Other findings' notes are kept.
+ * write. Every earlier note stays journaled: this read returns the ones it
+ * confirmed by the app-authored marker, the open state, and their expected
+ * labels, and the history write records them. A note this read cannot confirm,
+ * including one whose label the update lost, survives to its own retry. The
+ * current event replaces an earlier note of the same occurrence.
  */
 function withEventIntent(
   record: PublicationRecord,
   job: string,
   fingerprint: string,
   occurrence: string,
+  state: unknown,
+  labels: readonly string[],
   comments: readonly GithubComment[],
   identity: IdentityRecord,
   now: string,
@@ -891,9 +897,13 @@ function withEventIntent(
         comment.body.includes(marker) &&
         isAppAuthor(comment, identity),
     )
-    if (visible) sent.push(entry.occurrence)
+    // A marker alone is not a publication: an update whose label edit did not
+    // apply still carries its comment, and must stay recoverable.
+    const applied = entry.labels?.every((label) => labels.includes(label)) === true
+    if (visible && state === 'OPEN' && applied) sent.push(entry.occurrence)
+    if (entry.occurrence !== occurrence) kept.push(entry)
   }
-  kept.push({ fingerprint, occurrence, startedAt: now })
+  kept.push({ fingerprint, occurrence, startedAt: now, labels })
   return {
     record: publicationRecord(record.findings, record.runs, record.pending, kept),
     sent,
@@ -1083,6 +1093,8 @@ async function updateDraft(
     jobId,
     fingerprint,
     occurrence,
+    current.state,
+    labels,
     current.comments,
     context.identity,
     now,
@@ -1122,7 +1134,7 @@ async function updateDraft(
     await writePublication(
       input.root,
       jobId,
-      nextFindingRecord(active, fingerprint, number, occurrence, intent.sent, now),
+      nextFindingRecord(intent.record, fingerprint, number, occurrence, intent.sent, now),
     )
     return { action: 'unchanged', issue: number, fingerprint }
   }
@@ -1148,7 +1160,7 @@ async function updateDraft(
   await writePublication(
     input.root,
     jobId,
-    nextFindingRecord(active, fingerprint, number, occurrence, intent.sent, now),
+    nextFindingRecord(intent.record, fingerprint, number, occurrence, intent.sent, now),
   )
   return { action: reopened ? 'reopened' : 'commented', issue: number, fingerprint }
 }

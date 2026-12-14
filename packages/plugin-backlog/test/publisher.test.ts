@@ -78,6 +78,8 @@ class FakeGithub {
   failViews = 0
   /** Report a successful reopen without changing the issue state. */
   ignoreReopen = false
+  /** Report a successful label edit without changing any label. */
+  ignoreLabelEdit = false
   /** Hide the app's own comments from every view, like a stub that lost them. */
   hideAppComments = false
   /** Delay every labelled list, widening the window a concurrent read could use. */
@@ -195,7 +197,9 @@ class FakeGithub {
       for (let index = 0; index < args.length; index += 1) {
         if (args[index] === '--add-label') {
           const label = args[index + 1] ?? ''
-          if (label !== '' && !issue.labels.includes(label)) issue.labels.push(label)
+          if (label !== '' && !this.ignoreLabelEdit && !issue.labels.includes(label)) {
+            issue.labels.push(label)
+          }
         }
       }
       return { exitCode: 0, stdout: '', stderr: '' }
@@ -735,6 +739,88 @@ describe('issue publisher', () => {
     expect(record?.findings[fingerprint]?.occurrences).toEqual(['window-1', 'window-2', 'window-3'])
     expect(record?.pendingEvents).toBeUndefined()
     expect(github.issues[0]?.comments).toHaveLength(2)
+  })
+
+  it('keeps an earlier confirmed event journaled until the next event records its history', async () => {
+    const { root, github, config } = await setup()
+    const title = 'Slow checkout'
+    const fingerprint = fingerprintOf('exploratory', title)
+    const publish = (occurrence: string): ReturnType<typeof publishDraft> =>
+      publishDraft(
+        input(root, github, config, {
+          occurrence,
+          body: `The checkout is slow in ${occurrence}.`,
+        }),
+      )
+    expect(await publish('window-1')).toMatchObject({ action: 'created' })
+    // w2's comment lands, then its read-back fails: its intent stays.
+    github.failAfterComment = true
+    await expect(publish('window-2')).rejects.toThrow(/transient read failure/u)
+    // w3's comment lands too, then its read-back fails. The record of w2 must
+    // survive the new intent, or the comment w2 published leaves the history.
+    github.failAfterComment = true
+    await expect(publish('window-3')).rejects.toThrow(/transient read failure/u)
+    expect(
+      (await readPublication(root, 'exploratory'))?.pendingEvents?.map((event) => event.occurrence),
+    ).toEqual(['window-2', 'window-3'])
+    // The retry confirms both sent comments from their markers in one history.
+    expect(await publish('window-3')).toMatchObject({ action: 'unchanged', issue: 1 })
+    const record = await readPublication(root, 'exploratory')
+    expect(record?.findings[fingerprint]?.occurrences).toEqual(['window-1', 'window-2', 'window-3'])
+    expect(record?.pendingEvents).toBeUndefined()
+    // The owner closes the issue; a repeat of w2 is a finished publication, so
+    // it neither reopens the issue nor sends the comment again.
+    const issue = github.issues[0]
+    if (issue === undefined) throw new Error('the first issue is missing')
+    issue.state = 'CLOSED'
+    expect(await publish('window-2')).toMatchObject({ action: 'unchanged', issue: 1 })
+    expect(issue.state).toBe('CLOSED')
+    expect(callsOf(github, 'issue', 'reopen')).toHaveLength(0)
+    expect(issue.comments).toHaveLength(2)
+  })
+
+  it('keeps an update journaled when its label edit did not apply', async () => {
+    const { root, github, config } = await setup()
+    const title = 'Slow checkout'
+    const fingerprint = fingerprintOf('exploratory', title)
+    const publish = (occurrence: string, labels: string[]): ReturnType<typeof publishDraft> =>
+      publishDraft(
+        input(root, github, config, {
+          occurrence,
+          labels,
+          body: `The checkout is slow in ${occurrence}.`,
+        }),
+      )
+    expect(await publish('window-1', ['priority:P2'])).toMatchObject({ action: 'created' })
+    // The label edit reports success without applying it, the comment lands,
+    // and the read-back fails on the missing label.
+    github.ignoreLabelEdit = true
+    await expect(publish('window-2', ['priority:P1'])).rejects.toThrow(
+      /without the label "priority:P1"/u,
+    )
+    github.ignoreLabelEdit = false
+    // A later event whose own labels are present must not confirm w2 from its
+    // comment marker alone: the label its update required is still missing.
+    expect(await publish('window-3', ['priority:P2'])).toMatchObject({
+      action: 'commented',
+      issue: 1,
+    })
+    let record = await readPublication(root, 'exploratory')
+    expect(record?.findings[fingerprint]?.occurrences).toEqual(['window-1', 'window-3'])
+    expect(record?.pendingEvents?.map((event) => event.occurrence)).toEqual(['window-2'])
+    // A repeat of w2 restores the label and finishes the update, as the build
+    // before the intent journal did, instead of answering unchanged.
+    expect(await publish('window-2', ['priority:P1'])).toMatchObject({
+      action: 'unchanged',
+      issue: 1,
+    })
+    const issue = github.issues[0]
+    if (issue === undefined) throw new Error('the first issue is missing')
+    expect(issue.labels).toContain('priority:P1')
+    expect(issue.comments).toHaveLength(2)
+    record = await readPublication(root, 'exploratory')
+    expect(record?.findings[fingerprint]?.occurrences).toEqual(['window-1', 'window-3', 'window-2'])
+    expect(record?.pendingEvents).toBeUndefined()
   })
 
   it('never exceeds the registry cap through the public tool', async () => {
