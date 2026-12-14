@@ -1,0 +1,331 @@
+import { existsSync } from 'node:fs'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+import type { CommandResult, CommandRunner } from '../src/host/command.ts'
+import {
+  approvedReleaseOutputs,
+  parseStatus,
+  prepareReleaseTree,
+  releaseOutputProblems,
+} from '../src/host/release-tree.ts'
+
+const HEAD = 'b2'.repeat(20)
+const OTHER = 'c3'.repeat(20)
+
+interface RecordedCall {
+  readonly command: string
+  readonly args: readonly string[]
+}
+
+class Stub implements CommandRunner {
+  readonly calls: RecordedCall[] = []
+
+  constructor(
+    private readonly handle: (command: string, args: readonly string[]) => CommandResult,
+  ) {}
+
+  run(command: string, args: readonly string[]): Promise<CommandResult> {
+    this.calls.push({ command, args: [...args] })
+    return Promise.resolve(this.handle(command, args))
+  }
+}
+
+function ok(stdout = ''): CommandResult {
+  return { exitCode: 0, stdout, stderr: '' }
+}
+
+function failed(stderr = 'stub failure'): CommandResult {
+  return { exitCode: 1, stdout: '', stderr }
+}
+
+function statusOf(entries: ReadonlyArray<readonly [string, string]>): string {
+  return entries.map(([status, path]) => `${status} ${path}\u0000`).join('')
+}
+
+const DEFAULT_STATUS: ReadonlyArray<readonly [string, string]> = [
+  [' M', 'package.json'],
+  [' M', 'packages/plugin-x/package.json'],
+  [' M', 'packages/setup/package.json'],
+  [' M', 'packages/setup/node_modules/@dsh-studio/plugin-x/package.json'],
+  ['??', 'docs/release-notes/v6.1.1.md'],
+]
+
+const cleanups: Array<() => Promise<void>> = []
+
+afterEach(async () => {
+  while (cleanups.length > 0) {
+    const cleanup = cleanups.pop()
+    if (cleanup !== undefined) await cleanup()
+  }
+})
+
+async function tempRoot(): Promise<string> {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-release-tree-'))
+  cleanups.push(async () => {
+    await rm(root, { recursive: true, force: true })
+  })
+  return root
+}
+
+async function writeManifest(root: string, path: string, version: string): Promise<void> {
+  const file = join(root, path)
+  await mkdir(dirname(file), { recursive: true })
+  await writeFile(file, `${JSON.stringify({ name: path, version }, null, 2)}\n`, 'utf8')
+}
+
+async function workspace(input: { readonly pluginVersion?: string } = {}): Promise<string> {
+  const root = await tempRoot()
+  await writeManifest(root, 'package.json', '6.1.1')
+  await writeManifest(root, 'packages/plugin-x/package.json', input.pluginVersion ?? '6.1.1')
+  await writeManifest(root, 'packages/setup/package.json', '6.1.1')
+  return root
+}
+
+interface TreeScenario {
+  readonly head?: string
+  readonly clean?: string
+  readonly prepare?: CommandResult
+  readonly status?: string
+}
+
+function treeFixture(input: TreeScenario = {}): { git: Stub; runner: Stub } {
+  const git = new Stub((command, args) => {
+    if (command !== 'git') return failed(`unexpected command ${command}`)
+    if (args[0] === 'rev-parse') return ok(`${input.head ?? HEAD}\n`)
+    if (args[0] === 'status') {
+      return args.includes('-z')
+        ? ok(input.status ?? statusOf(DEFAULT_STATUS))
+        : ok(input.clean ?? '')
+    }
+    return failed(`unexpected git ${args[0] ?? ''}`)
+  })
+  const runner = new Stub((command) => {
+    if (command !== process.execPath) return failed(`unexpected command ${command}`)
+    return input.prepare ?? ok()
+  })
+  return { git, runner }
+}
+
+const NOTES = '# dsh-studio 6.1.1\n\nA patch release.\n'
+
+describe('prepared release tree', () => {
+  it('prepares the pinned checkout with one version and the tracked notes', async () => {
+    const root = await workspace()
+    const fixture = treeFixture()
+    const tree = await prepareReleaseTree({
+      root,
+      git: fixture.git,
+      runner: fixture.runner,
+      head: HEAD,
+      version: '6.1.1',
+      notes: NOTES,
+    })
+    expect(tree.ok).toBe(true)
+    expect(tree.notesPath).toBe('docs/release-notes/v6.1.1.md')
+    expect(tree.unexpected).toEqual([])
+    expect(await readFile(tree.notesFile, 'utf8')).toBe(NOTES)
+    expect(fixture.runner.calls[0]?.args).toEqual([
+      join(root, 'scripts', 'release-prepare.ts'),
+      '--version',
+      '6.1.1',
+    ])
+  })
+
+  it('refuses a checkout that is not at the planned head', async () => {
+    const root = await workspace()
+    const fixture = treeFixture({ head: OTHER })
+    const tree = await prepareReleaseTree({
+      root,
+      git: fixture.git,
+      runner: fixture.runner,
+      head: HEAD,
+      version: '6.1.1',
+      notes: NOTES,
+    })
+    expect(tree.ok).toBe(false)
+    expect(tree.reason).toContain('planned release head')
+    expect(fixture.runner.calls).toEqual([])
+    expect(existsSync(join(root, 'docs/release-notes/v6.1.1.md'))).toBe(false)
+  })
+
+  it('refuses a checkout with uncommitted changes', async () => {
+    const root = await workspace()
+    const fixture = treeFixture({ clean: ' M scripts/release-window.ts\n' })
+    const tree = await prepareReleaseTree({
+      root,
+      git: fixture.git,
+      runner: fixture.runner,
+      head: HEAD,
+      version: '6.1.1',
+      notes: NOTES,
+    })
+    expect(tree.ok).toBe(false)
+    expect(tree.reason).toContain('clean checkout')
+    expect(fixture.runner.calls).toEqual([])
+  })
+
+  it('refuses a failed release:prepare without leaving notes behind', async () => {
+    const root = await workspace()
+    const fixture = treeFixture({ prepare: failed('the inventory is stale') })
+    const tree = await prepareReleaseTree({
+      root,
+      git: fixture.git,
+      runner: fixture.runner,
+      head: HEAD,
+      version: '6.1.1',
+      notes: NOTES,
+    })
+    expect(tree.ok).toBe(false)
+    expect(tree.reason).toContain('release:prepare failed: the inventory is stale')
+    expect(existsSync(join(root, 'docs/release-notes/v6.1.1.md'))).toBe(false)
+  })
+
+  it('refuses a tree whose package versions disagree', async () => {
+    const root = await workspace({ pluginVersion: '6.1.0' })
+    const fixture = treeFixture()
+    const tree = await prepareReleaseTree({
+      root,
+      git: fixture.git,
+      runner: fixture.runner,
+      head: HEAD,
+      version: '6.1.1',
+      notes: NOTES,
+    })
+    expect(tree.ok).toBe(false)
+    expect(tree.reason).toContain('packages/plugin-x/package.json is 6.1.0')
+  })
+
+  it.each([
+    ['a tracked source change', [[' M', 'scripts/release-window.ts']] as const],
+    ['an untracked workspace file', [['??', '.dsh/backlog.json']] as const],
+  ])('refuses %s outside the approved output set', async (_label, extra) => {
+    const root = await workspace()
+    const fixture = treeFixture({ status: statusOf([...DEFAULT_STATUS, ...extra]) })
+    const tree = await prepareReleaseTree({
+      root,
+      git: fixture.git,
+      runner: fixture.runner,
+      head: HEAD,
+      version: '6.1.1',
+      notes: NOTES,
+    })
+    expect(tree.ok).toBe(false)
+    expect(tree.unexpected).toContain(extra[0]?.[1])
+    expect(tree.reason).toContain('outside the approved release output set')
+  })
+
+  it('refuses a deleted approved output', async () => {
+    const root = await workspace()
+    const fixture = treeFixture({
+      status: statusOf([
+        [' D', 'package.json'],
+        ['??', 'docs/release-notes/v6.1.1.md'],
+      ]),
+    })
+    const tree = await prepareReleaseTree({
+      root,
+      git: fixture.git,
+      runner: fixture.runner,
+      head: HEAD,
+      version: '6.1.1',
+      notes: NOTES,
+    })
+    expect(tree.ok).toBe(false)
+    expect(tree.reason).toContain('would remove a release output')
+  })
+
+  it('refuses a tree with no package version change', async () => {
+    const root = await workspace()
+    const fixture = treeFixture({ status: statusOf([['??', 'docs/release-notes/v6.1.1.md']]) })
+    const tree = await prepareReleaseTree({
+      root,
+      git: fixture.git,
+      runner: fixture.runner,
+      head: HEAD,
+      version: '6.1.1',
+      notes: NOTES,
+    })
+    expect(tree.ok).toBe(false)
+    expect(tree.reason).toContain('changed no package version')
+  })
+
+  it('refuses a tree without its notes file', async () => {
+    const root = await workspace()
+    const fixture = treeFixture({
+      status: statusOf(DEFAULT_STATUS.filter(([, path]) => !path.startsWith('docs/'))),
+    })
+    const tree = await prepareReleaseTree({
+      root,
+      git: fixture.git,
+      runner: fixture.runner,
+      head: HEAD,
+      version: '6.1.1',
+      notes: NOTES,
+    })
+    expect(tree.ok).toBe(false)
+    expect(tree.reason).toContain('does not carry its release notes file')
+  })
+
+  it('rejects a version that is not stable', async () => {
+    const root = await workspace()
+    const fixture = treeFixture()
+    const tree = await prepareReleaseTree({
+      root,
+      git: fixture.git,
+      runner: fixture.runner,
+      head: HEAD,
+      version: '6.1.1-rc.1',
+      notes: NOTES,
+    })
+    expect(tree.ok).toBe(false)
+    expect(tree.reason).toContain('stable X.Y.Z')
+    expect(fixture.git.calls).toEqual([])
+  })
+})
+
+describe('approved release outputs', () => {
+  it('accepts the version manifests, generated bundles, and the intended notes only', () => {
+    const approved = approvedReleaseOutputs('6.1.1')
+    expect(approved('package.json')).toBe(true)
+    expect(approved('packages/plugin-x/package.json')).toBe(true)
+    expect(approved('packages/plugin-x/cordis.patch.yml')).toBe(true)
+    expect(approved('packages/plugin-x/lib/index.js')).toBe(true)
+    expect(approved('packages/setup/package.json')).toBe(true)
+    expect(approved('packages/setup/node_modules/@dsh-studio/plugin-x/package.json')).toBe(true)
+    expect(approved('docs/release-notes/v6.1.1.md')).toBe(true)
+    expect(approved('docs/release-notes/v9.9.9.md')).toBe(false)
+    expect(approved('packages/plugin-x/src/host/release.ts')).toBe(false)
+    expect(approved('packages/setup/defaults.yml')).toBe(false)
+    expect(approved('pnpm-lock.yaml')).toBe(false)
+    expect(approved('scripts/release-window.ts')).toBe(false)
+  })
+
+  it('parses a null-terminated status list with renames', () => {
+    expect(
+      parseStatus(
+        ' M package.json\u0000R  docs/release-notes/v6.1.1.md\u0000docs/release-notes/v6.1.0.md\u0000?? .tmp/plan.json\u0000',
+      ),
+    ).toEqual([
+      { status: ' M', path: 'package.json' },
+      { status: 'R ', path: 'docs/release-notes/v6.1.1.md' },
+      { status: '??', path: '.tmp/plan.json' },
+    ])
+  })
+
+  it('reports an unexpected output and a deletion as problems', () => {
+    const problems = releaseOutputProblems(
+      [
+        { status: ' M', path: 'package.json' },
+        { status: ' D', path: 'packages/plugin-x/package.json' },
+        { status: ' M', path: 'docs/releasing.md' },
+      ],
+      '6.1.1',
+    )
+    expect(problems).toEqual([
+      'packages/plugin-x/package.json (D) would remove a release output',
+      'docs/releasing.md (M) is outside the approved release output set',
+    ])
+  })
+})

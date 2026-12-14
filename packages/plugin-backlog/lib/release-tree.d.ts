@@ -1,0 +1,39 @@
+import type { CommandRunner } from './command.js';
+export interface ReleasePreparationInput {
+    readonly root: string;
+    readonly git: CommandRunner;
+    readonly runner: CommandRunner;
+    /** The planned remote head; preparation refuses any other checkout state. */
+    readonly head: string;
+    readonly version: string;
+    /** The notes text the Host rendered from verified evidence. */
+    readonly notes: string;
+    readonly signal?: AbortSignal;
+}
+export interface PreparedReleaseTree {
+    readonly ok: boolean;
+    readonly reason?: string;
+    readonly version: string;
+    readonly head: string;
+    readonly notesPath: string;
+    readonly notesFile: string;
+    readonly unexpected: readonly string[];
+}
+/** One `git status --porcelain -z` entry. */
+export interface ReleaseOutputEntry {
+    readonly status: string;
+    readonly path: string;
+}
+/** Parse a null-terminated status list, keeping the new path of a rename. */
+export declare function parseStatus(text: string): ReleaseOutputEntry[];
+/** Whether one changed path belongs to the approved release output set. */
+export declare function approvedReleaseOutputs(version: string): (path: string) => boolean;
+/** Every path the prepared tree may not contain, with the change it would carry. */
+export declare function releaseOutputProblems(entries: readonly ReleaseOutputEntry[], version: string): string[];
+/**
+ * Prepare the release tree on the pinned automation checkout.
+ *
+ * The caller holds the checkout lock: this function mutates HEAD's working
+ * tree, never the owner's checkout.
+ */
+export declare function prepareReleaseTree(input: ReleasePreparationInput): Promise<PreparedReleaseTree>;
