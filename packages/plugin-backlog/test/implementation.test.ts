@@ -1,3 +1,4 @@
+import { generateKeyPairSync } from 'node:crypto'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
@@ -8,7 +9,8 @@ import {
 } from '../../plugin-workflows/src/host/review-status.ts'
 import { sectionRecordId, taskIdOf } from '../../plugin-workflows/src/host/tasks.ts'
 import type { CommandResult, CommandRunner } from '../src/host/command.ts'
-import { parseBacklogConfig } from '../src/host/config.ts'
+import { parseBacklogConfig, readBacklogConfig } from '../src/host/config.ts'
+import type { GithubApi } from '../src/host/github.ts'
 import {
   type AutomationReceiptApi,
   advanceLanes,
@@ -30,11 +32,13 @@ import {
 } from '../src/host/implementation.ts'
 import {
   acquireCheckoutLock,
+  acquireLease,
   appendJournalEntry,
   clearClaimRecord,
   consumeReviewEvidence,
   readCheckoutLock,
   readClaimRecord,
+  readJournal,
   readMonitorRecord,
   releaseCheckoutLock,
   writeApproval,
@@ -43,8 +47,11 @@ import {
   writePresentation,
   writeTaskBinding,
 } from '../src/host/state.ts'
+import { buildClaimTool, type HostSeams } from '../src/host/tools.ts'
 
 const NOW = Date.parse('2026-12-12T12:00:00.000Z')
+/** The live clock the safe-point checks read in these tests. */
+const CLOCK = (): number => NOW
 const SHA = 'a1'.repeat(20)
 const H1 = 'b2'.repeat(20)
 const H2 = 'c3'.repeat(20)
@@ -63,6 +70,9 @@ async function tempRoot(): Promise<string> {
   cleanups.push(async () => {
     await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 })
   })
+  // A real automation checkout is the one the bootstrap recorded; a mutating
+  // action refuses anywhere else, so every workspace starts bound.
+  await writeTaskBinding(directory, { checkout: directory, jobs: {} })
   return directory
 }
 
@@ -192,6 +202,7 @@ function implementationTool(
   stubs: { readonly git: Stub; readonly gh: Stub; readonly openspec: Stub },
   reviews: ReviewStatusApi = { summaries: () => Promise.resolve({}) },
   receipts: AutomationReceiptApi = receiptApi(),
+  now: () => number = () => NOW,
 ): ReturnType<typeof buildImplementationTool> {
   return buildImplementationTool({
     resolveRoot: () => root,
@@ -202,8 +213,69 @@ function implementationTool(
     reviews: () => reviews,
     receipts: () => receipts,
     readConfig: () => configAt(root),
-    now: () => NOW,
+    now,
   })
+}
+
+/** A clock these tests can move between two reads of one operation. */
+interface ManualClock {
+  readonly read: () => number
+  advance(ms: number): void
+}
+
+function manualClock(): ManualClock {
+  let now = NOW
+  return {
+    read: () => now,
+    advance: (ms) => {
+      now += ms
+    },
+  }
+}
+
+/** Replace the workspace's checkout lock with one run's lock under a test clock. */
+async function holdRunLock(
+  root: string,
+  runId: string,
+  clock: ManualClock,
+  ttlMs = 600_000,
+): Promise<void> {
+  const held = await readCheckoutLock(root)
+  if (held !== undefined) {
+    await releaseCheckoutLock(root, held.runId, held.job, held.attempt)
+  }
+  const git = new Stub((command, args) =>
+    command === 'git' && args[0] === 'rev-parse' ? ok('main\n') : ok(),
+  )
+  const lock = await acquireCheckoutLock({
+    root,
+    job: 'implementation',
+    runId,
+    git,
+    ttlMs,
+    waitMs: 0,
+    now: clock.read,
+  })
+  expect(lock.acquired).toBe(true)
+}
+
+/** The commands that move HEAD, the index, a ref, or an external tracker. */
+const WRITE_COMMANDS: ReadonlySet<string> = new Set([
+  'switch',
+  'branch',
+  'worktree',
+  'commit',
+  'push',
+  'mv',
+  'apply',
+])
+
+function writtenCalls(stub: Stub): RecordedCall[] {
+  return stub.calls.filter(
+    (call) =>
+      WRITE_COMMANDS.has(call.args[0] ?? '') ||
+      (call.command === 'gh' && call.args[0] === 'pr' && call.args[1] === 'create'),
+  )
 }
 
 const EXEC = { agent: { session: { header: { cwd: '' } } } } as unknown as Parameters<
@@ -374,6 +446,7 @@ describe('eligible-change selection', () => {
       }),
       runId: 'run-1',
       now: NOW,
+      clock: CLOCK,
     })
     expect(selection.targetBranch).toBe('main')
     expect(selection.sha).toBe(SHA)
@@ -446,6 +519,7 @@ describe('eligible-change selection', () => {
         receipts: receiptApi(),
         runId: 'run-1',
         now: NOW,
+        clock: CLOCK,
       }),
     ).rejects.toThrow('acquire the checkout lock')
     expect(git.calls).toEqual([])
@@ -467,6 +541,7 @@ describe('eligible-change selection', () => {
         receipts: receiptApi(),
         runId: 'run-1',
         now: NOW,
+        clock: CLOCK,
       }),
     ).rejects.toThrow('run the implementation job in the automation checkout')
     // The owner's main checkout is never switched: the check runs before HEAD.
@@ -568,6 +643,7 @@ describe('batch composition', () => {
 describe('lane dispatch and review waits', () => {
   it('creates one worktree per lane with one tagged worker and one review start each', async () => {
     const root = await tempRoot()
+    await acquireRunLock(root, 'run-1')
     await claimChange(root, 'auth', SHA)
     await writePlan(root, 'auth', {
       files: {
@@ -593,6 +669,7 @@ describe('lane dispatch and review waits', () => {
       runId: 'run-1',
       receipts: receiptApi(),
       now: NOW,
+      clock: CLOCK,
     })
     expect(lanes).toHaveLength(2)
     expect(lanes.map((lane) => lane.tag)).toEqual(['auth#1', 'auth#2'])
@@ -628,6 +705,7 @@ describe('lane dispatch and review waits', () => {
         runId: 'run-1',
         receipts: receiptApi(),
         now: NOW,
+        clock: CLOCK,
       }),
     ).rejects.toThrow('re-select before dispatch')
     expect(moved.calls.some((call) => call.args[0] === 'branch')).toBe(false)
@@ -646,6 +724,7 @@ describe('lane dispatch and review waits', () => {
         runId: 'run-1',
         receipts: receiptApi(),
         now: NOW,
+        clock: CLOCK,
       }),
     ).rejects.toThrow('backlog_claim before dispatch')
   })
@@ -688,6 +767,7 @@ describe('lane dispatch and review waits', () => {
         runId: 'run-1',
         receipts: receiptApi(),
         now: NOW,
+        clock: CLOCK,
       }),
     ).rejects.toThrow('held by run "other-run"')
     expect(
@@ -705,6 +785,7 @@ describe('lane dispatch and review waits', () => {
         runId: 'run-1',
         receipts: receiptApi(),
         now: NOW,
+        clock: CLOCK,
       }),
     ).rejects.toThrow('expired')
     expect(
@@ -722,6 +803,7 @@ describe('lane dispatch and review waits', () => {
         runId: 'run-1',
         receipts: receiptApi(),
         now: NOW,
+        clock: CLOCK,
       }),
     ).rejects.toThrow('no confirmed ref')
     expect(
@@ -782,6 +864,7 @@ describe('lane dispatch and review waits', () => {
 
   it('keeps the tasks.md heading position in the tag when an earlier section is checked', async () => {
     const root = await tempRoot()
+    await acquireRunLock(root, 'run-1')
     await claimChange(root, 'auth', SHA)
     await writePlan(root, 'auth', {
       files: {
@@ -906,6 +989,7 @@ describe('lane dispatch and review waits', () => {
 
   it('reads each started lane verdict from its own worktree and never invents one', async () => {
     const root = await tempRoot()
+    await acquireRunLock(root, 'run-1')
     await claimChange(root, 'auth', SHA)
     await writePlan(root, 'auth', {
       files: {
@@ -931,6 +1015,7 @@ describe('lane dispatch and review waits', () => {
       runId: 'run-1',
       receipts: receiptApi(),
       now: NOW,
+      clock: CLOCK,
     })
     const gate = laneStatusApi({
       1: { Runtime: 'PASS' },
@@ -1006,6 +1091,7 @@ async function dispatchedWorkspace(tasks: string): Promise<string> {
     runId: 'run-1',
     receipts: receiptApi(),
     now: NOW,
+    clock: CLOCK,
   })
   return root
 }
@@ -1099,6 +1185,7 @@ describe('implementation pull request', () => {
       reviews: taskReviewApi({ checked: 1, passed: 1, missing: [] }),
       runId: 'run-1',
       now: NOW,
+      clock: CLOCK,
     })
     expect(opened.number).toBe(77)
     expect(opened.issues).toEqual([7])
@@ -1128,6 +1215,7 @@ describe('implementation pull request', () => {
         reviews,
         runId: 'run-1',
         now: NOW,
+        clock: CLOCK,
       }),
     ).rejects.toThrow('set an origin the app token can push')
     expect(gh.calls.some((call) => call.args[0] === 'push')).toBe(false)
@@ -1154,6 +1242,7 @@ describe('implementation pull request', () => {
         reviews: passing,
         runId: 'run-1',
         now: NOW,
+        clock: CLOCK,
       }),
     ).rejects.toThrow('unchecked tasks')
 
@@ -1174,6 +1263,7 @@ describe('implementation pull request', () => {
         reviews: passing,
         runId: 'run-1',
         now: NOW,
+        clock: CLOCK,
       }),
     ).rejects.toThrow('archive')
 
@@ -1193,6 +1283,7 @@ describe('implementation pull request', () => {
           reviews: passing,
           runId: 'run-1',
           now: NOW,
+          clock: CLOCK,
         }),
       ).rejects.toThrow('closing keyword')
     }
@@ -1212,6 +1303,7 @@ describe('implementation pull request', () => {
         reviews: passing,
         runId: 'run-1',
         now: NOW,
+        clock: CLOCK,
       }),
     ).rejects.toThrow('version')
   })
@@ -1232,6 +1324,7 @@ describe('implementation pull request', () => {
         reviews: taskReviewApi(undefined),
         runId: 'run-1',
         now: NOW,
+        clock: CLOCK,
       }),
     ).rejects.toThrow('task-review coverage')
     // A FINDINGS settlement leaves its checked task uncovered, and a partial
@@ -1252,6 +1345,7 @@ describe('implementation pull request', () => {
           reviews: taskReviewApi(coverage),
           runId: 'run-1',
           now: NOW,
+          clock: CLOCK,
         }),
       ).rejects.toThrow('no current task-review PASS')
     }
@@ -1417,7 +1511,8 @@ describe('archive path', () => {
     receipts: AutomationReceiptApi
     state: {
       phase: string
-      heads: number
+      /** Whether the archive commit already ran: it produces H2. */
+      committed: boolean
       remoteHead: string
       reviews: Array<Record<string, unknown>>
     }
@@ -1437,7 +1532,7 @@ describe('archive path', () => {
     })
     const state = {
       phase: 'prepare',
-      heads: 0,
+      committed: false,
       remoteHead: H1,
       reviews: [
         {
@@ -1453,13 +1548,13 @@ describe('archive path', () => {
       if (command === 'git' && args[0] === 'rev-parse' && args[1] === '--abbrev-ref') {
         return ok('automation/impl/auth\n')
       }
+      if (command === 'git' && args[0] === 'commit') {
+        state.committed = true
+        return ok()
+      }
       if (command === 'git' && args[0] === 'rev-parse') {
         if (state.phase === 'prepare') return ok(`${H1}\n`)
-        if (state.phase === 'commit') {
-          // The first read is the pre-commit binding, the second the new head.
-          state.heads += 1
-          return ok(`${state.heads === 1 ? H1 : H2}\n`)
-        }
+        if (state.phase === 'commit') return ok(`${state.committed ? H2 : H1}\n`)
         return ok(`${H3}\n`)
       }
       if (command === 'git' && args[0] === 'remote' && args[1] === 'get-url') {
@@ -1508,6 +1603,7 @@ describe('archive path', () => {
       runId: 'run-1',
       token: 'token',
       now: NOW,
+      clock: CLOCK,
     })
     expect(prepared).toMatchObject({
       ok: true,
@@ -1535,6 +1631,7 @@ describe('archive path', () => {
       token: 'token',
       h1: H1,
       now: NOW,
+      clock: CLOCK,
     })
     expect(committed.ok).toBe(true)
     expect(committed.h2).toBe(H2)
@@ -1543,6 +1640,16 @@ describe('archive path', () => {
     const push = git.calls.find((call) => call.args[0] === 'push')
     expect(push?.args[1]).toBe('https://github.com/owner/repo.git')
     expect(push?.args.join(' ')).not.toContain('--force')
+    // The archive push is one publication: intent before it, confirmation after.
+    const facts = ((await readJournal(root))?.entries ?? []).filter(
+      (entry) => entry.kind === 'publication',
+    )
+    expect(
+      facts.map(
+        (entry) =>
+          `${entry.phase} ${String(entry.data?.['destination'])} ${String(entry.data?.['revision'])}`,
+      ),
+    ).toEqual(['attempted branch/archive/auth ' + H2, 'confirmed branch/archive/auth ' + H2])
   })
 
   it('refuses the archive commit without a confirmed H1 review', async () => {
@@ -1558,6 +1665,7 @@ describe('archive path', () => {
         runId: 'run-1',
         token: 'token',
         now: NOW,
+        clock: CLOCK,
       }),
     ).toMatchObject({ ok: true, h1: H1 })
     await rm(join(root, '.dsh', 'backlog', 'approvals'), { recursive: true, force: true })
@@ -1581,6 +1689,7 @@ describe('archive path', () => {
       token: 'token',
       h1: H1,
       now: NOW,
+      clock: CLOCK,
     })
     expect(committed.ok).toBe(false)
     if (committed.ok === false) expect(committed.reason).toContain('owner has not approved')
@@ -1611,6 +1720,7 @@ describe('archive path', () => {
       runId: 'run-1',
       token: 'token',
       now: NOW,
+      clock: CLOCK,
     })
     expect(prepared.ok).toBe(false)
     if (prepared.ok === false) expect(prepared.reason).toContain('not the owner-approved head')
@@ -1627,6 +1737,7 @@ describe('archive path', () => {
         runId: 'run-1',
         token: 'token',
         now: NOW,
+        clock: CLOCK,
       }),
     ).toMatchObject({ ok: true, h1: H1 })
     await mkdir(join(root, 'openspec', 'changes', 'archive', '2026-01-01-auth'), {
@@ -1649,6 +1760,7 @@ describe('archive path', () => {
       token: 'token',
       h1: H1,
       now: NOW,
+      clock: CLOCK,
     })
     expect(committed.ok).toBe(false)
     expect(git.calls.some((call) => call.args[0] === 'commit')).toBe(false)
@@ -1672,6 +1784,7 @@ describe('archive path', () => {
       runId: 'run-1',
       token: 'token',
       now: NOW,
+      clock: CLOCK,
     })
     expect(refused.ok).toBe(false)
     if (refused.ok === false) expect(refused.reason).toContain('archive-time receipt check refused')
@@ -1704,6 +1817,7 @@ describe('archive path', () => {
       runId: 'run-1',
       token: 'token',
       now: NOW,
+      clock: CLOCK,
     }
     expect(await prepareArchive(input)).toMatchObject({ ok: true, h1: H1 })
 
@@ -1828,6 +1942,16 @@ describe('archive path', () => {
       ),
     ).toBe(true)
     expect((await readMonitorRecord(root, 5))?.archive).toBeUndefined()
+    // The remark push is one publication of the restored head.
+    const facts = ((await readJournal(root))?.entries ?? []).filter(
+      (entry) => entry.kind === 'publication',
+    )
+    expect(
+      facts.map(
+        (entry) =>
+          `${entry.phase} ${String(entry.data?.['destination'])} ${String(entry.data?.['revision'])}`,
+      ),
+    ).toEqual(['attempted branch/unarchive/auth ' + H3, 'confirmed branch/unarchive/auth ' + H3])
   })
 
   it('publishes H2 only through a confirmed preparation and a current integration PASS', async () => {
@@ -2005,6 +2129,7 @@ describe('lane status through the tool', () => {
     lanes: Readonly<Record<number, Readonly<Record<string, 'PASS' | 'FINDINGS' | 'ERROR'>>>>,
   ) {
     const root = await tempRoot()
+    await acquireRunLock(root, 'run-1')
     await claimChange(root, 'auth', SHA)
     await writePlan(root, 'auth', {
       files: {
@@ -2079,6 +2204,7 @@ describe('lane status through the tool', () => {
 
   it('reads status from the worktree the dispatch assigned, never the list index', async () => {
     const root = await tempRoot()
+    await acquireRunLock(root, 'run-1')
     await claimChange(root, 'auth', SHA)
     await writePlan(root, 'auth', {
       files: {
@@ -2131,6 +2257,7 @@ describe('lane status through the tool', () => {
 
   it('never completes a section with the PASS of its earlier checked work', async () => {
     const root = await tempRoot()
+    await acquireRunLock(root, 'run-1')
     const change = 'auth'
     const tasks = [
       '## 1. First',
@@ -2172,6 +2299,7 @@ describe('lane status through the tool', () => {
       runId: 'run-1',
       receipts: receiptApi(),
       now: NOW,
+      clock: CLOCK,
     })
     const laneWorkspace = join(dirname(root), `${basename(root)}-lane-${change}-2`)
     cleanups.push(async () => {
@@ -2587,5 +2715,573 @@ describe('archived change names', () => {
     expect(archivedChangeName('2026-07-01-auth')).toBe('auth')
     expect(archivedChangeName('2026-07-03-add-auth')).toBe('add-auth')
     expect(archivedChangeName('auth')).toBe('auth')
+  })
+})
+
+// ---------------------------------------------------------------------------
+// 8.8 Checkout binding and lock re-verification before every safe point
+// ---------------------------------------------------------------------------
+
+describe('checkout binding and safe points', () => {
+  it('refuses every mutating action outside the bootstrap-recorded automation checkout', async () => {
+    const root = await tempRoot()
+    await rm(join(root, '.dsh', 'backlog', 'tasks.json'), { force: true })
+    const git = new Stub(() => ok())
+    const tool = implementationTool(root, { git, gh: git, openspec: git })
+    const actions: ReadonlyArray<Record<string, unknown>> = [
+      { action: 'select', runId: 'run-1' },
+      { action: 'plan', runId: 'run-1' },
+      { action: 'dispatch', change: 'auth', sha: SHA, lanes: [], runId: 'run-1' },
+      { action: 'open', change: 'auth', title: 'Implement auth', runId: 'run-1' },
+      { action: 'open-release', version: '1.2.4', body: 'The releases.', runId: 'run-1' },
+      { action: 'archive-prepare', change: 'auth', pullRequest: 5, runId: 'run-1' },
+      { action: 'archive-commit', change: 'auth', pullRequest: 5, runId: 'run-1', h1: H1 },
+      { action: 'unarchive', change: 'auth', pullRequest: 5, runId: 'run-1' },
+    ]
+    for (const args of actions) {
+      await expect(tool.execute(args, EXEC)).rejects.toThrow('is not that checkout')
+    }
+    // The binding is asserted before any command and before any state write, so
+    // no HEAD moved, no worktree or journal fact exists, and nothing published.
+    expect(git.calls).toEqual([])
+    expect(await readJournal(root)).toBeUndefined()
+
+    // A binding recorded for another checkout is just as foreign.
+    await bindCheckout(root, join(dirname(root), 'demo-automation'))
+    for (const args of actions) {
+      await expect(tool.execute(args, EXEC)).rejects.toThrow('is not that checkout')
+    }
+    expect(git.calls).toEqual([])
+  })
+
+  it('refuses every safe point after another run took the checkout lock', async () => {
+    const root = await implementationWorkspace()
+    await holdRunLock(root, 'run-2', manualClock())
+    const git = new Stub((command, args) => {
+      if (command === 'git' && args[0] === 'fetch') return ok()
+      if (command === 'git' && args[0] === 'rev-parse' && args[1] === 'origin/main') {
+        return ok(`${SHA}\n`)
+      }
+      if (command === 'git' && args[0] === 'rev-parse' && args[1] === '--verify') return failed()
+      return ok()
+    })
+    const tool = implementationTool(
+      root,
+      { git, gh: git, openspec: git },
+      taskReviewApi({ checked: 1, passed: 1, missing: [] }),
+    )
+    const calls: ReadonlyArray<Record<string, unknown>> = [
+      { action: 'select', runId: 'run-1' },
+      { action: 'dispatch', change: 'auth', sha: SHA, lanes: ['the change'], runId: 'run-1' },
+      { action: 'open', change: 'auth', title: 'Implement auth', runId: 'run-1' },
+      { action: 'open-release', version: '6.1.0', body: 'The releases.', runId: 'run-1' },
+      { action: 'archive-prepare', change: 'auth', pullRequest: 5, runId: 'run-1' },
+      { action: 'archive-commit', change: 'auth', pullRequest: 5, runId: 'run-1', h1: H1 },
+      { action: 'unarchive', change: 'auth', pullRequest: 5, runId: 'run-1' },
+    ]
+    for (const args of calls) {
+      if (args['action'] === 'open-release') {
+        // The release path reports its refusal instead of throwing.
+        expect(await tool.execute(args, EXEC)).toMatchObject({ ok: false })
+        const refused = (await tool.execute(args, EXEC)) as { reason?: string }
+        expect(refused.reason).toContain('foreign')
+        continue
+      }
+      await expect(tool.execute(args, EXEC)).rejects.toThrow('foreign')
+    }
+    // Every refusal happens before a ref, the index, HEAD, or the tracker is written.
+    expect(writtenCalls(git)).toEqual([])
+  })
+
+  it('refuses a switch when the lock expires during the target read', async () => {
+    const root = await tempRoot()
+    const clock = manualClock()
+    await holdRunLock(root, 'run-1', clock, 5_000)
+    const git = new Stub((command, args) => {
+      if (command === 'git' && args[0] === 'fetch') return ok()
+      if (command === 'git' && args[0] === 'rev-parse' && args[1] === 'origin/main') {
+        return ok(`${SHA}\n`)
+      }
+      if (command === 'git' && args[0] === 'ls-tree') {
+        // The tree read outlives the lock: the switch must re-read the clock.
+        clock.advance(60_000)
+        return ok('')
+      }
+      return ok()
+    })
+    const tool = implementationTool(
+      root,
+      { git, gh: git, openspec: git },
+      undefined,
+      undefined,
+      clock.read,
+    )
+    await expect(tool.execute({ action: 'select', runId: 'run-1' }, EXEC)).rejects.toThrow(
+      'expired',
+    )
+    expect(git.calls.some((call) => call.args[0] === 'switch')).toBe(false)
+  })
+
+  it('refuses a push when the lock expires or HEAD moves during the publication', async () => {
+    const expiring = await implementationWorkspace()
+    const clock = manualClock()
+    await holdRunLock(expiring, 'run-1', clock, 5_000)
+    const slow = new Stub((command, args) => {
+      if (command === 'git' && args[0] === 'rev-parse' && args[1] === '--abbrev-ref') {
+        return ok('automation/impl/auth\n')
+      }
+      if (command === 'git' && args[0] === 'rev-parse') return ok(`${H2}\n`)
+      if (command === 'git' && args[0] === 'remote' && args[1] === 'get-url') {
+        return ok('https://github.com/owner/repo.git\n')
+      }
+      if (command === 'git' && args[0] === 'show') return ok('{"version":"6.1.0"}')
+      if (command === 'git' && args[0] === 'status') {
+        // The status read outlives the lock: the pre-push check re-reads it.
+        clock.advance(60_000)
+        return ok()
+      }
+      if (command === 'gh' && args[0] === 'pr' && args[1] === 'list') return ok('[]')
+      return ok()
+    })
+    const expiringTool = implementationTool(
+      expiring,
+      { git: slow, gh: slow, openspec: slow },
+      taskReviewApi({ checked: 1, passed: 1, missing: [] }),
+      undefined,
+      clock.read,
+    )
+    await expect(
+      expiringTool.execute(
+        { action: 'open', change: 'auth', title: 'Implement auth', runId: 'run-1' },
+        EXEC,
+      ),
+    ).rejects.toThrow('expired')
+    expect(writtenCalls(slow)).toEqual([])
+
+    // The branch moved between the head this operation published and the push.
+    const moved = await implementationWorkspace()
+    let head = H2
+    const drift = new Stub((command, args) => {
+      if (command === 'git' && args[0] === 'rev-parse' && args[1] === '--abbrev-ref') {
+        return ok('automation/impl/auth\n')
+      }
+      if (command === 'git' && args[0] === 'rev-parse') return ok(`${head}\n`)
+      if (command === 'git' && args[0] === 'remote' && args[1] === 'get-url') {
+        return ok('https://github.com/owner/repo.git\n')
+      }
+      if (command === 'git' && args[0] === 'show') return ok('{"version":"6.1.0"}')
+      if (command === 'git' && args[0] === 'status') {
+        head = H3
+        return ok()
+      }
+      if (command === 'gh' && args[0] === 'pr' && args[1] === 'list') return ok('[]')
+      return ok()
+    })
+    const drifted = implementationTool(
+      moved,
+      { git: drift, gh: drift, openspec: drift },
+      taskReviewApi({ checked: 1, passed: 1, missing: [] }),
+    )
+    await expect(
+      drifted.execute(
+        { action: 'open', change: 'auth', title: 'Implement auth', runId: 'run-1' },
+        EXEC,
+      ),
+    ).rejects.toThrow('revision')
+    expect(writtenCalls(drift)).toEqual([])
+  })
+
+  it('refuses a dispatch whose checkout left the selected revision', async () => {
+    const root = await implementationWorkspace()
+    const git = new Stub((command, args) => {
+      if (command === 'git' && args[0] === 'fetch') return ok()
+      if (command === 'git' && args[0] === 'rev-parse' && args[1] === 'origin/main') {
+        return ok(`${SHA}\n`)
+      }
+      if (command === 'git' && args[0] === 'rev-parse' && args[1] === '--verify') return failed()
+      if (command === 'git' && args[0] === 'rev-parse' && args[1] === '--abbrev-ref') {
+        return ok('HEAD\n')
+      }
+      if (command === 'git' && args[0] === 'rev-parse') return ok(`${H2}\n`)
+      return ok()
+    })
+    const tool = implementationTool(root, { git, gh: git, openspec: git })
+    await expect(
+      tool.execute(
+        { action: 'dispatch', change: 'auth', sha: SHA, lanes: ['the change'], runId: 'run-1' },
+        EXEC,
+      ),
+    ).rejects.toThrow('revision')
+    expect(git.calls.some((call) => call.args[0] === 'branch' || call.args[0] === 'worktree')).toBe(
+      false,
+    )
+  })
+})
+
+// ---------------------------------------------------------------------------
+// 8.9 Publication intent before the external action, confirmation after
+// ---------------------------------------------------------------------------
+
+/** The pull-request command seam one publication retry drives. */
+function publishableStub(
+  options: {
+    readonly head?: () => string
+    readonly beforePush?: () => CommandResult | undefined
+    readonly counter?: { pushes: number; creates: number }
+    /** The open pull requests the list read returns, as JSON. */
+    readonly list?: () => string
+    /** The read-back of a created pull request; the default is one Read-back. */
+    readonly view?: () => CommandResult
+  } = {},
+): Stub {
+  const head = options.head ?? (() => H2)
+  const counter = options.counter ?? { pushes: 0, creates: 0 }
+  return new Stub((command, args) => {
+    if (command === 'git' && args[0] === 'rev-parse' && args[1] === '--abbrev-ref') {
+      return ok('automation/impl/auth\n')
+    }
+    if (command === 'git' && args[0] === 'rev-parse') return ok(`${head()}\n`)
+    if (command === 'git' && args[0] === 'remote' && args[1] === 'get-url') {
+      return ok('https://github.com/owner/repo.git\n')
+    }
+    if (command === 'git' && args[0] === 'show') return ok('{"version":"6.1.0"}')
+    if (command === 'git' && args[0] === 'status') return ok()
+    if (command === 'git' && args[0] === 'push') {
+      counter.pushes += 1
+      return options.beforePush?.() ?? ok()
+    }
+    if (command === 'gh' && args[0] === 'pr' && args[1] === 'list') {
+      return ok(options.list?.() ?? '[]')
+    }
+    if (command === 'gh' && args[0] === 'pr' && args[1] === 'create') {
+      counter.creates += 1
+      return ok('https://github.com/owner/repo/pull/77\n')
+    }
+    if (command === 'gh' && args[0] === 'pr' && args[1] === 'view') {
+      return (
+        options.view?.() ??
+        ok(
+          JSON.stringify({
+            number: 77,
+            headRefName: 'automation/impl/auth',
+            baseRefName: 'main',
+            body: 'Refs #7',
+            state: 'OPEN',
+            url: 'https://github.com/owner/repo/pull/77',
+          }),
+        )
+      )
+    }
+    return ok()
+  })
+}
+
+/** Open the implementation pull request through the real Host tool. */
+function openThrough(root: string, stub: Stub): Promise<unknown> {
+  return implementationTool(
+    root,
+    { git: stub, gh: stub, openspec: stub },
+    taskReviewApi({ checked: 1, passed: 1, missing: [] }),
+  ).execute({ action: 'open', change: 'auth', title: 'Implement auth', runId: 'run-1' }, EXEC)
+}
+
+describe('publication intent', () => {
+  it('resumes a failed push under the same tuple and never sends a confirmed one again', async () => {
+    const root = await implementationWorkspace()
+    const counter = { pushes: 0, creates: 0 }
+    let refuse = true
+    const gh = publishableStub({
+      counter,
+      beforePush: () => {
+        if (!refuse) return undefined
+        refuse = false
+        return failed('the remote refused the push')
+      },
+    })
+    await expect(openThrough(root, gh)).rejects.toThrow('could not be pushed')
+    expect(counter).toEqual({ pushes: 1, creates: 0 })
+    // The unconfirmed intent is what the retry resumes: the same destination at
+    // the same revision pushes once and opens the one pull request.
+    const opened = (await openThrough(root, gh)) as { number: number }
+    expect(opened.number).toBe(77)
+    expect(counter).toEqual({ pushes: 2, creates: 1 })
+    // The retry resumes the review it already consumed for this assignment.
+    const journal = (await readJournal(root))?.entries ?? []
+    expect(
+      journal.filter((entry) => entry.kind === 'review' && entry.phase === 'consumed'),
+    ).toHaveLength(1)
+    const facts = journal.filter((entry) => entry.kind === 'publication')
+    expect(facts.filter((entry) => entry.phase === 'attempted')).toHaveLength(3)
+    const confirmed = facts.filter((entry) => entry.phase === 'confirmed')
+    expect(confirmed.map((entry) => entry.data?.['destination'])).toEqual([
+      'branch/implementation/auth',
+      'pr/implementation/auth',
+    ])
+    for (const fact of confirmed) {
+      expect(fact.owner).toEqual({ job: 'implementation', runId: 'run-1' })
+      expect(typeof fact.attempt === 'string' && fact.attempt !== '').toBe(true)
+      expect(fact.data?.['revision']).toBe(H2)
+    }
+    // A confirmed tuple is never repeated: the recorded read-back is the answer.
+    const again = (await openThrough(root, gh)) as { number: number; url: string }
+    expect(again).toMatchObject({ number: 77, url: 'https://github.com/owner/repo/pull/77' })
+    expect(counter).toEqual({ pushes: 2, creates: 1 })
+  })
+
+  it('reconciles a create whose read-back was lost instead of refusing the existing pull request', async () => {
+    const root = await implementationWorkspace()
+    const counter = { pushes: 0, creates: 0 }
+    let lost = true
+    const gh = publishableStub({
+      counter,
+      list: () => (lost ? '[]' : JSON.stringify([{ number: 77 }])),
+      view: () =>
+        lost
+          ? failed('the read-back timed out')
+          : ok(
+              JSON.stringify({
+                number: 77,
+                headRefName: 'automation/impl/auth',
+                baseRefName: 'main',
+                body: 'Refs #7',
+                state: 'OPEN',
+                url: 'https://github.com/owner/repo/pull/77',
+              }),
+            ),
+    })
+    await expect(openThrough(root, gh)).rejects.toThrow('could not be read back')
+    expect(counter).toEqual({ pushes: 1, creates: 1 })
+    // The create reached GitHub even though its confirmation was lost: the
+    // retry reads that pull request back and confirms the journaled intent
+    // instead of calling it a second pull request.
+    lost = false
+    const recovered = (await openThrough(root, gh)) as { number: number; url: string }
+    expect(recovered).toMatchObject({
+      number: 77,
+      url: 'https://github.com/owner/repo/pull/77',
+    })
+    expect(counter).toEqual({ pushes: 1, creates: 1 })
+    const confirmed = ((await readJournal(root))?.entries ?? []).filter(
+      (entry) =>
+        entry.kind === 'publication' &&
+        entry.phase === 'confirmed' &&
+        entry.data?.['destination'] === 'pr/implementation/auth',
+    )
+    expect(confirmed).toHaveLength(1)
+    expect(confirmed[0]?.data?.['number']).toBe(77)
+  })
+
+  it('reconciles an expired run publication so the claim takeover is not refused', async () => {
+    const root = await tempRoot()
+    await writeFile(
+      join(root, '.dsh', 'backlog.json'),
+      JSON.stringify({
+        tracker: 'github',
+        repository: 'owner/name',
+        app: { appId: '1', installationId: '2', privateKeySecret: 'backlog/app-key' },
+      }),
+      'utf8',
+    )
+    const clock = manualClock()
+    // Run r1 left a publication attempt whose create confirmation never landed.
+    await acquireLease({
+      root,
+      job: 'implementation',
+      runId: 'run-1',
+      ttlMs: 1_000,
+      now: clock.read,
+    })
+    const attempt = 'r1-attempt'
+    await appendJournalEntry(root, {
+      kind: 'publication',
+      key: 'implementation-pr/auth',
+      phase: 'attempted',
+      runId: 'run-1',
+      owner: { job: 'implementation', runId: 'run-1' },
+      attempt,
+      change: 'auth',
+      data: { destination: 'pr/implementation/auth', revision: H2, branch: 'automation/impl/auth' },
+    })
+    clock.advance(60_000)
+    await holdRunLock(root, 'run-2', clock)
+    // The next implementation action observes the interrupted run's pull request.
+    const observed = new Stub((command, args) => {
+      if (command === 'gh' && args[0] === 'pr' && args[1] === 'list') {
+        return ok(JSON.stringify([{ number: 77, url: 'https://github.com/owner/repo/pull/77' }]))
+      }
+      if (command === 'git' && args[0] === 'fetch') return ok()
+      if (command === 'git' && args[0] === 'rev-parse' && args[1] === 'origin/main') {
+        return ok(`${SHA}\n`)
+      }
+      if (command === 'git' && args[0] === 'ls-tree') return ok('')
+      return ok()
+    })
+    const tool = implementationTool(
+      root,
+      { git: observed, gh: observed, openspec: observed },
+      undefined,
+      undefined,
+      clock.read,
+    )
+    await tool.execute({ action: 'select', runId: 'run-2' }, EXEC)
+    const journal = (await readJournal(root))?.entries ?? []
+    const confirmed = journal.find(
+      (entry) =>
+        entry.kind === 'publication' &&
+        entry.phase === 'confirmed' &&
+        entry.key === 'implementation-pr/auth',
+    )
+    expect(confirmed?.attempt).toBe(attempt)
+    expect(confirmed?.data?.['number']).toBe(77)
+    // The confirmed read is what lets the expired lease be consumed.
+    expect(journal.some((entry) => entry.kind === 'lease' && entry.phase === 'consumed')).toBe(true)
+
+    // With the outcome journaled, the claim tool can take the expired lease.
+    const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 })
+    const pem = privateKey.export({ type: 'pkcs8', format: 'pem' }).toString()
+    const api: GithubApi = {
+      request<T>(request: {
+        readonly method: 'GET' | 'POST' | 'PATCH' | 'DELETE'
+        readonly path: string
+      }): Promise<{ readonly status: number; readonly data: T }> {
+        if (request.path.endsWith('/access_tokens')) {
+          return Promise.resolve({
+            status: 201,
+            data: { token: 'ghs_app', expires_at: '2026-12-13T00:00:00Z' } as T,
+          })
+        }
+        if (request.path === '/app') {
+          return Promise.resolve({ status: 200, data: { slug: 'dsh-agent' } as T })
+        }
+        if (request.method === 'POST' && request.path === '/repos/owner/name/git/refs') {
+          return Promise.resolve({
+            status: 201,
+            data: { ref: 'refs/heads/automation/claim/auth', object: { sha: SHA } } as T,
+          })
+        }
+        if (request.method === 'GET' && request.path.startsWith('/repos/owner/name/git/ref/')) {
+          return Promise.resolve({ status: 404, data: {} as T })
+        }
+        return Promise.resolve({ status: 500, data: {} as T })
+      },
+    }
+    const unused: CommandRunner = { run: () => Promise.resolve(failed()) }
+    const seams: HostSeams = {
+      resolveRoot: () => root,
+      gh: unused,
+      openspec: unused,
+      git: unused,
+      api,
+      credentials: {
+        readRecord: () => Promise.resolve({ kind: 'grant' as const, payload: { privateKey: pem } }),
+      },
+      schedule: () => undefined,
+      tools: undefined,
+      readConfig: (path) => readBacklogConfig(path),
+      now: clock.read,
+    }
+    const claimed = (await buildClaimTool(seams).execute(
+      { action: 'create', change: 'auth', sha: SHA, runId: 'run-2' },
+      EXEC,
+    )) as { created?: boolean; reason?: string }
+    expect(claimed.reason).toBeUndefined()
+    expect(claimed.created).toBe(true)
+    expect((await readClaimRecord(root, 'auth'))?.runId).toBe('run-2')
+  })
+
+  it('refuses a different revision or destination for a slot this run recorded', async () => {
+    const root = await implementationWorkspace()
+    let head = H2
+    const counter = { pushes: 0, creates: 0 }
+    const gh = publishableStub({ counter, head: () => head })
+    expect(await openThrough(root, gh)).toMatchObject({ number: 77 })
+    expect(counter).toEqual({ pushes: 1, creates: 1 })
+
+    // The same slot at a moved revision is a different publication: refused.
+    head = H3
+    await expect(openThrough(root, gh)).rejects.toThrow('different destination or revision')
+    expect(counter).toEqual({ pushes: 1, creates: 1 })
+
+    // The same slot recorded for another destination refuses as well, and the
+    // remedy names the recorded tuple.
+    head = H2
+    const recorded = ((await readJournal(root))?.entries ?? []).find(
+      (entry) =>
+        entry.kind === 'publication' &&
+        entry.phase === 'confirmed' &&
+        entry.data?.['destination'] === 'pr/implementation/auth',
+    )
+    expect(recorded).toBeDefined()
+    await appendJournalEntry(root, {
+      kind: 'publication',
+      key: recorded?.key ?? '',
+      phase: 'attempted',
+      runId: 'run-1',
+      owner: { job: 'implementation', runId: 'run-1' },
+      attempt: 'other-destination',
+      data: { destination: 'pr/implementation/other', revision: H2 },
+    })
+    await expect(openThrough(root, gh)).rejects.toThrow('pr/implementation/other')
+    expect(counter).toEqual({ pushes: 1, creates: 1 })
+  })
+
+  it('publishes the release branch and pull request once and journals both tuples', async () => {
+    const root = await tempRoot()
+    await acquireRunLock(root, 'run-1')
+    await writeFile(join(root, 'package.json'), '{"version":"1.2.4"}\n', 'utf8')
+    let pushes = 0
+    let creates = 0
+    const gh = new Stub((command, args) => {
+      if (command === 'gh' && args[0] === 'pr' && args[1] === 'create') {
+        creates += 1
+        return ok('https://github.com/owner/repo/pull/88\n')
+      }
+      if (command === 'gh' && args[0] === 'pr' && args[1] === 'list') {
+        return ok(JSON.stringify(args.includes('merged') ? RELEASE_MERGED : []))
+      }
+      if (command === 'git' && args[0] === 'remote' && args[1] === 'get-url') {
+        return ok('https://github.com/owner/repo.git\n')
+      }
+      if (command === 'git' && args[0] === 'fetch') return ok()
+      if (command === 'git' && args[0] === 'rev-parse' && args[1] === '--abbrev-ref') {
+        return ok('automation/release/1.2.4\n')
+      }
+      if (command === 'git' && args[0] === 'rev-parse') return ok(`${SHA}\n`)
+      if (command === 'git' && args[0] === 'status') return ok()
+      if (command === 'git' && args[0] === 'push') {
+        pushes += 1
+        return ok()
+      }
+      if (command === 'git' && args[0] === 'ls-tree') {
+        const path = args.at(-1) ?? ''
+        if (path === 'openspec/changes/archive') return ok('')
+        return ok(`${path}/proposal.md\n${path}/specs/core/spec.md\n`)
+      }
+      if (command === 'git' && args[0] === 'show' && args[1]?.endsWith('package.json')) {
+        return ok('{"version":"1.2.3"}')
+      }
+      if (command === 'git' && args[0] === 'show') return ok('A fix.\n')
+      if (command === 'git' && args[0] === 'grep') return failed()
+      return ok()
+    })
+    const tool = implementationTool(root, { git: gh, gh, openspec: gh })
+    const release = (): Promise<unknown> =>
+      tool.execute(
+        { action: 'open-release', version: '1.2.4', body: 'The releases.', runId: 'run-1' },
+        EXEC,
+      )
+    expect(await release()).toMatchObject({ ok: true, number: 88 })
+    expect({ pushes, creates }).toEqual({ pushes: 1, creates: 1 })
+    const confirmed = ((await readJournal(root))?.entries ?? []).filter(
+      (entry) => entry.kind === 'publication' && entry.phase === 'confirmed',
+    )
+    expect(confirmed.map((entry) => entry.data?.['destination'])).toEqual([
+      'branch/release/1.2.4',
+      'pr/release/1.2.4',
+    ])
+    expect(confirmed.every((entry) => entry.data?.['revision'] === SHA)).toBe(true)
+    // The confirmed release pull request is not created again.
+    expect(await release()).toMatchObject({ ok: true, number: 88 })
+    expect({ pushes, creates }).toEqual({ pushes: 1, creates: 1 })
   })
 })
