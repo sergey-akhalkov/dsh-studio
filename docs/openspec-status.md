@@ -1587,6 +1587,23 @@ read-only diagnostics projection, and restart recovery) and the DSH-side half of
 acknowledgement). DSH 0.3.0 stays outside the supported range; the client incompatibilities reported
 against it are tracked in issue #56.
 
+Later in the same session the work moved to a nine-lane fan-out, because one root doing one
+change at a time was the bottleneck. The rule that came out of it is now written down in
+`docs/workflows.md` under **Parallelize by default**: split as soon as two parts share no file, one
+sibling worktree per write lane, start every runnable lane in one message, batch the reviews with
+`all: true`, and choose lane boundaries by conflict risk rather than by task count. An attempt to put
+the same rule into the byte-capped always-on contract was reverted: review found it dropping three
+enforced obligations and contradicting the immediate review-wave start, and the contract's 34 tests
+pass again on the restored text.
+
+The live lanes are: `pub-fix` (publisher state and the public-text filter, issues 58 and the section-2
+findings), `impl-fix` (the seven implementation-job P0 of issue 59), `retro-fix` (the saved-position
+loss of issue 60), `latency` (`reduce-review-start-latency`), `rcbm` (`review-changes-before-merge`
+sections 1-2), `perf-s1` and `perf-s2` (`add-performance-tuning-automation` sections 1 and 2),
+`daily` (`add-daily-backlog-release` new modules), and `dep-s3` (the dependency Host tool and the
+upstream replacement review tasks). Merge order follows the overlap warning rather than the alphabet:
+`pub-fix` before `daily`, `latency` before `rcbm`, `perf-s1` before `perf-s2`.
+
 In the release-hold window that followed, three changes moved without touching the published version:
 `add-dependency-update-automation` section 1 landed as `ccd14cb67` with a `checkInventory` export,
 five tests and a green typecheck; `ship-review-dispatch-guidance` reached 10 of 12 after the strict
