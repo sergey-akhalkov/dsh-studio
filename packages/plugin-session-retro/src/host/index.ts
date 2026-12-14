@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { dirname, isAbsolute, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -8,7 +8,13 @@ import type { SkillCandidate, SkillProvider } from '@deepseek-ai/dsh-skill'
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import { appInstallationToken, installationTokenEnv, type SecretReader } from './app-token.js'
 import { collectEvidence, type SessionQuery, serializeDigest } from './evidence.js'
-import { type Command, defaultPlanFile, main, processCommand } from './publisher.js'
+import {
+  type Command,
+  defaultPlanFile,
+  main,
+  processCommand,
+  recoveryStashFile,
+} from './publisher.js'
 
 /**
  * Session-retro plugin: registers the opt-in `session-retro` skill, the
@@ -375,6 +381,13 @@ async function runPublisher(
   }
 }
 
+/** Replace one private file atomically; a per-call temp name keeps two calls apart. */
+function replaceFile(file: string, text: string): void {
+  const temporary = `${file}.${String(process.pid)}.${randomUUID()}.tmp`
+  writeFileSync(temporary, text, 'utf8')
+  renameSync(temporary, file)
+}
+
 /**
  * Build the bundled publisher tool. It carries the checked publisher into the
  * bundle, so a checkout outside this repository never needs a copied script;
@@ -428,16 +441,22 @@ export function buildPublishTool(deps: PublishToolDeps): ToolDefinition {
         }
         // Stage the submission beside the saved plan under a per-call name: two
         // concurrent publishes must never share an incoming file, or one call's
-        // plan can be validated and committed for the other. The publisher
-        // validates the plan and its window under the lock and only then
-        // replaces `.dsh/session-retro/plan.json`, so a rejected retry keeps the
-        // plan a recovery needs.
+        // plan can be validated and committed for the other.
         const file = defaultPlanFile(root)
-        const incoming = `${file}.${String(process.pid)}.${randomUUID()}.incoming`
+        const text = plan.endsWith('\n') ? plan : `${plan}\n`
         mkdirSync(dirname(file), { recursive: true })
-        writeFileSync(incoming, plan.endsWith('\n') ? plan : `${plan}\n`, 'utf8')
-        argv.push('--plan', incoming)
+        const incoming = `${file}.${String(process.pid)}.${randomUUID()}.incoming`
+        writeFileSync(incoming, text, 'utf8')
         try {
+          // The publisher mints the installation token before it reads or saves
+          // the plan, so a failed mint would lose the submission with its
+          // incoming file. Persist it at the recovery location first and keep
+          // the plan it replaces for the publisher's rejection rollback.
+          const stash = recoveryStashFile(file)
+          if (existsSync(file)) replaceFile(stash, readFileSync(file, 'utf8'))
+          else rmSync(stash, { force: true })
+          replaceFile(file, text)
+          argv.push('--plan', incoming)
           return await runPublisher(deps, root, action, argv)
         } finally {
           rmSync(incoming, { force: true })

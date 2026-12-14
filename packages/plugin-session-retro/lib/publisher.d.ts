@@ -20,8 +20,11 @@
  * window, processed event positions, quiet-window state, and recent successful
  * windows. The Host evidence tool writes each window's positions to its own
  * window-bound `positions-*.json` file; publication finds this window's file,
- * records it, and deletes only that file. The directory holds no candidate
- * text; the plan file is deleted after a successful publication.
+ * binds it to the exact plan it applies, records that plan's identity in the
+ * window record, and deletes only that file. A plan that differs from the bound
+ * one cannot commit the positions; a fresh evidence collection rebinds them.
+ * The directory holds no candidate text; the plan file is deleted after a
+ * successful publication.
  *
  * Recovery
  * --------
@@ -35,6 +38,11 @@
  * label or state changed before its comment. A publisher lock means another
  * invocation is live: wait for it, or after confirming no publisher is running,
  * remove the lock file the diagnostic names and retry.
+ *
+ * The Host persists a submitted plan at the recovery location before it mints
+ * the installation token, so a failed mint cannot lose it; it keeps the plan it
+ * replaced beside that file, and the publisher rolls back to it when it refuses
+ * the submission. The publisher removes the kept copy once the plan is accepted.
  *
  * Identity
  * --------
@@ -87,6 +95,8 @@ export interface Progress {
         from: string | null;
         to: string;
         fullyObserved: boolean;
+        /** The identity of the exact plan this window committed. */
+        plan?: string;
         at: string;
     }>;
 }
@@ -108,6 +118,8 @@ export declare function positionsFileName(window: {
 export interface StoredPositions {
     readonly file?: string;
     readonly processed: Record<string, number>;
+    /** The plan the positions were last bound to, when a publication stamped them. */
+    readonly plan?: string;
 }
 /** Read one stored positions file; overridable so a test can inject a read failure. */
 export type PositionsReader = (file: string) => string;
@@ -116,11 +128,23 @@ export declare function lockFile(root: string): string;
 /** Absolute default plan path under one checkout. */
 export declare function defaultPlanFile(root: string): string;
 /**
+ * The previous saved plan, kept while the Host hands a submitted plan to the
+ * publisher before it mints the installation token. The publisher restores it
+ * when it refuses the submitted plan and removes it once that plan is accepted.
+ */
+export declare function recoveryStashFile(savedPlan: string): string;
+/**
  * The configured retro job cap, lowered by the global ceiling of three. The
  * registry is owner state shared with the backlog automation; an unreadable or
  * invalid one refuses publication instead of guessing a cap.
  */
 export declare function retroJobCap(root: string): number;
+/**
+ * The stable identity of the exact plan a publication applies. The plan's own
+ * `processed` map is deliberately excluded: the publisher ignores it and
+ * commits only the Host-written positions.
+ */
+export declare function planIdentity(plan: Plan): string;
 /** Read private progress; malformed state is reported, never silently reset. */
 export declare function loadProgress(file: string): Progress;
 /** Write private progress atomically. */

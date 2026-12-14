@@ -20,8 +20,11 @@
  * window, processed event positions, quiet-window state, and recent successful
  * windows. The Host evidence tool writes each window's positions to its own
  * window-bound `positions-*.json` file; publication finds this window's file,
- * records it, and deletes only that file. The directory holds no candidate
- * text; the plan file is deleted after a successful publication.
+ * binds it to the exact plan it applies, records that plan's identity in the
+ * window record, and deletes only that file. A plan that differs from the bound
+ * one cannot commit the positions; a fresh evidence collection rebinds them.
+ * The directory holds no candidate text; the plan file is deleted after a
+ * successful publication.
  *
  * Recovery
  * --------
@@ -35,6 +38,11 @@
  * label or state changed before its comment. A publisher lock means another
  * invocation is live: wait for it, or after confirming no publisher is running,
  * remove the lock file the diagnostic names and retry.
+ *
+ * The Host persists a submitted plan at the recovery location before it mints
+ * the installation token, so a failed mint cannot lose it; it keeps the plan it
+ * replaced beside that file, and the publisher rolls back to it when it refuses
+ * the submission. The publisher removes the kept copy once the plan is accepted.
  *
  * Identity
  * --------
@@ -278,6 +286,8 @@ export interface Progress {
     from: string | null
     to: string
     fullyObserved: boolean
+    /** The identity of the exact plan this window committed. */
+    plan?: string
     at: string
   }>
 }
@@ -313,6 +323,8 @@ export function positionsFileName(window: {
 export interface StoredPositions {
   readonly file?: string
   readonly processed: Record<string, number>
+  /** The plan the positions were last bound to, when a publication stamped them. */
+  readonly plan?: string
 }
 
 /** Read one stored positions file; overridable so a test can inject a read failure. */
@@ -328,6 +340,15 @@ export function lockFile(root: string): string {
 /** Absolute default plan path under one checkout. */
 export function defaultPlanFile(root: string): string {
   return resolve(root, PROGRESS_DIRECTORY, 'plan.json')
+}
+
+/**
+ * The previous saved plan, kept while the Host hands a submitted plan to the
+ * publisher before it mints the installation token. The publisher restores it
+ * when it refuses the submitted plan and removes it once that plan is accepted.
+ */
+export function recoveryStashFile(savedPlan: string): string {
+  return `${savedPlan}.previous`
 }
 
 /** The machine-local backlog registry; only the retro job's cap is read here. */
@@ -476,12 +497,28 @@ function reconcilePlans(recovered: Plan, current: Plan): Plan {
   const withheld = [...new Set([...(current.withheld ?? []), ...(recovered.withheld ?? [])])]
   return {
     window: current.window,
-    // The re-collection is the newest observation of the same window.
-    fullyObserved: current.fullyObserved,
+    // Coverage is a logical AND: neither copy may upgrade a window the other
+    // observed with a gap, or a partial window would close quiet issues.
+    fullyObserved: recovered.fullyObserved && current.fullyObserved,
     ...(current.processed === undefined ? {} : { processed: current.processed }),
     candidates: [...merged.values()],
     withheld,
   }
+}
+
+/**
+ * The stable identity of the exact plan a publication applies. The plan's own
+ * `processed` map is deliberately excluded: the publisher ignores it and
+ * commits only the Host-written positions.
+ */
+export function planIdentity(plan: Plan): string {
+  const identified = {
+    window: plan.window,
+    fullyObserved: plan.fullyObserved,
+    candidates: plan.candidates,
+    withheld: plan.withheld ?? [],
+  }
+  return createHash('sha256').update(JSON.stringify(identified)).digest('hex')
 }
 
 /** Read private progress; malformed state is reported, never silently reset. */
@@ -534,6 +571,7 @@ export function loadProgress(file: string): Progress {
             from: typeof entry.from === 'string' ? entry.from : null,
             to,
             fullyObserved: entry.fullyObserved === true,
+            ...(typeof entry.plan === 'string' ? { plan: entry.plan } : {}),
             at: typeof entry.at === 'string' ? entry.at : '',
           },
         ]
@@ -639,7 +677,36 @@ export function readStoredPositions(
     }
     processed[session] = seq
   }
-  return { file, processed }
+  // An older position file carries no binding; the next publication binds it.
+  let plan: string | undefined
+  if (parsed.plan !== undefined) {
+    if (typeof parsed.plan !== 'string' || !/^[0-9a-f]{64}$/u.test(parsed.plan)) {
+      throw new RetroError(
+        `the stored evidence positions are malformed: ${file}; rerun the evidence tool for this window`,
+      )
+    }
+    plan = parsed.plan
+  }
+  return { file, processed, ...(plan === undefined ? {} : { plan }) }
+}
+
+/**
+ * Bind one window's stored positions to the exact plan a publication applies,
+ * so a later attempt with a different plan cannot commit them.
+ */
+function stampPositions(
+  file: string,
+  window: PendingWindow,
+  processed: Record<string, number>,
+  plan: string,
+): void {
+  const temporary = `${file}.${String(process.pid)}.${randomUUID()}.tmp`
+  writeFileSync(
+    temporary,
+    `${JSON.stringify({ from: window.from, to: window.to, processed, plan }, null, 2)}\n`,
+    'utf8',
+  )
+  renameSync(temporary, file)
 }
 
 /** One publisher at a time per checkout. */
@@ -1833,6 +1900,16 @@ function applyQuietWindows(command: Command, state: PublishState): void {
   }
 }
 
+/** Read the previous recovery copy beside the saved plan; a malformed one is ignored. */
+function readStashedPlan(text: string | undefined): Plan | undefined {
+  if (text === undefined) return undefined
+  try {
+    return parsePlan(text)
+  } catch {
+    return undefined
+  }
+}
+
 /**
  * Apply one plan: validate prerequisites, exact content, dedupe, ownership,
  * cap, priority, quiet windows, and read-back, then commit private progress.
@@ -1844,24 +1921,55 @@ export function publishPlan(options: PublishOptions): PublishResult {
     // below runs after this window's plan is on disk, so a failing check leaves
     // exactly the plan a retry applies.
     const { window, progress } = freezeWindow(options.root, options.now)
+    const savedPlan = defaultPlanFile(options.root)
+    const stashFile = recoveryStashFile(savedPlan)
+    const replacesSaved = resolve(options.planFile) !== resolve(savedPlan)
+    // The Host persists a submitted plan at the recovery location before it
+    // mints its token and keeps the plan it replaced beside it. A plan this call
+    // refuses or cannot read rolls back to that copy, and a copy for another
+    // window is never resurrected as this window's recovery plan.
+    const stashText = existsSync(stashFile) ? readFileSync(stashFile, 'utf8') : undefined
+    const stashPlan = readStashedPlan(stashText)
+    const stashBelongs =
+      stashPlan !== undefined &&
+      stashPlan.window.from === window.from &&
+      stashPlan.window.to === window.to
+    let keptText: string | undefined
+    if (stashText !== undefined) {
+      if (stashBelongs) keptText = stashText
+    } else if (replacesSaved && existsSync(savedPlan)) {
+      keptText = readFileSync(savedPlan, 'utf8')
+    }
+    const rollback: (error: unknown) => never = (error) => {
+      if (replacesSaved) {
+        try {
+          if (keptText === undefined) rmSync(savedPlan, { force: true })
+          else persistPlan(savedPlan, keptText)
+        } catch (restoreError) {
+          throw new RetroError(
+            `${messageOf(error)}; the previous saved plan could not be restored (${messageOf(restoreError)})`,
+          )
+        }
+      }
+      rmSync(stashFile, { force: true })
+      throw error
+    }
     let planText: string
     let plan: Plan
     try {
       planText = readFileSync(options.planFile, 'utf8')
       plan = parsePlan(planText)
     } catch (error) {
-      if (error instanceof RetroError) throw error
-      throw new RetroError(`the plan could not be read: ${options.planFile}`)
+      if (error instanceof RetroError) rollback(error)
+      rollback(new RetroError(`the plan could not be read: ${options.planFile}`))
     }
     if (plan.window.to !== window.to || plan.window.from !== window.from) {
-      throw new RetroError(
-        `the plan window (${plan.window.from ?? 'start'}..${plan.window.to}) does not match the pending window (${window.id}); rerun preflight and rebuild the plan`,
+      rollback(
+        new RetroError(
+          `the plan window (${plan.window.from ?? 'start'}..${plan.window.to}) does not match the pending window (${window.id}); rerun preflight and rebuild the plan`,
+        ),
       )
     }
-    // The saved recovery plan is replaced only after the pending-window check
-    // and the reconciliation below; a rejected retry leaves the previous plan
-    // untouched.
-    const savedPlan = defaultPlanFile(options.root)
     // A retry of a pending window resumes the plan saved for that very window:
     // a re-collection that lost the original evidence must not apply an
     // incompatible plan and consume the recovery copy. The re-collection may
@@ -1881,17 +1989,22 @@ export function publishPlan(options: PublishOptions): PublishResult {
       plan = reconcilePlans(recovery, plan)
       reconciled = true
     }
+    // The copy the Host replaced still owes its actions; reconcile it in too.
+    if (stashBelongs && stashPlan !== undefined) {
+      plan = reconcilePlans(stashPlan, plan)
+      reconciled = true
+    }
+    const planId = planIdentity(plan)
     // Save the window-bound plan atomically before every repeated external
     // check: the Host consumes the incoming file after this call, so a failing
     // `gh` check must find the plan a retry has to apply. A rejected plan
-    // restores the previous copy below.
+    // restores the previous copy above. A saved copy that already is this exact
+    // plan is left byte for byte as the Host wrote it.
     // shortcut: a crash before the content check leaves this copy saved even
     // when that check would reject it; stage it separately if crash-safe
     // predecessor retention is required.
-    const replacesSaved = resolve(options.planFile) !== resolve(savedPlan)
-    const previousPlan =
-      replacesSaved && existsSync(savedPlan) ? readFileSync(savedPlan, 'utf8') : undefined
-    if (replacesSaved) {
+    const savedApplied = recovery !== undefined && planIdentity(recovery) === planId
+    if (replacesSaved && !savedApplied) {
       persistPlan(savedPlan, reconciled ? `${JSON.stringify(plan, null, 2)}\n` : planText)
     }
 
@@ -1940,19 +2053,27 @@ export function publishPlan(options: PublishOptions): PublishResult {
           )
         }
       }
-    } catch (error) {
-      if (replacesSaved) {
-        try {
-          if (previousPlan === undefined) rmSync(savedPlan, { force: true })
-          else persistPlan(savedPlan, previousPlan)
-        } catch (restoreError) {
-          throw new RetroError(
-            `${messageOf(error)}; the previous saved plan could not be restored (${messageOf(restoreError)})`,
-          )
-        }
+      // Positions are bound to the plan that observed them: a changed plan
+      // resumes the saved actions, but it may not commit positions it never
+      // published. A re-collection rewrites the sidecar and binds it afresh.
+      if (
+        storedPositions.file !== undefined &&
+        storedPositions.plan !== undefined &&
+        storedPositions.plan !== planId
+      ) {
+        throw new RetroError(
+          `the stored evidence positions for window ${window.id} were bound to a different plan; rerun the evidence tool for this window and rebuild the plan, the pending window and the saved recovery plan are unchanged`,
+        )
       }
-      throw error
+      if (storedPositions.file !== undefined && storedPositions.plan === undefined) {
+        stampPositions(storedPositions.file, window, storedPositions.processed, planId)
+      }
+    } catch (error) {
+      rollback(error)
     }
+    // The plan is accepted: the previous copy is no longer a rollback candidate
+    // and the retained plan is the exact one this window applies.
+    rmSync(stashFile, { force: true })
 
     const inventory = readInventory(options.command, repository).issues
 
@@ -2112,16 +2233,18 @@ export function publishPlan(options: PublishOptions): PublishResult {
           from: window.from,
           to: window.to,
           fullyObserved: plan.fullyObserved,
+          plan: planId,
           at: new Date(options.now).toISOString(),
         },
       ].slice(-RECENT_WINDOWS),
     }
     delete next.pending
     saveProgress(progressFile(options.root), next)
-    // The window's positions are now committed; the saved plan and this
-    // window's own positions file are consumed, while another window's file
-    // stays for it.
+    // The window's positions are now committed for this exact plan; the saved
+    // plan, its rollback copy, and this window's own positions file are
+    // consumed, while another window's file stays for it.
     rmSync(savedPlan, { force: true })
+    rmSync(stashFile, { force: true })
     if (storedPositions.file !== undefined) rmSync(storedPositions.file, { force: true })
 
     const quiet: Record<string, readonly string[]> = {}

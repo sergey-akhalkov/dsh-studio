@@ -2104,6 +2104,13 @@ describe('session-retro publication', () => {
     // The re-collection adds candidate B and finds the existing issue A matches.
     const existing = fake.seed({ number: 7, labels: ['retro'], body: 'An existing idea.' })
     const added = safeCandidate('two-failures-b', 2)
+    // The evidence tool rewrote this window's sidecar, so its positions are
+    // bound afresh to the plan the re-collection produces.
+    await writeFile(
+      positions,
+      `${JSON.stringify({ from: window.from, to: window.to, processed: { a: 2, b: 2 } })}\n`,
+      'utf8',
+    )
     await expect(
       tool.execute(
         {
@@ -2296,6 +2303,71 @@ describe('session-retro publication', () => {
     expect(resumed.created).toHaveLength(1)
     expect(fake.issues).toHaveLength(1)
     expect(fake.issues[0]?.body).toContain('<!-- dsh-studio:retro-key=saved-plan-0001 -->')
+  })
+
+  it('keeps a window partially observed when either plan copy saw a gap', async () => {
+    const mergedWindow = async (observed: boolean, recollected: boolean) => {
+      const root = await tempRepo()
+      const fake = new FakeGitHub()
+      const window = firstWindow()
+      const issue = fake.seed({
+        number: 11,
+        labels: ['retro'],
+        body: '<!-- dsh-studio:retro-key=idea-partial-0001 -->',
+      })
+      saveProgress(progressFile(root), {
+        version: 1,
+        processed: {},
+        quiet: { 11: { windows: ['window-1', 'window-2', 'window-3'] } },
+        recentWindows: [],
+        pending: window,
+      })
+      // The first attempt is refused at the create, so its coverage is saved.
+      fake.failCreates = true
+      const saved = await writePlan(
+        root,
+        planFor(window, [safeCandidate(`partial-window-${String(observed)}`, 1)], {
+          fullyObserved: observed,
+        }),
+      )
+      expect(runPublish(fake, root, saved).error?.message).toContain('create refused')
+      fake.failCreates = false
+      const retry = join(root, 'coverage-retry-plan.json')
+      await writeFile(
+        retry,
+        `${JSON.stringify(planFor(window, [], { fullyObserved: recollected }))}\n`,
+        'utf8',
+      )
+      const attempt = runPublish(fake, root, retry)
+      expect(attempt.error).toBeUndefined()
+      return {
+        result: attempt.result,
+        issue,
+        progress: loadProgress(progressFile(root)),
+      }
+    }
+
+    // A recovered gap is not upgraded by a re-collection that claims coverage.
+    const gap = await mergedWindow(false, true)
+    expect(gap.result?.fullyObserved).toBe(false)
+    expect(gap.issue.state).toBe('OPEN')
+    expect(gap.issue.comments).toEqual([])
+    expect(gap.result?.quiet['11']).toEqual([])
+    expect(gap.progress.recentWindows.at(-1)?.fullyObserved).toBe(false)
+
+    // A re-collection that saw a gap cannot close a fully observed recovery.
+    const reobservedGap = await mergedWindow(true, false)
+    expect(reobservedGap.result?.fullyObserved).toBe(false)
+    expect(reobservedGap.issue.state).toBe('OPEN')
+    expect(reobservedGap.issue.comments).toEqual([])
+    expect(reobservedGap.progress.recentWindows.at(-1)?.fullyObserved).toBe(false)
+
+    // Two complete observations stay complete and close the fourth quiet window.
+    const complete = await mergedWindow(true, true)
+    expect(complete.result?.fullyObserved).toBe(true)
+    expect(complete.issue.state).toBe('CLOSED')
+    expect(complete.issue.comments).toHaveLength(1)
+    expect(complete.issue.comments[0]).toContain('retro:one-off')
   })
 })
 
@@ -2865,6 +2937,66 @@ describe('session-retro evidence positions sidecar', () => {
     expect(error).toBeUndefined()
     expect(loadProgress(progressFile(root)).processed).toEqual({ s: 2 })
   })
+
+  it('commits a window’s positions only for the plan that observed them', async () => {
+    const root = await tempRepo()
+    const fake = new FakeGitHub()
+    const window = firstWindow()
+    saveProgress(progressFile(root), {
+      version: 1,
+      processed: {},
+      quiet: {},
+      recentWindows: [],
+      pending: window,
+    })
+    const file = positionsPath(root, positionsFileName(window))
+    await mkdir(dirname(file), { recursive: true })
+    await writeFile(
+      file,
+      `${JSON.stringify({ from: window.from, to: window.to, processed: { sessionA: 7 } })}\n`,
+      'utf8',
+    )
+
+    // The first attempt binds the positions to its plan and is refused at the create.
+    fake.failCreates = true
+    const firstPlan = await writePlan(root, planFor(window, [safeCandidate('position-plan-a', 1)]))
+    const savedText = readFileSync(firstPlan, 'utf8')
+    expect(runPublish(fake, root, firstPlan).error?.message).toContain('create refused')
+    expect(loadProgress(progressFile(root)).pending).toEqual(window)
+
+    // A plan with different content arrives without a fresh evidence pass.
+    fake.failCreates = false
+    const otherPlan = join(root, 'other-content-plan.json')
+    await writeFile(
+      otherPlan,
+      `${JSON.stringify(planFor(window, [safeCandidate('position-plan-b', 2)]))}\n`,
+      'utf8',
+    )
+    const refused = runPublish(fake, root, otherPlan)
+    expect(refused.error?.message).toContain('bound to a different plan')
+    // Nothing public happened and no position advanced.
+    expect(fake.issues).toEqual([])
+    expect(existsSync(file)).toBe(true)
+    expect(readFileSync(defaultPlanFile(root), 'utf8')).toBe(savedText)
+    const unchanged = loadProgress(progressFile(root))
+    expect(unchanged.lastCutoff).toBeUndefined()
+    expect(unchanged.pending).toEqual(window)
+    expect(unchanged.processed).toEqual({})
+
+    // The stored positions carry the identity of the plan that will commit them.
+    const stamped = JSON.parse(readFileSync(file, 'utf8')) as { plan?: string }
+    expect(stamped.plan).toMatch(/^[0-9a-f]{64}$/u)
+
+    // A retry of that same plan commits the positions and records its identity.
+    const retried = runPublish(fake, root, firstPlan)
+    expect(retried.error).toBeUndefined()
+    expect(fake.issues).toHaveLength(1)
+    expect(fake.issues[0]?.body).toContain('<!-- dsh-studio:retro-key=position-plan-a -->')
+    const committed = loadProgress(progressFile(root))
+    expect(committed.processed).toEqual({ sessionA: 7 })
+    expect(committed.recentWindows.at(-1)?.plan).toBe(stamped.plan)
+    expect(existsSync(file)).toBe(false)
+  })
 })
 
 describe('session_retro_publish tool', () => {
@@ -3030,6 +3162,72 @@ describe('session_retro_publish tool', () => {
     expect(
       readdirSync(join(root, '.dsh', 'session-retro')).filter((name) => name.endsWith('.incoming')),
     ).toEqual([])
+  })
+
+  it('keeps the submitted plan when the token mint fails before the publisher runs', async () => {
+    const root = await tempRepo()
+    const fake = new FakeGitHub()
+    const window = firstWindow()
+    const tool = buildPublishTool({
+      resolveRoot: () => root,
+      command: fake.command,
+      now: () => NOW,
+      token: () => Promise.resolve(APP_TOKEN),
+    })
+    await tool.execute({ action: 'preflight' }, {} as never)
+    // A plan left by a finished window sits in the recovery slot.
+    await writePlan(
+      root,
+      planFor({ from: null, to: new Date(NOW - 2 * DAY).toISOString() }, [
+        safeCandidate('finished-window-1', 1),
+      ]),
+    )
+
+    const submitted = `${JSON.stringify(planFor(window, [safeCandidate('token-loss-0001', 1)]))}\n`
+    const refusedMint = buildPublishTool({
+      resolveRoot: () => root,
+      command: fake.command,
+      now: () => NOW,
+      token: () => Promise.reject(new Error('the private key secret is missing')),
+    })
+    const callsBefore = fake.calls.length
+    await expect(
+      refusedMint.execute({ action: 'publish', root, plan: submitted }, {} as never),
+    ).rejects.toThrow(/could not be obtained.*publication is refused/u)
+    // No repository or OpenSpec command ran, and the submission can be resumed.
+    expect(fake.calls).toHaveLength(callsBefore)
+    expect(readFileSync(defaultPlanFile(root), 'utf8')).toBe(submitted)
+
+    // A plan the publisher refuses restores that saved copy instead of the
+    // finished window's plan.
+    const sessionId = ['123e4567', 'e89b', '12d3', 'a456', '426614174000'].join('-')
+    const rejected = safeCandidate('token-loss-0002', 2)
+    await expect(
+      tool.execute(
+        {
+          action: 'publish',
+          root,
+          plan: `${JSON.stringify(
+            planFor(window, [
+              { ...rejected, body: `${rejected.body ?? ''}\n\n<!-- note ${sessionId} -->` },
+            ]),
+          )}\n`,
+        },
+        {} as never,
+      ),
+    ).rejects.toThrow(/session identifier/u)
+    expect(readFileSync(defaultPlanFile(root), 'utf8')).toBe(submitted)
+    // The kept copy of the replaced plan is consumed once the plan is accepted.
+    expect(existsSync(`${defaultPlanFile(root)}.previous`)).toBe(false)
+
+    // The saved submission is the plan the next publication applies.
+    const resumed = (await tool.execute(
+      { action: 'publish', root, plan: JSON.stringify(planFor(window, [])) },
+      {} as never,
+    )) as { created: number[] }
+    expect(resumed.created).toHaveLength(1)
+    expect(fake.issues).toHaveLength(1)
+    expect(fake.issues[0]?.body).toContain('<!-- dsh-studio:retro-key=token-loss-0001 -->')
   })
 
   it('refuses a relative root and a publish without a plan', async () => {
