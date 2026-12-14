@@ -1987,7 +1987,10 @@ describe('openspec read routes', () => {
 
     const forced = await harness.request(CHANGES_ROUTE, '?session=s1&fresh=1')
     expect(forced.status).toBe(200)
-    expect(await forced.json()).toEqual(firstBody)
+    const forcedBody = (await forced.json()) as typeof firstBody
+    // A forced check invalidates retained derived reads and advances the version.
+    expect(forcedBody.version).toBe(1)
+    expect({ ...forcedBody, version: firstBody.version }).toEqual(firstBody)
     expect(spawnedCommands()).toHaveLength(4)
   })
 
@@ -2089,7 +2092,7 @@ describe('openspec read routes', () => {
     const rootless = routeHarness(new Map([['s1', missingRoot]]))
     const refused = await rootless.request(CHANGES_ROUTE, '?session=s1')
     expect(refused.status).toBe(500)
-    await expect(refused.json()).resolves.toEqual({ error: NO_LOCAL_ROOT_MESSAGE })
+    await expect(refused.json()).resolves.toEqual({ error: NO_LOCAL_ROOT_MESSAGE, code: 'root' })
     expect(spawnedCommands()).toHaveLength(2)
   })
 
@@ -3038,6 +3041,508 @@ describe('openspec read routes', () => {
     expect(spawnMock.mock.calls.length).toBe(reads + 3)
   })
 
+  it('advances the version and drops retained parts on a forced no-version refresh', async () => {
+    const cwd = workspace()
+    const directory = writeChange(cwd, 'add-auth', {
+      proposal: '# Why old\n',
+      tasks: '- [ ] one\n',
+      specs: { alpha: '# Delta\n' },
+    })
+    const specFile = writeSpec(cwd, 'alpha', '# Alpha\n\n## Purpose\n\nOld purpose.\n')
+    const harness = routeHarness(new Map([['s1', cwd]]))
+    let requirementList = [requirement({ name: 'Old', text: 'The system SHALL stay old.' })]
+    autoCli((args) => {
+      const command = commandOf(args)
+      if (command[0] === 'list' && command[1] === '--json') {
+        return {
+          stdout: listOutput(cwd, [
+            { name: 'add-auth', completedTasks: 0, totalTasks: 1, status: 'in-progress' },
+          ]),
+        }
+      }
+      if (command[0] === 'list' && command[1] === '--all') {
+        return {
+          stdout: listOutput(cwd, [
+            { name: 'add-auth', completedTasks: 0, totalTasks: 1, status: 'in-progress' },
+          ]),
+        }
+      }
+      if (command[0] === 'list' && command[1] === '--specs') {
+        return { stdout: specsOutput(cwd, [{ id: 'alpha', requirementCount: 1 }]) }
+      }
+      if (command[0] === 'show') {
+        const type = command[command.indexOf('--type') + 1]
+        if (type === 'change') return { stdout: changeShowOutput(cwd, []) }
+        if (type === 'spec') {
+          return { stdout: specShowOutput(cwd, 'alpha', 'Overview.', requirementList) }
+        }
+      }
+      if (command[0] === 'status') {
+        return { stdout: statusOutput(cwd, 'add-auth', [join(directory, 'tasks.md')]) }
+      }
+      return undefined
+    })
+
+    // Warm the header, bodies, structured extra and capability caches at version 0.
+    const warmFast = await harness.request(
+      CHANGE_DETAIL_ROUTE,
+      '?session=s1&name=add-auth&fast=1&artifact=proposal',
+    )
+    const warmFastBody = (await warmFast.json()) as {
+      change: { artifacts: { proposal: string | null } }
+      version: number
+    }
+    expect(warmFastBody.version).toBe(0)
+    expect(warmFastBody.change.artifacts.proposal).toBe('# Why old\n')
+    const warmBodies = await harness.request(
+      CHANGE_DETAIL_ROUTE,
+      '?session=s1&name=add-auth&part=bodies',
+    )
+    expect(
+      ((await warmBodies.json()) as { bodies: { artifacts: { proposal: string } } }).bodies
+        .artifacts.proposal,
+    ).toBe('# Why old\n')
+    const warmCapability = await harness.request(SPECS_ROUTE, '?session=s1&id=alpha&fast=1')
+    expect(((await warmCapability.json()) as { version: number }).version).toBe(0)
+    const warmRest = await harness.request(SPECS_ROUTE, '?session=s1&id=alpha&rest=1')
+    const warmRestBody = (await warmRest.json()) as {
+      extra: { requirements: Array<{ name: string }> }
+      version: number
+    }
+    expect(warmRestBody.version).toBe(0)
+    expect(warmRestBody.extra.requirements.map((entry) => entry.name)).toEqual(['Old'])
+
+    // The files change without a write notification, then the user refreshes.
+    writeFileSync(join(directory, 'proposal.md'), '# Why new\n')
+    writeFileSync(specFile, '# Alpha\n\n## Purpose\n\nNew purpose.\n')
+    requirementList = [requirement({ name: 'New', text: 'The system SHALL be new.' })]
+
+    const refreshed = await harness.request(
+      CHANGE_DETAIL_ROUTE,
+      '?session=s1&name=add-auth&fast=1&artifact=proposal&fresh=1',
+    )
+    const refreshedBody = (await refreshed.json()) as {
+      change: { artifacts: { proposal: string | null } }
+      version: number
+    }
+    expect(refreshedBody.version).toBe(1)
+    expect(refreshedBody.change.artifacts.proposal).toBe('# Why new\n')
+    const bodiesAfter = await harness.request(
+      CHANGE_DETAIL_ROUTE,
+      '?session=s1&name=add-auth&part=bodies',
+    )
+    const bodiesAfterBody = (await bodiesAfter.json()) as {
+      bodies: { artifacts: { proposal: string } }
+      version: number
+    }
+    expect(bodiesAfterBody.bodies.artifacts.proposal).toBe('# Why new\n')
+    expect(bodiesAfterBody.version).toBe(1)
+
+    const capabilityAfter = await harness.request(
+      SPECS_ROUTE,
+      '?session=s1&id=alpha&fast=1&fresh=1',
+    )
+    const capabilityBody = (await capabilityAfter.json()) as {
+      capability: { body: string }
+      version: number
+    }
+    expect(capabilityBody.version).toBe(2)
+    expect(capabilityBody.capability.body).toContain('New purpose.')
+    const restAfter = await harness.request(SPECS_ROUTE, '?session=s1&id=alpha&rest=1')
+    const restAfterBody = (await restAfter.json()) as {
+      extra: { requirements: Array<{ name: string }> }
+      version: number
+    }
+    expect(restAfterBody.version).toBe(2)
+    expect(restAfterBody.extra.requirements.map((entry) => entry.name)).toEqual(['New'])
+  })
+
+  it('spawns a fresh picker list instead of joining a pre-completion read', async () => {
+    const cwd = workspace()
+    writeChange(cwd, 'add-auth', { proposal: '# Why\n\nActive.\n', tasks: '- [ ] one\n' })
+    const harness = routeHarness(new Map([['s1', cwd]]))
+    let completed = 0
+    const rowOutput = (): string =>
+      listOutput(cwd, [
+        {
+          name: 'add-auth',
+          completedTasks: completed,
+          totalTasks: 1,
+          status: completed === 1 ? 'complete' : 'in-progress',
+        },
+      ])
+    const children = spawnQueue()
+
+    // A background active check is held while the CLI still reports 0/1.
+    const background = harness.request(CHANGES_ROUTE, '?session=s1&active=1&fresh=1')
+    expect(children).toHaveLength(1)
+    expect(commandOf(spawnMock.mock.calls[0]?.[1] as readonly string[])).toEqual(['list', '--json'])
+
+    // The tasks completed; the picker's forced check must not join that old read.
+    completed = 1
+    const picker = harness.request(CHANGES_ROUTE, '?session=s1&active=1&fresh=1')
+    expect(children).toHaveLength(2)
+    complete(children[1] as FakeChild, 0, rowOutput())
+    const pickerBody = (await (await picker).json()) as {
+      changes: Array<{ completedTasks: number; status: string }>
+      version: number
+    }
+    expect(pickerBody.changes[0]).toMatchObject({ completedTasks: 1, status: 'complete' })
+    expect(pickerBody.version).toBe(2)
+
+    // Releasing the old 0/1 read afterwards cannot replace the fresh state.
+    complete(
+      children[0] as FakeChild,
+      0,
+      listOutput(cwd, [
+        { name: 'add-auth', completedTasks: 0, totalTasks: 1, status: 'in-progress' },
+      ]),
+    )
+    const backgroundBody = (await (await background).json()) as {
+      changes: Array<{ completedTasks: number; status: string }>
+      version: number
+    }
+    expect(backgroundBody.changes[0]).toMatchObject({ completedTasks: 1, status: 'complete' })
+    expect(backgroundBody.version).toBe(2)
+    const cached = await harness.request(CHANGES_ROUTE, '?session=s1&active=1')
+    const cachedBody = (await cached.json()) as {
+      changes: Array<{ completedTasks: number }>
+      version: number
+    }
+    expect(cachedBody.changes[0]?.completedTasks).toBe(1)
+    expect(cachedBody.version).toBe(2)
+    expect(spawnMock).toHaveBeenCalledTimes(2)
+  })
+
+  it('advances once per new observation token and joins the same save from another session', async () => {
+    const cwd = workspace()
+    writeChange(cwd, 'add-auth', {
+      proposal: '# Why\n\nActive.\n',
+      tasks: '- [ ] one\n- [ ] two\n',
+    })
+    const harness = routeHarness(
+      new Map([
+        ['s1', cwd],
+        ['s2', cwd],
+      ]),
+    )
+    const children = spawnQueue()
+    const initial = harness.request(CHANGES_ROUTE, '?session=s1&active=1')
+    expect(children).toHaveLength(1)
+    complete(
+      children[0] as FakeChild,
+      0,
+      listOutput(cwd, [
+        { name: 'add-auth', completedTasks: 1, totalTasks: 2, status: 'in-progress' },
+      ]),
+    )
+    expect(((await (await initial).json()) as { version: number }).version).toBe(0)
+
+    const token1 = encodeURIComponent('openspec/changes/add-auth/tasks.md@v1')
+    const token2 = encodeURIComponent('openspec/changes/add-auth/tasks.md@v2')
+    // First save: a fresh read starts at version 1 and stays held.
+    const save1 = harness.request(
+      CHANGES_ROUTE,
+      `?session=s1&active=1&fresh=1&version=0&observe=${token1}`,
+    )
+    expect(children).toHaveLength(2)
+    // Second save arrives while the first read is still running: a new token
+    // advances to version 2 and starts its own post-write read.
+    const save2 = harness.request(
+      CHANGES_ROUTE,
+      `?session=s1&active=1&fresh=1&version=0&observe=${token2}`,
+    )
+    expect(children).toHaveLength(3)
+    // Another session observing the same save shares that read without a CLI run.
+    const joined = harness.request(
+      CHANGES_ROUTE,
+      `?session=s2&active=1&fresh=1&version=0&observe=${token2}`,
+    )
+    expect(children).toHaveLength(3)
+
+    complete(
+      children[2] as FakeChild,
+      0,
+      listOutput(cwd, [{ name: 'add-auth', completedTasks: 2, totalTasks: 2, status: 'complete' }]),
+    )
+    const save2Body = (await (await save2).json()) as {
+      changes: Array<{ completedTasks: number; status: string }>
+      version: number
+    }
+    expect(save2Body.version).toBe(2)
+    expect(save2Body.changes[0]).toMatchObject({ completedTasks: 2, status: 'complete' })
+    const joinedBody = (await (await joined).json()) as {
+      changes: Array<{ completedTasks: number }>
+      version: number
+    }
+    expect(joinedBody.version).toBe(2)
+    expect(joinedBody.changes[0]?.completedTasks).toBe(2)
+
+    // The old first save's 1/2 completion arrives last and cannot be published.
+    complete(
+      children[1] as FakeChild,
+      0,
+      listOutput(cwd, [
+        { name: 'add-auth', completedTasks: 1, totalTasks: 2, status: 'in-progress' },
+      ]),
+    )
+    const save1Body = (await (await save1).json()) as {
+      changes: Array<{ completedTasks: number; status: string }>
+      version: number
+    }
+    expect(save1Body.version).toBe(2)
+    expect(save1Body.changes[0]).toMatchObject({ completedTasks: 2, status: 'complete' })
+    const cached = harness.request(CHANGES_ROUTE, '?session=s1&active=1')
+    const cachedBody = (await (await cached).json()) as {
+      changes: Array<{ completedTasks: number }>
+      version: number
+    }
+    expect(cachedBody.version).toBe(2)
+    expect(cachedBody.changes[0]?.completedTasks).toBe(2)
+    expect(spawnMock).toHaveBeenCalledTimes(3)
+  })
+
+  it('returns saved task text before CLI progress and shares one active list read', async () => {
+    const cwd = workspace()
+    const directory = writeChange(cwd, 'add-auth', { proposal: '# Why\n\nActive.\n' })
+    const planFile = join(directory, 'plan.md')
+    let planBody = '- [x] one\n- [ ] two\n'
+    writeFileSync(planFile, planBody)
+    const harness = routeHarness(new Map([['s1', cwd]]))
+    const children: FakeChild[] = []
+    const held: FakeChild[] = []
+    let holdList = false
+    let completed = 1
+    spawnMock.mockImplementation((_file: string, args: readonly string[]) => {
+      const child = new FakeChild()
+      children.push(child)
+      const command = commandOf(args)
+      queueMicrotask(() => {
+        if (command[0] === 'list' && command[1] === '--json') {
+          if (holdList) {
+            held.push(child)
+            return
+          }
+          complete(
+            child,
+            0,
+            listOutput(cwd, [
+              {
+                name: 'add-auth',
+                completedTasks: completed,
+                totalTasks: 2,
+                status: completed === 2 ? 'complete' : 'in-progress',
+              },
+            ]),
+          )
+          return
+        }
+        if (command[0] === 'list' && command[1] === '--all') {
+          complete(
+            child,
+            0,
+            listOutput(cwd, [
+              {
+                name: 'add-auth',
+                completedTasks: completed,
+                totalTasks: 2,
+                status: completed === 2 ? 'complete' : 'in-progress',
+              },
+            ]),
+          )
+          return
+        }
+        if (command[0] === 'list' && command[1] === '--specs') {
+          complete(child, 0, specsOutput(cwd, []))
+          return
+        }
+        if (command[0] === 'show') {
+          complete(child, 0, changeShowOutput(cwd, []))
+          return
+        }
+        if (command[0] === 'status') {
+          complete(child, 0, statusOutput(cwd, 'add-auth', [planFile]))
+          return
+        }
+        complete(child, 1, '', `unexpected openspec call: ${command.join(' ')}`)
+      })
+      return child
+    })
+    const listJsonCalls = (): number =>
+      spawnedCommands().filter((command) => command[0] === 'list' && command[1] === '--json').length
+
+    // Open the Tasks view with the schema-defined task file.
+    const open = await harness.request(
+      CHANGE_DETAIL_ROUTE,
+      '?session=s1&name=add-auth&fast=1&artifact=tasks',
+    )
+    expect(open.status).toBe(200)
+    const openBody = (await open.json()) as {
+      change: { completedTasks: number }
+      version: number
+    }
+    expect(openBody.change.completedTasks).toBe(1)
+    expect(openBody.version).toBe(0)
+    const initialTasks = await harness.request(
+      CHANGE_DETAIL_ROUTE,
+      '?session=s1&name=add-auth&part=tasks',
+    )
+    const initialTasksBody = (await initialTasks.json()) as {
+      taskFiles: Array<{ path: string; body: string }>
+    }
+    expect(initialTasksBody.taskFiles[0]?.body).toBe('- [x] one\n- [ ] two\n')
+    expect(listJsonCalls()).toBe(1)
+
+    // Save plan.md: text and progress separate, and the progress CLI read is held.
+    planBody = '- [x] one\n- [x] two\n'
+    writeFileSync(planFile, planBody)
+    completed = 2
+    holdList = true
+    const token = encodeURIComponent('openspec/changes/add-auth/plan.md@v2')
+    const refreshed = await harness.request(
+      CHANGE_DETAIL_ROUTE,
+      `?session=s1&name=add-auth&fast=1&artifact=tasks&fresh=1&version=0&observe=${token}`,
+    )
+    expect(refreshed.status).toBe(200)
+    const refreshedBody = (await refreshed.json()) as {
+      change: { completedTasks: number; artifacts: { tasks: string | null } }
+      pending: string[]
+      version: number
+    }
+    // The fast response returns without awaiting any CLI list read.
+    expect(refreshedBody.version).toBe(1)
+    expect(refreshedBody.change.completedTasks).toBe(1)
+    expect(refreshedBody.pending).toContain('progress')
+    expect(held).toHaveLength(0)
+    expect(listJsonCalls()).toBe(1)
+
+    const tasks = await harness.request(CHANGE_DETAIL_ROUTE, '?session=s1&name=add-auth&part=tasks')
+    const tasksBody = (await tasks.json()) as {
+      taskFiles: Array<{ path: string; body: string }>
+      version: number
+    }
+    expect(tasksBody.version).toBe(1)
+    expect(tasksBody.taskFiles[0]?.body).toBe('- [x] one\n- [x] two\n')
+    expect(held).toHaveLength(0)
+
+    // The progress read starts one active list; the row re-read shares it.
+    const progress = harness.request(CHANGE_DETAIL_ROUTE, '?session=s1&name=add-auth&part=progress')
+    await vi.waitFor(() => {
+      expect(held).toHaveLength(1)
+    })
+    const row = harness.request(
+      CHANGES_ROUTE,
+      `?session=s1&row=add-auth&fresh=1&version=1&observe=${token}`,
+    )
+    expect(held).toHaveLength(1)
+    complete(
+      held[0] as FakeChild,
+      0,
+      listOutput(cwd, [{ name: 'add-auth', completedTasks: 2, totalTasks: 2, status: 'complete' }]),
+    )
+    const progressBody = (await (await progress).json()) as {
+      progress: { status: string; completedTasks: number; totalTasks: number; phase: string }
+      version: number
+    }
+    expect(progressBody.version).toBe(1)
+    expect(progressBody.progress).toEqual({
+      status: 'complete',
+      completedTasks: 2,
+      totalTasks: 2,
+      phase: 'complete',
+    })
+    const rowBody = (await (await row).json()) as {
+      row: { completedTasks: number; totalTasks: number; status: string }
+      version: number
+    }
+    expect(rowBody.version).toBe(1)
+    expect(rowBody.row).toMatchObject({ completedTasks: 2, totalTasks: 2, status: 'complete' })
+    expect(listJsonCalls()).toBe(2)
+  })
+
+  it('refuses an archived active detail after an unrelated version advance', async () => {
+    const cwd = workspace()
+    const directory = writeChange(cwd, 'add-auth', {
+      proposal: '# Why\n\nActive.\n',
+      tasks: '- [x] one\n',
+    })
+    writeSpec(cwd, 'alpha', '# Alpha\n\n## Purpose\n\nShows it.\n')
+    const harness = routeHarness(new Map([['s1', cwd]]))
+    let archived = false
+    autoCli((args) => {
+      const command = commandOf(args)
+      if (command[0] === 'list' && command[1] === '--json') {
+        return {
+          stdout: listOutput(
+            cwd,
+            archived
+              ? []
+              : [{ name: 'add-auth', completedTasks: 1, totalTasks: 1, status: 'complete' }],
+          ),
+        }
+      }
+      if (command[0] === 'list' && command[1] === '--all') {
+        return {
+          stdout: listOutput(
+            cwd,
+            archived
+              ? [
+                  {
+                    name: '2026-12-14-add-auth',
+                    completedTasks: 1,
+                    totalTasks: 1,
+                    status: 'complete',
+                    archived: true,
+                  },
+                ]
+              : [{ name: 'add-auth', completedTasks: 1, totalTasks: 1, status: 'complete' }],
+          ),
+        }
+      }
+      if (command[0] === 'list' && command[1] === '--specs') {
+        return { stdout: specsOutput(cwd, [{ id: 'alpha', requirementCount: 1 }]) }
+      }
+      if (command[0] === 'show') {
+        const type = command[command.indexOf('--type') + 1]
+        if (type === 'change') return { stdout: changeShowOutput(cwd, []) }
+        if (type === 'spec') return { stdout: specShowOutput(cwd, 'alpha', 'Shows it.', []) }
+      }
+      if (command[0] === 'status') {
+        return { stdout: statusOutput(cwd, 'add-auth', [join(directory, 'tasks.md')]) }
+      }
+      return undefined
+    })
+    const warm = await harness.request(
+      CHANGE_DETAIL_ROUTE,
+      '?session=s1&name=add-auth&fast=1&artifact=tasks',
+    )
+    expect(warm.status).toBe(200)
+    expect(((await warm.json()) as { version: number }).version).toBe(0)
+
+    // The change moves into the archive; an unrelated forced read advances the
+    // version without refreshing the last confirmed active rows.
+    rmSync(join(cwd, 'openspec', 'changes', 'add-auth'), { recursive: true, force: true })
+    writeChange(cwd, '2026-12-14-add-auth', { tasks: '- [x] one\n' }, true)
+    archived = true
+    const advanced = await harness.request(
+      CHANGES_ROUTE,
+      '?session=s1&totals=1&segment=specs&fresh=1',
+    )
+    expect(advanced.status).toBe(200)
+    expect(((await advanced.json()) as { version: number }).version).toBe(1)
+
+    // The invalidation reload carries the displayed older version; membership
+    // is revalidated so the removed active name is refused, not read stale.
+    const refused = await harness.request(
+      CHANGE_DETAIL_ROUTE,
+      '?session=s1&name=add-auth&fast=1&artifact=tasks&fresh=1&version=0',
+    )
+    expect(refused.status).toBe(400)
+    await expect(refused.json()).resolves.toEqual({
+      error: unreportedChangeMessage('add-auth'),
+    })
+  })
+
   it('reuses one capability inventory for the inventory, count and named validation', async () => {
     const cwd = workspace()
     writeSpec(cwd, 'alpha', '# Alpha\n\n## Purpose\n\nShows it.\n')
@@ -3458,7 +3963,7 @@ describe('openspec read routes', () => {
     const harness = routeHarness(new Map([['s1', cwd]]))
     const response = await harness.request(SPECS_ROUTE, '?session=s1')
     expect(response.status).toBe(500)
-    await expect(response.json()).resolves.toEqual({ error: NO_LOCAL_ROOT_MESSAGE })
+    await expect(response.json()).resolves.toEqual({ error: NO_LOCAL_ROOT_MESSAGE, code: 'root' })
     expect(spawnMock).not.toHaveBeenCalled()
   })
 

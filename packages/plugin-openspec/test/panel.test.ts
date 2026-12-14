@@ -119,6 +119,7 @@ import {
   ARCHIVE_PATH,
   applyDraft,
   archivedChangeAddress,
+  bindingGeneration,
   type CapabilityDetail,
   type CapabilityInventory,
   type CapabilitySummary,
@@ -153,6 +154,7 @@ import {
   matchesQuery,
   OPENSPEC_ID,
   OPENSPEC_KIND,
+  observationFreshness,
   openSpecTarget,
   openSpecTitle,
   parseTaskGroups,
@@ -407,6 +409,7 @@ const NO_DELTAS: ChangeDetail = { ...FULL, deltas: [], specs: [] }
 const NO_DESIGN: ChangeDetail = {
   ...FULL,
   artifacts: { proposal: '# Why', design: null, tasks: '## Group\n- [ ] task' },
+  presence: { ...FULL.presence!, design: false },
 }
 
 /** A pre-redesign response body: deltas only as raw Markdown. */
@@ -1584,6 +1587,31 @@ describe('OpenSpec panel data layer', () => {
     expect(fileAddress('s1', 'openspec/changes/add-auth/specs/auth/spec.md')).toBe(
       'dsh-resource://file/session/s1/openspec/changes/add-auth/specs/auth/spec.md',
     )
+  })
+
+  it('builds stable observation tokens from relative paths and live versions', () => {
+    const tasks = fileAddress('s1', 'openspec/changes/add-auth/tasks.md')
+    const proposal = fileAddress('s1', 'openspec/changes/add-auth/proposal.md')
+    const token = observationFreshness([
+      [tasks, 'v2'],
+      [proposal, 'v1'],
+    ])
+    expect(token).toEqual(
+      observationFreshness([
+        [fileAddress('s2', 'openspec/changes/add-auth/proposal.md'), 'v1'],
+        [fileAddress('s2', 'openspec/changes/add-auth/tasks.md'), 'v2'],
+      ]),
+    )
+    expect(token).not.toEqual(
+      observationFreshness([
+        [tasks, 'v3'],
+        [proposal, 'v1'],
+      ]),
+    )
+    expect(observationFreshness([[tasks, undefined]])).not.toEqual(
+      observationFreshness([[tasks, 'v2']]),
+    )
+    expect(observationFreshness([])).toBe(true)
   })
 
   it('remembers the root segment in injected storage', () => {
@@ -3181,6 +3209,96 @@ describe('OpenSpec panel snapshot paint', () => {
     expect(textOf(rootTree())).toContain('not live in this host')
     expect(buttonByText(rootTree(), 'Retry')).toBeDefined()
     body.destroy()
+  })
+
+  it('clears the rows and binding immediately when the workspace loses its root, then retries', async () => {
+    const activeRow = row('add-auth', 'in-progress', 1, 2, EMPTY_PRESENCE, { summary: 'Active.' })
+    let root = 'w1'
+    const fetchMock = vi.fn(async () => {
+      if (root === 'missing') {
+        return response({ error: NO_LOCAL_ROOT_MESSAGE, code: 'root' }, false, 500)
+      }
+      return response({
+        changes: [activeRow],
+        archived: [],
+        counts: { active: 1, archived: 0, capabilities: 0 },
+        pending: [],
+        workspace: 'w1',
+        version: 0,
+      })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const tab = fakeTab(ROOT_ADDRESS)
+    const body = mount(RootBody as never, rootBodyProps({ tab: tab.tab }) as never)
+    const rootTree = (): unknown => RootView(viewProps(body.tree, RootView) as never)
+    body.render()
+    await settle()
+    body.render()
+    expect(textOf(rootTree())).toContain('add-auth')
+    expect(workspaceOf('s1')).toBe('w1')
+
+    // The session's cwd moved to a workspace with no local OpenSpec root.
+    root = 'missing'
+    tab.commands[0]?.refresh?.()
+    await settle()
+    body.render()
+    expect(textOf(rootTree())).not.toContain('add-auth')
+    expect(textOf(rootTree())).toContain(NO_LOCAL_ROOT_MESSAGE)
+    expect(buttonByText(rootTree(), 'Retry')).toBeDefined()
+    expect(workspaceOf('s1')).toBeUndefined()
+
+    // Creating the root and retrying recovers without reopening the panel.
+    root = 'w1'
+    click(buttonByText(rootTree(), 'Retry') as Found)
+    await settle()
+    body.render()
+    expect(textOf(rootTree())).toContain('add-auth')
+    expect(textOf(rootTree())).not.toContain(NO_LOCAL_ROOT_MESSAGE)
+    body.destroy()
+  })
+
+  it('ignores a late session refusal from a panel connection that was reopened', async () => {
+    const oldRefusal = deferred<Response>()
+    const newRow = row('new-change', 'in-progress', 1, 2, EMPTY_PRESENCE, { summary: 'New.' })
+    let calls = 0
+    const fetchMock = vi.fn(() => {
+      calls += 1
+      if (calls === 1) return oldRefusal.promise
+      return Promise.resolve(
+        response({
+          changes: [newRow],
+          archived: [],
+          counts: { active: 1, archived: 0, capabilities: 0 },
+          pending: [],
+          workspace: 'w2',
+          version: 0,
+        }),
+      )
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const first = mount(RootBody as never, rootBodyProps() as never)
+    first.render()
+    first.destroy()
+
+    const second = mount(RootBody as never, rootBodyProps() as never)
+    const rootTree = (): unknown => RootView(viewProps(second.tree, RootView) as never)
+    second.render()
+    await settle()
+    second.render()
+    expect(textOf(rootTree())).toContain('new-change')
+    const generation = bindingGeneration('s1')
+
+    // The old connection's refusal lands after the new panel is ready.
+    oldRefusal.resolve(
+      response({ error: 'The session is not live in this host.', code: 'session' }, false, 400),
+    )
+    await settle()
+    second.render()
+    expect(textOf(rootTree())).toContain('new-change')
+    expect(textOf(rootTree())).not.toContain('not live in this host')
+    expect(workspaceOf('s1')).toBe('w2')
+    expect(bindingGeneration('s1')).toBe(generation)
+    second.destroy()
   })
 
   it('paints a confirmed page snapshot while verification runs and never foreign content', async () => {
@@ -5526,6 +5644,611 @@ describe('OpenSpec panel snapshot paint', () => {
       expect(rowUrls()).toHaveLength(1)
       expect(rowUrls()[0]).toContain('fresh=1&version=0')
       expect(listUrls()).toHaveLength(1)
+      body.destroy()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('fills counters and the empty preview after a forced refresh sees an external archive', async () => {
+    let archived = false
+    const fetchMock = vi.fn(async (url: string) => {
+      const target = String(url)
+      if (target.includes('totals=1')) {
+        return response({
+          counts: target.includes('segment=specs') ? { capabilities: 0 } : { archived: 1 },
+          pending: [],
+          workspace: 'w',
+          version: archived ? 1 : 0,
+        })
+      }
+      if (target.includes('preview=1')) {
+        return response({
+          changes: [],
+          archived: archived ? [ARCHIVED_ROW] : [],
+          counts: { active: 0, archived: archived ? 1 : 0, capabilities: 0 },
+          pending: [],
+          workspace: 'w',
+          version: archived ? 1 : 0,
+        })
+      }
+      return response({
+        changes: archived
+          ? []
+          : [row('add-auth', 'in-progress', 1, 2, EMPTY_PRESENCE, { summary: 'Active.' })],
+        archived: [],
+        counts: { active: archived ? 0 : 1, archived: 0, capabilities: 0 },
+        pending: archived ? ['archive', 'specs'] : [],
+        workspace: 'w',
+        version: archived ? 1 : 0,
+      })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const tab = fakeTab(ROOT_ADDRESS)
+    const body = mount(RootBody as never, rootBodyProps({ tab: tab.tab }) as never)
+    const rootTree = (): unknown => RootView(viewProps(body.tree, RootView) as never)
+    const labels = (): unknown[] =>
+      (segmented(rootTree()).props.options as Array<{ label: string }>).map(
+        (option) => option.label,
+      )
+    body.render()
+    await settle()
+    body.render()
+    await settle()
+    body.render()
+    expect(labels()).toEqual(['Changes 1', 'Specs 0', 'Archive 0'])
+
+    // The change is archived externally; no file observation reports it.
+    archived = true
+    tab.commands[0]?.refresh?.()
+    await settle()
+    body.render()
+    await settle()
+    body.render()
+    await settle()
+    body.render()
+    expect(labels()).toEqual(['Changes 0', 'Specs 0', 'Archive 1'])
+    expect(textOf(rootTree())).toContain(ARCHIVED_ROW.name)
+    const urls = fetchMock.mock.calls.map(([url]) => String(url))
+    expect(urls.some((url) => url.includes('preview=1'))).toBe(true)
+    expect(urls.filter((url) => url.includes('totals=1'))).toHaveLength(2)
+    body.destroy()
+  })
+
+  it('adopts the row check version so a delayed totals reply resolves the Archive counter', async () => {
+    const activeRow = row('add-auth', 'in-progress', 1, 2, EMPTY_PRESENCE, { summary: 'Active.' })
+    const completedRow = { ...activeRow, completedTasks: 2, status: 'complete', phase: 'complete' }
+    const delayedTotals = deferred<Response>()
+    let archiveTotalsCalls = 0
+    const fetchMock = vi.fn((url: string) => {
+      const target = String(url)
+      if (target.includes('row=add-auth')) {
+        return Promise.resolve(response({ row: completedRow, workspace: 'w', version: 1 }))
+      }
+      if (target.includes('totals=1') && target.includes('segment=archive')) {
+        archiveTotalsCalls += 1
+        if (archiveTotalsCalls === 1) return delayedTotals.promise
+        return Promise.resolve(
+          response({ counts: { archived: 3 }, pending: [], workspace: 'w', version: 1 }),
+        )
+      }
+      if (target.includes('totals=1') && target.includes('segment=specs')) {
+        return Promise.resolve(
+          response({ counts: { capabilities: 0 }, pending: [], workspace: 'w', version: 1 }),
+        )
+      }
+      return Promise.resolve(
+        response({
+          changes: [activeRow],
+          archived: [],
+          counts: { active: 1, archived: 0, capabilities: 0 },
+          pending: ['archive'],
+          workspace: 'w',
+          version: 0,
+        }),
+      )
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const body = mount(RootBody as never, rootBodyProps() as never)
+    const rootTree = (): unknown => RootView(viewProps(body.tree, RootView) as never)
+    const labels = (): unknown[] =>
+      (segmented(rootTree()).props.options as Array<{ label: string }>).map(
+        (option) => option.label,
+      )
+    body.render()
+    await settle()
+    body.render()
+    expect(labels()).toEqual(['Changes 1', 'Specs 0', 'Archive …'])
+
+    // One forced row refresh advances the shared list version while its totals reply is held.
+    const observation = nodes(body.tree).find((node) => node.type === ChangeListObservation)
+    if (observation === undefined) throw new Error('change-list observation missing')
+    ;(observation.props.refreshRow as (name: string) => void)('add-auth')
+    await settle()
+    body.render()
+    expect(textOf(rootTree())).toContain('2/2')
+    // The delayed v1 totals reply still resolves the counter once the version is adopted.
+    delayedTotals.resolve(
+      response({ counts: { archived: 3 }, pending: [], workspace: 'w', version: 1 }),
+    )
+    await settle()
+    body.render()
+    await settle()
+    body.render()
+    expect(labels()).toEqual(['Changes 1', 'Specs 0', 'Archive 3'])
+    body.destroy()
+  })
+
+  it('keeps a present Design available and loads it independently of the held bodies read', async () => {
+    const bodies = deferred<Response>()
+    const design = deferred<Response>()
+    const header = (requested: string): unknown => ({
+      change: {
+        name: 'add-auth',
+        status: 'in-progress',
+        completedTasks: 1,
+        totalTasks: 2,
+        artifacts: {
+          proposal: requested === 'design' ? null : '# Why',
+          design: requested === 'design' ? '# Design loaded' : null,
+          tasks: null,
+        },
+        specs: [],
+        modified: '2026-11-05T14:03:00',
+        presence: { proposal: true, design: true, tasks: true, specs: 1 },
+        initial: requested === 'design' ? 'design' : 'proposal',
+      },
+      pending: ['bodies', 'deltas', 'tasks', 'commit'],
+      parts: true,
+      workspace: 'w',
+      version: 0,
+    })
+    const fetchMock = vi.fn((url: string) => {
+      const target = String(url)
+      if (target.includes('part=bodies')) return bodies.promise
+      if (target.includes('part=commit')) return Promise.resolve(response({ commit: null }))
+      if (target.includes('fast=1') && target.includes('artifact=design')) return design.promise
+      return Promise.resolve(response(header('auto')))
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const tab = fakeTab(changeAddress('add-auth'))
+    const body = mount(ChangeBody as never, changeProps({ tab: tab.tab }) as never)
+    const view = (): unknown => ChangeView(viewProps(body.tree, ChangeView) as never)
+    body.render()
+    await settle()
+    body.render()
+    const options = (): Array<{ value: string; label: string; disabled?: boolean }> =>
+      tabControl(view()).props.options as Array<{
+        value: string
+        label: string
+        disabled?: boolean
+      }>
+    const designOption = options().find((option) => option.value === 'design')
+    expect(designOption?.disabled).toBe(false)
+    expect(options().find((option) => option.value === 'specs')?.label).toBe('Specs (1)')
+    expect(typed(view(), 'MarkdownText')[0]?.props.text).toBe('# Why')
+
+    // Selecting Design starts its own fast artifact request while bodies is held.
+    ;(tabControl(view()).props.onChange as (next: string) => void)('design')
+    body.render()
+    await settle()
+    body.render()
+    expect(
+      fetchMock.mock.calls.some(([url]) => {
+        const target = String(url)
+        return target.includes('fast=1') && target.includes('artifact=design')
+      }),
+    ).toBe(true)
+    expect(textOf(view())).toContain('Loading…')
+
+    design.resolve(response(header('design')))
+    await settle()
+    body.render()
+    expect(typed(view(), 'MarkdownText')[0]?.props.text).toBe('# Design loaded')
+
+    // A failed bodies peer keeps Design usable and offers Retry.
+    bodies.resolve(response({ error: 'the bodies read failed' }, false))
+    await settle()
+    body.render()
+    expect(typed(view(), 'MarkdownText')[0]?.props.text).toBe('# Design loaded')
+    expect(textOf(body.tree)).toContain('the bodies read failed')
+    expect(options().find((option) => option.value === 'design')?.disabled).toBe(false)
+    click(buttonByText(body.tree, 'Retry') as Found)
+    await settle()
+    expect(
+      fetchMock.mock.calls.some(([url]) => {
+        const target = String(url)
+        return target.includes('fresh=1') && target.includes('artifact=design')
+      }),
+    ).toBe(true)
+    body.destroy()
+  })
+
+  it('clears a sibling session’s open change after a workspace archive invalidation', async () => {
+    let archived = false
+    const fetchMock = vi.fn(async (url: string, init?: { method?: string }) => {
+      if (init?.method === 'POST') {
+        archived = true
+        return response({ ok: true, name: '2026-12-14-add-auth', version: 1 })
+      }
+      const target = String(url)
+      if (archived && target.includes('session=s2')) {
+        return response(
+          { error: 'The change "add-auth" is not reported for this workspace.' },
+          false,
+          400,
+        )
+      }
+      return response({ change: COMPLETE, workspace: 'w', version: archived ? 1 : 0 })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const firstTab = fakeTab(changeAddress('add-auth'))
+    const first = mount(
+      ChangeBody as never,
+      changeProps({ sessionId: 's1', tab: firstTab.tab }) as never,
+    )
+    const secondTab = fakeTab(changeAddress('add-auth'))
+    const second = mount(
+      ChangeBody as never,
+      changeProps({ sessionId: 's2', tab: secondTab.tab }) as never,
+    )
+    first.render()
+    second.render()
+    await settle()
+    first.render()
+    second.render()
+    expect(nodes(second.tree).some((node) => node.type === ChangeView)).toBe(true)
+    expect(
+      buttonByText(ChangeView(viewProps(second.tree, ChangeView) as never), 'Archive'),
+    ).toBeDefined()
+
+    // Session one archives the change; session two is merely observing.
+    click(buttonByText(ChangeView(viewProps(first.tree, ChangeView) as never), 'Archive') as Found)
+    await settle()
+    first.render()
+    second.render()
+    await settle()
+    second.render()
+    expect(nodes(second.tree).some((node) => node.type === ChangeView)).toBe(false)
+    expect(textOf(second.tree)).toContain('not reported for this workspace')
+    expect(typed(second.tree, 'Button').some((node) => node.props.children === 'Archive')).toBe(
+      false,
+    )
+    expect(buttonByText(second.tree, 'Retry')).toBeDefined()
+    first.destroy()
+    second.destroy()
+  })
+
+  it('repaints a still-active open change after a workspace invalidation', async () => {
+    let archivedElsewhere = false
+    const fetchMock = vi.fn(async (url: string, init?: { method?: string }) => {
+      if (init?.method === 'POST') {
+        return response({ ok: true, name: '2026-12-14-other', version: 1 })
+      }
+      const target = String(url)
+      if (target.includes('session=s2') && target.includes('fresh=1')) archivedElsewhere = true
+      if (target.includes('session=s1')) {
+        return response({
+          change: { ...COMPLETE, name: 'other', version: archivedElsewhere ? 1 : 0 },
+          workspace: 'w',
+          version: archivedElsewhere ? 1 : 0,
+        })
+      }
+      return response({
+        change: archivedElsewhere
+          ? { ...FULL, artifacts: { ...FULL.artifacts, proposal: '# Why repainted' }, version: 1 }
+          : FULL,
+        workspace: 'w',
+        version: archivedElsewhere ? 1 : 0,
+      })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    // The first session writes another change in the same workspace.
+    const writerTab = fakeTab(changeAddress('other'))
+    const writer = mount(
+      ChangeBody as never,
+      changeProps({ sessionId: 's1', name: 'other', tab: writerTab.tab }) as never,
+    )
+    const readerTab = fakeTab(changeAddress('add-auth'))
+    const reader = mount(
+      ChangeBody as never,
+      changeProps({ sessionId: 's2', name: 'add-auth', tab: readerTab.tab }) as never,
+    )
+    writer.render()
+    reader.render()
+    await settle()
+    writer.render()
+    reader.render()
+    expect(
+      typed(ChangeView(viewProps(reader.tree, ChangeView) as never), 'MarkdownText')[0]?.props.text,
+    ).toBe('# Why')
+
+    // The writer session archives another change in the same workspace.
+    click(buttonByText(ChangeView(viewProps(writer.tree, ChangeView) as never), 'Archive') as Found)
+    await settle()
+    writer.render()
+    reader.render()
+    await settle()
+    reader.render()
+    expect(
+      typed(ChangeView(viewProps(reader.tree, ChangeView) as never), 'MarkdownText')[0]?.props.text,
+    ).toBe('# Why repainted')
+    expect(
+      fetchMock.mock.calls.some(
+        ([url]) => String(url).includes('session=s2') && String(url).includes('fresh=1'),
+      ),
+    ).toBe(true)
+    writer.destroy()
+    reader.destroy()
+  })
+
+  it('sends a new observation token for a second save during a held row verification', async () => {
+    vi.useFakeTimers()
+    try {
+      const activeRow = row('add-auth', 'in-progress', 1, 2, EMPTY_PRESENCE, {
+        deltaCapabilities: ['auth'],
+      })
+      const doneRow = { ...activeRow, completedTasks: 2, status: 'complete', phase: 'complete' }
+      const held = deferred<Response>()
+      let rowCalls = 0
+      let version = 0
+      const fetchMock = vi.fn((url: string) => {
+        const target = String(url)
+        if (target.includes('row=add-auth')) {
+          rowCalls += 1
+          if (rowCalls === 1) return held.promise
+          return Promise.resolve(response({ row: doneRow, workspace: 'w', version: 3 }))
+        }
+        if (target.includes('fresh=1')) version += 1
+        return Promise.resolve(
+          response({
+            changes: [activeRow],
+            archived: [],
+            counts: { active: 1, archived: 0, capabilities: 0 },
+            pending: [],
+            workspace: 'w',
+            version,
+          }),
+        )
+      })
+      vi.stubGlobal('fetch', fetchMock)
+      const body = mount(RootBody as never, rootBodyProps() as never)
+      body.render()
+      await settle()
+      body.render()
+      const observation = nodes(body.tree).find((node) => node.type === ChangeListObservation)
+      if (observation === undefined) throw new Error('change-list observation missing')
+      const mounted = mount(ChangeListObservation as never, observation.props as never)
+      mounted.render()
+      const versions: Record<string, string> = {}
+      const useResource = (address: string): ResourceFacts => ({
+        status: 'live',
+        value: { version: versions[address] ?? 'v1' },
+      })
+      const watches = new Map<string, Mounted<never>>()
+      const sync = (): void => {
+        for (const element of nodes(mounted.tree).filter((node) => node.type === FileWatch)) {
+          const address = element.props.address as string
+          const props = { ...element.props, useResource }
+          const existing = watches.get(address)
+          if (existing === undefined) {
+            const created = mount(FileWatch as never, props as never)
+            created.render()
+            watches.set(address, created)
+          } else {
+            existing.render(props as never)
+          }
+        }
+      }
+      sync()
+      vi.advanceTimersByTime(300)
+      await settle()
+      body.render()
+      const tasksAddress = fileAddress('s1', 'openspec/changes/add-auth/tasks.md')
+      versions[tasksAddress] = 'v2'
+      const first = nodes(body.tree).find((node) => node.type === ChangeListObservation)
+      if (first === undefined) throw new Error('change-list observation missing')
+      mounted.render(first.props as never)
+      sync()
+      vi.advanceTimersByTime(300)
+      await settle()
+      body.render()
+      expect(rowCalls).toBe(1)
+
+      // The second save lands while the first row read is still held.
+      versions[tasksAddress] = 'v3'
+      const second = nodes(body.tree).find((node) => node.type === ChangeListObservation)
+      if (second === undefined) throw new Error('change-list observation missing')
+      mounted.render(second.props as never)
+      sync()
+      vi.advanceTimersByTime(300)
+      await settle()
+      body.render()
+      expect(rowCalls).toBe(2)
+      const rowUrls = fetchMock.mock.calls
+        .map(([url]) => String(url))
+        .filter((url) => url.includes('row=add-auth'))
+      expect(rowUrls[0]).toContain('observe=')
+      expect(rowUrls[1]).toContain('observe=')
+      expect(rowUrls[1]).not.toBe(rowUrls[0])
+      expect(textOf(RootView(viewProps(body.tree, RootView) as never))).toContain('2/2')
+
+      // The held first verification completes last and cannot restore 1/2.
+      held.resolve(response({ row: activeRow, workspace: 'w', version: 2 }))
+      await settle()
+      body.render()
+      await settle()
+      body.render()
+      expect(textOf(RootView(viewProps(body.tree, RootView) as never))).toContain('2/2')
+      for (const watch of watches.values()) watch.destroy()
+      mounted.destroy()
+      body.destroy()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('shows a saved schema task file before CLI progress and refreshes row and detail counts', async () => {
+    vi.useFakeTimers()
+    try {
+      const planPath = 'openspec/changes/add-auth/plan.md'
+      const planAddress = fileAddress('s1', planPath)
+      let saved = false
+      let rowCalls = 0
+      const progress = deferred<Response>()
+      const fetchMock = vi.fn((url: string) => {
+        const target = String(url)
+        if (target.includes('row=add-auth')) {
+          rowCalls += 1
+          return Promise.resolve(
+            response({
+              row: row('add-auth', 'complete', 2, 2, EMPTY_PRESENCE, { phase: 'complete' }),
+              workspace: 'w',
+              version: 1,
+            }),
+          )
+        }
+        if (target.includes(CHANGES_PATH)) {
+          return Promise.resolve(
+            response({
+              changes: [row('add-auth', 'in-progress', 1, 2, EMPTY_PRESENCE)],
+              archived: [],
+              counts: { active: 1, archived: 0, capabilities: 0 },
+              pending: [],
+              workspace: 'w',
+              version: 0,
+            }),
+          )
+        }
+        if (target.includes('part=tasks')) {
+          return Promise.resolve(
+            response({
+              taskFiles: [
+                {
+                  path: planPath,
+                  body: saved ? '- [x] one\n- [x] TWO-NEW\n' : '- [x] one\n- [ ] two\n',
+                  modified: '2026-11-05T15:20:00',
+                },
+              ],
+              workspace: 'w',
+              version: saved ? 1 : 0,
+            }),
+          )
+        }
+        if (target.includes('part=bodies')) {
+          return Promise.resolve(
+            response({
+              bodies: {
+                artifacts: { proposal: '# Why', design: null, tasks: null },
+                specs: [],
+              },
+              workspace: 'w',
+              version: saved ? 1 : 0,
+            }),
+          )
+        }
+        if (target.includes('part=commit')) {
+          return Promise.resolve(response({ commit: null, workspace: 'w', version: saved ? 1 : 0 }))
+        }
+        if (target.includes('part=progress')) return progress.promise
+        if (target.includes('fast=1')) {
+          return Promise.resolve(
+            response({
+              change: {
+                name: 'add-auth',
+                status: 'in-progress',
+                completedTasks: 1,
+                totalTasks: 2,
+                artifacts: { proposal: '# Why', design: null, tasks: null },
+                specs: [],
+                modified: saved ? '2026-11-05T15:20:00' : '2026-11-05T14:03:00',
+                presence: { proposal: true, design: false, tasks: false, specs: 0 },
+                initial: 'tasks',
+              },
+              pending: saved
+                ? ['bodies', 'deltas', 'tasks', 'commit', 'progress']
+                : ['bodies', 'deltas', 'tasks', 'commit'],
+              parts: true,
+              workspace: 'w',
+              version: saved ? 1 : 0,
+            }),
+          )
+        }
+        return Promise.resolve(response({ error: `unexpected ${target}` }, false))
+      })
+      vi.stubGlobal('fetch', fetchMock)
+      const root = mount(
+        RootBody as never,
+        rootBodyProps({ tab: fakeTab(ROOT_ADDRESS, false).tab }) as never,
+      )
+      root.render()
+      await settle()
+      root.render()
+      await settle()
+      root.render()
+      const rootText = (): string => textOf(RootView(viewProps(root.tree, RootView) as never))
+      expect(rootText()).toContain('add-auth')
+
+      const tab = fakeTab(changeAddress('add-auth'))
+      const body = mount(
+        ChangeBody as never,
+        changeProps({ tab: tab.tab, initialArtifact: 'tasks' }) as never,
+      )
+      const view = (): Record<string, unknown> => viewProps(body.tree, ChangeView)
+      const shown = (): ChangeDetail => view().change as ChangeDetail
+      body.render()
+      await settle()
+      body.render()
+      await settle()
+      body.render()
+      expect(shown().taskFiles?.[0]?.body).toBe('- [x] one\n- [ ] two\n')
+      const planWatch = nodes(body.tree).find(
+        (node) => node.type === FileWatch && node.props.address === planAddress,
+      )
+      if (planWatch === undefined) throw new Error('schema task file watch missing')
+
+      // Save the schema-defined task file; the new text arrives before progress.
+      saved = true
+      ;(planWatch.props.change as (version?: string) => void)('v2')
+      vi.advanceTimersByTime(300)
+      await settle()
+      body.render()
+      await settle()
+      body.render()
+      expect(shown().taskFiles?.[0]?.body).toContain('TWO-NEW')
+      expect(textOf(ChangeView(view() as never))).toContain('TWO-NEW')
+      expect(shown().completedTasks).toBe(1)
+      const observationUrl = fetchMock.mock.calls
+        .map(([url]) => String(url))
+        .find((url) => url.includes('observe='))
+      expect(observationUrl).toBeDefined()
+      expect(observationUrl).not.toContain('part=')
+
+      // Releasing the shared active progress read updates the open detail and row.
+      progress.resolve(
+        response({
+          progress: { status: 'complete', completedTasks: 2, totalTasks: 2, phase: 'complete' },
+          workspace: 'w',
+          version: 1,
+        }),
+      )
+      await settle()
+      body.render()
+      await settle()
+      root.render()
+      await settle()
+      root.render()
+      expect(shown().completedTasks).toBe(2)
+      expect(shown().totalTasks).toBe(2)
+      expect(rowCalls).toBe(1)
+      const rowUrl = String(
+        fetchMock.mock.calls
+          .map(([url]) => String(url))
+          .find((url) => url.includes('row=add-auth')),
+      )
+      expect(rowUrl).not.toContain('fresh=1')
+      expect(rootText()).toContain('2/2')
+      root.destroy()
       body.destroy()
     } finally {
       vi.useRealTimers()
@@ -8172,6 +8895,226 @@ describe('OpenSpec live observation', () => {
     expect(fetchMock).toHaveBeenCalledTimes(3)
     body.destroy()
   })
+
+  it('skips the source check on a continuous return, rechecks after a gap, and verifies on manual Refresh', async () => {
+    vi.useFakeTimers()
+    try {
+      const fetchMock = vi.fn(async (_url: string) =>
+        response({ change: FULL, workspace: 'w', version: 0 }),
+      )
+      vi.stubGlobal('fetch', fetchMock)
+      const fake = fakeTab(changeAddress('add-auth'))
+      const props = changeProps({ tab: fake.tab, useResource: liveV1 })
+      const body = mount(ChangeBody as never, props as never)
+      body.render()
+      await settle()
+      body.render()
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+      const watches = new Map<string, WatchMount>()
+      syncWatches(body.tree, watches, liveV1, body)
+      // The first observation settles without proven continuity: one reconcile.
+      vi.advanceTimersByTime(300)
+      await settle()
+      body.render()
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+
+      // Returning to a continuously observed view with matching versions runs no CLI check.
+      body.render({ ...props, tab: { ...fake.tab, visible: false } } as never)
+      body.render({ ...props, tab: { ...fake.tab, visible: true } } as never)
+      await settle()
+      body.render()
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+
+      // Manual Refresh still verifies the source.
+      fake.commands[0]?.refresh?.()
+      await settle()
+      body.render()
+      expect(fetchMock).toHaveBeenCalledTimes(3)
+      expect(String(fetchMock.mock.calls[2]?.[0])).toContain('fresh=1')
+
+      // Losing observation while hidden makes the return recheck its source.
+      body.render({ ...props, tab: { ...fake.tab, visible: false } } as never)
+      const lost = (): ResourceFacts => ({ status: 'none' })
+      syncWatches(body.tree, watches, lost, body)
+      body.render({ ...props, useResource: lost, tab: { ...fake.tab, visible: true } } as never)
+      await settle()
+      body.render()
+      expect(fetchMock.mock.calls.length).toBe(4)
+      expect(String(fetchMock.mock.calls[3]?.[0])).toContain('fresh=1')
+      destroyWatches(watches)
+      body.destroy()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('polls live reviews for a visible detail with the list hidden and refreshes the affected row once', async () => {
+    vi.useFakeTimers()
+    try {
+      const liveEntry = {
+        session: 's1',
+        runId: 'run-detail-live',
+        change: 'add-auth',
+        definition: 'spec-review',
+        unit: 'spec',
+        state: 'live',
+        attempt: 1,
+        since: '2026-11-19T10:00:00.000Z',
+      }
+      let live: unknown[] = [liveEntry]
+      let rowCalls = 0
+      let rowUrl = ''
+      const fetchMock = vi.fn(async (url: string) => {
+        const target = String(url)
+        if (target.includes('reviews/live')) return response({ live })
+        if (target.includes('row=add-auth')) {
+          rowCalls += 1
+          rowUrl = target
+          return response({
+            row: row('add-auth', 'in-progress', 1, 2, EMPTY_PRESENCE),
+            workspace: 'w',
+            version: 0,
+          })
+        }
+        if (target.includes(CHANGES_PATH)) {
+          return response({
+            changes: [row('add-auth', 'in-progress', 1, 2, EMPTY_PRESENCE)],
+            archived: [],
+            counts: { active: 1, archived: 0, capabilities: 0 },
+            reviewAvailable: true,
+            workspace: 'w',
+            version: 0,
+          })
+        }
+        if (target.includes('fast=1')) return response({ change: FULL, workspace: 'w', version: 0 })
+        return response({ error: `unexpected ${target}` }, false)
+      })
+      vi.stubGlobal('fetch', fetchMock)
+      const liveCalls = (): number =>
+        fetchMock.mock.calls.filter(([url]) => String(url).includes('reviews/live')).length
+      const listCalls = (): number =>
+        fetchMock.mock.calls.filter(
+          ([url]) => String(url).includes(CHANGES_PATH) && !String(url).includes('row='),
+        ).length
+      const rootTab = fakeTab(ROOT_ADDRESS, false)
+      const rootProps = rootBodyProps({ tab: rootTab.tab })
+      const root = mount(RootBody as never, rootProps as never)
+      root.render()
+      await settle()
+      root.render()
+      await settle()
+      root.render()
+      expect(liveCalls()).toBe(0)
+      expect(listCalls()).toBe(1)
+
+      const detailTab = fakeTab(changeAddress('add-auth'))
+      const detailProps = changeProps({ tab: detailTab.tab })
+      const detail = mount(ChangeBody as never, detailProps as never)
+      detail.render()
+      await settle()
+      detail.render()
+      await settle()
+      detail.render()
+      expect(liveCalls()).toBe(1)
+
+      // The review settles without any artifact edit; the hidden list still updates its row.
+      live = []
+      vi.advanceTimersByTime(4000)
+      await settle()
+      expect(liveCalls()).toBe(2)
+      vi.advanceTimersByTime(300)
+      await settle()
+      detail.render()
+      root.render()
+      expect(rowCalls).toBe(1)
+      expect(rowUrl).not.toContain('fresh=1')
+      expect(listCalls()).toBe(1)
+
+      // With both views visible the session hub still runs one poll, not two.
+      live = [liveEntry]
+      rootTab.tab.visible = true
+      root.render(rootProps as never)
+      await settle()
+      vi.advanceTimersByTime(4000)
+      await settle()
+      expect(liveCalls()).toBe(3)
+
+      // Hiding both stops the timer; unmounting stops it as well.
+      live = []
+      rootTab.tab.visible = false
+      detailTab.tab.visible = false
+      root.render(rootProps as never)
+      detail.render({ ...detailProps, tab: detailTab.tab } as never)
+      await settle()
+      const afterHide = liveCalls()
+      vi.advanceTimersByTime(8000)
+      await settle()
+      expect(liveCalls()).toBe(afterHide)
+      detail.destroy()
+      root.destroy()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('skips the list source check on a continuous return and rechecks after a gap', async () => {
+    vi.useFakeTimers()
+    try {
+      const activeRow = row('add-auth', 'in-progress', 1, 2, EMPTY_PRESENCE, {
+        deltaCapabilities: ['auth'],
+      })
+      const fetchMock = vi.fn(async (_url: string) =>
+        response({
+          changes: [activeRow],
+          archived: [],
+          counts: { active: 1, archived: 0, capabilities: 0 },
+          pending: [],
+          workspace: 'w',
+          version: 0,
+        }),
+      )
+      vi.stubGlobal('fetch', fetchMock)
+      const tab = fakeTab(ROOT_ADDRESS)
+      const props = rootBodyProps({ tab: tab.tab })
+      const body = mount(RootBody as never, props as never)
+      body.render()
+      await settle()
+      body.render()
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+      const obs = mount(ChangeListObservation as never, observationOf(body.tree).props as never)
+      obs.render()
+      const watches = new Map<string, WatchMount>()
+      syncWatches(obs.tree, watches, liveV1, body)
+      vi.advanceTimersByTime(300)
+      await settle()
+      body.render()
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+
+      body.render({ ...props, tab: { ...tab.tab, visible: false } } as never)
+      body.render({ ...props, tab: { ...tab.tab, visible: true } } as never)
+      await settle()
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+
+      tab.commands[0]?.refresh?.()
+      await settle()
+      body.render()
+      expect(fetchMock).toHaveBeenCalledTimes(3)
+
+      body.render({ ...props, tab: { ...tab.tab, visible: false } } as never)
+      const lost = (): ResourceFacts => ({ status: 'none' })
+      syncWatches(obs.tree, watches, lost, body)
+      body.render({ ...props, useResource: lost, tab: { ...tab.tab, visible: true } } as never)
+      await settle()
+      body.render()
+      expect(fetchMock.mock.calls.length).toBe(4)
+      expect(String(fetchMock.mock.calls[3]?.[0])).toContain('fresh=1')
+      destroyWatches(watches)
+      obs.destroy()
+      body.destroy()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })
 
 describe('OpenSpec panel capability body', () => {
@@ -8463,6 +9406,91 @@ describe('OpenSpec panel capability body', () => {
     ;(viewProps(body.tree, CapabilityView).onSection as (next: string) => void)('history')
     body.render()
     expect(textOf(view())).toContain('2026-10-27-add-admin-indicator')
+    body.destroy()
+  })
+
+  it('drops deferred requirements and purpose when a forced refresh moves the capability version', async () => {
+    const newRequirement: Requirement = {
+      name: 'New requirement',
+      text: 'The system SHALL use the new path.',
+      scenarios: [],
+    }
+    const heldRest = deferred<Response>()
+    let refreshed = false
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        const target = String(url)
+        if (target.includes('rest=1')) {
+          if (!refreshed) {
+            return response({
+              extra: {
+                purpose: 'Old purpose.',
+                requirements: [SIGN_IN],
+                history: [],
+                commit: null,
+              },
+              workspace: 'w',
+              version: 0,
+            })
+          }
+          return heldRest.promise
+        }
+        // The modification time is unchanged; only the workspace version moved.
+        return response({
+          capability: {
+            id: 'auth',
+            requirementCount: 1,
+            body: refreshed
+              ? '# auth\n\n### Requirement: New\n\nThe system SHALL use the new path.\n'
+              : '# auth old',
+            modified: '2026-10-01T00:00:00',
+          },
+          pending: ['purpose', 'requirements', 'history', 'commit'],
+          workspace: 'w',
+          version: refreshed ? 1 : 0,
+        })
+      }),
+    )
+    const tab = fakeTab(capabilityAddress('auth'))
+    const body = mount(
+      CapabilityBody as never,
+      { tab: tab.tab, id: 'auth', sessionId: 's1', t, open: () => {} } as never,
+    )
+    const view = (): unknown => CapabilityView(viewProps(body.tree, CapabilityView) as never)
+    body.render()
+    await settle()
+    body.render()
+    expect(textOf(view())).toContain('Sign-in')
+    expect(textOf(view())).toContain('Old purpose.')
+
+    refreshed = true
+    tab.commands[0]?.refresh?.()
+    await settle()
+    body.render()
+    // The new body paints; the previous version's deferred requirements and
+    // purpose do not survive under it while the new second stage is held.
+    expect(typed(view(), 'MarkdownText')[0]?.props.text).toContain('use the new path')
+    expect(textOf(view())).not.toContain('Sign-in')
+    expect(textOf(view())).not.toContain('Old purpose.')
+
+    heldRest.resolve(
+      response({
+        extra: {
+          purpose: 'New purpose.',
+          requirements: [newRequirement],
+          history: [],
+          commit: null,
+        },
+        workspace: 'w',
+        version: 1,
+      }),
+    )
+    await settle()
+    body.render()
+    expect(textOf(view())).toContain('New requirement')
+    expect(textOf(view())).toContain('New purpose.')
+    expect(textOf(view())).not.toContain('Sign-in')
     body.destroy()
   })
 

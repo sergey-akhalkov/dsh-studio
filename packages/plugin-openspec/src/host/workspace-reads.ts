@@ -41,6 +41,8 @@ interface WorkspaceState {
   version: number
   readonly retained: Map<string, RetainedValue>
   readonly running: Map<string, RunningRead>
+  readonly lastSuccess: Map<string, unknown>
+  lastObservation?: string
 }
 
 /** Most workspaces whose reads stay retained; the least recently used is dropped. */
@@ -69,6 +71,15 @@ export class WorkspaceReads {
     const retained = state.retained.get(name)
     if (retained === undefined || retained.version !== state.version) return undefined
     return { version: retained.version, value: retained.value as T }
+  }
+
+  /**
+   * The last successful value of one named read, even after a version advance.
+   * Used only to authorize an already-confirmed item's known files; it is never
+   * served as current data.
+   */
+  lastConfirmed<T>(workspace: string, name: string): T | undefined {
+    return this.state(workspace).lastSuccess.get(name) as T | undefined
   }
 
   /** How many workspace states stay retained; diagnostics and tests only. */
@@ -110,6 +121,7 @@ export class WorkspaceReads {
         ) {
           state.running.delete(name)
           state.retained.set(name, { version, value })
+          state.lastSuccess.set(name, value)
           trimRetained(state)
         }
         // A write advanced the version while this read ran, so the value
@@ -149,6 +161,19 @@ export class WorkspaceReads {
   }
 
   /** Touch one workspace state, creating it and evicting the least recently used. */
+  /**
+   * Record one observation token. Returns true for a token not applied before,
+   * so a new save advances the version once while a duplicate notification of
+   * the same save from another session can join the current post-write read.
+   */
+  applyObservation(workspace: string, token: string): boolean {
+    const state = this.state(workspace)
+    if (state.lastObservation === token) return false
+    state.lastObservation = token
+    return true
+  }
+
+  /** Touch one workspace state, creating it and evicting the least recently used. */
   private state(workspace: string): WorkspaceState {
     const existing = this.states.get(workspace)
     if (existing !== undefined) {
@@ -156,7 +181,12 @@ export class WorkspaceReads {
       this.states.set(workspace, existing)
       return existing
     }
-    const created: WorkspaceState = { version: 0, retained: new Map(), running: new Map() }
+    const created: WorkspaceState = {
+      version: 0,
+      retained: new Map(),
+      running: new Map(),
+      lastSuccess: new Map(),
+    }
     this.states.set(workspace, created)
     while (this.states.size > WORKSPACE_READ_MAX) {
       const oldest = this.states.keys().next().value

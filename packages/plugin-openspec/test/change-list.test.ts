@@ -1087,7 +1087,7 @@ describe('change list route', () => {
       new Request(`http://localhost${CHANGES_ROUTE}?session=s1`, { method: 'GET' }),
     )
     expect(response.status).toBe(500)
-    await expect(response.json()).resolves.toEqual({ error: NO_LOCAL_ROOT_MESSAGE })
+    await expect(response.json()).resolves.toEqual({ error: NO_LOCAL_ROOT_MESSAGE, code: 'root' })
     expect(spawnMock).not.toHaveBeenCalled()
   })
 
@@ -1201,6 +1201,127 @@ describe('change list route', () => {
     expect(((await (await served).json()) as { version?: number }).version).toBe(1)
     // The row update could not touch the archive tree: the scan is not repeated.
     expect(archiveAccess()).toHaveLength(scans)
+  })
+
+  it('drops retained totals and refreshes the archive preview after a forced Changes refresh', async () => {
+    const cwd = workspace(true)
+    writeChange(cwd, 'add-auth', { proposal: '# Why\n\nOld active.\n' })
+    writeChange(cwd, '2026-10-01-old', { proposal: '# Why\n\nOld archived.\n' }, true)
+    const harness = routeHarness(new Map([['s1', cwd]]))
+
+    // Warm active membership, both totals, archive cards and the specs inventory.
+    const warmActive = spawnQueue()
+    const active = harness.request(CHANGES_ROUTE, '?session=s1&active=1')
+    expect(warmActive).toHaveLength(1)
+    complete(
+      warmActive[0] as FakeChild,
+      0,
+      listOutput(cwd, [
+        { name: 'add-auth', completedTasks: 1, totalTasks: 2, status: 'in-progress' },
+      ]),
+    )
+    expect(((await (await active).json()) as { version: number }).version).toBe(0)
+
+    const warmTotals = spawnQueue()
+    const totals = harness.request(CHANGES_ROUTE, '?session=s1&totals=1')
+    expect(warmTotals).toHaveLength(2)
+    complete(
+      warmTotals[0] as FakeChild,
+      0,
+      listOutput(cwd, [
+        { name: 'add-auth', completedTasks: 1, totalTasks: 2, status: 'in-progress' },
+        {
+          name: '2026-10-01-old',
+          completedTasks: 1,
+          totalTasks: 1,
+          status: 'complete',
+          archived: true,
+        },
+      ]),
+    )
+    complete(
+      warmTotals[1] as FakeChild,
+      0,
+      specsOutput(cwd, [{ id: 'alpha', requirementCount: 1 }]),
+    )
+    expect(((await (await totals).json()) as { counts: unknown }).counts).toEqual({
+      active: 1,
+      archived: 1,
+      capabilities: 1,
+    })
+    const warmArchive = await harness.request(CHANGES_ROUTE, '?session=s1&archive=1')
+    expect(((await warmArchive.json()) as { version: number }).version).toBe(0)
+
+    // The active change is archived externally: only the filesystem and CLI know.
+    rmSync(join(cwd, 'openspec', 'changes', 'add-auth'), { recursive: true, force: true })
+    writeChange(cwd, '2026-12-14-add-auth', { proposal: '# Why\n\nNewly archived.\n' }, true)
+    const archivedRows = listOutput(cwd, [
+      {
+        name: '2026-10-01-old',
+        completedTasks: 1,
+        totalTasks: 1,
+        status: 'complete',
+        archived: true,
+      },
+      {
+        name: '2026-12-14-add-auth',
+        completedTasks: 2,
+        totalTasks: 2,
+        status: 'complete',
+        archived: true,
+      },
+    ])
+
+    // A forced no-version Refresh advances the version and reports unknown totals,
+    // never the retained pre-refresh rows or capabilities as confirmed.
+    const forced = spawnQueue()
+    const activeRefresh = harness.request(CHANGES_ROUTE, '?session=s1&active=1&fresh=1')
+    expect(forced).toHaveLength(1)
+    complete(forced[0] as FakeChild, 0, listOutput(cwd, []))
+    const refreshBody = (await (await activeRefresh).json()) as {
+      changes: unknown[]
+      counts: unknown
+      pending: string[]
+      version: number
+    }
+    expect(refreshBody.version).toBe(1)
+    expect(refreshBody.changes).toEqual([])
+    expect(refreshBody.pending).toEqual(['archive', 'specs'])
+    expect(refreshBody.counts).toEqual({ active: 0, archived: 0, capabilities: 0 })
+
+    // The empty preview re-runs list --all at the new version and reads its cards.
+    const previewRead = spawnQueue()
+    const preview = harness.request(CHANGES_ROUTE, '?session=s1&preview=1')
+    expect(previewRead).toHaveLength(1)
+    complete(previewRead[0] as FakeChild, 0, archivedRows)
+    const previewBody = (await (await preview).json()) as {
+      archived: Array<{ name: string; summary: string }>
+      counts: { archived: number; capabilities?: number }
+      version: number
+    }
+    expect(previewBody.version).toBe(1)
+    expect(previewBody.archived.map((row) => row.name)).toEqual([
+      '2026-12-14-add-auth',
+      '2026-10-01-old',
+    ])
+    expect(previewBody.counts.archived).toBe(2)
+    expect(previewBody.counts.capabilities).toBeUndefined()
+
+    // Totals now confirm the new inventory instead of reusing version 0.
+    const totalsRead = spawnQueue()
+    const refreshedTotals = harness.request(CHANGES_ROUTE, '?session=s1&totals=1')
+    expect(totalsRead).toHaveLength(1)
+    complete(
+      totalsRead[0] as FakeChild,
+      0,
+      specsOutput(cwd, [{ id: 'alpha', requirementCount: 1 }]),
+    )
+    const totalsBody = (await (await refreshedTotals).json()) as {
+      counts: unknown
+      version: number
+    }
+    expect(totalsBody.version).toBe(1)
+    expect(totalsBody.counts).toEqual({ active: 0, archived: 2, capabilities: 1 })
   })
 
   it('loads the missing totals after paint without enriching the archive', async () => {
@@ -1479,7 +1600,7 @@ describe('change list route', () => {
       new Request(`http://localhost${CHANGES_ROUTE}?session=s1&active=1`, { method: 'GET' }),
     )
     expect(noRoot.status).toBe(500)
-    await expect(noRoot.json()).resolves.toEqual({ error: NO_LOCAL_ROOT_MESSAGE })
+    await expect(noRoot.json()).resolves.toEqual({ error: NO_LOCAL_ROOT_MESSAGE, code: 'root' })
     expect(spawnMock).toHaveBeenCalledTimes(1)
   })
 

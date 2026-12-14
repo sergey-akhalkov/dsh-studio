@@ -335,6 +335,14 @@ export interface ChangeExtraResponse {
   readonly version?: number
 }
 
+/** The Active CLI progress of one change, confirmed after its text paints. */
+export interface ChangeCliProgress {
+  readonly status: string
+  readonly completedTasks: number
+  readonly totalTasks: number
+  readonly phase?: Phase
+}
+
 /**
  * One named change part and the binding its own response confirmed. A part
  * read for another workspace or an older version never merges into the header.
@@ -568,13 +576,20 @@ export function capabilitySpecPath(id: string): string {
   return `openspec/specs/${id}/spec.md`
 }
 
-/** Every file a change view observes: its artifacts plus each loaded delta. */
-export function changeWatchPaths(name: string, capabilities: readonly string[]): string[] {
+/** Every file a change view observes: its artifacts, loaded deltas and task files. */
+export function changeWatchPaths(
+  name: string,
+  capabilities: readonly string[],
+  taskPaths: readonly string[] = [],
+): string[] {
   return [
-    changeArtifactPath(name, 'proposal'),
-    changeArtifactPath(name, 'design'),
-    changeArtifactPath(name, 'tasks'),
-    ...capabilities.map((capability) => deltaSpecPath(name, capability)),
+    ...new Set([
+      changeArtifactPath(name, 'proposal'),
+      changeArtifactPath(name, 'design'),
+      changeArtifactPath(name, 'tasks'),
+      ...capabilities.map((capability) => deltaSpecPath(name, capability)),
+      ...taskPaths,
+    ]),
   ]
 }
 
@@ -1161,10 +1176,11 @@ export function hasArtifact(change: ChangeDetail, kind: ArtifactKind): boolean {
       change.artifacts.tasks !== null ||
       (change.taskFiles?.length ?? 0) > 0 ||
       (change.taskFilePaths?.length ?? 0) > 0 ||
+      change.presence?.tasks === true ||
       (change.archived !== true && change.totalTasks > 0)
     )
   }
-  return change.artifacts[kind] !== null
+  return change.artifacts[kind] !== null || change.presence?.[kind] === true
 }
 
 /** Distinct capabilities a delta list touches, in order. */
@@ -1667,6 +1683,7 @@ export interface ChangeParts {
   readonly deltas?: readonly Delta[]
   readonly taskFiles?: readonly TaskFile[]
   readonly commit?: CommitFact | null
+  readonly progress?: ChangeCliProgress
   /** The Host-issued workspace identity these parts were read for. */
   readonly workspace?: string
   /** The workspace data version these parts describe. */
@@ -1679,6 +1696,7 @@ function partSettled(part: string, parts: ChangeParts): boolean {
   if (part === 'deltas') return parts.deltas !== undefined || parts.bodies?.deltas !== undefined
   if (part === 'tasks') return parts.taskFiles !== undefined
   if (part === 'commit') return parts.commit !== undefined
+  if (part === 'progress') return parts.progress !== undefined
   return false
 }
 
@@ -1702,7 +1720,8 @@ export function mergeChangeParts(detail: ChangeDetail, parts: ChangeParts): Chan
     parts.bodies === undefined &&
     parts.deltas === undefined &&
     parts.taskFiles === undefined &&
-    parts.commit === undefined
+    parts.commit === undefined &&
+    parts.progress === undefined
   ) {
     return detail
   }
@@ -1738,6 +1757,14 @@ export function mergeChangeParts(detail: ChangeDetail, parts: ChangeParts): Chan
     ...(parts.deltas === undefined ? {} : { deltas: parts.deltas }),
     ...(taskFiles === undefined ? {} : { taskFiles }),
     ...(parts.commit === undefined ? {} : { commit: parts.commit }),
+    ...(parts.progress === undefined
+      ? {}
+      : {
+          status: parts.progress.status,
+          completedTasks: parts.progress.completedTasks,
+          totalTasks: parts.progress.totalTasks,
+          ...(parts.progress.phase === undefined ? {} : { phase: parts.progress.phase }),
+        }),
     // A schema-defined task path may carry the newest time the header had not seen.
     modified: newestOf([detail.modified, ...(taskFiles ?? []).map((file) => file.modified)]),
     pending: (detail.pending ?? []).filter((part) => !partSettled(part, parts)),
@@ -1794,6 +1821,13 @@ export type BindingNotice =
       readonly workspace?: string
       readonly version?: number
     }
+  /** One active row's progress was confirmed by another view of this workspace. */
+  | {
+      readonly kind: 'row'
+      readonly sessionId: string
+      readonly workspace?: string
+      readonly name: string
+    }
 
 const bindingListeners = new Set<(notice: BindingNotice) => void>()
 
@@ -1809,6 +1843,20 @@ export function onBindingNotice(listener: (notice: BindingNotice) => void): () =
 
 function notifyBinding(notice: BindingNotice): void {
   for (const listener of [...bindingListeners]) listener(notice)
+}
+
+/** Ask mounted list views of one workspace to refresh one affected active row. */
+export function notifyRowChanged(
+  sessionId: string,
+  workspace: string | undefined,
+  name: string,
+): void {
+  notifyBinding({
+    kind: 'row',
+    sessionId,
+    ...(workspace === undefined ? {} : { workspace }),
+    name,
+  })
 }
 
 /**
@@ -1889,6 +1937,19 @@ export function rememberObservedVersion(
   return remembered === version ? 'continued' : 'changed'
 }
 
+/** Forget one observed resource version when its observation is lost. */
+export function forgetObservedVersion(address: string): void {
+  observedVersions.delete(address)
+}
+
+/**
+ * Whether every watched address currently has a live remembered version, so
+ * a visible return needs no source recheck.
+ */
+export function observationContinuous(addresses: readonly string[]): boolean {
+  return addresses.length > 0 && addresses.every((address) => observedVersions.has(address))
+}
+
 /** One page-memory key: workspace, view, item and family. */
 function readKey(workspace: string, view: ReadView, item: string, archived: boolean): string {
   return `${workspace}\u0000${view}\u0000${item}\u0000${archived ? 'archived' : 'active'}`
@@ -1958,11 +2019,38 @@ export function clearReads(): void {
  * `'verify'` forces the source even when the displayed version is stale, so a
  * user Retry never joins a snapshot from before the cause was fixed.
  */
-export type ReadFreshness = boolean | 'verify'
+export type ReadFreshness = boolean | 'verify' | ObservedFreshness
+
+/** One observation-token freshness: the sorted live file versions of a save batch. */
+export interface ObservedFreshness {
+  readonly observe: string
+}
+
+/**
+ * Build one observation token from the live file versions that triggered a
+ * view's batch. Paths are workspace-relative so two sessions observing one
+ * save produce the same token.
+ */
+export function observationFreshness(
+  entries: readonly (readonly [string, string | undefined])[],
+): ReadFreshness {
+  if (entries.length === 0) return true
+  const parts = entries
+    .map(([address, version]) => {
+      const match = /^dsh-resource:\/\/file\/session\/[^/]+\/(.*)$/u.exec(address)
+      return `${match?.[1] ?? address}@${version ?? 'absent'}`
+    })
+    .sort()
+  return { observe: parts.join('\n') }
+}
 
 /** The query fragment a read sends so the Host can reconcile or verify. */
 function freshness(sessionId: string, fresh: ReadFreshness): string {
   if (fresh === false) return ''
+  if (typeof fresh === 'object') {
+    const version = versionOf(sessionId)
+    return `&fresh=1${version === undefined ? '' : `&version=${String(version)}`}&observe=${encodeURIComponent(fresh.observe)}`
+  }
   // A forced check carries no remembered version: sending an older one would
   // let the Host join a post-write read instead of checking the source.
   if (fresh === 'verify') return '&fresh=1'
@@ -1973,6 +2061,11 @@ function freshness(sessionId: string, fresh: ReadFreshness): string {
 /** The Host's 400 cause that means the session itself is gone, not a bad item. */
 function isSessionLoss(message: string, body: Record<string, unknown> | undefined): boolean {
   return body?.code === 'session' || /not live in this host|A session id is required/u.test(message)
+}
+
+/** The Host's refusal for a workspace that lost its local OpenSpec root. */
+function isRootLoss(message: string, body: Record<string, unknown> | undefined): boolean {
+  return body?.code === 'root' || /No workspace-local OpenSpec root was found/u.test(message)
 }
 
 /** The Host no longer knows this session: advance the binding and clear every view. */
@@ -2067,6 +2160,13 @@ async function request<T>(
     const message =
       typeof body?.error === 'string' ? body.error : `${failure} (${String(response.status)}).`
     if (response.status === 400 && isSessionLoss(message, body)) {
+      if (bindingGeneration(sessionId) !== generation) throw new StaleBindingError(message)
+      loseBinding(sessionId, message)
+      throw new SessionLostError(message)
+    }
+    if (isRootLoss(message, body)) {
+      // A late root refusal belongs to a connection the panel already left.
+      if (bindingGeneration(sessionId) !== generation) throw new StaleBindingError(message)
       loseBinding(sessionId, message)
       throw new SessionLostError(message)
     }
@@ -2293,7 +2393,7 @@ function changePartPath(
   sessionId: string,
   name: string,
   archived: boolean,
-  part: 'bodies' | 'deltas' | 'tasks' | 'commit',
+  part: 'bodies' | 'deltas' | 'tasks' | 'commit' | 'progress',
 ): string {
   return `${CHANGE_PATH}?session=${encodeURIComponent(sessionId)}&name=${encodeURIComponent(name)}${
     archived ? '&archived=1' : ''
@@ -2408,6 +2508,45 @@ export async function requestChangeCommit(
       const version = integer(body.version)
       return {
         value: commit,
+        ...(workspace === undefined ? {} : { workspace }),
+        ...(version === undefined ? {} : { version }),
+      }
+    },
+    false,
+  )
+}
+
+/** Read one change's Active CLI progress after its known text has painted. */
+export async function requestChangeProgress(
+  sessionId: string,
+  name: string,
+  archived = false,
+): Promise<PartRead<ChangeCliProgress>> {
+  return request(
+    sessionId,
+    'change',
+    name,
+    archived,
+    changePartPath(sessionId, name, archived, 'progress'),
+    'The OpenSpec change progress request failed',
+    'The OpenSpec change progress response was not understood.',
+    (body) => {
+      if (!isRecord(body.progress)) return undefined
+      const progress = body.progress
+      if (typeof progress.status !== 'string') return undefined
+      const completedTasks = integer(progress.completedTasks)
+      const totalTasks = integer(progress.totalTasks)
+      if (completedTasks === undefined || totalTasks === undefined) return undefined
+      const phase = decodePhase(progress.phase)
+      const workspace = typeof body.workspace === 'string' ? body.workspace : undefined
+      const version = integer(body.version)
+      return {
+        value: {
+          status: progress.status,
+          completedTasks,
+          totalTasks,
+          ...(phase === undefined ? {} : { phase }),
+        },
         ...(workspace === undefined ? {} : { workspace }),
         ...(version === undefined ? {} : { version }),
       }
@@ -2602,6 +2741,7 @@ export async function requestArchive(
   name: string,
   workspace?: string,
 ): Promise<{ readonly name?: string; readonly version?: number }> {
+  const generation = bindingGeneration(sessionId)
   const response = await fetch(ARCHIVE_PATH, {
     method: 'POST',
     headers: { accept: 'application/json', 'content-type': 'application/json' },
@@ -2619,12 +2759,14 @@ export async function requestArchive(
       record !== undefined && typeof record.error === 'string' ? record.error : undefined
     const message = error ?? `The OpenSpec archive request failed (${String(response.status)}).`
     if (response.status === 400 && isSessionLoss(message, record)) {
+      if (bindingGeneration(sessionId) !== generation) throw new StaleBindingError(message)
       loseBinding(sessionId, message)
       throw new SessionLostError(message)
     }
     if (record?.code === 'workspace') {
       // The card belongs to a root the session already left: this page painted
       // a stale binding, and every view of it must clear before the next read.
+      if (bindingGeneration(sessionId) !== generation) throw new StaleBindingError(message)
       rebindSession(sessionId)
       throw new StaleBindingError(message)
     }

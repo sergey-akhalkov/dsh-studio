@@ -25,11 +25,14 @@ import {
   readWorkspaceChangeHeader,
   readWorkspaceChangeTasks,
   UnreportedItemError,
+  unreportedArchivedChangeMessage,
+  unreportedChangeMessage,
 } from './change-detail.js'
 import {
   type ArchiveProducer,
   archiveWorkspaceChange,
   type CapabilitySummary,
+  changePhase,
   enrichActiveChanges,
   enrichArchivedChanges,
   listWorkspaceCapabilities,
@@ -308,7 +311,7 @@ function isChangeArtifact(value: string): value is ChangeArtifactKind {
 }
 
 /** The named reads a change detail can perform after its first paint. */
-const CHANGE_PARTS = ['bodies', 'deltas', 'tasks', 'commit'] as const
+const CHANGE_PARTS = ['bodies', 'deltas', 'tasks', 'commit', 'progress'] as const
 
 /** Most successful CLI overview fallbacks one host context retains. */
 const OVERVIEW_RETAIN_MAX = 64
@@ -522,7 +525,7 @@ function readWorkspaceOf(services: ChangeRouteServices, request: Request): Resol
   } catch {
     // The root is missing or unreadable; the shared stores must not answer.
   }
-  return { response: jsonResponse(500, { error: NO_LOCAL_ROOT_MESSAGE }) }
+  return { response: jsonResponse(500, { error: NO_LOCAL_ROOT_MESSAGE, code: 'root' }) }
 }
 
 /** The current-version CLI membership rows of one workspace, shared by list and detail. */
@@ -599,9 +602,21 @@ function routeRead<T>(
   const params = new URL(request.url).searchParams
   const fresh = params.get('fresh') === '1'
   const observed = params.get('version')
+  const observe = params.get('observe')
+  if (fresh && observe !== null) {
+    if (reads.applyObservation(workspace, observe)) {
+      // A newly observed save advances the version even while an earlier read
+      // is still running, so that obsolete completion cannot publish.
+      reads.invalidate(workspace, keep)
+      return reads.read(workspace, name, () => run(true), { fresh: true })
+    }
+    // Another session's notification of the same save joins the current
+    // post-write read instead of advancing the version a second time.
+    return reads.read(workspace, name, () => run(false), { fresh: false })
+  }
   const current = reads.versionOf(workspace)
   const reconcile = fresh && (observed === null || observed === String(current))
-  if (reconcile && observed !== null) reads.invalidate(workspace, keep)
+  if (reconcile) reads.invalidate(workspace, keep)
   return reads.read(workspace, name, () => run(reconcile), { fresh: reconcile })
 }
 
@@ -870,6 +885,35 @@ function registerRoutes(ctx: Context): void {
         if (artifact === 'invalid') {
           return jsonResponse(400, { error: 'The requested artifact is not a known kind.' })
         }
+        // A previously confirmed membership may authorize files of a known name
+        // while a fresh progress read is still running; a new name never is.
+        const confirmedRows = (): WorkspaceChangeRows | undefined => {
+          if (archived) {
+            const rows = reads.lastConfirmed<WorkspaceChangeRows>(workspace, 'rows')
+            return rows === undefined ? undefined : { changes: [], archived: [...rows.archived] }
+          }
+          const active =
+            reads.lastConfirmed<readonly WorkspaceChangeRow[]>(workspace, 'activeRows') ??
+            reads.lastConfirmed<WorkspaceChangeRows>(workspace, 'rows')?.changes
+          return active === undefined ? undefined : { changes: [...active], archived: [] }
+        }
+        const rowsFor = async (
+          fresh: boolean,
+          allowKnown: boolean,
+        ): Promise<{ readonly value: WorkspaceChangeRows; readonly known: boolean }> => {
+          if (allowKnown) {
+            const known = confirmedRows()
+            const family =
+              known === undefined ? undefined : archived ? known.archived : known.changes
+            if (known !== undefined && family?.some((row) => row.name === name) === true) {
+              return { value: known, known: true }
+            }
+          }
+          const membership = archived
+            ? await workspaceMembership(reads, workspace, fresh)
+            : await workspaceActiveMembership(reads, workspace, fresh)
+          return { value: membership.value, known: false }
+        }
         try {
           if (params.get('fast') === '1') {
             const result = await routeRead(
@@ -878,22 +922,26 @@ function registerRoutes(ctx: Context): void {
               request,
               `change-header:${family}:${name}:${requestedArtifact ?? 'legacy'}`,
               async (fresh) => {
-                const rows = archived
-                  ? await workspaceMembership(reads, workspace, fresh)
-                  : await workspaceActiveMembership(reads, workspace, fresh)
+                // Only a forced source refresh may reuse the last confirmed
+                // membership for known text; a plain join still waits for the
+                // family membership read so a removed name is refused.
+                const membership = await rowsFor(fresh, fresh)
+                const rows = membership.value
+                const progressPending = membership.known
+                const pending =
+                  requestedArtifact === null
+                    ? archived
+                      ? ['tasks', 'commit']
+                      : ['deltas', 'tasks', 'commit']
+                    : ['bodies', 'deltas', 'tasks', 'commit']
                 return {
                   change: await readWorkspaceChangeHeader(workspace, name, archived, {
-                    rows: rows.value,
+                    rows,
                     ...(requestedArtifact === null ? {} : { artifact: artifact ?? 'auto' }),
                   }),
                   // An artifact request marks a Host that reads parts on demand:
                   // the rest are deferred and advertised by name.
-                  pending:
-                    requestedArtifact === null
-                      ? archived
-                        ? ['tasks', 'commit']
-                        : ['deltas', 'tasks', 'commit']
-                      : ['bodies', 'deltas', 'tasks', 'commit'],
+                  pending: progressPending ? [...pending, 'progress'] : pending,
                   ...(requestedArtifact === null ? {} : { parts: true }),
                 }
               },
@@ -936,9 +984,29 @@ function registerRoutes(ctx: Context): void {
               request,
               `change-${part}:${family}:${name}`,
               async (fresh) => {
-                const rows = archived
-                  ? await workspaceMembership(reads, workspace, fresh)
-                  : await workspaceActiveMembership(reads, workspace, fresh)
+                if (part === 'progress') {
+                  const rows = archived
+                    ? await workspaceMembership(reads, workspace, fresh)
+                    : await workspaceActiveMembership(reads, workspace, fresh)
+                  const familyRows = archived ? rows.value.archived : rows.value.changes
+                  const row = familyRows.find((entry) => entry.name === name)
+                  if (row === undefined) {
+                    throw new UnreportedItemError(
+                      archived
+                        ? unreportedArchivedChangeMessage(name)
+                        : unreportedChangeMessage(name),
+                    )
+                  }
+                  return {
+                    progress: {
+                      status: row.status,
+                      completedTasks: row.completedTasks,
+                      totalTasks: row.totalTasks,
+                      phase: changePhase({ ...row, archived }),
+                    },
+                  }
+                }
+                const rows = await rowsFor(fresh, true)
                 const options = { rows: rows.value }
                 switch (part) {
                   case 'bodies':

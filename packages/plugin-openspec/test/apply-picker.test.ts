@@ -238,6 +238,26 @@ describe('openspec apply picker', () => {
     expect(url).not.toContain('version=')
   })
 
+  it('excludes a completed change from the picker’s fresh reply after an older remembered version', async () => {
+    const fetchMock = vi.fn(async (url: string) =>
+      String(url).includes('fresh=1')
+        ? changesResponse([
+            { name: 'done-change', completedTasks: 2, totalTasks: 2, status: 'complete' },
+            { name: 'still-open', completedTasks: 1, totalTasks: 3, status: 'in-progress' },
+          ])
+        : changesResponse([
+            { name: 'done-change', completedTasks: 1, totalTasks: 2, status: 'in-progress' },
+          ]),
+    )
+    vi.stubGlobal('fetch', fetchMock)
+    await requestChangeList('s1')
+    const rows = await contribution().ui.options({ sessionId: 's1' })
+    expect(rows).toEqual([{ id: 'still-open', label: 'still-open', detail: '1/3' }])
+    const url = String(fetchMock.mock.calls.at(-1)?.[0])
+    expect(url).toContain('fresh=1')
+    expect(url).not.toContain('version=')
+  })
+
   it('ignores the additive archived list and counts in the extended response', async () => {
     vi.stubGlobal(
       'fetch',
