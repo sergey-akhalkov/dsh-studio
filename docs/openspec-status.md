@@ -1604,6 +1604,29 @@ sections 1-2), `perf-s1` and `perf-s2` (`add-performance-tuning-automation` sect
 upstream replacement review tasks). Merge order follows the overlap warning rather than the alphabet:
 `pub-fix` before `daily`, `latency` before `rcbm`, `perf-s1` before `perf-s2`.
 
+That fan-out landed thirteen lanes in one night. The issue publisher's public-text filter now refuses
+Unicode absolute paths and quoted or structured session payloads, its marker, label, foreign-comment,
+intent and cap defects are fixed, and issue 58 is closed. The implementation job binds every authority
+decision to live evidence: `select` no longer switches the owner's checkout HEAD, `dispatch` needs a
+live confirmed claim, `status` reads the assigned worktree, publication needs a current `PASS` for
+every checked task, the archive commit goes through preparation and a current integration `PASS`,
+`unarchive` compares the change and pull request, and release classification reads the fetched tree;
+issue 59 is closed. The retro publisher keeps saved positions across a transient read error, resumes
+a pending window's saved plan, and reconciles that plan with a re-collection instead of discarding it;
+issue 60 is closed. On top of that, section 1 of the review-latency change landed the phase contract
+and deterministic engine-owned completion, sections 1-2 of review-before-merge landed readiness and
+merge authorization, sections 1-2 of the performance change landed the evidence source and the
+ranking, the dependency change landed its Host tool and the upstream replacement gate, and the daily
+release change landed its window, notes and prepared tree.
+
+The night also settled a diagnosis. Section 2 closed all six of its findings and then returned four
+more P0, one of them a secret-leak boundary now filed as issue 61; section 5 returned three new P0
+after two fix rounds, and section 8 returned five after seven invariants were fixed. Publication and
+review state is reconstructed by inference from the shape of the data instead of being written as
+events, so each fix closes one path and opens its neighbour. The next attempt should replace that
+inference with an append-only journal and bind obligations to the run identity rather than add a
+sixth patch round. The evidence and the open list are in issue 55's last comment.
+
 In the release-hold window that followed, three changes moved without touching the published version:
 `add-dependency-update-automation` section 1 landed as `ccd14cb67` with a `checkInventory` export,
 five tests and a green typecheck; `ship-review-dispatch-guidance` reached 10 of 12 after the strict
