@@ -1,11 +1,15 @@
 # Acceptance evidence — Lane C code and runtime
 
 This record covers issue #54 P1 items 1–8, spec-review gaps S1–S5, the supported-Host
-observation probe (3.1), and Windows measurements for 2.8/3.6. The `docs/plugins.md`
-updates (1.5, 2.8, 3.6), generated/shipped output and full integration gate (3.7)
-belong to the separate docs/generated/tail lanes. Runtime probe and measurements ran
-on 2026-12-14 in an isolated throwaway `DSH_HOME` and fixture workspace under the
-worktree's gitignored `.tmp`; no live or Desktop profile was read or modified.
+observation probe (3.1), Windows measurements for 2.8/3.6, and the OpenSpec panel
+documentation in `docs/plugins.md` for shared membership/session-local actions (1.5),
+partial totals/detail loading/cross-session paint/recovery (2.8 documentation), and
+verified directory coverage/fallback with save-to-progress timing (3.6). Task 2.8
+remains open because cold open p95 misses its 3.5 s target; generated/shipped output
+and the full integration gate (3.7) belong to the tail lane. Runtime probe and
+measurements ran on 2026-12-14 in an isolated throwaway `DSH_HOME` and fixture
+workspace under the worktree's gitignored `.tmp`; no live or Desktop profile was read
+or modified.
 
 ## Narrow checks (green)
 
@@ -197,10 +201,11 @@ Raw samples (ms, in run order):
 Result: warm second-session open, save-to-visible text and task-save-to-CLI-counts
 meet their targets. Cold open **misses** its ≤3.5 s p95 target at 3,934.7 ms
 (nearest-rank n=30; median 2,245.9 ms; only 2 of 30 samples exceed 3.5 s). This needs
-an owner-accepted documented exception or a scope/optimization change; it is not
-ticked silently. 2.8 and 3.6 are not ticked here; the docs updates and full
-integration gate remain with the tail lane. No measurement was taken against the
-live/Desktop profile or the dev host.
+an owner-accepted documented exception or a scope/optimization change; 2.8 is not
+ticked silently. Tasks 1.5 and 3.6 are ticked with their docs and passing evidence;
+2.8's description/profiling and 3.6 timing are recorded in `docs/plugins.md`; the
+full integration gate (3.7) remains with the tail lane. No measurement was taken
+against the live/Desktop profile or the dev host.
 
 ### Cold-open profiling (2026-12-14)
 
@@ -228,4 +233,4 @@ slice and cannot reliably remove the multi-second CLI tail while preserving the
 required one `list --json` read before paint and empty cold snapshots. Options are
 a clean quiet-machine re-measurement of the same fixed harness, an owner-accepted
 exception for the documented cold p95, or an explicit scope change (prewarm/cache
-or non-CLI membership); 2.8 and 3.6 remain open.
+or non-CLI membership); 2.8 remains open.
