@@ -828,6 +828,100 @@ export function checkpointCall(
           ? (current as { goalId: string; objectiveDigest: string; materialCounter: number })
           : undefined
       const checkpoint = `checkpoint-${turn}-${callId}`
+      const identityOf = (value: string): string =>
+        createHash('sha256').update(value).digest('hex').slice(0, 32)
+      const isRecordValue = (value: unknown): value is Record<string, unknown> =>
+        typeof value === 'object' && value !== null
+      const answerDigestOf = (
+        answers: readonly { id: string; selected?: readonly string[]; custom?: string }[],
+      ): string =>
+        createHash('sha256')
+          .update(
+            JSON.stringify(
+              [...answers]
+                .map((answer) => ({
+                  id: answer.id,
+                  selected: [...(answer.selected ?? [])],
+                  custom: answer.custom ?? '',
+                }))
+                .sort((left, right) => left.id.localeCompare(right.id)),
+            ),
+          )
+          .digest('hex')
+          .slice(0, 32)
+      const observedFor = (
+        askCallId: string,
+      ): { readonly seq: number; readonly digest: string } | undefined => {
+        const events = harness.session.snapshotEvents() as unknown as Array<{
+          type?: string
+          seq?: number
+          data?: Record<string, unknown>
+        }>
+        const parseAnswers = (value: unknown): readonly Record<string, unknown>[] | undefined => {
+          if (typeof value !== 'object' || value === null) return undefined
+          const answers = (value as { answers?: unknown }).answers
+          return Array.isArray(answers) ? answers.filter((item) => isRecordValue(item)) : undefined
+        }
+        let found: { readonly seq: number; readonly digest: string } | undefined
+        for (const [index, event] of events.entries()) {
+          const seq = typeof event.seq === 'number' ? event.seq : index
+          if (event.type === 'tool/result') {
+            const message = event.data?.message as Record<string, unknown> | undefined
+            if (String(message?.toolCallId) !== askCallId || message?.isError === true) continue
+            const content = Array.isArray(message?.content) ? message.content : []
+            const text = content
+              .filter(
+                (block): block is { readonly text: string } =>
+                  isRecordValue(block) && typeof block.text === 'string',
+              )
+              .map((block) => block.text)
+              .join('')
+            try {
+              const answers = parseAnswers(JSON.parse(text))
+              found =
+                answers === undefined
+                  ? undefined
+                  : { seq, digest: answerDigestOf(answers as never) }
+            } catch {
+              found = undefined
+            }
+            continue
+          }
+          if (event.type !== 'user/message') continue
+          const source = event.data?.source as Record<string, unknown> | undefined
+          if (source?.kind !== 'user-question-reply' || source.callId !== askCallId) continue
+          const content = Array.isArray(event.data?.content) ? event.data.content : []
+          const text = content
+            .filter(
+              (block): block is { readonly text: string } =>
+                isRecordValue(block) && typeof block.text === 'string',
+            )
+            .map((block) => block.text)
+            .join('')
+          try {
+            const answers = parseAnswers(JSON.parse(text))
+            if (answers !== undefined) {
+              found = { seq, digest: answerDigestOf(answers as never) }
+            }
+          } catch {
+            // A malformed reply records no answer.
+          }
+        }
+        return found
+      }
+      const decisionKeys = decisions.map((raw) => {
+        const decision = isRecordValue(raw) ? raw : {}
+        const id = typeof decision.id === 'string' ? decision.id : ''
+        const askCallId = typeof decision.askCallId === 'string' ? decision.askCallId : ''
+        const captured = decision.kind === 'answered' ? observedFor(askCallId) : undefined
+        return {
+          id: identityOf(id),
+          askCallId: identityOf(askCallId),
+          ...(captured === undefined
+            ? {}
+            : { answerSeq: captured.seq, answerDigest: captured.digest }),
+        }
+      })
       const digest = createHash('sha256')
         .update(
           JSON.stringify({
@@ -835,6 +929,7 @@ export function checkpointCall(
             revision: 1,
             decisions,
             ...(epoch === undefined ? {} : { epoch }),
+            decisionKeys,
           }),
         )
         .digest('hex')
@@ -849,6 +944,7 @@ export function checkpointCall(
         outcome: typeof args.outcome === 'string' ? args.outcome : 'continue',
         lanes: Array.isArray(args.lanes) ? args.lanes : [],
         decisions,
+        decisionKeys,
         ...(epoch === undefined ? {} : { epoch }),
       }
     } catch {

@@ -773,7 +773,9 @@ workspace, or `granted` for a reversible restore-after change to a user-owned re
 structured grant covers. The `granted` classification SHALL be confirmed by the host only against a
 `grants.json` entry whose `question` equals the dispatched `questions[0].question`, whose `option`
 equals the recommended label, and whose `resource` is a whole token in the question; `action` is a
-required description and SHALL NOT widen it. A prose grant is not evidence. A
+required description and SHALL NOT widen it. The match SHALL be unique, and when the entry sets
+`description` it SHALL equal the offered recommended option's description. A prose grant is not
+evidence. A
 user-performed physical action, an irreversible environment change, a product decision, a credential,
 and a publication are `user-only`. A denial SHALL name one concrete next action the agent can take
 now.
@@ -802,9 +804,15 @@ now.
 
 - **WHEN** the question declares a reversible restore-after fixture and a `grants.json` entry dated
   with a `question` and recommended `option` that both match it exactly and a `resource` that appears
-  as a whole token in the question
+  as a whole token in the question, with exactly one matching entry and no conflicting description
 - **THEN** the classification is `blocker` with `classification.kind: operational`, `resource: granted`,
   the declared default, and `reversible: true`
+
+#### Scenario: Duplicate or description-mismatched grant is not evidence
+
+- **WHEN** two `grants.json` entries match the same question, option, and description, or the entry's
+  description differs from the offered recommended option's description
+- **THEN** the host does not confirm a `granted` assumption and the pending withholding stays
 
 #### Scenario: Prose grant is not evidence
 
@@ -908,10 +916,15 @@ Before deciding continuation, the supervisor SHALL read the latest successful `w
 A fresh plan that declares `outcome: done` MUST stop and write a done withholding. A plan that names
 a `user_decision` bottleneck MUST stop when the decision is unresolved or pending; an `answered` or
 eligible `assumed` decision MUST continue only while it is current for the pending ask and no direct
-user message has revoked it. A current-format `assumed` decision additionally needs its readable,
-authentic question review; only a pre-v2 record's explicit legacy marker may keep a receipt-only
-fallback. The workflows close MUST apply the same per-decision check to every assumed decision in the
-saved checkpoint. Any direct user message after the assumption revokes it; there is no
+user message has revoked it. At close, every saved `assumed` decision MUST be re-checked live against
+the current switch, goal epoch, direct-message trust state, readable authentic question review, and
+current grant eligibility (one matching `grants.json` entry, with a bound option description equal
+when set); the digest saved at write time is not sufficient, and a withdrawn, changed, ambiguous, or
+unreadable basis refuses the close. A current-format `assumed` decision additionally needs its
+readable, authentic question review; only a pre-v2 record's explicit legacy marker may keep a
+receipt-only fallback, and that fallback never applies to an `answered` decision. The workflows close
+MUST apply the same per-decision live re-check to every assumed decision in the saved checkpoint. Any
+direct user message after the assumption revokes it; there is no
 status-query exception. A pending ask with no outcome MUST write a pending-decision withholding and
 start no round. A user-aborted goal round and a terminal end reason keep their own record. The phase
 MUST NOT change.
@@ -1002,6 +1015,13 @@ MUST NOT change.
 - **AND** only the explicitly supported pre-v2 (version 1) marker with a confirmed old-format result
   keeps the receipt-only fallback; an unknown version or an ambiguous record without that provenance
   needs verified review evidence or a new checkpoint
+
+#### Scenario: Withdrawn grant refuses the close
+
+- **WHEN** a saved checkpoint carries an `assumed` decision whose structured grant was withdrawn, its
+  option description changed, or its review became unreadable before the close
+- **THEN** the close refuses and requires an amended checkpoint with a fresh decision, even when the
+  record's write-time digest still matches
 
 #### Scenario: Resumable plan stops nothing
 
@@ -1617,7 +1637,11 @@ that exact reply in a later turn of the same epoch only when the host observed t
 turn it arrived, the answer is not already recorded, and the epoch is unchanged. A journal-only,
 restored, or model-supplied answer the host did not observe arrive SHALL be refused. The supervisor
 and the close gate SHALL read the authenticated decisions persisted by the successful checkpoint
-record, not only the call arguments.
+record, not only the call arguments. Coverage of an `answered` decision SHALL require the receipt's
+full ask-call and question identity key together with the observed `answerSeq` and `answerDigest`
+pair; a keyless, partial, or mismatched answered receipt gives no coverage and requires a fresh
+successful `work_checkpoint`. The pre-v2 keyless receipt path remains only for an explicitly marked
+`assumed` decision.
 
 #### Scenario: Model-supplied assumed needs host trust
 
@@ -1743,10 +1767,23 @@ record, not only the call arguments.
 - **WHEN** the rollback restore itself fails
 - **THEN** the predecessor stays in the rollback copy, the rejected plan is not treated as confirmed, and the next call recovers the predecessor before publishing; the close holds meanwhile
 
-#### Scenario: An answer during the publish cleanup fails the call
+#### Scenario: Recovery identifies a rejected publish by call id
 
-- **WHEN** the owner changes the answer while the successful publish is deleting its rollback copy
-- **THEN** the checkpoint fails with the retry remedy and the previous confirmed record is restored (or the rollback copy is kept)
+- **WHEN** a rollback copy's `rejectedCallId` matches the current record's call id and that record is not an authenticated successful result
+- **THEN** the call restores the saved predecessor bytes and confirmed journal before any hash check; an absent record also restores the predecessor
+- **AND** a readable record that matches neither a confirmed result, the saved predecessor bytes, nor `rejectedCallId` keeps both files and fails retryably
+
+#### Scenario: Only exact verified rollback bytes are trusted
+
+- **WHEN** the saved predecessor bytes do not match the rollback `recordDigest`
+- **THEN** the copy is unverified, the confirmed record is not overwritten, both files stay for inspection, and the call fails retryably
+- **AND** a current record that claims the saved predecessor's call id but differs from its bytes is restored from the exact saved bytes because the write-time digest does not cover the stored lanes
+
+#### Scenario: An answer change during deferred rollback cleanup keeps the confirmed result
+
+- **WHEN** a later call deletes the previous call's rollback copy during recovery and the owner changes the answer meanwhile
+- **THEN** the previous confirmed record and accepted-amendment journal stay valid, the new answer is not covered until a fresh successful `work_checkpoint`, and the later call does not overwrite the confirmed result
+- **AND** an answer change before the publishing call returns still fails that call and restores the predecessor (or removes the record when there was none)
 
 #### Scenario: A restored older journal copy cannot replay
 
@@ -1757,6 +1794,12 @@ record, not only the call arguments.
 
 - **WHEN** a checkpoint records an answered decision
 - **THEN** its digest-signed decision key carries the question identity and the observed answer sequence/digest, and historical coverage requires that exact pair
+
+#### Scenario: A keyless or partial answered receipt gives no coverage
+
+- **WHEN** an answered receipt lacks the full ask/question decision key or its observed `answerSeq`/`answerDigest` pair does not match the current observed answer
+- **THEN** the question stays uncovered and the close refuses until a fresh successful `work_checkpoint` records the answer with the complete pair
+- **AND** the pre-v2 legacy keyless path remains only for an explicitly marked `assumed` decision, never for `answered`
 
 #### Scenario: An answer after the call registration is not accepted
 
@@ -1829,9 +1872,10 @@ record, not only the call arguments.
 
 Before confirming a `resource: granted` assumption, the supervisor SHALL re-read
 `.dsh/goal-continuity/grants.json` and confirm the same dated entry still names the same `question`,
-recommended `option`, and `resource` token that the review matched. A grant withdrawn or changed
-during the timed wait keeps the withholding, even when the review digest still matches. Prose grants
-and verb lists SHALL NOT participate in the confirmation.
+recommended `option`, `resource` token, and bound `description` (when set) that the review matched,
+and remains the unique matching entry. A grant withdrawn or changed during the timed wait keeps the
+withholding, even when the review digest still matches. Prose grants and verb lists SHALL NOT
+participate in the confirmation.
 
 #### Scenario: Grant withdrawn during the wait
 
@@ -1849,6 +1893,12 @@ and verb lists SHALL NOT participate in the confirmation.
 - **WHEN** the same dated structured grant still matches the question, option, and resource token at
   confirmation time
 - **THEN** the assumption is confirmed
+
+#### Scenario: Grant description changed during the wait
+
+- **WHEN** the entry's bound option description no longer equals the offered option description at
+  confirmation time, or the entry is no longer the unique match
+- **THEN** no assumption is confirmed and the pending withholding stays
 
 ### Requirement: Assumption epoch binding
 
@@ -1919,10 +1969,17 @@ the close until an amended checkpoint.
 - **WHEN** the latest confirmed checkpoint declares `done`
 - **THEN** the close does not inherit the previous plan's `user_decision` dependency
 
-#### Scenario: Only selected questions are answered
+#### Scenario: Only selected or custom-text questions are answered
 
-- **WHEN** a reply carries an empty selection for a sibling
-- **THEN** that sibling is not counted as answered, and its hold stays until a confirmed answer
+- **WHEN** a reply carries an empty selection for a sibling and no non-whitespace custom text
+- **THEN** that sibling is skipped, is not counted as answered, the writer refuses an `answered` entry
+  for it, and its hold stays until a confirmed answer
+
+#### Scenario: Custom text without a selection is answered
+
+- **WHEN** a reply carries an empty selection and non-empty custom text for a question
+- **THEN** the question counts as answered and a confirmed `answered` decision with that custom
+  answer covers it at the close
 
 #### Scenario: A receipt of another answer gives no coverage
 
@@ -1991,7 +2048,8 @@ the close until an amended checkpoint.
 #### Scenario: Close revalidates every assumed decision
 
 - **WHEN** the saved checkpoint carries several assumed decisions and any one of their grants is
-  withdrawn or changed, even when the bottleneck names another one
+  withdrawn or changed, its description or epoch no longer matches, its trust or review is
+  unreadable, or a direct message revoked it, even when the bottleneck names another one
 - **THEN** the close refuses and requires an amended checkpoint with a fresh decision
 
 ### Requirement: Eligible goal adoption
@@ -2286,13 +2344,16 @@ When an outstanding human answer is provably revoked, superseded, or outside the
 The host SHALL authorize a `granted` assumption only from a dated
 `.dsh/goal-continuity/grants.json` entry whose `question` equals `questions[0].question`, whose
 `option` equals the recommended label, and whose `resource` is a whole token in the question, all
-normalized. `action` is a required description and SHALL NOT widen it. `AGENTS.md` prose SHALL NOT
-authorize it. A malformed entry SHALL be ignored; the host SHALL revalidate before confirming.
+normalized, and which is the unique matching entry; when the entry sets `description`, it SHALL equal
+the offered recommended option's description. `action` is a required description and SHALL NOT
+widen it. `AGENTS.md` prose SHALL NOT authorize it. A malformed entry SHALL be ignored; the host
+SHALL revalidate before confirming.
 
 #### Scenario: Exact recommended option is authorized
 
 - **WHEN** the entry's `question` equals the question subject, its `option` equals the recommended
-  option label, and its `resource` appears as a whole token in the question
+  option label, its `resource` appears as a whole token in the question, and it is the only matching
+  entry with any bound description equal to the option description
 - **THEN** the host confirms the `granted` assumption
 
 #### Scenario: Different question with the same label is rejected
@@ -2332,6 +2393,17 @@ authorize it. A malformed entry SHALL be ignored; the host SHALL revalidate befo
 
 - **WHEN** an entry lacks `date`, `resource`/`scope`, or `action`, or a value is not a string
 - **THEN** the entry authorizes nothing
+
+#### Scenario: Duplicate matching entries are ambiguous
+
+- **WHEN** two entries match the same question, option, resource token, and description
+- **THEN** the host does not confirm the `granted` assumption
+
+#### Scenario: Changed option description is rejected
+
+- **WHEN** the entry sets a `description` that differs from the offered recommended option's
+  description, or the option has no description to match
+- **THEN** the host does not confirm the `granted` assumption
 
 ### Requirement: Owner resume acknowledgment coverage
 

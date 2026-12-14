@@ -1196,7 +1196,7 @@ describe('review-round lifecycle regressions', () => {
     expect(workerText(harness)).toContain('Unassigned lane positions: 1')
   })
 
-  it('rejects a plan-shaped checkpoint tag for a plan lane', async () => {
+  it('accepts checkpoint-lane for a plan-bound lane with a live heading', async () => {
     const harness = await create({ availableTools: ['subagent'] })
     await writePlan(harness, 'demo', '# Tasks\n\n## 1. Engine (owns `src/**`)\n\n- [ ] 1.1 Work\n')
     harness.turnStart()
@@ -1208,7 +1208,27 @@ describe('review-round lifecycle regressions', () => {
     })
     remedy(harness)
     await harness.turnStopping()
-    expect(workerText(harness)).toContain('Unassigned lane positions: 1')
+    expect(harness.steers).toHaveLength(0)
+  })
+
+  it('invalidates a checkpoint-lane start after its heading is renamed', async () => {
+    const harness = await create({ availableTools: ['subagent'] })
+    const markdown = '# Tasks\n\n## 1. Engine (owns `src/**`)\n\n- [ ] 1.1 Work\n'
+    await writePlan(harness, 'demo', markdown)
+    harness.turnStart()
+    await harness.checkpoint(plan([lane('demo#1', 'lane-demo', ['src/**'])]))
+    const id = String((await harness.readRecord()).checkpoint)
+    await harness.workerStart('subagent', {
+      description: `checkpoint-lane: ${id}/demo#1. Take it.`,
+      cwd: '../wt-demo',
+    })
+    remedy(harness)
+    await harness.turnStopping()
+    expect(harness.steers).toHaveLength(0)
+    await writePlan(harness, 'demo', markdown.replace('1. Engine', '1. Runtime'))
+    await harness.turnStopping()
+    expect(harness.steers).toHaveLength(1)
+    expect(workerText(harness)).toContain('Unassigned')
   })
 
   it('releases a replaced worker root when that child exits', { timeout: 120_000 }, async () => {

@@ -137,6 +137,7 @@ afterEach(() => {
   io.restoreBusy = 0
   io.duringStagedCheckpoint = undefined
   io.duringFinalRename = undefined
+  io.duringCleanup = undefined
 })
 
 const COMPLETED = { kind: 'completed' }
@@ -1379,6 +1380,55 @@ describe('state-persistence invariants', () => {
     const retry = await harness.executeCheckpoint(planWith([bDecision]), { turn: 3 })
     expect(retry.text).toContain('decisions: 1')
     expect(status?.amendmentJournalStateFor?.(harness.agent)).toBe('ok')
+  })
+
+  it('keeps the confirmed record and journal when the answer changes during rollback cleanup', async () => {
+    const { harness, goal, callId } = await openAnswer()
+    turnStart(harness, 2)
+    goalMessage(harness, goal, 2)
+    const accepted = await harness.executeCheckpoint(planWith([decision(callId)]), { turn: 2 })
+    expect(accepted.text).toContain('decisions: 1')
+    const recordPath = recordPathFor(harness, 2)
+    const rollbackPath = `${recordPath}.rollback`
+    const confirmed = readFileSync(recordPath, 'utf8')
+    expect(existsSync(rollbackPath)).toBe(true)
+    // The next call's recovery deletes the prior rollback copy. The answer
+    // changes during that deferred cleanup, after the earlier call returned.
+    io.duringCleanup = () => {
+      lateAnswer(
+        harness,
+        callId,
+        JSON.stringify({ answers: [{ id: DECISION_ID, selected: ['Use the session context'] }] }),
+      )
+    }
+    await expect(
+      harness.executeCheckpoint(planWith([decision(callId)]), { turn: 2 }),
+    ).rejects.toThrow(/contradicts the actual answer|answered again|already recorded/u)
+    expect(existsSync(rollbackPath)).toBe(false)
+    // The earlier confirmed record and journal survive; the new answer is not
+    // covered until a fresh checkpoint records it.
+    expect(readFileSync(recordPath, 'utf8')).toBe(confirmed)
+    const status = harness.ctx.get('goalContinuityStatus') as
+      | {
+          amendmentJournalStateFor?: (agent: unknown) => unknown
+          amendmentCoversFor?: (agent: unknown, askCallId: unknown, questionId: unknown) => unknown
+        }
+      | undefined
+    expect(status?.amendmentJournalStateFor?.(harness.agent)).toBe('ok')
+    expect(status?.amendmentCoversFor?.(harness.agent, callId, DECISION_ID)).toBe(false)
+    const next = await harness.executeCheckpoint(
+      planWith([
+        {
+          id: DECISION_ID,
+          askCallId: callId,
+          kind: 'answered',
+          option: 'Use the session context',
+        },
+      ]),
+      { turn: 2 },
+    )
+    expect(next.text).toContain('decisions: 1')
+    expect(status?.amendmentCoversFor?.(harness.agent, callId, DECISION_ID)).toBe(true)
   })
 })
 

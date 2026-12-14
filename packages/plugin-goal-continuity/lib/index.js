@@ -2948,6 +2948,17 @@ function planHeadingFingerprint(change, heading) {
         .digest('hex')
         .slice(0, 16);
 }
+/** The lane identity carried unchanged from recording through start and close. */
+function laneIdentity(lane, workspace) {
+    const plan = PLAN_LANE_ID.exec(lane.id);
+    if (plan !== null) {
+        const change = plan[1] ?? '';
+        const heading = planHeadings(workspace, change)?.find((entry) => entry.n === Number(plan[2]));
+        if (heading !== undefined)
+            return planHeadingFingerprint(change, heading);
+    }
+    return laneFingerprint(lane);
+}
 /**
  * Resolve every plan-bound lane's mode from its heading: an omitted mode
  * inherits the heading's, and an explicit mismatch is refused at recording time.
@@ -3045,17 +3056,8 @@ function lanePlanIssues(lanes, workspace) {
 /** The lane assignments still live and matching the current plan. */
 function liveAssignments(assignments, lanes, workspace) {
     const current = new Map();
-    for (const lane of lanes) {
-        const plan = PLAN_LANE_ID.exec(lane.id);
-        if (plan === null) {
-            current.set(lane.id, laneFingerprint(lane));
-            continue;
-        }
-        const heading = planHeadings(workspace, plan[1] ?? '')?.find((entry) => entry.n === Number(plan[2]));
-        if (heading !== undefined) {
-            current.set(lane.id, planHeadingFingerprint(plan[1] ?? '', heading));
-        }
-    }
+    for (const lane of lanes)
+        current.set(lane.id, laneIdentity(lane, workspace));
     const live = [];
     for (const assignment of assignments.values()) {
         if (current.get(assignment.laneKey) !== assignment.fingerprint)
@@ -3085,13 +3087,7 @@ function missingWorkerLanes(lanes, workspace, assignments, leadRoot = workspace)
     for (const lane of runnable) {
         if (lane.owner === 'lead' || resourceSerial(lane, runnable))
             continue;
-        const plan = PLAN_LANE_ID.exec(lane.id);
-        let fingerprint = laneFingerprint(lane);
-        if (plan !== null) {
-            const heading = planHeadings(workspace, plan[1] ?? '')?.find((entry) => entry.n === Number(plan[2]));
-            if (heading !== undefined)
-                fingerprint = planHeadingFingerprint(plan[1] ?? '', heading);
-        }
+        const fingerprint = laneIdentity(lane, workspace);
         const assignment = live.find((entry) => entry.laneKey === lane.id && entry.fingerprint === fingerprint);
         let covered = assignment !== undefined;
         if (covered && assignment !== undefined && lane.mode === 'write') {
@@ -3306,10 +3302,31 @@ function authenticateCheckpointRecord(agent, record, callId, turn) {
  * while no goal exists (the pre-goal adoption turn). A historical coverage read
  * keeps the turn-only rule: the answer was amended in its own turn.
  */
-function receiptDecisionsFor(receipt, epoch, turn, requireAnswerEpoch = false) {
+function receiptDecisionsFor(receipt, epoch, turn, requireAnswerEpoch = false, agent) {
     if (receipt === undefined)
         return [];
-    return receipt.decisions.filter((decision) => receiptDecisionFresh(decision.kind, receipt, epoch, turn, requireAnswerEpoch));
+    return receipt.decisions.filter((decision, index) => receiptDecisionProvable(receipt, index, agent) &&
+        receiptDecisionFresh(decision.kind, receipt, epoch, turn, requireAnswerEpoch));
+}
+/**
+ * Whether one receipt decision carries the proof its kind requires. An answered
+ * decision needs the full observed answer pair; only the explicitly supported
+ * legacy assumed decision keeps a keyless receipt path.
+ */
+function receiptDecisionProvable(receipt, index, agent) {
+    const decision = receipt.decisions[index];
+    if (decision === undefined)
+        return false;
+    if (decision.kind !== 'answered')
+        return true;
+    const key = receipt.decisionKeys?.[index];
+    if (key?.answerSeq === undefined || key.answerDigest === undefined)
+        return false;
+    if (agent === undefined)
+        return true;
+    const askCallId = dispatchedAskCallId(agent, decision.askCallId, key.askCallId);
+    const observed = observedAnswerFor(agent, askCallId);
+    return (observed !== undefined && observed.seq === key.answerSeq && observed.digest === key.answerDigest);
 }
 /** Whether one receipt decision is current for the read that asks. */
 function receiptDecisionFresh(kind, receipt, epoch, turn, requireAnswerEpoch) {
@@ -3326,12 +3343,13 @@ function receiptDecisionFresh(kind, receipt, epoch, turn, requireAnswerEpoch) {
         : epoch !== undefined && epochMatches(receipt.epoch, epoch);
 }
 /** The full-identity hashes of the same decisions receiptDecisionsFor returns. */
-function receiptDecisionKeysFor(receipt, epoch, turn, requireAnswerEpoch = false) {
+function receiptDecisionKeysFor(receipt, epoch, turn, requireAnswerEpoch = false, agent) {
     if (receipt?.decisionKeys === undefined)
         return [];
     return receipt.decisionKeys.filter((_key, index) => {
         const decision = receipt.decisions[index];
         return (decision !== undefined &&
+            receiptDecisionProvable(receipt, index, agent) &&
             receiptDecisionFresh(decision.kind, receipt, epoch, turn, requireAnswerEpoch));
     });
 }
@@ -3774,10 +3792,12 @@ function latestCheckpointPlan(agent, settledTurn, workspace, epoch, exactTurn = 
                 : typeof epoch === 'function'
                     ? epoch()
                     : epoch;
-            decisions = receiptUnreadable ? [] : receiptDecisionsFor(receipt, current, settledTurn, true);
+            decisions = receiptUnreadable
+                ? []
+                : receiptDecisionsFor(receipt, current, settledTurn, true, agent);
             decisionKeys = receiptUnreadable
                 ? []
-                : receiptDecisionKeysFor(receipt, current, settledTurn, true);
+                : receiptDecisionKeysFor(receipt, current, settledTurn, true, agent);
         }
         const recordedNext = typeof receipt?.record.next === 'string' && receipt.record.next !== ''
             ? receipt.record.next
@@ -6635,16 +6655,16 @@ function checkpointCoversAnswer(agent, workspace, askCallId, questionId, afterIn
             if (decision.kind !== 'answered')
                 return false;
             const key = receipt.decisionKeys?.[position];
-            if (receipt.decisionKeys !== undefined) {
-                return (key !== undefined &&
-                    key.askCallId === decisionIdentity(askCallId) &&
-                    key.id === decisionIdentity(questionId) &&
-                    (key.answerSeq === undefined ||
-                        (answerSeq !== undefined && key.answerSeq === answerSeq)) &&
-                    (key.answerDigest === undefined ||
-                        (observedDigest !== undefined && key.answerDigest === observedDigest)));
-            }
-            return decision.askCallId === askCallId && decision.id === questionId;
+            return (receipt.decisionKeys !== undefined &&
+                key !== undefined &&
+                key.askCallId === decisionIdentity(askCallId) &&
+                key.id === decisionIdentity(questionId) &&
+                key.answerSeq !== undefined &&
+                key.answerDigest !== undefined &&
+                answerSeq !== undefined &&
+                key.answerSeq === answerSeq &&
+                observedDigest !== undefined &&
+                key.answerDigest === observedDigest);
         });
         if (names)
             return true;
@@ -7769,7 +7789,7 @@ function installCheckpointTool(ctx, stateFor, config, effectiveDefaultOnPending)
                 // identity at start and close time.
                 laneFingerprints: lanes.map((lane) => ({
                     idDigest: laneIdDigest(lane.id),
-                    fingerprint: laneFingerprint(lane),
+                    fingerprint: laneIdentity(lane, workspace),
                 })),
                 laneAges,
                 decisions: decisionRecord,
@@ -7894,40 +7914,6 @@ function installCheckpointTool(ctx, stateFor, config, effectiveDefaultOnPending)
                     }
                 }
             }
-            // The cleanup is async; an answer that changes during it must not leave a
-            // successful result for the earlier choice. Recreate the rollback copy and
-            // restore the predecessor (or keep the copy for the next retry).
-            if (published) {
-                for (const [askCallId, captured] of acceptedAnswers) {
-                    if (answerNoLongerCurrent(askCallId, captured)) {
-                        await restoreJournal();
-                        if (previousRecord !== undefined) {
-                            const restorePath = `${path}.restore.${randomUUID()}.tmp`;
-                            try {
-                                await writeFile(restorePath, previousRecord, 'utf8');
-                                await rename(restorePath, path);
-                            }
-                            catch {
-                                try {
-                                    await unlink(restorePath);
-                                }
-                                catch {
-                                    // The restore temporary was already absent.
-                                }
-                            }
-                        }
-                        else {
-                            try {
-                                await unlink(path);
-                            }
-                            catch {
-                                // The rollback copy remains for the next retry.
-                            }
-                        }
-                        throw new Error(`work_checkpoint ${id} was answered again or revoked during its publish cleanup at ${display}; no decision was recorded, retry the checkpoint with the new answer`);
-                    }
-                }
-            }
             // The confirmed result records the accepted journal's digest, so a local
             // file rollback to an older copy is detectable against the session history.
             const bottleneck = input.bottleneck === undefined
@@ -8020,10 +8006,10 @@ function laneStartOf(ctx, agent, args) {
             ...(cwd === undefined ? {} : { cwd }),
         };
     }
-    // An ad-hoc lane already exists in the checkpoint record the lead wrote. The
+    // The tagged lane already exists in the checkpoint record the lead wrote. The
     // initial tag must name this exact record; a later checkpoint retains the
     // assignment by its live handle and unchanged fingerprint, not by this tag.
-    if (tag.laneId === undefined || PLAN_LANE_ID.test(tag.laneId))
+    if (tag.laneId === undefined)
         return undefined;
     const turn = openTurnNumber(agent);
     const record = turn === undefined
@@ -8061,7 +8047,13 @@ function laneStartOf(ctx, agent, args) {
         const blockedBy = Array.isArray(raw.blockedBy)
             ? raw.blockedBy.filter((entry) => typeof entry === 'string')
             : [];
-        const mode = raw.mode === 'read' ? 'read' : 'write';
+        const plan = PLAN_LANE_ID.exec(tag.laneId);
+        const heading = plan === null
+            ? undefined
+            : planHeadings(workspace, plan[1] ?? '')?.find((entry) => entry.n === Number(plan[2]));
+        if (plan !== null && heading === undefined)
+            return undefined;
+        const mode = heading === undefined ? (raw.mode === 'read' ? 'read' : 'write') : heading.mode;
         const lane = {
             id: raw.id,
             owner: raw.owner,
@@ -8070,7 +8062,9 @@ function laneStartOf(ctx, agent, args) {
             blockedBy,
             mode,
         };
-        const fingerprint = fingerprints.get(laneIdDigest(tag.laneId ?? lane.id));
+        const fingerprint = heading === undefined
+            ? fingerprints.get(laneIdDigest(tag.laneId))
+            : planHeadingFingerprint(plan?.[1] ?? '', heading);
         if (fingerprint === undefined)
             return undefined;
         return {
@@ -8832,12 +8826,12 @@ function installCheckpointGate(ctx, config, stateFor) {
             if (receipt !== undefined) {
                 plan = {
                     ...plan,
-                    decisions: receiptDecisionsFor(receipt, epochNow, turn),
+                    decisions: receiptDecisionsFor(receipt, epochNow, turn, false, agent),
                     // A keyless legacy receipt keeps the display-id match: an empty key
                     // list would reject a decision the same receipt satisfies without keys.
                     ...(receipt.decisionKeys === undefined
                         ? {}
-                        : { decisionKeys: receiptDecisionKeysFor(receipt, epochNow, turn) }),
+                        : { decisionKeys: receiptDecisionKeysFor(receipt, epochNow, turn, false, agent) }),
                 };
             }
             else if (callId !== undefined &&
@@ -11625,15 +11619,27 @@ export function apply(ctx, config) {
             // assumed decision cover the question.
             const reviewStatus = goal === undefined ? 'missing' : questionReviewStatus(workspace, goal.id, callId);
             const covers = (checkpoint) => {
-                const decisions = receiptDecisionsFor(checkpoint.receipt, epoch);
-                const keys = receiptDecisionKeysFor(checkpoint.receipt, epoch);
+                const decisions = receiptDecisionsFor(checkpoint.receipt, epoch, undefined, false, agent);
+                const keys = receiptDecisionKeysFor(checkpoint.receipt, epoch, undefined, false, agent);
                 const legacyReceipt = checkpoint.receipt.legacy;
                 const observed = observedAnswerFor(agent, callId);
                 return decisions.some((decision, position) => {
                     const key = keys[position];
-                    // A keyed receipt is matched only by its full ask+question pair; the
-                    // stored identity is clipped and redacted and can collide. Legacy
-                    // receipts without keys keep the display match.
+                    if (decision.kind === 'answered') {
+                        // An answered decision needs the full key matching the exact observed
+                        // answer pair; a keyless or partial receipt requires a new checkpoint.
+                        return (key !== undefined &&
+                            key.askCallId === decisionIdentity(callId) &&
+                            key.id === decisionIdentity(id) &&
+                            key.answerSeq !== undefined &&
+                            key.answerDigest !== undefined &&
+                            observed !== undefined &&
+                            observed.seq === key.answerSeq &&
+                            observed.digest === key.answerDigest &&
+                            !journalUnreadable);
+                    }
+                    // Legacy keyless assumed receipts keep the display match; the stored
+                    // identity is clipped and redacted and can collide.
                     const keyedReceipt = checkpoint.receipt.decisionKeys !== undefined;
                     const names = keyedReceipt
                         ? key !== undefined &&
@@ -11648,11 +11654,9 @@ export function apply(ctx, config) {
                             observed.digest === key.answerDigest);
                     return (names &&
                         answerMatches &&
-                        (decision.kind !== 'answered' || !journalUnreadable) &&
-                        (decision.kind !== 'assumed' ||
-                            (reviewStatus === 'ok' &&
-                                goal !== undefined &&
-                                liveAssumptionEligible(agent, goal, callId, workspace)) ||
+                        ((reviewStatus === 'ok' &&
+                            goal !== undefined &&
+                            liveAssumptionEligible(agent, goal, callId, workspace)) ||
                             (reviewStatus === 'missing' && legacyReceipt)));
                 });
             };
@@ -12430,18 +12434,31 @@ export function apply(ctx, config) {
             // recorded before the revocation may cover it.
             if (wait.revoked === true)
                 return true;
-            // When the receipt carries full-identity keys, only the exact key pair
-            // covers the wait; a clipped, redacted display id can collide with a
-            // different question and is never evidence.
-            const keyed = plan?.decisionKeys !== undefined;
-            const covered = (keyed
-                ? plan.decisionKeys.some((key, index) => key.askCallId === decisionIdentity(wait.askCallId) &&
-                    (wait.questions.length === 0 ||
-                        wait.questions.some((id) => key.id === decisionIdentity(id))) &&
-                    (plan.decisions?.[index]?.kind !== 'answered' || !journalUnreadable))
-                : (plan?.decisions?.some((decision) => decision.askCallId === wait.askCallId &&
-                    (wait.questions.length === 0 || wait.questions.includes(decision.id)) &&
-                    (decision.kind !== 'answered' || !journalUnreadable)) ?? false)) === true;
+            const observed = wait.kind === 'unamended' ? observedAnswerFor(agent, wait.askCallId) : undefined;
+            const decisionCovers = (index, decision, id) => {
+                const key = plan?.decisionKeys?.[index];
+                if (decision.kind === 'answered') {
+                    return (!journalUnreadable &&
+                        observed !== undefined &&
+                        key !== undefined &&
+                        key.askCallId === decisionIdentity(wait.askCallId) &&
+                        key.answerSeq !== undefined &&
+                        key.answerDigest !== undefined &&
+                        key.answerSeq === observed.seq &&
+                        key.answerDigest === observed.digest &&
+                        (id === undefined || key.id === decisionIdentity(id)));
+                }
+                if (plan?.decisionKeys !== undefined) {
+                    return (key !== undefined &&
+                        key.askCallId === decisionIdentity(wait.askCallId) &&
+                        (id === undefined || key.id === decisionIdentity(id)));
+                }
+                return decision.askCallId === wait.askCallId && (id === undefined || decision.id === id);
+            };
+            const covered = plan !== undefined &&
+                (wait.questions.length === 0
+                    ? (plan.decisions ?? []).some((decision, index) => decisionCovers(index, decision, undefined))
+                    : wait.questions.every((id) => (plan.decisions ?? []).some((decision, index) => decisionCovers(index, decision, id))));
             return !covered;
         });
         const stop = ask !== undefined
