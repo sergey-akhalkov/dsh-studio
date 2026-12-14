@@ -106,14 +106,32 @@ different states.
 
 - A cold list read on a large repository pays one scoped worktree digest per fully checked active
   change while the integration obligation exists → the shared versioned change-list read
-  (`WorkspaceReads`, no TTL) and in-flight joining bound repeated reads; measure the cost on this
-  workspace during apply and record the number here.
+  (`WorkspaceReads`, no TTL) and in-flight joining bound repeated reads, but a fresh list read still
+  computes each digest. The measured cold-service cost is recorded in [Measurement](#measurement);
+  its multi-second integration-path cost is an owner follow-up for a separate performance change,
+  not a reason to add a cache here.
 - A git failure makes the unit read `outdated` (`current: false`) instead of `passed` → the same
   disposition the gate takes; the button refreshes the review.
 - A customized `integration-review` definition changes the record path or rule → the summary reads
   the installed definition, so custom evidence governs; a missing or foreign definition omits the
   unit.
 - Two labels for one unit (D7) → documented; a follow-up may rename the live label.
+
+## Measurement
+
+Measured on 2026-12-14 at revision `705c5624c`, with `packages/plugin-workflows/lib/review-status.js`
+built from the same source, on Node v24.18.1. A throwaway detached worktree had all 13 active
+changes' `tasks.md` fully checked and each change carried an integration record with a `scopeDigest`,
+so the integration path computed one scoped worktree digest per plan (all 13 summaries carried the
+obligation and the record). Seven fresh Node processes per mode called `reviewSummary` for all 13
+active changes with `defaultGit`, `integrationReviewEvidence` from the shipped definition, and
+`currentSpecDigest`; the timer wrapped the 13 calls after module import. The OS file cache was warm,
+so this is a cold service read, not a cold-disk measurement.
+
+| Path | p50 | p95 (nearest-rank) | max |
+| --- | --- | --- | --- |
+| Integration option (13 full plans) | 19,193.9 ms | 32,575.1 ms | 32,575.1 ms |
+| Baseline without integration option | 225.4 ms | 389.4 ms | 389.4 ms |
 
 ## Migration Plan
 
