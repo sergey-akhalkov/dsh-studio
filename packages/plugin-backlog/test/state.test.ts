@@ -1710,16 +1710,17 @@ describe('attempt identity', () => {
 
   it('reads the clock again after the state lock and after a slow HEAD read', async () => {
     const root = await tempRoot()
-    const first = await acquireLease({
-      root,
+    // A live record expires at 3_000. The first clock reading builds the new
+    // record; the second decides whether the stored one is live. Reusing the
+    // first would grant over the still-live record.
+    await writeJsonFile(leaseFile(root, 'proposal'), {
       job: 'proposal',
       runId: 'run-1',
-      ttlMs: 2_000,
-      now: () => 1_000,
+      checkout: root,
+      attempt: 'attempt-1',
+      acquiredAt: 1_000,
+      expiresAt: 3_000,
     })
-    expect(first.acquired).toBe(true)
-    // First reading builds the new record, second decides whether the stored
-    // one is live: reusing the first would grant over the still-live record.
     let reads = 0
     const sequence = (): number => (reads++ === 0 ? 2_000 : 5_000)
     const second = await acquireLease({
@@ -1732,7 +1733,7 @@ describe('attempt identity', () => {
     expect(second).toMatchObject({
       acquired: false,
       expired: true,
-      lease: { runId: 'run-1', attempt: first.lease.attempt },
+      lease: { runId: 'run-1', attempt: 'attempt-1' },
     })
     expect(reads).toBe(2)
 
