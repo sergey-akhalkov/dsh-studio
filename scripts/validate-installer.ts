@@ -684,6 +684,7 @@ function main(): number {
       if (!existsSync(manifestPath)) throw new Error('profile package.json was not created')
     })
     if (failures.length > 0) throw new Error(failures.join('; '))
+    const initialBundles = readBundles(manifestPath)
 
     // A shell run by the running Harness must never let the installer close the
     // app that hosts it; a normal refusal has to happen before the profile is
@@ -3037,7 +3038,14 @@ function main(): number {
     })
     const gitBundles = gitSelection.names
 
-    stageManifestChecks(manifestPath, versions, shippedBundles, gitBundles, failures)
+    stageManifestChecks(
+      manifestPath,
+      versions,
+      shippedBundles,
+      gitBundles,
+      initialBundles,
+      failures,
+    )
     step('the installer leaves the profile patch untouched', () => {
       if (hashFile(patchPath) !== patchBefore) throw new Error('cordis.patch.yml changed')
     })
@@ -3477,11 +3485,56 @@ function readBundles(path: string): string[] {
   return readJson<ProfileManifest>(path).dsh?.profile?.bundles ?? []
 }
 
+/**
+ * Compare the first installed bundle selection with the original bundles plus
+ * the available DSH bundles, registry/git bundles, and the setup bundle last.
+ */
+export function checkInstalledBundleSelection(
+  initialBundles: readonly string[],
+  installedBundles: readonly string[],
+  shippedBundles: readonly string[],
+  registryBundles: readonly string[],
+  gitBundles: readonly string[],
+): string[] {
+  const setupBundle = '@dsh-studio/setup'
+  const expected = [
+    ...new Set([
+      ...initialBundles.filter((name) => name !== setupBundle),
+      ...registryBundles,
+      ...gitBundles,
+      ...shippedBundles,
+      setupBundle,
+    ]),
+  ]
+  const problems: string[] = []
+  const duplicates = [
+    ...new Set(installedBundles.filter((name, index) => installedBundles.indexOf(name) !== index)),
+  ]
+  if (duplicates.length > 0) {
+    problems.push(`duplicate bundle selection(s): ${duplicates.join(', ')}`)
+  }
+  const unexpected = installedBundles.filter((name) => !expected.includes(name))
+  if (unexpected.length > 0) {
+    problems.push(`unexpected bundle selection(s): ${[...new Set(unexpected)].join(', ')}`)
+  }
+  const missing = expected.filter((name) => !installedBundles.includes(name))
+  if (missing.length > 0) {
+    problems.push(`missing bundle selection(s): ${missing.join(', ')}`)
+  }
+  if (installedBundles[installedBundles.length - 1] !== setupBundle) {
+    problems.push(
+      `the setup bundle is not last: ${String(installedBundles[installedBundles.length - 1])}`,
+    )
+  }
+  return problems
+}
+
 function stageManifestChecks(
   manifestPath: string,
   versions: ReturnType<typeof readDshVersions>,
   shippedBundles: readonly string[],
   gitBundles: readonly string[],
+  initialBundles: readonly string[],
   problems: string[],
 ): void {
   const check = (name: string, body: () => void): void => {
@@ -3496,18 +3549,14 @@ function stageManifestChecks(
   check('the profile selects every documented bundle and the setup bundle last', () => {
     const manifest = readJson<ProfileManifest>(manifestPath)
     const bundles = manifest.dsh?.profile?.bundles ?? []
-    const expected = [
-      ...shippedBundles,
-      ...versions.installBundles.registry,
-      ...gitBundles,
-      '@dsh-studio/setup',
-    ]
-    for (const name of expected) {
-      if (!bundles.includes(name)) throw new Error(`"${name}" is not selected`)
-    }
-    const last = bundles[bundles.length - 1]
-    if (last !== '@dsh-studio/setup')
-      throw new Error(`the setup bundle is not last: ${String(last)}`)
+    const selectionProblems = checkInstalledBundleSelection(
+      initialBundles,
+      bundles,
+      shippedBundles,
+      versions.installBundles.registry,
+      gitBundles,
+    )
+    if (selectionProblems.length > 0) throw new Error(selectionProblems.join('; '))
   })
   check('the setup bundle is an exact profile dependency', () => {
     const manifest = readJson<ProfileManifest>(manifestPath)

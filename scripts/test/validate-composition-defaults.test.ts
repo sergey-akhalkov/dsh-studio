@@ -1,11 +1,15 @@
-import { readFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { rootDir } from '../lib/workspace.ts'
 import {
   assertCodexRouteDefaults,
   assertGoalContinuityDefaults,
+  assertLazyOptOutComposition,
+  assertNoRemovedNuphusPackage,
   assertSerenaComposition,
+  findPackageManifest,
   rowBlock,
 } from '../validate-composition.ts'
 
@@ -141,5 +145,129 @@ describe('setup Serena-only composition validation', () => {
         'fixture',
       ),
     ).toThrow(/enabled dsh-studio-serena-guidance/u)
+  })
+})
+
+describe('setup installed package absence validation', () => {
+  const removed = '@dsh-studio/plugin-nuphus-mcp'
+
+  function fixture(
+    profileManifest: unknown = { name: 'fixture', dependencies: {} },
+    setupManifest: unknown = {
+      name: '@dsh-studio/setup',
+      dependencies: { '@deepseek-ai/dsh-cua-bundle': '0.2.2-rc.2' },
+      bundleDependencies: ['@dsh-studio/plugin-serena'],
+    },
+  ): string {
+    const profileDir = mkdtempSync(join(tmpdir(), 'validate-composition-'))
+    writeFileSync(join(profileDir, 'package.json'), JSON.stringify(profileManifest))
+    const setupDir = join(profileDir, 'node_modules', '@dsh-studio', 'setup')
+    mkdirSync(setupDir, { recursive: true })
+    writeFileSync(join(setupDir, 'package.json'), JSON.stringify(setupManifest))
+    return profileDir
+  }
+
+  it('accepts an installed setup and profile without the removed package', () => {
+    const profileDir = fixture()
+    try {
+      expect(() => assertNoRemovedNuphusPackage(profileDir, 'fixture')).not.toThrow()
+      expect(findPackageManifest(profileDir, removed)).toBeUndefined()
+    } finally {
+      rmSync(profileDir, { recursive: true, force: true })
+    }
+  })
+
+  it('rejects the removed package in profile or setup dependencies and bundleDependencies', () => {
+    const cases: Array<[string, unknown, unknown]> = [
+      [
+        'profile dependencies',
+        { name: 'fixture', dependencies: { [removed]: '7.0.0-rc2' } },
+        undefined,
+      ],
+      [
+        'profile optionalDependencies',
+        { name: 'fixture', optionalDependencies: { [removed]: '7.0.0-rc2' } },
+        undefined,
+      ],
+      [
+        'setup dependencies',
+        undefined,
+        { name: '@dsh-studio/setup', dependencies: { [removed]: '7.0.0-rc2' } },
+      ],
+      [
+        'setup bundleDependencies',
+        undefined,
+        { name: '@dsh-studio/setup', bundleDependencies: [removed] },
+      ],
+    ]
+    for (const [name, profileManifest, setupManifest] of cases) {
+      const profileDir =
+        profileManifest === undefined || setupManifest === undefined
+          ? fixture(profileManifest ?? { name: 'fixture' }, setupManifest ?? undefined)
+          : fixture(profileManifest, setupManifest)
+      try {
+        expect(() => assertNoRemovedNuphusPackage(profileDir, 'fixture'), name).toThrow(
+          /still declares removed package/u,
+        )
+      } finally {
+        rmSync(profileDir, { recursive: true, force: true })
+      }
+    }
+  })
+
+  it('rejects an installed removed package even when both manifests omit it', () => {
+    const profileDir = fixture()
+    try {
+      const installed = join(profileDir, 'node_modules', '@dsh-studio', 'plugin-nuphus-mcp')
+      mkdirSync(installed, { recursive: true })
+      writeFileSync(join(installed, 'package.json'), JSON.stringify({ name: removed }))
+      expect(findPackageManifest(profileDir, removed)).toBe(join(installed, 'package.json'))
+      expect(() => assertNoRemovedNuphusPackage(profileDir, 'fixture')).toThrow(
+        /is installed in the profile/u,
+      )
+    } finally {
+      rmSync(profileDir, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('setup empty lazy server opt-out validation', () => {
+  const optOut = [
+    '- id: dsh-studio-mcp-lazy',
+    "  name: '@dsh-studio/plugin-mcp-lazy'",
+    '  config:',
+    '    servers: []',
+    '- id: dsh-studio-serena-guidance',
+    "  name: '@dsh-studio/plugin-serena'",
+    '',
+  ].join('\n')
+
+  it('accepts an enabled proxy row with no configured servers', () => {
+    expect(() => assertLazyOptOutComposition(optOut, 'fixture')).not.toThrow()
+  })
+
+  it('rejects a disabled lazy row because its proxy tools would not register', () => {
+    expect(() =>
+      assertLazyOptOutComposition(
+        optOut.replace(
+          '- id: dsh-studio-mcp-lazy\n',
+          '- id: dsh-studio-mcp-lazy\n  disabled: true\n',
+        ),
+        'fixture',
+      ),
+    ).toThrow(/must stay enabled/u)
+  })
+
+  it('rejects a non-empty list and a missing proxy row', () => {
+    expect(() =>
+      assertLazyOptOutComposition(
+        optOut.replace(
+          '    servers: []',
+          '    servers:\n      - serverName: serena\n        transport: stdio\n        command: uvx',
+        ),
+        'fixture',
+      ),
+    ).toThrow(/a server stayed in the lazy list/u)
+    expect(() => assertLazyOptOutComposition('', 'fixture')).toThrow(/proxy row was removed/u)
   })
 })

@@ -230,10 +230,19 @@ export function devProfilePaths(
 
 /** The reconciliation a reused profile needs before the requested link is added. */
 export interface ReconcilePlan {
-  /** Managed dependencies to remove first (each drops its bundle selection too). */
+  /** Managed packages installed in a direct dependency field; remove through the CLI. */
   removals: string[]
+  /** Stale managed bundle selections with no installed dependency; drop from bundles directly. */
+  bundleRemovals: string[]
   /** The package the requested mode adds. */
   addition: string
+}
+
+/** Direct dependency fields a profile manifest may record. */
+export interface DirectDependencies {
+  dependencies?: Readonly<Record<string, string>>
+  optionalDependencies?: Readonly<Record<string, string>>
+  devDependencies?: Readonly<Record<string, string>>
 }
 
 /** A profile manifest as the mirror reads it. */
@@ -284,16 +293,34 @@ export function mirrorPlan(
   return { bundles, installs }
 }
 
-/** Remove every managed selection the requested mode does not want. */
+/** Remove every managed dependency or selection the requested mode does not want. */
 export function reconcilePlan(
-  dependencies: Readonly<Record<string, string>> | undefined,
+  directDependencies: DirectDependencies | Readonly<Record<string, string>> | undefined,
   bundles: readonly string[] | undefined,
   requested: string,
   managed: readonly string[],
 ): ReconcilePlan {
-  const recorded = new Set([...Object.keys(dependencies ?? {}), ...(bundles ?? [])])
-  const removals = managed.filter((name) => name !== requested && recorded.has(name))
-  return { removals, addition: requested }
+  const fields = directDependencies as DirectDependencies | undefined
+  const dependencyFields =
+    fields !== undefined &&
+    ['dependencies', 'optionalDependencies', 'devDependencies'].some((field) =>
+      Object.hasOwn(fields, field),
+    )
+  const installed = new Set(
+    dependencyFields
+      ? [
+          ...Object.keys(fields.dependencies ?? {}),
+          ...Object.keys(fields.optionalDependencies ?? {}),
+          ...Object.keys(fields.devDependencies ?? {}),
+        ]
+      : Object.keys(directDependencies ?? {}),
+  )
+  const selected = new Set(bundles ?? [])
+  const removals = managed.filter((name) => name !== requested && installed.has(name))
+  const bundleRemovals = managed.filter(
+    (name) => name !== requested && !installed.has(name) && selected.has(name),
+  )
+  return { removals, bundleRemovals, addition: requested }
 }
 
 function entryText(indent = ''): string {

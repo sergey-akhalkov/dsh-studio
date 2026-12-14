@@ -380,26 +380,28 @@ describe('reconcilePlan', () => {
 
   it('switches setup mode to a plugin without leaving the setup selection', () => {
     const plan = reconcilePlan(
-      { [SETUP_PACKAGE_NAME]: 'link:/repo/packages/setup' },
+      { dependencies: { [SETUP_PACKAGE_NAME]: 'link:/repo/packages/setup' } },
       [SETUP_PACKAGE_NAME],
       '@dsh-studio/plugin-alpha',
       managed,
     )
     expect(plan).toEqual({
       removals: [SETUP_PACKAGE_NAME],
+      bundleRemovals: [],
       addition: '@dsh-studio/plugin-alpha',
     })
   })
 
   it('switches a plugin back to setup mode', () => {
     const plan = reconcilePlan(
-      { '@dsh-setup/plugin-alpha': 'link:/repo/packages/plugin-alpha' },
+      { dependencies: { '@dsh-setup/plugin-alpha': 'link:/repo/packages/plugin-alpha' } },
       ['@dsh-setup/plugin-alpha'],
       SETUP_PACKAGE_NAME,
       managed,
     )
     expect(plan).toEqual({
       removals: ['@dsh-setup/plugin-alpha'],
+      bundleRemovals: [],
       addition: SETUP_PACKAGE_NAME,
     })
   })
@@ -407,8 +409,10 @@ describe('reconcilePlan', () => {
   it('switches one plugin to another and leaves unrelated dependencies alone', () => {
     const plan = reconcilePlan(
       {
-        '@dsh-setup/plugin-alpha': 'link:/repo/packages/plugin-alpha',
-        'huashu-design': 'github:alchaincyf/huashu-design#abc',
+        dependencies: {
+          '@dsh-setup/plugin-alpha': 'link:/repo/packages/plugin-alpha',
+          'huashu-design': 'github:alchaincyf/huashu-design#abc',
+        },
       },
       ['@dsh-setup/plugin-alpha', 'huashu-design'],
       '@dsh-studio/plugin-beta',
@@ -416,64 +420,77 @@ describe('reconcilePlan', () => {
     )
     expect(plan.removals).toEqual(['@dsh-setup/plugin-alpha'])
     expect(plan.removals).not.toContain('huashu-design')
+    expect(plan.bundleRemovals).toEqual([])
   })
 
   it('reuses the same mode without a removal', () => {
     const plan = reconcilePlan(
-      { '@dsh-studio/plugin-alpha': 'link:/repo/packages/plugin-alpha' },
+      { dependencies: { '@dsh-studio/plugin-alpha': 'link:/repo/packages/plugin-alpha' } },
       ['@dsh-studio/plugin-alpha'],
       '@dsh-studio/plugin-alpha',
       managed,
     )
     expect(plan.removals).toEqual([])
+    expect(plan.bundleRemovals).toEqual([])
   })
 
   it('drops a legacy setup selection and keeps unrelated user bundles', () => {
     const plan = reconcilePlan(
       {
-        '@dsh-setup/setup': 'link:/repo/packages/setup',
-        'huashu-design': 'github:example/huashu#937',
+        dependencies: {
+          '@dsh-setup/setup': 'link:/repo/packages/setup',
+          'huashu-design': 'github:example/huashu#937',
+        },
       },
       ['@dsh-setup/setup', 'huashu-design'],
       SETUP_PACKAGE_NAME,
       managed,
     )
     expect(plan.removals).toEqual(['@dsh-setup/setup'])
+    expect(plan.bundleRemovals).toEqual([])
     expect(plan.addition).toBe(SETUP_PACKAGE_NAME)
   })
 
   it('drops a reused legacy plugin beside unrelated bundles', () => {
     const plan = reconcilePlan(
       {
-        '@dsh-setup/plugin-alpha': 'link:/repo/packages/plugin-alpha',
-        'huashu-design': 'github:example/huashu#937',
+        dependencies: {
+          '@dsh-setup/plugin-alpha': 'link:/repo/packages/plugin-alpha',
+          'huashu-design': 'github:example/huashu#937',
+        },
       },
       ['@dsh-setup/plugin-alpha', 'huashu-design'],
       '@dsh-studio/plugin-beta',
       managed,
     )
     expect(plan.removals).toEqual(['@dsh-setup/plugin-alpha'])
+    expect(plan.bundleRemovals).toEqual([])
   })
 
   it('drops the retired delegation plugin beside unrelated bundles', () => {
     const plan = reconcilePlan(
       {
-        '@dsh-setup/plugin-delegation-rules': 'github:example/rules#abc',
-        'huashu-design': 'github:example/huashu#937',
+        dependencies: {
+          '@dsh-setup/plugin-delegation-rules': 'github:example/rules#abc',
+          'huashu-design': 'github:example/huashu#937',
+        },
       },
       ['@dsh-setup/plugin-delegation-rules', 'huashu-design'],
       SETUP_PACKAGE_NAME,
       managed,
     )
     expect(plan.removals).toEqual(['@dsh-setup/plugin-delegation-rules'])
+    expect(plan.bundleRemovals).toEqual([])
   })
 
   it('retires both Nuphus identities when only recorded as dependencies', () => {
     const plan = reconcilePlan(
       {
-        '@dsh-studio/plugin-nuphus-mcp': '7.0.0-rc2',
-        '@dsh-setup/plugin-nuphus-mcp': 'github:example/nuphus#abc',
-        '@deepseek-ai/dsh-cua-bundle': '0.2.2-rc.2',
+        dependencies: {
+          '@dsh-studio/plugin-nuphus-mcp': '7.0.0-rc2',
+          '@dsh-setup/plugin-nuphus-mcp': 'github:example/nuphus#abc',
+          '@deepseek-ai/dsh-cua-bundle': '0.2.2-rc.2',
+        },
       },
       ['@deepseek-ai/dsh-cua-bundle'],
       SETUP_PACKAGE_NAME,
@@ -481,13 +498,14 @@ describe('reconcilePlan', () => {
     )
     expect(plan).toEqual({
       removals: ['@dsh-studio/plugin-nuphus-mcp', '@dsh-setup/plugin-nuphus-mcp'],
+      bundleRemovals: [],
       addition: SETUP_PACKAGE_NAME,
     })
   })
 
   it('retires both Nuphus identities when only recorded as bundle selections', () => {
     const plan = reconcilePlan(
-      { '@deepseek-ai/dsh-cua-bundle': '0.2.2-rc.2' },
+      { dependencies: { '@deepseek-ai/dsh-cua-bundle': '0.2.2-rc.2' } },
       [
         '@dsh-studio/plugin-nuphus-mcp',
         '@dsh-setup/plugin-nuphus-mcp',
@@ -498,9 +516,48 @@ describe('reconcilePlan', () => {
       managed,
     )
     expect(plan).toEqual({
-      removals: ['@dsh-studio/plugin-nuphus-mcp', '@dsh-setup/plugin-nuphus-mcp'],
+      removals: [],
+      bundleRemovals: ['@dsh-studio/plugin-nuphus-mcp', '@dsh-setup/plugin-nuphus-mcp'],
       addition: '@dsh-studio/plugin-beta',
     })
+  })
+
+  it('retires a stale package recorded only in optionalDependencies', () => {
+    const plan = reconcilePlan(
+      {
+        dependencies: { 'keep-dep': '1.0.0' },
+        optionalDependencies: {
+          '@dsh-studio/plugin-nuphus-mcp': '7.0.0-rc2',
+          'keep-optional': '1.0.0',
+        },
+        devDependencies: { 'keep-dev': '1.0.0' },
+      },
+      ['@dsh-studio/plugin-nuphus-mcp'],
+      SETUP_PACKAGE_NAME,
+      managed,
+    )
+    expect(plan.removals).toEqual(['@dsh-studio/plugin-nuphus-mcp'])
+    expect(plan.bundleRemovals).toEqual([])
+    expect(plan.removals).not.toContain('keep-optional')
+  })
+
+  it('retires a stale package recorded only in devDependencies', () => {
+    const plan = reconcilePlan(
+      {
+        dependencies: { 'keep-dep': '1.0.0' },
+        optionalDependencies: { 'keep-optional': '1.0.0' },
+        devDependencies: {
+          '@dsh-setup/plugin-nuphus-mcp': 'github:example/nuphus#abc',
+          'keep-dev': '1.0.0',
+        },
+      },
+      ['@dsh-setup/plugin-nuphus-mcp'],
+      SETUP_PACKAGE_NAME,
+      managed,
+    )
+    expect(plan.removals).toEqual(['@dsh-setup/plugin-nuphus-mcp'])
+    expect(plan.bundleRemovals).toEqual([])
+    expect(plan.removals).not.toContain('keep-dev')
   })
 })
 
@@ -1108,8 +1165,17 @@ const FAKE_CLI = [
   '    m.dependencies[pkg.name] = spec',
   '    if (!m.dsh.profile.bundles.includes(pkg.name)) m.dsh.profile.bundles.push(pkg.name)',
   "  } else if (action === 'remove') {",
-  '    delete m.dependencies[spec]',
-  '    m.dsh.profile.bundles = m.dsh.profile.bundles.filter(function (name) { return name !== spec })',
+  "    const fields = ['dependencies', 'optionalDependencies', 'devDependencies']",
+  '    for (const field of fields) {',
+  '      if (m[field] && Object.prototype.hasOwnProperty.call(m[field], spec)) {',
+  '        delete m[field][spec]',
+  '        m.dsh.profile.bundles = m.dsh.profile.bundles.filter(function (name) { return name !== spec })',
+  '        writeManifest(m)',
+  '        process.exit(0)',
+  '      }',
+  '    }',
+  "    console.error('ERR_PNPM_CANNOT_REMOVE_MISSING_DEPS Cannot remove ' + spec + ': it is not listed in dependencies')",
+  '    process.exit(1)',
   '  }',
   '  writeManifest(m)',
   '  process.exit(0)',
@@ -1775,6 +1841,83 @@ describe('runDev (fake CLI, no Harness installation)', () => {
       ]) {
         expect(patch).toContain(`- id: ${id}`)
       }
+      entry.controller?.abort()
+      expect(await entry.run).toBe(130)
+      const hostPid = readPid(harness, 'host.pid')
+      expect(await waitDead(hostPid)).toBe(true)
+      retirePid(harness, 'host.pid')
+    } finally {
+      await teardown(harness, [entry])
+    }
+  }, 40_000)
+
+  it('drops a managed selection-only bundle without calling plugin remove for a missing dependency', async () => {
+    const harness = createHarness()
+    const port = await freePort()
+    harness.env.FAKE_PORT = String(port)
+    const devDir = join(harness.home, 'profiles', 'dev')
+    mkdirSync(devDir, { recursive: true })
+    writeFileSync(
+      join(devDir, 'package.json'),
+      `${JSON.stringify(
+        {
+          name: 'dsh-profile-dev',
+          private: true,
+          dependencies: { 'huashu-design': 'github:example/huashu#937' },
+          optionalDependencies: { 'unrelated-optional': '1.0.0' },
+          devDependencies: { 'unrelated-dev': '1.0.0' },
+          dsh: {
+            profile: {
+              bundles: ['@dsh-studio/plugin-nuphus-mcp', 'huashu-design'],
+            },
+          },
+        },
+        null,
+        2,
+      )}\n`,
+      'utf8',
+    )
+    writeFileSync(
+      join(devDir, 'cordis.patch.yml'),
+      '- id: ui-chat\n  name: "@deepseek-ai/dsh-client-ui-chat"\n',
+      'utf8',
+    )
+    const entry: ActiveRun = { controller: new AbortController() }
+    try {
+      entry.run = runDev({
+        argv: [],
+        env: harness.env,
+        cwd: harness.root,
+        home: harness.home,
+        packages: harness.packages,
+        hindsight: false,
+        setupPackageDir: harness.setupPackageDir,
+        runtimeVersion: '0.0.0',
+        genCommand: harness.genCommand,
+        watcherCommand: harness.watcherCommand,
+        log: (line) => harness.logs.push(line),
+        signal: entry.controller?.signal,
+      })
+      await waitFor(() => harness.logs.includes(`development page: http://127.0.0.1:${port}/`))
+      const output = harness.logs.join('\n')
+      expect(output).toContain(
+        'dropping @dsh-studio/plugin-nuphus-mcp from the dev profile bundles',
+      )
+      expect(output).not.toContain('cannot remove')
+      expect(output).not.toContain('removing @dsh-studio/plugin-nuphus-mcp')
+      const manifest = JSON.parse(readFileSync(join(devDir, 'package.json'), 'utf8')) as {
+        dependencies: Record<string, string>
+        optionalDependencies: Record<string, string>
+        devDependencies: Record<string, string>
+        dsh: { profile: { bundles: string[] } }
+      }
+      expect(manifest.dependencies['huashu-design']).toBe('github:example/huashu#937')
+      expect(manifest.optionalDependencies).toEqual({ 'unrelated-optional': '1.0.0' })
+      expect(manifest.devDependencies).toEqual({ 'unrelated-dev': '1.0.0' })
+      expect(manifest.dsh.profile.bundles).not.toContain('@dsh-studio/plugin-nuphus-mcp')
+      expect(manifest.dsh.profile.bundles).toContain('@dsh-studio/setup')
+      expect(manifest.dsh.profile.bundles).toContain('huashu-design')
+      expect(manifest.dependencies).toHaveProperty('@dsh-studio/setup')
       entry.controller?.abort()
       expect(await entry.run).toBe(130)
       const hostPid = readPid(harness, 'host.pid')

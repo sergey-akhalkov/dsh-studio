@@ -184,6 +184,22 @@ export function assertSerenaComposition(dump: string, label: string): void {
   }
 }
 
+/** Validate the documented empty lazy list while keeping the proxy row enabled. */
+export function assertLazyOptOutComposition(dump: string, label: string): void {
+  const lazy = rowBlock(dump, 'dsh-studio-mcp-lazy')
+  if (lazy === '') throw new Error(`${label}: lazy proxy row was removed`)
+  if (rowHasLine(lazy, 'disabled: true')) {
+    throw new Error(`${label}: lazy proxy row must stay enabled so its tools remain registered`)
+  }
+  const servers = rowConfig(lazy).servers
+  if (!Array.isArray(servers) || servers.length !== 0) {
+    throw new Error(`${label}: a server stayed in the lazy list`)
+  }
+  if (rowBlock(dump, 'dsh-studio-serena-guidance') === '') {
+    throw new Error(`${label}: Serena guidance row was lost from the opt-out composition`)
+  }
+}
+
 function failure(result: RunResult): Error {
   return new Error(
     `exit ${String(result.status)}\n${tail(result.stdout)}\n${tail(result.stderr)}`.trim(),
@@ -196,7 +212,7 @@ function readBundles(profileDir: string): string[] {
 }
 
 /** Find an installed package manifest in the profile's pnpm layout. */
-function findPackageManifest(profileDir: string, name: string): string | undefined {
+export function findPackageManifest(profileDir: string, name: string): string | undefined {
   const direct = join(profileDir, 'node_modules', name, 'package.json')
   if (existsSync(direct)) return direct
   const nested = join(
@@ -218,6 +234,50 @@ function findPackageManifest(profileDir: string, name: string): string | undefin
     if (existsSync(candidate)) return candidate
   }
   return undefined
+}
+
+const REMOVED_NUPHUS_PACKAGE = '@dsh-studio/plugin-nuphus-mcp'
+
+interface DependencyManifest {
+  dependencies?: Record<string, string>
+  optionalDependencies?: Record<string, string>
+  devDependencies?: Record<string, string>
+  bundleDependencies?: string[]
+}
+
+function declaresRemovedNuphus(manifest: DependencyManifest): boolean {
+  return (
+    [manifest.dependencies, manifest.optionalDependencies, manifest.devDependencies].some(
+      (field) => field !== undefined && Object.hasOwn(field, REMOVED_NUPHUS_PACKAGE),
+    ) ||
+    (manifest.bundleDependencies?.includes(REMOVED_NUPHUS_PACKAGE) ?? false)
+  )
+}
+
+/** Reject the removed package in the profile, installed setup manifest, or installed files. */
+export function assertNoRemovedNuphusPackage(profileDir: string, label: string): void {
+  const profileManifestPath = join(profileDir, 'package.json')
+  if (existsSync(profileManifestPath)) {
+    if (declaresRemovedNuphus(readJson<DependencyManifest>(profileManifestPath))) {
+      throw new Error(
+        `${label}: profile manifest still declares removed package ${REMOVED_NUPHUS_PACKAGE}`,
+      )
+    }
+  }
+  const setupManifestPath = findPackageManifest(profileDir, '@dsh-studio/setup')
+  if (setupManifestPath === undefined) {
+    throw new Error(`${label}: installed setup manifest is missing`)
+  }
+  if (declaresRemovedNuphus(readJson<DependencyManifest>(setupManifestPath))) {
+    throw new Error(
+      `${label}: installed setup manifest still declares removed package ${REMOVED_NUPHUS_PACKAGE}`,
+    )
+  }
+  if (findPackageManifest(profileDir, REMOVED_NUPHUS_PACKAGE) !== undefined) {
+    throw new Error(
+      `${label}: removed package ${REMOVED_NUPHUS_PACKAGE} is installed in the profile`,
+    )
+  }
 }
 
 function walkTextFiles(directory: string): string[] {
@@ -306,6 +366,11 @@ function main(): number {
           : run(base, ['plugin', '--profile', 'ci', 'add', setupTarball], env)
       step('install the packed setup bundle', () => {
         if (install.status !== 0) throw failure(install)
+      })
+
+      step('installed setup and profile omit the removed Nuphus package', () => {
+        if (install.status !== 0) throw failure(install)
+        assertNoRemovedNuphusPackage(profileDir, 'fresh profile')
       })
 
       step('append only the setup bundle to the profile bundle selection', () => {
@@ -557,15 +622,7 @@ function main(): number {
       )
       step('compose the documented opt-out with an empty lazy list', () => {
         if (optOut.status !== 0) throw failure(optOut)
-        const lazy = rowBlock(optOut.stdout, 'dsh-studio-mcp-lazy')
-        if (lazy === '') throw new Error('lazy proxy row was removed')
-        const servers = rowConfig(lazy).servers
-        if (!Array.isArray(servers) || servers.length !== 0) {
-          throw new Error('a server stayed in the lazy list')
-        }
-        if (rowBlock(optOut.stdout, 'dsh-studio-serena-guidance') === '') {
-          throw new Error('Serena guidance row was lost from the opt-out composition')
-        }
+        assertLazyOptOutComposition(optOut.stdout, 'opt-out profile')
       })
 
       const goalContinuityDisabled = run(
