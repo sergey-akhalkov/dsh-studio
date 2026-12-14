@@ -22,7 +22,7 @@ committed contracts. The serial integration tail owns shared Host registration a
 
 ## 2. Performance evidence and ranking — `packages/plugin-backlog/src/host/performance-evidence.ts`, `packages/plugin-backlog/src/host/performance-ranking.ts`, `packages/plugin-backlog/test/performance-evidence.test.ts`, `packages/plugin-backlog/test/performance-ranking.test.ts`
 
-- [ ] 2.1 Implement the bounded `performance_evidence` tool contract with project validation, the
+- [x] 2.1 Implement the bounded `performance_evidence` tool contract with project validation, the
       caller's scheduled-job marker, the derived window instant (resume, next, first run, replay,
       discarded cursor), the four window selectors, source coverage, exclusion inputs, missing-source
       diagnostics, and one remedy on required-source failure. Test a late delivery, a retry resolving to
@@ -30,21 +30,21 @@ committed contracts. The serial integration tail owns shared Host registration a
       `recover` remedy, recovery of two missed periods followed by a successful next daily run, an
       unbound caller, a disabled job, an unsupported window, a missing root, a failed required source, and
       an absent optional source.
-- [ ] 2.2 Combine available session, workflow phase, review, build, test, CI, and interaction evidence
+- [x] 2.2 Combine available session, workflow phase, review, build, test, CI, and interaction evidence
       through read-only adapters. Preserve source provenance and unknown values. Verify that publication
       time is distinguished from final review completion and that absent UI or CI evidence remains unknown.
-- [ ] 2.3 Implement independent task identification, supported dependency reconstruction, attainable
+- [x] 2.3 Implement independent task identification, supported dependency reconstruction, attainable
       baseline selection, and counterfactual critical-path calculations. Test a 12-minute review reduced
       to six minutes alongside ten-minute tests, a non-critical build, a dependent start, and an
       unsupported dependency assumption.
-- [ ] 2.4 Compute confirmed and estimated owner savings, engineering task-minutes, and native resource
+- [x] 2.4 Compute confirmed and estimated owner savings, engineering task-minutes, and native resource
       impacts separately. Test ten overlapping tasks with ten minutes of owner savings and 100 task-minutes
       of engineering savings, partial overlaps, owner-decision waits, and increased resource use.
-- [ ] 2.5 Implement the evidence register, shared-cause grouping, independent sample counts, initial
+- [x] 2.5 Implement the evidence register, shared-cause grouping, independent sample counts, initial
       thresholds, uncertainty calculation, source references, and baseline precedence. Test the 3/10/20
       sample boundaries, asymmetric samples, 80% coverage, 25% uncertainty, unsupported budgets, and
       missing factor evidence.
-- [ ] 2.6 Implement the contender band, one comparison mode, conservative owner ordering, separate
+- [x] 2.6 Implement the contender band, one comparison mode, conservative owner ordering, separate
       throughput ordering, supported cost and ROI calculations, deterministic ties, and measurement-gap
       exposure ranking. Verify that a missing direct measurement cannot promote a better-instrumented
       cheap candidate, that unmeasured exposure is never presented as recoverable time, that an unknown
