@@ -7,18 +7,19 @@
  * the change's mockups directory, not README.md; when the original is readable
  * its SHA-256 must match.
  *
- * Citations are plain or inline-code paths, never Markdown links: fenced code,
- * link definitions, and all link syntax are stripped before the exact copy or
- * checklist path is looked for in proposal.md, design.md, tasks.md, and the
- * applicable Visual contract. The Visual contract is the delta spec's normally,
- * or design.md's under a top-level `skip_specs: true`.
+ * Citations are plain paths or exact inline-code spans, never Markdown links:
+ * HTML comments, fenced and indented code, link definitions, and link syntax
+ * are masked before the exact copy or checklist path is looked for in
+ * proposal.md, design.md, tasks.md, and the applicable Visual contract. The
+ * Visual contract is the delta spec's normally, or design.md's under a
+ * top-level `skip_specs: true`.
  *
  * A change without a mockups/README.md records no mockup and passes.
  */
 
 import { createHash } from 'node:crypto'
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
-import { basename, join, posix, relative } from 'node:path'
+import { basename, isAbsolute, join, posix, relative, resolve, sep } from 'node:path'
 import { parse as parseYaml } from 'yaml'
 
 /** One check result: the recorded path and the named problems. */
@@ -30,7 +31,6 @@ export interface DesignMockupResult {
 const CHANGE_NAME = /^[a-z0-9]+(?:-[a-z0-9]+)*$/u
 const MOCKUP_LINE = /^\s*mockup:\s*(.+?)\s*$/imu
 const SOURCE_LINE = /^\s*source:\s*(.+?)\s*$/imu
-const INLINE_CODE_SPAN = /`([^`\n]+)`/gu
 const TASK_ITEM = /^\s*-\s*\[[ xX]\]\s*\d+\.\d+\s+(.+)$/u
 const VISUAL_CONTRACT_REQUIREMENT = /^###\s+Requirement:\s*Visual contract\s*$/iu
 const REQUIREMENT = /^###\s+Requirement:/u
@@ -40,23 +40,16 @@ const CHECKLIST_ITEM = /^\s*(?:(?:[-*]|\d+\.)\s+\[[ xX]\]\s+\S|(?:[-*]|\d+\.)\s+
 const ENUMERATED_WIDTH =
   /((?:(?:\d{3,4})\s*(?:(?:,|\band\b|\bor\b|&|to|through|–|—|-)\s*)+)*\d{3,4})\s*px/giu
 const PATH_RUN = /(?:\.{1,2}\/)?(?:[A-Za-z0-9._-]+\/)+[A-Za-z0-9._-]+/gu
-const FENCED_CODE = /^[ \t]*(?:```|~~~)[^\n]*\n[\s\S]*?^[ \t]*(?:```|~~~)[ \t]*$/gmu
-const LINK_DEFINITION = /^\s{0,3}\[[^\]]+\]:.*$/gmu
-const INLINE_LINK = /\[[^\]]*\]\([^)]*\)/gu
-const INLINE_LINK_TARGET = /\[[^\]]*\]\(\s*(<[^>]+>|[^)\s]+)(?:\s+(?:"[^"]*"|'[^']*'))?\s*\)/gu
-const HTML_COMMENT = /<!--[\s\S]*?-->/gu
-const REFERENCE_LINK = /\[[^\]]*\]\[[^\]]*\]/gu
-const BRACKET_LABEL = /\[[^\]]*\]/gu
+const COMPARE_IMPLEMENTATION =
+  /\bcompare\s+(?:the\s+)?(?:implementation|implemented(?:\s+[\p{L}][\p{L}\p{N}_-]*){0,4})\s+(?:with|against)\b/iu
+const VERIFY_IMPLEMENTATION_MATCHES =
+  /\bverify\s+(?:that\s+)?(?:the\s+)?(?:implementation|implemented(?:\s+[\p{L}][\p{L}\p{N}_-]*){0,4})\s+matches\b/iu
 const IMPLEMENTATION_WORD = /\b(?:implementation|implemented)\b/iu
 const MEDIA_FILENAME =
   /(?:"[^"\n]*?\.(?:html?|png|jpe?g|webp|gif|svg|mp4|mov|webm|pdf)"|'[^'\n]*?\.(?:html?|png|jpe?g|webp|gif|svg|mp4|mov|webm|pdf)'|\b[A-Za-z0-9._-]+\.(?:html?|png|jpe?g|webp|gif|svg|mp4|mov|webm|pdf)\b)/giu
 
 function normalizePath(path: string): string {
   return posix.normalize(path.replaceAll('\\', '/')).replace(/^\.\//u, '')
-}
-
-function stripFragmentQuery(path: string): string {
-  return path.split('#')[0]?.split('?')[0] ?? ''
 }
 
 /** Strip one matching pair of outer single or double quotes. */
@@ -119,7 +112,9 @@ function machineValue(text: string, pattern: RegExp): MachineValue {
     const value = stripOuterQuotes(code[1] ?? '')
     return { value: value === '' ? null : value, invalid: false }
   }
-  if (content.includes('`') || /[[\]]/u.test(content)) return { value: null, invalid: true }
+  if (content.includes('`') || /\]\s*[([\]]/u.test(content) || /^\[.*\]$/u.test(content)) {
+    return { value: null, invalid: true }
+  }
   const value = stripOuterQuotes(content)
   return { value: value === '' ? null : value, invalid: false }
 }
@@ -183,57 +178,240 @@ function declaresSkipSpecs(root: string, changeDir: string): boolean {
   }
 }
 
-/**
- * Strip fenced code, link definition lines, and all Markdown link syntax
- * (labels and targets) so only plain or inline-code paths remain.
- */
-function plainText(text: string): string {
-  return text
-    .replace(HTML_COMMENT, ' ')
-    .replace(FENCED_CODE, ' ')
-    .replace(LINK_DEFINITION, ' ')
-    .replace(INLINE_LINK, ' ')
-    .replace(REFERENCE_LINK, ' ')
-    .replace(BRACKET_LABEL, ' ')
-}
-
-/** Inline Markdown link targets outside comments, code spans, fenced code, and definition lines. */
-function inlineTargets(text: string): string[] {
-  const body = text
-    .replace(HTML_COMMENT, ' ')
-    .replace(FENCED_CODE, ' ')
-    .replace(LINK_DEFINITION, ' ')
-    .replace(INLINE_CODE_SPAN, ' ')
-  return [...body.matchAll(INLINE_LINK_TARGET)].map((match) =>
-    normalizePath(stripFragmentQuery((match[1] ?? '').replace(/^<|>$/gu, '').trim())),
-  )
+function maskNonNewlines(segment: string): string {
+  return segment.replace(/[^\n]/gu, ' ')
 }
 
 /**
- * True when the document cites one of the allowed paths as a plain path, an
- * exact inline-code path (which may contain spaces), or the target of an inline
- * Markdown link resolved against the document directory. A link label, a code
- * span containing link syntax, and every reference-style definition are never
- * citations.
+ * Mask HTML comments, fenced (3+ backticks or tildes, closed by the same
+ * character at equal or greater length, unclosed to EOF) and indented code,
+ * and reference definition lines before any citation is looked for.
  */
-function namesPath(text: string, allowed: readonly string[], documentPath = ''): boolean {
-  const body = plainText(text)
-  for (const match of body.matchAll(INLINE_CODE_SPAN)) {
-    const value = normalizePath((match[1] ?? '').trim())
-    if (allowed.includes(value)) return true
-  }
-  const documentDirectory = documentPath === '' ? '' : posix.dirname(normalizePath(documentPath))
-  for (const target of inlineTargets(text)) {
-    if (documentDirectory === '') {
-      if (allowed.includes(target)) return true
+function maskBlocks(text: string): string {
+  const lines = text.match(/[^\n]*\n|[^\n]+$/gu) ?? []
+  const out: string[] = []
+  let fence: { char: string; length: number } | null = null
+  let inComment = false
+  for (const rawLine of lines) {
+    const newline = rawLine.endsWith('\n') ? '\n' : ''
+    const line = newline === '' ? rawLine : rawLine.slice(0, -1)
+    if (fence !== null) {
+      out.push(maskNonNewlines(line) + newline)
+      const closing = /^ {0,3}(`{3,}|~{3,})[ \t]*\r?$/u.exec(line)
+      if (
+        closing !== null &&
+        closing[1]?.[0] === fence.char &&
+        (closing[1]?.length ?? 0) >= fence.length
+      ) {
+        fence = null
+      }
       continue
     }
-    const resolved = target.startsWith('openspec/')
-      ? target
-      : posix.normalize(posix.join(documentDirectory, target))
-    if (allowed.includes(resolved)) return true
+    if (!inComment) {
+      const opening = /^ {0,3}(`{3,}|~{3,})/u.exec(line)
+      if (opening !== null) {
+        const marker = opening[1] ?? ''
+        fence = { char: marker[0] ?? '`', length: marker.length }
+        out.push(maskNonNewlines(line) + newline)
+        continue
+      }
+      if (/^(?: {4}|\t)/u.test(line)) {
+        out.push(maskNonNewlines(line) + newline)
+        continue
+      }
+    }
+    let maskedLine = ''
+    let index = 0
+    while (index < line.length) {
+      if (inComment) {
+        const close = line.indexOf('-->', index)
+        if (close === -1) {
+          maskedLine += maskNonNewlines(line.slice(index))
+          index = line.length
+        } else {
+          maskedLine += maskNonNewlines(line.slice(index, close + 3))
+          index = close + 3
+          inComment = false
+        }
+      } else {
+        const open = line.indexOf('<!--', index)
+        if (open === -1) {
+          maskedLine += line.slice(index)
+          index = line.length
+        } else {
+          maskedLine += line.slice(index, open)
+          maskedLine += maskNonNewlines(line.slice(open, open + 4))
+          index = open + 4
+          inComment = true
+        }
+      }
+    }
+    out.push(maskedLine + newline)
   }
-  const prose = body.replace(INLINE_CODE_SPAN, ' ')
+  return out.join('').replace(/^[ \t]{0,3}\[[^\]\n]+\]:[^\n]*$/gmu, (line) => maskNonNewlines(line))
+}
+
+function findClosingBackticks(text: string, start: number, length: number): number {
+  let index = start
+  while (index < text.length) {
+    if (text[index] === '`') {
+      let end = index
+      while (end < text.length && text[end] === '`') end++
+      if (end - index === length) return index
+      index = end
+    } else {
+      index++
+    }
+  }
+  return -1
+}
+
+function findLabelEnd(text: string, open: number): number {
+  let depth = 0
+  let index = open
+  while (index < text.length) {
+    const ch = text[index]
+    if (ch === '\\') {
+      index += 2
+      continue
+    }
+    if (ch === '`') {
+      let runEnd = index
+      while (runEnd < text.length && text[runEnd] === '`') runEnd++
+      const close = findClosingBackticks(text, runEnd, runEnd - index)
+      index = close === -1 ? runEnd : close + (runEnd - index)
+      continue
+    }
+    if (ch === '[') depth++
+    if (ch === ']') {
+      depth--
+      if (depth === 0) return index
+    }
+    index++
+  }
+  return -1
+}
+
+function findParenEnd(text: string, open: number): number {
+  let depth = 0
+  let index = open
+  while (index < text.length) {
+    const ch = text[index]
+    if (ch === '\\') {
+      index += 2
+      continue
+    }
+    if (ch === '<') {
+      const end = text.indexOf('>', index + 1)
+      if (end !== -1) {
+        index = end + 1
+        continue
+      }
+    }
+    if (ch === '"' || ch === "'") {
+      let end = index + 1
+      while (end < text.length && text[end] !== ch && text[end] !== '\n') {
+        if (text[end] === '\\') end++
+        end++
+      }
+      if (end < text.length && text[end] === ch) {
+        index = end + 1
+        continue
+      }
+    }
+    if (ch === '(') depth++
+    if (ch === ')') {
+      depth--
+      if (depth === 0) return index
+    }
+    index++
+  }
+  return -1
+}
+
+interface CitationScan {
+  readonly inlineCode: readonly string[]
+  readonly prose: string
+}
+
+/**
+ * Split Markdown into exact inline-code span contents and ordinary prose.
+ * Links (inline, reference, and bracket labels) are masked whole, including
+ * code spans inside their labels and their destinations/titles; code spans
+ * consume link syntax inside them as literal content.
+ */
+function scanCitations(text: string): CitationScan {
+  const masked = maskBlocks(text)
+  const inlineCode: string[] = []
+  let prose = ''
+  let index = 0
+  while (index < masked.length) {
+    const ch = masked[index]
+    if (ch === '`') {
+      let runEnd = index
+      while (runEnd < masked.length && masked[runEnd] === '`') runEnd++
+      const length = runEnd - index
+      const close = findClosingBackticks(masked, runEnd, length)
+      if (close === -1) {
+        prose += masked.slice(index, runEnd)
+        index = runEnd
+        continue
+      }
+      inlineCode.push(masked.slice(runEnd, close))
+      prose += ' '
+      index = close + length
+      continue
+    }
+    if (ch === '[') {
+      const labelEnd = findLabelEnd(masked, index)
+      if (labelEnd === -1) {
+        prose += ch
+        index++
+        continue
+      }
+      let after = labelEnd + 1
+      while (after < masked.length && (masked[after] === ' ' || masked[after] === '\t')) after++
+      if (masked[after] === '(') {
+        const parenEnd = findParenEnd(masked, after)
+        const end = parenEnd === -1 ? masked.length : parenEnd + 1
+        prose += maskNonNewlines(masked.slice(index, end))
+        index = end
+        continue
+      }
+      if (masked[after] === '[') {
+        let endRef = after + 1
+        while (endRef < masked.length) {
+          if (masked[endRef] === '\\') {
+            endRef += 2
+            continue
+          }
+          if (masked[endRef] === ']') break
+          endRef++
+        }
+        const end = endRef < masked.length ? endRef + 1 : masked.length
+        prose += maskNonNewlines(masked.slice(index, end))
+        index = end
+        continue
+      }
+      prose += maskNonNewlines(masked.slice(index, labelEnd + 1))
+      index = labelEnd + 1
+      continue
+    }
+    prose += ch
+    index++
+  }
+  return { inlineCode, prose }
+}
+
+/**
+ * True when the document cites one of the allowed paths as a plain path or an
+ * exact inline-code span (which may contain spaces or brackets).
+ */
+function namesPath(text: string, allowed: readonly string[]): boolean {
+  const { inlineCode, prose } = scanCitations(text)
+  for (const code of inlineCode) {
+    if (allowed.includes(normalizePath(code.trim()))) return true
+  }
   for (const match of prose.matchAll(PATH_RUN)) {
     const token = normalizePath(match[0].replace(/[.,;:!?]+$/u, ''))
     if (allowed.includes(token)) return true
@@ -243,7 +421,7 @@ function namesPath(text: string, allowed: readonly string[], documentPath = ''):
 
 /** Plain prose with links, inline code, and media filenames removed. */
 function implementationProse(text: string): string {
-  return plainText(text).replace(INLINE_CODE_SPAN, ' ').replace(MEDIA_FILENAME, ' ')
+  return scanCitations(text).prose.replace(MEDIA_FILENAME, ' ')
 }
 
 interface DraftRecord {
@@ -272,7 +450,15 @@ function draftRecord(root: string, name: string): DraftRecord {
   if (machine.value.toLowerCase() === 'none') {
     return { declared: true, path: null, error: null }
   }
-  return { declared: true, path: normalizePath(machine.value), error: null }
+  const canonical = workspaceRelativePath(root, machine.value)
+  if (canonical === null) {
+    return {
+      declared: true,
+      path: null,
+      error: `${draftPath} \`mockup:\` ${machine.value} is outside the workspace; record a path inside the repository`,
+    }
+  }
+  return { declared: true, path: canonical, error: null }
 }
 
 /** Non-README files already present under the change's mockups directory. */
@@ -285,18 +471,12 @@ function orphanMockupFiles(root: string, changeDir: string): string[] {
   )
 }
 
-/** The workspace-relative form of a recorded path, absolute paths included. */
-function workspaceRelativePath(root: string, path: string): string {
-  const normalized = normalizePath(path)
-  if (normalized.startsWith('/') || /^[A-Za-z]:\//u.test(normalized)) {
-    return normalizePath(relative(root, normalized))
-  }
-  return normalized
-}
-
-/** The README source names the same approved mockup as the draft path. */
-function sameApprovedMockup(root: string, source: string, draftPath: string): boolean {
-  return workspaceRelativePath(root, source) === workspaceRelativePath(root, draftPath)
+/** The canonical workspace-relative POSIX path, or null when it leaves the workspace. */
+function workspaceRelativePath(root: string, recorded: string): string | null {
+  const target = resolve(root, recorded.replaceAll('\\', '/'))
+  const rel = relative(root, target)
+  if (rel === '' || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return null
+  return normalizePath(rel)
 }
 
 /**
@@ -335,7 +515,7 @@ function checkCapture(
       ? `${changeDir}/${copyRelative}`
       : null
   const copyName = copyPath === null ? null : basename(copyPath)
-  const source = sourceValue === null ? null : normalizePath(sourceValue)
+  const source = sourceValue === null ? null : workspaceRelativePath(root, sourceValue)
   const approved = draftPath ?? source
 
   if (copyMachine.invalid) {
@@ -359,13 +539,16 @@ function checkCapture(
       `${readmePath} \`source:\` must be exactly one plain path or one inline-code path; a link or composite value is not accepted`,
     )
   }
+  if (sourceValue !== null && source === null) {
+    problems.push(
+      `${readmePath} \`source:\` ${sourceValue} is outside the workspace; record a path inside the repository`,
+    )
+  }
 
-  if (draftPath !== null && sourceValue !== null) {
-    if (!sameApprovedMockup(root, sourceValue, draftPath)) {
-      problems.push(
-        `${readmePath} source ${sourceValue} does not identify the draft-approved ${draftPath}; the tracked copy is stale`,
-      )
-    }
+  if (draftPath !== null && sourceValue !== null && source !== null && source !== draftPath) {
+    problems.push(
+      `${readmePath} source ${sourceValue} does not identify the draft-approved ${draftPath}; the tracked copy is stale`,
+    )
   }
 
   const copyAllowed =
@@ -406,14 +589,14 @@ function checkCapture(
 
   const checklistAllowed = ['mockups/README.md', readmePath]
   const allowed = [...copyAllowed, ...checklistAllowed]
-  const cites = (text: string | undefined, documentPath: string): boolean =>
-    text !== undefined && namesPath(text, allowed, documentPath)
+  const cites = (text: string | undefined): boolean =>
+    text !== undefined && namesPath(text, allowed)
   const copyLabel = copyAllowed[0] ?? 'mockups/<tracked file>'
   for (const artifact of ['proposal.md', 'design.md', 'tasks.md']) {
     const path = `${changeDir}/${artifact}`
-    if (!cites(readText(root, path), path)) {
+    if (!cites(readText(root, path))) {
       problems.push(
-        `${path} does not name ${copyLabel} or mockups/README.md as a plain path or exact inline link; link labels, reference definitions, fenced code, and HTML comments do not count`,
+        `${path} does not name ${copyLabel} or mockups/README.md as a plain path or exact inline-code span (put names with spaces or brackets in inline code); Markdown links, link labels, reference definitions, fenced code, and HTML comments do not count`,
       )
     }
   }
@@ -422,9 +605,9 @@ function checkCapture(
   if (declaresSkipSpecs(root, changeDir)) {
     const designPath = `${changeDir}/design.md`
     const designContract = visualContractSection(readText(root, designPath) ?? '')
-    if (designContract === undefined || !cites(designContract, designPath)) {
+    if (designContract === undefined || !cites(designContract)) {
       problems.push(
-        `${designPath} has no Visual contract section naming ${copyLabel} or mockups/README.md as a plain path or exact inline link`,
+        `${designPath} has no Visual contract section naming ${copyLabel} or mockups/README.md as a plain path or exact inline-code span (put names with spaces or brackets in inline code)`,
       )
     } else {
       contracts.push({ text: designContract, path: designPath })
@@ -438,9 +621,9 @@ function checkCapture(
       const contract = visualContractRequirement(readText(root, path) ?? '')
       if (contract !== undefined) contracts.push({ text: contract, path })
     }
-    if (!contracts.some((contract) => cites(contract.text, contract.path))) {
+    if (!contracts.some((contract) => cites(contract.text))) {
       problems.push(
-        `${changeDir}/specs/<capability>/spec.md has no Visual contract requirement naming ${copyLabel} or mockups/README.md as a plain path or exact inline link`,
+        `${changeDir}/specs/<capability>/spec.md has no Visual contract requirement naming ${copyLabel} or mockups/README.md as a plain path or exact inline-code span (put names with spaces or brackets in inline code)`,
       )
     }
   }
@@ -454,15 +637,12 @@ function checkCapture(
     const text = task[1] ?? ''
     // The implementation and the recorded copy must be the two objects of one
     // comparison construction, not independent words in the same line.
-    const comparison =
-      /\b(?:compare|verify)\b[^.]{0,80}\b(?:implementation|implemented)\b[^.]{0,80}\b(?:with|against|matches)\b/iu.exec(
-        text,
-      )
+    const comparison = COMPARE_IMPLEMENTATION.exec(text) ?? VERIFY_IMPLEMENTATION_MATCHES.exec(text)
     if (comparison === null) return false
     const window = text.slice(comparison.index, comparison.index + 240)
     if (!IMPLEMENTATION_WORD.test(implementationProse(window))) return false
-    if (!namesPath(window, copyAllowed, tasksPath)) return false
-    return widths.every((width) => new RegExp(`(?:^|[^0-9])${width}(?![0-9])`, 'u').test(text))
+    if (!namesPath(window, copyAllowed)) return false
+    return widths.every((width) => new RegExp(`(?:^|[^0-9])${width}(?![0-9])`, 'u').test(window))
   })
   if (!visualTask) {
     const widthText = widths.length === 0 ? 'the contract widths' : `${widths.join(', ')} px`

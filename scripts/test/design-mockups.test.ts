@@ -1,6 +1,6 @@
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { dirname, join, relative } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { main } from '../check-design-mockups.ts'
 import { checkDesignMockups } from '../lib/design-mockups.ts'
@@ -123,7 +123,7 @@ describe('strict mockup capture contract', () => {
 
   it('fails a malformed draft mockup value instead of reporting no mockup', () => {
     for (const value of [
-      '.dsh/design/panel [approved].html',
+      '`.dsh/design/review.html` extra',
       '[approved](.dsh/design/review.html)',
     ]) {
       const root = workspace()
@@ -145,6 +145,38 @@ describe('strict mockup capture contract', () => {
     expect(problems).toContain('does not identify the draft-approved')
   })
 
+  it('compares draft, source, and citation paths case-sensitively', () => {
+    const draftCase = workspace()
+    captured(draftCase)
+    draft(draftCase, '.dsh/design/Review.html')
+    expect(checkDesignMockups(draftCase, NAME).problems.join('\n')).toContain(
+      'does not identify the draft-approved',
+    )
+
+    const sourceCase = workspace()
+    captured(sourceCase)
+    draft(sourceCase, '.dsh/design/review.html')
+    write(
+      sourceCase,
+      `${CHANGE_DIR}/mockups/README.md`,
+      '# Checklist\n\nmockup: mockups/review.html\nsource: .dsh/Design/review.html\n\n1. **Table.** Columns and groups match.\n',
+    )
+    expect(checkDesignMockups(sourceCase, NAME).problems.join('\n')).toContain(
+      'does not identify the draft-approved',
+    )
+
+    const citationCase = workspace()
+    captured(citationCase)
+    write(citationCase, `${CHANGE_DIR}/proposal.md`, 'See mockups/Review.html.\n')
+    write(citationCase, `${CHANGE_DIR}/design.md`, 'See `mockups/Review.html`.\n')
+    expect(checkDesignMockups(citationCase, NAME).problems.join('\n')).toContain(
+      `${CHANGE_DIR}/proposal.md does not name`,
+    )
+    expect(checkDesignMockups(citationCase, NAME).problems.join('\n')).toContain(
+      `${CHANGE_DIR}/design.md does not name`,
+    )
+  })
+
   it('uses a readable draft original when source: is absent', () => {
     const root = workspace()
     captured(root)
@@ -156,6 +188,54 @@ describe('strict mockup capture contract', () => {
     draft(root, '.dsh/design/review.html')
     write(root, '.dsh/design/review.html', 'mockup-bytes-html')
     expect(checkDesignMockups(root, NAME).problems).toEqual([])
+  })
+
+  it('canonicalizes absolute draft and source paths inside the workspace and checks their hash', () => {
+    const absoluteDraft = workspace()
+    captured(absoluteDraft)
+    write(absoluteDraft, '.dsh/design/review.html', 'original-bytes')
+    draft(absoluteDraft, join(absoluteDraft, '.dsh/design/review.html'))
+    expect(checkDesignMockups(absoluteDraft, NAME).problems.join('\n')).toContain('differs from')
+
+    const absoluteSource = workspace()
+    captured(absoluteSource)
+    write(absoluteSource, '.dsh/design/review.html', 'original-bytes')
+    write(
+      absoluteSource,
+      `${CHANGE_DIR}/mockups/README.md`,
+      `# Checklist\n\nmockup: mockups/review.html\nsource: ${join(absoluteSource, '.dsh/design/review.html')}\n\n1. **Table.** Columns and groups match.\n`,
+    )
+    expect(checkDesignMockups(absoluteSource, NAME).problems.join('\n')).toContain('differs from')
+    write(absoluteSource, '.dsh/design/review.html', 'mockup-bytes-html')
+    expect(checkDesignMockups(absoluteSource, NAME).problems).toEqual([])
+  })
+
+  it('refuses absolute and parent-escaping draft and source paths outside the workspace', () => {
+    const outside = workspace()
+    const external = join(outside, '.dsh/design/review.html')
+    write(outside, '.dsh/design/review.html', 'mockup-bytes-html')
+
+    for (const recorded of [external, relative(workspace(), external).replaceAll('\\', '/')]) {
+      const root = workspace()
+      captured(root)
+      draft(root, recorded)
+      const draftProblems = checkDesignMockups(root, NAME).problems.join('\n')
+      expect(draftProblems, recorded).toContain('outside the workspace')
+      expect(draftProblems, recorded).not.toContain('differs from')
+      expect(main([NAME], root), recorded).toBe(1)
+
+      const sourceRoot = workspace()
+      captured(sourceRoot)
+      write(
+        sourceRoot,
+        `${CHANGE_DIR}/mockups/README.md`,
+        `# Checklist\n\nmockup: mockups/review.html\nsource: ${recorded}\n\n1. **Table.** Columns and groups match.\n`,
+      )
+      const sourceProblems = checkDesignMockups(sourceRoot, NAME).problems.join('\n')
+      expect(sourceProblems, recorded).toContain('outside the workspace')
+      expect(sourceProblems, recorded).not.toContain('differs from')
+      expect(main([NAME], sourceRoot), recorded).toBe(1)
+    }
   })
 
   it('refuses a missing copy and an empty copy', () => {
@@ -230,18 +310,24 @@ describe('strict mockup capture contract', () => {
     }
   })
 
-  it('accepts inline links to the exact copy and refuses wrong targets', () => {
+  it('accepts exact plain and inline-code citations and refuses Markdown links and wrong targets', () => {
     const root = workspace()
     captured(root)
     for (const citation of [
-      '[mockup](mockups/review.html)',
-      '[mockup](mockups/review.html#design)',
-      '[checklist](mockups/README.md)',
+      'See mockups/review.html.',
+      'See `mockups/review.html` and `mockups/README.md`.',
+      'See openspec/changes/sample-change/mockups/review.html.',
+      'See `mockups/README.md`.',
     ]) {
       write(root, `${CHANGE_DIR}/proposal.md`, `${citation}\n`)
       expect(checkDesignMockups(root, NAME).problems, citation).toEqual([])
     }
     for (const citation of [
+      '[mockup](mockups/review.html)',
+      '[mockup](mockups/review.html#design)',
+      '[checklist](mockups/README.md)',
+      '[mockup](../sample-change/mockups/review.html)',
+      '[mockup](openspec/changes/sample-change/mockups/review.html)',
       '[mockups/review.html](mockups/review.html.bak)',
       '[mockup](mockups/review.html.png)',
       '[mockups/review.html](mockups/other.html)',
@@ -264,6 +350,25 @@ describe('strict mockup capture contract', () => {
     expect(checkDesignMockups(root, NAME).problems.join('\n')).toContain(
       `${CHANGE_DIR}/proposal.md does not name`,
     )
+  })
+
+  it('masks long, mismatched, tilde, unclosed fences and indented code', () => {
+    for (const text of [
+      '````md\nmockups/review.html\n````\n',
+      '~~~~md\nmockups/review.html\n~~~~\n',
+      '~~~md\nmockups/review.html\n~~~\n',
+      '````md\n```\nmockups/review.html\n````\n',
+      '```md\nmockups/review.html\n',
+      '    mockups/review.html\n',
+      '\tmockups/review.html\n',
+    ]) {
+      const root = workspace()
+      captured(root)
+      write(root, `${CHANGE_DIR}/proposal.md`, text)
+      expect(checkDesignMockups(root, NAME).problems.join('\n'), text).toContain(
+        `${CHANGE_DIR}/proposal.md does not name`,
+      )
+    }
   })
 
   it('refuses a check-only task and an implementation word from a link or filename', () => {
@@ -295,16 +400,23 @@ describe('strict mockup capture contract', () => {
   })
 
   it('refuses a composite machine-line value', () => {
-    const root = workspace()
-    captured(root)
-    write(
-      root,
-      `${CHANGE_DIR}/mockups/README.md`,
-      '# Checklist\n\nmockup: [`mockups/review.html`][selected]\n\n[selected]: mockups/approved.html\n\n1. **Table.** Columns and groups match.\n',
-    )
-    expect(checkDesignMockups(root, NAME).problems.join('\n')).toContain(
-      'must be exactly one plain path or one inline-code path',
-    )
+    for (const value of [
+      '[`mockups/review.html`][selected]',
+      '[mockup](mockups/review.html)',
+      '[mockup][selected]',
+      '[mockups/review.html]',
+    ]) {
+      const root = workspace()
+      captured(root)
+      write(
+        root,
+        `${CHANGE_DIR}/mockups/README.md`,
+        `# Checklist\n\nmockup: ${value}\n\n[selected]: mockups/approved.html\n\n1. **Table.** Columns and groups match.\n`,
+      )
+      expect(checkDesignMockups(root, NAME).problems.join('\n'), value).toContain(
+        'must be exactly one plain path or one inline-code path',
+      )
+    }
   })
 
   it('accepts an inline-code copy path containing a space', () => {
@@ -338,6 +450,41 @@ describe('strict mockup capture contract', () => {
     expect(checkDesignMockups(root, NAME).problems).toEqual([])
   })
 
+  it('accepts bracketed and spaced copy names from machine lines, inline-code citations, task, and hash', () => {
+    for (const copyName of ['review[1].html', 'sidebar review.html']) {
+      const root = workspace()
+      const copy = `mockups/${copyName}`
+      write(
+        root,
+        `${CHANGE_DIR}/mockups/README.md`,
+        `# Checklist\n\nmockup: ${copy}\nsource: .dsh/design/original.html\n\n1. **Table.** Columns and groups match.\n`,
+      )
+      write(root, `${CHANGE_DIR}/${copy}`, 'mockup-bytes')
+      write(root, '.dsh/design/original.html', 'mockup-bytes')
+      draft(root, '.dsh/design/original.html')
+      for (const artifact of ['proposal.md', 'design.md']) {
+        write(root, `${CHANGE_DIR}/${artifact}`, `See \`${copy}\`.\n`)
+      }
+      write(
+        root,
+        `${CHANGE_DIR}/specs/dashboard/spec.md`,
+        [
+          '## ADDED Requirements',
+          '',
+          '### Requirement: Visual contract',
+          `The \`${copy}\` is the visual contract; compare at 430, 500, and 700 px.`,
+          '',
+        ].join('\n'),
+      )
+      write(
+        root,
+        `${CHANGE_DIR}/tasks.md`,
+        `- [ ] 1.1 Compare the implementation with \`${copy}\` at 430, 500, and 700 px in both themes.\n`,
+      )
+      expect(checkDesignMockups(root, NAME).problems, copyName).toEqual([])
+    }
+  })
+
   it('refuses an opens-and-matches task that only mentions implementation later', () => {
     const root = workspace()
     captured(root)
@@ -351,18 +498,49 @@ describe('strict mockup capture contract', () => {
     )
   })
 
-  it('resolves spec link targets against the spec directory', () => {
+  it('requires a direct implementation comparison task verb', () => {
+    for (const task of [
+      'Verify the implementation loads with mockups/review.html as test data at 430, 500, and 700 px in both themes.',
+      'Verify the implementation uses mockups/review.html at 430, 500, and 700 px in both themes.',
+      'Verify the implementation opens with mockups/review.html at 430, 500, and 700 px in both themes.',
+      'Verify that mockups/review.html matches the implementation at 430, 500, and 700 px in both themes.',
+      'Compare the implementation uses mockups/review.html with the contract at 430, 500, and 700 px in both themes.',
+    ]) {
+      const root = workspace()
+      captured(root)
+      write(root, `${CHANGE_DIR}/tasks.md`, `- [ ] 1.1 ${task}\n`)
+      expect(checkDesignMockups(root, NAME).problems.join('\n'), task).toContain(
+        'no numbered visual verification task',
+      )
+    }
+  })
+
+  it('accepts verify-matches and plain implemented prose in the direct comparison', () => {
+    for (const task of [
+      'Verify that the implementation matches mockups/review.html at 430, 500, and 700 px in both themes.',
+      'Verify the implementation matches mockups/review.html at 430, 500, and 700 px in both themes.',
+      'Compare the implemented interface with mockups/review.html at 430, 500, and 700 px in both themes.',
+      'Compare implemented interface against mockups/review.html at 430, 500, and 700 px in both themes.',
+      'Verify the implemented interface matches mockups/review.html at 430, 500, and 700 px in both themes.',
+    ]) {
+      const root = workspace()
+      captured(root)
+      write(root, `${CHANGE_DIR}/tasks.md`, `- [ ] 1.1 ${task}\n`)
+      expect(checkDesignMockups(root, NAME).problems, task).toEqual([])
+    }
+  })
+
+  it('requires plain or inline-code citations in the spec Visual contract and refuses links', () => {
     const root = workspace()
     captured(root)
     const specPath = `${CHANGE_DIR}/specs/dashboard/spec.md`
+    const head = ['## ADDED Requirements', '', '### Requirement: Visual contract']
     write(
       root,
       specPath,
       [
-        '## ADDED Requirements',
-        '',
-        '### Requirement: Visual contract',
-        'The [reference](mockups/review.html) is the visual contract; compare at 430, 500, and 700 px.',
+        ...head,
+        'The [reference](../../mockups/review.html) is the visual contract; compare at 430, 500, and 700 px.',
         '',
       ].join('\n'),
     )
@@ -371,10 +549,28 @@ describe('strict mockup capture contract', () => {
       root,
       specPath,
       [
-        '## ADDED Requirements',
+        ...head,
+        'The [reference](openspec/changes/sample-change/mockups/review.html) is the visual contract; compare at 430, 500, and 700 px.',
         '',
-        '### Requirement: Visual contract',
-        'The [reference](../../mockups/review.html) is the visual contract; compare at 430, 500, and 700 px.',
+      ].join('\n'),
+    )
+    expect(checkDesignMockups(root, NAME).problems.join('\n')).toContain('no Visual contract')
+    write(
+      root,
+      specPath,
+      [
+        ...head,
+        'The `mockups/review.html` is the visual contract; compare at 430, 500, and 700 px.',
+        '',
+      ].join('\n'),
+    )
+    expect(checkDesignMockups(root, NAME).problems).toEqual([])
+    write(
+      root,
+      specPath,
+      [
+        ...head,
+        'The mockups/review.html is the visual contract; compare at 430, 500, and 700 px.',
         '',
       ].join('\n'),
     )
@@ -384,7 +580,11 @@ describe('strict mockup capture contract', () => {
   it('ignores HTML comments and code-style link examples as citations', () => {
     for (const citation of [
       '<!-- TODO [mockup](mockups/review.html) -->',
+      '<!-- mockups/review.html -->',
+      '<!--\nSee mockups/review.html.\n-->',
       '`[mockup](mockups/review.html)`',
+      '[`mockups/review.html`](mockups/other.html)',
+      '[`mockups/review.html`][id]\n\n[id]: mockups/other.html',
     ]) {
       const root = workspace()
       captured(root)
@@ -395,11 +595,19 @@ describe('strict mockup capture contract', () => {
     }
   })
 
-  it('accepts an inline link with a quoted title', () => {
-    const root = workspace()
-    captured(root)
-    write(root, `${CHANGE_DIR}/proposal.md`, '[reference](mockups/review.html "Approved")\n')
-    expect(checkDesignMockups(root, NAME).problems).toEqual([])
+  it('refuses Markdown links with quoted or parenthesized titles', () => {
+    for (const citation of [
+      '[reference](mockups/review.html "Approved")',
+      "[reference](mockups/review.html 'Approved')",
+      '[reference](mockups/review.html (Approved))',
+    ]) {
+      const root = workspace()
+      captured(root)
+      write(root, `${CHANGE_DIR}/proposal.md`, `${citation}\n`)
+      expect(checkDesignMockups(root, NAME).problems.join('\n'), citation).toContain(
+        `${CHANGE_DIR}/proposal.md does not name`,
+      )
+    }
   })
 
   it('refuses a missing visual verification task', () => {

@@ -1,5 +1,9 @@
-import { describe, expect, it } from 'vitest'
-import { scanMachinePaths, scanSecrets } from '../lib/scan.ts'
+import { execFileSync } from 'node:child_process'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+import { readRepositoryFiles, scanMachinePaths, scanSecrets } from '../lib/scan.ts'
 
 function file(path: string, content: string) {
   return { path, content }
@@ -9,6 +13,25 @@ function file(path: string, content: string) {
 // the fixture text inside this test file.
 const WINDOWS_PATH = ['C', ':', '\\', 'Users', '\\', 'Someone', '\\', 'repo'].join('')
 const POSIX_HOME_PATH = ['/', 'home', '/', 'someone', '/', 'project'].join('')
+const PRIVATE_KEY_MARKER = ['-----BEGIN', 'OPENSSH', 'PRIVATE KEY-----'].join(' ')
+
+const workspaces: string[] = []
+
+afterEach(() => {
+  for (const workspace of workspaces.splice(0)) rmSync(workspace, { recursive: true, force: true })
+})
+
+function tempRepo(): string {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-scan-'))
+  workspaces.push(root)
+  execFileSync('git', ['init', '-q'], { cwd: root })
+  return root
+}
+
+function writeFixture(root: string, path: string, content: string): void {
+  mkdirSync(dirname(join(root, path)), { recursive: true })
+  writeFileSync(join(root, path), content, 'utf8')
+}
 
 describe('scanMachinePaths', () => {
   it('accepts portable content', () => {
@@ -94,5 +117,62 @@ describe('answer-page machine-path exception', () => {
   it('still scans lock-listed vendored files for secrets', () => {
     const marker = ['-----BEGIN', 'OPENSSH', 'PRIVATE KEY-----'].join(' ')
     expect(scanSecrets([file(vendoredSkill, marker)])).toHaveLength(1)
+  })
+})
+
+describe('readRepositoryFiles', () => {
+  it('returns tracked and untracked non-ignored text files and skips ignored and openspec paths', () => {
+    const root = tempRepo()
+    writeFixture(
+      root,
+      '.gitignore',
+      '.huashu-design/\n.agents/\n.serena/\nignored-by-gitignore.md\n',
+    )
+    writeFixture(root, 'docs/tracked.md', `root: ${WINDOWS_PATH}\n`)
+    writeFixture(
+      root,
+      'packages/setup/node_modules/@dsh-studio/plugin-x/lib/index.js',
+      `${PRIVATE_KEY_MARKER}\n`,
+    )
+    writeFixture(root, 'docs/untracked.md', 'ordinary untracked note\n')
+    writeFixture(root, 'docs/отчёт с пробелом.md', 'unicode name\n')
+    writeFixture(root, '.huashu-design/out.md', 'ignored output\n')
+    writeFixture(root, '.agents/worktrees/old/x.md', 'ignored worktree\n')
+    writeFixture(root, '.serena/state.md', 'ignored serena state\n')
+    writeFixture(root, 'ignored-by-gitignore.md', 'ignored file\n')
+    writeFixture(root, 'openspec/changes/sample/proposal.md', 'openspec artifact\n')
+
+    execFileSync(
+      'git',
+      [
+        'add',
+        '--',
+        '.gitignore',
+        'docs/tracked.md',
+        'packages/setup/node_modules/@dsh-studio/plugin-x/lib/index.js',
+      ],
+      { cwd: root },
+    )
+
+    const files = readRepositoryFiles(root)
+    expect(files.map((entry) => entry.path).sort()).toEqual([
+      'docs/tracked.md',
+      'docs/untracked.md',
+      'docs/отчёт с пробелом.md',
+      'packages/setup/node_modules/@dsh-studio/plugin-x/lib/index.js',
+    ])
+    expect(scanMachinePaths(files).map((problem) => problem.path)).toEqual(['docs/tracked.md'])
+    expect(scanSecrets(files).map((problem) => problem.path)).toEqual([
+      'packages/setup/node_modules/@dsh-studio/plugin-x/lib/index.js',
+    ])
+  })
+
+  it('fails closed when git cannot list the repository', () => {
+    const notRepository = mkdtempSync(join(tmpdir(), 'dsh-scan-nogit-'))
+    workspaces.push(notRepository)
+    writeFixture(notRepository, 'README.md', 'not a repository\n')
+    expect(() => readRepositoryFiles(notRepository)).toThrow(
+      /cannot list repository files with git/u,
+    )
   })
 })

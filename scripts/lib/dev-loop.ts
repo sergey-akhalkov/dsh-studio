@@ -528,12 +528,25 @@ export function cliDisplay(resolution: CliResolution, version?: string): string 
 }
 
 /**
- * The text a Host rebuild appends so HMR recomposes. It is a standalone comment
- * line: a patch whose last line carries no final newline keeps its value.
+ * The full patch text after a Host rebuild so HMR recomposes: every previous
+ * generated trigger line is replaced by one comment numbered above the highest
+ * seen, so the bytes change across restarts without accumulating comments.
  */
-export function recompositionTrigger(existing: string, counter: number): string {
-  const separator = existing === '' || existing.endsWith('\n') ? '' : '\n'
-  return `${separator}# dev rebuild ${String(counter)}\n`
+export function recompositionTrigger(existing: string): string {
+  const generated = /^# dev rebuild (\d+)[ \t]*$/u
+  let highest = 0
+  const kept: string[] = []
+  for (const line of existing.split(/(?<=\n)/u)) {
+    const match = generated.exec(line.replace(/\r?\n$/u, ''))
+    if (match !== null) {
+      highest = Math.max(highest, Number(match[1]))
+    } else {
+      kept.push(line)
+    }
+  }
+  const body = kept.join('')
+  const separator = body === '' || body.endsWith('\n') ? '' : '\n'
+  return `${body}${separator}# dev rebuild ${String(highest + 1)}\n`
 }
 
 /** Definition ids whose live run reviews a change in this checkout. */

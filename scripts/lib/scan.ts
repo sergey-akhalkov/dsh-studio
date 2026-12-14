@@ -1,6 +1,7 @@
-import { readdirSync, readFileSync, statSync } from 'node:fs'
-import { join, relative } from 'node:path'
-import { rootDir, setupDir } from './workspace.ts'
+import { execFileSync } from 'node:child_process'
+import { readFileSync, statSync } from 'node:fs'
+import { join } from 'node:path'
+import { rootDir } from './workspace.ts'
 
 /** Text extensions this repository reviews; binaries and generated market files stay out of scans. */
 const TEXT_EXTENSIONS = new Set([
@@ -16,18 +17,6 @@ const TEXT_EXTENSIONS = new Set([
   '.svg',
   '.toml',
   '.ps1',
-])
-
-/** Directories with no reviewed source: VCS, dependencies, transient state, agent worktrees, generated publication. */
-const SKIP_DIRECTORIES = new Set([
-  '.git',
-  '.agents',
-  'node_modules',
-  '.tmp',
-  '.dsh',
-  'market',
-  'coverage',
-  '.vitest',
 ])
 
 const FORBIDDEN_FILENAMES = new Set([
@@ -93,34 +82,36 @@ function isTextFile(path: string): boolean {
   return dot !== -1 && TEXT_EXTENSIONS.has(path.slice(dot).toLowerCase())
 }
 
-function walk(directory: string, files: string[]): void {
-  if (!statSync(directory, { throwIfNoEntry: false })?.isDirectory()) return
-  for (const entry of readdirSync(directory, { withFileTypes: true })) {
-    const absolute = join(directory, entry.name)
-    if (entry.isDirectory()) {
-      // The setup bundle's vendored packages are reviewed source: keep scanning them.
-      if (SKIP_DIRECTORIES.has(entry.name) && absolute !== join(setupDir, 'node_modules')) continue
-      walk(absolute, files)
-    } else if (entry.isFile() && isTextFile(absolute)) {
-      files.push(absolute)
-    }
+/**
+ * Load every reviewed text file in the repository: tracked files plus
+ * untracked files Git does not ignore. Ignored local state (worktrees, skill
+ * output, scratch) stays out without duplicating `.gitignore` here.
+ */
+export function readRepositoryFiles(root: string = rootDir): RepositoryFile[] {
+  let output: string
+  try {
+    output = execFileSync(
+      'git',
+      ['-C', root, 'ls-files', '-z', '--cached', '--others', '--exclude-standard'],
+      { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 },
+    )
+  } catch (error) {
+    throw new Error(
+      `cannot list repository files with git in ${root}: ${error instanceof Error ? error.message : String(error)}`,
+    )
   }
-}
-
-/** Load every reviewed text file in the repository, excluding transient and VCS state. */
-export function readRepositoryFiles(): RepositoryFile[] {
-  const files: string[] = []
-  for (const entry of readdirSync(rootDir, { withFileTypes: true })) {
-    if (entry.name === 'openspec') continue
-    if (SKIP_DIRECTORIES.has(entry.name)) continue
-    const absolute = join(rootDir, entry.name)
-    if (entry.isDirectory()) walk(absolute, files)
-    else if (entry.isFile() && isTextFile(absolute)) files.push(absolute)
+  const files: RepositoryFile[] = []
+  const seen = new Set<string>()
+  for (const path of output.split('\0')) {
+    if (path === '' || seen.has(path)) continue
+    seen.add(path)
+    if (path === 'openspec' || path.startsWith('openspec/')) continue
+    if (!isTextFile(path)) continue
+    const absolute = join(root, path)
+    if (!statSync(absolute, { throwIfNoEntry: false })?.isFile()) continue
+    files.push({ path, content: readFileSync(absolute, 'utf8') })
   }
-  return files.map((path) => ({
-    path: relative(rootDir, path).replaceAll('\\', '/'),
-    content: readFileSync(path, 'utf8'),
-  }))
+  return files
 }
 
 /** Report absolute machine paths embedded in reviewed files. */
