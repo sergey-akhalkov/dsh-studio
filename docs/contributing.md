@@ -157,10 +157,10 @@ existing package shape (`packages/plugin-rust` for a Host-only bundle) and renam
 only connects an external MCP server can skip the TypeScript project entirely: keep `package.json`,
 `cordis.fragment.yml`, `locale/en.json`, and `icon.svg`, and skip `main`/`types`/`dsh.client`, `src/`,
 `lib/`, `tsconfig.json`, and the Client test. That shape may add a Host module later for an on-demand
-skill; see [plugins.md](plugins.md). Since the `lazy-only-mcp-servers` change, `packages/plugin-serena`
-and `packages/plugin-nuphus-mcp` are the guidance-only variety: one enabled guidance row, no adapter
-row, and the server configured by the setup's `dsh-studio-mcp-lazy` row; a bundle that owns its server
-may still declare the adapter row alone or beside its own guidance row.
+skill; see [plugins.md](plugins.md). `packages/plugin-serena` is the guidance-only variety: one
+enabled guidance row, no adapter row, and its server configured by the setup's
+`dsh-studio-mcp-lazy` row; a bundle that owns its server may still declare the adapter row alone or
+beside its own guidance row.
 
 Checklist:
 
@@ -200,8 +200,8 @@ Checklist:
    `^dsh-studio-[a-z0-9]+(?:-[a-z0-9]+)*$` and be globally unique. Omit `name` — the module specifier
    is derived from the owning package. A row may instead name the approved Harness adapter
    `@deepseek-ai/dsh-mcp-client`, on a configuration-only adapter or beside a code-bearing package's
-   own row; generation rejects any other foreign name. The setup's Nuphus and Serena bundles mount
-   only their guidance row; the adapter capability stays available for a bundle that owns its server.
+   own row; generation rejects any other foreign name. The setup's Serena bundle mounts only its
+   guidance row; the adapter capability stays available for a bundle that owns its server.
 3. **Host half** `src/host/index.ts`: export `name` (equal to the package name) and
    `apply(ctx: Context)`; no module-scope side effects. An inert `apply` is correct when all behavior
    is Client-side.
@@ -283,6 +283,15 @@ swaps the page through `/plugins/events` without a reload (0.23 s plugin mode, 2
 Host edit applies in place through a profile recomposition (3.67 s, 5.90 s in setup mode) with the
 session alive. The restart path is only the fallback when the trigger cannot be written; a review that
 appears before that fallback still defers it.
+
+The development reconciliation manages the exact retired standalone packages
+`@dsh-setup/plugin-delegation-rules`, `@dsh-studio/plugin-nuphus-mcp`, and
+`@dsh-setup/plugin-nuphus-mcp`: it removes their dependencies and bundle selections from a reused
+development profile and omits them from the read-only Desktop mirror, while preserving unrelated
+dependencies and bundles including an independently selected `@deepseek-ai/dsh-cua-bundle`. Retired
+patch entries with no current counterpart stay inert and are not rewritten. The removed plugin is not
+a development target: `--plugin plugin-nuphus-mcp` and either retired full package name are rejected
+as unknown before the host or watcher starts.
 
 **Applying a change to the live profile.** Check the profile's `dependencies."@dsh-studio/setup"` in
 the Harness home (`profiles/<name>/package.json`). A `link:` spec means the app reads this checkout:
@@ -611,6 +620,33 @@ lane handoff; one full `pnpm check` covers each integration batch on its pinned 
 authorized release's `pnpm validate` supplies it on the prepared tree: see
 [Verification cadence](#verification-cadence-and-measured-baseline).
 
+## Windows Workflows-view acceptance with Computer use
+
+Windows desktop control is supplied by the independent experimental DSH bundle
+`@deepseek-ai/dsh-cua-bundle`, selected by the profile and configured through its existing `ui-cua`
+row. Computer use is external to Chromium: it observes and drives the Chromium window, and its
+window-level accessibility tree is the visual evidence for the Workflows view. The setup and
+installer do not add, select, duplicate, or configure CUA: `dsh.json` and `install.ps1` keep their
+engine range and bundle lists unchanged, and the generated setup manifest and patch contain no CUA
+dependency, selection, or row. A throwaway Web profile needs no setup-provided CUA row.
+
+On Windows after a build, with an unlocked desktop session and built-in DSH Computer use available,
+create a throwaway `DSH_HOME` and a temporary workspace containing a fake OpenSpec change. Start an
+isolated Web host with the supported DSH version from that home, open the Web surface in Chromium,
+and inspect the expectations through `cua.getCapabilities()` and the window-level accessibility
+tree. The Workflows view must show the expected change and review state consistent with its route
+data. Never use, install into, restart, or reload the live Desktop profile or the live dev host.
+Record only sanitized evidence under the ignored `.tmp/nuphus-removal-acceptance/`: no machine
+paths, session ids, credentials, secrets, or private screenshots. If CUA or the desktop session is
+unavailable, leave the live acceptance task open rather than substituting a screenshot or text-only
+claim.
+
+For preservation, use a separate isolated throwaway profile fixture that already selects
+`@deepseek-ai/dsh-cua-bundle` with its `ui-cua` row. Before and after setup installation, its
+effective CUA config and the single `ui-cua` row must be identical, bundle order must be preserved,
+and the fixture's profile patch must remain byte-identical. This fixture is evidence only; the setup
+does not gain ownership of the bundle.
+
 ## Hard rules and gotchas
 
 - **Protect the Harness home.** An agent command must never delete, move, or wholesale reset
@@ -626,10 +662,11 @@ authorized release's `pnpm validate` supplies it on the prepared tree: see
   built bundles into that `DSH_HOME`, create a fake OpenSpec change in a temp workspace, and drive
   the scenarios (native task review with record plus committed approval, whole-spec review, a
   refused close with a missing record, a lane steer) through the composed runtime or the throwaway
-  web host. Verify the records, approvals, and the Workflows route's data; use the Nuphus MCP browser
-  (load the `nuphus-discipline` skill first) for the visual Workflows-view check, never the live
-  desktop profile. Never install into or reload
-  the live desktop profile for this, and always delete the temp home after the run.
+  web host. Verify the records, approvals, and the Workflows route's data; use built-in DSH Computer
+  use to inspect Chromium's accessibility tree for the Workflows view as described under
+  [Windows Workflows-view acceptance with Computer use](#windows-workflows-view-acceptance-with-computer-use).
+  Never install into, reload, or restart the live desktop profile or the live dev host for this, and
+  always delete the temp home after the run.
 - **Never hand-edit generated files** (`packages/*/cordis.patch.yml`, `packages/*/lib/**`,
   `packages/setup/package.json`, `packages/setup/cordis.patch.yml`,
   `packages/setup/node_modules/**`). Run `pnpm gen` and/or `pnpm build`, then commit the result.
@@ -654,8 +691,8 @@ authorized release's `pnpm validate` supplies it on the prepared tree: see
 - **Row ids are global** and match `^dsh-studio-...$`; a `defaults.yml` id may name a setup row only if
   that row exists, and ids must be unique. Plugin fragments cannot mount another package's code,
   except the approved `@deepseek-ai/dsh-mcp-client` adapter row, which a code-bearing package may
-  declare beside its own. The setup ships no static adapter row: its Nuphus and Serena bundles mount
-  one guidance row each and both servers come from `dsh-studio-mcp-lazy`.
+  declare beside its own. The setup ships no static adapter row: its Serena bundle mounts one
+  guidance row and only `serena` comes from `dsh-studio-mcp-lazy`.
 - **A configuration patch replaces the entire `config` object.** Every configuration default must
   restate the full config for its row; a disable default carries no config, and a setup-row disable
   is folded into the row's insert entry.
