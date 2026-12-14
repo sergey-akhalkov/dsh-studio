@@ -12,11 +12,12 @@ The integration review record is `.dsh/workflows/records/integration-review/<cha
 with rule `integration-review`, phase `integration`, scope `whole`, verdict `PASS`, `FINDINGS`, or
 `ERROR`, and digest `current-worktree`
 (`packages/plugin-workflows/assets/definitions/integration-review.json`).
-The gate decides its currentness with `verifyEvidence` at the scoped worktree digest
+The gate decides its currentness with `verifyEvidence` at the scoped worktree digest and, for a
+record that names a `reviewedHead`, with `reviewedRevisionError` for the committed inputs
 (`packages/plugin-workflows/src/host/evidence.ts`), and the agent archive requires a current `PASS`
 only when the task list is non-empty and fully checked and the installed definition is owned
-(`packages/plugin-workflows/src/host/index.ts:9183-9197`). The card already renders the live
-integration unit as `AI code review · N` (`openspec/specs/openspec-panel/spec.md:745-780`); no
+(`packages/plugin-workflows/src/host/index.ts:10101-10136`). The card already renders the live
+integration unit as `AI code review · N` (`openspec/specs/openspec-panel/spec.md:695-713`); no
 settled integration unit exists.
 
 ## Goals / Non-Goals
@@ -45,7 +46,7 @@ every numbered task is checked. Alternative: always show `AI integration review 
 on planning changes where the review is not required and invites a full-worktree review before the
 plan exists. Alternative: a neutral placeholder before the obligation, which adds a label for the
 same fact. Chosen: match `integrationArchiveRefusal` and the due-row rule
-(`packages/plugin-workflows/src/host/index.ts:9187`, `:11005-11013`), so the card never claims an
+(`packages/plugin-workflows/src/host/index.ts:10111-10127`, `:12052-12060`), so the card never claims an
 obligation the engine does not enforce.
 
 **D2 — Read the record and judge it at the gate's digest, not through the gate's PASS evidence.** The
@@ -60,7 +61,16 @@ verdict before the digest, so a `FINDINGS` or `ERROR` record never reaches curre
 would misread a current finding as outdated. Alternative: compare the change-artifact digest, which
 the worktree-bound record does not carry, so the comparison would never match. The computation needs
 the host git runner and the change's `tasks.md`; a failed computation marks the unit not current. The
-change-list snapshot's 5-second TTL keeps repeated reads cheap.
+same currentness also honors the archive gate's committed-revision restriction: after a matching
+digest, a record carrying `reviewedHead` reuses `reviewedRevisionError`, so the recorded revision
+must be contained in the current branch and no reviewed implementation path may have changed since
+it; a matching worktree alone never makes a named reviewed revision current. Repeated list reads are
+served by `WorkspaceReads` (`packages/plugin-openspec/src/host/workspace-reads.ts`): a successful
+read is retained for the current workspace version without a timer, a write advances that version
+or `fresh=1` bypasses the retained value, and identical reads already in flight are joined. Live
+liveness is polled separately every four seconds
+(`packages/plugin-openspec/src/client/index.tsx:1163-1164`), so the settled summary has no TTL of its
+own.
 
 **D3 — Resolve the definition and its ownership in the host wiring.** The summary function receives
 the installed `integration-review` definition's record evidence, or undefined, as an explicit
@@ -94,9 +104,10 @@ different states.
 
 ## Risks / Trade-offs
 
-- A cold list read on a large repository pays one scoped worktree digest per active change → the
-  5-second snapshot and the summary cache bound the frequency; measure the cost on this workspace
-  during apply and record the number here.
+- A cold list read on a large repository pays one scoped worktree digest per fully checked active
+  change while the integration obligation exists → the shared versioned change-list read
+  (`WorkspaceReads`, no TTL) and in-flight joining bound repeated reads; measure the cost on this
+  workspace during apply and record the number here.
 - A git failure makes the unit read `outdated` (`current: false`) instead of `passed` → the same
   disposition the gate takes; the button refreshes the review.
 - A customized `integration-review` definition changes the record path or rule → the summary reads

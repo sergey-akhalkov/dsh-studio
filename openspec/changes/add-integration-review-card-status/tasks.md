@@ -19,6 +19,11 @@
 - [x] 3.2 Run the two test files, the typecheck, and Biome for both packages; verify green.
 - [ ] 3.3 Run `pnpm check`; verify green or triage every failure as a flake or an owned defect, and record the measured cold-read cost in `design.md`.
 
+## 4. Follow-up — align `current` with committed inputs
+
+- [ ] 4.1 Align the integration summary `current` with the archive gate for a record carrying `reviewedHead`: after the digest matches, apply the same committed-input check by reusing `reviewedRevisionError` from `packages/plugin-workflows/src/host/evidence.ts`; verify `packages/plugin-workflows/test/review-status.test.ts` covers a committed implementation edit followed by a restored worktree, a not-contained or invalid `reviewedHead`, an unchanged reviewed revision, and a record without `reviewedHead`.
+- [ ] 4.2 After the source changes, run `pnpm build` and `pnpm gen`, commit the regenerated `packages/plugin-workflows/lib/**` and vendored `packages/setup/**` copies, and verify `pnpm gen:check` and `git diff --exit-code` show no drift.
+
 ## Workflow follow-up
 
 - Run the task reviews per section and the integration review during apply; a checked task needs a committed `reviews/<taskId>.json` PASS.
