@@ -113,7 +113,7 @@ async function readLiveProposals(input) {
         '--limit',
         String(PR_LIMIT),
         '--json',
-        'number,headRefName,body',
+        'number,headRefName,body,author',
     ]);
     if (listed.exitCode !== 0) {
         fail(`the open pull-request list could not be read: ${firstLine(listed.stderr)}`);
@@ -126,12 +126,19 @@ async function readLiveProposals(input) {
         fail(`the open pull-request list reached its ${String(PR_LIMIT)}-pull-request bound without proving absence; nothing was selected`);
     }
     const live = new Map();
+    const identity = await readIdentity(input.root);
     for (const entry of parsed) {
         if (!isRecord(entry))
             continue;
         const head = typeof entry.headRefName === 'string' ? entry.headRefName : '';
         if (!head.startsWith('automation/change/'))
             continue;
+        const author = isRecord(entry.author) && typeof entry.author.login === 'string'
+            ? entry.author.login
+            : undefined;
+        if (author !== undefined && identity !== undefined && !isAppLogin(author, identity.appLogin)) {
+            continue;
+        }
         const number = numberField(entry.number, 'an open pull request');
         const body = typeof entry.body === 'string' ? entry.body : '';
         for (const match of body.matchAll(REFS_OR_FIXES)) {

@@ -812,6 +812,80 @@ describe('eligible-change selection', () => {
       await readFile(join(root, 'openspec', 'changes', 'direct-plan', 'proposal.md'), 'utf8'),
     ).toContain('Fixes #7')
   })
+
+  it('direct entry recovers existing work without overwriting the plan, metadata, or fabricating earlier stages', async () => {
+    const root = await tempRoot()
+    await acquireRunLock(root, 'run-1')
+    await bindCheckout(root)
+    await writeIdentity(root, {
+      appLogin: 'dsh-agent[bot]',
+      ownerLogin: 'owner',
+      monitorLogin: 'dsh-agent[bot]',
+    })
+    const changeDirectory = join(root, 'openspec', 'changes', 'existing-direct')
+    await mkdir(changeDirectory, { recursive: true })
+    await writeFile(join(changeDirectory, 'proposal.md'), '# Existing plan\nFixes #7\n', 'utf8')
+    await writeFile(
+      join(changeDirectory, '.openspec.yaml'),
+      'schema: spec-driven\ncreated: 2025-01-01\nowner: keep-me\n',
+      'utf8',
+    )
+    const gitCalls: string[][] = []
+    const git = new Stub((command, args) => {
+      if (command !== 'git') return ok()
+      gitCalls.push([...args])
+      if (args[0] === 'fetch') return ok()
+      if (args[0] === 'rev-parse' && args[1] === '--verify') return ok(`${SHA}\n`)
+      if (args[0] === 'rev-parse') return ok(`${SHA}\n`)
+      if (args[0] === 'ls-tree') return ok('')
+      if (args[0] === 'switch') return ok()
+      return ok()
+    })
+    const gh = new Stub((command, args) => {
+      if (command === 'gh' && args[0] === 'api' && args.join(' ').includes('/timeline')) {
+        return ok(
+          JSON.stringify([
+            [
+              {
+                id: 501,
+                event: 'labeled',
+                label: { name: 'openspec-apply' },
+                actor: { login: 'owner' },
+                created_at: '2026-12-12T00:00:00Z',
+              },
+            ],
+          ]),
+        )
+      }
+      if (command === 'gh' && args[0] === 'api') return ok(JSON.stringify([[]]))
+      return ok('[]')
+    })
+    const result = await startDirectImplementation({
+      root,
+      config: configAt(root),
+      git,
+      gh,
+      token: 'token',
+      runId: 'run-1',
+      change: 'existing-direct',
+      issues: [7],
+      now: () => NOW,
+      clock: CLOCK,
+    })
+    expect(result).toMatchObject({ ok: true, branch: 'automation/impl/existing-direct' })
+    const switches = gitCalls.filter((args) => args[0] === 'switch')
+    expect(switches).toEqual([['switch', 'automation/impl/existing-direct']])
+    expect(await readFile(join(changeDirectory, 'proposal.md'), 'utf8')).toBe(
+      '# Existing plan\nFixes #7\n',
+    )
+    expect(await readFile(join(changeDirectory, '.openspec.yaml'), 'utf8')).toContain(
+      'owner: keep-me',
+    )
+    const journal = await readJournal(root)
+    expect((journal?.entries ?? []).map((entry) => `${entry.kind}:${entry.phase}`)).toEqual([
+      'reservation:confirmed',
+    ])
+  })
 })
 
 // ---------------------------------------------------------------------------
@@ -1043,6 +1117,14 @@ describe('lane dispatch and review waits', () => {
     const assignments = (journal?.entries ?? []).filter((entry) => entry.kind === 'assignment')
     expect(assignments.filter((entry) => entry.data?.['section'] === 1)).toHaveLength(1)
     expect(assignments.filter((entry) => entry.data?.['section'] === 2)).toHaveLength(1)
+    expect(assignments.map((entry) => entry.data?.['worker'])).toEqual([
+      'lane-auth-1',
+      'lane-auth-2',
+    ])
+    expect(assignments.map((entry) => entry.data?.['branch'])).toEqual([
+      'automation/impl/auth-lane-1',
+      'automation/impl/auth-lane-2',
+    ])
   })
 
   it('refuses a dispatch whose target moved or whose claim names another commit', async () => {
@@ -1936,7 +2018,7 @@ describe('implementation pull request', () => {
 // ---------------------------------------------------------------------------
 
 describe('archive path', () => {
-  async function archivedWorkspace(): Promise<{
+  async function archivedWorkspace(options: { readonly tasks?: string } = {}): Promise<{
     root: string
     git: Stub
     gh: Stub
@@ -2006,6 +2088,9 @@ describe('archive path', () => {
         return ok(
           'diff --git a/openspec/specs/core/spec.md b/openspec/specs/core/spec.md\n--- a/openspec/specs/core/spec.md\n+++ b/openspec/specs/core/spec.md\n@@ -1 +1 @@\n-before\n+archived\n',
         )
+      }
+      if (command === 'git' && args[0] === 'show' && args[1]?.endsWith('tasks.md') === true) {
+        return ok(options.tasks ?? '')
       }
       if (command === 'git' && args[0] === 'apply') return ok()
       return ok()
@@ -2624,6 +2709,53 @@ describe('archive path', () => {
     expect(facts[0]?.data?.['source']).toBe('issued-at-h1')
   })
 
+  it('refuses archive publication without current committed task-review evidence for every checked task', async () => {
+    const { root, git, gh, receipts } = await archivedWorkspace({
+      tasks: '- [x] 1.1 Done\n',
+    })
+    const missing = await prepareArchive({
+      root,
+      change: 'auth',
+      pullRequest: 5,
+      git,
+      gh,
+      receipts,
+      reviews: {
+        summaries: () =>
+          Promise.resolve({
+            auth: { spec: null, tasks: { checked: 1, passed: 0, missing: ['1.1'] } },
+          }),
+        integrationPass: () => Promise.resolve(true),
+      },
+      runId: 'run-1',
+      token: 'token',
+      now: NOW,
+      clock: CLOCK,
+    })
+    expect(missing.ok).toBe(false)
+    expect(missing.reason).toMatch(/committed task-review evidence/u)
+    const current = await prepareArchive({
+      root,
+      change: 'auth',
+      pullRequest: 5,
+      git,
+      gh,
+      receipts,
+      reviews: {
+        summaries: () =>
+          Promise.resolve({
+            auth: { spec: null, tasks: { checked: 1, passed: 1, missing: [] } },
+          }),
+        integrationPass: () => Promise.resolve(true),
+      },
+      runId: 'run-1',
+      token: 'token',
+      now: NOW,
+      clock: CLOCK,
+    })
+    expect(current).toMatchObject({ ok: true, h1: H1 })
+  })
+
   it('rejects an archive commit with unrelated staged edits or an unexpected second parent', async () => {
     const first = await archivedWorkspace()
     expect(
@@ -3069,6 +3201,7 @@ function releaseStub(input: {
   readonly merged: readonly unknown[]
   readonly open: readonly unknown[]
   readonly proposal: string
+  readonly proposals?: Readonly<Record<string, string>>
 }): Stub {
   return new Stub((command, args) => {
     if (command === 'gh' && args[0] === 'pr' && args[1] === 'create') {
@@ -3090,7 +3223,10 @@ function releaseStub(input: {
     if (command === 'git' && args[0] === 'show' && args[1]?.endsWith('package.json') === true) {
       return ok('{"version":"1.2.3"}')
     }
-    if (command === 'git' && args[0] === 'show') return ok(input.proposal)
+    if (command === 'git' && args[0] === 'show') {
+      const change = /changes\/([^/]+)\//u.exec(args[1] ?? '')?.[1]
+      return ok((change === undefined ? undefined : input.proposals?.[change]) ?? input.proposal)
+    }
     if (command === 'git' && args[0] === 'grep') return failed()
     return ok()
   })
@@ -3145,6 +3281,59 @@ describe('release planning', () => {
       bump: 'minor',
       version: '1.3.0',
     })
+  })
+
+  it('classifies a mixed batch with removal precedence and ignores foreign-authored merges on authenticated release discovery', async () => {
+    const root = await tempRoot()
+    await writeIdentity(root, {
+      appLogin: 'dsh-agent[bot]',
+      ownerLogin: 'owner',
+      monitorLogin: 'dsh-agent[bot]',
+    })
+    const beta = {
+      number: 42,
+      headRefName: 'automation/impl/beta',
+      mergedAt: '2026-01-12T00:00:00.000Z',
+      title: 'Implement beta',
+      author: { login: 'app/dsh-agent' },
+    }
+    const mixed = releaseStub({
+      merged: [...RELEASE_MERGED, beta],
+      open: [],
+      proposal: '',
+      proposals: {
+        alpha: '### New Capabilities\n\n- alpha capability\n',
+        beta: 'Fixes docs.',
+      },
+    })
+    expect(
+      await planRelease({ root, git: mixed, gh: mixed, token: 'token', now: NOW }),
+    ).toMatchObject({ action: 'open', bump: 'minor', version: '1.3.0' })
+    const removal = releaseStub({
+      merged: [RELEASE_MERGED[1], beta],
+      open: [],
+      proposal: '',
+      proposals: {
+        alpha: '### Removed Capabilities\n\n- removed capability\n',
+        beta: '### New Capabilities\n\n- beta capability\n',
+      },
+    })
+    const stopped = await planRelease({ root, git: removal, gh: removal, token: 'token', now: NOW })
+    expect(stopped.action).toBe('stop')
+    expect(stopped.reason).toMatch(/removes/u)
+    const foreign = releaseStub({
+      merged: [
+        {
+          ...RELEASE_MERGED[1],
+          author: { login: 'stranger' },
+        },
+      ],
+      open: [],
+      proposal: '### New Capabilities\n\n- foreign capability\n',
+    })
+    expect(
+      await planRelease({ root, git: foreign, gh: foreign, token: 'token', now: NOW }),
+    ).toMatchObject({ action: 'none' })
   })
 
   it('stops for the owner when the merged set removes a capability', async () => {

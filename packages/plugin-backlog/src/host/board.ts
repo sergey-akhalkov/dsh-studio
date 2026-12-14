@@ -2,7 +2,7 @@ import { existsSync } from 'node:fs'
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import type { CommandRunner } from './command.js'
 import { type BacklogConfig, readBacklogConfig } from './config.js'
-import { appTokenEnv } from './github.js'
+import { appTokenEnv, isAppLogin } from './github.js'
 import {
   type ApprovalRecord,
   type ArchiveRecord,
@@ -11,6 +11,7 @@ import {
   listClaimRecords,
   listIssueBindings,
   readApproval,
+  readIdentity,
   readMonitorRecord,
 } from './state.js'
 
@@ -30,6 +31,7 @@ export interface PullRequestInfo {
   readonly headRefOid?: string
   readonly mergedAt?: string | null
   readonly url?: string
+  readonly author?: string
 }
 
 export interface BoardRecords {
@@ -348,7 +350,7 @@ export function buildBoardTool(deps: BoardToolDeps): ToolDefinition {
           '--limit',
           '100',
           '--json',
-          'number,headRefName,state,headRefOid,mergedAt,url',
+          'number,headRefName,state,headRefOid,mergedAt,url,author',
         ],
         { cwd: stateRoot, env: appTokenEnv(token), signal: exec.signal },
       )
@@ -364,6 +366,7 @@ export function buildBoardTool(deps: BoardToolDeps): ToolDefinition {
         throw new Error('backlog: the owner board received an unreadable pull-request list')
       }
       const pullRequests: PullRequestInfo[] = []
+      const identity = await readIdentity(stateRoot)
       if (Array.isArray(parsed)) {
         for (const entry of parsed) {
           if (typeof entry !== 'object' || entry === null) continue
@@ -376,6 +379,19 @@ export function buildBoardTool(deps: BoardToolDeps): ToolDefinition {
           ) {
             continue
           }
+          const author =
+            typeof record.author === 'object' &&
+            record.author !== null &&
+            typeof (record.author as { login?: unknown }).login === 'string'
+              ? (record.author as { login: string }).login
+              : undefined
+          if (
+            author !== undefined &&
+            identity !== undefined &&
+            !isAppLogin(author, identity.appLogin)
+          ) {
+            continue
+          }
           pullRequests.push({
             number: record.number,
             headRefName: record.headRefName,
@@ -385,6 +401,7 @@ export function buildBoardTool(deps: BoardToolDeps): ToolDefinition {
               ? { mergedAt: record.mergedAt as string | null }
               : {}),
             ...(typeof record.url === 'string' ? { url: record.url } : {}),
+            ...(author === undefined ? {} : { author }),
           })
         }
       }

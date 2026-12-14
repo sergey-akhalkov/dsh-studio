@@ -457,7 +457,16 @@ function selectionKey(runId: string, change: string, sha: string): string {
 async function openImplementationPullRequests(input: SelectionInput): Promise<Map<string, number>> {
   const listed = await input.gh.run(
     'gh',
-    ['pr', 'list', '--state', 'open', '--limit', String(MAX_PR), '--json', 'number,headRefName'],
+    [
+      'pr',
+      'list',
+      '--state',
+      'open',
+      '--limit',
+      String(MAX_PR),
+      '--json',
+      'number,headRefName,author',
+    ],
     {
       cwd: input.root,
       env: appTokenEnv(input.token),
@@ -470,9 +479,17 @@ async function openImplementationPullRequests(input: SelectionInput): Promise<Ma
   const parsed = parseJson(listed.stdout, 'gh pr list')
   const open = new Map<string, number>()
   if (!Array.isArray(parsed)) return open
+  const identity = await readIdentity(input.root)
   for (const entry of parsed) {
     if (!isRecord(entry) || typeof entry.headRefName !== 'string') continue
     if (!entry.headRefName.startsWith(IMPLEMENTATION_PREFIX)) continue
+    const author =
+      isRecord(entry.author) && typeof entry.author.login === 'string'
+        ? entry.author.login
+        : undefined
+    if (author !== undefined && identity !== undefined && !isAppLogin(author, identity.appLogin)) {
+      continue
+    }
     if (typeof entry.number !== 'number') continue
     const change = entry.headRefName.slice(IMPLEMENTATION_PREFIX.length)
     if (change !== '') open.set(change, entry.number)
@@ -1206,7 +1223,16 @@ export async function dispatchLanes(input: DispatchInput): Promise<LaneDispatch[
       phase: 'confirmed',
       runId: input.runId,
       change: input.change,
-      data: { section: lane, heading: title, worktree, tasks, revision: input.sha },
+      data: {
+        section: lane,
+        heading: title,
+        worktree,
+        tasks,
+        revision: input.sha,
+        branch: laneBranchName,
+        worker: `lane-${input.change}-${String(lane)}`,
+        tag: `${input.change}#${String(lane)}`,
+      },
     })
     assignments.push({ lane, key })
     dispatches.push({
@@ -2564,6 +2590,55 @@ export async function prepareArchive(input: ArchiveIo): Promise<{
   if (!confirmed.ok) return confirmed
   const integration = await requireIntegrationPass(input)
   if (!integration.ok) return integration
+  // Committed task-review evidence: every checked task in the approved commit
+  // must be covered by a current PASS before archive publication.
+  const shownTasks = await input.git.run(
+    'git',
+    ['show', `HEAD:openspec/changes/${input.change}/tasks.md`],
+    { cwd: input.root },
+  )
+  const tasksText =
+    shownTasks.exitCode === 0
+      ? shownTasks.stdout
+      : await readFile(
+          join(input.root, 'openspec', 'changes', input.change, 'tasks.md'),
+          'utf8',
+        ).catch(() => '')
+  const checkedTasks = tasksText
+    .split(/\r?\n/u)
+    .filter((line) => /^\s*[-*+]\s*\[[xX]\]/u.test(line))
+  if (checkedTasks.length > 0) {
+    if (input.reviews !== undefined) {
+      const summary = await input.reviews.summaries(input.root, [input.change])
+      const coverage = isRecord(summary[input.change])
+        ? (summary[input.change] as { readonly tasks?: unknown }).tasks
+        : undefined
+      if (
+        !isRecord(coverage) ||
+        typeof coverage.checked !== 'number' ||
+        typeof coverage.passed !== 'number' ||
+        !Array.isArray(coverage.missing) ||
+        coverage.missing.length > 0 ||
+        coverage.checked !== coverage.passed ||
+        coverage.checked < checkedTasks.length
+      ) {
+        return {
+          ok: false,
+          reason: `the committed task-review evidence of "${input.change}" is missing or not a current PASS for every checked task`,
+        }
+      }
+    } else {
+      const reviews = await readdir(
+        join(input.root, 'openspec', 'changes', input.change, 'reviews'),
+      ).catch(() => [])
+      if (reviews.filter((name) => name.endsWith('.json')).length === 0) {
+        return {
+          ok: false,
+          reason: `the committed task-review evidence of "${input.change}" is missing for its checked tasks`,
+        }
+      }
+    }
+  }
   // The issue closeout plan names every issue the change resolves; archive
   // publication is withheld until that plan is complete and readable.
   const shown = await input.git.run(
@@ -3164,7 +3239,7 @@ export async function planRelease(input: ReleaseInput): Promise<ReleasePlan> {
       '--limit',
       '100',
       '--json',
-      'number,headRefName,mergedAt,title',
+      'number,headRefName,mergedAt,title,author',
     ],
     { ...options, env: appTokenEnv(input.token) },
   )
@@ -3172,6 +3247,7 @@ export async function planRelease(input: ReleaseInput): Promise<ReleasePlan> {
     fail(`the merged pull-request list could not be read: ${firstLine(listed.stderr)}`)
   const parsed = parseJson(listed.stdout, 'gh pr list')
   const merged: MergedPullRequest[] = []
+  const identity = await readIdentity(input.root)
   if (Array.isArray(parsed)) {
     for (const entry of parsed) {
       if (!isRecord(entry)) continue
@@ -3179,6 +3255,17 @@ export async function planRelease(input: ReleaseInput): Promise<ReleasePlan> {
         typeof entry.number !== 'number' ||
         typeof entry.headRefName !== 'string' ||
         typeof entry.mergedAt !== 'string'
+      ) {
+        continue
+      }
+      const author =
+        isRecord(entry.author) && typeof entry.author.login === 'string'
+          ? entry.author.login
+          : undefined
+      if (
+        author !== undefined &&
+        identity !== undefined &&
+        !isAppLogin(author, identity.appLogin)
       ) {
         continue
       }

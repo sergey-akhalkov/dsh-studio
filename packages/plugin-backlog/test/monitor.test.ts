@@ -1144,6 +1144,74 @@ describe('monitor reconciliation and protection', () => {
     }
     expect(later.decisions[0]?.action).toBe('escalate')
   })
+
+  it('routes a shared-change remark to one responsible coordinator session while keeping separate bindings', async () => {
+    const current = await harness({
+      body: 'Refs #7\nRefs #8\n',
+      comments: [
+        {
+          id: 911,
+          user: { login: 'owner' },
+          created_at: '2026-01-01T02:00:00.000Z',
+          body: 'shared change remark',
+        },
+      ],
+    })
+    const binding = (issue: number, sessionId: string) => ({
+      version: 1 as const,
+      repository: 'owner/repo',
+      issue,
+      checkout: current.root,
+      taskId: `task-${String(issue)}`,
+      sessionId,
+      status: 'active' as const,
+      change: 'auth',
+      coordinator: 'session-7',
+      participation: 'label-driven',
+      stageHistory: [],
+      deliveries: [],
+      pendingWrites: [],
+      replies: [],
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    })
+    await writeIssueBinding(current.root, binding(7, 'session-7'))
+    await writeIssueBinding(current.root, binding(8, 'session-8'))
+    const prompts: Array<{ sessionId: string; text: string }> = []
+    const tool = buildMonitorTool({
+      resolveRoot: () => current.root,
+      gh: current.gh,
+      git: current.git,
+      token: () => Promise.resolve('app-token'),
+      api: current.api,
+      receipts: () => current.receipts,
+      reviews: () => current.reviews,
+      readConfig: () => ({
+        ...parseBacklogConfig(undefined, current.root),
+        repository: 'owner/repo',
+      }),
+      now: () => NOW,
+      sessions: () => ({
+        prompt: (request) => {
+          prompts.push({
+            sessionId: request.sessionId,
+            text: request.content[0]?.text ?? '',
+          })
+          return Promise.resolve({ accepted: true })
+        },
+      }),
+    })
+    const scanned = (await tool.execute({ action: 'scan' }, EXEC)) as {
+      remarkDeliveries: Array<Record<string, unknown>>
+    }
+    expect(scanned.remarkDeliveries).toHaveLength(1)
+    expect(scanned.remarkDeliveries[0]).toMatchObject({ issue: 7, remarkId: 'comment:911' })
+    expect(prompts).toHaveLength(1)
+    expect(prompts[0]?.sessionId).toBe('session-7')
+    expect((await readIssueBinding(current.root, 7))?.deliveries).toHaveLength(1)
+    expect((await readIssueBinding(current.root, 8))?.deliveries).toHaveLength(0)
+    expect((await readIssueBinding(current.root, 8))?.coordinator).toBe('session-7')
+  })
 })
 
 describe('monitor decisions', () => {

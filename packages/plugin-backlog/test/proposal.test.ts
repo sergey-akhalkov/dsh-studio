@@ -488,6 +488,61 @@ describe('proposal selection', () => {
     ])
   })
 
+  it('ignores open proposals authored by a foreign account and keeps app-authored ones as live owners', async () => {
+    const directory = await tempRoot()
+    await holdLock(directory)
+    await writeIdentity(directory, {
+      appLogin: 'dsh-agent[bot]',
+      ownerLogin: 'owner',
+      monitorLogin: 'dsh-agent[bot]',
+    })
+    const stubWith = (author: string) =>
+      new Stub((command, args) => {
+        if (command === 'gh' && args[0] === 'issue' && args[1] === 'list') {
+          return ok(JSON.stringify([issue(7, 'Seven', ['approved for work'])]))
+        }
+        if (command === 'gh' && args[0] === 'issue' && args[1] === 'view') return approvedView()
+        if (command === 'gh' && args[0] === 'pr' && args[1] === 'list') {
+          return ok(
+            JSON.stringify([
+              {
+                number: 40,
+                headRefName: 'automation/change/other',
+                body: 'Refs #7\n',
+                author: { login: author },
+              },
+            ]),
+          )
+        }
+        if (command === 'git' && args[0] === 'fetch') return ok()
+        if (command === 'git' && args[0] === 'ls-tree') return ok('')
+        return failed()
+      })
+    const select = async (author: string) => {
+      const stub = stubWith(author)
+      return selectProposalCandidates({
+        root: directory,
+        config: configAt(directory),
+        gh: stub,
+        git: stub,
+        token: 'token',
+        runId: 'run-1',
+        now: () => NOW,
+      })
+    }
+    const foreign = await select('stranger')
+    expect(foreign.candidates.map((candidate) => candidate.issue)).toEqual([7])
+    expect(foreign.skipped).toEqual([])
+    const own = await select('app/dsh-agent')
+    expect(own.candidates).toEqual([])
+    expect(own.skipped).toContainEqual({
+      issue: 7,
+      title: 'Seven',
+      reason: 'live proposal',
+      detail: '#40',
+    })
+  })
+
   it('bounds only the proposal paths, not every file in the change tree', async () => {
     const directory = await tempRoot()
     await holdLock(directory)

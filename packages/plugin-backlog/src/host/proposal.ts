@@ -205,7 +205,7 @@ async function readLiveProposals(input: GhInput): Promise<Map<number, number>> {
     '--limit',
     String(PR_LIMIT),
     '--json',
-    'number,headRefName,body',
+    'number,headRefName,body,author',
   ])
   if (listed.exitCode !== 0) {
     fail(`the open pull-request list could not be read: ${firstLine(listed.stderr)}`)
@@ -219,10 +219,18 @@ async function readLiveProposals(input: GhInput): Promise<Map<number, number>> {
     )
   }
   const live = new Map<number, number>()
+  const identity = await readIdentity(input.root)
   for (const entry of parsed) {
     if (!isRecord(entry)) continue
     const head = typeof entry.headRefName === 'string' ? entry.headRefName : ''
     if (!head.startsWith('automation/change/')) continue
+    const author =
+      isRecord(entry.author) && typeof entry.author.login === 'string'
+        ? entry.author.login
+        : undefined
+    if (author !== undefined && identity !== undefined && !isAppLogin(author, identity.appLogin)) {
+      continue
+    }
     const number = numberField(entry.number, 'an open pull request')
     const body = typeof entry.body === 'string' ? entry.body : ''
     for (const match of body.matchAll(REFS_OR_FIXES)) {

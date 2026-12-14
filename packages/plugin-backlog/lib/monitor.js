@@ -1206,11 +1206,23 @@ export function buildMonitorTool(deps) {
                         if (remarks.length === 0)
                             continue;
                         const covered = coveredIssuesOf(entry.pullRequest.body);
-                        for (const issue of covered) {
-                            const binding = bindings.find((candidate) => candidate.issue === issue && candidate.repository === repository);
-                            if (binding === undefined ||
-                                binding.status === 'suspended' ||
-                                binding.sessionId === undefined) {
+                        const coveredBindings = covered
+                            .map((issue) => bindings.find((candidate) => candidate.issue === issue && candidate.repository === repository))
+                            .filter((binding) => binding !== undefined);
+                        const sharedChange = coveredBindings.length > 1 &&
+                            coveredBindings.every((binding) => binding.change !== undefined &&
+                                binding.change === coveredBindings[0]?.change &&
+                                binding.coordinator !== undefined &&
+                                binding.coordinator === coveredBindings[0]?.coordinator)
+                            ? coveredBindings[0]?.change
+                            : undefined;
+                        const coordinatorSession = coveredBindings[0]?.coordinator;
+                        const targets = sharedChange !== undefined
+                            ? coveredBindings.filter((binding) => binding.sessionId === coordinatorSession)
+                            : coveredBindings;
+                        for (const binding of targets) {
+                            const issue = binding.issue;
+                            if (binding.status === 'suspended' || binding.sessionId === undefined) {
                                 continue;
                             }
                             for (const remark of remarks) {

@@ -287,7 +287,7 @@ and runs last. Keep shared registration, generated output, and repository-wide c
       `implementation.test.ts` and `claim.test.ts` cover explicit versus nightly selection, deferred issues,
       unmerged plans, mismatched receipts, competing creates at the same SHA, lease renewal, expired or
       ambiguous claims, and interrupted handoff.
-- [ ] 13.3 Implement direct `openspec-apply` entry in `implementation.ts` for an authenticated owner request
+- [x] 13.3 Implement direct `openspec-apply` entry in `implementation.ts` for an authenticated owner request
       without an adopted proposal. Bind authorization to the event, covered issues, change, and fetched
       target revision, reconcile existing work, read the complete issue discussion, and prepare the dated
       OpenSpec plan with matching `Fixes #<n>` lines on `automation/impl/<name>`. Require strict validation
@@ -295,7 +295,7 @@ and runs last. Keep shared registration, generated output, and repository-wide c
       entry without a prior receipt or proposal pull request, existing-work recovery, no fabricated earlier
       stages, refusal to convert a failed merged-plan receipt into direct entry, and no archive authority
       before H1 approval.
-- [ ] 13.4 Implement recoverable lane dispatch in `implementation.ts`. Commit the plan and shared contracts
+- [x] 13.4 Implement recoverable lane dispatch in `implementation.ts`. Commit the plan and shared contracts
       before dispatch, record the change, resolved section key, heading ordinal, assigned task ids, selected
       revision, branch, worktree, and worker identity, and reconcile the actual Git worktree and branch
       before retrying creation or starting a worker; verify `implementation.test.ts` covers interruption
@@ -308,7 +308,7 @@ and runs last. Keep shared registration, generated output, and repository-wide c
       input changes; verify `implementation.test.ts` reproduces #55 with a filtered lane list, an earlier
       assignment's `PASS`, unchecked or moved tasks, missing coverage or worktree, changed inputs, a pending
       newer run, and current `FINDINGS` or `ERROR` preventing advancement.
-- [ ] 13.6 Implement the common implementation publication path in `implementation.ts` for merged plans and
+- [x] 13.6 Implement the common implementation publication path in `implementation.ts` for merged plans and
       direct entry. Publish one `openspec-change-applying` pull request with the active plan, implementation,
       refreshed generated files, checked tasks, committed review evidence, exact `Refs #<n>` lines, and
       outstanding owner questions when applicable. Confirm the app, repository, branch pair, head, label,
@@ -350,14 +350,14 @@ and runs last. Keep shared registration, generated output, and repository-wide c
 
 ## 15. Shared publication, archive, and release (serial) — `packages/plugin-backlog/src/host/`, `packages/plugin-backlog/test/`
 
-- [ ] 15.1 Apply the shared app ownership comparison from `github.ts` across `publisher.ts`, `proposal.ts`,
+- [x] 15.1 Apply the shared app ownership comparison from `github.ts` across `publisher.ts`, `proposal.ts`,
       `implementation.ts`, `monitor.ts`, `preflight.ts`, and `board.ts`, including candidate selection,
       publication confirmation, pending-write recovery, open and merged pull-request discovery, and release
       selection. Route every automation write through renewed installation credentials and verify the
       expected resource after publication; verify `github-app.test.ts`, `publisher.test.ts`,
       `proposal.test.ts`, `implementation.test.ts`, and `monitor.test.ts` recognize both supported bot
       representations throughout the lifecycle and leave foreign resources untouched.
-- [ ] 15.2 Implement the H1 archive prerequisites in `implementation.ts` and `monitor.ts`. After the
+- [x] 15.2 Implement the H1 archive prerequisites in `implementation.ts` and `monitor.ts`. After the
       qualifying owner approval, obtain or verify adoption for the H1 tree, start integration review on the
       final implementation revision, require its current `PASS`, committed task evidence, and the issue
       closeout plan. Recheck live approval, head, discussion, and receipt immediately before the standard
@@ -380,7 +380,7 @@ and runs last. Keep shared registration, generated output, and repository-wide c
       rerun affected reviews, and obtain fresh approval; verify `implementation.test.ts` and
       `monitor.test.ts` cover later unrelated edits, conflicting or unverifiable restoration, base merges,
       restart during restoration, and preservation of branch history.
-- [ ] 15.5 Correct release classification in `implementation.ts` using the complete authenticated
+- [x] 15.5 Correct release classification in `implementation.ts` using the complete authenticated
       unreleased implementation set and the corresponding proposals and delta specs in the fetched target
       tree, including archived changes. Classify fixes and documentation as patch, qualifying additions as
       minor, and any removed capability or requirement as an owner decision. Stop on missing or unreadable
