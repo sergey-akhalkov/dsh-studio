@@ -82,13 +82,17 @@ class FakeSchedule implements ScheduleApi {
   edits: RecordedEdit[] = []
   private next = 1
   nextSessionId?: string
+  createDelayMs = 0
 
-  create(request: {
+  async create(request: {
     readonly title: string
     readonly prompt: string
     readonly timing: { readonly kind: 'rrule'; readonly rrule: string }
     readonly target: { readonly kind: 'new'; readonly create: { readonly cwd: string } }
   }): Promise<ScheduleTask> {
+    if (this.createDelayMs > 0) {
+      await new Promise((resolve) => setTimeout(resolve, this.createDelayMs))
+    }
     this.creates.push({
       title: request.title,
       prompt: request.prompt,
@@ -107,7 +111,7 @@ class FakeSchedule implements ScheduleApi {
     this.next += 1
     this.tasks.push(task)
     this.targets.set(task.id, request.target.create.cwd)
-    return Promise.resolve(task)
+    return task
   }
 
   list(request: { readonly limit?: number; readonly offset?: number }): Promise<{
@@ -1180,6 +1184,7 @@ describe('persistent issue sessions', () => {
 
   it('serializes concurrent selectors and reconciles an interrupted session creation before binding persistence', async () => {
     const schedule = new FakeSchedule()
+    schedule.createDelayMs = 20
     const checkout = await tempCheckout()
     const first = await Promise.all([
       ensureIssueTask({
