@@ -36,6 +36,40 @@ Live GitHub App credentials, the Desktop profile, and the owner's `~/.dsh` are n
 - `openspec validate add-backlog-automation --strict` — exit 1 only on long-requirement
   warnings (no structural errors reported).
 
+## Isolated acceptance matrix round (2026-12-15, credential-free)
+
+Command: `node scripts/manual/accept-backlog-round.mjs` (with `DSH_ACCEPT_KEEP=1` only to
+print the throwaway root; the throwaway root was removed afterwards).
+
+The harness created a throwaway fixture OpenSpec Git repository (origin + main clone +
+dedicated automation clone) and a throwaway `DSH_HOME`, redirected `TEMP`/`TMP`/`TMPDIR`
+there, hashed the owner main worktree before and after, and ran the component suites with
+the fake GitHub command/API/session boundaries. Observed exit codes:
+
+- idle setup row disabled (`packages/setup/defaults.yml` and generated `cordis.patch.yml`):
+  PASS, exit 0.
+- `packages/plugin-backlog/test`, `packages/plugin-session-retro/test`,
+  `scripts/test/accept-retro-tool.test.ts`: PASS, exit 0, 884 tests passed.
+- `packages/plugin-workflows/test/{acceptance,automation-receipt,archive-authorization,review-status,tasks}.test.ts`:
+  PASS, exit 0, 106 tests passed.
+- `pnpm gen:check`: PASS, exit 0; `scripts/validate-repo.ts`: PASS, exit 0;
+  `scripts/validate-composition.ts`: PASS, exit 0.
+- owner main worktree hash before/after:
+  `02dd701f0eecc2ada9fb1900af2ca85384fa109da2773193ef6dfee732a4afbb` unchanged, exit 0.
+
+Manual shipped retro harness `node scripts/manual/accept-session-retro.mjs` was also
+attempted: exit 1. Its public extraction/contamination checks shown at the end passed, but
+an earlier harness step failed; the throwaway root was not kept, so the exact failing check
+is not recorded here. The isolated suite above still passed
+`scripts/test/accept-retro-tool.test.ts` and all session-retro tests.
+
+Honest boundary: this matrix runs the shipped suites under a throwaway repository and
+`DSH_HOME`; it does not yet drive one single-process scenario through every combined step
+of 10.3 (especially two proposal PRs plus full monitor/H1/H2/release closure in one
+fixture), 10.4's manual retro harness (exit 1 above), 10.5 concurrent monitor+nightly on one
+shared fixture, or 10.6's integrated #55/migration round in that one fixture. Those tasks
+remain unchecked for the lead.
+
 ## Remaining for lead before lifting the activation hold
 
 - One single isolated end-to-end acceptance round with a throwaway OpenSpec repository,
