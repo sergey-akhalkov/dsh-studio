@@ -3817,6 +3817,86 @@ describe('review-cycle reservation timestamps', { timeout: 300_000 }, () => {
 })
 
 describe('review admission races and completion acceptance', { timeout: 300_000 }, () => {
+  it('measures request-to-admission on equivalent small and large authenticated histories', async () => {
+    process.env.DSH_WORKFLOWS_HOST_KEY = KEY
+    const measure = async (
+      historySize: number,
+    ): Promise<{ readonly records: number; readonly admissionMs: number }> => {
+      const workspace = await ownedWorkspace()
+      const raw = JSON.parse(JSON.stringify(reviewDefinition())) as {
+        settings: Record<string, unknown>
+      }
+      raw.settings.risk = 'high'
+      const definition = validateDefinition(raw)
+      const unregister = registerTestDefinition({
+        source: 'workflows-test',
+        definitions: [definition],
+      })
+      const host = delayedReviewHost(workspace, 'PASS', [], { askDelayMs: 40 })
+      let recorded = 0
+      try {
+        const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+        const fillerBase = createRun({
+          definition: 'filler',
+          trigger: 'turn.stopping',
+          session: 'session-filler',
+          workspace,
+          context: {},
+          steps: ['only'],
+          now: 500,
+        })
+        for (let start = 0; start < historySize; start += 100) {
+          const batch = Array.from({ length: Math.min(100, historySize - start) }, (_, offset) =>
+            writeRun(
+              workspace,
+              {
+                ...fillerBase,
+                id: `filler-${String(start + offset)}`,
+                status: 'completed',
+                nextStep: 'end',
+                updatedAt: 500,
+              },
+              auth,
+            ),
+          )
+          await Promise.all(batch)
+        }
+        apply(host.ctx as never, { reviewers: { codex: { provider: 'codex-subagent' } } })
+        const tool = host.toolDefinitions.find((entry) => entry.name === 'workflows') as {
+          execute: (
+            args: Record<string, unknown>,
+            context: { agent: unknown; signal?: AbortSignal },
+          ) => Promise<{ text?: string }>
+        }
+        const started = await tool.execute(
+          { action: 'start', definitionId: definition.id, change: 'auth' },
+          { agent: host.agent, signal: new AbortController().signal },
+        )
+        const runId = /run (\S+) started/u.exec(started.text ?? '')?.[1]
+        if (runId === undefined) throw new Error('the measured start did not create a run')
+        const run = await readAuthenticatedRun(workspace, runId, auth)
+        const phases = run?.steps.find((step) => step.id === 'review')?.phases
+        expect(phases?.requestedAt).toBeTypeOf('number')
+        expect(phases?.admittedAt).toBeTypeOf('number')
+        recorded = historySize + 1
+        return {
+          records: recorded,
+          admissionMs: (phases?.admittedAt ?? 0) - (phases?.requestedAt ?? 0),
+        }
+      } finally {
+        for (const release of host.releases) release()
+        unregister()
+      }
+    }
+    const small = await measure(0)
+    const large = await measure(1_553)
+    expect(small.records).toBe(1)
+    expect(large.records).toBe(1_554)
+    expect(small.admissionMs).toBeGreaterThanOrEqual(40)
+    expect(large.admissionMs).toBeGreaterThanOrEqual(40)
+    console.info(`review-admission-measurement ${JSON.stringify({ small, large })}`)
+  }, 300_000)
+
   it('admits one winner for two concurrent starts of the same unit', async () => {
     process.env.DSH_WORKFLOWS_HOST_KEY = KEY
     const workspace = await ownedWorkspace()

@@ -41,7 +41,7 @@ import { resolveReviewDisplay, startReviewDisplay } from './review-notice.js';
 import { publishedReviewRunId, publishedReviewState, readUnitReviewRecord, recordedReviewIdentity, resumeCandidateFor, resumeCandidateMatches, reviewKeyOfContext, supersedeInterruptedReviews, } from './review-restart.js';
 import { ReviewScheduler, } from './review-scheduler.js';
 import { changedInputPaths, createReviewSnapshot, discardReviewSnapshot, mergeReviewThread, readReviewThreadSequenceStrict, reviewedInputs, reviewInputTree, scopedReviewTree, signatureHash, specInputs, } from './review-snapshot.js';
-import { createSettledReviewCache, discardSettledReview, integrationReviewEvidence, MAX_RETAINED_REVIEWS, mergeSettledReviews, reconcileDueReviews, retainDueReview, retainSettledReview, reviewStartCommand, live as reviewStatusLive, sectionVerdicts as reviewStatusSectionVerdicts, settled as reviewStatusSettled, summaries as reviewStatusSummaries, settledFromRecords, settledReviewCovers, uncoveredDueReviews, } from './review-status.js';
+import { createSettledReviewCache, discardSettledReview, enrichLiveReviewDiagnostics, enrichSettledReviewDiagnostics, integrationReviewEvidence, MAX_RETAINED_REVIEWS, mergeSettledReviews, reconcileDueReviews, retainDueReview, retainSettledReview, reviewStartCommand, live as reviewStatusLive, sectionVerdicts as reviewStatusSectionVerdicts, settled as reviewStatusSettled, summaries as reviewStatusSummaries, settledFromRecords, settledReviewCovers, uncoveredDueReviews, } from './review-status.js';
 import { addViolation, completeNotApplicable, createRun, DEFAULT_MAX_RUNS, incrementTurnBlocks, interruptEndedRun, isOpenRun, listAuthenticatedRuns, listAuthenticatedRunsReporting, liveSlotCount, MAX_CONTEXT_BYTES, mergeReviewPhases, pruneRuns, readAuthenticatedRun, readRunStoreProof, resetReviewActivation, resetReviewAttemptPhases, reviewContextWithinBound, runFailure, runStoreRevision, runsDirectoryProbe, setRunStatus, settleStep, stampReviewPhase, storedRuns, workspaceStoreKey, writeRun, writeRunSync, } from './runs.js';
 import { hostSubagentRunner as buildSubagentRunner } from './subagent-adapter.js';
 import { checkedTaskIds, findTaskOf, isTaskChecked, numberedTasks, resolveTaskSection, reviewOwnedPaths, sectionCoverage, sectionRecordId, sectionSelector, taskLanes, taskOf, taskSections, } from './tasks.js';
@@ -1892,6 +1892,32 @@ export function apply(ctx, config = {}, observers) {
      * a run interrupted before the review keeps its pending step and interrupted
      * status. No PASS is synthesized and no record is written.
      */
+    const coverageStepOf = (definition) => definition.steps.find((step) => step.id === 'complete-review' &&
+        step.evidence?.kind === 'check' &&
+        step.evidence.source === 'task-review-coverage');
+    /**
+     * Record the completion obligation's observed coverage and settlement once.
+     * A review without that obligation settles at its own terminal boundary.
+     */
+    const stampReviewCompletion = (run, definition, at) => {
+        const reviewStep = definition.steps.find((step) => step.executor === 'review');
+        if (reviewStep === undefined)
+            return run;
+        const coverageStep = coverageStepOf(definition);
+        if (coverageStep !== undefined) {
+            const coverage = run.steps.find((step) => step.id === coverageStep.id);
+            if (coverage?.state === 'done' &&
+                coverage.evidence?.kind === 'check' &&
+                coverage.evidence.callId === 'task-review-coverage') {
+                return stampReviewPhase(run, reviewStep.id, { coverageAt: at, settledAt: at });
+            }
+            return run;
+        }
+        const review = run.steps.find((step) => step.id === reviewStep.id);
+        return review !== undefined && review.state !== 'open'
+            ? stampReviewPhase(run, reviewStep.id, { settledAt: at })
+            : run;
+    };
     const reconcileRecoveredRun = async (workspace, run) => {
         await loadDefinitions(workspace);
         const definitions = definitionsByWorkspace.get(workspace) ?? [];
@@ -1917,45 +1943,37 @@ export function apply(ctx, config = {}, observers) {
         }
         const reviewIndex = definition.steps.indexOf(reviewStep);
         const pendingIndex = pending === undefined ? -1 : definition.steps.findIndex((step) => step.id === pending);
-        /** Settle every pending step whose own evidence verifies; the run waits on the rest. */
+        /**
+         * Settle only the eligible task-review coverage step from current portable
+         * evidence. Any other pending obligation stays open for its own owner.
+         */
         const settleRemaining = async (current) => {
-            let settled = current;
-            let changed = false;
-            for (const step of definition.steps) {
-                const stored = settled.steps.find((entry) => entry.id === step.id);
-                if (stored === undefined || (stored.state !== 'open' && stored.state !== 'blocked'))
-                    continue;
-                if (step.evidence === undefined)
-                    continue;
-                const check = await verifyEvidence(step.evidence, {
-                    workspace,
-                    values: settled.context,
-                    // A whole-worktree review needs the same worktree digest it was gated on.
-                    runGit: defaultGit,
-                });
-                if (!check.ok) {
-                    const recovered = portableRecoveredEvidence(workspace, step.evidence, settled.context);
-                    if (recovered === undefined)
-                        continue;
-                    settled = settleStep(settled, step.id, 'done', {
-                        at: journal.time(),
-                        evidence: recovered,
-                    });
-                    changed = true;
-                    continue;
-                }
-                settled = settleStep(settled, step.id, 'done', {
-                    at: journal.time(),
-                    evidence: check.evidence,
-                });
-                changed = true;
-            }
-            if (!changed)
+            const coverageStep = coverageStepOf(definition);
+            if (coverageStep === undefined || coverageStep.evidence === undefined)
                 return current;
-            // The normal completion predicate: every required step is done. A failed
-            // required step keeps the run incomplete.
+            const stored = current.steps.find((entry) => entry.id === coverageStep.id);
+            if (stored === undefined || (stored.state !== 'open' && stored.state !== 'blocked')) {
+                return current;
+            }
+            const check = await verifyEvidence(coverageStep.evidence, {
+                workspace,
+                values: current.context,
+                runGit: defaultGit,
+            });
+            // Intermediate deferral (unchecked tasks remain) is not final coverage,
+            // and a refused or mismatched check leaves the obligation open.
+            if (!check.ok ||
+                check.evidence.kind !== 'check' ||
+                check.evidence.callId !== 'task-review-coverage') {
+                return current;
+            }
+            const now = journal.time();
+            const settled = settleStep(current, coverageStep.id, 'done', {
+                at: now,
+                evidence: check.evidence,
+            });
             const pendingAfter = definition.steps.some((step) => settled.steps.find((entry) => entry.id === step.id)?.state !== 'done');
-            return setRunStatus(settled, pendingAfter ? 'running' : 'completed', journal.time());
+            return stampReviewCompletion(setRunStatus(settled, pendingAfter ? 'running' : 'completed', now), definition, now);
         };
         if (pending === reviewStep.id) {
             const change = typeof run.context.name === 'string' ? run.context.name : undefined;
@@ -2094,8 +2112,8 @@ export function apply(ctx, config = {}, observers) {
                         if (definition.settings.gate !== 'review') {
                             const incomplete = definition.steps.some((step) => reviewedRun.steps.find((entry) => entry.id === step.id)?.state !== 'done');
                             return incomplete
-                                ? reviewedRun
-                                : setRunStatus(reviewedRun, 'completed', journal.time());
+                                ? stampReviewCompletion(reviewedRun, definition, journal.time())
+                                : stampReviewCompletion(setRunStatus(reviewedRun, 'completed', journal.time()), definition, journal.time());
                         }
                         const reviewed = await settleRemaining(reviewedRun);
                         if (reviewed === undefined)
@@ -2103,7 +2121,9 @@ export function apply(ctx, config = {}, observers) {
                         const stillPending = definition.steps.some((step) => reviewed.steps.find((entry) => entry.id === step.id)?.state !== 'done');
                         // A single-step review has no remaining required step: the accepted
                         // PASS finishes it instead of leaving a running run behind.
-                        return stillPending ? reviewed : setRunStatus(reviewed, 'completed', journal.time());
+                        return stillPending
+                            ? stampReviewCompletion(reviewed, definition, journal.time())
+                            : stampReviewCompletion(setRunStatus(reviewed, 'completed', journal.time()), definition, journal.time());
                     }
                     const reason = `the stored PASS at ${recordPath} does not satisfy the step: ${check.ok ? 'the verified evidence is not this record' : check.failure.detail}`;
                     if (!namesRun)
@@ -2176,7 +2196,9 @@ export function apply(ctx, config = {}, observers) {
                 if (reviewed === undefined)
                     return undefined;
                 const stillPending = definition.steps.some((step) => reviewed.steps.find((entry) => entry.id === step.id)?.state !== 'done');
-                return stillPending ? reviewed : setRunStatus(reviewed, 'completed', journal.time());
+                return stillPending
+                    ? stampReviewCompletion(reviewed, definition, journal.time())
+                    : stampReviewCompletion(setRunStatus(reviewed, 'completed', journal.time()), definition, journal.time());
             }
             return undefined;
         }
@@ -2220,7 +2242,10 @@ export function apply(ctx, config = {}, observers) {
         });
         for (const candidate of candidates) {
             try {
+                const generation = runGeneration(candidate.id);
                 await withRunLock(candidate.id, async () => {
+                    if (pluginDisposed || runGeneration(candidate.id) !== generation)
+                        return;
                     const current = await readAuthenticatedRun(workspace, candidate.id, auth);
                     if (current === undefined ||
                         (current.status !== 'running' &&
@@ -2228,12 +2253,32 @@ export function apply(ctx, config = {}, observers) {
                             current.status !== 'interrupted')) {
                         return;
                     }
+                    if (endedRunIds.has(current.id) ||
+                        disposalFenced.has(current.id) ||
+                        endedSessionIds.has(current.session) ||
+                        pluginDisposed ||
+                        runGeneration(candidate.id) !== generation) {
+                        return;
+                    }
                     if (reviewLive(current))
                         return;
                     const settled = await reconcileRecoveredRun(workspace, current);
-                    if (settled === undefined)
+                    if (settled === undefined || settled === current)
                         return;
-                    await writeCommit(workspace, settled, auth);
+                    if (endedRunIds.has(current.id) ||
+                        disposalFenced.has(current.id) ||
+                        endedSessionIds.has(current.session) ||
+                        pluginDisposed ||
+                        runGeneration(candidate.id) !== generation) {
+                        return;
+                    }
+                    const published = await writeCommit(workspace, settled, auth, () => endedRunIds.has(current.id) ||
+                        disposalFenced.has(current.id) ||
+                        endedSessionIds.has(current.session) ||
+                        pluginDisposed ||
+                        runGeneration(candidate.id) !== generation).catch(() => false);
+                    if (!published)
+                        return;
                     settledById.set(current.id, settled);
                 });
             }
@@ -2253,6 +2298,10 @@ export function apply(ctx, config = {}, observers) {
         const auth = storedAuth;
         if (auth === undefined || pluginDisposed)
             return;
+        // An archived change cannot advance or be recreated by a completion check.
+        const activeAtRequest = await activeChangeNames(workspace).catch(() => undefined);
+        if (activeAtRequest === undefined || !activeAtRequest.has(change))
+            return;
         let runs;
         try {
             runs = await listAuthenticatedRuns(workspace, auth);
@@ -2264,8 +2313,9 @@ export function apply(ctx, config = {}, observers) {
         for (const run of runs) {
             if (run.context.name !== change)
                 continue;
-            if (run.status !== 'running' && run.status !== 'blocked')
+            if (run.status !== 'running' && run.status !== 'blocked' && run.status !== 'interrupted') {
                 continue;
+            }
             const definition = definitions.find((entry) => entry.id === run.definition.id);
             if (definition === undefined)
                 continue;
@@ -2273,36 +2323,58 @@ export function apply(ctx, config = {}, observers) {
             if (reviewStep === undefined)
                 continue;
             const pending = pendingStep(run);
-            const coverage = definition.steps.find((step) => step.id === pending);
-            if (coverage?.evidence?.kind !== 'check' ||
-                coverage.evidence.source !== 'task-review-coverage') {
+            const coverage = coverageStepOf(definition);
+            if (coverage === undefined)
                 continue;
-            }
+            if (pending !== coverage.id && pending !== reviewStep.id)
+                continue;
             await withRunLock(run.id, async () => {
+                const generation = runGeneration(run.id);
                 const current = await readAuthenticatedRun(workspace, run.id, auth);
                 if (current === undefined)
                     return;
-                if (current.status !== 'running' && current.status !== 'blocked')
+                if (current.status !== 'running' &&
+                    current.status !== 'blocked' &&
+                    current.status !== 'interrupted') {
                     return;
-                // A published review is settled before this check. The pending step is
-                // coverage, which settles only from verified evidence: it dispatches no
-                // reviewer, so the scheduler's teardown lag is not a reason to wait.
-                if (endedRunIds.has(current.id) || disposalFenced.has(current.id))
+                }
+                const fenced = () => pluginDisposed ||
+                    runGeneration(run.id) !== generation ||
+                    endedRunIds.has(current.id) ||
+                    disposalFenced.has(current.id) ||
+                    endedSessionIds.has(current.session);
+                if (fenced())
+                    return;
+                const active = await activeChangeNames(workspace).catch(() => undefined);
+                if (active === undefined || !active.has(change) || fenced())
                     return;
                 const settled = await reconcileRecoveredRun(workspace, current);
-                if (settled === undefined || settled === current)
+                const base = settled ?? current;
+                if (fenced())
                     return;
+                const stamped = stampReviewCompletion(base, definition, journal.time());
                 // Only current verified coverage settles: a missing, stale, or
                 // mismatched approval leaves the obligation open with its refusal.
-                const review = settled.steps.find((step) => step.id === reviewStep.id);
-                const coverageStep = settled.steps.find((step) => step.id === pending);
+                const review = stamped.steps.find((step) => step.id === reviewStep.id);
+                const coverageStep = stamped.steps.find((step) => step.id === coverage.id);
                 if (review?.state !== 'done' || coverageStep?.state !== 'done')
                     return;
-                const stamped = stampReviewPhase(settled, reviewStep.id, {
-                    coverageAt: journal.time(),
-                    settledAt: journal.time(),
-                });
-                await writeCommit(workspace, stamped, auth);
+                if (coverageStep.evidence?.kind !== 'check' ||
+                    coverageStep.evidence.callId !== 'task-review-coverage') {
+                    return;
+                }
+                if (settled === undefined && stamped === current)
+                    return;
+                if (!fenced()) {
+                    // Expected stored revision immediately before publication.
+                    const fresh = await readAuthenticatedRun(workspace, run.id, auth);
+                    if (fresh !== undefined &&
+                        fresh.updatedAt === current.updatedAt &&
+                        fresh.status === current.status &&
+                        !fenced()) {
+                        await writeCommit(workspace, stamped, auth, fenced).catch(() => false);
+                    }
+                }
             }).catch(() => undefined);
         }
     };
@@ -2864,7 +2936,7 @@ export function apply(ctx, config = {}, observers) {
         else
             notifyJournalAppended(workspace, bounded, rows);
     };
-    const recordNow = async (workspace, input, event, cancelled, deferReviewDispatch = false) => {
+    const recordNow = async (workspace, input, event, cancelled, deferReviewDispatch = false, skipRecovery = false) => {
         // A stopped turn starts no review: every asynchronous step below re-checks
         // the caller's signal before a trigger may create or persist a run.
         const stopped = () => cancelled?.() === true;
@@ -2873,7 +2945,8 @@ export function apply(ctx, config = {}, observers) {
         activeSession.set(workspace, input.session);
         const entrySessionGeneration = sessionGeneration(input.session);
         await loadDefinitions(workspace);
-        await recoverIfNeeded(workspace);
+        if (!skipRecovery)
+            await recoverIfNeeded(workspace);
         // A watcher event must never persist a partial map over the rows a restart
         // had already saved for other changes.
         await ensureDueLoaded(workspace);
@@ -3729,7 +3802,7 @@ export function apply(ctx, config = {}, observers) {
         recordQueues.set(session, write);
         await write;
     };
-    const record = (workspace, input, event, cancelled, deferReviewDispatch = false) => {
+    const record = (workspace, input, event, cancelled, deferReviewDispatch = false, skipRecovery = false) => {
         batchClaims.begin(workspace, event.batch);
         // Observed to queued: the wait behind earlier events of the same session.
         const trace = phaseTrace(input.session);
@@ -3745,7 +3818,7 @@ export function apply(ctx, config = {}, observers) {
             trace?.end('queue-wait');
             if (cancelled?.() === true)
                 return;
-            await recordNow(workspace, input, event, cancelled, deferReviewDispatch);
+            await recordNow(workspace, input, event, cancelled, deferReviewDispatch, skipRecovery);
         })
             .catch((error) => publishListenerError(workspace, error))
             .finally(() => batchClaims.finish(workspace, event.batch));
@@ -4235,6 +4308,7 @@ export function apply(ctx, config = {}, observers) {
             workspace = workspaceFor(services, session);
             if (workspace === undefined)
                 return;
+            const statusRead = isWorkflowsStatusCall(exec.name, exec.arguments);
             // A failed tagged start assigns nothing and releases the pending or
             // already-bound reservation; a successful one is bound on its scoped
             // subagent/start.
@@ -4531,13 +4605,15 @@ export function apply(ctx, config = {}, observers) {
                 summary,
                 bytes,
                 truncated: bytes > MAX_RECORD_BYTES,
-            }, { kind: 'tool.result', subject: exec.name, tool: exec.name }).catch((error) => publishListenerError(workspace, error));
+            }, { kind: 'tool.result', subject: exec.name, tool: exec.name }, undefined, false, statusRead).catch((error) => publishListenerError(workspace, error));
             // A mid-turn reload can make this tool result the owner's first live
             // event: the same bounded adoption pass runs here. The turn comes from
             // the live map, or from the durable journal only with a live execution
             // signal proving the invocation was not stopped; a historical number
             // alone leaves the attempt for the next event.
             void (async () => {
+                if (statusRead)
+                    return;
                 const sessionKey = String(session.id);
                 // A tool result without a live execution signal cannot prove a live
                 // turn, even when the in-memory map holds a turn recovered from the
@@ -5036,6 +5112,11 @@ export function apply(ctx, config = {}, observers) {
         }
         return undefined;
     };
+    /** Whether a tool call is the observational `workflows status` read. */
+    const isWorkflowsStatusCall = (name, args) => name === 'workflows' &&
+        typeof args === 'object' &&
+        args !== null &&
+        args.action === 'status';
     const changeDirectoryExists = async (workspace, name) => {
         try {
             return (await stat(join(workspace, 'openspec', 'changes', name))).isDirectory();
@@ -5572,6 +5653,13 @@ export function apply(ctx, config = {}, observers) {
     const durableReviewsFor = (workspace, definitions) => durableReviews
         .entriesFor(workspace, definitions)
         .catch(() => []);
+    /** Host-owned read-only authenticated lookup; no key leaves the Host. */
+    const authenticatedRunLookup = async (workspace, runId) => {
+        const auth = storedAuth;
+        if (auth === undefined)
+            return undefined;
+        return await readAuthenticatedRun(workspace, runId, auth).catch(() => undefined);
+    };
     /** Retain one settlement until the owner clears it; a repeated run id replaces its row. */
     const rememberSettledFacts = (workspace, facts) => {
         const entry = reviewStatusSettled(workspace, facts, definitionsByWorkspace.get(workspace) ?? []);
@@ -6142,7 +6230,7 @@ export function apply(ctx, config = {}, observers) {
      * The live and settled review facts one workspace's feed and integration
      * readiness share: the same liveness projection and durable records.
      */
-    const reviewFeedFacts = async (workspace) => {
+    const reviewFeedFacts = async (workspace, authenticatedRun = authenticatedRunLookup) => {
         await loadDefinitions(workspace);
         const runs = new Map();
         for (const run of promptRunsByWorkspace.get(workspace) ?? [])
@@ -6159,15 +6247,17 @@ export function apply(ctx, config = {}, observers) {
                 continue;
             candidates.push({ run, liveness, starting: reviewStarting.has(run.id) });
         }
-        const live = reviewStatusLive(workspace, {
+        const liveBase = reviewStatusLive(workspace, {
             candidatesFor: () => candidates,
             definitionsFor: () => definitions,
             previewFor: (runId) => reviewScheduler.previewFor(runId),
             digestFor: (runId) => reviewScheduler.digestFor(runId),
             scopeDigestFor: (runId) => reviewScheduler.scopeDigestFor(runId),
         });
+        const live = await enrichLiveReviewDiagnostics(workspace, liveBase, definitions, authenticatedRun);
         const durable = await durableReviewsFor(workspace, definitions);
-        const settled = mergeSettledReviews(settledReviewsByWorkspace.get(workspace) ?? [], durable, MAX_RETAINED_REVIEWS);
+        const merged = mergeSettledReviews(settledReviewsByWorkspace.get(workspace) ?? [], durable, MAX_RETAINED_REVIEWS);
+        const settled = await enrichSettledReviewDiagnostics(workspace, merged, definitions, authenticatedRun);
         return { live, settled };
     };
     /** The one shared integration-readiness decision for the current live facts. */
@@ -6185,7 +6275,7 @@ export function apply(ctx, config = {}, observers) {
         }
         return evaluateIntegrationReadiness({ workspace, change, live, settled: [...newest.values()] });
     };
-    async function liveReviewsIn(workspace, sessions = []) {
+    async function liveReviewsIn(workspace, sessions = [], authenticatedRun = authenticatedRunLookup) {
         await loadDefinitions(workspace);
         // The persisted rows are the exact pre-restart obligations; only a workspace
         // without them falls back to reconstructing from persisted involvement.
@@ -6255,7 +6345,7 @@ export function apply(ctx, config = {}, observers) {
                     reconciledRestored.add(key);
             }
         }
-        const { live, settled } = await reviewFeedFacts(workspace);
+        const { live, settled } = await reviewFeedFacts(workspace, authenticatedRun);
         // Only the due rows no run or verdict already covers: an explicit start
         // turns its unit into a live row instead of keeping both. The read stays
         // pure; the obligation ends when its settlement is recorded.
@@ -7241,7 +7331,8 @@ export function apply(ctx, config = {}, observers) {
                 step.evidence.exitCode !== 0);
         });
         if (result.run !== run && (!aborted() || confirmedDispatchFailure)) {
-            return await persistRun(workspace, result.run, auth, generation, sessionGenerationAtStart, run.updatedAt, confirmedDispatchFailure ? undefined : aborted);
+            const stampedResult = stampReviewCompletion(result.run, definition, journal.time());
+            return await persistRun(workspace, stampedResult, auth, generation, sessionGenerationAtStart, run.updatedAt, confirmedDispatchFailure ? undefined : aborted);
         }
         return result.run;
     };
@@ -7753,7 +7844,50 @@ export function apply(ctx, config = {}, observers) {
             }
             return createFresh(context);
         };
+        let decision;
+        let publicationUnreadable = false;
         if (candidate === undefined) {
+            // The publication may name an interrupted run that recovery interrupted
+            // before the record appeared. Reconcile that run from its current
+            // authoritative evidence instead of creating a second reviewer.
+            if (publication.runId !== undefined) {
+                const recoveredTarget = runs.find((entry) => entry.id === publication.runId &&
+                    entry.status === 'interrupted' &&
+                    entry.session === input.sessionId &&
+                    entry.definition.id === input.definition.id &&
+                    entry.context.name === change &&
+                    reviewKeyOfContext(step, entry.context) === reviewKey);
+                if (recoveredTarget !== undefined) {
+                    await withRunLock(recoveredTarget.id, async () => {
+                        if (stoppedNow()) {
+                            decision = { kind: 'stopped' };
+                            return;
+                        }
+                        const current = await readAuthenticatedRun(input.workspace, recoveredTarget.id, input.auth).catch(() => undefined);
+                        if (current === undefined ||
+                            current.status !== 'interrupted' ||
+                            current.definition.id !== input.definition.id ||
+                            current.session !== input.sessionId ||
+                            current.context.name !== change ||
+                            reviewKeyOfContext(step, current.context) !== reviewKey) {
+                            return;
+                        }
+                        const reconciled = await reconcileRecoveredRun(input.workspace, current);
+                        if (reconciled === undefined || reconciled === current)
+                            return;
+                        if (stoppedNow()) {
+                            decision = { kind: 'stopped' };
+                            return;
+                        }
+                        const published = await writeCommit(input.workspace, reconciled, input.auth, stoppedNow).catch(() => false);
+                        if (!published)
+                            return;
+                        decision = { kind: 'live', run: reconciled };
+                    }).catch(() => undefined);
+                    if (decision !== undefined)
+                        return decision;
+                }
+            }
             // No resume candidate: refresh the selection under this admission before
             // the live-coverage decision and any creation, so a concurrent resume or
             // a checked-set change cannot create a second run for the same unit.
@@ -7772,8 +7906,6 @@ export function apply(ctx, config = {}, observers) {
                 return { kind: 'overflow', ids: refreshed.ids };
             return createReviewed(refreshed.context, refreshed.ids);
         }
-        let decision;
-        let publicationUnreadable = false;
         await withRunLock(candidate.id, async () => {
             if (stoppedNow()) {
                 decision = { kind: 'stopped' };
@@ -7824,6 +7956,26 @@ export function apply(ctx, config = {}, observers) {
                 originalPublishedRunId = original.runId;
             }
             const stillPublished = publication.runId ?? originalPublishedRunId;
+            // Evidence published after recovery interrupted this run settles it from
+            // the current record and coverage without another provider activation.
+            if (current.status === 'interrupted' && stillPublished === current.id) {
+                if (stoppedNow()) {
+                    decision = { kind: 'stopped' };
+                    return;
+                }
+                const reconciled = await reconcileRecoveredRun(input.workspace, current);
+                if (reconciled !== undefined && reconciled !== current) {
+                    if (stoppedNow()) {
+                        decision = { kind: 'stopped' };
+                        return;
+                    }
+                    const published = await writeCommit(input.workspace, reconciled, input.auth, stoppedNow).catch(() => false);
+                    if (!published)
+                        return;
+                    decision = { kind: 'live', run: reconciled };
+                    return;
+                }
+            }
             // The authenticated read goes through the same predicate as discovery:
             // the captured key and the legacy definition-version guard still apply.
             const resumable = resumeCandidateMatches({
@@ -8181,6 +8333,7 @@ export function apply(ctx, config = {}, observers) {
                 }
             }
             const command = shellCommandOf(exec);
+            const statusRead = isWorkflowsStatusCall(exec.name, exec.arguments);
             const definitions = await definitionsFor(workspace);
             // A signal-less call after a reload cannot see its turn's stop unless
             // the journal names the open turn; with none and the owner executing,
@@ -8202,7 +8355,8 @@ export function apply(ctx, config = {}, observers) {
             // crashed predecessor still reads `running` until recovery interrupts it,
             // and a matching command with a new trigger identity would create a
             // second run that the restart cleanup then supersedes.
-            await recoverIfNeeded(workspace);
+            if (!statusRead)
+                await recoverIfNeeded(workspace);
             const trace = phaseTrace(sessionId);
             const seed = () => seedTriggerIdentities(workspace, sessionId).catch(() => undefined);
             await (trace === undefined ? seed() : trace.measure('history-seeding', seed));
@@ -11623,7 +11777,8 @@ export function apply(ctx, config = {}, observers) {
             const auth = storedAuth;
             return auth === undefined ? [] : listReceipts(workspace, auth);
         },
-        reviewFeedFor: (workspace, sessions) => liveReviewsIn(workspace, sessions),
+        readAuthenticatedRun: authenticatedRunLookup,
+        reviewFeedFor: (workspace, sessions, authenticatedRun) => liveReviewsIn(workspace, sessions, authenticatedRun ?? authenticatedRunLookup),
         cancelReviewFor: async (workspace, session, runId) => {
             const feed = await liveReviewsIn(workspace, [session]);
             if (!feed.live.some((entry) => entry.runId === runId && entry.session === session))

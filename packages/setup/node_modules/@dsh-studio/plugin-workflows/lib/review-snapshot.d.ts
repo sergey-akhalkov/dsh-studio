@@ -12,6 +12,8 @@ export declare const SCRATCH_DIR = ".dsh/workflows/scratch";
  */
 export declare const SNAPSHOT_FALLBACK_CATEGORIES: readonly ["repo-root", "change-outside-root", "scratch-ignore", "unmerged-index", "tree", "commit", "worktree", "artifact-copy", "digest", "thread-context"];
 export type SnapshotFallbackCategory = (typeof SNAPSHOT_FALLBACK_CATEGORIES)[number];
+/** Keep only one of the bounded fallback literals; legacy free text is not one. */
+export declare function snapshotFallbackCategoryOf(value: unknown): SnapshotFallbackCategory | undefined;
 export interface ReviewThreadEntry {
     readonly key: string;
     readonly [name: string]: unknown;

@@ -2,6 +2,7 @@ import { type Definition } from './definitions.js';
 import type { WorkflowHealth } from './health.js';
 import type { Journal } from './journal.js';
 import type { PhaseSpan } from './phases.js';
+import { type AuthenticatedRunLookup } from './projection.js';
 import type { WorkflowReceipt } from './receipts.js';
 import type { InstalledDefinition, InstalledTrigger } from './registry.js';
 import { type ReviewFeed } from './review-status.js';
@@ -85,8 +86,10 @@ export interface WorkflowApiServices {
     } | undefined>;
     /** The authenticated receipts of one workspace. */
     readonly receiptsFor?: (workspace: string) => Promise<readonly WorkflowReceipt[]>;
+    /** Host-owned read-only authenticated run lookup; the key never leaves the Host. */
+    readonly readAuthenticatedRun?: AuthenticatedRunLookup;
     /** The live/waiting reviews and the settled tail of one workspace. */
-    readonly reviewFeedFor?: (workspace: string, sessions?: readonly string[]) => Promise<ReviewFeed>;
+    readonly reviewFeedFor?: (workspace: string, sessions?: readonly string[], authenticatedRun?: AuthenticatedRunLookup) => Promise<ReviewFeed>;
     /** Stop one admitted live review run of the workspace; false when it is not live. */
     readonly cancelReviewFor?: (workspace: string, session: string, runId: string) => Promise<boolean>;
 }

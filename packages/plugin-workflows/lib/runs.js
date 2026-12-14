@@ -134,6 +134,24 @@ export function reviewDurations(phases) {
     return durations;
 }
 /**
+ * The bounded read-boundary projection of every applicable interval. Missing,
+ * non-finite, or out-of-order endpoints stay `unknown`; equal observed
+ * endpoints are a measured zero. A review without a coverage obligation has no
+ * coverage measurements.
+ */
+export function reviewDurationsView(phases, coverageObligation) {
+    const measured = reviewDurations(phases);
+    const view = {};
+    for (const interval of REVIEW_INTERVALS) {
+        if (!coverageObligation &&
+            (interval === 'verdictToCoverage' || interval === 'coverageToSettlement')) {
+            continue;
+        }
+        view[interval] = measured[interval] ?? 'unknown';
+    }
+    return view;
+}
+/**
  * Drop a replaced attempt's own facts. The cycle-level request and admission
  * stay, and a later confirmed activation stamps the replacement attempt.
  */
