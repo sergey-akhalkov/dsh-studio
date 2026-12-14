@@ -1,7 +1,9 @@
 import { statSync } from 'node:fs';
 import { isAbsolute, resolve } from 'node:path';
-import { register, selectBaseline, selectRankingMode, } from './performance-ranking.js';
+import { DAY_MS, PERFORMANCE_JOB, SOURCE_NAMES, WINDOW_LABELS, } from './performance-contract.js';
+import { register, selectBaseline, selectRankingMode } from './performance-ranking.js';
 import { backlogTaskMarker, registryIdOf } from './schedule.js';
+export * from './performance-contract.js';
 /**
  * The read-only `performance_evidence` boundary: window derivation, the
  * four fixed selectors, project-scoped source adapters, critical-path
@@ -9,12 +11,7 @@ import { backlogTaskMarker, registryIdOf } from './schedule.js';
  * reads no owner profile, never writes a file, and never invents a zero for a
  * missing sample.
  */
-/** The registry id and the required draft label of the performance job. */
-export const PERFORMANCE_JOB = 'performance-tuning';
 const HOUR_MS = 3_600_000;
-export const DAY_MS = 24 * HOUR_MS;
-/** The four observation selectors, anchored to the scheduled occurrence. */
-export const WINDOW_LABELS = ['current', 'previous', 'recent', 'historical'];
 const WINDOW_SPANS = {
     current: { hours: 24, offsetHours: 0 },
     previous: { hours: 24, offsetHours: 24 },
@@ -45,20 +42,23 @@ export function recurrenceOf(rrule) {
     const first = Date.UTC(Number(year), Number(month) - 1, Number(day), Number(hour), Number(minute), Number(second));
     return Number.isFinite(first) ? { first, intervalMs: DAY_MS } : undefined;
 }
-const AMBIGUOUS_REMEDY = 'Reconcile the performance schedule with its journal: run `backlog_admin` action "sync", then retry when one recurrence remains unresolved';
+const AMBIGUOUS_REMEDY = 'Reconcile the performance schedule with its journal: run `backlog_admin` action "sync", or run performance_window action "recover" to mark the missed periods, then retry';
 const NOT_DUE_REMEDY = 'Check the performance job recurrence rule: no recurrence has started at or before this run';
 function isTerminal(record) {
     return record.state === 'published' || record.state === 'quiet';
 }
+function isCursor(record) {
+    return isTerminal(record) || record.state === 'discarded';
+}
 /**
  * Resolve `T` in the one deterministic order: resume an unfinished window,
- * then the next recurrence after the last completed one, then the first run,
- * then a replay; a missed period is refused instead of shifted.
+ * then the next recurrence after the last completed or discarded one, then the
+ * first run, then a replay; a missed period is refused instead of shifted.
  */
 export function resolveWindowInstant(input) {
     const records = [...input.records].sort((a, b) => a.instant - b.instant);
     for (const record of records) {
-        if (!isTerminal(record))
+        if (!isCursor(record))
             return { status: 'resume', instant: record.instant, record };
     }
     const step = input.recurrence.intervalMs;
@@ -69,27 +69,20 @@ export function resolveWindowInstant(input) {
         return { status: 'not-due', instant: input.recurrence.first, remedy: NOT_DUE_REMEDY };
     }
     const latest = input.recurrence.first + days * step;
-    const completed = records.filter(isTerminal);
-    const last = completed.at(-1);
+    const cursors = records.filter(isCursor);
+    const last = cursors.at(-1);
     if (last === undefined)
         return { status: 'first', instant: latest };
-    if (latest <= last.instant)
-        return { status: 'replay', instant: last.instant, record: last };
+    if (latest <= last.instant) {
+        const terminal = records.filter(isTerminal).at(-1);
+        const replayed = terminal ?? last;
+        return { status: 'replay', instant: replayed.instant, record: replayed };
+    }
     const missed = Math.round((latest - last.instant) / step);
     if (missed > 1)
         return { status: 'ambiguous', instant: latest, remedy: AMBIGUOUS_REMEDY };
     return { status: 'next', instant: latest };
 }
-/** The seven read-only sources the investigation combines. */
-export const SOURCE_NAMES = [
-    'sessions',
-    'workflows',
-    'reviews',
-    'builds',
-    'tests',
-    'ci',
-    'interactions',
-];
 /**
  * Adapt one review record; the publication time is not completion, so an
  * unpublished or unfinished review contributes occurrences and no duration.
@@ -625,7 +618,7 @@ export function buildPerformanceEvidenceTool(seams) {
             if (boundRoot === undefined) {
                 return failure('unbound-project', 'Run `backlog_admin` action "bootstrap" so the performance job has its bound main project');
             }
-            const records = await seams.readWindows(config.checkoutPath);
+            const records = await seams.readWindows(callerRoot);
             const researchExclusions = await (seams.researchExclusions?.() ?? Promise.resolve([]));
             const exclude = Array.isArray(record.exclude)
                 ? record.exclude.filter((value) => typeof value === 'string')
@@ -637,7 +630,7 @@ export function buildPerformanceEvidenceTool(seams) {
                 ...(exclude === undefined ? {} : { exclude }),
             }, {
                 boundRoot,
-                automationCheckout: config.checkoutPath,
+                automationCheckout: callerRoot,
                 config,
                 callerPrompt: seams.callerPrompt(exec) ?? '',
                 ...(callerSessionId === undefined ? {} : { callerSessionId }),

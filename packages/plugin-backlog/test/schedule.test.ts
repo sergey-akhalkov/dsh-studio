@@ -734,3 +734,126 @@ describe('bootstrap and sync', () => {
     expect((await readTaskBinding(checkout))?.jobs['dependency-update']).toBeUndefined()
   })
 })
+
+describe('performance-tuning task delivery', () => {
+  it('ships disabled by default and creates no performance task', async () => {
+    const schedule = new FakeSchedule()
+    const checkout = await tempCheckout()
+    const config = parseBacklogConfig(undefined, ROOT)
+    const plan = await applyBacklogTasks({
+      config,
+      checkoutPath: checkout,
+      registryRoot: ROOT,
+      schedule,
+    })
+    expect(config.jobs.find((job) => job.id === 'performance-tuning')?.enabled).toBe(false)
+    expect(plan.created).not.toContain('performance-tuning')
+    expect(
+      schedule.tasks.some((task) => task.title === backlogTaskTitle('performance-tuning')),
+    ).toBe(false)
+    expect((await readTaskBinding(checkout))?.mainRoot).toBe(ROOT)
+  })
+
+  it('creates exactly one enabled performance task with marker, main root, and binding', async () => {
+    const schedule = new FakeSchedule()
+    const checkout = await tempCheckout()
+    const config = parseBacklogConfig(
+      JSON.stringify({ jobs: [{ id: 'performance-tuning', enabled: true }] }),
+      ROOT,
+    )
+    const plan = await applyBacklogTasks({
+      config,
+      checkoutPath: checkout,
+      registryRoot: ROOT,
+      schedule,
+    })
+    expect(plan.created).toContain('performance-tuning')
+    const created = schedule.creates.filter(
+      (entry) => entry.title === backlogTaskTitle('performance-tuning'),
+    )
+    expect(created).toHaveLength(1)
+    const task = created[0]
+    expect(task?.rrule).toBe('DTSTART:20260101T030000Z\nRRULE:FREQ=DAILY')
+    expect(task?.cwd).toBe(checkout)
+    expect(task?.prompt).toContain(backlogTaskMarker('performance-tuning', checkout, REGISTRY))
+    expect(task?.prompt).toContain(`Evidence root: ${ROOT}`)
+    expect(task?.prompt).toContain('performance_evidence')
+    expect(task?.prompt).toContain('performance_window')
+    expect(task?.prompt).toContain('backlog-performance-tuning')
+    const binding = await readTaskBinding(checkout)
+    expect(binding?.mainRoot).toBe(ROOT)
+    expect(binding?.jobs['performance-tuning']).toBeDefined()
+    const taskId = binding?.jobs['performance-tuning']
+    const repeated = await applyBacklogTasks({
+      config,
+      checkoutPath: checkout,
+      registryRoot: ROOT,
+      schedule,
+    })
+    expect(repeated.created).toEqual([])
+    expect(repeated.updated).toEqual([])
+    expect(
+      schedule.tasks.filter((entry) => entry.title === backlogTaskTitle('performance-tuning')),
+    ).toHaveLength(1)
+    expect((await readTaskBinding(checkout))?.jobs['performance-tuning']).toBe(taskId)
+  })
+
+  it('sync updates or removes only the owned performance task', async () => {
+    const schedule = new FakeSchedule()
+    const checkout = await tempCheckout()
+    const enabled = parseBacklogConfig(
+      JSON.stringify({ jobs: [{ id: 'performance-tuning', enabled: true }] }),
+      ROOT,
+    )
+    const first = await applyBacklogTasks({
+      config: enabled,
+      checkoutPath: checkout,
+      registryRoot: ROOT,
+      schedule,
+    })
+    const performanceId = (await readTaskBinding(checkout))?.jobs['performance-tuning']
+    const otherIds = schedule.tasks
+      .filter((task) => task.title !== backlogTaskTitle('performance-tuning'))
+      .map((task) => task.id)
+    expect(first.created).toContain('performance-tuning')
+    const changed = parseBacklogConfig(
+      JSON.stringify({
+        jobs: [
+          {
+            id: 'performance-tuning',
+            enabled: true,
+            rrule: 'DTSTART:20260101T040000Z\nRRULE:FREQ=DAILY',
+          },
+        ],
+      }),
+      ROOT,
+    )
+    const updated = await applyBacklogTasks({
+      config: changed,
+      checkoutPath: checkout,
+      registryRoot: ROOT,
+      schedule,
+    })
+    expect(updated.updated).toEqual(['performance-tuning'])
+    expect(updated.created).toEqual([])
+    const updatedTask = schedule.tasks.find((task) => task.id === performanceId)
+    expect(updatedTask?.rrule).toBe('DTSTART:20260101T040000Z\nRRULE:FREQ=DAILY')
+    expect(
+      schedule.tasks.filter((task) => task.id !== performanceId).map((task) => task.id),
+    ).toEqual(otherIds)
+    const disabled = parseBacklogConfig(
+      JSON.stringify({ jobs: [{ id: 'performance-tuning', enabled: false }] }),
+      ROOT,
+    )
+    const removed = await applyBacklogTasks({
+      config: disabled,
+      checkoutPath: checkout,
+      registryRoot: ROOT,
+      schedule,
+    })
+    expect(removed.removed).toEqual(['performance-tuning'])
+    expect(schedule.tasks.some((task) => task.id === performanceId)).toBe(false)
+    expect((await readTaskBinding(checkout))?.jobs['performance-tuning']).toBeUndefined()
+    expect(schedule.tasks.map((task) => task.id).sort()).toEqual(otherIds.sort())
+  })
+})

@@ -181,7 +181,7 @@ async function removeStaleGuard(
  * removes only the guard instance this operation created. A long operation
  * passes a longer stale bound so its live guard is never recovered as dead.
  */
-async function withStateLock<T>(
+export async function withStateLock<T>(
   file: string,
   action: () => Promise<T>,
   options: { readonly staleMs?: number } = {},
@@ -1051,6 +1051,8 @@ export interface BatchRecord {
 /** The scheduled tasks one main checkout owns, keyed by registry job id. */
 export interface TaskBinding {
   readonly checkout: string
+  /** The main checkout whose registry and evidence the scheduled jobs are bound to. */
+  readonly mainRoot?: string
   readonly jobs: Readonly<Record<string, string>>
 }
 

@@ -175,7 +175,7 @@ async function removeStaleGuard(guard, observed, staleMs = STATE_LOCK_STALE_MS) 
  * removes only the guard instance this operation created. A long operation
  * passes a longer stale bound so its live guard is never recovered as dead.
  */
-async function withStateLock(file, action, options = {}) {
+export async function withStateLock(file, action, options = {}) {
     const staleMs = options.staleMs ?? STATE_LOCK_STALE_MS;
     const guard = `${file}.guard`;
     const recovery = `${guard}.recovery`;

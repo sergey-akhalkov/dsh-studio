@@ -66,12 +66,27 @@ export interface PublishResult {
  * both read a stale counter or overwrite each other's confirmed finding.
  */
 export declare function publishDraft(input: PublishInput): Promise<PublishResult>;
+export interface PublishGuardInput {
+    readonly root: string;
+    readonly config: BacklogConfig;
+    readonly jobId: string;
+    readonly title: string;
+    readonly body: string;
+    readonly labels?: readonly string[];
+    readonly occurrence?: string;
+    readonly runId?: string;
+}
 export interface PublishToolDeps {
     readonly resolveRoot: (exec: ToolRunContext) => string;
     readonly gh: CommandRunner;
     readonly token: (root: string, signal?: AbortSignal) => Promise<string>;
     /** Registry reader used by the tool; tests replace it. */
     readonly readConfig?: (root: string) => BacklogConfig;
+    /**
+     * Optional pre-token authorization of one draft. A returned message refuses
+     * the publication before any token or GitHub call; undefined allows it.
+     */
+    readonly guard?: (input: PublishGuardInput, exec: ToolRunContext) => Promise<string | undefined> | string | undefined;
 }
 /** The publication tool; the only Host path that creates issues or comments. */
 export declare function buildPublishTool(deps: PublishToolDeps): ToolDefinition;

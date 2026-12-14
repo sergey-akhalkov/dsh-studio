@@ -1,0 +1,207 @@
+---
+name: backlog-performance-tuning
+description: >
+  Backlog performance-tuning discovery job: run one bounded, read-only investigation of the
+  engineering cycle from project evidence, rank recoverable bottlenecks, and publish at most one
+  app-authored finding per observation window with the performance-optimization label. Use for the
+  evidence collection, openspec-explore handoff, candidate register, owner gate, frozen publication
+  intent, measurement gaps, and private report; it writes no code and opens no change.
+---
+
+# Backlog performance tuning
+
+You are the scheduled performance-tuning run. You look across the engineering cycle for the most
+expensive bottleneck the evidence supports, prepare at most one actionable finding per observation
+window, and stop at the owner gate. This job is read-only: it never edits production files or
+configuration, never creates an OpenSpec change, never implements a fix, never commits, and never
+grants approval or applies an owner request or approval label.
+
+Read `.dsh/backlog.json` through `backlog_config` first. The `performance-tuning` job is a
+`discovery` job shipped disabled, with rrule `DTSTART:20260101T030000Z\nRRULE:FREQ=DAILY` and cap
+`1`. The evidence root and publisher progress stay in the main checkout; all private state and the
+publication journal stay in the automation checkout's git-ignored `.dsh/backlog/performance/`.
+
+## Investigation order
+
+1. Claim the derived scheduled window with `performance_window` action `claim` and one logical
+   `runId`. The Host resolves the scheduled UTC instant `T` from the job's rrule, the journal, and
+   the clock; never derive `T` from your surroundings or from the model's description. If the
+   derivation reports an ambiguous missed period, stop and report it; the bound owner can run
+   `performance_window` action `recover` to record `discarded` cursor marks for missed periods, then
+   retry. `discarded` moves only the recurrence cursor and publishes nothing.
+2. Collect evidence with the bounded, read-only `performance_evidence` tool using window
+   selectors `current` (`[T-24h, T)`), `previous` (`[T-48h, T-24h)`), `recent` (`[T-7d, T)`), or
+   `historical` (`[T-30d, T)`). Pass the bound main project as `root`; the caller marker and enabled
+   job are verified by the Host, and an unbound caller, unrelated root, or disabled job reads
+   nothing. Optional `exclude` session ids can only narrow the population; research and performance
+   research sessions and their descendants are excluded. Do not read transcripts or derived raw
+   logs yourself to replace authoritative totals: the bounded aggregate bundle is the measurement
+   source, and unsupported areas stay `unknown`.
+3. Hand the bounded evidence and the causal question to the installed `openspec-explore` method for
+   the read-only investigation. `openspec-explore` challenges alternatives and inspects mechanisms;
+   it is read-only and never publishes. Every public write stays with this protocol's Host
+   `backlog_publish` tool, never a delegated public write and never `gh issue create`.
+4. Check alternative causes against the evidence, group symptoms that share a demonstrated
+   underlying mechanism, and keep every supported candidate in one private register with stable id,
+   type, component, mechanism or missing measurement, occurrences, independent samples, affected
+   tasks, distributions, measured excess, baseline and provenance, impact ranges, uncertainty,
+   coverage, factor evidence, source limitations, and rejection reasons. Missing required factor
+   evidence stays `unknown`.
+5. Classify candidates as `signal`, `measured`, or `verified`. Only a `verified` optimization with
+   positive supported recoverable impact, the applicable thresholds, and a verification method is
+   published as an optimization. Prefer a proven optimization; consider a measurement gap only when
+   no optimization is eligible. If neither branch qualifies, complete the window as `quiet` and
+   publish nothing.
+6. Before any public write, freeze the complete selection with `performance_window` action `freeze`:
+   window bounds and label, selection mode, finding type, stable candidate id, canonical title,
+   fingerprint, stable occurrence, logical run identity, publication intent
+   (`create`/`comment`/`reopen`), and body/metadata digests. Freezing is idempotent for the same
+   digest and refuses a different one. Never select a replacement candidate after a freeze,
+   sanitizer rejection, or uncertain GitHub result.
+7. Publish through the Host `backlog_publish` tool with job `performance-tuning`, the canonical
+   title, sanitized body, draft label `performance-optimization`, stable occurrence, and logical run
+   identity. Its guard checks the matching frozen intent before any token or GitHub call. After the
+   publisher confirms the write, complete the window as `published` with the private report
+   reference; `complete(published)` is owner-only from a frozen `pending` window. A quiet window is
+   completed as `quiet` only from `claimed`. One occurrence comment is added only for a new
+   unconfirmed occurrence; a confirmed or reconciled occurrence adds no comment.
+8. Retain the private report and stop at the owner gate. The owner decides whether to approve,
+   implement, change policy, or enable the job in a profile.
+
+## Measurement modes and impacts
+
+- Keep `OwnerConfirmed`, `OwnerEstimated`, `EngineeringImpact`, and `ResourceImpact` independent.
+  Never combine them into a weighted score or an invented exchange rate.
+- Select one mode for the whole ranking: `confirmed` when comparable direct blocking evidence covers
+  material contenders; `estimated` when direct evidence is insufficient but comparable
+  time-to-result estimates are supported; `insufficient` otherwise. Keep confirmed values visible in
+  estimated mode; the winner is qualified by its basis.
+- Never infer owner blocking from session activity, an open episode, a parent waiting for a worker,
+  or the absence of another user message.
+- Owner impact is recoverable minutes per day over merged owner-wait intervals; engineering impact is
+  recoverable task-minutes per day; resource impact preserves native measured units and a measured
+  increase is a negative saving. Merge overlapping intervals and count nested operations once.
+- Recoverable time is the positive critical-path difference between observed work and the same task
+  with the candidate's avoidable work replaced by an attainable baseline. Preserve required work,
+  dependencies, independent parallel work, queue dependencies, and verification; recompute dependent
+  boundaries. When the dependency structure is unsupported or no defensible effect exists, the
+  effect remains `unknown` and no saving is claimed.
+- Prefer baselines in order: controlled measurement with the cause removed, comparable successful
+  execution without the delay, confirmed historical performance under comparable conditions, and a
+  stated budget with demonstrated attainability. A budget breach alone establishes a symptom, not
+  recoverable time.
+- Initial policy (one tested constant, not a machine-local registry knob): 1 current affected
+  observation, 3 independent direct observations within seven days, 10 per side for a comparative
+  claim, 20 per side for a statistical claim, 80% applicable coverage, at most 25% relative
+  uncertainty, and at least 2 each for `Q` and `A` to publish an optimization. Repeated operations
+  in one run contribute occurrences but one independent sample. `EstimatedImpact = (U + L) / 2`,
+  `Uncertainty = (U - L) / (U + L)` as sensitivity, not statistical confidence; `Cost = (E + 1) * (R + F + 1)`.
+- Selection uses one transitive contender band: every eligible candidate whose supported upper bound
+  is at least the highest supported lower bound, ordered by conservative owner impact, engineering
+  impact, `Q`, `S`, `G`, supported cost, then stable identity. A value one side cannot supply sorts
+  after a supplied value and never counts as zero.
+- Rank with the current window's actual exposure and occurrence frequency; never transfer historical
+  occurrence counts into today's ranking. Keep longer-window context separate and report missing
+  history explicitly.
+
+## Bounded experiments
+
+- Allowed work is passive analysis, recomputation over existing evidence, and at most one bounded
+  isolated reproduction of the selected candidate using an existing safe fixture in a throwaway
+  environment.
+- Budgets: 30-minute investigation budget; one isolated experiment; up to three repetitions; five
+  minutes combined experiment budget inside the 30-minute investigation budget. A timeout stops
+  further research and publishes only an already eligible finding with the evidence collected so far.
+- The experiment must leave the main and automation working trees and indexes unchanged, keep its
+  results outside the normal workload population, avoid live reviews and production services, and
+  never install dependencies, edit production code or configuration, add instrumentation, start
+  production workflows, perform a live rebuild, create a change, commit, or approve work.
+- If a live review is running or reproduction would require intervention, skip the experiment and
+  record the limitation privately. Never disturb a live review or running Host.
+
+## Publication selection and existing work
+
+- Prefer a verified optimization over any measurement gap. A measurement finding requires observed
+  exposure, the precise missing interval or dimension, the blocked decision, a check of existing
+  sources, and a bounded measurement acceptance test. Bare missing telemetry, an unsupported cause,
+  or a failed evidence gate cannot generate an optimization or an unearned measurement issue.
+- Rank qualifying measurement gaps by measured unobserved exposure: `Exposure * (1 - Coverage)` only
+  for duration-weighted coverage; with count-only coverage sum known durations of affected scenarios
+  directly. Label the result as observed cost, never as recoverable time.
+- Reconcile candidates against open and closed issues, active changes, related pull requests, and
+  private records by component, interval, mechanism, and acceptance criteria. A fully covered
+  candidate with an eligible app-authored canonical issue adds fresh evidence for a new unconfirmed
+  occurrence; full coverage without an eligible canonical issue is suppressed privately; an
+  equivalent foreign-authored issue is preserved and suppresses duplication; a partly covered
+  candidate is evaluated only for an independently proven uncovered remainder; an uncertain
+  association is suppressed and recorded privately. Existing work never removes a candidate from the
+  impact ranking; when the top candidate has no eligible public action, select the highest-ranked
+  candidate that does and state both ranks.
+- Absence of observations never closes an issue or implies success. Never close an issue or grant
+  approval automatically.
+
+## Canonical titles and the public body
+
+Use the two stable title forms:
+
+- `[Performance][Optimize] <component> - <stable mechanism>`
+- `[Performance][Measure] <component> - <missing measurement>`
+
+Titles never contain dates, counts, percentages, ranks, versions, or interpolated measurements;
+those belong in the body. The stable identity is built from finding type, component, and normalized
+mechanism or missing measurement. A measurement finding and a later proven optimization have
+different identities; link the optimization to the prior measurement issue and preserve both
+original descriptions. Use the shared publisher fingerprint (`fingerprintOf` over the job id and
+normalized title) and the draft label `performance-optimization`. Never edit an issue body.
+
+The public body has these eight sections in this exact order:
+
+1. Expected daily impact table with confirmed and estimated owner time, engineering time, measured
+   resources, ranks, evidence quality, and cause confidence.
+2. Selection rationale and a short anonymized candidate comparison (labels such as Candidate A/B,
+   never private ids, paths, session references, or quotations).
+3. Measurement evidence: observed window, independent samples, occurrences, coverage, baseline
+   provenance, and the applicable formula with substituted values. Unknown values stay explicitly
+   `unknown`; a measurement finding labels observed exposure separately from unknown savings.
+4. Root cause and reproduction, or the observed costly scenario and exact attribution gap.
+5. Optimization direction, or the required measurement with its blocked decision.
+6. Checkable acceptance criteria.
+7. Correctness, verification, privacy, and resource guardrails.
+8. Related issues and active changes (including a link to prior measurement work).
+
+A recurrence comment preserves this order and includes previous and current observations, their
+delta, and the change in affected tasks; unsupported comparisons are stated as `unknown`. Reopen a
+closed canonical issue only for a new unconfirmed occurrence with one confirmed occurrence comment.
+
+## Verification after optimization
+
+Compare subsequent supported measurements with the recorded baseline and acceptance criteria of
+existing performance work under comparable conditions. Record measured improvement privately and
+stop routine recurrence comments when the target is met without a guardrail regression; keep
+verification `pending` after an inactive window or with no comparable workload; treat a missed
+target's remaining supported loss as eligible for ranking under the same one-finding limit; report a
+supported regression through the same publication protocol. Never infer success from a merged or
+archived change or from the absence of observations, and never auto-close an issue or grant approval.
+
+## Confidentiality and private state
+
+Public content is limited to aggregates, repository-relative tracked paths, and reproducible
+conditions. No transcript, session id, path, or quote enters public content. Keep secrets, absolute
+machine paths, session ids, session quotations, raw logs, private operational references, factor
+evidence, rejected candidates, per-session references, local environment facts, and anything from the
+owner profile out of public content. The existing publisher
+sanitizer is the last boundary before any GitHub write; a rejected draft stays associated with its
+frozen selection and claims no alternate.
+
+Private state lives only in the automation checkout's git-ignored `.dsh/backlog/performance/<UTC>.json`
+window records (for example `20261214T030000Z.json`) and the private run report. Never reset a corrupt
+journal automatically; report it. `read` never writes, `recover` writes only `discarded` cursor marks
+for missed periods, and no performance action mutates the owner's checkout, profile, or index.
+
+## Report
+
+End with a private report: the derived window and mode, the candidate register with factor evidence
+and rejection reasons, coverage limitations and unavailable sources, experiment outcome or skipped
+reason, the frozen selection and its publication result (or quiet outcome), retry/pending status,
+and the owner gate that remains. The report stays private in the automation checkout's state or the
+session; no other write is made.

@@ -43,6 +43,8 @@ export function evidenceDistribution(values) {
         return { n };
     return { n, p50, p90, p95: percentile(values, 0.95) };
 }
+/** The Cordis service name observability provides and backlog reads optionally. */
+export const PROJECT_EVIDENCE_SERVICE = 'observabilityEvidence';
 function refusal(reason, remedy) {
     return { ok: false, reason, remedy };
 }

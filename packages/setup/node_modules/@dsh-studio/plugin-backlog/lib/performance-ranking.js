@@ -15,15 +15,8 @@ export const RANKING_POLICY = {
     minimumQuality: 2,
     minimumCauseConfidence: 2,
 };
-/** The seven ranking factors; `E`, `R`, and `F` also form the cost. */
-export const FACTOR_NAMES = ['Q', 'A', 'S', 'G', 'E', 'R', 'F'];
-/** Higher-priority baselines first; a budget is last and must be attainable. */
-export const BASELINE_PRECEDENCE = [
-    'controlled',
-    'comparable',
-    'historical',
-    'budget',
-];
+import { BASELINE_PRECEDENCE, } from './performance-contract.js';
+export { BASELINE_PRECEDENCE, FACTOR_NAMES } from './performance-contract.js';
 function compareText(a, b) {
     if (a < b)
         return -1;

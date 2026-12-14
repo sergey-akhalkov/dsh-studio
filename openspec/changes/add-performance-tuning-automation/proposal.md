@@ -35,9 +35,11 @@ decide whether to approve an optimization or introduce a missing measurement.
   preserve one selected finding across retries, comments, and reopens.
 - Verify completed optimizations against comparable subsequent observations and report supported
   regressions through the same publication protocol.
-- Fix the shared publication record: an indeterminate create failure currently drops the unfinished note,
-  so a retry can add a second comment for an issue the server already accepted. The record keeps its note
-  and the existing reconciliation decides.
+- Close the shared publication contract: the publisher already keeps the unfinished-create note on an
+  indeterminate answer, so the change keeps it on every indeterminate result, lets the existing
+  reconciliation confirm an accepted create on retry, and clears the note only by a confirmed create or
+  a complete labelled proof of absence. An occurrence comment is added only for a new unconfirmed
+  occurrence, never for a confirmed or reconciled one.
 - Keep the owner approval boundary, existing backlog activation model, GitHub App identity, dedicated
   checkout, monitor, and publication sanitizer.
 
@@ -58,8 +60,10 @@ decide whether to approve an optimization or introduce a missing measurement.
 ## Impact
 
 - `packages/plugin-backlog/` gains a registry default, a bundled skill, conditional prerequisite checks,
-  the performance evidence tool, investigation state, tests for both publication outcomes, and a
-  durability fix in the shared publisher that its one-finding contract depends on.
+  the performance evidence tool, the shared performance contracts and fixtures, window ownership and
+  publication modules, tests for the lost-answer and new-occurrence publication contracts, and
+  investigation state; the shared publisher's fingerprint, label, cap, and read-back contracts stay
+  unchanged.
 - `packages/plugin-observability/` supplies existing interval, episode, comparison, and coverage
   calculations through internal integration. Its public report, dashboard, ranges, and persistence
   contracts remain unchanged.

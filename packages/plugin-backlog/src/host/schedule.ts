@@ -151,6 +151,11 @@ export function jobPrompt(
       `Evidence root and publisher progress: ${options.mainRoot}. Read the owner's sessions there and pass that path as "root" to session_retro_evidence and session_retro_publish.`,
     )
   }
+  if (job.id === 'performance-tuning' && options.mainRoot !== undefined) {
+    lines.push(
+      `Evidence root: ${options.mainRoot}. Read the bound main project's sessions there and pass that path as "root" to performance_evidence; claim and freeze the derived scheduled window with performance_window only.`,
+    )
+  }
   return lines.join(' ')
 }
 
@@ -338,7 +343,11 @@ export async function applyBacklogTasks(input: TaskPlanInput): Promise<TaskPlan>
     await deleteTask(task, owner)
   }
 
-  await writeTaskBinding(input.checkoutPath, { checkout: input.checkoutPath, jobs: next })
+  await writeTaskBinding(input.checkoutPath, {
+    checkout: input.checkoutPath,
+    mainRoot: input.registryRoot,
+    jobs: next,
+  })
   const tasks = await listAll(input.schedule, input.signal)
   return {
     created,

@@ -1,10 +1,24 @@
+import {
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, relative } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import {
   collectProjectEvidence,
   EVIDENCE_EPISODE_LIMIT,
   evidenceDistribution,
   evidenceWindow,
+  PROJECT_EVIDENCE_SERVICE,
+  type ProjectEvidenceApi,
 } from '../src/host/evidence.ts'
+import { apply } from '../src/host/index.ts'
 import {
   closer,
   DAY,
@@ -315,5 +329,102 @@ describe('history and distributions', () => {
   it('reports no percentiles for an empty sample and all three for a measured one', () => {
     expect(evidenceDistribution([])).toEqual({ n: 0 })
     expect(evidenceDistribution([1, 2, 3, 4])).toEqual({ n: 4, p50: 2, p90: 4, p95: 4 })
+  })
+})
+
+function snapshotTree(root: string): Record<string, string> {
+  const snapshot: Record<string, string> = {}
+  const walk = (directory: string): void => {
+    for (const name of readdirSync(directory).sort()) {
+      const full = join(directory, name)
+      const info = statSync(full)
+      if (info.isDirectory()) {
+        snapshot[`${relative(root, full)}|dir`] = String(info.mtimeMs)
+        walk(full)
+      } else {
+        snapshot[relative(root, full)] = readFileSync(full).toString('base64')
+      }
+    }
+  }
+  walk(root)
+  return snapshot
+}
+
+describe('optional Cordis evidence service', () => {
+  it('provides the read-only collection service through the Host context', async () => {
+    const query = new FixtureQuery([workingSession('service', INSTANT - HOUR)])
+    const provided = new Map<string, unknown>()
+    const ctx = {
+      effect(callback: () => () => void) {
+        callback()
+        return () => {}
+      },
+      connection: { requestRejection: () => undefined },
+      tools: { schemas: () => [] },
+      sessionQuery: query,
+      webServer: {
+        register() {
+          return () => {}
+        },
+      },
+      provide(name: string, value: unknown) {
+        provided.set(name, value)
+      },
+    } as unknown as Parameters<typeof apply>[0]
+    apply(ctx, { rows: [] })
+    const service = provided.get(PROJECT_EVIDENCE_SERVICE) as ProjectEvidenceApi | undefined
+    expect(service).toBeDefined()
+    const result = await service?.collectProjectEvidence({
+      root: PROJECT,
+      from: CURRENT.from,
+      to: CURRENT.to,
+    })
+    expect(result).toMatchObject({ ok: true, evidence: { sessions: 1 } })
+    if (result?.ok === true) {
+      expect(result.evidence.episodes.map((episode) => episode.id)).toEqual(['service#1'])
+    }
+  })
+
+  it('writes no file under the project root or its state across repeated collections', async () => {
+    const temp = mkdtempSync(join(tmpdir(), 'observability-evidence-'))
+    try {
+      const projectRoot = join(temp, 'project')
+      mkdirSync(join(projectRoot, '.dsh', 'workflows', 'runs'), { recursive: true })
+      writeFileSync(
+        join(projectRoot, '.dsh', 'workflows', 'runs', 'run-1.json'),
+        '{"state":"running"}',
+      )
+      writeFileSync(join(projectRoot, 'tracked.txt'), 'unchanged')
+      const query = new FixtureQuery([
+        session(
+          'temp-project',
+          [
+            human(CURRENT.from + HOUR),
+            ...step(1, CURRENT.from + HOUR),
+            closer('completed', CURRENT.from + 2 * HOUR),
+          ],
+          { cwd: projectRoot },
+        ),
+      ])
+      const before = snapshotTree(temp)
+      const bounds = evidenceWindow('current', INSTANT)
+      const first = await collectProjectEvidence({
+        query,
+        root: projectRoot,
+        from: bounds.from,
+        to: bounds.to,
+      })
+      const second = await collectProjectEvidence({
+        query,
+        root: projectRoot,
+        from: bounds.from,
+        to: bounds.to,
+      })
+      expect(first).toMatchObject({ ok: true, evidence: { sessions: 1 } })
+      expect(second).toEqual(first)
+      expect(snapshotTree(temp)).toEqual(before)
+    } finally {
+      rmSync(temp, { recursive: true, force: true })
+    }
   })
 })

@@ -188,6 +188,36 @@ export async function runPreflight(input) {
             return failure(`Enable the dsh-studio-session-retro row in the profile and start a fresh session for the enabled retro job (missing: ${missing.join(', ')})`);
         }
     }
+    const performance = input.config.jobs.find((job) => job.id === 'performance-tuning');
+    if (performance?.enabled === true) {
+        const requiredLabel = 'performance-optimization';
+        if (input.config.labels.approval.trim().toLowerCase() === requiredLabel) {
+            return failure(`Set labels.approval in .dsh/backlog.json to a label other than "${requiredLabel}"; the enabled performance-tuning job requires "${requiredLabel}" as its draft label, and the publisher drops a draft label equal to the approval label`);
+        }
+        if (!labelNames.includes(requiredLabel)) {
+            return failure(`Create the missing label "${requiredLabel}" with \`gh label create "${requiredLabel}"\``);
+        }
+        const missing = ['performance_evidence', 'performance_window', 'backlog_publish'].filter((name) => input.tools?.get(name) === undefined);
+        if (input.skills !== undefined) {
+            let names = [];
+            try {
+                names = (await input.skills.list({ cwd: input.root })).flatMap((entry) => isRecord(entry) && typeof entry.name === 'string' ? [entry.name] : []);
+            }
+            catch {
+                names = [];
+            }
+            for (const skill of ['backlog-performance-tuning', 'openspec-explore']) {
+                if (!names.includes(skill))
+                    missing.push(skill);
+            }
+        }
+        else {
+            missing.push('backlog-performance-tuning', 'openspec-explore');
+        }
+        if (missing.length > 0) {
+            return failure(`Enable the dsh-studio-backlog row with the observability evidence service and the installed openspec-explore skill, then start a fresh session for the enabled performance-tuning job (missing: ${missing.join(', ')})`);
+        }
+    }
     return { ok: true, repository, ownerLogin, appLogin };
 }
 function isRecord(value) {

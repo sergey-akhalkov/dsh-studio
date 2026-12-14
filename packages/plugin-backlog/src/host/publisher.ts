@@ -1382,12 +1382,31 @@ export async function publishDraft(input: PublishInput): Promise<PublishResult> 
   })
 }
 
+export interface PublishGuardInput {
+  readonly root: string
+  readonly config: BacklogConfig
+  readonly jobId: string
+  readonly title: string
+  readonly body: string
+  readonly labels?: readonly string[]
+  readonly occurrence?: string
+  readonly runId?: string
+}
+
 export interface PublishToolDeps {
   readonly resolveRoot: (exec: ToolRunContext) => string
   readonly gh: CommandRunner
   readonly token: (root: string, signal?: AbortSignal) => Promise<string>
   /** Registry reader used by the tool; tests replace it. */
   readonly readConfig?: (root: string) => BacklogConfig
+  /**
+   * Optional pre-token authorization of one draft. A returned message refuses
+   * the publication before any token or GitHub call; undefined allows it.
+   */
+  readonly guard?: (
+    input: PublishGuardInput,
+    exec: ToolRunContext,
+  ) => Promise<string | undefined> | string | undefined
 }
 
 const OUTPUT = {
@@ -1479,7 +1498,6 @@ export function buildPublishTool(deps: PublishToolDeps): ToolDefinition {
       // The tracker is checked before the token or any call: an unsupported
       // tracker would otherwise mint a token and write through the wrong path.
       assertSupportedTracker(config)
-      const token = await deps.token(root, exec.signal)
       const labels = Array.isArray(record.labels)
         ? record.labels.filter((label): label is string => typeof label === 'string')
         : undefined
@@ -1488,14 +1506,36 @@ export function buildPublishTool(deps: PublishToolDeps): ToolDefinition {
       const runId =
         sessionRunId(exec) ??
         (typeof record.runId === 'string' && record.runId.trim() !== '' ? record.runId : undefined)
+      const jobId = typeof record.job === 'string' ? record.job : ''
+      const title = typeof record.title === 'string' ? record.title : ''
+      const body = typeof record.body === 'string' ? record.body : ''
+      const occurrence = typeof record.occurrence === 'string' ? record.occurrence : undefined
+      // The job authorization runs before any token or GitHub call.
+      if (deps.guard !== undefined) {
+        const refusal = await deps.guard(
+          {
+            root,
+            config,
+            jobId,
+            title,
+            body,
+            ...(labels === undefined ? {} : { labels }),
+            ...(occurrence === undefined ? {} : { occurrence }),
+            ...(runId === undefined ? {} : { runId }),
+          },
+          exec,
+        )
+        if (refusal !== undefined) throw new Error(refusal)
+      }
+      const token = await deps.token(root, exec.signal)
       return publishDraft({
         root,
         config,
-        jobId: typeof record.job === 'string' ? record.job : '',
-        title: typeof record.title === 'string' ? record.title : '',
-        body: typeof record.body === 'string' ? record.body : '',
+        jobId,
+        title,
+        body,
         ...(labels === undefined ? {} : { labels }),
-        ...(typeof record.occurrence === 'string' ? { occurrence: record.occurrence } : {}),
+        ...(occurrence === undefined ? {} : { occurrence }),
         ...(runId === undefined ? {} : { runId }),
         ...(typeof record.cap === 'number' ? { cap: record.cap } : {}),
         token,
