@@ -88,6 +88,12 @@ export declare function buildConditionContext(input: ConditionContextInput): Pro
  * so a close whose conditional definitions never read it skips that cost.
  */
 export declare function conditionNeedsWorktree(condition: Readonly<Record<string, unknown>> | undefined): boolean;
+/**
+ * Whether any predicate reads the shared integration readiness. The evaluator
+ * reads Git and the review stores, so only a condition that consumes the value
+ * pays that cost.
+ */
+export declare function conditionNeedsIntegration(condition: Readonly<Record<string, unknown>> | undefined): boolean;
 /** Evaluate one definition's condition over the built context; false starts no run. */
 export declare function evaluateCondition(condition: Readonly<Record<string, unknown>> | undefined, context: ConditionContext): boolean;
 /** Every condition-bearing definition's decision for one event context. */

@@ -28,7 +28,12 @@ import {
 import { createBatchClaims } from './batch-claims.js'
 import { CHANGE_NAME, isNonArchiveOpenSpecCommand, parseArchiveCommand } from './command-parse.js'
 import { runWorkflowCommand, type WorkflowCommandHost } from './commands.js'
-import { buildConditionContext, conditionNeedsWorktree, evaluateConditions } from './condition.js'
+import {
+  buildConditionContext,
+  conditionNeedsIntegration,
+  conditionNeedsWorktree,
+  evaluateConditions,
+} from './condition.js'
 import {
   type Definition,
   KNOWN_LEGACY_SOURCES,
@@ -106,6 +111,7 @@ import { defaultGit, implementationFingerprint, worktreeDigest } from './git.js'
 import { WorkflowHealth } from './health.js'
 import { HostAuth } from './host-auth.js'
 import { advanceIntake } from './intake.js'
+import { evaluateIntegrationReadiness } from './integration-readiness.js'
 import {
   type InvolvementSnapshot,
   involvementSnapshot,
@@ -240,6 +246,7 @@ import {
   type ReviewDueEntry,
   type ReviewFeed,
   type ReviewLiveCandidate,
+  type ReviewLiveEntry,
   type ReviewSettledEntry,
   type ReviewSettlementFacts,
   reconcileDueReviews,
@@ -3891,11 +3898,28 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
         const needsWorktree = conditionalDefinitions.some((definition) =>
           conditionNeedsWorktree(definition.trigger.condition),
         )
+        // The shared readiness reads Git and the review stores, so only a
+        // matching integration condition pays that cost.
+        const needsIntegration =
+          conditionChange !== undefined &&
+          conditionalDefinitions.some(
+            (definition) =>
+              conditionNeedsIntegration(definition.trigger.condition) &&
+              triggerEventMatches(definition, definitionEvent),
+          )
+        const integrationReady =
+          conditionChange !== undefined && needsIntegration
+            ? await integrationReadinessOf(workspace, conditionChange).then(
+                (readiness) => readiness.ready,
+                () => false,
+              )
+            : undefined
         let conditionContext: Awaited<ReturnType<typeof buildConditionContext>>
         try {
           conditionContext = await buildConditionContext({
             workspace,
             ...(conditionChange === undefined ? {} : { change: conditionChange }),
+            ...(integrationReady === undefined ? {} : { integrationReady }),
             event: {
               kind: definitionEvent.kind,
               ...(definitionEvent.tool === undefined ? {} : { tool: definitionEvent.tool }),
@@ -7433,6 +7457,62 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
       }
     }
   }
+  /**
+   * The live and settled review facts one workspace's feed and integration
+   * readiness share: the same liveness projection and durable records.
+   */
+  const reviewFeedFacts = async (
+    workspace: string,
+  ): Promise<{
+    readonly live: readonly ReviewLiveEntry[]
+    readonly settled: readonly ReviewSettledEntry[]
+  }> => {
+    await loadDefinitions(workspace)
+    const runs = new Map<string, WorkflowRun>()
+    for (const run of promptRunsByWorkspace.get(workspace) ?? []) runs.set(run.id, run)
+    for (const [id, run] of reviewStarting) {
+      if (run.workspaceKey === workspace) runs.set(id, run)
+    }
+    const definitions = definitionsByWorkspace.get(workspace) ?? []
+    const candidates: ReviewLiveCandidate[] = []
+    for (const run of runs.values()) {
+      const liveness = reviewLivenessOf(workspace, run, definitions)
+      if (liveness === undefined) continue
+      candidates.push({ run, liveness, starting: reviewStarting.has(run.id) })
+    }
+    const live = reviewStatusLive(workspace, {
+      candidatesFor: () => candidates,
+      definitionsFor: () => definitions,
+      previewFor: (runId) => reviewScheduler.previewFor(runId),
+      digestFor: (runId) => reviewScheduler.digestFor(runId),
+      scopeDigestFor: (runId) => reviewScheduler.scopeDigestFor(runId),
+    })
+    const durable = await durableReviewsFor(workspace, definitions)
+    const settled = mergeSettledReviews(
+      settledReviewsByWorkspace.get(workspace) ?? [],
+      durable,
+      MAX_RETAINED_REVIEWS,
+    )
+    return { live, settled }
+  }
+  /** The one shared integration-readiness decision for the current live facts. */
+  const integrationReadinessOf = async (
+    workspace: string,
+    change: string,
+  ): Promise<Awaited<ReturnType<typeof evaluateIntegrationReadiness>>> => {
+    const { live, settled } = await reviewFeedFacts(workspace)
+    // Only the newest settlement of one unit decides its current outcome: an
+    // earlier FINDINGS is history once a later PASS covers the same unit.
+    const newest = new Map<string, ReviewSettledEntry>()
+    for (const entry of settled) {
+      const key = `${entry.change}\u0000${entry.unit}\u0000${entry.unitKey ?? entry.covered?.join(',') ?? ''}`
+      const prior = newest.get(key)
+      if (prior === undefined || Date.parse(entry.settledAt) > Date.parse(prior.settledAt)) {
+        newest.set(key, entry)
+      }
+    }
+    return evaluateIntegrationReadiness({ workspace, change, live, settled: [...newest.values()] })
+  }
   async function liveReviewsIn(
     workspace: string,
     sessions: readonly string[] = [],
@@ -7527,31 +7607,7 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
         if (!failed) reconciledRestored.add(key)
       }
     }
-    const runs = new Map<string, WorkflowRun>()
-    for (const run of promptRunsByWorkspace.get(workspace) ?? []) runs.set(run.id, run)
-    for (const [id, run] of reviewStarting) {
-      if (run.workspaceKey === workspace) runs.set(id, run)
-    }
-    const definitions = definitionsByWorkspace.get(workspace) ?? []
-    const candidates: ReviewLiveCandidate[] = []
-    for (const run of runs.values()) {
-      const liveness = reviewLivenessOf(workspace, run, definitions)
-      if (liveness === undefined) continue
-      candidates.push({ run, liveness, starting: reviewStarting.has(run.id) })
-    }
-    const live = reviewStatusLive(workspace, {
-      candidatesFor: () => candidates,
-      definitionsFor: () => definitions,
-      previewFor: (runId) => reviewScheduler.previewFor(runId),
-      digestFor: (runId) => reviewScheduler.digestFor(runId),
-      scopeDigestFor: (runId) => reviewScheduler.scopeDigestFor(runId),
-    })
-    const durable = await durableReviewsFor(workspace, definitions)
-    const settled = mergeSettledReviews(
-      settledReviewsByWorkspace.get(workspace) ?? [],
-      durable,
-      MAX_RETAINED_REVIEWS,
-    )
+    const { live, settled } = await reviewFeedFacts(workspace)
     // Only the due rows no run or verdict already covers: an explicit start
     // turns its unit into a live row instead of keeping both. The read stays
     // pure; the obligation ends when its settlement is recorded.
@@ -11727,9 +11783,55 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
                   if (completionTriggered(definitionId)) skippedWholeScope.delete(key)
                 }
               }
+              // A complete plan owes the completion-triggered integration unit
+              // even before its readiness settles: the due row names the
+              // explicit start whose refusal carries the current remedy.
+              const completionDue: Array<{
+                readonly change: string
+                readonly definition: Definition
+                readonly digest?: string
+              }> = []
+              for (const change of dispatchChanges) {
+                if (planStates.get(change) !== 'complete') continue
+                for (const definition of definitions) {
+                  if (!completionTriggered(definition.id)) continue
+                  const step = definition.steps.find((entry) => entry.executor === 'review')
+                  if (step === undefined) continue
+                  const settled = await settledWholeScopeOf(
+                    workspace,
+                    definition,
+                    step,
+                    change,
+                    reviewTimeoutMs(),
+                  ).catch(() => undefined)
+                  if (settled?.verdict === 'PASS') continue
+                  const digest = await currentWholeScopeDigest(
+                    workspace,
+                    step,
+                    change,
+                    reviewTimeoutMs(),
+                  ).catch(() => undefined)
+                  completionDue.push({
+                    change,
+                    definition,
+                    ...(digest === undefined ? {} : { digest }),
+                  })
+                }
+              }
               if (active !== undefined) due = due.filter((row) => active.has(row.change))
               dueReviewsByWorkspace.set(workspace, due)
               persistDueReviews(workspace)
+              for (const row of completionDue) {
+                recordDueReview(workspace, {
+                  session: sessionId,
+                  change: row.change,
+                  definition: row.definition.id,
+                  unit: 'integration',
+                  title: row.definition.name,
+                  ...(row.digest === undefined ? {} : { digest: row.digest }),
+                  command: reviewStartCommand(row.change, row.definition.id),
+                })
+              }
               const taskReview = definitions.find((entry) => entry.id === 'task-review')
               if (taskReview === undefined) return
               const taskReviewStep = taskReview.steps.find((entry) => entry.executor === 'review')
@@ -13157,6 +13259,16 @@ export function apply(ctx: Context, config: WorkflowsConfig = {}): void {
             throw new Error(
               `definition "${definition.id}" is a review and needs the change it reviews; pass change and optionally task or section`,
             )
+          }
+          // The shared readiness gates an explicit integration start exactly as
+          // it gates automatic admission.
+          if (reviewStep.review?.phase === 'integration') {
+            const readiness = await integrationReadinessOf(workspace, selection.change)
+            if (!readiness.ready) {
+              throw new Error(
+                `integration review for "${selection.change}" is not ready: ${readiness.detail}; ${readiness.remedy}`,
+              )
+            }
           }
           context = {
             ...(await reviewStartContext(workspace, definition, selection)),

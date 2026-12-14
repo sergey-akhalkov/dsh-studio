@@ -431,12 +431,10 @@ export async function buildConditionContext(
   }
 }
 
-/**
- * Whether any predicate reads `digests.worktree`. The worktree digest runs git,
- * so a close whose conditional definitions never read it skips that cost.
- */
-export function conditionNeedsWorktree(
+/** Whether any predicate of one condition reads the given context variable. */
+function conditionReadsVar(
   condition: Readonly<Record<string, unknown>> | undefined,
+  field: string,
 ): boolean {
   if (condition === undefined) return false
   let found = false
@@ -450,7 +448,7 @@ export function conditionNeedsWorktree(
     const record = value as Record<string, unknown>
     const raw = record.var
     const path = Array.isArray(raw) ? raw[0] : raw
-    if (path === 'digests.worktree') {
+    if (path === field) {
       found = true
       return
     }
@@ -458,7 +456,7 @@ export function conditionNeedsWorktree(
     const missing = record.missing ?? record.missing_some
     if (
       Array.isArray(missing) &&
-      missing.flatMap((name) => (Array.isArray(name) ? name : [name])).includes('digests.worktree')
+      missing.flatMap((name) => (Array.isArray(name) ? name : [name])).includes(field)
     ) {
       found = true
       return
@@ -467,6 +465,27 @@ export function conditionNeedsWorktree(
   }
   walk(condition)
   return found
+}
+
+/**
+ * Whether any predicate reads `digests.worktree`. The worktree digest runs git,
+ * so a close whose conditional definitions never read it skips that cost.
+ */
+export function conditionNeedsWorktree(
+  condition: Readonly<Record<string, unknown>> | undefined,
+): boolean {
+  return conditionReadsVar(condition, 'digests.worktree')
+}
+
+/**
+ * Whether any predicate reads the shared integration readiness. The evaluator
+ * reads Git and the review stores, so only a condition that consumes the value
+ * pays that cost.
+ */
+export function conditionNeedsIntegration(
+  condition: Readonly<Record<string, unknown>> | undefined,
+): boolean {
+  return conditionReadsVar(condition, 'change.integration.ready')
 }
 
 /** Evaluate one definition's condition over the built context; false starts no run. */

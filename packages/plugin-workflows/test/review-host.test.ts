@@ -564,6 +564,35 @@ async function seedWholePass(
   )
 }
 
+/** The portable task approval and current whole-spec PASS an integration start needs. */
+async function seedIntegrationReadiness(workspace: string): Promise<void> {
+  const specDigest = await currentSpecDigest(workspace, 'auth')
+  if (specDigest === undefined) throw new Error('the change digest is missing')
+  await seedWholePass(workspace, 'spec-review', 'spec', specDigest)
+  const reviews = join(workspace, 'openspec', 'changes', 'auth', 'reviews')
+  await mkdir(reviews, { recursive: true })
+  await writeFile(
+    join(reviews, `${TASK_ID}.json`),
+    `${JSON.stringify({
+      rule: 'task-review',
+      change: 'auth',
+      scope: 'task',
+      taskId: TASK_ID,
+      digest: 'c'.repeat(64),
+      verdict: 'PASS',
+      findings: [],
+      target: { provider: 'codex-subagent' },
+      time: '2026-01-01T00:00:00.000Z',
+    })}\n`,
+    'utf8',
+  )
+  execFileSync('git', ['add', '-A'], { cwd: workspace, stdio: 'ignore' })
+  execFileSync('git', ['commit', '-m', 'seed integration readiness'], {
+    cwd: workspace,
+    stdio: 'ignore',
+  })
+}
+
 describe('native review host admission', () => {
   it('starts no reviewer for an unchecked frozen task and removes its snapshot lease', async () => {
     process.env.DSH_WORKFLOWS_HOST_KEY = KEY
@@ -2609,6 +2638,7 @@ describe('due review feed', () => {
     const workspace = await gitWorkspace()
     // The change is complete: the integration review is required from now on.
     await writeFile(join(workspace, 'openspec/changes/auth/tasks.md'), '- [x] 1.1 Task\n', 'utf8')
+    await seedIntegrationReadiness(workspace)
     // An older integration PASS is history once the current worktree moves: it
     // must not suppress the due row or its explicit-start command.
     await mkdir(join(workspace, '.dsh', 'workflows', 'records', 'integration-review', 'auth'), {
@@ -3261,6 +3291,7 @@ describe('due review feed', () => {
       '## 1. Lane\n\n- [x] 1.1 Task\n',
       'utf8',
     )
+    await seedIntegrationReadiness(workspace)
     await recordInvolvement(workspace, 'session-1', 'auth')
     const host = delayedReviewHost(workspace, 'PASS')
     try {
@@ -3305,9 +3336,7 @@ describe('due review feed', () => {
   it('keeps a scoped integration obligation due while an earlier round reviews another worktree', async () => {
     process.env.DSH_WORKFLOWS_HOST_KEY = KEY
     const workspace = await ownedWorkspace()
-    const specDigest = await currentSpecDigest(workspace, 'auth')
-    if (specDigest === undefined) throw new Error('the change digest is missing')
-    await seedWholePass(workspace, 'spec-review', 'spec', specDigest)
+    await seedIntegrationReadiness(workspace)
     await recordInvolvement(workspace, 'session-1', 'auth')
     const host = delayedReviewHost(workspace, 'PASS')
     try {

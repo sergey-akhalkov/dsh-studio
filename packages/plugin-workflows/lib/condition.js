@@ -333,11 +333,8 @@ export async function buildConditionContext(input) {
         },
     };
 }
-/**
- * Whether any predicate reads `digests.worktree`. The worktree digest runs git,
- * so a close whose conditional definitions never read it skips that cost.
- */
-export function conditionNeedsWorktree(condition) {
+/** Whether any predicate of one condition reads the given context variable. */
+function conditionReadsVar(condition, field) {
     if (condition === undefined)
         return false;
     let found = false;
@@ -354,14 +351,14 @@ export function conditionNeedsWorktree(condition) {
         const record = value;
         const raw = record.var;
         const path = Array.isArray(raw) ? raw[0] : raw;
-        if (path === 'digests.worktree') {
+        if (path === field) {
             found = true;
             return;
         }
         // `missing` and `missing_some` name fields as literals, not var operands.
         const missing = record.missing ?? record.missing_some;
         if (Array.isArray(missing) &&
-            missing.flatMap((name) => (Array.isArray(name) ? name : [name])).includes('digests.worktree')) {
+            missing.flatMap((name) => (Array.isArray(name) ? name : [name])).includes(field)) {
             found = true;
             return;
         }
@@ -370,6 +367,21 @@ export function conditionNeedsWorktree(condition) {
     };
     walk(condition);
     return found;
+}
+/**
+ * Whether any predicate reads `digests.worktree`. The worktree digest runs git,
+ * so a close whose conditional definitions never read it skips that cost.
+ */
+export function conditionNeedsWorktree(condition) {
+    return conditionReadsVar(condition, 'digests.worktree');
+}
+/**
+ * Whether any predicate reads the shared integration readiness. The evaluator
+ * reads Git and the review stores, so only a condition that consumes the value
+ * pays that cost.
+ */
+export function conditionNeedsIntegration(condition) {
+    return conditionReadsVar(condition, 'change.integration.ready');
 }
 /** Evaluate one definition's condition over the built context; false starts no run. */
 export function evaluateCondition(condition, context) {

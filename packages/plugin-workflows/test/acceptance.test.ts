@@ -356,10 +356,11 @@ describe('local acceptance: the lane review loop', () => {
       { isError: false, content: [{ type: 'text', text: 'ok' }] },
     )
 
-    // Close 1: every due lane starts in one pass, with the two whole-scope
-    // reviews, and every one of them is live before the close decides.
+    // Close 1: every due lane starts in one pass with the whole-spec review. The
+    // integration review is not ready yet: its task coverage and whole-spec PASS
+    // settle first.
     await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
-    await waitFor(() => reviewer.activations.length >= 4)
+    await waitFor(() => reviewer.activations.length >= 3)
     const firstRound = [...reviewer.activations]
     const keys = firstRound.map((entry) => entry.key)
     expect(keys).toEqual(
@@ -367,9 +368,11 @@ describe('local acceptance: the lane review loop', () => {
         `review:${CHANGE}:section:1`,
         `review:${CHANGE}:section:2`,
         `review:${CHANGE}:whole:spec`,
-        `review:${CHANGE}:whole:integration`,
       ]),
     )
+    // Integration readiness withholds the integration round while a lane review
+    // is live or its portable approval is missing.
+    expect(keys.some((key) => key.endsWith(':whole:integration'))).toBe(false)
     // The waiting close is silent: no steer, no injection, no VIOLATION.
     expect(host.steers).toHaveLength(0)
     expect(host.injected).toHaveLength(0)
@@ -387,11 +390,9 @@ describe('local acceptance: the lane review loop', () => {
     firstRound.find((entry) => entry.key.endsWith(':section:1'))?.release()
     firstRound.find((entry) => entry.key.endsWith(':section:2'))?.release()
     firstRound.find((entry) => entry.key.endsWith(':whole:spec'))?.release()
-    firstRound.find((entry) => entry.key.endsWith(':whole:integration'))?.release()
     await waitFor(async () => (await readFile(laneOneRecord, 'utf8').catch(() => '')) !== '')
     await waitFor(async () => (await readFile(laneTwoRecord, 'utf8').catch(() => '')) !== '')
     await waitFor(async () => (await readFile(specRecord, 'utf8').catch(() => '')) !== '')
-    await waitFor(async () => (await readFile(integrationRecord, 'utf8').catch(() => '')) !== '')
     const laneOneVerdict = JSON.parse(await readFile(laneOneRecord, 'utf8')) as {
       verdict: string
     }
@@ -403,14 +404,13 @@ describe('local acceptance: the lane review loop', () => {
     ).toBe('PASS')
     const frozenSpec = await readFile(specRecord, 'utf8')
     expect((JSON.parse(frozenSpec) as { verdict: string }).verdict).toBe('PASS')
-    expect(
-      (JSON.parse(await readFile(integrationRecord, 'utf8')) as { verdict: string }).verdict,
-    ).toBe('PASS')
+    // The integration unit stays due, but its coverage is incomplete: no round
+    // starts and no record exists yet.
+    expect(await readFile(integrationRecord, 'utf8').catch(() => '')).toBe('')
 
     // Close 2: the lane FINDINGS is historical — a code fix does not restart it;
     // the close refuses with the verdict and the documented explicit remedy. The
-    // integration PASS is now stale against the changed worktree and starts one
-    // round of its own.
+    // integration unit is still not ready: its retried lane has no approval yet.
     const laneOneKey = firstRound.find((entry) => entry.key.endsWith(':section:1'))?.key
     await writeFile(join(workspace, 'src', 'lane.txt'), 'lane one fixed\n', 'utf8')
     await waitFor(
@@ -419,21 +419,14 @@ describe('local acceptance: the lane review loop', () => {
           .length === 0,
     )
     await host.emit('agent/turn-stopping', { agent: host.agent, turn: 2 })
-    await waitFor(() => reviewer.activations.length >= 5, 60_000)
-    const secondRound = reviewer.activations.slice(firstRound.length)
-    expect(secondRound.filter((entry) => entry.key === laneOneKey)).toHaveLength(0)
-    // The close never releases the settled lane unit. Two documented outcomes
-    // race: the lane FINDINGS refusal names the verdict and the explicit remedy,
-    // or the fresh integration round is already live and the close is the
-    // waiting close with no message. Both leave lane one unapproved; assert the
-    // refusal text only when that steer won the race.
+    expect(reviewer.activations).toHaveLength(firstRound.length)
+    // The close never releases the settled lane unit: the refusal names the
+    // verdict and its explicit fresh round.
     const steerText = host.steers
       .map((message) => (message.content ?? []).map((block) => block.text ?? '').join(''))
       .join('\n')
-    if (steerText !== '') {
-      expect(steerText).toContain('due review unit(s) have no live review')
-      expect(steerText).toContain('only a current PASS ends the review')
-    }
+    expect(steerText).toContain('due review unit(s) have no live review')
+    expect(steerText).toContain('only a current PASS ends the review')
     // The documented remedy starts exactly one fresh lane round on its unit key.
     const tool = host.toolDefinitions.find((entry) => entry.name === 'workflows') as
       | {
@@ -448,23 +441,25 @@ describe('local acceptance: the lane review loop', () => {
       { agent: host.agent },
     )
     expect(started?.text).toContain('started')
-    await waitFor(() => reviewer.activations.length >= 6, 60_000)
+    await waitFor(() => reviewer.activations.length >= 4, 60_000)
     const laneOneAgain = reviewer.activations.find(
       (entry) => entry.key === laneOneKey && entry.round === 2,
     )
     expect(laneOneAgain).toBeDefined()
     expect(laneOneAgain?.key).toBe(laneOneKey)
     laneOneAgain?.release()
-    secondRound
-      .find((entry) => entry.key.endsWith(':whole:integration') && entry.round === 2)
-      ?.release()
     await waitFor(
       async () => (await readFile(approvalPath(taskIdOf(LANE_ONE)), 'utf8').catch(() => '')) !== '',
     )
-    // One more close lets every review run settle from its record; the triggers
-    // start no new round because every unit now has a current PASS.
-    const beforeSettle = reviewer.activations.length
+    // The lane approvals travel with the branch: commit them so integration
+    // readiness accepts the assembled coverage.
+    execFileSync('git', ['add', '-A'], { cwd: workspace, stdio: 'ignore' })
+    execFileSync('git', ['commit', '-m', 'lane approvals'], { cwd: workspace, stdio: 'ignore' })
+    // Close 3 settles the retried lane run; its liveness still withheld the
+    // integration round from this close's trigger evaluation.
+    const beforeIntegration = reviewer.activations.length
     await host.emit('agent/turn-stopping', { agent: host.agent, turn: 3 })
+    expect(reviewer.activations).toHaveLength(beforeIntegration)
     await waitFor(async () => {
       const all = await listAuthenticatedRuns(workspace, auth)
       return (
@@ -477,14 +472,36 @@ describe('local acceptance: the lane review loop', () => {
         )
       )
     }, 60_000)
-    // The clean integration baseline stays a genuine focused round: its PASS
-    // confirms the empty prior inventory instead of a full review.
-    const focusedIntegration = JSON.parse(await readFile(integrationRecord, 'utf8')) as {
-      verdict: string
-      previous?: unknown
-    }
-    expect(focusedIntegration.verdict).toBe('PASS')
-    expect(focusedIntegration.previous).toEqual([])
+    // Close 4: every checked task now has committed approval, no lane review is
+    // live and the whole-spec PASS is current, so exactly one integration round
+    // starts.
+    await host.emit('agent/turn-stopping', { agent: host.agent, turn: 4 })
+    await waitFor(() => reviewer.activations.length > beforeIntegration, 60_000)
+    const integrationRound = reviewer.activations.slice(beforeIntegration)
+    expect(integrationRound.map((entry) => entry.key)).toEqual([
+      `review:${CHANGE}:whole:integration`,
+    ])
+    integrationRound[0]?.release()
+    await waitFor(async () => (await readFile(integrationRecord, 'utf8').catch(() => '')) !== '')
+    // One more close lets every review run settle from its record; the triggers
+    // start no new round because every unit now has a current PASS.
+    const beforeSettle = reviewer.activations.length
+    await host.emit('agent/turn-stopping', { agent: host.agent, turn: 5 })
+    await waitFor(async () => {
+      const all = await listAuthenticatedRuns(workspace, auth)
+      return (
+        all.length > 0 &&
+        all.every(
+          (run) =>
+            !run.steps.some(
+              (step) => step.id === 'review' && step.state !== 'done' && step.state !== 'cancelled',
+            ),
+        )
+      )
+    }, 60_000)
+    expect(
+      (JSON.parse(await readFile(integrationRecord, 'utf8')) as { verdict: string }).verdict,
+    ).toBe('PASS')
     expect(reviewer.activations).toHaveLength(beforeSettle)
     const audit = await auditActive(workspace, CHANGE)
     expect(audit.ok, audit.lines.join('\n')).toBe(true)
