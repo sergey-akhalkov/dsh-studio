@@ -312,6 +312,7 @@ export function buildAdminTool(seams: HostSeams): ToolDefinition {
       }
       await writeIdentity(checkout, {
         appLogin: preflight.appLogin,
+        ...(preflight.appAccountId === undefined ? {} : { appAccountId: preflight.appAccountId }),
         ownerLogin: preflight.ownerLogin,
         monitorLogin: preflight.appLogin,
       })

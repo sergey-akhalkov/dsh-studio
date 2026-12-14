@@ -2,11 +2,12 @@
  * The owner's standard GitHub review is the one approval. The app's own and
  * foreign reviews never count, and a review of an earlier head is stale.
  */
+import { type GithubAccount, isAppAccount } from './github.js'
 
 /** The review fields the approval decision reads: the CLI may report a string id. */
 export interface GithubReview {
   readonly id: number | string
-  readonly user: { readonly login: string }
+  readonly user: GithubAccount & { readonly login: string }
   readonly state: string
   readonly commit_id: string
   readonly submitted_at: string
@@ -25,6 +26,7 @@ export interface OwnerApprovalInput {
   readonly appLogin: string
   readonly presentation: Presentation
   readonly processedReviewIds?: ReadonlySet<number | string>
+  readonly appId?: number | string
 }
 
 /** The accepted owner review, or undefined when nothing qualifies. */
@@ -37,6 +39,14 @@ export function ownerApprovalOf(input: OwnerApprovalInput): GithubReview | undef
   let accepted: GithubReview | undefined
   for (const review of input.reviews) {
     if (review.state !== 'APPROVED') continue
+    if (
+      isAppAccount(review.user, {
+        login: input.appLogin,
+        ...(input.appId === undefined ? {} : { id: input.appId }),
+      })
+    ) {
+      continue
+    }
     if (review.user.login !== input.ownerLogin) continue
     if (review.commit_id !== input.presentation.headSha) continue
     if (input.processedReviewIds?.has(review.id) === true) continue
@@ -52,8 +62,11 @@ export function ownerApprovalOf(input: OwnerApprovalInput): GithubReview | undef
 
 /** Whether a review or comment was authored by the automation app itself. */
 export function isAppAuthored(
-  entry: { readonly user?: { readonly login?: string } } | undefined,
+  entry: { readonly user?: GithubAccount } | undefined,
   appLogin: string,
+  appId?: number | string,
 ): boolean {
-  return entry?.user?.login === appLogin
+  const account = entry?.user
+  if (account === undefined) return false
+  return isAppAccount(account, { login: appLogin, ...(appId === undefined ? {} : { id: appId }) })
 }

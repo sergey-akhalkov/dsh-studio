@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import type { CommandRunner } from './command.js'
 import { type BacklogConfig, jobById, readBacklogConfig } from './config.js'
-import { appTokenEnv, isAppLogin } from './github.js'
+import { appTokenEnv, type GithubAccount, isAppAccount } from './github.js'
 import {
   emptyPublication,
   ensureStateDirectory,
@@ -391,6 +391,8 @@ interface GithubLabel {
 
 interface GithubAuthor {
   readonly login?: unknown
+  readonly id?: unknown
+  readonly type?: unknown
   readonly is_bot?: unknown
 }
 
@@ -414,12 +416,10 @@ function isAppAuthor(
   subject: { readonly author?: GithubAuthor },
   identity: IdentityRecord,
 ): boolean {
-  const login = subject.author?.login
-  if (typeof login !== 'string') return false
-  // CLI 2.97 serializes a comment author with its login only, so the app is
-  // proven by its confirmed bot login (`app/<slug>` or `<slug>[bot]`), both
-  // bot-only forms; a foreign or absent author stays out.
-  return isAppLogin(login, identity.appLogin)
+  return isAppAccount(subject.author as GithubAccount | undefined, {
+    login: identity.appLogin,
+    ...(identity.appAccountId === undefined ? {} : { id: identity.appAccountId }),
+  })
 }
 
 function parseJson(text: string, what: string): unknown {

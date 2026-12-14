@@ -956,6 +956,7 @@ export function writeMonitorRecord(
 
 export interface IdentityRecord {
   readonly appLogin: string
+  readonly appAccountId?: number | string
   readonly ownerLogin: string
   readonly monitorLogin: string
 }
