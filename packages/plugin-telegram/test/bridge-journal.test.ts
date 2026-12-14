@@ -1,5 +1,5 @@
 import { mkdirSync, readFileSync, rmdirSync } from 'node:fs'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { createAnswerLate } from '../src/host/index.js'
 import {
   isAbsentSessionError,
@@ -86,49 +86,55 @@ describe('binding and audience', () => {
   })
 
   it('rebinds with delivered and skipped old entries and never sends through an old thread', async () => {
-    const harness = createHarness({ chatId: -200, boundChatId: -100 })
-    await harness.bridge.start()
-    harness.state.save((state) => {
-      state.topics['session-a'] = {
-        sessionId: 'session-a',
-        threadId: 10,
-        title: 'Old',
-        status: 'active',
-        retryConsumed: false,
-        replacements: 0,
-        archived: false,
-        messageId: null,
-        createdAt: 0,
-        updatedAt: 0,
-      }
-      state.receipts.push({
-        stream: 0,
-        updateId: 10,
-        offset: 11,
-        kind: 'prompt',
-        status: 'settled',
-        outcome: 'delivered',
-        sessionId: 'delivered-session',
-        createdAt: 0,
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const harness = createHarness({ chatId: -200, boundChatId: -100 })
+      await harness.bridge.start()
+      harness.state.save((state) => {
+        state.topics['session-a'] = {
+          sessionId: 'session-a',
+          threadId: 10,
+          title: 'Old',
+          status: 'active',
+          retryConsumed: false,
+          replacements: 0,
+          archived: false,
+          messageId: null,
+          createdAt: 0,
+          updatedAt: 0,
+        }
+        state.receipts.push({
+          stream: 0,
+          updateId: 10,
+          offset: 11,
+          kind: 'prompt',
+          status: 'settled',
+          outcome: 'delivered',
+          sessionId: 'delivered-session',
+          createdAt: 0,
+        })
+        state.inbox.push({
+          stream: 0,
+          updateId: 11,
+          offset: 12,
+          kind: 'prompt',
+          status: 'staged',
+          sessionId: 'skipped-session',
+          createdAt: 0,
+        })
       })
-      state.inbox.push({
-        stream: 0,
-        updateId: 11,
-        offset: 12,
-        kind: 'prompt',
-        status: 'staged',
-        sessionId: 'skipped-session',
-        createdAt: 0,
-      })
-    })
-    await harness.bridge.handleUpdates([messageUpdate(12, { text: '/start', chatId: -200 })])
-    expect(harness.state.state.boundChatId).toBe(-200)
-    expect(harness.state.state.topics).toEqual({})
-    const report = harness.telegram.sent.find((message) =>
-      message.text.includes('Delivered: 1, skipped: 1'),
-    )
-    expect(report?.chatId).toBe(-200)
-    expect(harness.telegram.sent.every((message) => message.chatId === -200)).toBe(true)
+      await harness.bridge.handleUpdates([messageUpdate(12, { text: '/start', chatId: -200 })])
+      expect(harness.state.state.boundChatId).toBe(-200)
+      expect(harness.state.state.topics).toEqual({})
+      const report = harness.telegram.sent.find((message) =>
+        message.text.includes('Delivered: 1, skipped: 1'),
+      )
+      expect(report?.chatId).toBe(-200)
+      expect(harness.telegram.sent.every((message) => message.chatId === -200)).toBe(true)
+      expect(errors).not.toHaveBeenCalled()
+    } finally {
+      errors.mockRestore()
+    }
   })
 
   it('reaches /start behind a full page of old-group updates', async () => {
