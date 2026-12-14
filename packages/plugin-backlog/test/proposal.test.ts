@@ -924,6 +924,13 @@ describe('proposal pull request', () => {
     expect(stub.findPush()).toBeUndefined()
   })
 
+  it('Refs #72 does not satisfy the Refs #7 read-back', async () => {
+    const stub = openRunner({ postedBody: 'Plan summary\n\nRefs #72\n' })
+    await expect(openFixture(stub, { reviews: passReviews() })).rejects.toThrow(
+      /read back without "Refs #7"/u,
+    )
+  })
+
   it('refuses every GitHub closing keyword in the extra body', async () => {
     for (const body of ['This fixes #7.', 'Closes #7', 'Resolves #7']) {
       const stub = openRunner({})

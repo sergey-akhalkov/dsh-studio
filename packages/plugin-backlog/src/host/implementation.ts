@@ -1681,7 +1681,10 @@ export async function openImplementationPullRequest(
       fail('the created implementation pull request read back with a GitHub issue-closing keyword')
     }
     for (const issue of issues) {
-      if (!readBody.includes(`Refs #${String(issue)}`)) {
+      const exactRef = readBody
+        .split(/\r?\n/u)
+        .some((line) => line.trim() === `Refs #${String(issue)}`)
+      if (!exactRef) {
         fail(`the created pull request read back without "Refs #${String(issue)}"`)
       }
     }

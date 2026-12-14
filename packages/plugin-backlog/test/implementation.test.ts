@@ -1199,6 +1199,27 @@ describe('implementation pull request', () => {
     expect(push?.env?.GIT_CONFIG_VALUE_0).toContain('AUTHORIZATION: basic')
   })
 
+  it('Refs #72 does not satisfy the Refs #7 implementation read-back', async () => {
+    const root = await implementationWorkspace()
+    const gh = pullRequestStub({ body: 'Refs #72' })
+    await expect(
+      openImplementationPullRequest({
+        root,
+        config: configAt(root),
+        change: 'auth',
+        git: gh,
+        gh,
+        token: 'token',
+        title: 'Implement auth',
+        body: 'The implementation.',
+        reviews: taskReviewApi({ checked: 1, passed: 1, missing: [] }),
+        runId: 'run-1',
+        now: NOW,
+        clock: CLOCK,
+      }),
+    ).rejects.toThrow(/read back without "Refs #7"/u)
+  })
+
   it('refuses a non-GitHub origin instead of pushing with the machine credentials', async () => {
     const root = await implementationWorkspace()
     const gh = pullRequestStub({ remote: 'ssh://git@example.com/owner/repo.git\n' })
