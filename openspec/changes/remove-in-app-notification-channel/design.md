@@ -96,8 +96,10 @@ replacement, or dismissal, and reports the failure through an optional callback.
 delivery the runtime keeps one guard per event: a long turn that already claimed and played its
 sound, a synchronous `false`, locked or disabled audio, and a rate-limited window never gain a
 second sound from a repeated or late error. Otherwise the error handler claims the shared
-five-second limit once and plays the enabled, unlocked fallback sound; the title trace stays
-untouched.
+five-second limit once and plays the fallback sound only while the master switch is still enabled
+and at least one finished session from that event remains unseen in the engine. Viewing the
+completed conversation or disabling notifications before the late error suppresses the sound; the
+error handler itself leaves the title trace untouched.
 
 ## Risk posture
 
