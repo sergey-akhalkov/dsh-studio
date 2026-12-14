@@ -214,9 +214,40 @@ async function withStateLock(file, action, options = {}) {
         await removeOwnGuard(guard, token);
     }
 }
+/** The full identity one lease fact carries into the journal. */
+function leaseJournalData(lease) {
+    return {
+        job: lease.job,
+        runId: lease.runId,
+        checkout: lease.checkout,
+        acquiredAt: lease.acquiredAt,
+        expiresAt: lease.expiresAt,
+    };
+}
+/** Persist an expired lease's full identity before anything replaces it. */
+async function journalExpiredLease(root, lease) {
+    await appendJournalEntry(root, {
+        kind: 'lease',
+        key: `${lease.job}/${lease.runId}`,
+        phase: 'expired',
+        runId: lease.runId,
+        data: leaseJournalData(lease),
+    });
+}
 /** The lease path of one job. */
 export function leaseFile(root, job) {
     return recordFile(root, 'leases', job);
+}
+/** Journal the granted lease and answer the acquisition. */
+async function grantLease(root, lease) {
+    await appendJournalEntry(root, {
+        kind: 'lease',
+        key: `${lease.job}/${lease.runId}`,
+        phase: 'confirmed',
+        runId: lease.runId,
+        data: leaseJournalData(lease),
+    });
+    return { acquired: true, lease };
 }
 /** Acquire or refresh one job lease; a live lease of another run is refused. */
 export async function acquireLease(input) {
@@ -234,13 +265,25 @@ export async function acquireLease(input) {
     // expired lease can never both acquire it.
     return withStateLock(file, async () => {
         if (await createJsonFile(file, lease))
-            return { acquired: true, lease };
-        const existing = await readEphemeral(file);
-        if (existing !== undefined && existing.runId !== input.runId && existing.expiresAt > now) {
-            return { acquired: false, lease: existing };
+            return grantLease(input.root, lease);
+        // A corrupt or vanished record is an ambiguous result: fail closed instead
+        // of granting ownership over a record this run cannot read.
+        const stored = await readJsonFile(file);
+        if (stored === undefined) {
+            throw new Error(`backlog: the lease record "${file}" vanished while it was acquired; inspect it`);
         }
+        if (!isLeaseRecord(stored)) {
+            throw new Error(`backlog: the lease record "${file}" is unreadable; inspect or remove it`);
+        }
+        if (stored.expiresAt > now && (stored.job !== input.job || stored.runId !== input.runId)) {
+            return { acquired: false, lease: stored };
+        }
+        // An expired record is persisted with its full identity before its slot is
+        // replaced, so a restart still reconciles the run it belonged to.
+        if (stored.expiresAt <= now)
+            await journalExpiredLease(input.root, stored);
         await writeJsonFile(file, lease);
-        return { acquired: true, lease };
+        return grantLease(input.root, lease);
     });
 }
 /** Release one job lease when this run owns it. */
@@ -251,6 +294,13 @@ export async function releaseLease(root, job, runId) {
         if (lease === undefined || lease.runId !== runId)
             return false;
         await unlink(file);
+        await appendJournalEntry(root, {
+            kind: 'lease',
+            key: `${job}/${runId}`,
+            phase: 'released',
+            runId,
+            data: leaseJournalData(lease),
+        });
         return true;
     });
 }
@@ -282,6 +332,10 @@ async function branchOf(request) {
     }
     return result.stdout.trim();
 }
+/** Whether a lock record belongs to this exact (job, runId) owner. */
+function ownsLock(lock, job, runId) {
+    return lock.runId === runId && (job === undefined || lock.job === job);
+}
 async function tryAcquireLock(request, now) {
     const file = checkoutLockFile(request.root);
     const lock = {
@@ -300,7 +354,9 @@ async function tryAcquireLock(request, now) {
         const existing = await readEphemeral(file);
         // A live lock of another run is refused; this run refreshes its own, so a
         // restarted Host resumes without waiting for its lease to expire.
-        if (existing !== undefined && existing.expiresAt > now && existing.runId !== request.runId) {
+        if (existing !== undefined &&
+            existing.expiresAt > now &&
+            !ownsLock(existing, request.job, request.runId)) {
             return { created: false, holder: existing };
         }
         // An expired (or unreadable ephemeral) holder is gone by contract.
@@ -331,7 +387,7 @@ export async function acquireCheckoutLock(request) {
             let revision;
             if (request.expectedRevision === undefined) {
                 branch = await branchOf(request).catch(async (error) => {
-                    await releaseCheckoutLock(request.root, request.runId);
+                    await releaseCheckoutLock(request.root, request.runId, request.job);
                     throw error;
                 });
             }
@@ -341,18 +397,18 @@ export async function acquireCheckoutLock(request) {
                     git: request.git,
                     ...(request.signal === undefined ? {} : { signal: request.signal }),
                 }).catch(async (error) => {
-                    await releaseCheckoutLock(request.root, request.runId);
+                    await releaseCheckoutLock(request.root, request.runId, request.job);
                     throw error;
                 });
                 branch = head.branch;
                 revision = head.revision;
             }
             if (request.expectedBranch !== undefined && branch !== request.expectedBranch) {
-                await releaseCheckoutLock(request.root, request.runId);
+                await releaseCheckoutLock(request.root, request.runId, request.job);
                 return { acquired: false, reason: 'branch', expected: request.expectedBranch, branch };
             }
             if (request.expectedRevision !== undefined && revision !== request.expectedRevision) {
-                await releaseCheckoutLock(request.root, request.runId);
+                await releaseCheckoutLock(request.root, request.runId, request.job);
                 return {
                     acquired: false,
                     reason: 'revision',
@@ -360,10 +416,13 @@ export async function acquireCheckoutLock(request) {
                     revision: revision ?? '',
                 };
             }
+            // The HEAD reads are slow: re-read the lock after them and refuse when it
+            // is no longer this exact (job, runId) owner's or has expired, so a
+            // protected action never starts on a lock that is already gone.
             const lock = await readEphemeral(checkoutLockFile(request.root));
-            if (lock === undefined || lock.runId !== request.runId) {
-                // Our lock expired and another run recovered it while the branch was
-                // read; this caller must not proceed as an owner.
+            if (lock === undefined ||
+                !ownsLock(lock, request.job, request.runId) ||
+                lock.expiresAt <= now()) {
                 return {
                     acquired: false,
                     reason: 'busy',
@@ -389,22 +448,26 @@ export async function acquireCheckoutLock(request) {
     }
 }
 /** Extend a held checkout lock; false when this run no longer owns it. */
-export async function renewCheckoutLock(root, runId, ttlMs, now = Date.now()) {
+export async function renewCheckoutLock(root, runId, job, ttlMs, now = Date.now()) {
     const file = checkoutLockFile(root);
     return withStateLock(file, async () => {
         const lock = await readEphemeral(file);
-        if (lock === undefined || lock.runId !== runId)
+        if (lock === undefined || !ownsLock(lock, job, runId))
             return false;
         await writeJsonFile(file, { ...lock, expiresAt: now + ttlMs });
         return true;
     });
 }
-/** Release the checkout lock when this run owns it. */
-export async function releaseCheckoutLock(root, runId) {
+/**
+ * Release the checkout lock when this run owns it. The job narrows ownership to
+ * the exact (job, runId) pair; a caller that omits it falls back to the run id
+ * alone for the older call sites that predate the pair.
+ */
+export async function releaseCheckoutLock(root, runId, job) {
     const file = checkoutLockFile(root);
     return withStateLock(file, async () => {
         const lock = await readEphemeral(file);
-        if (lock === undefined || lock.runId !== runId)
+        if (lock === undefined || !ownsLock(lock, job, runId))
             return false;
         await unlink(file);
         return true;
@@ -416,9 +479,9 @@ export async function releaseCheckoutLock(root, runId) {
  * never keeps the process alive, so a crashed owner still leaves an expiring
  * lock.
  */
-export function holdCheckoutLock(root, runId, ttlMs, now = Date.now, signal) {
+export function holdCheckoutLock(root, runId, job, ttlMs, now = Date.now, signal) {
     const heartbeat = setInterval(() => {
-        void renewCheckoutLock(root, runId, ttlMs, now())
+        void renewCheckoutLock(root, runId, job, ttlMs, now())
             .then((owned) => {
             if (!owned)
                 clearInterval(heartbeat);
@@ -457,13 +520,13 @@ export async function withCheckoutLock(request, action) {
     // Extend the lease for the whole action: a running owner keeps the lock past
     // its ttl, while a crashed owner's lease still expires and is recovered.
     const now = request.now ?? Date.now;
-    const stopHeartbeat = holdCheckoutLock(request.root, request.runId, request.ttlMs, now);
+    const stopHeartbeat = holdCheckoutLock(request.root, request.runId, request.job, request.ttlMs, now);
     try {
         return { acquired: true, value: await action(result.branch, result.lock) };
     }
     finally {
         stopHeartbeat();
-        await releaseCheckoutLock(request.root, request.runId);
+        await releaseCheckoutLock(request.root, request.runId, request.job);
     }
 }
 /**
@@ -472,12 +535,15 @@ export async function withCheckoutLock(request, action) {
  * lost the lock stops before it changes the checkout or publishes its result.
  */
 export async function verifyCheckoutLock(request) {
+    const pinned = request.now;
+    const clock = typeof pinned === 'function' ? pinned : () => pinned ?? Date.now();
     const lock = await readCheckoutLock(request.root);
     if (lock === undefined)
         return { owned: false, reason: 'missing' };
-    if (lock.runId !== request.runId)
+    if (!ownsLock(lock, request.job, request.runId)) {
         return { owned: false, reason: 'foreign', holder: lock };
-    if (lock.expiresAt <= (request.now ?? Date.now())) {
+    }
+    if (lock.expiresAt <= clock()) {
         return { owned: false, reason: 'expired', holder: lock };
     }
     if (request.expectedBranch === undefined && request.expectedRevision === undefined) {
@@ -488,11 +554,23 @@ export async function verifyCheckoutLock(request) {
         git: request.git,
         ...(request.signal === undefined ? {} : { signal: request.signal }),
     });
+    // The HEAD reads can outlast the ttl and another run may have recovered the
+    // lock inside them: re-read the record and its owner against fresh time
+    // before claiming the protected action is still ours.
+    const current = await readCheckoutLock(request.root);
+    if (current === undefined)
+        return { owned: false, reason: 'missing' };
+    if (!ownsLock(current, request.job, request.runId)) {
+        return { owned: false, reason: 'foreign', holder: current };
+    }
+    if (current.expiresAt <= clock()) {
+        return { owned: false, reason: 'expired', holder: current };
+    }
     if (request.expectedBranch !== undefined && head.branch !== request.expectedBranch) {
         return {
             owned: false,
             reason: 'branch',
-            holder: lock,
+            holder: current,
             expected: request.expectedBranch,
             actual: head.branch,
         };
@@ -501,12 +579,12 @@ export async function verifyCheckoutLock(request) {
         return {
             owned: false,
             reason: 'revision',
-            holder: lock,
+            holder: current,
             expected: request.expectedRevision,
             actual: head.revision,
         };
     }
-    return { owned: true, lock, branch: head.branch, revision: head.revision };
+    return { owned: true, lock: current, branch: head.branch, revision: head.revision };
 }
 /** Store the head a monitor presented to the owner. */
 export async function writePresentation(root, pullRequest, record) {
@@ -838,6 +916,54 @@ function assertIssueNumber(issue) {
         throw new Error('backlog: an issue dispatch needs a positive issue number');
     }
 }
+/** The stable journal key of one delivery: its issue and request identity. */
+function dispatchKey(issue, delivery) {
+    return `${String(issue)}/${delivery}`;
+}
+/** The full identity one dispatch fact carries into the journal. */
+function dispatchJournalData(dispatch) {
+    return {
+        issue: dispatch.issue,
+        delivery: dispatch.delivery,
+        runId: dispatch.runId,
+        stage: dispatch.stage,
+        checkout: dispatch.checkout,
+        startedAt: dispatch.startedAt,
+        expiresAt: dispatch.expiresAt,
+        ...(dispatch.taskId === undefined ? {} : { taskId: dispatch.taskId }),
+        ...(dispatch.sessionId === undefined ? {} : { sessionId: dispatch.sessionId }),
+    };
+}
+/** Persist an expired delivery's full identity before anything replaces it. */
+async function journalExpiredDispatch(root, dispatch) {
+    await appendJournalEntry(root, {
+        kind: 'dispatch',
+        key: dispatchKey(dispatch.issue, dispatch.delivery),
+        phase: 'expired',
+        runId: dispatch.runId,
+        issue: dispatch.issue,
+        data: dispatchJournalData(dispatch),
+    });
+}
+/** Journal the granted delivery and answer the acquisition. */
+async function grantDispatch(root, dispatch) {
+    await appendJournalEntry(root, {
+        kind: 'dispatch',
+        key: dispatchKey(dispatch.issue, dispatch.delivery),
+        phase: 'confirmed',
+        runId: dispatch.runId,
+        issue: dispatch.issue,
+        data: dispatchJournalData(dispatch),
+    });
+    return { acquired: true, dispatch };
+}
+/** Whether the journal records this delivery's expiry as reconciled. */
+async function dispatchReconciled(root, issue, delivery) {
+    const journal = await readJournal(root);
+    return (journal?.entries.some((entry) => entry.kind === 'dispatch' &&
+        entry.phase === 'consumed' &&
+        entry.key === dispatchKey(issue, delivery)) === true);
+}
 /** Take the issue's one dispatch; a live dispatch of another run is refused. */
 export async function acquireIssueDispatch(request) {
     assertIssueNumber(request.issue);
@@ -845,10 +971,14 @@ export async function acquireIssueDispatch(request) {
         throw new Error('backlog: an issue dispatch needs a run id');
     if (request.stage.trim() === '')
         throw new Error('backlog: an issue dispatch needs a stage');
+    if (request.delivery.trim() === '') {
+        throw new Error('backlog: an issue dispatch needs a delivery identity');
+    }
     const now = request.now ?? Date.now();
     const file = dispatchFile(request.root, request.issue);
     const dispatch = {
         issue: request.issue,
+        delivery: request.delivery,
         runId: request.runId,
         stage: request.stage,
         checkout: request.root,
@@ -862,24 +992,59 @@ export async function acquireIssueDispatch(request) {
     // dispatch can never both acquire it.
     return withStateLock(file, async () => {
         if (await createJsonFile(file, dispatch))
-            return { acquired: true, dispatch };
-        const existing = await readEphemeral(file);
-        if (existing !== undefined && existing.runId !== request.runId && existing.expiresAt > now) {
-            return { acquired: false, dispatch: existing };
+            return grantDispatch(request.root, dispatch);
+        // A corrupt or vanished record is an ambiguous result: fail closed instead
+        // of granting ownership over a record this run cannot read.
+        const stored = await readJsonFile(file);
+        if (stored === undefined) {
+            throw new Error(`backlog: the dispatch record "${file}" vanished while it was acquired; inspect it`);
+        }
+        if (!isDispatchRecord(stored)) {
+            throw new Error(`backlog: the dispatch record "${file}" is unreadable; inspect or remove it`);
+        }
+        if (stored.expiresAt > now) {
+            // One active delivery per issue: only the same delivery and stage may
+            // repeat, and that repeat keeps the stage, task, and session it recorded.
+            if (stored.delivery === request.delivery &&
+                stored.runId === request.runId &&
+                stored.stage === request.stage) {
+                const renewed = { ...stored, expiresAt: now + request.ttlMs };
+                await writeJsonFile(file, renewed);
+                return grantDispatch(request.root, renewed);
+            }
+            return { acquired: false, dispatch: stored };
+        }
+        // An expired binding is never replaced before its full identity is
+        // persisted and its unfinished work is reconciled: a new delivery is
+        // refused while the previous one is only expired.
+        await journalExpiredDispatch(request.root, stored);
+        if (!(await dispatchReconciled(request.root, request.issue, stored.delivery))) {
+            return { acquired: false, dispatch: stored, expired: true };
         }
         await writeJsonFile(file, dispatch);
-        return { acquired: true, dispatch };
+        return grantDispatch(request.root, dispatch);
     });
 }
-/** Release one issue dispatch when this run owns it. */
-export async function releaseIssueDispatch(root, issue, runId) {
+/** Release one issue dispatch by its delivery identity; an expired one waits for reconciliation. */
+export async function releaseIssueDispatch(root, issue, delivery, now = Date.now()) {
     assertIssueNumber(issue);
     const file = dispatchFile(root, issue);
     return withStateLock(file, async () => {
         const dispatch = await readEphemeral(file);
-        if (dispatch === undefined || dispatch.runId !== runId)
+        if (dispatch === undefined || dispatch.delivery !== delivery)
             return false;
+        if (dispatch.expiresAt <= now && !(await dispatchReconciled(root, issue, dispatch.delivery))) {
+            return false;
+        }
         await unlink(file);
+        await appendJournalEntry(root, {
+            kind: 'dispatch',
+            key: dispatchKey(issue, dispatch.delivery),
+            phase: 'released',
+            runId: dispatch.runId,
+            issue,
+            data: dispatchJournalData(dispatch),
+        });
         return true;
     });
 }
@@ -896,15 +1061,55 @@ function isLeaseRecord(value) {
         return false;
     return (typeof value.job === 'string' &&
         typeof value.runId === 'string' &&
+        typeof value.checkout === 'string' &&
+        typeof value.acquiredAt === 'number' &&
         typeof value.expiresAt === 'number');
 }
 function isDispatchRecord(value) {
     if (!isRecord(value))
         return false;
     return (typeof value.issue === 'number' &&
+        typeof value.delivery === 'string' &&
+        value.delivery.trim() !== '' &&
         typeof value.runId === 'string' &&
         typeof value.stage === 'string' &&
+        typeof value.checkout === 'string' &&
+        typeof value.startedAt === 'number' &&
+        (value.taskId === undefined || typeof value.taskId === 'string') &&
+        (value.sessionId === undefined || typeof value.sessionId === 'string') &&
         typeof value.expiresAt === 'number');
+}
+/** The full lease identity one expired journal fact recorded, or undefined. */
+function leaseFromJournal(entry) {
+    const data = entry.data;
+    if (data === undefined)
+        return undefined;
+    const candidate = {
+        job: data['job'],
+        runId: data['runId'],
+        checkout: data['checkout'],
+        acquiredAt: data['acquiredAt'],
+        expiresAt: data['expiresAt'],
+    };
+    return isLeaseRecord(candidate) ? candidate : undefined;
+}
+/** The full dispatch identity one expired journal fact recorded, or undefined. */
+function dispatchFromJournal(entry) {
+    const data = entry.data;
+    if (data === undefined)
+        return undefined;
+    const candidate = {
+        issue: data['issue'] ?? entry.issue,
+        delivery: data['delivery'],
+        runId: data['runId'] ?? entry.runId,
+        stage: data['stage'],
+        checkout: data['checkout'],
+        startedAt: data['startedAt'],
+        expiresAt: data['expiresAt'],
+        ...(data['taskId'] === undefined ? {} : { taskId: data['taskId'] }),
+        ...(data['sessionId'] === undefined ? {} : { sessionId: data['sessionId'] }),
+    };
+    return isDispatchRecord(candidate) ? candidate : undefined;
 }
 /** Every readable record of one ephemeral kind; a corrupt record reads as absent. */
 async function listEphemeralRecords(root, kind, valid) {
@@ -928,31 +1133,64 @@ async function listEphemeralRecords(root, kind, valid) {
     return records;
 }
 /**
- * Journal every expired lease and issue dispatch once, so a restarted Host
- * reconciles what a dead run left instead of inferring it from timing. The
- * records themselves are kept: the next acquisition recovers them.
+ * Reconcile every expired lease and issue dispatch once. An expired record is
+ * first journaled with its full identity — even when a later acquisition has
+ * already replaced its file — then the journal records the reconciliation, so
+ * a new owner never replaces an expiry whose identity was not persisted, and a
+ * dispatch waits for the reconciliation before a new delivery is granted.
  */
 export async function reconcileExpiration(root, now = Date.now()) {
-    const leases = (await listEphemeralRecords(root, 'leases', isLeaseRecord)).filter((lease) => lease.expiresAt <= now);
-    const dispatches = (await listEphemeralRecords(root, 'dispatches', isDispatchRecord)).filter((dispatch) => dispatch.expiresAt <= now);
-    for (const lease of leases) {
-        await appendJournalEntry(root, {
-            kind: 'lease',
-            key: `${lease.job}/${lease.runId}`,
-            phase: 'expired',
-            runId: lease.runId,
-            data: { job: lease.job, acquiredAt: lease.acquiredAt, expiresAt: lease.expiresAt },
-        });
+    // Persist every expiry the owning operation did not record before it died.
+    for (const lease of await listEphemeralRecords(root, 'leases', isLeaseRecord)) {
+        if (lease.expiresAt <= now)
+            await journalExpiredLease(root, lease);
     }
-    for (const dispatch of dispatches) {
+    for (const dispatch of await listEphemeralRecords(root, 'dispatches', isDispatchRecord)) {
+        if (dispatch.expiresAt <= now)
+            await journalExpiredDispatch(root, dispatch);
+    }
+    // Every recorded expiry is reconciled exactly once, including a lease whose
+    // record a later acquisition already replaced.
+    const journal = await readJournal(root);
+    const entries = journal?.entries ?? [];
+    const consumed = new Set(entries
+        .filter((entry) => entry.phase === 'consumed')
+        .map((entry) => `${entry.kind}\u0000${entry.key}`));
+    const leases = [];
+    const dispatches = [];
+    for (const entry of entries) {
+        if (entry.phase !== 'expired' || (entry.kind !== 'lease' && entry.kind !== 'dispatch'))
+            continue;
+        if (consumed.has(`${entry.kind}\u0000${entry.key}`))
+            continue;
+        if (entry.kind === 'lease') {
+            const lease = leaseFromJournal(entry);
+            if (lease === undefined) {
+                throw new Error(`backlog: the journal's expired lease "${entry.key}" carries no full identity; inspect it`);
+            }
+            await appendJournalEntry(root, {
+                kind: 'lease',
+                key: entry.key,
+                phase: 'consumed',
+                ...(entry.runId === undefined ? {} : { runId: entry.runId }),
+                data: { reconciledAt: now },
+            });
+            leases.push(lease);
+            continue;
+        }
+        const dispatch = dispatchFromJournal(entry);
+        if (dispatch === undefined) {
+            throw new Error(`backlog: the journal's expired dispatch "${entry.key}" carries no full identity; inspect it`);
+        }
         await appendJournalEntry(root, {
             kind: 'dispatch',
-            key: `${String(dispatch.issue)}/${dispatch.runId}`,
-            phase: 'expired',
-            runId: dispatch.runId,
+            key: entry.key,
+            phase: 'consumed',
+            ...(entry.runId === undefined ? {} : { runId: entry.runId }),
             issue: dispatch.issue,
-            data: { stage: dispatch.stage, expiresAt: dispatch.expiresAt },
+            data: { reconciledAt: now },
         });
+        dispatches.push(dispatch);
     }
     return { leases, dispatches };
 }
@@ -1016,13 +1254,38 @@ export async function consumeReviewEvidence(root, input) {
             detail: `the review omits the dispatched task${missing.length === 1 ? '' : 's'} ${missing.join(', ')}`,
         };
     }
+    // A consumed review id is bound to the assignment and its dispatched revision:
+    // a later assignment can never reuse it, and a repeat names the earlier binding.
+    const revision = assignment.data?.['revision'];
+    const boundRevision = typeof revision === 'string' ? revision : undefined;
+    const consumedBefore = journal?.entries.find((entry) => entry.kind === 'review' && entry.phase === 'consumed' && entry.key === input.reviewId);
+    if (consumedBefore !== undefined) {
+        const boundAssignment = consumedBefore.data?.['assignment'];
+        const earlierRevision = consumedBefore.data?.['revision'];
+        const binding = [
+            typeof boundAssignment === 'string' ? `assignment "${boundAssignment}"` : '',
+            typeof earlierRevision === 'string' ? `revision ${earlierRevision}` : '',
+        ]
+            .filter((part) => part !== '')
+            .join(' at ');
+        return {
+            consumed: false,
+            reason: 'review',
+            detail: `the review "${input.reviewId}" was already consumed${binding === '' ? '' : ` for ${binding}`} by run "${consumedBefore.runId ?? ''}"`,
+        };
+    }
     const appended = await appendJournalEntry(root, {
         kind: 'review',
         key: input.reviewId,
         phase: 'consumed',
         runId: input.runId,
         ...(assignment.change === undefined ? {} : { change: assignment.change }),
-        data: { assignment: input.assignment, coverage: input.coverage, result: input.result },
+        data: {
+            assignment: input.assignment,
+            ...(boundRevision === undefined ? {} : { revision: boundRevision }),
+            coverage: input.coverage,
+            result: input.result,
+        },
         ...(input.at === undefined ? {} : { at: input.at }),
     });
     if (!appended.appended) {

@@ -95,16 +95,20 @@ export type LockResult = {
  */
 export declare function acquireCheckoutLock(request: LockRequest): Promise<LockResult>;
 /** Extend a held checkout lock; false when this run no longer owns it. */
-export declare function renewCheckoutLock(root: string, runId: string, ttlMs: number, now?: number): Promise<boolean>;
-/** Release the checkout lock when this run owns it. */
-export declare function releaseCheckoutLock(root: string, runId: string): Promise<boolean>;
+export declare function renewCheckoutLock(root: string, runId: string, job: string, ttlMs: number, now?: number): Promise<boolean>;
+/**
+ * Release the checkout lock when this run owns it. The job narrows ownership to
+ * the exact (job, runId) pair; a caller that omits it falls back to the run id
+ * alone for the older call sites that predate the pair.
+ */
+export declare function releaseCheckoutLock(root: string, runId: string, job?: string): Promise<boolean>;
 /**
  * Renew a held checkout lock until the protected operation ends. A run that
  * lost the lock stops renewing, and a cancelled run stops at once; the timer
  * never keeps the process alive, so a crashed owner still leaves an expiring
  * lock.
  */
-export declare function holdCheckoutLock(root: string, runId: string, ttlMs: number, now?: () => number, signal?: AbortSignal): () => void;
+export declare function holdCheckoutLock(root: string, runId: string, job: string, ttlMs: number, now?: () => number, signal?: AbortSignal): () => void;
 /** Run one HEAD/index action while holding the checkout lock and always release it. */
 export declare function withCheckoutLock<T>(request: LockRequest, action: (branch: string, lock: LockRecord) => Promise<T>): Promise<{
     readonly acquired: true;
@@ -142,10 +146,13 @@ export type LockOwnership = {
 export interface LockVerifyRequest {
     readonly root: string;
     readonly runId: string;
+    /** The job that acquired the lock; omitted, the run id alone names the owner. */
+    readonly job?: string;
     readonly git: CommandRunner;
     readonly expectedBranch?: string;
     readonly expectedRevision?: string;
-    readonly now?: number;
+    /** A pinned time, or a clock read again after the slow HEAD read. */
+    readonly now?: number | (() => number);
     readonly signal?: AbortSignal;
 }
 /**
@@ -437,6 +444,8 @@ export declare function appendJournalEntry(root: string, input: JournalInput): P
  */
 export interface DispatchRecord {
     readonly issue: number;
+    /** The stable identity of the request that started this delivery. */
+    readonly delivery: string;
     readonly runId: string;
     readonly stage: string;
     readonly checkout: string;
@@ -452,6 +461,8 @@ export interface DispatchState {
 export interface DispatchRequest {
     readonly root: string;
     readonly issue: number;
+    /** The stable identity of the request; a retry passes the same value. */
+    readonly delivery: string;
     readonly runId: string;
     readonly stage: string;
     readonly ttlMs: number;
@@ -459,26 +470,31 @@ export interface DispatchRequest {
     readonly sessionId?: string;
     readonly now?: number;
 }
+export interface DispatchAcquisition {
+    readonly acquired: boolean;
+    readonly dispatch: DispatchRecord;
+    /** Set when an expired previous delivery still needs its reconciliation. */
+    readonly expired?: boolean;
+}
 /** The dispatch path of one issue. */
 export declare function dispatchFile(root: string, issue: number): string;
 /** Take the issue's one dispatch; a live dispatch of another run is refused. */
-export declare function acquireIssueDispatch(request: DispatchRequest): Promise<{
-    readonly acquired: boolean;
-    readonly dispatch: DispatchRecord;
-}>;
-/** Release one issue dispatch when this run owns it. */
-export declare function releaseIssueDispatch(root: string, issue: number, runId: string): Promise<boolean>;
+export declare function acquireIssueDispatch(request: DispatchRequest): Promise<DispatchAcquisition>;
+/** Release one issue dispatch by its delivery identity; an expired one waits for reconciliation. */
+export declare function releaseIssueDispatch(root: string, issue: number, delivery: string, now?: number): Promise<boolean>;
 /** Read an issue's dispatch and whether it is still live. */
 export declare function readIssueDispatch(root: string, issue: number, now?: number): Promise<DispatchState | undefined>;
-/** What one restart found expired; every record is kept for the next recovery. */
+/** What one restart reconciled; every returned record is now journaled as expired. */
 export interface ExpirationReconciliation {
     readonly leases: readonly LeaseRecord[];
     readonly dispatches: readonly DispatchRecord[];
 }
 /**
- * Journal every expired lease and issue dispatch once, so a restarted Host
- * reconciles what a dead run left instead of inferring it from timing. The
- * records themselves are kept: the next acquisition recovers them.
+ * Reconcile every expired lease and issue dispatch once. An expired record is
+ * first journaled with its full identity — even when a later acquisition has
+ * already replaced its file — then the journal records the reconciliation, so
+ * a new owner never replaces an expiry whose identity was not persisted, and a
+ * dispatch waits for the reconciliation before a new delivery is granted.
  */
 export declare function reconcileExpiration(root: string, now?: number): Promise<ExpirationReconciliation>;
 export interface ReviewEvidenceInput {

@@ -12,6 +12,7 @@ import type { ScheduleApi } from '../src/host/schedule.ts'
 import {
   acquireLease,
   readClaimRecord,
+  readJournal,
   readLease,
   readTaskBinding,
   writeClaimRecord,
@@ -315,6 +316,39 @@ describe('backlog lock tool', () => {
         { action: 'release', job: 'proposal', runId: 'run-1' },
         exec,
       )) as Record<string, unknown>,
+    ).toMatchObject({ released: true })
+  })
+
+  it('keeps one job’s lock when the same run id asks as another job', async () => {
+    const root = await tempRoot()
+    const tool = buildLockTool(seams(root, 'automation/change/A'))
+    const acquired = (await tool.execute(
+      { action: 'acquire', job: 'proposal', runId: 'run-1', ttlSeconds: 60, waitSeconds: 0 },
+      exec,
+    )) as Record<string, unknown>
+    expect(acquired).toMatchObject({ acquired: true })
+    // The pair is the owner: the same run id under another job neither releases
+    // the lock nor takes the checkout.
+    expect(
+      (await tool.execute(
+        { action: 'release', job: 'implementation', runId: 'run-1' },
+        exec,
+      )) as Record<string, unknown>,
+    ).toMatchObject({ released: false })
+    const foreign = (await tool.execute(
+      { action: 'acquire', job: 'implementation', runId: 'run-1', waitSeconds: 0 },
+      exec,
+    )) as Record<string, unknown>
+    expect(foreign).toMatchObject({
+      acquired: false,
+      reason: 'busy',
+      holder: { job: 'proposal', runId: 'run-1' },
+    })
+    expect(
+      (await tool.execute({ action: 'release', job: 'proposal', runId: 'run-1' }, exec)) as Record<
+        string,
+        unknown
+      >,
     ).toMatchObject({ released: true })
   })
 })
@@ -918,6 +952,33 @@ describe('backlog claim tool', () => {
     )
     expect(posts).toHaveLength(1)
     expect(await readClaimRecord(root, 'two')).toBeUndefined()
+  })
+
+  it('records the lease and claim facts of a real claim write in the journal', async () => {
+    const root = await tempRoot()
+    await config(root, {
+      repository: 'owner/name',
+      app: { appId: '12345', installationId: '67890' },
+    })
+    const harness = claimWriter(root)
+    const tool = buildClaimTool(harness.seams)
+    const created = (await tool.execute(
+      { action: 'create', change: 'one', sha: 'a'.repeat(40), runId: 'run-b' },
+      exec,
+    )) as Record<string, unknown>
+    expect(created).toMatchObject({ created: true })
+    // The real Host write is journaled, not only the tests' direct appends.
+    const journal = await readJournal(root)
+    expect(
+      journal?.entries.map((entry) => [entry.kind, entry.key, entry.phase, entry.runId]),
+    ).toEqual([
+      ['lease', 'implementation/run-b', 'confirmed', 'run-b'],
+      ['claim', 'one/run-b', 'confirmed', 'run-b'],
+    ])
+    expect(journal?.entries[1]).toMatchObject({
+      change: 'one',
+      data: { ref: 'refs/heads/automation/claim/one', sha: 'a'.repeat(40) },
+    })
   })
 
   it('requires a run id for release and cleans up an expired claim after the lease', async () => {
