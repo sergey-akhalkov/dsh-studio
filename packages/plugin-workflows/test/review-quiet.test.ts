@@ -24,6 +24,7 @@ import {
 import { ReviewScheduler } from '../src/host/review-scheduler.ts'
 import { createRun, type WorkflowRun } from '../src/host/runs.ts'
 import { hostSubagentRunner } from '../src/host/subagent-adapter.ts'
+import { notifySettlement, waitForSignal as waitFor } from './settlement-signal.ts'
 
 /**
  * The quiet review display: the version-bound effective-mode gate, caller
@@ -100,11 +101,13 @@ function fakeRuntime(
         : undefined,
     startActivation: async (spec: Record<string, unknown>) => {
       specs.push(spec)
+      notifySettlement()
       // The pinned service records a catalog row and sends its own settlement
       // notice only for parent delivery; caller delivery does neither.
       if (spec.delivery === 'parent') {
         rows.push(String(spec.label))
         serviceNotices.push(String(spec.label))
+        notifySettlement()
       }
       if (kind === 'reject-start') throw new Error('the target could not start')
       nextChild += 1
@@ -153,14 +156,6 @@ function countingSignal(): { signal: AbortSignal; active: () => number } {
     },
   }
   return { signal: signal as unknown as AbortSignal, active: () => listeners.size }
-}
-
-async function waitFor(check: () => boolean | Promise<boolean>, timeoutMs = 10_000): Promise<void> {
-  const started = Date.now()
-  while (!(await check())) {
-    if (Date.now() - started > timeoutMs) throw new Error('the review did not settle in time')
-    await new Promise((resolve) => setTimeout(resolve, 10))
-  }
 }
 
 function fencedPASS(digest: string): string {
@@ -236,8 +231,15 @@ function schedulerFor(maxAttempts: number): ReviewScheduler {
       waitTimeoutMs: 10_000,
     },
     {
-      persistRun: async (_workspace, run) => run,
-      discardSnapshot: async () => undefined,
+      persistRun: async (_workspace, run) => {
+        notifySettlement()
+        return run
+      },
+      discardSnapshot: async () => {
+        notifySettlement()
+      },
+      onSettled: () => notifySettlement(),
+      onRecordedReview: () => notifySettlement(),
     },
   )
 }
@@ -871,9 +873,14 @@ describe('scheduler retry and per-attempt delivery', () => {
       {
         persistRun: async (_workspace, persisted) => {
           storedRun = persisted
+          notifySettlement()
           return persisted
         },
-        discardSnapshot: async () => undefined,
+        discardSnapshot: async () => {
+          notifySettlement()
+        },
+        onSettled: () => notifySettlement(),
+        onRecordedReview: () => notifySettlement(),
       },
     )
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})

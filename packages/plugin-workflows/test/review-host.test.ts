@@ -11,7 +11,7 @@ import { currentSpecDigest, reviewDigest } from '../src/host/evidence.ts'
 import { SOFT_SETTLEMENT } from '../src/host/gates.ts'
 import { defaultGit } from '../src/host/git.ts'
 import { HostAuth } from '../src/host/host-auth.ts'
-import { apply } from '../src/host/index.ts'
+import { apply as applyHost, type WorkflowsObservers } from '../src/host/index.ts'
 import { issueAdoptionReceipt, readReceipt } from '../src/host/receipts.ts'
 import { definitionsRegistry } from '../src/host/registry.ts'
 import { currentReviewUnitDigests } from '../src/host/review.ts'
@@ -27,6 +27,23 @@ import {
   writeRun,
 } from '../src/host/runs.ts'
 import { reviewOwnedPaths, sectionRecordId, sectionSelector, taskIdOf } from '../src/host/tasks.ts'
+import {
+  CountSignal,
+  SettlementSignals,
+  SignalLog,
+  waitForDirectoryEmpty,
+  waitForFileContent,
+} from './settlement-signal.ts'
+
+const HOST_SIGNALS = new WeakMap<object, SettlementSignals>()
+
+function apply(
+  ctx: never,
+  config: Parameters<typeof applyHost>[1] = {},
+  observers?: WorkflowsObservers,
+): void {
+  applyHost(ctx, config, observers ?? HOST_SIGNALS.get(ctx as unknown as object)?.observers)
+}
 
 /**
  * Host-level regression for the native review executor: a frozen task snapshot
@@ -287,15 +304,15 @@ interface DelayedReviewHost {
   }>
   /** Resolves when a released activation is disposed, i.e. teardown is confirmed. */
   readonly disposed: Promise<void>
+  /** The host's recording observer journal. */
+  readonly signals: SettlementSignals
+  /** Registered directory watches, in registration order. */
+  readonly watches: SignalLog<{ readonly target: string }>
+  /** Wait until `count` pending reviewers have activated. */
+  waitForActivation(count: number): Promise<void>
+  /** Wait until `count` reviewer teardowns were confirmed. */
+  waitForDisposed(count: number): Promise<void>
   emit(name: string, ...args: unknown[]): Promise<unknown>
-}
-
-async function waitFor(check: () => boolean | Promise<boolean>, timeoutMs = 30_000): Promise<void> {
-  const started = Date.now()
-  while (!(await check())) {
-    if (Date.now() - started > timeoutMs) throw new Error('the host did not settle in time')
-    await new Promise((resolve) => setTimeout(resolve, 10))
-  }
 }
 
 /** A fake host whose reviewer activations stay pending until each is released. */
@@ -331,6 +348,10 @@ function delayedReviewHost(
   const toolDefinitions: Array<Record<string, unknown>> = []
   const routes: FetchRoute[] = []
   const watchTriggers: Array<{ target: string; changed: (error?: Error) => void }> = []
+  const signals = new SettlementSignals()
+  const watchLog = new SignalLog<{ readonly target: string }>()
+  const activations = new CountSignal()
+  const disposals = new CountSignal()
   let confirmDispose: (() => void) | undefined
   const disposed = new Promise<void>((resolve) => {
     confirmDispose = resolve
@@ -353,7 +374,9 @@ function delayedReviewHost(
         return {
           resolve: async (path: string) => ({ targetKey: path }),
           watch: async (target: { targetKey?: string }, changed: (error?: Error) => void) => {
-            watchTriggers.push({ target: target.targetKey ?? '', changed })
+            const entry = { target: target.targetKey ?? '', changed }
+            watchTriggers.push(entry)
+            watchLog.push({ target: entry.target })
             return async () => {}
           },
         }
@@ -407,6 +430,7 @@ function delayedReviewHost(
               }
             }
             digests.push(digest)
+            activations.increment()
             const pending = new Promise<void>((resolve) => {
               releases.push(resolve)
             })
@@ -423,6 +447,7 @@ function delayedReviewHost(
               })),
               dispose: async () => {
                 confirmDispose?.()
+                disposals.increment()
               },
             }
           },
@@ -454,6 +479,7 @@ function delayedReviewHost(
     for (const listener of listeners.get(name) ?? []) result = await listener(...args)
     return result
   }
+  HOST_SIGNALS.set(ctx, signals)
   return {
     ctx,
     agent,
@@ -464,6 +490,10 @@ function delayedReviewHost(
     routes,
     watchTriggers,
     disposed,
+    signals,
+    watches: watchLog,
+    waitForActivation: (count: number) => activations.waitFor(count),
+    waitForDisposed: (count: number) => disposals.waitFor(count),
     emit,
   }
 }
@@ -593,7 +623,7 @@ async function seedIntegrationReadiness(workspace: string): Promise<void> {
   })
 }
 
-describe('native review host admission', () => {
+describe('native review host admission', { timeout: 300_000 }, () => {
   it('starts no reviewer for an unchecked frozen task and removes its snapshot lease', async () => {
     process.env.DSH_WORKFLOWS_HOST_KEY = KEY
     const workspace = await gitWorkspace()
@@ -791,7 +821,7 @@ describe('native review host admission', () => {
     } finally {
       unregister()
     }
-  }, 120_000)
+  }, 300_000)
 
   it('admits whole-scope phases separately through the host', async () => {
     process.env.DSH_WORKFLOWS_HOST_KEY = KEY
@@ -862,9 +892,16 @@ describe('native review host admission', () => {
       await emit('agent/turn-stopping', { agent, turn: 1 })
       // Both admissions must start before either result arrives; with the host
       // phase omitted the second dedupes and only one activation starts.
-      await waitFor(() => host.releases.length >= 2)
+      await host.waitForActivation(2)
       expect(host.releases).toHaveLength(2)
       for (const release of host.releases) release()
+      await host.signals.waitForReview(
+        (status) =>
+          status.workspace === workspace &&
+          status.recordPath !== undefined &&
+          definitions.some((definition) => definition.id === status.run.definition.id),
+        2,
+      )
       const records = await Promise.all(
         definitions.map(async (definition) => {
           const path = join(
@@ -874,12 +911,7 @@ describe('native review host admission', () => {
             'auth',
             `${definition.steps[0]?.review?.phase ?? ''}.json`,
           )
-          for (let attempt = 0; attempt < 250; attempt += 1) {
-            const text = await readFile(path, 'utf8').catch(() => undefined)
-            if (text !== undefined) return JSON.parse(text) as { verdict: string }
-            await new Promise((resolve) => setTimeout(resolve, 20))
-          }
-          throw new Error(`no record for ${definition.id}`)
+          return JSON.parse(await readFile(path, 'utf8')) as { verdict: string }
         }),
       )
       expect(records.map((record) => record.verdict)).toEqual(['PASS', 'PASS'])
@@ -948,7 +980,7 @@ describe('native review host admission', () => {
       const frozenDigest = await currentSpecDigest(workspace, 'auth')
       if (frozenDigest === undefined) throw new Error('the change digest is missing')
       await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
-      await waitFor(() => host.releases.length >= 1)
+      await host.waitForActivation(1)
       // Edit a reviewed plan artifact while the snapshot review runs: the frozen
       // verdict still publishes, with no input-change ERROR, and its record is
       // stale against the edited artifacts.
@@ -967,7 +999,9 @@ describe('native review host admission', () => {
         'auth',
         'spec.json',
       )
-      await waitFor(async () => (await readFile(recordPath, 'utf8').catch(() => '')) !== '')
+      await host.signals.waitForReview(
+        (status) => status.workspace === workspace && status.run.id === run.id,
+      )
       const record = JSON.parse(await readFile(recordPath, 'utf8')) as Record<string, unknown>
       expect(record.verdict).toBe('PASS')
       expect(record.error).toBeUndefined()
@@ -980,21 +1014,21 @@ describe('native review host admission', () => {
       // The step is not done from a stale record: the unit is due again.
       const settled = await readAuthenticatedRun(workspace, run.id, auth)
       expect(settled?.steps[0]?.state).not.toBe('done')
-      // Wait for the settlement cleanup so the next close reads a stable store.
-      await waitFor(
-        async () => (await readdir(join(workspace, SNAPSHOTS)).catch(() => [])).length === 0,
-      )
+      // Wait for the settlement cleanup before the next close starts a round.
+      await waitForDirectoryEmpty(join(workspace, SNAPSHOTS))
       // The next close starts the next round on the same unit key and, while it
       // is live, is the silent waiting close.
       const steered = host.steers.length
       await host.emit('agent/turn-stopping', { agent: host.agent, turn: 2 })
-      await waitFor(() => host.releases.length >= 2)
+      await host.waitForActivation(2)
       expect(host.steers).toHaveLength(steered)
       host.releases[1]?.()
-      await waitFor(async () => {
-        const settledAgain = await readAuthenticatedRun(workspace, run.id, auth)
-        return settledAgain?.steps[0]?.state === 'done'
-      })
+      await host.signals.waitForRun(
+        (event) =>
+          event.run.id === run.id &&
+          event.run.steps[0]?.id === 'review' &&
+          event.run.steps[0]?.state === 'done',
+      )
     } finally {
       unregister()
     }
@@ -1062,7 +1096,7 @@ describe('native review host admission', () => {
       })
       await writeRun(workspace, run, auth)
       await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
-      await waitFor(() => host.releases.length >= 1)
+      await host.waitForActivation(1)
       await writeFile(
         join(workspace, 'openspec', 'changes', 'auth', 'proposal.md'),
         '# Proposal\n\nAn edit-read-restore cannot pass this guard.\n',
@@ -1078,7 +1112,9 @@ describe('native review host admission', () => {
         'auth',
         'spec.json',
       )
-      await waitFor(async () => (await readFile(recordPath, 'utf8').catch(() => '')) !== '')
+      await host.signals.waitForReview(
+        (status) => status.workspace === workspace && status.run.id === run.id,
+      )
       const record = JSON.parse(await readFile(recordPath, 'utf8')) as Record<string, unknown>
       expect(record.verdict).toBe('ERROR')
       expect(record.failureClass).toBe('reviewed-inputs-changed')
@@ -1159,7 +1195,7 @@ describe('native review host admission', () => {
       })
       await writeRun(workspace, run, auth)
       await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
-      await waitFor(() => host.releases.length >= 1)
+      await host.waitForActivation(1)
       await writeFile(markerPath, 'schema: spec-driven\nskip_specs: false\n', 'utf8')
       if (restore) await writeFile(markerPath, original, 'utf8')
       host.releases[0]?.()
@@ -1172,7 +1208,9 @@ describe('native review host admission', () => {
         'auth',
         'spec.json',
       )
-      await waitFor(async () => (await readFile(recordPath, 'utf8').catch(() => '')) !== '')
+      await host.signals.waitForReview(
+        (status) => status.workspace === workspace && status.run.id === run.id,
+      )
       const record = JSON.parse(await readFile(recordPath, 'utf8')) as Record<string, unknown>
       expect(record.verdict).toBe('ERROR')
       expect(record.failureClass).toBe('reviewed-inputs-changed')
@@ -1372,7 +1410,7 @@ describe('native review host admission', () => {
         await writeRun(workspace, run, auth)
         // The first close refuses once and starts the delayed reviewer.
         await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
-        await waitFor(() => host.digests.length === 1)
+        await host.waitForActivation(1)
         // The second close is the waiting close: the old soft settlement is
         // gone, so the run stays open and records no violation.
         await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
@@ -1388,15 +1426,16 @@ describe('native review host admission', () => {
           workspace,
           '.dsh/workflows/records/native-integration-review/auth/integration.json',
         )
-        await waitFor(
-          async () => (await readFile(recordPath, 'utf8').catch(() => undefined)) !== undefined,
+        await host.signals.waitForReview(
+          (status) => status.workspace === workspace && status.run.id === run.id,
         )
         const record = JSON.parse(await readFile(recordPath, 'utf8')) as { verdict: string }
         expect(record.verdict).toBe(verdict)
-        await waitFor(async () => {
-          const current = await readAuthenticatedRun(workspace, run.id, auth)
-          return current?.steps[0]?.state === (verdict === 'PASS' ? 'done' : 'blocked')
-        })
+        await host.signals.waitForRun(
+          (event) =>
+            event.run.id === run.id &&
+            event.run.steps[0]?.state === (verdict === 'PASS' ? 'done' : 'blocked'),
+        )
         if (verdict === 'PASS') {
           // The next close advances the settled run to completion.
           await host.emit('agent/turn-stopping', { agent: host.agent, turn: 2 })
@@ -1436,7 +1475,7 @@ function contributedIntake(): ReturnType<typeof validateDefinition> {
   )
 }
 
-describe('shared whole-spec review admission', () => {
+describe('shared whole-spec review admission', { timeout: 300_000 }, () => {
   it('keeps the intake run when the built-in review of the shared identity is live', async () => {
     process.env.DSH_WORKFLOWS_HOST_KEY = KEY
     const workspace = await gitWorkspace()
@@ -1487,7 +1526,7 @@ describe('shared whole-spec review admission', () => {
       }
       // Session 2 starts the shared review and leaves it live.
       await host.emit('agent/turn-stopping', { agent: agentTwo, turn: 1 })
-      await waitFor(() => host.digests.length === 1)
+      await host.waitForActivation(1)
       const beforeIntake = host.steers.length
       // Session 1 must keep its own run and stay pending instead of adopting
       // the live built-in run, whose steps would replace the intake's.
@@ -1514,9 +1553,8 @@ describe('shared whole-spec review admission', () => {
       const release = host.releases[0]
       if (release === undefined) throw new Error('the shared review never started')
       release()
-      const recordPath = sharedRecordPath
-      await waitFor(
-        async () => (await readFile(recordPath, 'utf8').catch(() => undefined)) !== undefined,
+      await host.signals.waitForReview(
+        (status) => status.workspace === workspace && status.run.id === builtin.id,
       )
       await host.emit('agent/turn-stopping', { agent: host.agent, turn: 2 })
       const completed = await readAuthenticatedRun(workspace, intakeRun.id, auth)
@@ -1585,7 +1623,7 @@ async function startSectionRun(
   }
 }
 
-describe('section review publication through the host', () => {
+describe('section review publication through the host', { timeout: 300_000 }, () => {
   it('preserves a matching approval and publishes only the missing section approvals', async () => {
     process.env.DSH_WORKFLOWS_HOST_KEY = KEY
     const workspace = await sectionWorkspace()
@@ -1619,10 +1657,10 @@ describe('section review publication through the host', () => {
       await writeFile(preservedPath, preserved, 'utf8')
       const { runId, recordPath } = await startSectionRun(workspace, definition)
       await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
-      await waitFor(() => host.digests.length === 1)
+      await host.waitForActivation(1)
       host.releases[0]?.()
-      await waitFor(
-        async () => (await readFile(recordPath, 'utf8').catch(() => undefined)) !== undefined,
+      await host.signals.waitForReview(
+        (status) => status.workspace === workspace && status.run.id === runId,
       )
       const record = JSON.parse(await readFile(recordPath, 'utf8')) as {
         readonly verdict: string
@@ -1654,9 +1692,9 @@ describe('section review publication through the host', () => {
         })
       }
       const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
-      const stepState = async (): Promise<string | undefined> =>
-        (await readAuthenticatedRun(workspace, runId, auth))?.steps[0]?.state
-      await waitFor(async () => (await stepState()) !== 'open')
+      await host.signals.waitForRun(
+        (event) => event.run.id === runId && event.run.steps[0]?.state !== 'open',
+      )
       expect(
         (await readAuthenticatedRun(workspace, runId, auth))?.steps[0]?.state,
         (await readAuthenticatedRun(workspace, runId, auth))?.steps[0]?.reason,
@@ -1698,12 +1736,12 @@ describe('section review publication through the host', () => {
       )}\n`
       const path = join(changeDir, 'reviews', `${SECTION_IDS[0]}.json`)
       await writeFile(path, malformed, 'utf8')
-      const { recordPath } = await startSectionRun(workspace, definition)
+      const { runId, recordPath } = await startSectionRun(workspace, definition)
       await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
-      await waitFor(() => host.digests.length === 1)
+      await host.waitForActivation(1)
       host.releases[0]?.()
-      await waitFor(
-        async () => (await readFile(recordPath, 'utf8').catch(() => undefined)) !== undefined,
+      await host.signals.waitForReview(
+        (status) => status.workspace === workspace && status.run.id === runId,
       )
       const record = JSON.parse(await readFile(recordPath, 'utf8')) as { digest: string }
       const replaced = JSON.parse(await readFile(path, 'utf8')) as Record<string, unknown>
@@ -1754,18 +1792,16 @@ describe('section review publication through the host', () => {
       await writeFile(path, approval, 'utf8')
       const { runId, recordPath } = await startSectionRun(workspace, definition)
       await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
-      await waitFor(() => host.digests.length === 1)
+      await host.waitForActivation(1)
       host.releases[0]?.()
-      await waitFor(
-        async () => (await readFile(recordPath, 'utf8').catch(() => undefined)) !== undefined,
+      await host.signals.waitForReview(
+        (status) => status.workspace === workspace && status.run.id === runId,
       )
       const record = JSON.parse(await readFile(recordPath, 'utf8')) as { verdict: string }
       expect(record.verdict).toBe('FINDINGS')
       expect(await readFile(path, 'utf8')).toBe(approval)
-      const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
-      await waitFor(
-        async () =>
-          (await readAuthenticatedRun(workspace, runId, auth))?.steps[0]?.state === 'blocked',
+      await host.signals.waitForRun(
+        (event) => event.run.id === runId && event.run.steps[0]?.state === 'blocked',
       )
       const steersBefore = host.steers.length
       await host.emit('agent/turn-stopping', { agent: host.agent, turn: 2 })
@@ -1789,10 +1825,10 @@ describe('section review publication through the host', () => {
       const changeDir = join(workspace, 'openspec', 'changes', 'auth')
       const { runId, recordPath } = await startSectionRun(workspace, definition)
       await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
-      await waitFor(() => host.digests.length === 1)
+      await host.waitForActivation(1)
       host.releases[0]?.()
-      await waitFor(
-        async () => (await readFile(recordPath, 'utf8').catch(() => undefined)) !== undefined,
+      await host.signals.waitForReview(
+        (status) => status.workspace === workspace && status.run.id === runId,
       )
       const record = JSON.parse(await readFile(recordPath, 'utf8')) as {
         readonly verdict: string
@@ -1802,9 +1838,9 @@ describe('section review publication through the host', () => {
       expect(record).toMatchObject({ scope: 'task', section: SECTION.key, taskIds: SECTION_IDS })
       expect(record.verdict).toBe('FINDINGS')
       const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
-      const stepState = async (): Promise<string | undefined> =>
-        (await readAuthenticatedRun(workspace, runId, auth))?.steps[0]?.state
-      await waitFor(async () => (await stepState()) === 'blocked')
+      await host.signals.waitForRun(
+        (event) => event.run.id === runId && event.run.steps[0]?.state === 'blocked',
+      )
       const blocked = await readAuthenticatedRun(workspace, runId, auth)
       expect(blocked?.steps[0]?.state).toBe('blocked')
       expect(blocked?.steps[0]?.reason).toContain('FINDINGS')
@@ -1828,7 +1864,7 @@ describe('section review publication through the host', () => {
   })
 })
 
-describe('review round settlement', () => {
+describe('review round settlement', { timeout: 300_000 }, () => {
   it('settles an explicit start on FINDINGS and starts no reviewer on later closes', async () => {
     process.env.DSH_WORKFLOWS_HOST_KEY = KEY
     const workspace = await gitWorkspace()
@@ -1882,16 +1918,19 @@ describe('review round settlement', () => {
         'settle.json',
       )
       await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
-      await waitFor(() => host.digests.length === 1)
+      await host.waitForActivation(1)
       host.releases[0]?.()
-      await waitFor(
-        async () =>
-          (JSON.parse(await readFile(recordPath, 'utf8').catch(() => '{}')) as { verdict?: string })
-            .verdict === 'FINDINGS',
+      await host.signals.waitForReview(
+        (status) =>
+          status.workspace === workspace &&
+          status.run.id === run.id &&
+          status.verdict === 'FINDINGS',
       )
       const stepState = async (): Promise<string | undefined> =>
         (await readAuthenticatedRun(workspace, run.id, auth))?.steps[0]?.state
-      await waitFor(async () => (await stepState()) === 'blocked')
+      await host.signals.waitForRun(
+        (event) => event.run.id === run.id && event.run.steps[0]?.state === 'blocked',
+      )
       // The first publish itself names the concentrated class before any reuse.
       const published = await readAuthenticatedRun(workspace, run.id, auth)
       const publishedReason = published?.steps[0]?.reason
@@ -1920,12 +1959,9 @@ describe('review round settlement', () => {
       // Once the publishing run's review is orphaned, its per-run status echoes
       // the persisted settlement reason (bounded to 200 characters) and never
       // renders a second class line of its own.
-      let status: { text?: string } | undefined
-      await waitFor(async () => {
-        status = await tool?.execute({ action: 'status', runId: run.id }, { agent: host.agent })
-        return (status?.text ?? '').includes('review orphaned')
-      }, 10_000)
+      const status = await tool?.execute({ action: 'status', runId: run.id }, { agent: host.agent })
       const statusText = status?.text ?? ''
+      expect(statusText).toContain('review orphaned')
       expect(statusText).toContain(publishedReason.slice(0, 200))
       expect(statusText.split('concentrated classes').length).toBe(2)
       expect(statusText).toContain('FINDINGS')
@@ -1943,17 +1979,13 @@ describe('review round settlement', () => {
         ),
         auth,
       )
-      status = undefined
-      await waitFor(async () => {
-        status = await tool?.execute({ action: 'status', runId: run.id }, { agent: host.agent })
-        return (status?.text ?? '').includes('review orphaned')
-      }, 10_000)
-      expect((status as { text?: string } | undefined)?.text ?? '').toContain(
-        publishedReason.slice(0, 200),
+      const resumedStatus = await tool?.execute(
+        { action: 'status', runId: run.id },
+        { agent: host.agent },
       )
-      expect((status as { text?: string } | undefined)?.text ?? '').not.toContain(
-        'the host process ended',
-      )
+      expect(resumedStatus?.text ?? '').toContain('review orphaned')
+      expect(resumedStatus?.text ?? '').toContain(publishedReason.slice(0, 200))
+      expect(resumedStatus?.text ?? '').not.toContain('the host process ended')
       // An explicit start for the settled unit dispatches exactly one reviewer.
       await writeFile(
         join(workspace, 'openspec', 'changes', 'auth', 'design.md'),
@@ -1970,17 +2002,22 @@ describe('review round settlement', () => {
         { agent: host.agent, signal: new AbortController().signal },
       )
       expect(started?.text).toContain('started')
-      await waitFor(() => host.releases.length === 2)
+      await host.waitForActivation(2)
       expect(host.digests).toHaveLength(2)
       // The second explicit round publishes at the new digest; the older
       // explicit run must not re-arm its bypass against the replaced record.
       host.releases[1]?.()
-      await waitFor(async () => {
-        const record = JSON.parse(await readFile(recordPath, 'utf8')) as {
-          readonly digest: string
-        }
-        return record.digest !== firstRecordDigest
-      })
+      await host.signals.waitForReview(
+        (status) =>
+          status.workspace === workspace &&
+          status.run.definition.id === definition.id &&
+          status.run.id !== run.id &&
+          status.recordPath !== undefined,
+      )
+      const secondRecord = JSON.parse(await readFile(recordPath, 'utf8')) as {
+        readonly digest: string
+      }
+      expect(secondRecord.digest).not.toBe(firstRecordDigest)
       await host.emit('agent/turn-stopping', { agent: host.agent, turn: 4 })
       await new Promise((resolve) => setTimeout(resolve, 200))
       expect(host.releases).toHaveLength(2)
@@ -1990,7 +2027,7 @@ describe('review round settlement', () => {
     } finally {
       unregister()
     }
-  })
+  }, 300_000)
 
   it('reuses a stored section PASS through its covered approvals without a reviewer', async () => {
     process.env.DSH_WORKFLOWS_HOST_KEY = KEY
@@ -2101,13 +2138,12 @@ describe('review round settlement', () => {
       const host = delayedReviewHost(workspace, verdict)
       try {
         apply(host.ctx as never, { reviewers: { codex: { provider: 'codex-subagent' } } })
-        const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
         const { runId, recordPath } = await startSectionRun(workspace, definition)
         await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
-        await waitFor(() => host.digests.length === 1)
+        await host.waitForActivation(1)
         host.releases[0]?.()
-        await waitFor(
-          async () => (await readFile(recordPath, 'utf8').catch(() => undefined)) !== undefined,
+        await host.signals.waitForReview(
+          (status) => status.workspace === workspace && status.run.id === runId,
         )
         const record = JSON.parse(await readFile(recordPath, 'utf8')) as {
           readonly verdict: string
@@ -2116,9 +2152,9 @@ describe('review round settlement', () => {
         expect(record.verdict).toBe(verdict)
         // No snapshot could be built: the record binds the live worktree digest.
         expect(record.worktreeDigest).toBeDefined()
-        const stepState = async (): Promise<string | undefined> =>
-          (await readAuthenticatedRun(workspace, runId, auth))?.steps[0]?.state
-        await waitFor(async () => (await stepState()) !== 'open')
+        await host.signals.waitForRun(
+          (event) => event.run.id === runId && event.run.steps[0]?.state !== 'open',
+        )
         await host.emit('agent/turn-stopping', { agent: host.agent, turn: 2 })
         await new Promise((resolve) => setTimeout(resolve, 200))
         expect(host.digests).toHaveLength(1)
@@ -2274,16 +2310,15 @@ describe('review round settlement', () => {
         'utf8',
       )
       await host.emit('agent/turn-stopping', { agent: host.agent, turn: 2 })
-      await waitFor(() => host.digests.length === 1)
+      await host.waitForActivation(1)
       // A live round is the waiting close and starts no second reviewer.
       await host.emit('agent/turn-stopping', { agent: host.agent, turn: 3 })
       await new Promise((resolve) => setTimeout(resolve, 200))
       expect(host.digests).toHaveLength(1)
       host.releases[0]?.()
-      await waitFor(async () => {
-        const stored = await readAuthenticatedRun(workspace, run.id, auth)
-        return stored?.steps[0]?.state !== 'open'
-      })
+      await host.signals.waitForRun(
+        (event) => event.run.id === run.id && event.run.steps[0]?.state !== 'open',
+      )
       await host.emit('agent/turn-stopping', { agent: host.agent, turn: 4 })
       await new Promise((resolve) => setTimeout(resolve, 200))
       expect(host.digests).toHaveLength(1)
@@ -2329,7 +2364,7 @@ describe('review round settlement', () => {
         { isError: false, content: [{ type: 'text', text: 'ok' }] },
       )
       await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
-      await waitFor(() => host.digests.length === 1)
+      await host.waitForActivation(1)
       const runs = await listAuthenticatedRuns(workspace, auth)
       const reviewRuns = runs.filter((entry) => entry.definition.id === 'spec-review')
       expect(reviewRuns).toHaveLength(2)
@@ -2514,7 +2549,7 @@ describe('review round settlement', () => {
       )
       expect(started?.text).toContain('started')
       // The reduced unit is not settled from the larger record: one reviewer runs.
-      await waitFor(() => host.digests.length === 1)
+      await host.waitForActivation(1)
       expect(host.releases).toHaveLength(1)
     } finally {
       unregister()
@@ -2632,7 +2667,7 @@ describe('review round settlement', () => {
   })
 })
 
-describe('due review feed', () => {
+describe('due review feed', { timeout: 300_000 }, () => {
   it('reports a due integration review with no run, then its live row after the explicit start', async () => {
     process.env.DSH_WORKFLOWS_HOST_KEY = KEY
     const workspace = await gitWorkspace()
@@ -2692,12 +2727,13 @@ describe('due review feed', () => {
       // A close with autostart off leaves the completed change's integration
       // unit due: no run, no verdict, only the explicit start the gate names.
       await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
-      let feed: FeedBody | undefined
-      await waitFor(async () => {
-        feed = await readFeed()
-        return dueEntry(feed) !== undefined
-      })
-      const due = dueEntry(feed as FeedBody)
+      await host.signals.waitForJournal(
+        (event) => event.workspace === workspace && event.record.kind === 'agent/turn-stopping',
+        1,
+      )
+      let feed: FeedBody = await readFeed()
+      expect(dueEntry(feed)).toBeDefined()
+      const due = dueEntry(feed)
       expect(due).toMatchObject({
         session: 'session-1',
         change: 'auth',
@@ -2724,16 +2760,18 @@ describe('due review feed', () => {
         { agent: host.agent, signal: new AbortController().signal },
       )
       expect(started?.text).toContain('started')
-      await waitFor(() => host.digests.length === 1)
+      await host.waitForActivation(1)
       // The next close refreshes the prompt runs: the due row gives way to the
       // live row of the same unit, never both.
       await host.emit('agent/turn-stopping', { agent: host.agent, turn: 2 })
-      await waitFor(async () => {
-        feed = await readFeed()
-        return feed.live.some((entry) => entry.definition === 'integration-review')
-      })
-      expect(feed?.due?.some((entry) => entry.definition === 'integration-review')).toBe(false)
-      expect(feed?.live.find((entry) => entry.definition === 'integration-review')).toMatchObject({
+      await host.signals.waitForJournal(
+        (event) => event.workspace === workspace && event.record.kind === 'agent/turn-stopping',
+        2,
+      )
+      feed = await readFeed()
+      expect(feed.live.some((entry) => entry.definition === 'integration-review')).toBe(true)
+      expect(feed.due?.some((entry) => entry.definition === 'integration-review')).toBe(false)
+      expect(feed.live.find((entry) => entry.definition === 'integration-review')).toMatchObject({
         session: 'session-1',
         change: 'auth',
         unit: 'integration',
@@ -2742,7 +2780,7 @@ describe('due review feed', () => {
     } finally {
       for (const release of host.releases) release()
     }
-  }, 120_000)
+  }, 300_000)
 
   it('starts a due non-review definition while an autostart-disabled review stays due', async () => {
     process.env.DSH_WORKFLOWS_HOST_KEY = KEY
@@ -2774,15 +2812,9 @@ describe('due review feed', () => {
         { isError: false, content: [{ type: 'text', text: 'ok' }] },
       )
       await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
-      const runs = await import('../src/host/runs.ts')
-      const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
       // The guard covers only review steps: the applicable retro run still starts.
-      await waitFor(
-        async () =>
-          (await runs.listAuthenticatedRuns(workspace, auth)).some(
-            (entry) => entry.definition.id === 'retro',
-          ),
-        10_000,
+      await host.signals.waitForRun(
+        (event) => event.workspace === workspace && event.run.definition.id === 'retro',
       )
       // The due task review started no reviewer; the automatic start was skipped.
       expect(host.digests).toHaveLength(0)
@@ -2797,7 +2829,7 @@ describe('due review feed', () => {
     } finally {
       for (const release of host.releases) release()
     }
-  }, 120_000)
+  }, 300_000)
 
   it('does not activate a parked review run during an autostart-disabled advance', async () => {
     process.env.DSH_WORKFLOWS_HOST_KEY = KEY
@@ -2839,19 +2871,17 @@ describe('due review feed', () => {
         { agent: host.agent, signal: new AbortController().signal },
       )
       expect(started?.text).toContain('started')
-      await waitFor(() => host.digests.length === 1)
+      await host.waitForActivation(1)
       host.releases[0]?.()
       // The next close settles the parked run from the explicit round's record.
       await host.emit('agent/turn-stopping', { agent: host.agent, turn: 2 })
-      await waitFor(
-        async () =>
-          (await readAuthenticatedRun(workspace, run.id, auth))?.steps[0]?.state === 'done',
-        10_000,
+      await host.signals.waitForRun(
+        (event) => event.run.id === run.id && event.run.steps[0]?.state === 'done',
       )
     } finally {
       for (const release of host.releases) release()
     }
-  }, 120_000)
+  }, 300_000)
 
   it('close dispatch starts only the fresh unit and leaves a settled unit due', async () => {
     process.env.DSH_WORKFLOWS_HOST_KEY = KEY
@@ -2939,7 +2969,7 @@ describe('due review feed', () => {
       await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
       // Exactly one reviewer starts: the fresh unit. The matching settled
       // FINDINGS unit stays due and is named by the explicit retry steer.
-      await waitFor(() => host.digests.length >= 1, 10_000)
+      await host.waitForActivation(1)
       // A reviewer starts for the fresh unit, and the matching FINDINGS record
       // stays authoritative (never replaced by this close).
       expect(host.digests.length).toBeGreaterThanOrEqual(1)
@@ -2952,7 +2982,7 @@ describe('due review feed', () => {
     } finally {
       for (const release of host.releases) release()
     }
-  }, 120_000)
+  }, 300_000)
 
   it('refuses a fresh whole-scope review close with its explicit start when autostart is off', async () => {
     process.env.DSH_WORKFLOWS_HOST_KEY = KEY
@@ -2974,7 +3004,7 @@ describe('due review feed', () => {
     } finally {
       for (const release of host.releases) release()
     }
-  }, 120_000)
+  }, 300_000)
 
   it('reconciles a parked run from its matching stored verdict with autostart off', async () => {
     process.env.DSH_WORKFLOWS_HOST_KEY = KEY
@@ -3037,7 +3067,7 @@ describe('due review feed', () => {
     } finally {
       for (const release of host.releases) release()
     }
-  }, 120_000)
+  }, 300_000)
 
   it('renders per-task due commands for an oversized section', async () => {
     process.env.DSH_WORKFLOWS_HOST_KEY = KEY
@@ -3074,7 +3104,7 @@ describe('due review feed', () => {
     } finally {
       for (const release of host.releases) release()
     }
-  }, 120_000)
+  }, 300_000)
 
   it('keeps a due lane and names it when the plan becomes unreadable', async () => {
     process.env.DSH_WORKFLOWS_HOST_KEY = KEY
@@ -3142,7 +3172,7 @@ describe('due review feed', () => {
     } finally {
       for (const release of host.releases) release()
     }
-  }, 120_000)
+  }, 300_000)
 
   it('keeps a due lane observation across an unchanged close', async () => {
     process.env.DSH_WORKFLOWS_HOST_KEY = KEY
@@ -3181,7 +3211,7 @@ describe('due review feed', () => {
     } finally {
       for (const release of host.releases) release()
     }
-  }, 120_000)
+  }, 300_000)
 
   it('retires a due row for a case-only renamed change', async () => {
     process.env.DSH_WORKFLOWS_HOST_KEY = KEY
@@ -3220,7 +3250,7 @@ describe('due review feed', () => {
     } finally {
       for (const release of host.releases) release()
     }
-  }, 120_000)
+  }, 300_000)
 
   it('leaves a watcher-dispatched lane due without a reviewer when autostart is off', async () => {
     process.env.DSH_WORKFLOWS_HOST_KEY = KEY
@@ -3247,9 +3277,10 @@ describe('due review feed', () => {
       )
       const isAuthWatch = (target: string): boolean =>
         target.replaceAll('\\', '/').endsWith('openspec/changes/auth')
-      await waitFor(() => host.watchTriggers.some((trigger) => isAuthWatch(trigger.target)))
+      await host.watches.wait((event) => isAuthWatch(event.target))
       // A real change event for a newly checked task, delivered by the watcher.
       await writeFile(join(workspace, 'openspec/changes/auth/tasks.md'), '- [x] 1.1 Task\n', 'utf8')
+      const journalCount = host.signals.journals.values().length
       for (const trigger of host.watchTriggers.filter((entry) => isAuthWatch(entry.target))) {
         trigger.changed()
       }
@@ -3261,7 +3292,8 @@ describe('due review feed', () => {
         ).json()) as { due?: ReadonlyArray<Record<string, unknown>> }
         return feed.due ?? []
       }
-      await waitFor(async () => (await readDue()).some((entry) => entry.unit === 'tasks'), 20_000)
+      await host.signals.waitForJournal((event) => event.workspace === workspace, journalCount + 1)
+      expect((await readDue()).some((entry) => entry.unit === 'tasks')).toBe(true)
       // The disabled watcher dispatch persisted the obligation and started no
       // reviewer; the explicit start is the one that runs.
       expect(host.digests).toHaveLength(0)
@@ -3277,11 +3309,11 @@ describe('due review feed', () => {
         { action: 'start', definitionId: 'task-review', change: 'auth', task: taskIdOf('Task') },
         { agent: host.agent, signal: new AbortController().signal },
       )
-      await waitFor(() => host.digests.length === 1)
+      await host.waitForActivation(1)
     } finally {
       for (const release of host.releases) release()
     }
-  }, 120_000)
+  }, 300_000)
 
   it('reports the live row on the next poll without another lifecycle event', async () => {
     process.env.DSH_WORKFLOWS_HOST_KEY = KEY
@@ -3322,7 +3354,7 @@ describe('due review feed', () => {
         { action: 'start', definitionId: 'integration-review', change: 'auth' },
         { agent: host.agent, signal: new AbortController().signal },
       )
-      await waitFor(() => host.digests.length === 1)
+      await host.waitForActivation(1)
       // The reviewer stays pending; one poll must already show the live row and
       // no stale due row, before any further close or trigger.
       const feed = await read()
@@ -3331,7 +3363,7 @@ describe('due review feed', () => {
     } finally {
       for (const release of host.releases) release()
     }
-  }, 120_000)
+  }, 300_000)
 
   it('keeps a scoped integration obligation due while an earlier round reviews another worktree', async () => {
     process.env.DSH_WORKFLOWS_HOST_KEY = KEY
@@ -3359,7 +3391,11 @@ describe('due review feed', () => {
         feed.due?.find((entry) => entry.definition === 'integration-review')
       // The first close records the integration obligation at its gate digest.
       await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
-      await waitFor(async () => dueIntegration(await readFeed()) !== undefined)
+      await host.signals.waitForJournal(
+        (event) => event.workspace === workspace && event.record.kind === 'agent/turn-stopping',
+        1,
+      )
+      expect(dueIntegration(await readFeed())).toBeDefined()
       const firstDigest = await currentScopedWholeDigest(workspace)
       expect(dueIntegration(await readFeed())?.digest).toBe(firstDigest)
       const tool = host.toolDefinitions.find((entry) => entry.name === 'workflows') as
@@ -3374,47 +3410,40 @@ describe('due review feed', () => {
         { action: 'start', definitionId: 'integration-review', change: 'auth' },
         { agent: host.agent, signal: new AbortController().signal },
       )
-      await waitFor(() => host.digests.length === 1)
+      await host.waitForActivation(1)
       // The owned code moves while that round is live: the new obligation is a
       // different scoped identity, so the old row is not its coverage.
       await writeFile(join(workspace, 'src', 'engine.ts'), 'export const engine = 2\n', 'utf8')
       const movedDigest = await currentScopedWholeDigest(workspace)
       expect(movedDigest).not.toBe(firstDigest)
       await host.emit('agent/turn-stopping', { agent: host.agent, turn: 2 })
-      await waitFor(async () => {
-        const feed = await readFeed()
-        return (
-          feed.live.some((entry) => entry.unit === 'integration') &&
-          dueIntegration(feed)?.digest === movedDigest
-        )
-      })
+      await host.signals.waitForJournal(
+        (event) => event.workspace === workspace && event.record.kind === 'agent/turn-stopping',
+        2,
+      )
+      const movedFeed = await readFeed()
+      expect(movedFeed.live.some((entry) => entry.unit === 'integration')).toBe(true)
+      expect(dueIntegration(movedFeed)?.digest).toBe(movedDigest)
       // The old round settles PASS at its own worktree; the moved obligation is
       // still due and still names its explicit start.
       host.releases[0]?.()
-      const recordPath = join(
-        workspace,
-        '.dsh',
-        'workflows',
-        'records',
-        'integration-review',
-        'auth',
-        'integration.json',
-      )
-      await waitFor(
-        async () => (await readFile(recordPath, 'utf8').catch(() => undefined)) !== undefined,
-      )
-      await waitFor(async () =>
-        (await readFeed()).settled.some(
-          (entry) => entry.unit === 'integration' && entry.verdict === 'PASS',
-        ),
+      await host.signals.waitForReview(
+        (status) =>
+          status.workspace === workspace &&
+          status.run.definition.id === 'integration-review' &&
+          status.verdict === 'PASS' &&
+          status.recordPath !== undefined,
       )
       const after = await readFeed()
+      expect(
+        after.settled.some((entry) => entry.unit === 'integration' && entry.verdict === 'PASS'),
+      ).toBe(true)
       expect(dueIntegration(after)?.digest).toBe(movedDigest)
       expect(String(dueIntegration(after)?.command)).toContain('definitionId: "integration-review"')
     } finally {
       for (const release of host.releases) release()
     }
-  }, 120_000)
+  }, 300_000)
 
   it('serves no spurious scoped integration row after a restart', async () => {
     process.env.DSH_WORKFLOWS_HOST_KEY = KEY
@@ -3440,8 +3469,12 @@ describe('due review feed', () => {
         reviewAutostart: false,
       })
       await host.emit('agent/turn-stopping', { agent: host.agent, turn: 1 })
-      await waitFor(async () =>
-        (await readDue(host)).some((entry) => entry.definition === 'integration-review'),
+      await host.signals.waitForJournal(
+        (event) => event.workspace === workspace && event.record.kind === 'agent/turn-stopping',
+        1,
+      )
+      expect((await readDue(host)).some((entry) => entry.definition === 'integration-review')).toBe(
+        true,
       )
       // A file outside the lane's owned paths moves only the full worktree; the
       // review then binds the unchanged scoped digest.
@@ -3451,10 +3484,7 @@ describe('due review feed', () => {
       await seedWholePass(workspace, 'integration-review', 'integration', full, scoped)
       // The due rows are durable before the restart; wait for their write.
       const duePath = join(workspace, '.dsh', 'workflows', 'due.json')
-      await waitFor(async () => {
-        const text = await readFile(duePath, 'utf8').catch(() => undefined)
-        return text?.includes('integration-review') === true
-      })
+      await waitForFileContent(duePath, (text) => text?.includes('integration-review') === true)
       const restarted = delayedReviewHost(workspace, 'PASS')
       try {
         apply(restarted.ctx as never, {
@@ -3469,7 +3499,7 @@ describe('due review feed', () => {
     } finally {
       for (const release of host.releases) release()
     }
-  }, 120_000)
+  }, 300_000)
 
   it('restores every outstanding obligation on the first read after a restart', async () => {
     process.env.DSH_WORKFLOWS_HOST_KEY = KEY
@@ -3512,10 +3542,11 @@ describe('due review feed', () => {
       expect(integration?.unit).toBe('integration')
       expect(String(integration?.command)).toContain('definitionId: "integration-review"')
       expect(host.digests).toHaveLength(0)
-      // Give the queued cache write a moment, then restart the host. A second
+      // The durable due cache must land before restarting the host. A second
       // session that only shares the involvement never observed these
       // obligations; after the restart it must not inherit them.
-      await new Promise((resolve) => setTimeout(resolve, 250))
+      const duePath = join(workspace, '.dsh', 'workflows', 'due.json')
+      await waitForFileContent(duePath, (text) => text?.includes('integration-review') === true)
       await recordInvolvement(workspace, 'session-2', 'auth')
       const restarted = delayedReviewHost(workspace, 'PASS')
       try {
@@ -3533,10 +3564,10 @@ describe('due review feed', () => {
     } finally {
       for (const release of host.releases) release()
     }
-  }, 120_000)
+  }, 300_000)
 })
 
-describe('review-cycle reservation timestamps', () => {
+describe('review-cycle reservation timestamps', { timeout: 300_000 }, () => {
   it('records the request before admission and keeps the winner on a duplicate', async () => {
     process.env.DSH_WORKFLOWS_HOST_KEY = KEY
     const workspace = await ownedWorkspace()
@@ -3591,7 +3622,7 @@ describe('review-cycle reservation timestamps', () => {
       for (const release of host.releases) release()
       unregister()
     }
-  }, 120_000)
+  }, 300_000)
 
   it('records preparation, confirmed activation, verdict, and settlement on the run', async () => {
     process.env.DSH_WORKFLOWS_HOST_KEY = KEY
@@ -3625,7 +3656,11 @@ describe('review-cycle reservation timestamps', () => {
         (await readAuthenticatedRun(workspace, runId, auth))?.steps.find(
           (step) => step.id === 'review',
         )
-      await waitFor(async () => (await reviewStep())?.phases?.activationAt !== undefined, 20_000)
+      await host.signals.waitForRun(
+        (event) =>
+          event.run.id === runId &&
+          event.run.steps.find((step) => step.id === 'review')?.phases?.activationAt !== undefined,
+      )
       const live = await reviewStep()
       // The mode is visible before the verdict; every boundary precedes the next.
       expect(live?.reviewMode).toMatch(/snapshot|live/u)
@@ -3638,7 +3673,11 @@ describe('review-cycle reservation timestamps', () => {
       expect(live!.phases!.snapshotPreparedAt!).toBeGreaterThanOrEqual(live!.phases!.admittedAt!)
       expect(live!.phases!.activationAt!).toBeGreaterThanOrEqual(live!.phases!.snapshotPreparedAt!)
       host.releases[0]?.()
-      await waitFor(async () => (await reviewStep())?.phases?.verdictAt !== undefined, 20_000)
+      await host.signals.waitForRun(
+        (event) =>
+          event.run.id === runId &&
+          event.run.steps.find((step) => step.id === 'review')?.phases?.verdictAt !== undefined,
+      )
       const settled = await reviewStep()
       expect(settled?.phases?.verdictAt).toBeTypeOf('number')
       expect(settled?.phases?.settledAt).toBeTypeOf('number')
@@ -3648,7 +3687,7 @@ describe('review-cycle reservation timestamps', () => {
       for (const release of host.releases) release()
       unregister()
     }
-  }, 120_000)
+  }, 300_000)
 
   it('settles a pending completion step from the published approval without a model turn', async () => {
     process.env.DSH_WORKFLOWS_HOST_KEY = KEY
@@ -3684,7 +3723,9 @@ describe('review-cycle reservation timestamps', () => {
         'open',
       )
       host.releases[0]?.()
-      await waitFor(async () => (await runOf())?.status === 'completed', 30_000)
+      await host.signals.waitForRun(
+        (event) => event.run.id === runId && event.run.status === 'completed',
+      )
       const completed = await runOf()
       const review = completed?.steps.find((step) => step.id === 'review')
       expect(review?.state).toBe('done')
@@ -3696,7 +3737,7 @@ describe('review-cycle reservation timestamps', () => {
       for (const release of host.releases) release()
       unregister()
     }
-  }, 120_000)
+  }, 300_000)
 
   it('re-evaluates a waiting completion when another publication supplies the last approval', async () => {
     process.env.DSH_WORKFLOWS_HOST_KEY = KEY
@@ -3737,11 +3778,11 @@ describe('review-cycle reservation timestamps', () => {
       host.releases[0]?.()
       // The first task's PASS is not enough: the second checked task keeps the
       // completion obligation open without starting another reviewer.
-      const reviewDone = async (): Promise<boolean> =>
-        (await readAuthenticatedRun(workspace, runId, auth))?.steps.find(
-          (step) => step.id === 'review',
-        )?.state === 'done'
-      await waitFor(reviewDone, 30_000)
+      await host.signals.waitForRun(
+        (event) =>
+          event.run.id === runId &&
+          event.run.steps.find((step) => step.id === 'review')?.state === 'done',
+      )
       expect(
         (await readAuthenticatedRun(workspace, runId, auth))?.steps.find(
           (step) => step.id === 'complete-review',
@@ -3759,21 +3800,18 @@ describe('review-cycle reservation timestamps', () => {
         `${JSON.stringify({ ...first, taskId: secondTask }, null, 2)}\n`,
         'utf8',
       )
-      // The watcher's scan is debounced; retrigger it until the waiting run
-      // settles, as the next real change event would.
-      const deadline = Date.now() + 30_000
-      while (
-        Date.now() < deadline &&
-        (await readAuthenticatedRun(workspace, runId, auth))?.status !== 'completed'
-      ) {
-        for (const trigger of host.watchTriggers) trigger.changed()
-        await new Promise((resolve) => setTimeout(resolve, 250))
-      }
+      // Trigger the registered watcher once and await the durable completion.
+      await host.watches.wait(() => true)
+      const completedRun = host.signals.waitForRun(
+        (event) => event.run.id === runId && event.run.status === 'completed',
+      )
+      for (const trigger of host.watchTriggers) trigger.changed()
+      await completedRun
       expect((await readAuthenticatedRun(workspace, runId, auth))?.status).toBe('completed')
       expect(host.digests).toHaveLength(1)
     } finally {
       for (const release of host.releases) release()
       unregister()
     }
-  }, 120_000)
+  }, 300_000)
 })

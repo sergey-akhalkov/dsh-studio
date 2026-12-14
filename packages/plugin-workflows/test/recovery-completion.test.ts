@@ -6,18 +6,30 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { type Definition, validateDefinition } from '../src/host/definitions.ts'
 import { currentSpecDigest } from '../src/host/evidence.ts'
 import { HostAuth } from '../src/host/host-auth.ts'
-import { apply } from '../src/host/index.ts'
+import { apply as applyHost, type WorkflowsObservers } from '../src/host/index.ts'
 import { definitionsRegistry } from '../src/host/registry.ts'
 import { recoverRuns } from '../src/host/resume.ts'
 import {
   createRun,
   readAuthenticatedRun,
+  runPath,
   setRunStatus,
   settleStep,
   type WorkflowRun,
   writeRun,
 } from '../src/host/runs.ts'
 import { sectionRecordId, taskIdOf } from '../src/host/tasks.ts'
+import { notifySettlement, SettlementSignals, waitForFileContent } from './settlement-signal.ts'
+
+const HOST_SIGNALS = new SettlementSignals()
+
+function apply(
+  ctx: never,
+  config: Parameters<typeof applyHost>[1] = {},
+  observers?: WorkflowsObservers,
+): void {
+  applyHost(ctx, config, observers ?? HOST_SIGNALS.observers)
+}
 
 /**
  * Startup recovery regression: the shipped task-review's completion step settles
@@ -145,7 +157,9 @@ function fakeHost(
     id: 'session-1',
     session: { id: 'session-1', header: { origin: 'root' as const } },
     ctx: { on: () => () => {} },
-    steer: () => {},
+    steer: () => {
+      notifySettlement()
+    },
     inbox: { remove: () => true },
     inject: () => {},
   }
@@ -197,6 +211,7 @@ function fakeHost(
     agent,
     emit: async (name: string, payload: unknown): Promise<void> => {
       for (const listener of listeners.get(name) ?? []) await listener(payload)
+      notifySettlement()
     },
     dispose(): void {
       for (let index = disposers.length - 1; index >= 0; index -= 1) {
@@ -212,17 +227,6 @@ function fakeHost(
   }
   HOSTS.push(host)
   return host
-}
-
-async function waitFor(
-  check: () => boolean | Promise<boolean>,
-  timeoutMs = 120_000,
-): Promise<void> {
-  const started = Date.now()
-  while (!(await check())) {
-    if (Date.now() - started > timeoutMs) throw new Error('the host did not settle in time')
-    await new Promise((resolve) => setTimeout(resolve, 10))
-  }
 }
 
 /** A workspace with one checked task but no portable approvals. */
@@ -321,14 +325,33 @@ async function waitForRun(
   runId: string,
   check: (run: WorkflowRun) => boolean,
 ): Promise<WorkflowRun> {
-  const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
-  let current = await readAuthenticatedRun(workspace, runId, auth)
-  await waitFor(async () => {
-    current = await readAuthenticatedRun(workspace, runId, auth)
-    return current !== undefined && check(current)
+  await waitForFileContent(runPath(workspace, runId), (text) => {
+    if (text === undefined) return false
+    try {
+      return check(JSON.parse(text) as WorkflowRun)
+    } catch {
+      return false
+    }
   })
+  const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
+  const current = await readAuthenticatedRun(workspace, runId, auth)
   if (current === undefined) throw new Error('the run disappeared')
   return current
+}
+
+async function waitForRunStatus(
+  workspace: string,
+  runId: string,
+  check: (run: WorkflowRun) => boolean,
+): Promise<void> {
+  await waitForFileContent(runPath(workspace, runId), (text) => {
+    if (text === undefined) return false
+    try {
+      return check(JSON.parse(text) as WorkflowRun)
+    } catch {
+      return false
+    }
+  })
 }
 
 describe('review recovery classes', { timeout: 300_000 }, () => {
@@ -1188,14 +1211,9 @@ describe('task review completion recovery', { timeout: 300_000 }, () => {
       { reviewers: { codex: { provider: 'codex-subagent' } } },
     )
     const auth = HostAuth.fromKey(Buffer.from(KEY, 'hex'))
-    const current = async (): Promise<string | undefined> =>
-      (await readAuthenticatedRun(workspace, runId, auth))?.status
     // Startup recovery settles the run from the evidence; no event or live owner
     // session of the crashed run fires here.
-    await waitFor(async () => {
-      const status = await current()
-      return status !== undefined && status !== 'running'
-    })
+    await waitForRunStatus(workspace, runId, (run) => run.status !== 'running')
     const settled = await readAuthenticatedRun(workspace, runId, auth)
     expect(settled?.status).toBe('completed')
     expect(settled?.session).toBe(CRASHED_SESSION)
@@ -1231,10 +1249,7 @@ describe('task review completion recovery', { timeout: 300_000 }, () => {
     apply(fakeHost(workspace).ctx as never, {
       reviewers: { codex: { provider: 'codex-subagent' } },
     })
-    await waitFor(async () => {
-      const status = (await readAuthenticatedRun(workspace, run.id, auth))?.status
-      return status !== undefined && status !== 'running'
-    })
+    await waitForRunStatus(workspace, run.id, (current) => current.status !== 'running')
     const settled = await readAuthenticatedRun(workspace, run.id, auth)
     expect(settled?.status).toBe('completed')
     expect(settled?.steps.map((step) => step.state)).toEqual(['done', 'done'])
@@ -1305,10 +1320,7 @@ describe('task review completion recovery', { timeout: 300_000 }, () => {
     apply(fakeHost(workspace).ctx as never, {
       reviewers: { codex: { provider: 'codex-subagent' } },
     })
-    await waitFor(async () => {
-      const status = (await readAuthenticatedRun(workspace, run.id, auth))?.status
-      return status !== undefined && status !== 'running'
-    })
+    await waitForRunStatus(workspace, run.id, (current) => current.status !== 'running')
     const settled = await readAuthenticatedRun(workspace, run.id, auth)
     expect(settled?.status).toBe('completed')
     expect(settled?.steps.map((step) => step.state)).toEqual(['done', 'done'])
@@ -1383,13 +1395,13 @@ describe('task review completion recovery', { timeout: 300_000 }, () => {
     apply(host.ctx as never, { reviewers: { codex: { provider: 'codex-subagent' } } })
     // The review step settles from lane A's approval; lane B's missing approval
     // keeps the completion step open, so the recovered run is running.
-    await waitFor(async () => {
-      const current = await readAuthenticatedRun(workspace, run.id, auth)
-      return (
-        current?.status === 'running' &&
-        current.steps.find((step) => step.id === 'review')?.state === 'done'
-      )
-    })
+    await waitForRunStatus(
+      workspace,
+      run.id,
+      (current) =>
+        current.status === 'running' &&
+        current.steps.find((step) => step.id === 'review')?.state === 'done',
+    )
     await writeFile(join(changeDir, 'reviews', `${laneB}.json`), approval(laneB, '02'), 'utf8')
     const closing = {
       ...host.agent,
@@ -1469,10 +1481,7 @@ describe('task review completion recovery', { timeout: 300_000 }, () => {
       },
     })
     apply(host.ctx as never, { reviewers: { codex: { provider: 'codex-subagent' } } })
-    await waitFor(async () => {
-      const status = (await readAuthenticatedRun(workspace, run.id, auth))?.status
-      return status === 'interrupted'
-    })
+    await waitForRunStatus(workspace, run.id, (current) => current.status === 'interrupted')
     await writeFile(join(changeDir, 'reviews', `${laneB}.json`), approval(laneB, '02'), 'utf8')
     // The original session continues; an interrupted run is skipped by normal
     // advancement, so only the evidence-based reclaim can settle it. A reclaim

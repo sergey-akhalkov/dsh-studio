@@ -1,7 +1,47 @@
+import { watch } from 'node:fs'
+import { mkdir, readdir, readFile, stat } from 'node:fs/promises'
+import { basename, dirname } from 'node:path'
 import type { WorkflowsObservers } from '../src/host/index.ts'
 import type { JournalRecord, TriggerEvaluationRecord } from '../src/host/journal.ts'
 import type { ReviewSettlementStatus } from '../src/host/review-scheduler.ts'
 import type { WorkflowRun } from '../src/host/runs.ts'
+
+const settlementWaiters = new Set<() => void>()
+
+/** Wake every observer-driven or local-signal waiter after a state change. */
+export function notifySettlement(): void {
+  const waiters = [...settlementWaiters]
+  settlementWaiters.clear()
+  for (const resolve of waiters) resolve()
+}
+
+/**
+ * Wait for a positive condition, re-evaluating it on each observed host or
+ * local settlement event instead of polling a wall-clock timer. A hanging
+ * condition is bounded only by the runner's emergency timeout.
+ */
+export async function waitForSignal(
+  check: () => boolean | Promise<boolean>,
+  _legacyTimeoutMs?: number,
+): Promise<void> {
+  for (;;) {
+    if (await check()) return
+    await new Promise<void>((resolve) => {
+      let settled = false
+      const finish = (): void => {
+        if (settled) return
+        settled = true
+        settlementWaiters.delete(onEvent)
+        resolve()
+      }
+      const onEvent = (): void => finish()
+      settlementWaiters.add(onEvent)
+      // Yield one event-loop turn so a condition that changes in a microtask
+      // after the observed event is rechecked without any wall-clock timer.
+      setImmediate(finish)
+    })
+  }
+}
 
 /** A promise with its resolver exposed for local test barriers. */
 export interface Deferred<T> {
@@ -31,6 +71,7 @@ export class CountSignal {
 
   increment(): void {
     this.current += 1
+    notifySettlement()
     for (let index = this.waiters.length - 1; index >= 0; index -= 1) {
       const waiter = this.waiters[index]
       if (waiter !== undefined && waiter.target <= this.current) {
@@ -60,6 +101,7 @@ export class SignalLog<T> {
 
   push(event: T): void {
     this.events.push(event)
+    notifySettlement()
     for (let index = this.waiters.length - 1; index >= 0; index -= 1) {
       const waiter = this.waiters[index]
       if (waiter === undefined) continue
@@ -83,6 +125,11 @@ export class SignalLog<T> {
     const matching = this.events.filter(predicate)
     if (matching.length >= count) return Promise.resolve(matching[count - 1] as T)
     return new Promise((resolve) => this.waiters.push({ predicate, count, resolve }))
+  }
+
+  /** Wait for the next matching event after this call, ignoring older matches. */
+  next(predicate: (event: T) => boolean = () => true): Promise<T> {
+    return this.wait(predicate, this.events.filter(predicate).length + 1)
   }
 }
 
@@ -130,4 +177,112 @@ export class SettlementSignals {
   ): Promise<ReviewSettlementStatus> {
     return this.reviews.wait(predicate, count)
   }
+}
+
+/**
+ * Wait for a file's content to satisfy a predicate using one directory watch
+ * plus an immediate read; no polling timer or wall-clock window is involved.
+ */
+export async function waitForFileContent(
+  file: string,
+  predicate: (text: string | undefined) => boolean,
+): Promise<void> {
+  const check = async (): Promise<boolean> =>
+    predicate(await readFile(file, 'utf8').catch(() => undefined))
+  if (await check()) return
+  await mkdir(dirname(file), { recursive: true })
+  await new Promise<void>((resolve, reject) => {
+    let settled = false
+    let watcher: ReturnType<typeof watch>
+    const finish = (error?: unknown): void => {
+      if (settled) return
+      settled = true
+      watcher.close()
+      if (error === undefined) resolve()
+      else reject(error)
+    }
+    watcher = watch(dirname(file), { persistent: false }, (_event, changed) => {
+      if (changed !== undefined && String(changed) !== basename(file)) return
+      void check().then(
+        (matched) => {
+          if (matched) finish()
+        },
+        (error: unknown) => finish(error),
+      )
+    })
+    watcher.on('error', (error) => finish(error))
+    // Register the watch first, then re-read so a write in between is not lost.
+    void check().then(
+      (matched) => {
+        if (matched) finish()
+      },
+      (error: unknown) => finish(error),
+    )
+  })
+}
+
+/** Wait for a path to disappear using one directory watch plus an immediate stat. */
+export async function waitForPathGone(path: string): Promise<void> {
+  const check = async (): Promise<boolean> =>
+    (await stat(path).catch(() => undefined)) === undefined
+  if (await check()) return
+  await new Promise<void>((resolve, reject) => {
+    let settled = false
+    let watcher: ReturnType<typeof watch> | undefined
+    const finish = (error?: unknown): void => {
+      if (settled) return
+      settled = true
+      watcher?.close()
+      if (error === undefined) resolve()
+      else reject(error)
+    }
+    watcher = watch(dirname(path), { persistent: false }, () => {
+      void check().then(
+        (gone) => {
+          if (gone) finish()
+        },
+        (error: unknown) => finish(error),
+      )
+    })
+    watcher.on('error', (error) => finish(error))
+    void check().then(
+      (gone) => {
+        if (gone) finish()
+      },
+      (error: unknown) => finish(error),
+    )
+  })
+}
+
+/** Wait for a directory to have no entries using one directory watch. */
+export async function waitForDirectoryEmpty(directory: string): Promise<void> {
+  const check = async (): Promise<boolean> =>
+    (await readdir(directory).catch(() => [] as string[])).length === 0
+  if (await check()) return
+  await new Promise<void>((resolve, reject) => {
+    let settled = false
+    let watcher: ReturnType<typeof watch> | undefined
+    const finish = (error?: unknown): void => {
+      if (settled) return
+      settled = true
+      watcher?.close()
+      if (error === undefined) resolve()
+      else reject(error)
+    }
+    watcher = watch(directory, { persistent: false }, () => {
+      void check().then(
+        (empty) => {
+          if (empty) finish()
+        },
+        (error: unknown) => finish(error),
+      )
+    })
+    watcher.on('error', (error) => finish(error))
+    void check().then(
+      (empty) => {
+        if (empty) finish()
+      },
+      (error: unknown) => finish(error),
+    )
+  })
 }

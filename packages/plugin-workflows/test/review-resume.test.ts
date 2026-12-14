@@ -1,11 +1,11 @@
 import { execFileSync } from 'node:child_process'
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { Definition, Step } from '../src/host/definitions.ts'
 import { HostAuth } from '../src/host/host-auth.ts'
-import { apply } from '../src/host/index.ts'
+import { apply as applyHost, type WorkflowsObservers } from '../src/host/index.ts'
 import { involvementPath, readInvolvement } from '../src/host/involvement.ts'
 import { type ReviewRecord, reviewUnitKey } from '../src/host/review.ts'
 import {
@@ -26,6 +26,22 @@ import {
   writeRun,
 } from '../src/host/runs.ts'
 import { sectionRecordId, taskIdOf, taskSections } from '../src/host/tasks.ts'
+import {
+  notifySettlement,
+  SettlementSignals,
+  waitForSignal as waitFor,
+  waitForPathGone,
+} from './settlement-signal.ts'
+
+const HOST_SIGNALS = new SettlementSignals()
+
+function apply(
+  ctx: never,
+  config: Parameters<typeof applyHost>[1] = {},
+  observers?: WorkflowsObservers,
+): void {
+  applyHost(ctx, config, observers ?? HOST_SIGNALS.observers)
+}
 
 /**
  * The resume contracts frozen before the two lanes: the captured review key is
@@ -496,10 +512,16 @@ function resumeHost(
             const prompt = spec.prompt.map((block) => block.text).join('\n')
             const digest = /- Digest: ([a-f0-9]{64})/u.exec(prompt)?.[1] ?? ''
             activations.push({ prompt, digest })
+            notifySettlement()
             await options.onActivation?.(spec.cwd)
             const payload = payloadFor(digest)
             const result = options.delayed
-              ? new Promise((resolve) => releases.push(() => resolve(payload)))
+              ? new Promise((resolve) =>
+                  releases.push(() => {
+                    notifySettlement()
+                    resolve(payload)
+                  }),
+                )
               : Promise.resolve(payload)
             return {
               childId: `child-${String(activations.length)}`,
@@ -544,14 +566,6 @@ async function startWorkflows(host: ResumeHost, args: Record<string, unknown>): 
   // The live pipeline always supplies a cancellation signal; ordinary starts
   // here exercise the bound-turn path, not the unbound deferral.
   await tool.execute(args, { agent: host.agent, signal: new AbortController().signal })
-}
-
-async function waitFor(check: () => boolean | Promise<boolean>, timeoutMs = 20_000): Promise<void> {
-  const started = Date.now()
-  while (!(await check())) {
-    if (Date.now() - started > timeoutMs) throw new Error('the host did not settle in time')
-    await new Promise((resolve) => setTimeout(resolve, 10))
-  }
 }
 
 function interruptedReview(workspace: string, now = 1_000): WorkflowRun {
@@ -966,7 +980,7 @@ describe('resume start paths', () => {
       // The scheduler's own owner-checked cleanup removes the stale checkout
       // after the settlement; its lease sequence (2) must be below the durable
       // sequence (3), so the live thread survives.
-      await waitFor(async () => (await stat(stale).catch(() => undefined)) === undefined)
+      await waitForPathGone(stale)
       expect(mergeSpy).toHaveBeenCalledWith(workspace, unitKey, nested, 2, expect.any(String))
       mergeSpy.mockRestore()
       const map = JSON.parse(await readFile(durable, 'utf8')) as {

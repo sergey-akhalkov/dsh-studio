@@ -6,9 +6,24 @@ import type { SubagentRuntime } from '@deepseek-ai/dsh-subagent'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { validateDefinition } from '../src/host/definitions.ts'
 import { HostAuth } from '../src/host/host-auth.ts'
-import { apply } from '../src/host/index.ts'
+import { apply as applyHost, type WorkflowsObservers } from '../src/host/index.ts'
 import { definitionsRegistry } from '../src/host/registry.ts'
 import { createRun, writeRun } from '../src/host/runs.ts'
+import {
+  notifySettlement,
+  SettlementSignals,
+  waitForSignal as waitFor,
+} from './settlement-signal.ts'
+
+const HOST_SIGNALS = new SettlementSignals()
+
+function apply(
+  ctx: never,
+  config: Parameters<typeof applyHost>[1] = {},
+  observers?: WorkflowsObservers,
+): void {
+  applyHost(ctx, config, observers ?? HOST_SIGNALS.observers)
+}
 
 // The recorded probe stays failed for the pinned rc.5 build, so quiet resolves
 // to parent delivery everywhere outside this file. This wiring test simulates a
@@ -159,11 +174,13 @@ function recordingRuntime(
       name === 'codex-subagent' || name === 'local-in-process' ? provider(name) : undefined,
     startActivation: async (spec: Record<string, unknown>) => {
       specs.push(spec)
+      notifySettlement()
       // The pinned service records a row and sends its own notice only for
       // parent delivery; a caller-delivered review produces neither.
       if (spec.delivery === 'parent') {
         rows.push(String(spec.label))
         serviceNotices.push(String(spec.label))
+        notifySettlement()
       }
       if (options.failFirstStart === true && specs.length === 1) {
         throw new Error('active child limit reached')
@@ -259,6 +276,7 @@ function hostHarness(
     async emit(name, ...args) {
       let result: unknown
       for (const listener of listeners.get(name) ?? []) result = await listener(...args)
+      notifySettlement()
       return result
     },
   }
@@ -267,14 +285,6 @@ function hostHarness(
 function noticeText(message: unknown): string {
   const content = (message as { content?: Array<{ text?: string }> }).content ?? []
   return content.map((block) => block.text ?? '').join('\n')
-}
-
-async function waitFor(check: () => boolean | Promise<boolean>, timeoutMs = 15_000): Promise<void> {
-  const started = Date.now()
-  while (!(await check())) {
-    if (Date.now() - started > timeoutMs) throw new Error('the host did not settle in time')
-    await new Promise((resolve) => setTimeout(resolve, 10))
-  }
 }
 
 async function settleRun(

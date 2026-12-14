@@ -22,7 +22,10 @@ import {
   writePortableApproval,
 } from '../src/host/review.ts'
 import type { QueueLimits } from '../src/host/review-queue.ts'
-import { ReviewScheduler, type ReviewSettlementStatus } from '../src/host/review-scheduler.ts'
+import {
+  ReviewScheduler as RealReviewScheduler,
+  type ReviewSettlementStatus,
+} from '../src/host/review-scheduler.ts'
 import {
   createReviewSnapshot,
   discardReviewSnapshot,
@@ -45,6 +48,50 @@ import {
   type WorkflowRun,
 } from '../src/host/runs.ts'
 import { sectionRecordId } from '../src/host/tasks.ts'
+import { notifySettlement, waitForSignal as waitFor } from './settlement-signal.ts'
+
+type SchedulerArgs = ConstructorParameters<typeof RealReviewScheduler>
+
+function scheduledWithSignals(...args: SchedulerArgs): RealReviewScheduler {
+  const [limits, host] = args
+  const wrap = (callback: unknown): unknown => {
+    if (typeof callback !== 'function') return callback
+    return (...callbackArgs: unknown[]) => {
+      try {
+        const result = (callback as (...values: unknown[]) => unknown)(...callbackArgs)
+        if (
+          result !== null &&
+          typeof result === 'object' &&
+          typeof (result as { then?: unknown }).then === 'function'
+        ) {
+          return Promise.resolve(result).then(
+            (value) => {
+              notifySettlement()
+              return value
+            },
+            (error: unknown) => {
+              notifySettlement()
+              throw error
+            },
+          )
+        }
+        notifySettlement()
+        return result
+      } catch (error) {
+        notifySettlement()
+        throw error
+      }
+    }
+  }
+  const wrapped: Record<string, unknown> = {}
+  for (const [key, value] of Object.entries(host)) wrapped[key] = wrap(value)
+  if (wrapped.persistReviewAttempts === undefined) {
+    wrapped.persistReviewAttempts = async () => {
+      notifySettlement()
+    }
+  }
+  return new RealReviewScheduler(limits, wrapped as unknown as SchedulerArgs[1])
+}
 
 /** A test-only OS-lock fault on one approval path; `undefined` passes through. */
 const fsFaults = vi.hoisted(() => ({
@@ -154,15 +201,6 @@ function runFor(def: Definition): WorkflowRun {
   })
 }
 
-async function waitFor(check: () => Promise<boolean>, timeoutMs = 5_000): Promise<void> {
-  const started = Date.now()
-  while (Date.now() - started < timeoutMs) {
-    if (await check()) return
-    await new Promise((resolve) => setTimeout(resolve, 20))
-  }
-  throw new Error('condition did not settle in time')
-}
-
 describe('review scheduler', () => {
   it('admits a review, settles the run in the background, and writes the record', async () => {
     const { root, digest } = await reviewWorkspace()
@@ -170,7 +208,7 @@ describe('review scheduler', () => {
     const def = definition()
     const persisted: WorkflowRun[] = []
     const recorded: ReviewRunResult[] = []
-    const scheduler = new ReviewScheduler(
+    const scheduler = scheduledWithSignals(
       {
         enabled: true,
         concurrency: 1,
@@ -234,7 +272,7 @@ describe('review scheduler', () => {
     const persisted: WorkflowRun[] = []
     const phases: Array<{ readonly stepId: string; readonly phases: ReviewPhases }> = []
     let resets = 0
-    const scheduler = new ReviewScheduler(
+    const scheduler = scheduledWithSignals(
       {
         enabled: true,
         concurrency: 1,
@@ -297,7 +335,7 @@ describe('review scheduler', () => {
     await mkdir(join(root, '.dsh'), { recursive: true })
     const def = definition()
     const persisted: WorkflowRun[] = []
-    const scheduler = new ReviewScheduler(
+    const scheduler = scheduledWithSignals(
       {
         enabled: true,
         concurrency: 1,
@@ -362,7 +400,7 @@ describe('review scheduler', () => {
     await mkdir(join(root, '.dsh'), { recursive: true })
     const def = definition()
     const statuses: ReviewSettlementStatus[] = []
-    const scheduler = new ReviewScheduler(
+    const scheduler = scheduledWithSignals(
       {
         enabled: true,
         concurrency: 1,
@@ -452,7 +490,7 @@ describe('review scheduler', () => {
       persistEntered = resolve
     })
     let pause = false
-    const scheduler = new ReviewScheduler(
+    const scheduler = scheduledWithSignals(
       {
         enabled: true,
         concurrency: 1,
@@ -526,7 +564,7 @@ describe('review scheduler', () => {
       release = resolve
     })
     let calls = 0
-    const scheduler = new ReviewScheduler(
+    const scheduler = scheduledWithSignals(
       // The retired limits are accepted and ignored: three distinct identities
       // start together despite concurrency 1 and maxQueued 1.
       {
@@ -621,7 +659,7 @@ describe('review scheduler', () => {
     const gate = new Promise<void>((resolve) => {
       release = resolve
     })
-    const scheduler = new ReviewScheduler(
+    const scheduler = scheduledWithSignals(
       {
         enabled: true,
         concurrency: 1,
@@ -711,7 +749,7 @@ describe('review scheduler', () => {
     const gate = new Promise<void>((resolve) => {
       release = resolve
     })
-    const scheduler = new ReviewScheduler(
+    const scheduler = scheduledWithSignals(
       {
         enabled: true,
         concurrency: 2,
@@ -791,7 +829,7 @@ describe('review scheduler', () => {
       release = resolve
     })
     const discards: Array<{ key: string; owner?: string }> = []
-    const scheduler = new ReviewScheduler(
+    const scheduler = scheduledWithSignals(
       {
         enabled: true,
         concurrency: 2,
@@ -944,7 +982,7 @@ describe('review scheduler', () => {
     })
     let activeRunCalls = 0
     const fencedRunCalls: string[] = []
-    const scheduler = new ReviewScheduler(
+    const scheduler = scheduledWithSignals(
       {
         enabled: true,
         concurrency: 1,
@@ -1039,7 +1077,7 @@ it('retries a transient review start before settling', async () => {
   let calls = 0
   const persisted: WorkflowRun[] = []
   const attemptsSeen: Array<[number, string | undefined]> = []
-  const scheduler = new ReviewScheduler(
+  const scheduler = scheduledWithSignals(
     {
       enabled: true,
       concurrency: 1,
@@ -1118,7 +1156,7 @@ it('keeps each retry attempt’s own activation and settlement facts', async () 
     let calls = 0
     const activations: (number | undefined)[] = []
     let stored = runFor(def)
-    const scheduler = new ReviewScheduler(
+    const scheduler = scheduledWithSignals(
       {
         enabled: true,
         concurrency: 1,
@@ -1199,7 +1237,7 @@ it('hands a diagnostic-less reviewer stop to the configured fallback', async () 
   const seen: string[] = []
   const persisted: WorkflowRun[] = []
   const fallback = { id: 'flash', provider: 'spawn', model: 'deepseek-flash' }
-  const scheduler = new ReviewScheduler(
+  const scheduler = scheduledWithSignals(
     {
       enabled: true,
       concurrency: 1,
@@ -1259,7 +1297,7 @@ it('reads the live timeout when a retry attempt starts', async () => {
   let calls = 0
   let reads = 0
   const persisted: WorkflowRun[] = []
-  const scheduler = new ReviewScheduler(
+  const scheduler = scheduledWithSignals(
     limitsFor({ maxAttempts: 2, baseDelayMs: 10, maxDelayMs: 20 }),
     {
       // The first attempt uses the admitted timeout; the retry must re-read it.
@@ -1303,7 +1341,7 @@ it('settles the latest attempt failure after the budget drops in retry-wait', as
   let calls = 0
   const attemptsSeen: Array<[number, string | undefined]> = []
   const limits = limitsFor({ maxAttempts: 3, baseDelayMs: 120, maxDelayMs: 120 })
-  const scheduler = new ReviewScheduler(limits, {
+  const scheduler = scheduledWithSignals(limits, {
     persistRun: async (_workspace, run) => run,
     discardSnapshot: async () => undefined,
     persistReviewAttempts: async (_workspace, _runId, _stepId, attempts, failureClass) => {
@@ -1351,7 +1389,7 @@ it('reports the live run before a snapshot and clears it after settle', async ()
   const { root, digest } = await reviewWorkspace()
   const def = definition()
   const persisted: WorkflowRun[] = []
-  const scheduler = new ReviewScheduler(
+  const scheduler = scheduledWithSignals(
     {
       enabled: true,
       concurrency: 1,
@@ -1395,7 +1433,7 @@ it('reports the live run before a snapshot and clears it after settle', async ()
   })
   const identity = { workspace: root, rule: 'spec-review', change: 'auth' }
   expect(scheduler.liveRun(identity)?.id).toBe(run.id)
-  await waitFor(async () => persisted.length === 1)
+  await waitFor(async () => persisted.length === 1 && scheduler.liveRun(identity) === undefined)
   expect(scheduler.liveRun(identity)).toBeUndefined()
   scheduler.dispose()
 })
@@ -1405,7 +1443,7 @@ it('stops transient retries at maxAttempts', async () => {
   const def = definition()
   let calls = 0
   const persisted: WorkflowRun[] = []
-  const scheduler = new ReviewScheduler(
+  const scheduler = scheduledWithSignals(
     {
       enabled: true,
       concurrency: 1,
@@ -1460,7 +1498,7 @@ it('rechecks the live guard after teardown and refuses a PASS', async () => {
   const def = definition()
   let changed = false
   const persisted: WorkflowRun[] = []
-  const scheduler = new ReviewScheduler(
+  const scheduler = scheduledWithSignals(
     {
       enabled: true,
       concurrency: 1,
@@ -1520,7 +1558,7 @@ it('admits distinct whole-scope phases separately', async () => {
   const { root, digest } = await reviewWorkspace()
   const def = definition()
   const persisted: WorkflowRun[] = []
-  const scheduler = new ReviewScheduler(
+  const scheduler = scheduledWithSignals(
     {
       enabled: true,
       concurrency: 2,
@@ -1656,7 +1694,7 @@ describe('review scheduler retries and publication', () => {
     await mkdir(join(root, '.dsh'), { recursive: true })
     const persisted: WorkflowRun[] = []
     let calls = 0
-    const scheduler = new ReviewScheduler(
+    const scheduler = scheduledWithSignals(
       limitsFor({ maxAttempts: 2, baseDelayMs: 150, maxDelayMs: 150 }),
       {
         persistRun: async (_workspace, run) => {
@@ -1701,7 +1739,7 @@ describe('review scheduler retries and publication', () => {
     const statuses: ReviewSettlementStatus[] = []
     const persisted: WorkflowRun[] = []
     let calls = 0
-    const scheduler = new ReviewScheduler(
+    const scheduler = scheduledWithSignals(
       limitsFor({ maxAttempts: 2, baseDelayMs: 200, maxDelayMs: 200 }),
       {
         persistRun: async (_workspace, run) => {
@@ -1745,7 +1783,7 @@ describe('review scheduler retries and publication', () => {
       time: new Date().toISOString(),
     })
     expect(written.ok).toBe(true)
-    await waitFor(async () => persisted.length === 1, 5_000)
+    await waitFor(async () => persisted.length === 1 && statuses.length === 1, 5_000)
     expect(calls).toBe(1)
     expect(persisted[0]?.steps[0]?.state).toBe('done')
     expect(statuses[0]).toMatchObject({ state: 'completed', verdict: 'PASS' })
@@ -1758,7 +1796,7 @@ describe('review scheduler retries and publication', () => {
     const taskDigest = reviewDigest({ scope: 'task', specDigest })
     const persisted: WorkflowRun[] = []
     let calls = 0
-    const scheduler = new ReviewScheduler(
+    const scheduler = scheduledWithSignals(
       limitsFor({ maxAttempts: 2, baseDelayMs: 250, maxDelayMs: 250 }),
       {
         persistRun: async (_workspace, run) => {
@@ -1848,7 +1886,7 @@ describe('review scheduler retries and publication', () => {
     const statuses: ReviewSettlementStatus[] = []
     const persisted: WorkflowRun[] = []
     let calls = 0
-    const scheduler = new ReviewScheduler(
+    const scheduler = scheduledWithSignals(
       limitsFor({ maxAttempts: 2, baseDelayMs: 200, maxDelayMs: 200 }),
       {
         persistRun: async (_workspace, run) => {
@@ -1894,7 +1932,7 @@ describe('review scheduler retries and publication', () => {
       time: new Date().toISOString(),
     })
     expect(written.ok).toBe(true)
-    await waitFor(async () => persisted.length === 1, 5_000)
+    await waitFor(async () => persisted.length === 1 && statuses.length === 1, 5_000)
     // The matching PASS settles the explicit retry before the provider starts,
     // and the explicit bypass is consumed with the settled round.
     expect(calls).toBe(1)
@@ -1918,7 +1956,7 @@ describe('review scheduler retries and publication', () => {
     const statuses: ReviewSettlementStatus[] = []
     const persisted: WorkflowRun[] = []
     let calls = 0
-    const scheduler = new ReviewScheduler(
+    const scheduler = scheduledWithSignals(
       limitsFor({ maxAttempts: 2, baseDelayMs: 250, maxDelayMs: 250 }),
       {
         persistRun: async (_workspace, run) => {
@@ -1969,7 +2007,7 @@ describe('review scheduler retries and publication', () => {
       time: new Date().toISOString(),
     })
     expect(written.ok).toBe(true)
-    await waitFor(async () => persisted.length === 1, 5_000)
+    await waitFor(async () => persisted.length === 1 && statuses.length === 1, 5_000)
     expect(calls).toBe(1)
     expect(persisted[0]?.steps[0]?.state).toBe('blocked')
     // Verification refused the PASS, so the panel must not report one.
@@ -2007,7 +2045,7 @@ describe('review scheduler retries and publication', () => {
     })
     let pause = false
     let portableWrites = 0
-    const scheduler = new ReviewScheduler(limitsFor({ maxAttempts: 1 }), {
+    const scheduler = scheduledWithSignals(limitsFor({ maxAttempts: 1 }), {
       persistRun: async (_workspace, run) => run,
       discardSnapshot: async () => undefined,
       // The published ERROR reaches the retained feed before the queue write; the
@@ -2243,7 +2281,7 @@ describe('review scheduler retries and publication', () => {
       }
     })
     const request = heldRestoreRequest(root, section, digest, 700, replacedNow)
-    const scheduler = new ReviewScheduler(limitsFor({ maxAttempts: 1 }), {
+    const scheduler = scheduledWithSignals(limitsFor({ maxAttempts: 1 }), {
       persistRun: async (_workspace, run) => run,
       discardSnapshot: async () => undefined,
     })
@@ -2288,7 +2326,7 @@ describe('review scheduler retries and publication', () => {
     // The lock outlives both ownership reads: the initial one and its 20ms retry.
     const request = heldRestoreRequest(root, section, digest, 60_000, () => writtenNow())
     const registry = join(root, '.dsh', 'workflows', 'pending-restores.json')
-    const scheduler = new ReviewScheduler(limitsFor({ maxAttempts: 1 }), {
+    const scheduler = scheduledWithSignals(limitsFor({ maxAttempts: 1 }), {
       persistRun: async (_workspace, run) => run,
       discardSnapshot: async () => undefined,
     })
@@ -2342,7 +2380,7 @@ describe('review scheduler retries and publication', () => {
     const queueSettled = new Promise<void>((resolve) => {
       settleNow = resolve
     })
-    const scheduler = new ReviewScheduler(limitsFor({ maxAttempts: 1 }), {
+    const scheduler = scheduledWithSignals(limitsFor({ maxAttempts: 1 }), {
       persistRun: async (_workspace, run) => run,
       discardSnapshot: async () => undefined,
       onSettled: () => settleNow(),
@@ -2403,7 +2441,7 @@ describe('review scheduler retries and publication', () => {
       persistRun: async (_workspace: string, run: WorkflowRun) => run,
       discardSnapshot: async () => undefined,
     }
-    const enqueueRequest = (scheduler: ReviewScheduler): Promise<unknown> =>
+    const enqueueRequest = (scheduler: RealReviewScheduler): Promise<unknown> =>
       scheduler.enqueue({
         workspace: root,
         run: request.run,
@@ -2413,8 +2451,8 @@ describe('review scheduler retries and publication', () => {
         taskId: section.recordId,
         digest,
       })
-    const first = new ReviewScheduler(limitsFor({ maxAttempts: 1 }), host)
-    let second: ReviewScheduler | undefined
+    const first = scheduledWithSignals(limitsFor({ maxAttempts: 1 }), host)
+    let second: RealReviewScheduler | undefined
     try {
       await enqueueRequest(first)
       await replaced
@@ -2446,7 +2484,7 @@ describe('review scheduler retries and publication', () => {
       // Disposal leaves the registry intact; the lock clears during the gap.
       expect(existsSync(registry)).toBe(true)
       fsFaults.lockedApproval = undefined
-      second = new ReviewScheduler(limitsFor({ maxAttempts: 1 }), host)
+      second = scheduledWithSignals(limitsFor({ maxAttempts: 1 }), host)
       // First use of the workspace reloads the registry and retries the restore.
       await enqueueRequest(second)
       await waitFor(
@@ -2480,7 +2518,7 @@ describe('review scheduler retries and publication', () => {
     const digest = sectionReviewDigest(section, specDigest, undefined)
     const persisted: WorkflowRun[] = []
     let calls = 0
-    const scheduler = new ReviewScheduler(
+    const scheduler = scheduledWithSignals(
       limitsFor({ maxAttempts: 2, baseDelayMs: 250, maxDelayMs: 250 }),
       {
         persistRun: async (_workspace, run) => {
@@ -2552,7 +2590,7 @@ describe('review scheduler retries and publication', () => {
     await mkdir(join(root, '.dsh'), { recursive: true })
     const persisted: WorkflowRun[] = []
     let calls = 0
-    const scheduler = new ReviewScheduler(
+    const scheduler = scheduledWithSignals(
       limitsFor({ maxAttempts: 3, baseDelayMs: 0, maxDelayMs: 0 }),
       {
         persistRun: async (_workspace, run) => {
@@ -2595,7 +2633,7 @@ describe('review scheduler admission', () => {
     const gate = new Promise<void>((resolve) => {
       releaseFirst = resolve
     })
-    const scheduler = new ReviewScheduler(
+    const scheduler = scheduledWithSignals(
       // A profile may still carry the retired wait limit; it must not settle
       // the follower while the shared unit thread is busy.
       limitsFor({
@@ -2664,7 +2702,7 @@ describe('review scheduler quarantine', () => {
     const secondGate = new Promise<void>((resolve) => {
       releaseSecond = resolve
     })
-    const scheduler = new ReviewScheduler(
+    const scheduler = scheduledWithSignals(
       limitsFor({ maxAttempts: 1, baseDelayMs: 10, maxDelayMs: 20 }),
       {
         persistRun: async (_workspace, run) => {
@@ -2772,7 +2810,7 @@ describe('review scheduler live identity', () => {
     })
     const other = map.other
     if (other === undefined) throw new Error('test reviewer missing')
-    const scheduler = new ReviewScheduler(limitsFor({ concurrency: 2, maxAttempts: 1 }), {
+    const scheduler = scheduledWithSignals(limitsFor({ concurrency: 2, maxAttempts: 1 }), {
       persistRun: async (_workspace, run) => run,
       discardSnapshot: async () => undefined,
     })
@@ -2830,7 +2868,7 @@ describe('review scheduler queued re-preparation', () => {
     })
     const prompts: string[] = []
     const preserved: Array<{ cwd?: string; sequence?: number }> = []
-    const scheduler = new ReviewScheduler(limitsFor({ maxAttempts: 1, waitTimeoutMs: 10_000 }), {
+    const scheduler = scheduledWithSignals(limitsFor({ maxAttempts: 1, waitTimeoutMs: 10_000 }), {
       persistRun: async (_workspace, run) => {
         persisted.push(run)
         return run
@@ -2915,7 +2953,7 @@ describe('review scheduler queued re-preparation', () => {
   it('skips the durable thread merge when the preparation baseline is unknown', async () => {
     const { root, digest } = await reviewWorkspace()
     const preserved: unknown[] = []
-    const scheduler = new ReviewScheduler(limitsFor({ maxAttempts: 1 }), {
+    const scheduler = scheduledWithSignals(limitsFor({ maxAttempts: 1 }), {
       persistRun: async (_workspace, run) => run,
       discardSnapshot: async () => undefined,
       preserveThreads: async (...args) => {
@@ -2954,7 +2992,7 @@ describe('review scheduler queued re-preparation', () => {
     const firstGate = new Promise<void>((resolve) => {
       releaseFirst = resolve
     })
-    const scheduler = new ReviewScheduler(limitsFor({ maxAttempts: 2 }), {
+    const scheduler = scheduledWithSignals(limitsFor({ maxAttempts: 2 }), {
       persistRun: async (_workspace, run) => {
         persisted.push(run)
         return run
@@ -3114,7 +3152,7 @@ describe('review scheduler disposal', () => {
     const gate = new Promise<void>((resolve) => {
       releaseFirst = resolve
     })
-    const scheduler = new ReviewScheduler(limitsFor({ maxAttempts: 1 }), {
+    const scheduler = scheduledWithSignals(limitsFor({ maxAttempts: 1 }), {
       persistRun: async (_workspace, run) => {
         persisted.push(run)
         return run
@@ -3204,7 +3242,7 @@ describe('review scheduler queued identity collision', () => {
     const gate = new Promise<void>((resolve) => {
       releaseFirst = resolve
     })
-    const scheduler = new ReviewScheduler(limitsFor({ maxAttempts: 1, maxQueued: 3 }), {
+    const scheduler = scheduledWithSignals(limitsFor({ maxAttempts: 1, maxQueued: 3 }), {
       persistRun: async (_workspace, run) => {
         persisted.push(run)
         return run
@@ -3361,7 +3399,7 @@ describe('review scheduler disposal during preparation', () => {
     const git = gatedGit()
     let runnerCalls = 0
     const discarded: string[] = []
-    const scheduler = new ReviewScheduler(limitsFor({ maxAttempts: 1, waitTimeoutMs: 10_000 }), {
+    const scheduler = scheduledWithSignals(limitsFor({ maxAttempts: 1, waitTimeoutMs: 10_000 }), {
       persistRun: async (_workspace, run) => run,
       discardSnapshot: async (_workspace, runId) => {
         discarded.push(runId)
@@ -3407,7 +3445,7 @@ describe('review scheduler disposal during preparation', () => {
     const recordPath = await priorTaskFindings(root, priorDigest)
     const git = gatedGit()
     let runnerCalls = 0
-    const scheduler = new ReviewScheduler(limitsFor({ maxAttempts: 1, waitTimeoutMs: 10_000 }), {
+    const scheduler = scheduledWithSignals(limitsFor({ maxAttempts: 1, waitTimeoutMs: 10_000 }), {
       persistRun: async (_workspace, run) => run,
       discardSnapshot: async () => undefined,
     })
@@ -3448,7 +3486,7 @@ describe('review scheduler disposal during preparation', () => {
 describe('review scheduler unit ownership', () => {
   it('owns a unit across review rules because they share its snapshot path', async () => {
     const { root, digest } = await reviewWorkspace()
-    const scheduler = new ReviewScheduler(limitsFor({ maxAttempts: 1 }), {
+    const scheduler = scheduledWithSignals(limitsFor({ maxAttempts: 1 }), {
       persistRun: async (_workspace, run) => run,
       discardSnapshot: async () => undefined,
     })

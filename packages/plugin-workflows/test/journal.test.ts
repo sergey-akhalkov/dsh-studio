@@ -13,11 +13,27 @@ import {
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { apply } from '../src/host/index.ts'
+import { apply as applyHost, type WorkflowsObservers } from '../src/host/index.ts'
 import { eventsDirectory, Journal } from '../src/host/journal.ts'
 import { PhaseTrace } from '../src/host/phases.ts'
 import { definitionsRegistry } from '../src/host/registry.ts'
 import { openspecWorkflowAssets } from './intake-definition.ts'
+import {
+  notifySettlement,
+  SettlementSignals,
+  waitForSignal as waitFor,
+  waitForFileContent,
+} from './settlement-signal.ts'
+
+const HOST_SIGNALS = new SettlementSignals()
+
+function apply(
+  ctx: never,
+  config: Parameters<typeof applyHost>[1] = {},
+  observers?: WorkflowsObservers,
+): void {
+  applyHost(ctx, config, observers ?? HOST_SIGNALS.observers)
+}
 
 // The real profile installs the OpenSpec plugin's shadow triggers beside the
 // engine; these tests register that read-only contribution the same way.
@@ -117,6 +133,7 @@ function createHost(
       },
       steer(message: unknown): void {
         steers.push(message)
+        notifySettlement()
       },
     }
     agents.set(id, agent)
@@ -136,8 +153,10 @@ function createHost(
           watch: async (_target: unknown, changed: (error?: Error) => void) => {
             if (options.failFsWatch === true) throw new Error('watch failed')
             fsWatchers.push(changed)
+            notifySettlement()
             const close = async (): Promise<void> => {
               fsClosed.push(1)
+              notifySettlement()
             }
             if (options.deferFsWatch === true) {
               return new Promise<() => Promise<void>>((resolve) => {
@@ -170,6 +189,7 @@ function createHost(
   const emit = (name: string, ...args: unknown[]): unknown => {
     let result: unknown
     for (const listener of [...(listeners.get(name) ?? [])]) result = listener(...args)
+    notifySettlement()
     return result
   }
   const dispose = (): void => {
@@ -178,11 +198,13 @@ function createHost(
   }
   const fireFs = (error?: Error): void => {
     for (const changed of fsWatchers) changed(error)
+    notifySettlement()
   }
   const resolveFsWatch = (): void => {
     const resolve = pendingWatches.shift()
     resolve?.(async () => {
       fsClosed.push(1)
+      notifySettlement()
     })
   }
   HOSTS.push({ dispose })
@@ -221,17 +243,6 @@ const step = async (
     },
     async () => ({ kind: 'continue' }),
   )
-
-async function waitFor(
-  check: () => boolean | Promise<boolean>,
-  timeoutMs = 120_000,
-): Promise<void> {
-  const started = Date.now()
-  while (!(await check())) {
-    if (Date.now() - started > timeoutMs) throw new Error('the journal did not settle in time')
-    await new Promise((resolve) => setTimeout(resolve, 10))
-  }
-}
 
 const TEMP_DIRECTORIES: string[] = []
 /** Every fake host keeps real plugin effects alive; dispose them per test. */
@@ -503,7 +514,10 @@ describe('workflow event recorder', { timeout: 300_000 }, () => {
         return undefined
       }
     }
-    await waitFor(async () => String((await readHealth())?.lastError ?? '').includes('boom'))
+    await waitForFileContent(
+      join(workspace, '.dsh', 'workflows', 'health.json'),
+      (text) => text !== undefined && text.includes('boom'),
+    )
     expect(typeof (await readHealth())?.lastErrorAt).toBe('number')
     failure.mockRestore()
     host.emit(
@@ -758,9 +772,10 @@ describe('workflow event recorder', { timeout: 300_000 }, () => {
         return undefined
       }
     }
-    await waitFor(async () => {
-      const current = await readHealth()
-      return typeof current?.lastEventAt === 'number' && typeof current?.lastCheckAt === 'number'
+    await waitForFileContent(healthFile, (text) => {
+      if (text === undefined) return false
+      const current = JSON.parse(text) as Record<string, unknown>
+      return typeof current.lastEventAt === 'number' && typeof current.lastCheckAt === 'number'
     })
     const health = (await readHealth()) ?? {}
     expect(health.listenerCount).toBeGreaterThanOrEqual(4)
@@ -954,9 +969,10 @@ describe('workflow event recorder', { timeout: 300_000 }, () => {
         return undefined
       }
     }
-    await waitFor(async () => {
-      const current = await readHealth()
-      return current?.listenerCount === 6 && typeof current.lastCheckAt === 'number'
+    await waitForFileContent(healthFile, (text) => {
+      if (text === undefined) return false
+      const current = JSON.parse(text) as Record<string, unknown>
+      return current.listenerCount === 6 && typeof current.lastCheckAt === 'number'
     })
     const health = (await readHealth()) ?? {}
     expect(health.listenerCount).toBe(6)
@@ -979,8 +995,9 @@ describe('workflow event recorder', { timeout: 300_000 }, () => {
         return undefined
       }
     }
-    await waitFor(async () =>
-      String((await readHealth())?.lastError ?? '').includes('registration failed'),
+    await waitForFileContent(
+      healthFile,
+      (text) => text !== undefined && text.includes('registration failed'),
     )
     const health = (await readHealth()) ?? {}
     expect(health.listenerCount).toBeLessThan(6)
@@ -1000,8 +1017,9 @@ describe('workflow event recorder', { timeout: 300_000 }, () => {
         return undefined
       }
     }
-    await waitFor(async () =>
-      String((await readHealth())?.lastError ?? '').includes('scoped registration failed'),
+    await waitForFileContent(
+      healthFile,
+      (text) => text !== undefined && text.includes('scoped registration failed'),
     )
     expect(Number((await readHealth())?.listenerCount)).toBeLessThan(6)
     host.dispose()
@@ -1020,11 +1038,12 @@ describe('workflow event recorder', { timeout: 300_000 }, () => {
         return undefined
       }
     }
-    await waitFor(async () => {
-      const current = await readHealth()
+    await waitForFileContent(healthFile, (text) => {
+      if (text === undefined) return false
+      const current = JSON.parse(text) as Record<string, unknown>
       return (
-        Number(current?.listenerCount) < 6 &&
-        String(current?.lastError ?? '').includes('watch failed')
+        Number(current.listenerCount) < 6 &&
+        String(current.lastError ?? '').includes('watch failed')
       )
     })
     expect(String((await readHealth())?.lastError)).toContain('watch failed')
@@ -1047,8 +1066,9 @@ describe('workflow event recorder', { timeout: 300_000 }, () => {
         return undefined
       }
     }
-    await waitFor(async () =>
-      String((await readHealth())?.lastError ?? '').includes('scoped registration failed'),
+    await waitForFileContent(
+      healthFile,
+      (text) => text !== undefined && text.includes('scoped registration failed'),
     )
     expect(Number((await readHealth())?.listenerCount)).toBeLessThan(6)
     host.dispose()
@@ -1208,12 +1228,13 @@ describe('workflow event recorder', { timeout: 300_000 }, () => {
         return undefined
       }
     }
-    await waitFor(async () => {
-      const current = await readHealth()
+    await waitForFileContent(healthFile, (text) => {
+      if (text === undefined) return false
+      const current = JSON.parse(text) as Record<string, unknown>
       return (
-        current?.journalWritable === false &&
-        typeof current?.lastEventAt === 'number' &&
-        typeof current?.lastCheckAt === 'number'
+        current.journalWritable === false &&
+        typeof current.lastEventAt === 'number' &&
+        typeof current.lastCheckAt === 'number'
       )
     })
     expect((await readHealth())?.journalWritable).toBe(false)

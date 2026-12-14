@@ -8,9 +8,24 @@ import { writeDraft } from '../src/host/drafts.ts'
 import { currentSpecDigest } from '../src/host/evidence.ts'
 import { runSubagentStep } from '../src/host/executors.ts'
 import { HostAuth } from '../src/host/host-auth.ts'
-import { apply } from '../src/host/index.ts'
+import { apply as applyHost, type WorkflowsObservers } from '../src/host/index.ts'
 import { definitionsRegistry } from '../src/host/registry.ts'
 import { contributedIntake, openspecWorkflowAssets } from './intake-definition.ts'
+import {
+  notifySettlement,
+  SettlementSignals,
+  waitForSignal as waitFor,
+} from './settlement-signal.ts'
+
+const HOST_SIGNALS = new SettlementSignals()
+
+function apply(
+  ctx: never,
+  config: Parameters<typeof applyHost>[1] = {},
+  observers?: WorkflowsObservers,
+): void {
+  applyHost(ctx, config, observers ?? HOST_SIGNALS.observers)
+}
 
 // The real profile installs the OpenSpec plugin's contribution beside the
 // engine; this live-proxy test registers it the same way.
@@ -60,14 +75,6 @@ async function tempWorkspace(): Promise<string> {
   const directory = await mkdtemp(join(tmpdir(), 'workflows-live-'))
   TEMP_DIRECTORIES.push(directory)
   return directory
-}
-
-async function waitFor(check: () => boolean | Promise<boolean>, timeoutMs = 3000): Promise<void> {
-  const started = Date.now()
-  while (!(await check())) {
-    if (Date.now() - started > timeoutMs) throw new Error('the live proxy did not settle in time')
-    await new Promise((resolve) => setTimeout(resolve, 10))
-  }
 }
 
 afterEach(async () => {
@@ -141,10 +148,13 @@ describe('live-session proxy', () => {
           const following = next
           next = () => listener(payload, following)
         }
-        return next()
+        const outcome = next()
+        notifySettlement()
+        return outcome
       }
       let result: unknown
       for (const listener of listeners.get(name) ?? []) result = listener(...args)
+      notifySettlement()
       return result
     }
 
@@ -385,10 +395,13 @@ describe('obligation engine live proxy', () => {
           const following = next
           next = () => listener(payload, following)
         }
-        return await next()
+        const outcome = await next()
+        notifySettlement()
+        return outcome
       }
       let result: unknown
       for (const listener of listeners.get(name) ?? []) result = await listener(...args)
+      notifySettlement()
       return result
     }
     const route = (path: string): Route => {
