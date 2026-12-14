@@ -38,6 +38,10 @@ describe('release-prepare closeout preview', () => {
       const output = log.mock.calls.flat().join('\n')
       expect(output).toContain('release closeout plan (previous tag .. HEAD):')
       expect(output).toContain('no issues to close')
+      const hint =
+        'next: stage the prepared tree; pnpm build && pnpm validate; commit and push main (CI tags v9.9.9)'
+      expect(output).toContain(hint)
+      expect(output).not.toContain('commit and tag v')
       expect(releaseWindow.previousTag).toHaveBeenCalledWith(root, 'HEAD')
       expect(releaseWindow.archivedChanges).toHaveBeenCalledWith(root, 'v1.0.0', 'HEAD')
       expect(vi.mocked(execFileSync)).toHaveBeenCalledWith(
@@ -45,7 +49,7 @@ describe('release-prepare closeout preview', () => {
         [join(root, 'scripts', 'generate.ts')],
         { cwd: root, stdio: 'inherit' },
       )
-      expect(output.indexOf('no issues to close')).toBeLessThan(output.indexOf('next: pnpm build'))
+      expect(output.indexOf('no issues to close')).toBeLessThan(output.indexOf(hint))
     } finally {
       process.argv = argv
       process.exitCode = exitCode

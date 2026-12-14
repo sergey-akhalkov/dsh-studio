@@ -48,9 +48,17 @@ not to a lower worker cap.
    pnpm release:prepare --version X.Y.Z
    ```
 
-3. Build and validate, then confirm the working tree is clean after the build (CI enforces the same
-   two checks). On a Windows machine with a Desktop profile, also dogfood the installer against a copy
-   of that profile:
+3. Review `git status --short` and stage exactly the prepared version and generated tree. After a
+   clean start these are the only expected changes; do not use a blind `git add -A` when unrelated
+   files exist:
+
+   ```sh
+   git add package.json packages/*/package.json packages/setup
+   ```
+
+4. Build and validate, then confirm no tracked file changed after the prepared index (CI enforces the
+   same two checks). On a Windows machine with a Desktop profile, also dogfood the installer against
+   a copy of that profile:
 
    ```sh
    pnpm build
@@ -63,12 +71,16 @@ not to a lower worker cap.
    pnpm issues:close
    ```
 
+   `git diff --exit-code` compares the worktree against the staged prepared tree, so it reports only
+   changes introduced after staging; `pnpm gen:check` catches generated drift. If the build or
+   validation legitimately updated a tracked artifact, review it, stage it, and repeat the check
+   until the diff is clean.
+
    `pnpm issues:close` is the pre-tag dry run of the release closeout: it prints every still-open
    issue an archived change since the previous tag names with `Fixes #<n>`, and closes nothing.
 
-4. Commit the version bump together with the regenerated `packages/setup` manifest and vendored
-   copies.
-5. Push the commit; this is the release request:
+5. Commit the checked index (version, `packages/setup` manifest, vendored copies, and build output),
+   then push the commit; this is the release request:
 
    ```sh
    git push origin main

@@ -128,8 +128,8 @@ never another prerelease), so a DSH update inside the range needs no `dsh.json`/
 
 ## 8. Release
 
-**A push without a new version is not a release request.** Batch releases: one full gate per integration batch on its pinned revision, one release at the end, never per change. One version; the pushed bump is the request and the tag is `v<version>`:
-`pnpm release:prepare --version X.Y.Z`, `pnpm build`, `pnpm validate`, `pnpm validate:composition`,
+**A push without a new version is not a release request.** Batch releases: one full gate per integration batch on its pinned revision and one release at the end. One version; the pushed bump is the request; tag `v<version>`:
+`pnpm release:prepare --version X.Y.Z`, stage the prepared tree, `pnpm build`, `pnpm validate`, `pnpm validate:composition`,
 `pnpm validate:installer`, `git diff --exit-code`, `pnpm gen:check`, commit, push; CI tags and publishes.
 Detail: [docs/releasing.md](docs/releasing.md).
 

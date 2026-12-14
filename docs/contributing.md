@@ -510,18 +510,26 @@ One version identifies the whole set; the tag must be exactly `v<version>`.
 
 ```sh
 pnpm release:prepare --version X.Y.Z
+git status --short
+git add package.json packages/*/package.json packages/setup
 pnpm build
 pnpm validate
 pnpm validate:composition
 pnpm validate:installer
+pnpm dogfood
 git diff --exit-code
 pnpm gen:check
-# commit version bump + regenerated setup manifest/vendored copies
-git tag vX.Y.Z
-git push origin main vX.Y.Z
+pnpm issues:close
+# commit the checked index (version bump + regenerated setup manifest/vendored copies)
+git push origin main
 ```
 
-Re-check `install.ps1` before tagging. It resolves the setup version from the market index or the
+`git diff --exit-code` compares the worktree with the staged prepared tree; review and stage any
+legitimate tracked output from the build or validation steps and repeat until the diff is clean.
+`pnpm gen:check` catches generated drift. The pushed commit is the release request; CI tags
+`v<version>`, publishes, and closes the fixed issues. Never push a tag by hand.
+
+Re-check `install.ps1` before releasing. It resolves the setup version from the market index or the
 newest `v*` tag at run time, so a normal release needs no version edit there; do not add a setup
 version constant. Include it in the release commit only when `dsh.json` changes (the
 `$DshEngineRange`, `$ShippedBundles`, `$RegistryBundles` values), when the installer behavior or
