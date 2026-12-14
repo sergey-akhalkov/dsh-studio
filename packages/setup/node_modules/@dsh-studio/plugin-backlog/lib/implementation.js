@@ -5,7 +5,7 @@ import { commandInvocation } from './command.js';
 import { readBacklogConfig } from './config.js';
 import { appTokenEnv, isAppLogin } from './github.js';
 import { CLOSING_KEYWORD, githubHttpsUrl } from './proposal.js';
-import { listClaimRecords, readApproval, readCheckoutLock, readClaimRecord, readIdentity, readMonitorRecord, readPresentation, readTaskBinding, stateDirectory, writeJsonFile, writeMonitorRecord, } from './state.js';
+import { appendJournalEntry, consumeReviewEvidence, listClaimRecords, readApproval, readCheckoutLock, readClaimRecord, readIdentity, readJournal, readMonitorRecord, readPresentation, readTaskBinding, stateDirectory, verifyCheckoutLock, writeJsonFile, writeMonitorRecord, } from './state.js';
 /**
  * The implementation job and the archive path it shares with the monitor. The
  * selection reads the fetched remote target branch's exact tree, composes the
@@ -192,6 +192,34 @@ function lanesOf(markdown) {
     flush();
     return lanes;
 }
+/** The checked task numbers of a plan; the coverage a review result must name. */
+function checkedTaskIds(markdown) {
+    const ids = [];
+    for (const match of markdown.matchAll(/^\s*[-*+]\s*\[[xX]\]\s+(\d+(?:\.\d+)*)\s+\S/gu)) {
+        const id = match[1];
+        if (id !== undefined)
+            ids.push(id);
+    }
+    return ids;
+}
+/** The unchecked task numbers of one heading, or of the whole plan. */
+function uncheckedTaskIds(markdown, heading) {
+    const ids = [];
+    let current;
+    for (const line of markdown.split(/\r?\n/u)) {
+        const title = /^##\s+(.+?)\s*$/u.exec(line);
+        if (title?.[1] !== undefined) {
+            current = title[1];
+            continue;
+        }
+        if (heading !== undefined && current !== heading)
+            continue;
+        const task = /^\s*[-*+]\s*\[ \]\s+(\d+(?:\.\d+)*)\s+\S/u.exec(line);
+        if (task?.[1] !== undefined)
+            ids.push(task[1]);
+    }
+    return ids;
+}
 function describeChange(change, files) {
     const all = [...files.values()].join('\n');
     const capabilities = [...files.keys()].flatMap((path) => {
@@ -221,6 +249,10 @@ function describeChange(change, files) {
         complete,
         unchecked,
     };
+}
+/** The journal identity of one run's selection of a change at a revision. */
+function selectionKey(runId, change, sha) {
+    return `${runId}/${change}/${sha}`;
 }
 /** The open implementation pull request of each change. */
 async function openImplementationPullRequests(input) {
@@ -355,6 +387,18 @@ export async function selectEligibleChanges(input) {
         });
     }
     candidates.sort((left, right) => left.created.localeCompare(right.created) || left.change.localeCompare(right.change));
+    // The journal holds this run's confirmed selection: dispatch refuses a change
+    // this run never selected, or one it selected at another commit.
+    for (const candidate of candidates) {
+        await appendJournalEntry(input.root, {
+            kind: 'reservation',
+            key: selectionKey(input.runId, candidate.change, sha),
+            phase: 'confirmed',
+            runId: input.runId,
+            change: candidate.change,
+            data: { sha },
+        });
+    }
     return { targetBranch: TARGET_BRANCH, sha, candidates, skipped };
 }
 function overlaps(left, right) {
@@ -419,6 +463,10 @@ export function implementationBranch(change) {
 function worktreePath(root, change, lane) {
     return join(dirname(root), `${basename(root)}-lane-${change}-${String(lane)}`);
 }
+/** The journal identity of one lane assignment; a changed task set is a new one. */
+function assignmentKey(change, sha, lane, tasks) {
+    return `${change}/${sha}/${String(lane)}/${tasks.join('+')}`;
+}
 function laneAssignmentFile(root, change) {
     return join(stateDirectory(root), 'implementation', `${change}.json`);
 }
@@ -469,6 +517,25 @@ export async function dispatchLanes(input) {
     if (claim.sha !== input.sha) {
         fail(`the claim of "${input.change}" does not name the selected commit ${input.sha}; claim the change with backlog_claim before dispatch`);
     }
+    // A claim reserves the change; only the run's confirmed selection authorizes
+    // this exact revision. Another run's selection, or none, never dispatches.
+    const reservation = (await readJournal(input.root))?.entries.find((entry) => entry.kind === 'reservation' &&
+        entry.phase === 'confirmed' &&
+        entry.key === selectionKey(input.runId, input.change, input.sha));
+    if (reservation === undefined) {
+        fail(`the change "${input.change}" at ${input.sha} is not this run's confirmed selection; select the change for this run before dispatch`);
+    }
+    // The receipt can expire or be revoked between selection and dispatch: the
+    // branch and worktrees are created only while it still signs this commit.
+    const receipt = await input.receipts.verify({
+        workspace: input.root,
+        change: input.change,
+        commit: input.sha,
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+    });
+    if (!receipt.ok) {
+        fail(`the receipt of "${input.change}" at ${input.sha} no longer passes: ${receipt.reason}; re-select the change before dispatch`);
+    }
     const existing = await input.git.run('git', ['rev-parse', '--verify', '--quiet', branch], options);
     if (existing.exitCode !== 0) {
         const created = await input.git.run('git', ['branch', branch, input.sha], options);
@@ -503,6 +570,7 @@ export async function dispatchLanes(input) {
     }
     const titleList = input.lanes.length === 0 ? ['the change'] : input.lanes;
     const dispatches = [];
+    const assignments = [];
     for (const title of titleList) {
         const lane = input.lanes.length === 0 ? 1 : ordinals.get(title);
         if (lane === undefined) {
@@ -514,6 +582,17 @@ export async function dispatchLanes(input) {
         if (added.exitCode !== 0) {
             fail(`lane ${String(lane)} worktree could not be created: ${firstLine(added.stderr)}`);
         }
+        const tasks = plan === undefined ? [] : uncheckedTaskIds(plan, input.lanes.length === 0 ? undefined : title);
+        const key = assignmentKey(input.change, input.sha, lane, tasks);
+        await appendJournalEntry(input.root, {
+            kind: 'assignment',
+            key,
+            phase: 'confirmed',
+            runId: input.runId,
+            change: input.change,
+            data: { section: lane, heading: title, worktree, tasks, revision: input.sha },
+        });
+        assignments.push({ lane, key });
         dispatches.push({
             change: input.change,
             lane,
@@ -530,6 +609,7 @@ export async function dispatchLanes(input) {
         change: input.change,
         sha: input.sha,
         runId: input.runId,
+        assignments,
         lanes: dispatches,
     });
     return dispatches;
@@ -616,6 +696,34 @@ export async function appPushUrl(input) {
     }
     return url;
 }
+/**
+ * Why a publication must not write: this run no longer holds a live checkout
+ * lock, or the checkout is no longer on the branch and revision it selected.
+ * Undefined means the publication may proceed.
+ */
+async function checkoutRefusal(input) {
+    const ownership = await verifyCheckoutLock({
+        root: input.root,
+        runId: input.runId,
+        git: input.git,
+        ...(input.expectedBranch === undefined ? {} : { expectedBranch: input.expectedBranch }),
+        ...(input.expectedRevision === undefined ? {} : { expectedRevision: input.expectedRevision }),
+        ...(input.now === undefined ? {} : { now: input.now }),
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+    });
+    if (ownership.owned)
+        return undefined;
+    const state = ownership.reason === 'missing'
+        ? 'the checkout lock is missing'
+        : ownership.reason === 'foreign'
+            ? `the checkout lock is foreign (run "${ownership.holder?.runId ?? ''}")`
+            : ownership.reason === 'expired'
+                ? 'the checkout lock is expired'
+                : ownership.reason === 'branch'
+                    ? `the checkout branch is "${ownership.actual ?? ''}", not "${ownership.expected ?? ''}"`
+                    : `the checkout revision is "${ownership.actual ?? ''}", not "${ownership.expected ?? ''}"`;
+    return `${state}; acquire the checkout lock with backlog_lock for run "${input.runId}" before the ${input.action}`;
+}
 function fixesOf(text) {
     const issues = [];
     for (const line of text.split(/\r?\n/u)) {
@@ -657,15 +765,28 @@ export async function openImplementationPullRequest(input) {
     const change = input.change.trim();
     if (!CHANGE_NAME.test(change))
         fail(`"${change}" is not a change name`);
+    const runId = input.runId.trim();
+    if (runId === '') {
+        fail('an implementation pull request needs the run that holds the checkout lock');
+    }
     const branch = implementationBranch(change);
     const options = {
         cwd: input.root,
         ...(input.signal === undefined ? {} : { signal: input.signal }),
     };
-    const current = await input.git.run('git', ['rev-parse', '--abbrev-ref', 'HEAD'], options);
-    if (current.exitCode !== 0 || current.stdout.trim() !== branch) {
-        fail(`the checkout is on "${current.stdout.trim()}", not the implementation branch ${branch}`);
-    }
+    // The lock is the publication authority: a run that lost the shared checkout
+    // publishes nothing, and the checkout must still be on the branch it pushes.
+    const refused = await checkoutRefusal({
+        root: input.root,
+        runId,
+        git: input.git,
+        action: 'implementation pull request',
+        expectedBranch: branch,
+        ...(input.now === undefined ? {} : { now: input.now }),
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+    });
+    if (refused !== undefined)
+        fail(refused);
     const status = await input.git.run('git', ['status', '--porcelain'], options);
     if (status.exitCode !== 0)
         fail(`the working-tree status could not be read: ${firstLine(status.stderr)}`);
@@ -748,7 +869,65 @@ export async function openImplementationPullRequest(input) {
     if (Array.isArray(existingList) && existingList.length > 0) {
         fail(`an implementation pull request already exists for ${branch}; one pull request per change`);
     }
-    const pushed = await input.git.run('git', ['push', await appPushUrl(input), `refs/heads/${branch}:refs/heads/${branch}`], {
+    const pushUrl = await appPushUrl(input);
+    // The executor's own advance completes the dispatched assignment: a PASS
+    // recorded anywhere but that lane's worktree never opens this pull request.
+    const assignment = await readStateJson(laneAssignmentFile(input.root, change));
+    if (assignment === undefined ||
+        !Array.isArray(assignment.lanes) ||
+        assignment.lanes.length === 0) {
+        fail(`no lane assignment is recorded for "${change}"; dispatch the change before opening its pull request`);
+    }
+    if (assignment.runId !== runId) {
+        fail(`the lane assignment of "${change}" belongs to run "${assignment.runId}", not "${runId}"; only the run that dispatched the change opens its pull request`);
+    }
+    if (!Array.isArray(assignment.assignments) ||
+        assignment.assignments.length !== assignment.lanes.length) {
+        fail(`the lane assignment of "${change}" carries no journal record; dispatch the change again before opening its pull request`);
+    }
+    const advance = advanceLanes(await laneReviews({ root: input.root, change, reviews: input.reviews }));
+    if (advance.stop !== undefined) {
+        fail(`the ${advance.stop.unit} task review of "${change}" reported ${advance.stop.verdict}; the implementation pull request stays closed`);
+    }
+    if (!advance.done) {
+        fail(`the task reviews of "${change}" are still pending (${advance.pending.map((review) => review.unit).join(', ')}); the implementation pull request opens only after every dispatched lane passes`);
+    }
+    // Consumed evidence binds this PASS to the journal's confirmed assignment:
+    // an earlier PASS never completes a later one.
+    const reviewAt = typeof coverage.at === 'string' && coverage.at !== '' ? coverage.at : undefined;
+    if (reviewAt === undefined) {
+        fail(`the task-review coverage of "${change}" carries no review time; the assignment cannot be consumed`);
+    }
+    const covered = checkedTaskIds(tasks);
+    for (const assigned of assignment.assignments) {
+        if (!isRecord(assigned) ||
+            typeof assigned.lane !== 'number' ||
+            typeof assigned.key !== 'string') {
+            fail(`the lane assignment of "${change}" is unreadable; dispatch the change again`);
+        }
+        const consumed = await consumeReviewEvidence(input.root, {
+            runId,
+            reviewId: `${change}/${String(assigned.lane)}@${reviewAt}`,
+            assignment: assigned.key,
+            coverage: covered,
+            result: 'PASS',
+        });
+        if (!consumed.consumed) {
+            fail(`the task review of "${change}" cannot complete this assignment: ${consumed.detail}`);
+        }
+    }
+    const beforePush = await checkoutRefusal({
+        root: input.root,
+        runId,
+        git: input.git,
+        action: 'implementation pull request',
+        expectedBranch: branch,
+        ...(input.now === undefined ? {} : { now: input.now }),
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+    });
+    if (beforePush !== undefined)
+        fail(beforePush);
+    const pushed = await input.git.run('git', ['push', pushUrl, `refs/heads/${branch}:refs/heads/${branch}`], {
         ...options,
         env: pushEnvironment(input.token),
     });
@@ -757,6 +936,17 @@ export async function openImplementationPullRequest(input) {
     }
     const refs = issues.map((issue) => `Refs #${String(issue)}`).join('\n');
     const pullRequestBody = body === '' ? `${refs}\n` : `${body}\n\n${refs}\n`;
+    const beforeCreate = await checkoutRefusal({
+        root: input.root,
+        runId,
+        git: input.git,
+        action: 'implementation pull request',
+        expectedBranch: branch,
+        ...(input.now === undefined ? {} : { now: input.now }),
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+    });
+    if (beforeCreate !== undefined)
+        fail(beforeCreate);
     const created = await input.gh.run('gh', [
         'pr',
         'create',
@@ -1476,6 +1666,24 @@ export async function openReleasePullRequest(input) {
     if (!/^\d+\.\d+\.\d+$/u.test(input.version)) {
         return { ok: false, reason: `"${input.version}" is not an X.Y.Z version` };
     }
+    const runId = input.runId.trim();
+    if (runId === '') {
+        return {
+            ok: false,
+            reason: 'the release pull request needs the run that holds the checkout lock',
+        };
+    }
+    const releaseRefusal = () => checkoutRefusal({
+        root: input.root,
+        runId,
+        git: input.git,
+        action: 'release pull request',
+        ...(input.now === undefined ? {} : { now: input.now }),
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+    });
+    const refused = await releaseRefusal();
+    if (refused !== undefined)
+        return { ok: false, reason: refused };
     // Publish only a decision that is still current: a merge landing after the
     // caller's plan can turn open into stop (a removed requirement) or none.
     const plan = await planRelease(input);
@@ -1500,6 +1708,9 @@ export async function openReleasePullRequest(input) {
             entry.headRefName.startsWith(RELEASE_PREFIX))) {
         return { ok: false, reason: 'a release pull request is already open; one release per batch' };
     }
+    const beforePush = await releaseRefusal();
+    if (beforePush !== undefined)
+        return { ok: false, reason: beforePush };
     const pushed = await input.git.run('git', ['push', await appPushUrl(input), `refs/heads/${branch}:refs/heads/${branch}`], { cwd: input.root, env: pushEnvironment(input.token) });
     if (pushed.exitCode !== 0) {
         return {
@@ -1508,6 +1719,9 @@ export async function openReleasePullRequest(input) {
         };
     }
     const title = `Release v${input.version}`;
+    const beforeCreate = await releaseRefusal();
+    if (beforeCreate !== undefined)
+        return { ok: false, reason: beforeCreate };
     const created = await input.gh.run('gh', [
         'pr',
         'create',
@@ -1675,6 +1889,7 @@ export function buildImplementationTool(deps) {
                     sha,
                     lanes,
                     runId,
+                    receipts: requireReceipts(deps),
                     ...(deps.now === undefined ? {} : { now: deps.now() }),
                     ...(signal === undefined ? {} : { signal }),
                 });
@@ -1693,6 +1908,10 @@ export function buildImplementationTool(deps) {
                 return { change, reviews: perLane, advance: advanceLanes(perLane) };
             }
             if (action === 'open') {
+                const runId = typeof args.runId === 'string' ? args.runId.trim() : '';
+                if (runId === '') {
+                    throw new Error('backlog implementation: open needs the runId that holds the checkout lock');
+                }
                 return openImplementationPullRequest({
                     root,
                     config,
@@ -1702,6 +1921,8 @@ export function buildImplementationTool(deps) {
                     token: await token(),
                     title: typeof args.title === 'string' ? args.title : '',
                     reviews: requireReviews(deps),
+                    runId,
+                    ...(deps.now === undefined ? {} : { now: deps.now() }),
                     ...(typeof args.body === 'string' ? { body: args.body } : {}),
                     ...(signal === undefined ? {} : { signal }),
                 });
@@ -1718,6 +1939,10 @@ export function buildImplementationTool(deps) {
             }
             if (action === 'open-release') {
                 const version = typeof args.version === 'string' ? args.version.trim() : '';
+                const runId = typeof args.runId === 'string' ? args.runId.trim() : '';
+                if (runId === '') {
+                    throw new Error('backlog implementation: open-release needs the runId that holds the checkout lock');
+                }
                 const packageFile = await readFile(join(root, 'package.json'), 'utf8').catch(() => fail('the release branch carries no readable root package.json'));
                 let local = '';
                 try {
@@ -1738,6 +1963,7 @@ export function buildImplementationTool(deps) {
                     git: deps.git,
                     gh: deps.gh,
                     token: await token(),
+                    runId,
                     ...(deps.now === undefined ? {} : { now: deps.now() }),
                     ...(signal === undefined ? {} : { signal }),
                 });
@@ -1751,7 +1977,6 @@ export function buildImplementationTool(deps) {
                 }
                 if (runId === '')
                     throw new Error('backlog implementation: the archive path needs the runId that holds the checkout lock');
-                const archiveReviews = deps.reviews();
                 const io = {
                     root,
                     change,
@@ -1761,7 +1986,7 @@ export function buildImplementationTool(deps) {
                     receipts: requireReceipts(deps),
                     runId,
                     token: await token(),
-                    ...(archiveReviews === undefined ? {} : { reviews: archiveReviews }),
+                    ...(action === 'unarchive' ? {} : { reviews: requireReviews(deps) }),
                     ...(deps.now === undefined ? {} : { now: deps.now() }),
                     ...(signal === undefined ? {} : { signal }),
                 };

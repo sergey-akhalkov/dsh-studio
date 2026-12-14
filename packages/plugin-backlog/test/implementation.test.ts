@@ -30,8 +30,11 @@ import {
 } from '../src/host/implementation.ts'
 import {
   acquireCheckoutLock,
+  appendJournalEntry,
   clearClaimRecord,
+  consumeReviewEvidence,
   readMonitorRecord,
+  releaseCheckoutLock,
   writeApproval,
   writeClaimRecord,
   writeIdentity,
@@ -123,6 +126,18 @@ async function acquireRunLock(root: string, runId: string): Promise<void> {
     now: () => NOW,
   })
   expect(lock.acquired).toBe(true)
+}
+
+/** Record this run's confirmed selection of one change at one revision, as `select` does. */
+async function selectForDispatch(root: string, change: string, sha: string): Promise<void> {
+  await appendJournalEntry(root, {
+    kind: 'reservation',
+    key: `run-1/${change}/${sha}`,
+    phase: 'confirmed',
+    runId: 'run-1',
+    change,
+    data: { sha },
+  })
 }
 
 async function claimChange(root: string, change: string, sha: string): Promise<void> {
@@ -557,6 +572,7 @@ describe('lane dispatch and review waits', () => {
       if (command === 'git' && args[0] === 'rev-parse') return ok(`${SHA}\n`)
       return ok()
     })
+    await selectForDispatch(root, 'auth', SHA)
     const lanes = await dispatchLanes({
       root,
       change: 'auth',
@@ -564,6 +580,7 @@ describe('lane dispatch and review waits', () => {
       sha: SHA,
       lanes: ['Runtime', 'Tests'],
       runId: 'run-1',
+      receipts: receiptApi(),
       now: NOW,
     })
     expect(lanes).toHaveLength(2)
@@ -598,6 +615,7 @@ describe('lane dispatch and review waits', () => {
         sha: SHA,
         lanes: ['Runtime'],
         runId: 'run-1',
+        receipts: receiptApi(),
         now: NOW,
       }),
     ).rejects.toThrow('re-select before dispatch')
@@ -615,6 +633,7 @@ describe('lane dispatch and review waits', () => {
         sha: SHA,
         lanes: ['Runtime'],
         runId: 'run-1',
+        receipts: receiptApi(),
         now: NOW,
       }),
     ).rejects.toThrow('backlog_claim before dispatch')
@@ -655,6 +674,7 @@ describe('lane dispatch and review waits', () => {
         sha: SHA,
         lanes: ['Runtime'],
         runId: 'run-1',
+        receipts: receiptApi(),
         now: NOW,
       }),
     ).rejects.toThrow('held by run "other-run"')
@@ -671,6 +691,7 @@ describe('lane dispatch and review waits', () => {
         sha: SHA,
         lanes: ['Runtime'],
         runId: 'run-1',
+        receipts: receiptApi(),
         now: NOW,
       }),
     ).rejects.toThrow('expired')
@@ -687,6 +708,7 @@ describe('lane dispatch and review waits', () => {
         sha: SHA,
         lanes: ['Runtime'],
         runId: 'run-1',
+        receipts: receiptApi(),
         now: NOW,
       }),
     ).rejects.toThrow('no confirmed ref')
@@ -736,6 +758,7 @@ describe('lane dispatch and review waits', () => {
       return ok()
     })
     const tool = implementationTool(root, { git, gh: git, openspec: git })
+    await selectForDispatch(root, 'auth', SHA)
     await expect(
       tool.execute(
         { action: 'dispatch', change: 'auth', sha: SHA, lanes: ['Runtime'], runId: 'run-1' },
@@ -764,6 +787,7 @@ describe('lane dispatch and review waits', () => {
       return ok()
     })
     const tool = implementationTool(root, { git, gh: git, openspec: git })
+    await selectForDispatch(root, 'auth', SHA)
     const dispatched = (await tool.execute(
       {
         action: 'dispatch',
@@ -783,6 +807,91 @@ describe('lane dispatch and review waits', () => {
     ])
   })
 
+  it('refuses a dispatch the selection excluded or whose receipt expired after it', async () => {
+    const root = await tempRoot()
+    await acquireRunLock(root, 'run-1')
+    await bindCheckout(root)
+    const files: Record<string, string> = {
+      'proposal.md': 'Fixes #7\n',
+      'design.md': '# Design\n',
+      'tasks.md': '## Runtime\n- [ ] 1.1 Task\n',
+      '.openspec.yaml': 'schema: spec-driven\ncreated: 2026-01-01\n',
+      'specs/core/spec.md': '# Spec\n',
+    }
+    await writePlan(root, 'auth', { files })
+    let receiptOk = false
+    const git = new Stub((command, args) => {
+      if (command === 'gh' && args[0] === 'pr' && args[1] === 'list') return ok('[]')
+      if (command === 'openspec' || /cmd(?:\.exe)?$/iu.test(command)) return ok()
+      if (command === 'git' && args[0] === 'fetch') return ok()
+      if (command === 'git' && args[0] === 'rev-parse' && args[1] === '--verify') return failed()
+      if (command === 'git' && args[0] === 'rev-parse') return ok(`${SHA}\n`)
+      if (command === 'git' && args[0] === 'ls-tree') {
+        return ok(
+          Object.keys(files)
+            .map((name) => `openspec/changes/auth/${name}`)
+            .join('\0'),
+        )
+      }
+      if (command === 'git' && args[0] === 'show') {
+        const name = /^openspec\/changes\/auth\/(.+)$/u.exec(args[1]?.split(':')[1] ?? '')?.[1]
+        return ok(name === undefined ? '' : (files[name] ?? ''))
+      }
+      return ok()
+    })
+    const tool = implementationTool(
+      root,
+      { git, gh: git, openspec: git },
+      undefined,
+      receiptApi({
+        verify: () =>
+          Promise.resolve(
+            receiptOk
+              ? { ok: true as const, digest: 'a'.repeat(64), kind: 'adoption' }
+              : { ok: false as const, reason: 'the receipt expired' },
+          ),
+      }),
+    )
+    // The selection excluded the change for its failed receipt: dispatch never
+    // invents the selection the plan refused.
+    const selection = (await tool.execute({ action: 'select', runId: 'run-1' }, EXEC)) as {
+      candidates: Array<{ change: string }>
+      skipped: Array<{ change: string; reason: string }>
+    }
+    expect(selection.candidates).toEqual([])
+    expect(selection.skipped.find((entry) => entry.change === 'auth')?.reason).toBe('receipt')
+    await claimChange(root, 'auth', SHA)
+    await expect(
+      tool.execute(
+        { action: 'dispatch', change: 'auth', sha: SHA, runId: 'run-1', lanes: [] },
+        EXEC,
+      ),
+    ).rejects.toThrow('confirmed selection')
+    expect(git.calls.some((call) => call.args[0] === 'worktree' || call.args[0] === 'branch')).toBe(
+      false,
+    )
+
+    // The receipt passed the selection and expired before dispatch: the branch
+    // and worktrees are created only for a revision the engine still signs.
+    await clearClaimRecord(root, 'auth')
+    receiptOk = true
+    const selected = (await tool.execute({ action: 'select', runId: 'run-1' }, EXEC)) as {
+      candidates: Array<{ change: string }>
+    }
+    expect(selected.candidates.map((candidate) => candidate.change)).toEqual(['auth'])
+    await claimChange(root, 'auth', SHA)
+    receiptOk = false
+    await expect(
+      tool.execute(
+        { action: 'dispatch', change: 'auth', sha: SHA, runId: 'run-1', lanes: [] },
+        EXEC,
+      ),
+    ).rejects.toThrow('no longer passes')
+    expect(git.calls.some((call) => call.args[0] === 'worktree' || call.args[0] === 'branch')).toBe(
+      false,
+    )
+  })
+
   it('reads each started lane verdict from its own worktree and never invents one', async () => {
     const root = await tempRoot()
     await claimChange(root, 'auth', SHA)
@@ -800,6 +909,7 @@ describe('lane dispatch and review waits', () => {
       if (command === 'git' && args[0] === 'rev-parse') return ok(`${SHA}\n`)
       return ok()
     })
+    await selectForDispatch(root, 'auth', SHA)
     await dispatchLanes({
       root,
       change: 'auth',
@@ -807,6 +917,7 @@ describe('lane dispatch and review waits', () => {
       sha: SHA,
       lanes: ['Runtime', 'Tests'],
       runId: 'run-1',
+      receipts: receiptApi(),
       now: NOW,
     })
     const gate = laneStatusApi({
@@ -851,20 +962,46 @@ describe('lane dispatch and review waits', () => {
 // 8.4 Implementation pull request
 // ---------------------------------------------------------------------------
 
-async function implementationWorkspace(): Promise<string> {
+/** One workspace with the change claimed and its lanes dispatched at `sha`. */
+async function dispatchedWorkspace(tasks: string): Promise<string> {
   const root = await tempRoot()
   await writePlan(root, 'auth', {
     created: '2026-01-01',
     files: {
       'proposal.md': 'Fixes #7\n',
       'design.md': '# Design\n',
-      'tasks.md': '- [x] 1.1 Task\n',
+      'tasks.md': tasks,
       '.openspec.yaml': 'schema: spec-driven\ncreated: 2026-01-01\n',
       'specs/core/spec.md': '# Spec\n',
       'reviews/1.json': '{"verdict":"PASS"}\n',
     },
   })
   await writeFile(join(root, 'package.json'), '{"version":"6.1.0"}\n', 'utf8')
+  await acquireRunLock(root, 'run-1')
+  await claimChange(root, 'auth', SHA)
+  const git = new Stub((command, args) => {
+    if (command === 'git' && args[0] === 'rev-parse' && args[1] === '--verify') return failed()
+    if (command === 'git' && args[0] === 'rev-parse') return ok(`${SHA}\n`)
+    return ok()
+  })
+  await selectForDispatch(root, 'auth', SHA)
+  await dispatchLanes({
+    root,
+    change: 'auth',
+    git,
+    sha: SHA,
+    lanes: [],
+    runId: 'run-1',
+    receipts: receiptApi(),
+    now: NOW,
+  })
+  return root
+}
+
+/** The dispatched workspace with its one task checked and reviewed. */
+async function implementationWorkspace(): Promise<string> {
+  const root = await dispatchedWorkspace('- [ ] 1.1 Task\n')
+  await writeFile(join(root, 'openspec', 'changes', 'auth', 'tasks.md'), '- [x] 1.1 Task\n', 'utf8')
   return root
 }
 
@@ -900,10 +1037,37 @@ function pullRequestStub(
   })
 }
 
-/** The workflows task-review coverage the publication check reads. */
-function taskReviewApi(tasks?: unknown): ReviewStatusApi {
+interface TaskCoverage {
+  readonly checked: number
+  readonly passed: number
+  readonly missing: readonly string[]
+  readonly at?: string
+}
+
+/** The workflows task-review coverage and lane verdicts the publication reads. */
+function taskReviewApi(
+  tasks?: TaskCoverage,
+  verdicts: Readonly<Record<string, 'PASS' | 'FINDINGS' | 'ERROR'>> = { 'the change': 'PASS' },
+): ReviewStatusApi {
+  const coverage =
+    tasks === undefined
+      ? {}
+      : {
+          auth: {
+            spec: null,
+            tasks: { ...tasks, at: tasks.at ?? '2026-12-12T00:00:00.000Z' },
+          },
+        }
   return {
-    summaries: () => Promise.resolve(tasks === undefined ? {} : { auth: { spec: null, tasks } }),
+    summaries: () => Promise.resolve(coverage),
+    sectionVerdicts: (_workspace, _change, sections) => {
+      const found: Record<string, 'PASS' | 'FINDINGS' | 'ERROR'> = {}
+      for (const section of sections) {
+        const verdict = verdicts[section]
+        if (verdict !== undefined) found[section] = verdict
+      }
+      return Promise.resolve(found)
+    },
   }
 }
 
@@ -921,6 +1085,8 @@ describe('implementation pull request', () => {
       title: 'Implement auth',
       body: 'The implementation.',
       reviews: taskReviewApi({ checked: 1, passed: 1, missing: [] }),
+      runId: 'run-1',
+      now: NOW,
     })
     expect(opened.number).toBe(77)
     expect(opened.issues).toEqual([7])
@@ -948,6 +1114,8 @@ describe('implementation pull request', () => {
         token: 'token',
         title: 'Implement auth',
         reviews,
+        runId: 'run-1',
+        now: NOW,
       }),
     ).rejects.toThrow('set an origin the app token can push')
     expect(gh.calls.some((call) => call.args[0] === 'push')).toBe(false)
@@ -972,6 +1140,8 @@ describe('implementation pull request', () => {
         token: 'token',
         title: 'Implement auth',
         reviews: passing,
+        runId: 'run-1',
+        now: NOW,
       }),
     ).rejects.toThrow('unchecked tasks')
 
@@ -990,6 +1160,8 @@ describe('implementation pull request', () => {
         token: 'token',
         title: 'Implement auth',
         reviews: passing,
+        runId: 'run-1',
+        now: NOW,
       }),
     ).rejects.toThrow('archive')
 
@@ -1007,6 +1179,8 @@ describe('implementation pull request', () => {
           title: 'Implement auth',
           body: closing,
           reviews: passing,
+          runId: 'run-1',
+          now: NOW,
         }),
       ).rejects.toThrow('closing keyword')
     }
@@ -1024,6 +1198,8 @@ describe('implementation pull request', () => {
         token: 'token',
         title: 'Implement auth',
         reviews: passing,
+        runId: 'run-1',
+        now: NOW,
       }),
     ).rejects.toThrow('version')
   })
@@ -1042,6 +1218,8 @@ describe('implementation pull request', () => {
         token: 'token',
         title: 'Implement auth',
         reviews: taskReviewApi(undefined),
+        runId: 'run-1',
+        now: NOW,
       }),
     ).rejects.toThrow('task-review coverage')
     // A FINDINGS settlement leaves its checked task uncovered, and a partial
@@ -1060,6 +1238,8 @@ describe('implementation pull request', () => {
           token: 'token',
           title: 'Implement auth',
           reviews: taskReviewApi(coverage),
+          runId: 'run-1',
+          now: NOW,
         }),
       ).rejects.toThrow('no current task-review PASS')
     }
@@ -1068,22 +1248,6 @@ describe('implementation pull request', () => {
 
   it('stops publication after the lane status reported FINDINGS', async () => {
     const root = await implementationWorkspace()
-    await acquireRunLock(root, 'run-1')
-    await claimChange(root, 'auth', SHA)
-    const dispatchGit = new Stub((command, args) => {
-      if (command === 'git' && args[0] === 'rev-parse' && args[1] === '--verify') return failed()
-      if (command === 'git' && args[0] === 'rev-parse') return ok(`${SHA}\n`)
-      return ok()
-    })
-    await dispatchLanes({
-      root,
-      change: 'auth',
-      git: dispatchGit,
-      sha: SHA,
-      lanes: [],
-      runId: 'run-1',
-      now: NOW,
-    })
     const gh = pullRequestStub()
     const gate: ReviewStatusApi = {
       summaries: () =>
@@ -1099,8 +1263,127 @@ describe('implementation pull request', () => {
     )) as { advance: { done: boolean; stop?: { verdict: string } } }
     expect(stopped.advance).toMatchObject({ done: false, stop: { verdict: 'FINDINGS' } })
     await expect(
-      tool.execute({ action: 'open', change: 'auth', title: 'Implement auth' }, EXEC),
+      tool.execute(
+        { action: 'open', change: 'auth', title: 'Implement auth', runId: 'run-1' },
+        EXEC,
+      ),
     ).rejects.toThrow('no current task-review PASS')
+    expect(
+      gh.calls.some(
+        (call) => call.args[0] === 'push' || (call.args[0] === 'pr' && call.args[1] === 'create'),
+      ),
+    ).toBe(false)
+  })
+
+  it('refuses to publish while the dispatched lane worktree holds FINDINGS', async () => {
+    const root = await implementationWorkspace()
+    const gh = pullRequestStub()
+    // The checkout's own coverage says PASS; the executor's lane does not.
+    const gate: ReviewStatusApi = {
+      summaries: () =>
+        Promise.resolve({
+          auth: {
+            spec: null,
+            tasks: { checked: 1, passed: 1, missing: [], at: '2026-12-12T00:00:00.000Z' },
+          },
+        }),
+      sectionVerdicts: () => Promise.resolve({ 'the change': 'FINDINGS' }),
+    }
+    const tool = implementationTool(root, { git: gh, gh, openspec: gh }, gate)
+    await expect(
+      tool.execute(
+        { action: 'open', change: 'auth', title: 'Implement auth', runId: 'run-1' },
+        EXEC,
+      ),
+    ).rejects.toThrow('reported FINDINGS')
+    expect(
+      gh.calls.some(
+        (call) => call.args[0] === 'push' || (call.args[0] === 'pr' && call.args[1] === 'create'),
+      ),
+    ).toBe(false)
+  })
+
+  it('refuses a current PASS that never covered a dispatched task', async () => {
+    // 1.2 was dispatched; the reviewed set no longer contains it.
+    const root = await dispatchedWorkspace('- [ ] 1.1 One\n- [ ] 1.2 Two\n')
+    await writeFile(
+      join(root, 'openspec', 'changes', 'auth', 'tasks.md'),
+      '- [x] 1.1 One\n',
+      'utf8',
+    )
+    const gh = pullRequestStub()
+    const tool = implementationTool(
+      root,
+      { git: gh, gh, openspec: gh },
+      taskReviewApi({ checked: 1, passed: 1, missing: [] }),
+    )
+    await expect(
+      tool.execute(
+        { action: 'open', change: 'auth', title: 'Implement auth', runId: 'run-1' },
+        EXEC,
+      ),
+    ).rejects.toThrow('omits the dispatched task 1.2')
+    expect(
+      gh.calls.some(
+        (call) => call.args[0] === 'push' || (call.args[0] === 'pr' && call.args[1] === 'create'),
+      ),
+    ).toBe(false)
+  })
+
+  it('refuses a review the journal already consumed for an assignment', async () => {
+    const root = await implementationWorkspace()
+    // An earlier PASS settled at the same review time was already consumed.
+    await appendJournalEntry(root, {
+      kind: 'assignment',
+      key: 'auth/earlier/1/1.1',
+      phase: 'confirmed',
+      runId: 'run-1',
+      change: 'auth',
+      data: { tasks: ['1.1'], revision: SHA },
+    })
+    const consumed = await consumeReviewEvidence(root, {
+      runId: 'run-1',
+      reviewId: 'auth/1@2026-12-12T00:00:00.000Z',
+      assignment: 'auth/earlier/1/1.1',
+      coverage: ['1.1'],
+      result: 'PASS',
+    })
+    expect(consumed.consumed).toBe(true)
+    const gh = pullRequestStub()
+    const tool = implementationTool(
+      root,
+      { git: gh, gh, openspec: gh },
+      taskReviewApi({ checked: 1, passed: 1, missing: [] }),
+    )
+    await expect(
+      tool.execute(
+        { action: 'open', change: 'auth', title: 'Implement auth', runId: 'run-1' },
+        EXEC,
+      ),
+    ).rejects.toThrow('already consumed')
+    expect(
+      gh.calls.some(
+        (call) => call.args[0] === 'push' || (call.args[0] === 'pr' && call.args[1] === 'create'),
+      ),
+    ).toBe(false)
+  })
+
+  it('refuses to open the pull request after another run took the checkout lock', async () => {
+    const root = await implementationWorkspace()
+    await releaseCheckoutLock(root, 'run-1')
+    await acquireRunLock(root, 'run-2')
+    const gh = pullRequestStub()
+    const tool = implementationTool(
+      root,
+      { git: gh, gh, openspec: gh },
+      taskReviewApi({ checked: 1, passed: 1, missing: [] }),
+    )
+    await expect(
+      tool.execute(
+        { action: 'open', change: 'auth', title: 'Implement auth', runId: 'run-1' },
+        EXEC,
+      ),
+    ).rejects.toThrow('the checkout lock is foreign')
     expect(
       gh.calls.some(
         (call) => call.args[0] === 'push' || (call.args[0] === 'pr' && call.args[1] === 'create'),
@@ -1603,6 +1886,63 @@ describe('archive path', () => {
     expect((await readMonitorRecord(root, 5))?.archive?.h2).toBe(H2)
   })
 
+  it('refuses both archive stages when the review service is unavailable', async () => {
+    const { root, git, gh, receipts } = await archivedWorkspace()
+    const tool = buildImplementationTool({
+      resolveRoot: () => root,
+      gh,
+      git,
+      openspec: git,
+      token: () => Promise.resolve('token'),
+      reviews: () => undefined,
+      receipts: () => receipts,
+      readConfig: () => configAt(root),
+      now: () => NOW,
+    })
+    await expect(
+      tool.execute(
+        { action: 'archive-prepare', change: 'auth', pullRequest: 5, runId: 'run-1' },
+        EXEC,
+      ),
+    ).rejects.toThrow('review status service is unavailable')
+    // The standard archive command already moved the change; the commit stage
+    // still publishes nothing without the integration check.
+    await mkdir(join(root, 'openspec', 'changes', 'archive', '2026-01-01-auth'), {
+      recursive: true,
+    })
+    await writeFile(
+      join(root, 'openspec', 'changes', 'archive', '2026-01-01-auth', 'proposal.md'),
+      'Fixes #7\n',
+      'utf8',
+    )
+    await expect(
+      tool.execute(
+        { action: 'archive-commit', change: 'auth', pullRequest: 5, runId: 'run-1', h1: H1 },
+        EXEC,
+      ),
+    ).rejects.toThrow('review status service is unavailable')
+    expect(git.calls.some((call) => call.args[0] === 'commit' || call.args[0] === 'push')).toBe(
+      false,
+    )
+
+    // A service without the integration check is unavailable too.
+    const partial = implementationTool(
+      root,
+      { git, gh, openspec: git },
+      { summaries: () => Promise.resolve({}) },
+      receipts,
+    )
+    const prepared = (await partial.execute(
+      { action: 'archive-prepare', change: 'auth', pullRequest: 5, runId: 'run-1' },
+      EXEC,
+    )) as { ok: boolean; reason?: string }
+    expect(prepared.ok).toBe(false)
+    expect(prepared.reason).toContain('integration review status is unavailable')
+    expect(git.calls.some((call) => call.args[0] === 'commit' || call.args[0] === 'push')).toBe(
+      false,
+    )
+  })
+
   it('never restores another pull request archive record', async () => {
     const { root, gh, receipts } = await archivedWorkspace()
     const { writeMonitorRecord } = await import('../src/host/state.ts')
@@ -1669,6 +2009,7 @@ describe('lane status through the tool', () => {
     })
     const tool = implementationTool(root, { git, gh: git, openspec: git }, laneStatusApi(lanes))
     // The dispatch persists the lane-to-worktree assignment status reads back.
+    await selectForDispatch(root, 'auth', SHA)
     await tool.execute(
       {
         action: 'dispatch',
@@ -1740,6 +2081,7 @@ describe('lane status through the tool', () => {
       if (command === 'git' && args[0] === 'rev-parse') return ok(`${SHA}\n`)
       return ok()
     })
+    await selectForDispatch(root, 'auth', SHA)
     const tool = implementationTool(
       root,
       { git, gh: git, openspec: git },
@@ -1807,6 +2149,7 @@ describe('lane status through the tool', () => {
     })
     // The section is heading 2, so the dispatch assigns `…-lane-auth-2`; status
     // reads that worktree, never the first lane's earlier PASS.
+    await selectForDispatch(root, change, SHA)
     await dispatchLanes({
       root,
       change,
@@ -1814,6 +2157,7 @@ describe('lane status through the tool', () => {
       sha: SHA,
       lanes: ['2. Second'],
       runId: 'run-1',
+      receipts: receiptApi(),
       now: NOW,
     })
     const laneWorkspace = join(dirname(root), `${basename(root)}-lane-${change}-2`)
@@ -1898,8 +2242,14 @@ function releaseStub(input: {
   readonly proposal: string
 }): Stub {
   return new Stub((command, args) => {
+    if (command === 'gh' && args[0] === 'pr' && args[1] === 'create') {
+      return ok('https://github.com/owner/repo/pull/88\n')
+    }
     if (command === 'gh' && args[0] === 'pr' && args[1] === 'list') {
       return ok(JSON.stringify(args.includes('merged') ? input.merged : input.open))
+    }
+    if (command === 'git' && args[0] === 'remote' && args[1] === 'get-url') {
+      return ok('https://github.com/owner/repo.git\n')
     }
     if (command === 'git' && args[0] === 'fetch') return ok()
     if (command === 'git' && args[0] === 'rev-parse') return ok(`${SHA}\n`)
@@ -2107,6 +2457,29 @@ describe('release planning', () => {
     // A failed enumeration used to be read as "no artifact", which published a
     // patch release; the class cannot be decided, so the release stops.
     expect(plan.action).toBe('stop')
+  })
+
+  it('refuses to open the release pull request after another run took the checkout lock', async () => {
+    const root = await tempRoot()
+    await writeFile(join(root, 'package.json'), '{"version":"1.2.4"}\n', 'utf8')
+    await acquireRunLock(root, 'run-2')
+    const gh = releaseStub({
+      merged: RELEASE_MERGED,
+      open: [],
+      proposal: '### New Capabilities\n\n',
+    })
+    const tool = implementationTool(root, { git: gh, gh, openspec: gh })
+    const opened = (await tool.execute(
+      { action: 'open-release', version: '1.2.4', body: 'The releases.', runId: 'run-1' },
+      EXEC,
+    )) as { ok: boolean; reason?: string }
+    expect(opened.ok).toBe(false)
+    expect(opened.reason).toContain('the checkout lock is foreign')
+    expect(
+      gh.calls.some(
+        (call) => call.args[0] === 'push' || (call.args[0] === 'pr' && call.args[1] === 'create'),
+      ),
+    ).toBe(false)
   })
 })
 
