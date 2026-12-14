@@ -89,20 +89,14 @@ documentation and market card must state the default and the override.
 
 The setup ships one disabled row: `dsh-studio-telegram` is mounted but inactive until the owner
 supplies the bot token, owner id, private forum group id, and instance id in the profile patch. The
-Nuphus and Serena guidance rows are enabled, and both servers come from the lazy row. A setup default
-may also disable a setup-contributed row; the generator folds the flag into the row's insert entry.
-The shipped lazy default configures both servers:
+Serena guidance row is enabled, and its server comes from the lazy row. A setup default may also
+disable a setup-contributed row; the generator folds the flag into the row's insert entry. The
+shipped lazy default configures only `serena`:
 
 ```yaml
 - id: dsh-studio-mcp-lazy
   config:
     servers:
-      - serverName: nuphus-mcp
-        transport: stdio
-        command: nuphus-mcp
-        args:
-          - --confirm-write
-        toolCallTimeoutMs: 120000
       - serverName: serena
         transport: stdio
         command: uvx

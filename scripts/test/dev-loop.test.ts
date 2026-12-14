@@ -46,7 +46,12 @@ import {
   staleRowTargets,
   workspaceDevPlugins,
 } from '../lib/dev-loop.ts'
-import { SETUP_PACKAGE_NAME, type WorkspacePackage } from '../lib/workspace.ts'
+import {
+  listPluginPackages,
+  rootDir,
+  SETUP_PACKAGE_NAME,
+  type WorkspacePackage,
+} from '../lib/workspace.ts'
 
 const PLUGINS = [
   {
@@ -113,6 +118,8 @@ describe('managedNames', () => {
       '@dsh-setup/plugin-alpha',
       '@dsh-setup/plugin-beta',
       '@dsh-setup/plugin-delegation-rules',
+      '@dsh-studio/plugin-nuphus-mcp',
+      '@dsh-setup/plugin-nuphus-mcp',
     ])
   })
 })
@@ -290,6 +297,52 @@ describe('mirrorPlan', () => {
     expect(plan?.bundles.at(-1)).toBe(SETUP_PACKAGE_NAME)
   })
 
+  it('drops both retired Nuphus identities and keeps CUA and unrelated bundles', () => {
+    const desktop = {
+      dependencies: {
+        '@dsh-studio/plugin-nuphus-mcp': '7.0.0-rc2',
+        '@dsh-setup/plugin-nuphus-mcp': 'github:example/nuphus#abc',
+        '@dsh-setup/plugin-delegation-rules': 'github:example/rules#abc',
+        '@deepseek-ai/dsh-cua-bundle': '0.2.2-rc.2',
+        'registry-plugin': '1.2.3',
+      },
+      dsh: {
+        profile: {
+          bundles: [
+            '@deepseek-ai/dsh-cua-bundle',
+            'huashu-design',
+            '@dsh-studio/plugin-nuphus-mcp',
+            '@dsh-setup/plugin-nuphus-mcp',
+            '@dsh-setup/plugin-delegation-rules',
+            '@dsh-studio/plugin-alpha',
+          ],
+        },
+      },
+    }
+    const plan = mirrorPlan(desktop, '@dsh-studio/plugin-beta', managedNames(PLUGINS), [
+      '@dsh-studio/plugin-nuphus-mcp',
+      '@dsh-setup/plugin-nuphus-mcp',
+      '@deepseek-ai/dsh-cua-bundle',
+    ])
+    expect(plan?.bundles).toEqual([
+      '@deepseek-ai/dsh-cua-bundle',
+      'huashu-design',
+      '@dsh-studio/plugin-beta',
+    ])
+    expect(plan?.installs).toEqual([
+      { name: '@deepseek-ai/dsh-cua-bundle', spec: '0.2.2-rc.2' },
+      { name: 'registry-plugin', spec: '1.2.3' },
+    ])
+    for (const retired of [
+      '@dsh-studio/plugin-nuphus-mcp',
+      '@dsh-setup/plugin-nuphus-mcp',
+      '@dsh-setup/plugin-delegation-rules',
+    ]) {
+      expect(plan?.bundles).not.toContain(retired)
+      expect(plan?.installs.map((entry) => entry.name)).not.toContain(retired)
+    }
+  })
+
   it('returns undefined without a desktop profile', () => {
     expect(mirrorPlan(undefined, SETUP_PACKAGE_NAME, managedNames(PLUGINS))).toBeUndefined()
   })
@@ -413,6 +466,41 @@ describe('reconcilePlan', () => {
       managed,
     )
     expect(plan.removals).toEqual(['@dsh-setup/plugin-delegation-rules'])
+  })
+
+  it('retires both Nuphus identities when only recorded as dependencies', () => {
+    const plan = reconcilePlan(
+      {
+        '@dsh-studio/plugin-nuphus-mcp': '7.0.0-rc2',
+        '@dsh-setup/plugin-nuphus-mcp': 'github:example/nuphus#abc',
+        '@deepseek-ai/dsh-cua-bundle': '0.2.2-rc.2',
+      },
+      ['@deepseek-ai/dsh-cua-bundle'],
+      SETUP_PACKAGE_NAME,
+      managed,
+    )
+    expect(plan).toEqual({
+      removals: ['@dsh-studio/plugin-nuphus-mcp', '@dsh-setup/plugin-nuphus-mcp'],
+      addition: SETUP_PACKAGE_NAME,
+    })
+  })
+
+  it('retires both Nuphus identities when only recorded as bundle selections', () => {
+    const plan = reconcilePlan(
+      { '@deepseek-ai/dsh-cua-bundle': '0.2.2-rc.2' },
+      [
+        '@dsh-studio/plugin-nuphus-mcp',
+        '@dsh-setup/plugin-nuphus-mcp',
+        '@deepseek-ai/dsh-cua-bundle',
+        'huashu-design',
+      ],
+      '@dsh-studio/plugin-beta',
+      managed,
+    )
+    expect(plan).toEqual({
+      removals: ['@dsh-studio/plugin-nuphus-mcp', '@dsh-setup/plugin-nuphus-mcp'],
+      addition: '@dsh-studio/plugin-beta',
+    })
   })
 })
 
@@ -1594,11 +1682,21 @@ describe('runDev (fake CLI, no Harness installation)', () => {
           dependencies: {
             '@dsh-setup/setup': 'link:/old/packages/setup',
             '@dsh-setup/plugin-delegation-rules': 'github:example/rules#abc',
+            '@dsh-studio/plugin-nuphus-mcp': '7.0.0-rc2',
+            '@dsh-setup/plugin-nuphus-mcp': 'github:example/nuphus#abc',
+            '@deepseek-ai/dsh-cua-bundle': '0.2.2-rc.2',
             'huashu-design': 'github:example/huashu#937',
           },
           dsh: {
             profile: {
-              bundles: ['@dsh-setup/setup', '@dsh-setup/plugin-delegation-rules', 'huashu-design'],
+              bundles: [
+                '@dsh-setup/setup',
+                '@dsh-setup/plugin-delegation-rules',
+                '@dsh-studio/plugin-nuphus-mcp',
+                '@dsh-setup/plugin-nuphus-mcp',
+                '@deepseek-ai/dsh-cua-bundle',
+                'huashu-design',
+              ],
             },
           },
         },
@@ -1609,7 +1707,17 @@ describe('runDev (fake CLI, no Harness installation)', () => {
     )
     writeFileSync(
       join(devDir, 'cordis.patch.yml'),
-      '- id: dsh-setup-nuphus-mcp\n  disabled: true\n- id: ui-chat\n  name: "@deepseek-ai/dsh-client-ui-chat"\n',
+      [
+        '- id: dsh-setup-nuphus-mcp',
+        '  disabled: true',
+        '- id: dsh-setup-nuphus-guidance',
+        '  config: {}',
+        '- id: dsh-studio-nuphus-guidance',
+        '  disabled: false',
+        '- id: ui-chat',
+        '  name: "@deepseek-ai/dsh-client-ui-chat"',
+        '',
+      ].join('\n'),
       'utf8',
     )
     const entry: ActiveRun = { controller: new AbortController() }
@@ -1633,6 +1741,12 @@ describe('runDev (fake CLI, no Harness installation)', () => {
       expect(harness.logs.join('\n')).toContain(
         'removing @dsh-setup/plugin-delegation-rules from the dev profile',
       )
+      expect(harness.logs.join('\n')).toContain(
+        'removing @dsh-studio/plugin-nuphus-mcp from the dev profile',
+      )
+      expect(harness.logs.join('\n')).toContain(
+        'removing @dsh-setup/plugin-nuphus-mcp from the dev profile',
+      )
       const manifest = JSON.parse(readFileSync(join(devDir, 'package.json'), 'utf8')) as {
         dependencies: Record<string, string>
         dsh: { profile: { bundles: string[] } }
@@ -1644,10 +1758,23 @@ describe('runDev (fake CLI, no Harness installation)', () => {
       expect(manifest.dsh.profile.bundles).toContain('@dsh-studio/setup')
       expect(manifest.dsh.profile.bundles).not.toContain('@dsh-setup/setup')
       expect(manifest.dsh.profile.bundles).not.toContain('@dsh-setup/plugin-delegation-rules')
-      // A retired row id with no current counterpart does not block the run.
-      expect(readFileSync(join(devDir, 'cordis.patch.yml'), 'utf8')).toContain(
-        '- id: dsh-setup-nuphus-mcp',
-      )
+      expect(manifest.dependencies).not.toHaveProperty('@dsh-studio/plugin-nuphus-mcp')
+      expect(manifest.dependencies).not.toHaveProperty('@dsh-setup/plugin-nuphus-mcp')
+      expect(manifest.dependencies['@deepseek-ai/dsh-cua-bundle']).toBe('0.2.2-rc.2')
+      expect(manifest.dependencies['huashu-design']).toBe('github:example/huashu#937')
+      expect(manifest.dsh.profile.bundles).not.toContain('@dsh-studio/plugin-nuphus-mcp')
+      expect(manifest.dsh.profile.bundles).not.toContain('@dsh-setup/plugin-nuphus-mcp')
+      expect(manifest.dsh.profile.bundles).toContain('@deepseek-ai/dsh-cua-bundle')
+      expect(manifest.dsh.profile.bundles).toContain('huashu-design')
+      // Retired row ids with no current counterpart remain inert in the patch.
+      const patch = readFileSync(join(devDir, 'cordis.patch.yml'), 'utf8')
+      for (const id of [
+        'dsh-setup-nuphus-mcp',
+        'dsh-setup-nuphus-guidance',
+        'dsh-studio-nuphus-guidance',
+      ]) {
+        expect(patch).toContain(`- id: ${id}`)
+      }
       entry.controller?.abort()
       expect(await entry.run).toBe(130)
       const hostPid = readPid(harness, 'host.pid')
@@ -1657,6 +1784,35 @@ describe('runDev (fake CLI, no Harness installation)', () => {
       await teardown(harness, [entry])
     }
   }, 40_000)
+
+  it('rejects removed Nuphus plugin targets as unknown before touching the profile', async () => {
+    for (const requested of [
+      'plugin-nuphus-mcp',
+      '@dsh-studio/plugin-nuphus-mcp',
+      '@dsh-setup/plugin-nuphus-mcp',
+    ]) {
+      const logs: string[] = []
+      const base = mkdtempSync(join(tmpdir(), 'dev-removed-target-'))
+      const home = join(base, 'home')
+      try {
+        await expect(
+          runDev({
+            argv: ['--plugin', requested],
+            env: {},
+            cwd: rootDir,
+            home,
+            packages: listPluginPackages(),
+            hindsight: false,
+            log: (line) => logs.push(line),
+          }),
+        ).rejects.toThrow(/unknown plugin/u)
+        expect(logs).toEqual([])
+        expect(existsSync(home)).toBe(false)
+      } finally {
+        rmSync(base, { recursive: true, force: true })
+      }
+    }
+  })
 
   it('reports an unconfirmed host tree with its pid and leaves the orphan untouched', async () => {
     const harness = createHarness()

@@ -25,7 +25,7 @@ Generated files are committed because the package is installed from git and must
 install-time build. CI rebuilds and rejects a commit whose generated files do not match.
 
 A configuration-only MCP adapter omits `src/`, `lib/`, `test/`, and `tsconfig.json`; see
-[Configuration-only MCP adapter](#configuration-only-mcp-adapter).
+[MCP adapter and guidance bundles](#mcp-adapter-and-guidance-bundles).
 
 ## package.json contract
 
@@ -106,13 +106,12 @@ artifact.
 
 The adapter capability remains available, but the setup no longer uses it: a bundle may ship a Host
 module that contributes guidance while the server itself is configured elsewhere. That is the shape
-of [`packages/plugin-serena`](../packages/plugin-serena) and
-[`packages/plugin-nuphus-mcp`](../packages/plugin-nuphus-mcp): one guidance row mounting their own
-module, the `serena-discipline` / `nuphus-discipline` skill (and, for Serena, the always-on trigger),
-and no adapter row. The setup's `dsh-studio-mcp-lazy` row carries the servers; a standalone user adds
-a lazy entry or a static adapter row. A bundle that owns its server may still combine the two row
-shapes: the adapter row mounts the approved package and the guidance row mounts its own module, and
-the rows stay independent.
+of [`packages/plugin-serena`](../packages/plugin-serena): one guidance row mounting its own module,
+the `serena-discipline` skill and the always-on trigger, and no adapter row. The setup's
+`dsh-studio-mcp-lazy` row configures only `serena`; a standalone user adds a lazy entry or a static
+adapter row. A bundle that owns its server may still combine the two row shapes: the adapter row
+mounts the approved package and the guidance row mounts its own module, and the rows stay
+independent.
 
 The adapter's configuration is static and machine-independent: it names the executable and arguments,
 not a project path. Project activation happens at runtime, and the shared MCP client instance serves
@@ -313,11 +312,11 @@ labels, and open/closed state in `sergey-akhalkov/dsh-studio`.
 **How to stop.** Clear or delete the weekly Harness task and set the row back to `disabled: true`.
 Existing issues keep their evidence and history.
 
-Coverage lives in [`packages/plugin-session-retro/test`](../packages/plugin-session-retro/test) and
-[`scripts/test/session-retro.test.ts`](../scripts/test/session-retro.test.ts): the window and digest
-against a fake session-query service, the skill text, and the publication plan against an in-memory
-`gh` stub (pagination, comment-only and closed matches, `Fixes` versus `Refs`, the create cap,
-recurrence labels, quiet closes, replay, a lost create response, and an interrupted write).
+Coverage lives in [`packages/plugin-session-retro/test`](../packages/plugin-session-retro/test): the
+window and digest against a fake session-query service, the skill text, and the publication plan
+against an in-memory `gh` stub (pagination, comment-only and closed matches, `Fixes` versus `Refs`,
+the create cap, recurrence labels, quiet closes, replay, a lost create response, and an
+interrupted write).
 
 ## Backlog automation
 
@@ -1554,7 +1553,7 @@ publishes only prerelease tags. The state words are `Update`, `Current`,
 cannot be selected states the reason in the row detail. The header checkbox selects every
 available update and shows a mixed state for a partial selection. The table header is sticky.
 
-**The Environment.** DeepSeek Harness, Node.js, uv, nuphus-mcp, rtk, Python, Playwright, and ffmpeg
+**The Environment.** DeepSeek Harness, Node.js, uv, rtk, Python, Playwright, and ffmpeg
 are reported in the separate **Environment** section (`reported, not updated ·
 N missing`), two columns wide and one column narrow. Each item shows its name, used-by chip, state, and
 a subline: `running X · window Y` for a range row, and `presence · found at <path>`, `presence · not

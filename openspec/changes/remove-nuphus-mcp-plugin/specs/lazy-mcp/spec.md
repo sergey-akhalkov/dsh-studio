@@ -24,11 +24,6 @@ The setup bundle SHALL configure only `serena` in `dsh-studio-mcp-lazy`, preserv
 - **WHEN** a proxy call names the removed desktop automation server in a fresh setup
 - **THEN** the call fails with an unknown-server error listing `serena` as the only configured server, and no process starts
 
-#### Scenario: Serena on demand
-
-- **WHEN** the model lists and calls the `serena` server through `mcp_tools`/`mcp_call`
-- **THEN** the server starts on the first call, its text result reaches the model, later calls reuse the process, and the symbol tools are available after `activate_project`
-
 #### Scenario: No static home
 
 - **WHEN** a profile mounts an enabled static `@deepseek-ai/dsh-mcp-client` row for `serena` while retaining its lazy entry
@@ -38,3 +33,12 @@ The setup bundle SHALL configure only `serena` in `dsh-studio-mcp-lazy`, preserv
 
 - **WHEN** a profile patch adds, removes, or replaces a lazy server entry
 - **THEN** the profile patch restates the complete `servers` list, and the setup's shipped list is unchanged
+
+### Requirement: Serena verification boundary
+
+The proxy lifecycle and Serena on-demand contract SHALL be verified through the existing fixture tests. A successful live on-demand Serena smoke test MUST NOT be claimed while the separate `ctx.tools.schemas is not a function` defect remains unfixed in the lazy runtime; the live smoke test depends on a separate fix or issue.
+
+#### Scenario: Serena on demand fixture contract
+
+- **WHEN** the fixture-backed lazy test harness lists and calls the configured `serena` server through `mcp_tools`/`mcp_call`
+- **THEN** the proxy starts the server on the first call, delivers its text result, reuses the process for later calls, and exposes symbol tools after `activate_project` as asserted by the proxy fixtures

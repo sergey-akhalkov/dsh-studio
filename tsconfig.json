@@ -15,7 +15,6 @@
     { "path": "./packages/plugin-loop-guard" },
     { "path": "./packages/plugin-mcp-lazy" },
     { "path": "./packages/plugin-notifications" },
-    { "path": "./packages/plugin-nuphus-mcp" },
     { "path": "./packages/plugin-observability" },
     { "path": "./packages/plugin-openspec" },
     { "path": "./packages/plugin-ponytail" },

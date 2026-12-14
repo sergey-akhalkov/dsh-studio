@@ -52,7 +52,7 @@ export function managedNames(plugins: readonly DevPlugin[]): string[] {
     const old = legacyPackageName(name)
     return old === undefined ? [] : [old]
   })
-  return [...current, ...legacy, RETIRED_STANDALONE_PACKAGE]
+  return [...current, ...legacy, ...RETIRED_STANDALONE_PACKAGES]
 }
 
 /** The `@dsh-setup` spelling a reused profile may still carry for a current first-party package. */
@@ -66,8 +66,12 @@ export function legacyPackageName(name: string): string | undefined {
 const CURRENT_SCOPE = '@dsh-studio/'
 const LEGACY_SCOPE = '@dsh-setup/'
 
-/** A retired standalone bundle with no current workspace package: still managed, never linked. */
-export const RETIRED_STANDALONE_PACKAGE = '@dsh-setup/plugin-delegation-rules'
+/** Retired standalone bundles with no current workspace package: still managed, never linked. */
+export const RETIRED_STANDALONE_PACKAGES = [
+  '@dsh-setup/plugin-delegation-rules',
+  '@dsh-studio/plugin-nuphus-mcp',
+  '@dsh-setup/plugin-nuphus-mcp',
+] as const
 
 /** Current and legacy composition row-id prefixes. */
 const CURRENT_ROW_PREFIX = 'dsh-studio-'

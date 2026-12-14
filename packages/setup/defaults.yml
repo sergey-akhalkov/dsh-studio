@@ -36,7 +36,7 @@
   config:
     model: gpt-6.3-astra
     reasoningEffort: xhigh
-# Both shipped MCP servers are dormant behind the lazy proxy; the setup mounts no
+# The shipped Serena server is dormant behind the lazy proxy; the setup mounts no
 # static adapter row. A profile that wants a static adapter adds its own
 # `@deepseek-ai/dsh-mcp-client` row and empties the lazy `servers` list (see
 # docs/install.md and docs/lazy-mcp.md). A profile override replaces this whole
@@ -44,12 +44,6 @@
 - id: dsh-studio-mcp-lazy
   config:
     servers:
-      - serverName: nuphus-mcp
-        transport: stdio
-        command: nuphus-mcp
-        args:
-          - --confirm-write
-        toolCallTimeoutMs: 120000
       - serverName: serena
         transport: stdio
         command: uvx
@@ -178,13 +172,6 @@
         mounted:
           section: "dsh-studio:serena"
           skill: serena-discipline
-      - id: nuphus-mcp
-        label: Nuphus MCP
-        kind: guidance
-        trigger: the nuphus-discipline skill is loaded
-        goal: browser work is verified after every navigation
-        mounted:
-          skill: nuphus-discipline
       - id: openspec
         label: OpenSpec
         kind: guidance

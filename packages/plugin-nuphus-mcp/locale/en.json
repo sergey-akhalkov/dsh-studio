@@ -1,6 +1,0 @@
-{
-  "meta": {
-    "title": "Nuphus MCP",
-    "description": "Guidance for nuphus-mcp desktop automation (screen, windows, mouse and keyboard, Chrome) through the setup's lazy MCP row, not a static adapter row; reach the server with mcp_tools/mcp_call; requires the nuphus-mcp binary on the PATH and confirms machine writes by default"
-  }
-}

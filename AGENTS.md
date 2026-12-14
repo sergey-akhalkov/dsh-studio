@@ -138,8 +138,8 @@ Detail: [docs/releasing.md](docs/releasing.md).
 Vitest covers `packages/*/test/**` and `scripts/test/**`: `pnpm test`, or
 `pnpm exec vitest run <file> -t "<name>"` for one test. Tests that load built `lib/**`
 output need `pnpm build` first. A live acceptance runs locally in a throwaway `DSH_HOME` with a fake
-change; never ask the owner to drive it. Check the Workflows view in the Nuphus MCP browser
-(`nuphus-discipline` skill); never report it as unavailable.
+change; never ask the owner to drive it. Check Workflows in Chromium via built-in DSH Computer use's
+accessibility tree on a throwaway Web host; never report it unavailable.
 Detail: [docs/contributing.md](docs/contributing.md#tests).
 
 ## 10. CI gate
@@ -180,8 +180,8 @@ Matrix, step list, and local reproduction:
   `$DshEngineRange` plus both bundle lists stay in sync with `dsh.json`; `validate:repo` enforces it.
   The engines range is the installer's only version allowlist.
 - **Row ids are global**, match `^dsh-studio-...$`, and are unique. A fragment mounts only its own
-  package's code, except the approved `@deepseek-ai/dsh-mcp-client` adapter row; Nuphus and Serena
-  are guidance-only and both servers come from `dsh-studio-mcp-lazy`.
+  package's code, except the approved `@deepseek-ai/dsh-mcp-client` adapter row; Serena is
+  guidance-only; its server comes from `dsh-studio-mcp-lazy`.
 - **A configuration patch replaces the entire `config` object** (including `defaults.yml` entries); a
   setup-row disable is folded into the row's insert entry.
 - **The setup bundle stays pure**: no shipped-bundle selections and no duplicated rows;

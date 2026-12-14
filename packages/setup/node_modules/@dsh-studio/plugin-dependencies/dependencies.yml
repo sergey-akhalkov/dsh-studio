@@ -16,9 +16,6 @@ prerequisiteCoverage:
   - id: uv
     document: docs/install.md
     command: "`uv` on `PATH`"
-  - id: nuphus-mcp
-    document: docs/install.md
-    command: "npm install -g @nuphus/nuphus-mcp"
   - id: rtk
     document: docs/rtk.md
     command: "rtk --version"
@@ -464,28 +461,6 @@ rows:
       followUp:
         - "Rerun `install.ps1` to provision the Hindsight runtime."
     risk: The installer skips the Hindsight phase when uv is missing, with a warning and no profile change.
-
-  - id: nuphus-mcp
-    name: Nuphus MCP
-    usedBy: Browser tools
-    group: runtime
-    shape: presence
-    pinned: null
-    source:
-      kind: npm
-      package: "@nuphus/nuphus-mcp"
-    presence:
-      command: nuphus-mcp
-      locations: [path]
-    owner:
-      document: docs/install.md
-      field: MCP servers
-    update:
-      class: machine
-      command: "npm install -g @nuphus/nuphus-mcp"
-      followUp:
-        - "Restart the app so the lazy proxy spawns the new binary."
-    risk: The setup launches whichever `nuphus-mcp` the PATH resolves; it pins neither the version nor the install.
 
   - id: rtk
     name: rtk
