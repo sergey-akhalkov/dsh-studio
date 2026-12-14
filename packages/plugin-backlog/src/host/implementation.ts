@@ -324,7 +324,7 @@ function lanesOf(markdown: string | undefined): string[] {
 /** The checked task numbers of a plan; the coverage a review result must name. */
 function checkedTaskIds(markdown: string): string[] {
   const ids: string[] = []
-  for (const match of markdown.matchAll(/^\s*[-*+]\s*\[[xX]\]\s+(\d+(?:\.\d+)*)\s+\S/gu)) {
+  for (const match of markdown.matchAll(/^[ \t]*[-*+][ \t]+\[[xX]\][ \t]+(\d+(?:\.\d+)*)[ \t]+\S/gmu)) {
     const id = match[1]
     if (id !== undefined) ids.push(id)
   }
