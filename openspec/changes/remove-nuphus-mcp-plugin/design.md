@@ -48,6 +48,8 @@ Keep the existing `dsh-studio-mcp-lazy` row with one stdio entry named `serena`.
 
 Update composition validation and fixtures to exercise one shipped server, a stale retired Serena adapter override, an empty server list, and static-adapter conflicts. Use the existing proxy test facilities for lifecycle and error handling.
 
+The existing `ctx.tools.schemas is not a function` defect in `packages/plugin-mcp-lazy/src/host/index.ts` makes a literal live on-demand Serena smoke test unattainable in this change. Verify the Serena contract with the existing fixture and proxy tests, do not weaken those tests, and do not claim a successful live call. A live smoke test depends on a separate fix or issue for that defect.
+
 Removing the lazy proxy or moving Serena to a static adapter would change the model-facing tool surface and startup behavior. Neither is required by this removal.
 
 The generic strict-confirmation requirement remains applicable to any future machine-controlling adapter. Removing this server's `--confirm-write` configuration does not relax that requirement or alter user-supplied server arguments.
@@ -62,7 +64,7 @@ Extend the existing retired-row allowance in `scripts/lib/dogfood.ts` to cover t
 - `dsh-setup-serena`
 - `dsh-setup-delegation-rules`
 
-Keep the existing preservation comparison for surviving rows. A missing active row must still fail verification.
+Keep preservation comparison for surviving rows while allowing changed inherited defaults: when an owner patch specifies only `disabled` for `dsh-studio-mcp-lazy` or `dsh-studio-observability`, preserve that owner flag and permit the inherited setup `config` to differ after the server is removed. When the owner explicitly sets `config`, compare it strictly as before. A missing active row must still fail verification, and a surviving retired row whose effective owner configuration changes must still fail.
 
 Extend the retired standalone package set used by `managedNames` in `scripts/lib/dev-loop.ts` with both historical package identities:
 
@@ -71,11 +73,11 @@ Extend the retired standalone package set used by `managedNames` in `scripts/lib
 
 Keep `@dsh-setup/plugin-delegation-rules` managed as before. Reuse the same managed-name collection for reconciliation and mirroring.
 
-These identifiers are compatibility data only. They register no plugin, skill, server, or fallback. Deleting every historical identifier from executable checks would allow a reused development profile to retain the removed package and could make dogfood reject an intended retirement. A broad prefix-based exemption would weaken preservation checks for unrelated rows.
+These identifiers are compatibility data only. They register no plugin, skill, server, or fallback. Deleting every historical identifier from executable checks would allow a reused development profile to retain the removed package and could make dogfood reject an intended retirement. A broad prefix-based exemption would weaken preservation checks for unrelated rows. A retired override is inert only while the installed composition contains no such row; an independently selected standalone bundle still provides its row and remains untouched by setup until the user removes both the bundle selection and dependency.
 
 ### Leave Windows desktop control with DSH
 
-Document built-in Computer use as the Windows desktop-control path. Its package is `@deepseek-ai/dsh-cua-bundle`, and its existing Desktop row is `ui-cua`.
+Document built-in Computer use as the Windows desktop-control path. Its package is `@deepseek-ai/dsh-cua-bundle`, and its existing Desktop row is `ui-cua`. Setup and installer neither select, install, duplicate nor configure it. Verify on an isolated fixture that already selects the bundle that installation preserves its effective config, keeps exactly one `ui-cua` row, retains bundle order, and leaves the fixture patch byte-identical.
 
 Update `AGENTS.md` and `docs/contributing.md` to direct the agent to inspect the Chromium accessibility tree through Computer use while Chromium displays the Workflows route of a throwaway Web host. Keep the existing requirements for a fake change, runtime records, approvals, route data, and isolation from the live Desktop profile.
 
@@ -100,6 +102,10 @@ Remove obsolete installation commands, browser automation procedures, environmen
 Keep historical dates, approval counts, and archive identities accurate. Historical archive directories, immutable review records, and published release notes remain untouched. Remaining product-name literals in maintained code are restricted to exact retirement identities and focused regression assertions.
 
 The concurrent dependency-update change remains independently owned. Its references are a coordination concern when that change integrates.
+
+## Risk posture
+
+The deletion boundary covers only setup-owned data: the repository package, setup defaults, dependency inventory, generated setup distribution, setup-owned guidance, and retirement compatibility data. Independently owned standalone selections and dependencies, profile patches and server definitions, global packages, and the experimental Computer use bundle remain user-owned; setup never deletes or rewrites them, and instructions describe their independent removal. Acceptance evidence is limited to sanitized throwaway-profile results with no secrets, machine paths, or session identifiers. P1 findings are addressed in-scope as hardening: close the compatibility, ownership, Serena fixture boundary, CUA preservation, task-order, and lane-ownership issues identified by the prior spec review without expanding into the separate lazy-runtime defect or the concurrent change; any residual issue becomes a separately recorded follow-up rather than a weakened check or claimed live result.
 
 ## Risks / Trade-offs
 
