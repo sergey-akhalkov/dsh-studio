@@ -2,7 +2,7 @@ import { adoptChange } from './adoption.js';
 import { CHANGE_NAME } from './command-parse.js';
 import { collectEvidencePaths, verifyEvidence } from './evidence.js';
 import { PROGRESS_STATUSES } from './notes.js';
-import { liveSlotCount } from './runs.js';
+import { liveSlotCount, reviewDurations } from './runs.js';
 /**
  * The model-facing `workflows` tool. It is a bounded control surface: list,
  * start an allowed definition, resume, status, host-verified evidence, cancel,
@@ -357,7 +357,9 @@ export async function executeWorkflowsTool(value, host) {
         case 'status': {
             if (request.runId === undefined)
                 fail('status needs a runId');
-            const run = await host.readRun(request.runId);
+            // A status read never retries a failed recovery: the durable state is
+            // reported as written, and the next eligible engine event still owns it.
+            const run = await (host.readRunForStatus ?? host.readRun).call(host, request.runId);
             if (run === undefined)
                 fail(`run "${request.runId}" is not authenticated`);
             const current = run.steps.find((step) => step.state === 'open' || step.state === 'blocked');
@@ -371,9 +373,23 @@ export async function executeWorkflowsTool(value, host) {
                     : liveness.state === 'waiting'
                         ? `waiting on ${liveness.waitingOn ?? 'a live review'}`
                         : `orphaned${liveness.reason === undefined ? '' : `: ${liveness.reason}`}`}`;
+            const review = run.steps.find((step) => step.reviewMode !== undefined ||
+                (step.phases !== undefined && Object.keys(step.phases).length > 0));
+            const durations = reviewDurations(review?.phases);
+            const measured = Object.entries(durations)
+                .map(([interval, value]) => `${interval}=${String(value)}ms`)
+                .join(' ');
+            const diagnostics = [
+                ...(review?.reviewMode === undefined
+                    ? []
+                    : [
+                        `mode ${review.reviewMode}${review.fallbackReason === undefined ? '' : ` (${review.fallbackReason})`}`,
+                    ]),
+                ...(measured === '' ? [] : [`cycle ${measured}`]),
+            ];
             return bounded(`run ${run.id} [${run.status}] ${run.definition.name} (${run.definition.id}); next ${current?.id ?? 'end'}${livenessText}; ${run.steps
                 .map((step) => `${step.id}:${step.state}${step.attempts === undefined ? '' : ` (attempts ${String(step.attempts)})`}`)
-                .join(' ')}`);
+                .join(' ')}${diagnostics.length === 0 ? '' : `; review ${diagnostics.join('; ')}`}`);
         }
         case 'evidence': {
             if (request.runId === undefined ||

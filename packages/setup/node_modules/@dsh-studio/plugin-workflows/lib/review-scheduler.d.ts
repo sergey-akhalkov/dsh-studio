@@ -1,6 +1,6 @@
 import { type ConcentratedFindingClass, type ResolvedReviewer, type ReviewRunInput, type ReviewRunResult } from './review.js';
 import { type FailureClass, type QueueLimits, type SettledRunState } from './review-queue.js';
-import { type WorkflowRun } from './runs.js';
+import { type ReviewPhases, type WorkflowRun } from './runs.js';
 /**
  * The engine-side review scheduler: it admits one prepared review immediately
  * (only a shared unit key waits), runs the review executor in the background,
@@ -59,6 +59,10 @@ export interface ReviewSchedulerHost {
     nextReviewer?: (reviewer: ResolvedReviewer) => ResolvedReviewer | undefined;
     /** Persist the bounded attempt facts on the stored review step of a run. */
     persistReviewAttempts?: (workspace: string, runId: string, stepId: string, attempts: number, failureClass?: FailureClass) => Promise<void>;
+    /** Persist observed review-cycle boundaries on the stored review step. */
+    persistReviewPhases?: (workspace: string, runId: string, stepId: string, phases: ReviewPhases) => Promise<void>;
+    /** Clear a superseded attempt's activation before its replacement starts. */
+    resetReviewActivation?: (workspace: string, runId: string, stepId: string) => Promise<void>;
     onSettled?: (status: ReviewSettlementStatus) => void;
     /** Every terminal record this scheduler writes, before queue settlement bookkeeping. */
     onRecordedReview?: (workspace: string, result: ReviewRunResult, stepId?: string) => void;

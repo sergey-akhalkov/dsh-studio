@@ -31,6 +31,8 @@ export function hostSubagentRunner(runtime, agent) {
     const pendingTeardowns = [];
     let startState = 'idle';
     let startError;
+    /** The confirmed activation time of the most recent attempt. */
+    let startedAt;
     const startWaiters = [];
     // The owning review unit is bound to its subagent tree root, not to a
     // delegate that happened to invoke the review tool. DSH publishes
@@ -48,9 +50,11 @@ export function hostSubagentRunner(runtime, agent) {
     const settleStart = (error) => {
         startState = error === undefined ? 'started' : 'failed';
         startError = error;
+        if (startState === 'started')
+            startedAt = Date.now();
         for (const waiter of startWaiters.splice(0)) {
             if (startState === 'started')
-                waiter.resolve();
+                waiter.resolve(startedAt ?? Date.now());
             else
                 waiter.reject(error);
         }
@@ -101,7 +105,7 @@ export function hostSubagentRunner(runtime, agent) {
         // Resolves only after the most recent target actually started; a failed
         // activation rejects with its cause so the queue can classify and retry it.
         awaitStart: () => startState === 'started'
-            ? Promise.resolve()
+            ? Promise.resolve(startedAt)
             : startState === 'failed'
                 ? Promise.reject(startError)
                 : new Promise((resolve, reject) => {
@@ -132,6 +136,7 @@ export function hostSubagentRunner(runtime, agent) {
         run: async (request, signal) => {
             startState = 'idle';
             startError = undefined;
+            startedAt = undefined;
             const controller = signal ?? new AbortController().signal;
             // A missing provider is a run-time review failure with the target id and
             // the recovery action, not the provider's bare "no provider" message. A

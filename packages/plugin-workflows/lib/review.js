@@ -2257,14 +2257,14 @@ export async function beginReviewAttempt(input) {
     const now = input.now ?? Date.now();
     const prepared = await prepareAttempt(input, now);
     if (prepared.kind === 'failed') {
-        return { started: Promise.resolve(), result: Promise.resolve(prepared.outcome), now };
+        return { started: Promise.resolve(undefined), result: Promise.resolve(prepared.outcome), now };
     }
     // The asynchronous preparation (prior record, focused diff) can outlive the
     // scheduler's disposal or a fence: a disposed run must not start a reviewer on
     // a checkout that was already released.
     if (input.cancelled?.() === true) {
         return {
-            started: Promise.resolve(),
+            started: Promise.resolve(undefined),
             result: Promise.resolve(failureOutcome(prepared.record, 'the run was fenced or the review scheduler disposed while the review prepared; no reviewer started', 'config', false)),
             now,
         };
@@ -2291,7 +2291,9 @@ export async function beginReviewAttempt(input) {
         result: resultFailure(error, 'unknown'),
     }));
     const runner = input.runner;
-    const started = typeof runner.awaitStart === 'function' ? runner.awaitStart() : Promise.resolve();
+    // Only the runner's own confirmation supplies an activation time: a runner
+    // without `awaitStart` (or the Host's absent-runner fallback) has none.
+    const started = typeof runner.awaitStart === 'function' ? runner.awaitStart() : Promise.resolve(undefined);
     // The scheduler awaits this to classify a start failure; direct callers only
     // await the result, so an unobserved rejection must not be unhandled.
     started.catch(() => undefined);

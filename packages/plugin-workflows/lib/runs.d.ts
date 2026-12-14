@@ -16,6 +16,49 @@ export type StepState = (typeof STEP_STATES)[number];
 /** The review input modes; preparation records the one it selected. */
 export declare const REVIEW_MODES: readonly ["snapshot", "live"];
 export type ReviewMode = (typeof REVIEW_MODES)[number];
+/**
+ * The bounded review-cycle boundaries. Each value is the epoch millisecond at
+ * the named event; an event the engine never observed stays absent.
+ */
+export declare const REVIEW_PHASE_KEYS: readonly ["requestedAt", "admittedAt", "snapshotPreparedAt", "activationAt", "verdictAt", "coverageAt", "settledAt"];
+export type ReviewPhaseKey = (typeof REVIEW_PHASE_KEYS)[number];
+export type ReviewPhases = {
+    readonly [key in ReviewPhaseKey]?: number;
+};
+/** Keep only finite, non-negative phase timestamps; drop an unusable object. */
+export declare function reviewPhasesOf(value: unknown): ReviewPhases | undefined;
+/**
+ * Merge one observed boundary into a review step. A cycle-level event that was
+ * already observed keeps its time, so a repeated settlement, a recovery, or a
+ * stale write cannot replace it; a replacement attempt clears its own facts.
+ */
+export declare function stampReviewPhase(run: WorkflowRun, stepId: string, patch: ReviewPhases): WorkflowRun;
+/**
+ * Merge a run write's phase facts with the durable ones. A cycle-level or
+ * settlement event keeps its established time; the attempt-scoped preparation
+ * and activation belong to the later preparation, so an older snapshot's
+ * activation never attaches to a replacement attempt.
+ */
+export declare function mergeReviewPhases(stored: ReviewPhases | undefined, incoming: ReviewPhases | undefined): ReviewPhases | undefined;
+/** The review-cycle intervals the read boundary derives from the boundaries. */
+export declare const REVIEW_INTERVALS: readonly ["admission", "snapshotPreparation", "providerActivation", "reviewerExecution", "verdictToCoverage", "coverageToSettlement", "postVerdictCompletion", "totalCycle"];
+export type ReviewInterval = (typeof REVIEW_INTERVALS)[number];
+export type ReviewDurations = {
+    readonly [key in ReviewInterval]?: number;
+};
+/**
+ * Derive measured intervals from the recorded boundaries. Only present, finite,
+ * ordered endpoints produce an interval; equal timestamps are a measured zero,
+ * and anything missing or out of order stays unknown.
+ */
+export declare function reviewDurations(phases: ReviewPhases | undefined): ReviewDurations;
+/**
+ * Drop a replaced attempt's own facts. The cycle-level request and admission
+ * stay, and a later confirmed activation stamps the replacement attempt.
+ */
+export declare function resetReviewAttemptPhases(run: WorkflowRun, stepId: string): WorkflowRun;
+/** Drop a superseded attempt's confirmed activation, keeping its preparation. */
+export declare function resetReviewActivation(run: WorkflowRun, stepId: string): WorkflowRun;
 /** What satisfied one step. */
 export interface RunEvidence {
     readonly kind: string;
@@ -54,6 +97,8 @@ export interface RunStep {
      * may still carry its legacy free-form text.
      */
     readonly fallbackReason?: string;
+    /** The bounded review-cycle boundaries observed for this review step. */
+    readonly phases?: ReviewPhases;
     /** The producer-owned failure class of a blocked or failed step. */
     readonly failureClass?: string;
     /** The structured review settlement this step was last written from. */
