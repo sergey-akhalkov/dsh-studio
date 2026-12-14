@@ -1975,6 +1975,11 @@ function isSessionLoss(message: string, body: Record<string, unknown> | undefine
   return body?.code === 'session' || /not live in this host|A session id is required/u.test(message)
 }
 
+/** The Host's refusal for a workspace that lost its local OpenSpec root. */
+function isRootLoss(message: string, body: Record<string, unknown> | undefined): boolean {
+  return body?.code === 'root' || /No workspace-local OpenSpec root was found/u.test(message)
+}
+
 /** The Host no longer knows this session: advance the binding and clear every view. */
 function loseBinding(sessionId: string, message: string): void {
   bindingGenerations.set(sessionId, bindingGeneration(sessionId) + 1)
@@ -2067,6 +2072,13 @@ async function request<T>(
     const message =
       typeof body?.error === 'string' ? body.error : `${failure} (${String(response.status)}).`
     if (response.status === 400 && isSessionLoss(message, body)) {
+      if (bindingGeneration(sessionId) !== generation) throw new StaleBindingError(message)
+      loseBinding(sessionId, message)
+      throw new SessionLostError(message)
+    }
+    if (isRootLoss(message, body)) {
+      // A late root refusal belongs to a connection the panel already left.
+      if (bindingGeneration(sessionId) !== generation) throw new StaleBindingError(message)
       loseBinding(sessionId, message)
       throw new SessionLostError(message)
     }
@@ -2602,6 +2614,7 @@ export async function requestArchive(
   name: string,
   workspace?: string,
 ): Promise<{ readonly name?: string; readonly version?: number }> {
+  const generation = bindingGeneration(sessionId)
   const response = await fetch(ARCHIVE_PATH, {
     method: 'POST',
     headers: { accept: 'application/json', 'content-type': 'application/json' },
@@ -2619,12 +2632,14 @@ export async function requestArchive(
       record !== undefined && typeof record.error === 'string' ? record.error : undefined
     const message = error ?? `The OpenSpec archive request failed (${String(response.status)}).`
     if (response.status === 400 && isSessionLoss(message, record)) {
+      if (bindingGeneration(sessionId) !== generation) throw new StaleBindingError(message)
       loseBinding(sessionId, message)
       throw new SessionLostError(message)
     }
     if (record?.code === 'workspace') {
       // The card belongs to a root the session already left: this page painted
       // a stale binding, and every view of it must clear before the next read.
+      if (bindingGeneration(sessionId) !== generation) throw new StaleBindingError(message)
       rebindSession(sessionId)
       throw new StaleBindingError(message)
     }

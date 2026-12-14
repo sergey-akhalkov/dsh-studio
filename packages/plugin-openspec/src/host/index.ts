@@ -522,7 +522,7 @@ function readWorkspaceOf(services: ChangeRouteServices, request: Request): Resol
   } catch {
     // The root is missing or unreadable; the shared stores must not answer.
   }
-  return { response: jsonResponse(500, { error: NO_LOCAL_ROOT_MESSAGE }) }
+  return { response: jsonResponse(500, { error: NO_LOCAL_ROOT_MESSAGE, code: 'root' }) }
 }
 
 /** The current-version CLI membership rows of one workspace, shared by list and detail. */

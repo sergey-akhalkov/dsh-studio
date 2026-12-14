@@ -2089,7 +2089,7 @@ describe('openspec read routes', () => {
     const rootless = routeHarness(new Map([['s1', missingRoot]]))
     const refused = await rootless.request(CHANGES_ROUTE, '?session=s1')
     expect(refused.status).toBe(500)
-    await expect(refused.json()).resolves.toEqual({ error: NO_LOCAL_ROOT_MESSAGE })
+    await expect(refused.json()).resolves.toEqual({ error: NO_LOCAL_ROOT_MESSAGE, code: 'root' })
     expect(spawnedCommands()).toHaveLength(2)
   })
 
@@ -3458,7 +3458,7 @@ describe('openspec read routes', () => {
     const harness = routeHarness(new Map([['s1', cwd]]))
     const response = await harness.request(SPECS_ROUTE, '?session=s1')
     expect(response.status).toBe(500)
-    await expect(response.json()).resolves.toEqual({ error: NO_LOCAL_ROOT_MESSAGE })
+    await expect(response.json()).resolves.toEqual({ error: NO_LOCAL_ROOT_MESSAGE, code: 'root' })
     expect(spawnMock).not.toHaveBeenCalled()
   })
 

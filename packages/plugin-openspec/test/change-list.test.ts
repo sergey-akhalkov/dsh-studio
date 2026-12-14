@@ -1087,7 +1087,7 @@ describe('change list route', () => {
       new Request(`http://localhost${CHANGES_ROUTE}?session=s1`, { method: 'GET' }),
     )
     expect(response.status).toBe(500)
-    await expect(response.json()).resolves.toEqual({ error: NO_LOCAL_ROOT_MESSAGE })
+    await expect(response.json()).resolves.toEqual({ error: NO_LOCAL_ROOT_MESSAGE, code: 'root' })
     expect(spawnMock).not.toHaveBeenCalled()
   })
 
@@ -1479,7 +1479,7 @@ describe('change list route', () => {
       new Request(`http://localhost${CHANGES_ROUTE}?session=s1&active=1`, { method: 'GET' }),
     )
     expect(noRoot.status).toBe(500)
-    await expect(noRoot.json()).resolves.toEqual({ error: NO_LOCAL_ROOT_MESSAGE })
+    await expect(noRoot.json()).resolves.toEqual({ error: NO_LOCAL_ROOT_MESSAGE, code: 'root' })
     expect(spawnMock).toHaveBeenCalledTimes(1)
   })
 

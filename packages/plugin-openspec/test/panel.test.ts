@@ -119,6 +119,7 @@ import {
   ARCHIVE_PATH,
   applyDraft,
   archivedChangeAddress,
+  bindingGeneration,
   type CapabilityDetail,
   type CapabilityInventory,
   type CapabilitySummary,
@@ -3181,6 +3182,96 @@ describe('OpenSpec panel snapshot paint', () => {
     expect(textOf(rootTree())).toContain('not live in this host')
     expect(buttonByText(rootTree(), 'Retry')).toBeDefined()
     body.destroy()
+  })
+
+  it('clears the rows and binding immediately when the workspace loses its root, then retries', async () => {
+    const activeRow = row('add-auth', 'in-progress', 1, 2, EMPTY_PRESENCE, { summary: 'Active.' })
+    let root = 'w1'
+    const fetchMock = vi.fn(async () => {
+      if (root === 'missing') {
+        return response({ error: NO_LOCAL_ROOT_MESSAGE, code: 'root' }, false, 500)
+      }
+      return response({
+        changes: [activeRow],
+        archived: [],
+        counts: { active: 1, archived: 0, capabilities: 0 },
+        pending: [],
+        workspace: 'w1',
+        version: 0,
+      })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const tab = fakeTab(ROOT_ADDRESS)
+    const body = mount(RootBody as never, rootBodyProps({ tab: tab.tab }) as never)
+    const rootTree = (): unknown => RootView(viewProps(body.tree, RootView) as never)
+    body.render()
+    await settle()
+    body.render()
+    expect(textOf(rootTree())).toContain('add-auth')
+    expect(workspaceOf('s1')).toBe('w1')
+
+    // The session's cwd moved to a workspace with no local OpenSpec root.
+    root = 'missing'
+    tab.commands[0]?.refresh?.()
+    await settle()
+    body.render()
+    expect(textOf(rootTree())).not.toContain('add-auth')
+    expect(textOf(rootTree())).toContain(NO_LOCAL_ROOT_MESSAGE)
+    expect(buttonByText(rootTree(), 'Retry')).toBeDefined()
+    expect(workspaceOf('s1')).toBeUndefined()
+
+    // Creating the root and retrying recovers without reopening the panel.
+    root = 'w1'
+    click(buttonByText(rootTree(), 'Retry') as Found)
+    await settle()
+    body.render()
+    expect(textOf(rootTree())).toContain('add-auth')
+    expect(textOf(rootTree())).not.toContain(NO_LOCAL_ROOT_MESSAGE)
+    body.destroy()
+  })
+
+  it('ignores a late session refusal from a panel connection that was reopened', async () => {
+    const oldRefusal = deferred<Response>()
+    const newRow = row('new-change', 'in-progress', 1, 2, EMPTY_PRESENCE, { summary: 'New.' })
+    let calls = 0
+    const fetchMock = vi.fn(() => {
+      calls += 1
+      if (calls === 1) return oldRefusal.promise
+      return Promise.resolve(
+        response({
+          changes: [newRow],
+          archived: [],
+          counts: { active: 1, archived: 0, capabilities: 0 },
+          pending: [],
+          workspace: 'w2',
+          version: 0,
+        }),
+      )
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const first = mount(RootBody as never, rootBodyProps() as never)
+    first.render()
+    first.destroy()
+
+    const second = mount(RootBody as never, rootBodyProps() as never)
+    const rootTree = (): unknown => RootView(viewProps(second.tree, RootView) as never)
+    second.render()
+    await settle()
+    second.render()
+    expect(textOf(rootTree())).toContain('new-change')
+    const generation = bindingGeneration('s1')
+
+    // The old connection's refusal lands after the new panel is ready.
+    oldRefusal.resolve(
+      response({ error: 'The session is not live in this host.', code: 'session' }, false, 400),
+    )
+    await settle()
+    second.render()
+    expect(textOf(rootTree())).toContain('new-change')
+    expect(textOf(rootTree())).not.toContain('not live in this host')
+    expect(workspaceOf('s1')).toBe('w2')
+    expect(bindingGeneration('s1')).toBe(generation)
+    second.destroy()
   })
 
   it('paints a confirmed page snapshot while verification runs and never foreign content', async () => {
