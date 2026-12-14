@@ -74,9 +74,30 @@ const GH_COMMANDS = {
       { name: 'automation' },
       { name: 'exploratory testing' },
       { name: 'refactoring' },
+      { name: 'openspec-explore' },
+      { name: 'openspec-explore-done' },
+      { name: 'openspec-propose' },
+      { name: 'openspec-propose-done' },
+      { name: 'openspec-change-proposal' },
+      { name: 'openspec-apply-ready' },
+      { name: 'openspec-apply' },
+      { name: 'openspec-change-applying' },
+      { name: 'openspec-apply-done' },
     ]),
   },
 }
+
+const OPENSPEC_LABELS = [
+  'openspec-explore',
+  'openspec-explore-done',
+  'openspec-propose',
+  'openspec-propose-done',
+  'openspec-change-proposal',
+  'openspec-apply-ready',
+  'openspec-apply',
+  'openspec-change-applying',
+  'openspec-apply-done',
+].map((name) => ({ name }))
 
 /** The preflight calls `openspec` through the platform invocation, not a raw name. */
 function openspecKey(): string {
@@ -267,6 +288,35 @@ describe('backlog preflight', () => {
     expect(calls.map((call) => call.args.join(' '))).toContain('label list --limit 100 --json name')
   })
 
+  it('requires every OpenSpec stage label with one remedy', async () => {
+    const { value } = input()
+    const { runner: gh } = fakeRunner({
+      ...GH_COMMANDS,
+      'gh label list --limit 100 --json name': {
+        stdout: JSON.stringify([
+          { name: 'approved for work' },
+          { name: 'automation' },
+          { name: 'exploratory testing' },
+          { name: 'refactoring' },
+          { name: 'openspec-explore' },
+          { name: 'openspec-explore-done' },
+          { name: 'openspec-propose' },
+          { name: 'openspec-propose-done' },
+          { name: 'openspec-change-proposal' },
+          { name: 'openspec-apply-ready' },
+          { name: 'openspec-change-applying' },
+          { name: 'openspec-apply-done' },
+        ]),
+      },
+    })
+    const { api } = fakeApi()
+    const result = await runPreflight({ ...value, gh, api })
+    expect(result).toEqual({
+      ok: false,
+      remedy: 'Create the missing label "openspec-apply" with `gh label create "openspec-apply"`',
+    })
+  })
+
   it('stops an enabled dependency job on a missing label and writes nothing', async () => {
     const root = await mkdtemp(join(tmpdir(), 'backlog-preflight-'))
     cleanups.push(async () => {
@@ -304,6 +354,16 @@ describe('backlog preflight', () => {
           { name: 'dependencies-updates' },
           { name: 'exploratory testing' },
           { name: 'refactoring' },
+          ...OPENSPEC_LABELS,
+          { name: 'openspec-explore' },
+          { name: 'openspec-explore-done' },
+          { name: 'openspec-propose' },
+          { name: 'openspec-propose-done' },
+          { name: 'openspec-change-proposal' },
+          { name: 'openspec-apply-ready' },
+          { name: 'openspec-apply' },
+          { name: 'openspec-change-applying' },
+          { name: 'openspec-apply-done' },
         ]),
       },
     })
@@ -344,6 +404,7 @@ describe('backlog preflight', () => {
           { name: 'dependencies-updates' },
           { name: 'exploratory testing' },
           { name: 'refactoring' },
+          ...OPENSPEC_LABELS,
         ]),
       },
     })
@@ -377,6 +438,7 @@ describe('backlog preflight', () => {
           { name: 'exploratory testing' },
           { name: 'refactoring' },
           { name: 'performance-optimization' },
+          ...OPENSPEC_LABELS,
         ]),
       },
     })
@@ -420,6 +482,7 @@ describe('backlog preflight', () => {
           { name: 'exploratory testing' },
           { name: 'refactoring' },
           { name: 'performance-optimization' },
+          ...OPENSPEC_LABELS,
         ]),
       },
     })
@@ -476,6 +539,7 @@ describe('backlog preflight', () => {
           { name: 'exploratory testing' },
           { name: 'refactoring' },
           { name: 'performance-optimization' },
+          ...OPENSPEC_LABELS,
         ]),
       },
     })

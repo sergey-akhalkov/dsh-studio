@@ -217,6 +217,15 @@ export async function runPreflight(input: PreflightInput): Promise<PreflightResu
     input.config.labels.automation,
     input.config.labels.exploratory,
     input.config.labels.refactoring,
+    input.config.labels.explore,
+    input.config.labels.exploreDone,
+    input.config.labels.propose,
+    input.config.labels.proposeDone,
+    input.config.labels.changeProposal,
+    input.config.labels.applyReady,
+    input.config.labels.apply,
+    input.config.labels.changeApplying,
+    input.config.labels.applyDone,
   ]) {
     if (!labelNames.includes(label)) {
       return failure(`Create the missing label "${label}" with \`gh label create "${label}"\``)

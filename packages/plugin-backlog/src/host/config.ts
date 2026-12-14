@@ -47,6 +47,15 @@ export interface LabelMap {
   readonly exploratory: string
   readonly refactoring: string
   readonly priorityPrefix: string
+  readonly explore: string
+  readonly exploreDone: string
+  readonly propose: string
+  readonly proposeDone: string
+  readonly changeProposal: string
+  readonly applyReady: string
+  readonly apply: string
+  readonly changeApplying: string
+  readonly applyDone: string
 }
 
 /** The resolved registry: defaults already merged with the machine-local file. */
@@ -67,6 +76,15 @@ export const DEFAULT_LABELS: LabelMap = {
   exploratory: 'exploratory testing',
   refactoring: 'refactoring',
   priorityPrefix: 'priority:',
+  explore: 'openspec-explore',
+  exploreDone: 'openspec-explore-done',
+  propose: 'openspec-propose',
+  proposeDone: 'openspec-propose-done',
+  changeProposal: 'openspec-change-proposal',
+  applyReady: 'openspec-apply-ready',
+  apply: 'openspec-apply',
+  changeApplying: 'openspec-change-applying',
+  applyDone: 'openspec-apply-done',
 }
 
 /** Default profile secret that carries the GitHub App private key PEM. */
@@ -163,6 +181,15 @@ const LABEL_KEYS = new Set([
   'exploratory',
   'refactoring',
   'priorityPrefix',
+  'explore',
+  'exploreDone',
+  'propose',
+  'proposeDone',
+  'changeProposal',
+  'applyReady',
+  'apply',
+  'changeApplying',
+  'applyDone',
 ])
 const JOB_KEYS = new Set(['id', 'kind', 'skill', 'enabled', 'rrule', 'cap'])
 
@@ -285,6 +312,15 @@ export function parseBacklogConfig(text: string | undefined, root: string): Back
     exploratory: labelValue('exploratory'),
     refactoring: labelValue('refactoring'),
     priorityPrefix: labelValue('priorityPrefix'),
+    explore: labelValue('explore'),
+    exploreDone: labelValue('exploreDone'),
+    propose: labelValue('propose'),
+    proposeDone: labelValue('proposeDone'),
+    changeProposal: labelValue('changeProposal'),
+    applyReady: labelValue('applyReady'),
+    apply: labelValue('apply'),
+    changeApplying: labelValue('changeApplying'),
+    applyDone: labelValue('applyDone'),
   }
 
   const rawApp = raw.app === undefined ? {} : requireRecord(raw.app, 'app')
